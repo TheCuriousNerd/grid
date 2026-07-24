@@ -1,10 +1,17 @@
+import crypto from 'crypto';
 import { app, BrowserWindow, dialog, ipcMain, session } from 'electron';
 import path from 'path';
 import { fileURLToPath } from 'url';
 
 import { startServer } from '../server/server.js';
+import {
+    registerBrowserPanelIpc,
+    releaseBrowserPanelGeneration,
+    releaseBrowserPanelsForWindow,
+    setupBrowserPanels
+} from './browser-panels.js';
 import { createBrowsedSessionHardener } from './browser-session.js';
-import { setupExternalBrowserWindows } from './browser-windows.js';
+import { openExternalBrowser, setupExternalBrowserWindows } from './browser-windows.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -55,6 +62,20 @@ const authorizedGridWindow = (event) => {
         return null;
     }
 };
+
+// Resolve an embedder's webContents back to the Grid window that owns it, or
+// null. Deliberately the window's own top-level contents only — a webview
+// guest walks up to its embedder, and must never be mistaken for it.
+const gridWindowForContents = (contents) => {
+    try {
+        const win = BrowserWindow.fromWebContents(contents);
+        return win && gridWindows.has(win) && win.webContents === contents ? win : null;
+    } catch {
+        return null;
+    }
+};
+
+const gridWindowGeneration = (win) => gridWindowGenerations.get(win) ?? -1;
 
 const cancelWindowMissingFileSearches = (win) => {
     const jobs = missingFileJobsByWindow.get(win);
@@ -171,6 +192,19 @@ app.whenReady().then(async () => {
         hardenBrowsedSession
     });
 
+    // In-Grid browser panels. The attach gate must exist before any Grid
+    // window does, or a guest could attach before there is anything to veto it.
+    const panels = setupBrowserPanels({
+        gridWindowForContents,
+        hardenBrowsedSession,
+        openExternalBrowser,
+        // base64url keeps the token inside the alphabet the partition
+        // attribute parser accepts; 24 bytes is well past guessable.
+        createToken: () => crypto.randomBytes(24).toString('base64url')
+    });
+    app.on('web-contents-created', (_event, contents) => panels.attach(contents));
+    registerBrowserPanelIpc({ authorizedGridWindow, gridWindowGeneration });
+
     createWindow();
 
     app.on('activate', () => {
@@ -189,6 +223,12 @@ const createWindow = () => {
             contextIsolation: true,
             sandbox: true,
             preload: path.join(__dirname, 'preload.cjs'),
+            // Browser panels are <webview> guests. Enabled on Grid windows
+            // only — never on the pop-out shell — and every attach is vetoed
+            // in browser-panels.js unless it carries a live, main-minted
+            // surface token, so this does not let renderer code create a
+            // browsing session of its own.
+            webviewTag: true,
             // Keep rAF/timers running while minimized or unfocused so the
             // engine loop, presence, and sync stay live in the background.
             backgroundThrottling: false,
@@ -200,13 +240,20 @@ const createWindow = () => {
     gridWindows.add(win);
     gridWindowGenerations.set(win, 0);
     win.webContents.on('did-start-navigation', (_event, _url, _isInPlace, isMainFrame) => {
-        if (isMainFrame) retireWindowMissingFileSearches(win);
+        if (!isMainFrame) return;
+        retireWindowMissingFileSearches(win);
+        // The reloading renderer can no longer address the surfaces the old
+        // one held, so they would otherwise sit in the registry occupying the
+        // window's cap until the window closed.
+        releaseBrowserPanelGeneration(win, gridWindowGeneration(win));
     });
     win.webContents.on('render-process-gone', () => {
         retireWindowMissingFileSearches(win);
+        releaseBrowserPanelGeneration(win, gridWindowGeneration(win));
     });
     win.once('closed', () => {
         retireWindowMissingFileSearches(win);
+        releaseBrowserPanelsForWindow(win);
         gridWindows.delete(win);
         gridWindowOrigins.delete(win);
         gridWindowGenerations.delete(win);

@@ -1,0 +1,306 @@
+// In-Grid browser panels: a real browsing session hosted as a <webview> in a
+// managed Grid window, so it composites and hit-tests through the CSS3D
+// underlay exactly like any other window content — including when the window
+// is placed into the world.
+//
+// The renderer never holds authority here. It asks for a surface, the main
+// process mints one and hands back an opaque id plus a partition attribute,
+// and every operation on the guest is an audited command validated against
+// the surface's owning window and renderer generation. The guest itself has
+// no preload and no bridge, so it cannot talk to Grid at all.
+//
+// The security boundary is two things, both measured:
+//   * this file's `will-attach-webview` gate, which refuses any attach whose
+//     partition attribute is not a live token minted for that exact embedder.
+//     Without it, a module could create its own <webview> on the panel
+//     partition and read the cookies of a site the user is signed into.
+//   * a trusted main-world bootstrap in the renderer that locks
+//     Element.prototype.attachShadow and customElements.define (src/main.js).
+// A closed shadow root around the element is defence in depth, not the
+// boundary: Electron's own webview implementation calls attachShadow in the
+// main world, so hooking it yields the element and its session.
+
+import { ipcMain } from 'electron';
+
+import {
+    createSurfaceRegistry,
+    guestWebPreferences,
+    parseSurfaceToken,
+    scrubAttachParams,
+    surfacePartitionAttribute
+} from './browser-panel-policy.js';
+import { sanitizeBrowserUrl, sanitizeGuestUrl } from './browser-urls.js';
+
+// No `persist:` prefix: panel cookies are per-session by default. A panel is
+// renderer-adjacent in a way the pop-out is not, and a partition holding live
+// credentials turns any navigation signal into a read oracle. The two
+// partitions are deliberately never unified.
+const PANEL_PARTITION = 'grid-panel-browser';
+
+let registry = null;
+let deps = null;
+// Per-embedder FIFO of tokens resolved in will-attach-webview, drained in
+// did-attach-webview. Electron processes one embedder's attach IPCs in order,
+// so a queue keyed by embedder cannot mis-pair two panels attaching in the
+// same tick — which is exactly what restoring two placed panels at boot does.
+const pendingAttach = new Map(); // embedder webContents id -> [record]
+
+function pushState(record, extra = {}) {
+    const owner = record.ownerKey;
+    if (!owner || owner.isDestroyed?.() || owner.webContents?.isDestroyed?.()) return;
+    const guest = record.guest;
+    const live = guest && !guest.isDestroyed();
+    let url = record.currentUrl || '';
+    // State carries origin + pathname only. The full address is the panel's
+    // own chrome to render; query and fragment are where single-use tokens
+    // live, and everything in the renderer is equally privileged.
+    try {
+        if (url) {
+            const parsed = new URL(url);
+            url = `${parsed.origin}${parsed.pathname}`;
+        }
+    } catch { url = ''; }
+    owner.webContents.send('grid:browser-surface-state', {
+        surfaceId: record.surfaceId,
+        state: {
+            url,
+            title: live ? guest.getTitle() || '' : '',
+            loading: live ? guest.isLoading() : false,
+            canGoBack: live ? guest.canGoBack() : false,
+            canGoForward: live ? guest.canGoForward() : false,
+            attached: !!live,
+            error: record.lastError || null,
+            ...extra
+        }
+    });
+}
+
+function refuseNavigation(record, details) {
+    record.lastError = 'That address cannot be opened in a browser panel';
+    details.preventDefault();
+    pushState(record);
+}
+
+function wireGuest(record, guest) {
+    // Guest-initiated navigation may not reach the local machine. will-navigate
+    // alone is not enough: it does not fire for server-side redirects, and it
+    // does not fire at all for a programmatic `src` assignment.
+    for (const event of ['will-navigate', 'will-redirect', 'will-frame-navigate']) {
+        guest.on(event, (details) => {
+            if (!sanitizeGuestUrl(details?.url)) refuseNavigation(record, details);
+        });
+    }
+
+    // The real enforcement point. Setting `webview.src` is a programmatic
+    // guest loadURL, which none of the will-* events observe, so a `file://`
+    // or Grid-origin src would otherwise commit unchecked.
+    guest.on('did-start-navigation', (_event, url, _isInPlace, isMainFrame) => {
+        if (!isMainFrame) return;
+        if (url === 'about:blank' || sanitizeGuestUrl(url)) return;
+        record.lastError = 'That address cannot be opened in a browser panel';
+        try {
+            guest.stop();
+            guest.loadURL('about:blank').catch(() => { /* teardown race */ });
+        } catch { /* already gone */ }
+        pushState(record);
+    });
+
+    for (const event of ['did-navigate', 'did-navigate-in-page', 'page-title-updated',
+        'did-start-loading', 'did-stop-loading']) {
+        guest.on(event, () => {
+            if (event === 'did-navigate') record.lastError = null;
+            if (!guest.isDestroyed()) record.currentUrl = guest.getURL() || record.currentUrl;
+            pushState(record);
+        });
+    }
+
+    guest.on('did-fail-load', (_event, code, description, failedUrl, isMainFrame) => {
+        // -3 is Chromium's benign ERR_ABORTED.
+        if (!isMainFrame || code === -3) return;
+        record.lastError = `Could not load ${failedUrl} (${description || code})`;
+        pushState(record);
+    });
+
+    // A page must never go fullscreen over a window that also hosts Grid's own
+    // chrome. The permission allowlist denies the request first; this is the
+    // backstop for anything that slips past it.
+    guest.on('enter-html-full-screen', () => {
+        try { guest.executeJavaScript('document.exitFullscreen?.()').catch(() => {}); } catch { /* gone */ }
+    });
+
+    // Popups become pop-out browser windows, never new panels: a window.open()
+    // must not silently spawn geometry in the world.
+    guest.setWindowOpenHandler(({ url, disposition }) => {
+        const target = sanitizeGuestUrl(url);
+        if (target && typeof deps.openExternalBrowser === 'function' &&
+            (!disposition || disposition === 'new-window' || disposition === 'foreground-tab')) {
+            try {
+                if (!record.ownerKey.isDestroyed()) deps.openExternalBrowser(target, record.ownerKey);
+            } catch { /* URL rejected or window cap reached */ }
+        }
+        return { action: 'deny' };
+    });
+
+    guest.on('render-process-gone', () => {
+        record.lastError = 'The page crashed';
+        pushState(record);
+    });
+
+    guest.once('destroyed', () => {
+        // A re-parent detaches and re-attaches within milliseconds, so this is
+        // not necessarily a close. Start the grace window and let the sweep
+        // decide.
+        if (record.guest === guest) registry.markDetached(record);
+        pushState(record);
+    });
+}
+
+export function setupBrowserPanels({
+    gridWindowForContents,
+    hardenBrowsedSession,
+    openExternalBrowser,
+    createToken
+}) {
+    deps = { gridWindowForContents, openExternalBrowser };
+    registry = createSurfaceRegistry({ createToken });
+
+    hardenBrowsedSession(PANEL_PARTITION, {
+        allowFullscreen: false,
+        blockLoopback: true,
+        denyDownloads: true,
+        restrictSchemes: true
+    });
+
+    const sweep = setInterval(() => {
+        for (const record of registry.sweepExpired()) {
+            const guest = record.guest;
+            if (guest && !guest.isDestroyed()) guest.close();
+        }
+    }, 5000);
+    sweep.unref?.();
+
+    // One handler, registered once, that decides. A permissive per-window
+    // handler layered under a global default-deny cannot work: preventDefault
+    // is monotonic across listeners on a single dispatch, so the deny would
+    // always win and no panel guest would ever attach.
+    const attach = (contents) => {
+        contents.on('will-attach-webview', (event, webPreferences, params) => {
+            // Only a real Grid window may embed a guest. Pop-out shells and
+            // guests themselves never can.
+            const owner = deps.gridWindowForContents(contents);
+            if (!owner) return event.preventDefault();
+            const token = parseSurfaceToken(params.partition);
+            const record = token && registry.resolveAttach(token, owner);
+            if (!record) return event.preventDefault();
+
+            Object.assign(webPreferences, guestWebPreferences(PANEL_PARTITION));
+            delete webPreferences.preload;
+            scrubAttachParams(params);
+            // The attribute is identity only; the line above is what decides
+            // the actual session. Verified in Electron 28 that the rewrite wins.
+            params.partition = PANEL_PARTITION;
+
+            const queue = pendingAttach.get(contents.id) || [];
+            queue.push(record);
+            pendingAttach.set(contents.id, queue);
+        });
+
+        contents.on('did-attach-webview', (_event, guest) => {
+            const queue = pendingAttach.get(contents.id) || [];
+            const record = queue.shift();
+            if (!record || !registry.get(record.surfaceId)) {
+                // Fail closed: an unpaired guest is one we cannot govern.
+                try { guest.close(); } catch { /* already gone */ }
+                return;
+            }
+            record.guest = guest;
+            wireGuest(record, guest);
+            pushState(record);
+        });
+    };
+
+    return { attach, registry, PANEL_PARTITION };
+}
+
+export function registerBrowserPanelIpc({ authorizedGridWindow, gridWindowGeneration }) {
+    const resolve = (event, surfaceId) => {
+        const owner = authorizedGridWindow(event);
+        if (!owner) throw new Error('Browser panel request is not authorized');
+        const record = registry.authorize(surfaceId, owner, gridWindowGeneration(owner));
+        if (!record) throw new Error('Browser panel is not available');
+        return record;
+    };
+
+    ipcMain.handle('grid:browser-surface-create', (event, payload = {}) => {
+        const owner = authorizedGridWindow(event);
+        if (!owner) throw new Error('Browser panel request is not authorized');
+        // Module-initiated, so the caller already holds renderer authority and
+        // the looser policy applies — a local dev server is a valid thing to
+        // ask a panel to open.
+        const url = payload.url ? sanitizeBrowserUrl(payload.url) : null;
+        if (payload.url && !url) throw new Error('Only http(s) web addresses can be opened');
+        const record = registry.mint(owner, gridWindowGeneration(owner), url);
+        if (!record) throw new Error('Too many browser panels are open');
+        return {
+            surfaceId: record.surfaceId,
+            partition: surfacePartitionAttribute(record.token),
+            url
+        };
+    });
+
+    ipcMain.handle('grid:browser-surface-command', (event, payload = {}) => {
+        const record = resolve(event, payload.surfaceId);
+        const guest = record.guest;
+        if (!guest || guest.isDestroyed()) return { attached: false };
+        switch (payload.action) {
+            case 'navigate': {
+                const url = sanitizeGuestUrl(payload.url);
+                if (!url) {
+                    record.lastError = 'That address cannot be opened in a browser panel';
+                    break;
+                }
+                record.lastError = null;
+                record.currentUrl = url;
+                guest.loadURL(url).catch(() => { /* did-fail-load reports it */ });
+                break;
+            }
+            case 'back': if (guest.canGoBack()) guest.goBack(); break;
+            case 'forward': if (guest.canGoForward()) guest.goForward(); break;
+            case 'reload': record.lastError = null; guest.reload(); break;
+            case 'stop': guest.stop(); break;
+            case 'set-visible': guest.setAudioMuted(payload.visible === false); break;
+            default: break;
+        }
+        pushState(record);
+        return { attached: true };
+    });
+
+    ipcMain.handle('grid:browser-surface-destroy', (event, payload = {}) => {
+        const record = resolve(event, payload.surfaceId);
+        registry.release(record.surfaceId);
+        const guest = record.guest;
+        if (guest && !guest.isDestroyed()) guest.close();
+        return { destroyed: true };
+    });
+
+    // Verification hook for the hot-reload matrix: no ids, just a count.
+    ipcMain.handle('grid:browser-surface-count', (event) => {
+        const owner = authorizedGridWindow(event);
+        if (!owner) throw new Error('Browser panel request is not authorized');
+        return { count: registry.countForOwner(owner), total: registry.size };
+    });
+}
+
+export function releaseBrowserPanelsForWindow(win) {
+    if (!registry) return;
+    for (const record of registry.releaseOwner(win)) {
+        if (record.guest && !record.guest.isDestroyed()) record.guest.close();
+    }
+}
+
+export function releaseBrowserPanelGeneration(win, generation) {
+    if (!registry) return;
+    for (const record of registry.releaseGeneration(win, generation)) {
+        if (record.guest && !record.guest.isDestroyed()) record.guest.close();
+    }
+}
