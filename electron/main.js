@@ -1,9 +1,17 @@
-import { app, BrowserWindow, dialog, ipcMain } from 'electron';
+import crypto from 'crypto';
+import { app, BrowserWindow, dialog, ipcMain, session } from 'electron';
 import path from 'path';
 import { fileURLToPath } from 'url';
 
 import { startServer } from '../server/server.js';
-import { setupExternalBrowserWindows } from './browser-windows.js';
+import {
+    registerBrowserPanelIpc,
+    releaseBrowserPanelGeneration,
+    releaseBrowserPanelsForWindow,
+    setupBrowserPanels
+} from './browser-panels.js';
+import { createBrowsedSessionHardener } from './browser-session.js';
+import { openExternalBrowser, setupExternalBrowserWindows } from './browser-windows.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -27,6 +35,12 @@ const gridWindowOrigins = new Map();
 const missingFileJobsByWindow = new Map();
 const gridWindowGenerations = new Map();
 
+// One hardener for the whole app, so its per-partition memo is shared by every
+// browsed-content surface.
+const hardenBrowsedSession = createBrowsedSessionHardener({
+    fromPartition: (partition) => session.fromPartition(partition)
+});
+
 const authorizedGridWindow = (event) => {
     try {
         const win = BrowserWindow.fromWebContents(event.sender);
@@ -34,9 +48,51 @@ const authorizedGridWindow = (event) => {
         const trustedOrigin = senderUrl.protocol === 'http:' && senderUrl.hostname === 'localhost' &&
             senderUrl.origin === gridWindowOrigins.get(win);
         const isMainFrame = event.senderFrame && event.senderFrame === event.sender.mainFrame;
-        return win && gridWindows.has(win) && isMainFrame && trustedOrigin ? win : null;
+        // `BrowserWindow.fromWebContents` walks an embedded guest (a <webview>)
+        // up to its embedder, so a guest navigated to Grid's own origin would
+        // otherwise satisfy every other clause here. Requiring the sender to be
+        // the window's own top-level webContents makes that class structurally
+        // unreachable rather than merely unreachable because guests currently
+        // ship without a preload.
+        const isWindowContents = !!win && event.sender === win.webContents;
+        return win && isWindowContents && gridWindows.has(win) && isMainFrame && trustedOrigin
+            ? win
+            : null;
     } catch {
         return null;
+    }
+};
+
+// Resolve an embedder's webContents back to the Grid window that owns it, or
+// null. Deliberately the window's own top-level contents only — a webview
+// guest walks up to its embedder, and must never be mistaken for it.
+const gridWindowForContents = (contents) => {
+    try {
+        const win = BrowserWindow.fromWebContents(contents);
+        return win && gridWindows.has(win) && win.webContents === contents ? win : null;
+    } catch {
+        return null;
+    }
+};
+
+const gridWindowGeneration = (win) => gridWindowGenerations.get(win) ?? -1;
+
+// Downloads from a browsed page. Nothing is written without the user choosing
+// a destination in the system save dialog — Electron shows it whenever a
+// download is neither prevented nor given an explicit save path — so a page
+// cannot drop a file anywhere on its own. The dialog is pointed at the OS
+// Downloads folder so the default destination is never Grid's data directory,
+// where an arbitrary write could corrupt spaces, blobs, or profile vaults.
+const onBrowsedDownload = (_event, item) => {
+    try {
+        const name = item.getFilename() || 'download';
+        item.setSaveDialogOptions({
+            title: 'Save file from a browser panel',
+            defaultPath: path.join(app.getPath('downloads'), name)
+        });
+    } catch {
+        // Older Electron, or a download already resolved. The native dialog
+        // still runs; only its default location is lost.
     }
 };
 
@@ -151,8 +207,23 @@ app.whenReady().then(async () => {
         resolveShellUrl: () => isViteRendererDev
             ? 'http://localhost:5173/browser-shell.html'
             : `http://localhost:${serverPort}/browser-shell.html`,
-        authorizedGridWindow
+        authorizedGridWindow,
+        hardenBrowsedSession
     });
+
+    // In-Grid browser panels. The attach gate must exist before any Grid
+    // window does, or a guest could attach before there is anything to veto it.
+    const panels = setupBrowserPanels({
+        gridWindowForContents,
+        hardenBrowsedSession,
+        openExternalBrowser,
+        onDownload: onBrowsedDownload,
+        // base64url keeps the token inside the alphabet the partition
+        // attribute parser accepts; 24 bytes is well past guessable.
+        createToken: () => crypto.randomBytes(24).toString('base64url')
+    });
+    app.on('web-contents-created', (_event, contents) => panels.attach(contents));
+    registerBrowserPanelIpc({ authorizedGridWindow, gridWindowGeneration });
 
     createWindow();
 
@@ -172,6 +243,12 @@ const createWindow = () => {
             contextIsolation: true,
             sandbox: true,
             preload: path.join(__dirname, 'preload.cjs'),
+            // Browser panels are <webview> guests. Enabled on Grid windows
+            // only — never on the pop-out shell — and every attach is vetoed
+            // in browser-panels.js unless it carries a live, main-minted
+            // surface token, so this does not let renderer code create a
+            // browsing session of its own.
+            webviewTag: true,
             // Keep rAF/timers running while minimized or unfocused so the
             // engine loop, presence, and sync stay live in the background.
             backgroundThrottling: false,
@@ -183,13 +260,20 @@ const createWindow = () => {
     gridWindows.add(win);
     gridWindowGenerations.set(win, 0);
     win.webContents.on('did-start-navigation', (_event, _url, _isInPlace, isMainFrame) => {
-        if (isMainFrame) retireWindowMissingFileSearches(win);
+        if (!isMainFrame) return;
+        retireWindowMissingFileSearches(win);
+        // The reloading renderer can no longer address the surfaces the old
+        // one held, so they would otherwise sit in the registry occupying the
+        // window's cap until the window closed.
+        releaseBrowserPanelGeneration(win, gridWindowGeneration(win));
     });
     win.webContents.on('render-process-gone', () => {
         retireWindowMissingFileSearches(win);
+        releaseBrowserPanelGeneration(win, gridWindowGeneration(win));
     });
     win.once('closed', () => {
         retireWindowMissingFileSearches(win);
+        releaseBrowserPanelsForWindow(win);
         gridWindows.delete(win);
         gridWindowOrigins.delete(win);
         gridWindowGenerations.delete(win);

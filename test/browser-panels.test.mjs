@@ -1,0 +1,473 @@
+// Guards for browsed web content: the guest URL policy, per-partition session
+// hardening, and the backend's renderer-only WebSocket/storage boundaries.
+//
+// Grid renders arbitrary third-party pages in two places (the pop-out browser
+// window today, an in-Grid panel next). Everything here exists because those
+// pages run on the same machine as Grid's own backend and must never be able
+// to reach it.
+
+import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { WebSocket } from 'ws';
+
+import {
+    createSurfaceRegistry,
+    guestWebPreferences,
+    parseSurfaceToken,
+    recordHistory,
+    scrubAttachParams,
+    surfacePartitionAttribute
+} from '../electron/browser-panel-policy.js';
+import { isMaterialPopupDisposition, takePopupToken } from '../electron/browser-popup-policy.js';
+import { createBrowsedSessionHardener } from '../electron/browser-session.js';
+import { isLoopbackHostname, sanitizeBrowserUrl, sanitizeGuestUrl } from '../electron/browser-urls.js';
+import { startServer } from '../server/server.js';
+
+process.env.GRID_DISABLE_P2P = 'true';
+
+test('loopback detection sees through every spelling of the local machine', () => {
+    for (const hostname of [
+        '127.0.0.1', '127.1', '127.255.255.254', '127.000.000.001',
+        '2130706433', '0x7f000001', '0177.0.0.1',   // inet_aton decimal/hex/octal
+        '0.0.0.0', '0',
+        'localhost', 'foo.localhost', 'FOO.LOCALHOST',
+        '[::1]', '[::]', '[0:0:0:0:0:0:0:1]',
+        '[::ffff:7f00:1]', '[::ffff:127.0.0.1]',    // IPv4-mapped
+        '[::127.0.0.1]',                            // IPv4-compatible
+        '[::ffff:0:0]'
+    ]) {
+        assert.equal(isLoopbackHostname(hostname), true, hostname);
+    }
+
+    for (const hostname of [
+        'example.com', '8.8.8.8', '1', 'localhost.evil.com', 'notlocalhost',
+        '[2001:db8::1]', '[fe80::1]', '[::ffff:8.8.8.8]',
+        '', null, undefined, '12345678901234567890'
+    ]) {
+        assert.equal(isLoopbackHostname(hostname), false, String(hostname));
+    }
+});
+
+test('guest navigation refuses the local machine while module-initiated opens keep it', () => {
+    // Guest-initiated: a browsed page must not reach Grid's backend, its
+    // WebSocket router, or Grid's own app.
+    for (const url of [
+        'http://localhost:312/api/storage/list',
+        'http://127.0.0.1:8080',
+        'http://2130706433/',
+        'http://[::1]/',
+        'localhost:5173/page'
+    ]) {
+        assert.equal(sanitizeGuestUrl(url), null, url);
+    }
+
+    assert.equal(sanitizeGuestUrl('example.com'), 'https://example.com/');
+    assert.equal(sanitizeGuestUrl('https://github.com/'), 'https://github.com/');
+    assert.equal(sanitizeGuestUrl('javascript:alert(1)'), null);
+    assert.equal(sanitizeGuestUrl('file:///etc/passwd'), null);
+
+    // The module-initiated policy is deliberately unchanged: `browse window
+    // localhost:5173` is a supported way to open a local dev server, and
+    // test/web-browser.test.mjs asserts that behavior.
+    assert.equal(sanitizeBrowserUrl('localhost:5173/page'), 'https://localhost:5173/page');
+    assert.equal(sanitizeBrowserUrl('http://localhost:312/index.html'), 'http://localhost:312/index.html');
+
+    // A name filter cannot see a rebinding host, and the header in
+    // browser-urls.js says so. This test pins that documented limitation so a
+    // future reader does not mistake the filter for a boundary.
+    assert.equal(
+        sanitizeGuestUrl('http://127.0.0.1.nip.io:312/api/storage/list'),
+        'http://127.0.0.1.nip.io:312/api/storage/list'
+    );
+});
+
+function fakeSession() {
+    const calls = { permissionRequest: 0, permissionCheck: 0, device: 0, displayMedia: 0, before: 0 };
+    const listeners = new Map();
+    return {
+        calls,
+        listeners,
+        setPermissionRequestHandler(fn) { calls.permissionRequest++; this.permission = fn; },
+        setPermissionCheckHandler(fn) { calls.permissionCheck++; this.check = fn; },
+        setDevicePermissionHandler(fn) { calls.device++; this.device = fn; },
+        setDisplayMediaRequestHandler(fn) { calls.displayMedia++; this.display = fn; },
+        on(event, fn) { listeners.set(event, fn); },
+        webRequest: {
+            onBeforeRequest(fn) { calls.before++; this.handler = fn; }
+        }
+    };
+}
+
+test('session hardening is memoized per partition, not globally', () => {
+    const made = new Map();
+    const harden = createBrowsedSessionHardener({
+        fromPartition(partition) {
+            if (!made.has(partition)) made.set(partition, fakeSession());
+            return made.get(partition);
+        }
+    });
+
+    const first = harden('persist:one', { restrictSchemes: true, blockLoopback: true });
+    const second = harden('persist:two', { restrictSchemes: true, blockLoopback: true });
+
+    // The predecessor used a single module-level boolean, which would leave
+    // whichever partition was hardened second with zero handlers.
+    for (const [label, ses] of [['first', first], ['second', second]]) {
+        assert.equal(ses.calls.permissionRequest, 1, label);
+        assert.equal(ses.calls.permissionCheck, 1, label);
+        assert.equal(ses.calls.device, 1, label);
+        assert.equal(ses.calls.displayMedia, 1, label);
+        assert.equal(ses.calls.before, 1, label);
+    }
+
+    // Re-hardening the same partition is a no-op rather than a second install.
+    harden('persist:one', { restrictSchemes: true });
+    assert.equal(first.calls.permissionRequest, 1);
+    assert.equal(first, harden('persist:one'));
+});
+
+test('session policy knobs match what each browsed surface needs', () => {
+    const made = new Map();
+    const harden = createBrowsedSessionHardener({
+        fromPartition(partition) {
+            if (!made.has(partition)) made.set(partition, fakeSession());
+            return made.get(partition);
+        }
+    });
+
+    // The pop-out keeps fullscreen and downloads, and does not filter requests
+    // (its content view runs Chromium's PDF plugin, and browsing a local dev
+    // server through it is supported).
+    const popout = harden('persist:popout', {
+        allowFullscreen: true, blockLoopback: false, denyDownloads: false, restrictSchemes: false
+    });
+    assert.equal(popout.listeners.has('will-download'), false);
+    assert.equal(popout.calls.before, 0);
+    let granted = null;
+    popout.permission(null, 'fullscreen', (value) => { granted = value; });
+    assert.equal(granted, true);
+
+    // The in-Grid panel shares a window with Grid's own chrome, so a page must
+    // not be able to go fullscreen over it.
+    const panel = harden('panel', {
+        allowFullscreen: false, blockLoopback: true, denyDownloads: true, restrictSchemes: true
+    });
+    assert.equal(panel.listeners.has('will-download'), true);
+    panel.permission(null, 'fullscreen', (value) => { granted = value; });
+    assert.equal(granted, false);
+    panel.permission(null, 'pointerLock', (value) => { granted = value; });
+    assert.equal(granted, true);
+    for (const permission of ['geolocation', 'notifications', 'media', 'display-capture', 'midi']) {
+        panel.permission(null, permission, (value) => { granted = value; });
+        assert.equal(granted, false, permission);
+        assert.equal(panel.check(null, permission), false, permission);
+    }
+    assert.equal(panel.device(), false);
+
+    // Devices, screen capture and non-network schemes are all refused.
+    let denied = null;
+    panel.display(null, (result) => { denied = result; });
+    assert.deepEqual(denied, {});
+
+    const filter = panel.webRequest.handler;
+    const decide = (url) => {
+        let out;
+        filter({ url }, (result) => { out = result; });
+        return out;
+    };
+    assert.deepEqual(decide('https://example.com/x'), {});
+    assert.deepEqual(decide('wss://example.com/socket'), {}, 'ordinary sites need WebSockets');
+    assert.deepEqual(decide('ws://localhost:312/'), { cancel: true }, "Grid's own router");
+    assert.deepEqual(decide('http://127.0.0.1:312/api/storage/list'), { cancel: true });
+    assert.deepEqual(decide('file:///etc/passwd'), { cancel: true });
+    assert.deepEqual(decide('not a url'), { cancel: true });
+});
+
+test('the popup brake limits the rate, not just the count', () => {
+    let clock = 0;
+    const now = () => clock;
+    const options = { burst: 3, refillMs: 1500, now };
+    const page = {};
+
+    // A synchronous window.open() loop gets the burst and nothing more.
+    assert.deepEqual(
+        [1, 2, 3, 4, 5].map(() => takePopupToken(page, options)),
+        [true, true, true, false, false]
+    );
+
+    // Slots come back with time, one per interval, and never above the burst.
+    clock += 1500;
+    assert.equal(takePopupToken(page, options), true);
+    assert.equal(takePopupToken(page, options), false);
+    clock += 10_000;
+    assert.deepEqual(
+        [1, 2, 3, 4].map(() => takePopupToken(page, options)),
+        [true, true, true, false],
+        'idle time does not bank unlimited popups'
+    );
+
+    // Each page gets its own bucket.
+    assert.equal(takePopupToken({}, options), true);
+
+    // Only dispositions that mean a visible window are materialized.
+    for (const disposition of [undefined, 'new-window', 'foreground-tab', 'background-tab']) {
+        assert.equal(isMaterialPopupDisposition(disposition), true, String(disposition));
+    }
+    for (const disposition of ['save-to-disk', 'other']) {
+        assert.equal(isMaterialPopupDisposition(disposition), false, disposition);
+    }
+});
+
+function makeRegistry(options = {}) {
+    let counter = 0;
+    let clock = 1000;
+    const registry = createSurfaceRegistry({
+        createToken: () => `tok${String(++counter).padStart(16, '0')}`,
+        now: () => clock,
+        ...options
+    });
+    return { registry, tick: (ms) => { clock += ms; } };
+}
+
+test('a surface token survives every re-attach a placed panel causes', () => {
+    const { registry } = makeRegistry();
+    const owner = { window: 'a' };
+    const surface = registry.mint(owner, 0, 'https://example.com/');
+    assert.ok(surface.surfaceId);
+
+    // Placing and retracting a window re-parents its element, and each
+    // re-parent destroys the guest and re-fires will-attach-webview. One panel
+    // was measured producing nine attach events across three cycles, so the
+    // token must resolve every time or the panel blanks on first placement.
+    for (let attach = 1; attach <= 9; attach++) {
+        assert.equal(registry.resolveAttach(surface.token, owner), surface, `attach ${attach}`);
+    }
+    assert.equal(surface.attachCount, 9);
+
+    // But only for its own window, and never after release.
+    assert.equal(registry.resolveAttach(surface.token, { window: 'b' }), null);
+    assert.equal(registry.resolveAttach('tok0000000000000000', owner), null);
+    registry.release(surface.surfaceId);
+    assert.equal(registry.resolveAttach(surface.token, owner), null);
+});
+
+test('surface authorization checks window, panel and renderer generation', () => {
+    const { registry } = makeRegistry();
+    const owner = { window: 'a' };
+    const other = { window: 'b' };
+    const mine = registry.mint(owner, 3);
+
+    assert.equal(registry.authorize(mine.surfaceId, owner, 3), mine);
+    assert.equal(registry.authorize(mine.surfaceId, other, 3), null, 'foreign window');
+    assert.equal(registry.authorize(mine.surfaceId, owner, 4), null, 'stale generation');
+    assert.equal(registry.authorize('s1', owner, 3), null, 'unknown surface');
+
+    // Every surface in a window shares an owner and a generation, so the id is
+    // the only thing separating one panel from another to a caller that
+    // already passed the window check. It must not be guessable, and it must
+    // not be the partition token — a module holding its own id could otherwise
+    // build partition="grid-surface-<id>" and attach a guest of its own to the
+    // signed-in panel session.
+    assert.notEqual(mine.surfaceId, mine.token);
+    assert.match(mine.surfaceId, /^tok0*\d+$/, 'minted from the token generator, not a counter');
+    assert.equal(registry.resolveAttach(mine.surfaceId, owner), null,
+        'a surface id must never resolve as an attach token');
+
+    // A renderer reload bumps the generation and orphans everything the old
+    // one held; the current generation survives.
+    const fresh = registry.mint(owner, 4);
+    assert.deepEqual(registry.releaseGeneration(owner, 4).map((r) => r.surfaceId), [mine.surfaceId]);
+    assert.equal(registry.authorize(fresh.surfaceId, owner, 4), fresh);
+
+    registry.mint(other, 0);
+    assert.equal(registry.releaseOwner(other).length, 1);
+    assert.equal(registry.size, 1);
+});
+
+test('surface caps are enforced per window and globally', () => {
+    const { registry } = makeRegistry({ maxGlobal: 3, maxPerOwner: 2 });
+    const a = { window: 'a' };
+    const b = { window: 'b' };
+    assert.ok(registry.mint(a, 0));
+    assert.ok(registry.mint(a, 0));
+    assert.equal(registry.mint(a, 0), null, 'per-window cap');
+    assert.ok(registry.mint(b, 0));
+    assert.equal(registry.mint(b, 0), null, 'global cap');
+    assert.equal(registry.size, 3);
+});
+
+test('a detached surface is reaped only after it fails to come back', () => {
+    const { registry, tick } = makeRegistry({ graceMs: 15_000 });
+    const owner = { window: 'a' };
+    const surface = registry.mint(owner, 0);
+
+    // A place/retract detach lasts milliseconds, not seconds.
+    registry.markDetached(surface);
+    tick(200);
+    assert.deepEqual(registry.sweepExpired(), []);
+    assert.equal(registry.resolveAttach(surface.token, owner), surface, 're-attached in time');
+    assert.equal(surface.detachedAt, null);
+
+    tick(60_000);
+    assert.deepEqual(registry.sweepExpired(), [], 'an attached surface never expires');
+
+    registry.markDetached(surface);
+    tick(15_001);
+    assert.deepEqual(registry.sweepExpired().map((r) => r.surfaceId), [surface.surfaceId]);
+    assert.equal(registry.size, 0);
+});
+
+test('panel history is kept by Grid, because the guest loses its own on placement', () => {
+    const { registry } = makeRegistry();
+    const record = registry.mint({ window: 'a' }, 0, 'https://start.example/');
+    assert.deepEqual(record.history, ['https://start.example/']);
+    assert.equal(record.historyIndex, 0);
+
+    recordHistory(record, 'https://second.example/');
+    recordHistory(record, 'https://third.example/');
+    assert.equal(record.historyIndex, 2);
+
+    // Re-parenting a placed window destroys the guest; its replacement reloads
+    // the URL it was already showing. That is a re-attach, not a new visit.
+    recordHistory(record, 'https://third.example/');
+    assert.equal(record.history.length, 3, 'no duplicate entry for a re-attach');
+
+    // Walking back is Grid driving the guest, so it must not append either.
+    record.replayingHistory = true;
+    record.historyIndex = 1;
+    recordHistory(record, 'https://second.example/');
+    assert.equal(record.history.length, 3);
+    assert.equal(record.historyIndex, 1);
+    assert.equal(record.replayingHistory, false, 'the flag is one-shot');
+
+    // Navigating from the middle truncates what was ahead, as a browser does.
+    recordHistory(record, 'https://branch.example/');
+    assert.deepEqual(record.history, [
+        'https://start.example/', 'https://second.example/', 'https://branch.example/'
+    ]);
+    assert.equal(record.historyIndex, 2);
+
+    // about:blank is the sentinel a guest starts on, never a visit.
+    recordHistory(record, 'about:blank');
+    assert.equal(record.history.length, 3);
+
+    // Bounded, and the index follows the shift.
+    for (let i = 0; i < 60; i++) recordHistory(record, `https://n${i}.example/`);
+    assert.equal(record.history.length, 50);
+    assert.equal(record.historyIndex, 49);
+    assert.equal(record.history.at(-1), 'https://n59.example/');
+});
+
+test('guest preferences and attach params are forced, not merely defaulted', () => {
+    // The renderer writes the token into the `partition` attribute because it
+    // is the only forwarded value that survives navigation and re-parent; main
+    // then rewrites the real session. Verified in Electron 28.
+    const attribute = surfacePartitionAttribute('tok0000000000000001');
+    assert.equal(attribute, 'grid-surface-tok0000000000000001');
+    assert.equal(parseSurfaceToken(attribute), 'tok0000000000000001');
+    for (const hostile of [
+        'persist:grid-external-browser',  // the pop-out's jar
+        'grid-surface-',                  // empty token
+        'grid-surface-../../etc',         // outside the alphabet
+        'grid-surface-short',             // too short to be unguessable
+        'persist:grid-surface-tok0000000000000001',
+        '', null, undefined, 42
+    ]) {
+        assert.equal(parseSurfaceToken(hostile), null, String(hostile));
+    }
+
+    const prefs = guestWebPreferences('persist:grid-panel');
+    assert.equal(prefs.partition, 'persist:grid-panel');
+    assert.equal(prefs.preload, undefined);
+    for (const off of ['nodeIntegration', 'nodeIntegrationInSubFrames', 'allowRunningInsecureContent',
+        'plugins', 'webviewTag']) {
+        assert.equal(prefs[off], false, off);
+    }
+    for (const on of ['sandbox', 'contextIsolation', 'webSecurity', 'javascript']) {
+        assert.equal(prefs[on], true, on);
+    }
+
+    const params = {
+        src: 'https://example.com/', partition: 'grid-surface-x', useragent: 'ok',
+        preload: 'file:///evil.js', nodeintegration: 'on', nodeintegrationinsubframes: 'on',
+        disablewebsecurity: 'on', webpreferences: 'nodeIntegration=1', allowpopups: 'on',
+        enableblinkfeatures: 'x', disableblinkfeatures: 'y', blinkfeatures: 'z', plugins: 'on'
+    };
+    scrubAttachParams(params);
+    assert.deepEqual(Object.keys(params).sort(), ['partition', 'src', 'useragent']);
+});
+
+function openSocket(port, headers) {
+    return new Promise((resolve) => {
+        const ws = new WebSocket(`ws://127.0.0.1:${port}`, { headers });
+        const settle = (outcome) => { try { ws.close(); } catch { /* already gone */ } resolve(outcome); };
+        ws.on('open', () => settle('open'));
+        ws.on('error', () => settle('rejected'));
+        setTimeout(() => settle('timeout'), 4000).unref?.();
+    });
+}
+
+function request(port, headers) {
+    return new Promise((resolve, reject) => {
+        const req = http.request(
+            { host: '127.0.0.1', port, path: '/api/storage/list', headers },
+            (res) => {
+                res.resume();
+                res.on('end', () => resolve({ status: res.statusCode, headers: res.headers }));
+            }
+        );
+        req.on('error', reject);
+        req.end();
+    });
+}
+
+test('the backend accepts renderer sockets only, and refuses a rebound Host', async (t) => {
+    const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'grid-browser-guards-'));
+    const started = await startServer(4400, dataDir, null);
+    t.after(async () => {
+        await new Promise((resolve) => started.wss.close(resolve));
+        await new Promise((resolve) => started.server.close(resolve));
+        await fs.rm(dataDir, { recursive: true, force: true });
+    });
+    const { port } = started;
+
+    // Native local tools (the smoke suite, scripts) send no Origin.
+    assert.equal(await openSocket(port, {}), 'open');
+    // Grid's own renderer, in both the packaged and the Vite dev shape.
+    assert.equal(await openSocket(port, { Origin: `http://localhost:${port}` }), 'open');
+    assert.equal(await openSocket(port, { Origin: 'http://localhost:5173' }), 'open');
+
+    // A page from anywhere else must not upgrade: this socket receives the
+    // room roster and is fanned out to every client and into the LAN mesh.
+    assert.equal(await openSocket(port, { Origin: 'https://evil.example' }), 'rejected');
+    assert.equal(await openSocket(port, { Origin: 'http://192.168.1.50:312' }), 'rejected');
+    assert.equal(await openSocket(port, { Origin: `http://evil.test:${port}` }), 'rejected');
+
+    // Mesh links carry a header no browser can set and keep their own path.
+    assert.equal(
+        await openSocket(port, { 'x-grid-p2p': 'true', Origin: 'https://evil.example' }),
+        'open'
+    );
+
+    // A browser omits Origin on same-origin GETs, so a page on a rebound
+    // hostname reaches the storage guard looking exactly like a local tool.
+    // The Host header is what still carries the attacker's name.
+    assert.equal(
+        (await request(port, { Host: `evil.test:${port}`, 'Sec-Fetch-Site': 'same-origin' })).status,
+        403
+    );
+    assert.equal((await request(port, { Host: `127.0.0.1:${port}` })).status, 200);
+    const renderer = await request(port, {
+        Host: `localhost:${port}`, Origin: `http://localhost:${port}`
+    });
+    assert.equal(renderer.status, 200);
+
+    assert.equal(renderer.headers['x-content-type-options'], 'nosniff');
+    // 'self', not 'none': the PDF plugin fallback frames a blob: URL created by
+    // the Grid document, and a blob: document inherits its creator's CSP.
+    assert.equal(renderer.headers['content-security-policy'], "frame-ancestors 'self'");
+});
