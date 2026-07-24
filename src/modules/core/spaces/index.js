@@ -278,6 +278,7 @@ export default {
         this.api.listLayers = this.api.listLayers.bind(this);
         this.api.getActiveLayer = this.api.getActiveLayer.bind(this);
         this.api.getActiveEntityIds = this.api.getActiveEntityIds.bind(this);
+        this.api.getVisibleEntityIds = this.api.getVisibleEntityIds.bind(this);
         this.api.getLoadedEntityIds = this.api.getLoadedEntityIds.bind(this);
         this.api.getLoadedLayerIds = this.api.getLoadedLayerIds.bind(this);
         this.api.getEntityLayerId = this.api.getEntityLayerId.bind(this);
@@ -289,6 +290,8 @@ export default {
         this.api.discardPendingEntity = this.api.discardPendingEntity.bind(this);
         this.api.switchLayer = this.api.switchLayer.bind(this);
         this.api.setLayerRuntimeLoaded = this.api.setLayerRuntimeLoaded.bind(this);
+        this.api.setLayerOverlay = this.api.setLayerOverlay.bind(this);
+        this.api.reorderLayers = this.api.reorderLayers.bind(this);
         this.api.restoreBackgroundLayers = this.api.restoreBackgroundLayers.bind(this);
         this.api.unloadLayer = this.api.unloadLayer.bind(this);
         this.api.createLayer = this.api.createLayer.bind(this);
@@ -391,6 +394,10 @@ export default {
             return this.manager.getActiveEntityIds();
         },
 
+        getVisibleEntityIds() {
+            return this.manager.getVisibleEntityIds();
+        },
+
         getLoadedEntityIds() {
             return this.manager.getLoadedEntityIds();
         },
@@ -430,6 +437,14 @@ export default {
 
         async setLayerRuntimeLoaded(layerId, loaded) {
             return await this.manager.setLayerRuntimeLoaded(layerId, loaded);
+        },
+
+        async setLayerOverlay(layerId, enabled) {
+            return await this.manager.setLayerOverlay(layerId, enabled);
+        },
+
+        reorderLayers(orderedLayerIds) {
+            return this.manager.reorderLayers(orderedLayerIds);
         },
 
         async restoreBackgroundLayers(options = {}) {
