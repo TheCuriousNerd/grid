@@ -24,6 +24,10 @@ import {
     getGoToPose,
     normalizeFileViewerTarget
 } from '../src/modules/core/ui/WorldInteractions.js';
+import {
+    isMarkdownFile,
+    renderMarkdown
+} from '../src/modules/core/ui/MarkdownRenderer.js';
 import CoreUI from '../src/modules/core/ui/index.js';
 import { intersectEntityPickupTarget } from '../src/modules/core/scene/index.js';
 import { PresenceManager } from '../src/modules/core/presence/PresenceManager.js';
@@ -4839,8 +4843,24 @@ test('local storage files open through serializable managed viewer targets', (t)
     assert.equal('sourcePath' in harness.windowManager.created.params.localFile, false);
 });
 
-test('hashless generated module docs open from their in-memory file bytes', async (t) => {
-    const source = '# ext.generated\n\nReadable module documentation.';
+test('Markdown rendering recognizes extensions and blocks active embedded content', () => {
+    assert.equal(isMarkdownFile({ name: 'README.md', mimeType: 'text/plain' }), true);
+    assert.equal(isMarkdownFile({ name: 'guide.bin', mimeType: 'text/markdown; charset=utf-8' }), true);
+    assert.equal(isMarkdownFile({ name: 'notes.txt', mimeType: 'text/plain' }), false);
+
+    const html = renderMarkdown(
+        '# Heading\n\n**Strong** and [safe](https://example.com).' +
+        '\n\n<script>alert("no")</script>\n\n[bad](javascript:alert(1))'
+    );
+    assert.match(html, /<h1>Heading<\/h1>/);
+    assert.match(html, /<strong>Strong<\/strong>/);
+    assert.match(html, /href="https:\/\/example\.com\/"/);
+    assert.doesNotMatch(html, /<script>/);
+    assert.doesNotMatch(html, /javascript:/);
+});
+
+test('hashless generated module docs render Markdown from their in-memory file bytes', async (t) => {
+    const source = '# ext.generated\n\nReadable **module** documentation.';
     const blob = new Blob([source], { type: 'text/markdown' });
     const file = {
         id: 'module-info-file',
@@ -4879,7 +4899,10 @@ test('hashless generated module docs open from their in-memory file bytes', asyn
     harness.document.body.appendChild(options.content);
     await new Promise((resolve) => setTimeout(resolve, 0));
 
-    assert.equal(options.content.querySelector('pre')?.textContent, source);
+    const rendered = options.content.querySelector('.file-markdown-viewer');
+    assert.ok(rendered);
+    assert.match(rendered.innerHTML, /<h1>ext\.generated<\/h1>/);
+    assert.match(rendered.innerHTML, /Readable <strong>module<\/strong> documentation\./);
 });
 
 test('a vanished hashless module doc fails locally without requesting a peer transfer', async (t) => {

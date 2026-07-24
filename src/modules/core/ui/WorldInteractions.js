@@ -21,6 +21,7 @@ import {
 } from './SelectionAppearance.js';
 import { keyboardEventTargetsInteractiveUI } from '../input/InputController.js';
 import { createModelGLTFLoader } from '../assets/ModelAssetLoader.js';
+import { isMarkdownFile, renderMarkdown } from './MarkdownRenderer.js';
 import {
     attachmentPropertiesForWorldMatrix,
     getParentAttachmentComponent,
@@ -4861,9 +4862,9 @@ export class WorldInteractions {
                 content.replaceChildren();
                 // Text-ish: show up to 256 KB so a giant log can't lock the UI.
                 const CAP = 256 * 1024;
-                const pre = document.createElement('pre');
+                let source;
                 if (localBlob) {
-                    pre.textContent = await localBlob.slice(0, CAP).text();
+                    source = await localBlob.slice(0, CAP).text();
                 } else if (directUrl) {
                     const response = await fetch(directUrl, {
                         headers: { Range: `bytes=0-${CAP - 1}` }
@@ -4873,14 +4874,71 @@ export class WorldInteractions {
                         await response.body?.cancel?.();
                         throw new Error('server did not honor the bounded preview range');
                     }
-                    pre.textContent = await response.text();
+                    source = await response.text();
                 } else {
                     throw new Error('local file URL is unavailable');
                 }
-                pre.style.cssText =
-                    'flex:1;min-height:0;margin:0;overflow:auto;white-space:pre-wrap;word-break:break-word;' +
-                    'font:12px/1.5 Monaco,monospace;color:#ddd;';
-                content.appendChild(pre);
+
+                if (isMarkdownFile(currentData)) {
+                    const style = document.createElement('style');
+                    style.textContent = `
+                        .file-markdown-viewer {
+                            flex: 1; min-height: 0; overflow: auto; padding: 22px 26px;
+                            color: #ddd; font: 14px/1.65 system-ui, sans-serif;
+                            overflow-wrap: anywhere;
+                        }
+                        .file-markdown-viewer > :first-child { margin-top: 0; }
+                        .file-markdown-viewer > :last-child { margin-bottom: 0; }
+                        .file-markdown-viewer h1, .file-markdown-viewer h2,
+                        .file-markdown-viewer h3, .file-markdown-viewer h4,
+                        .file-markdown-viewer h5, .file-markdown-viewer h6 {
+                            color: #f4f4f7; line-height: 1.25; margin: 1.4em 0 0.55em;
+                        }
+                        .file-markdown-viewer h1 { font-size: 1.8em; border-bottom: 1px solid #3a3b46; padding-bottom: 0.3em; }
+                        .file-markdown-viewer h2 { font-size: 1.45em; border-bottom: 1px solid #30313a; padding-bottom: 0.25em; }
+                        .file-markdown-viewer h3 { font-size: 1.2em; }
+                        .file-markdown-viewer p, .file-markdown-viewer ul,
+                        .file-markdown-viewer ol, .file-markdown-viewer blockquote,
+                        .file-markdown-viewer pre, .file-markdown-viewer table {
+                            margin: 0 0 1em;
+                        }
+                        .file-markdown-viewer ul, .file-markdown-viewer ol { padding-left: 1.7em; }
+                        .file-markdown-viewer li + li { margin-top: 0.25em; }
+                        .file-markdown-viewer a { color: #75b7ff; }
+                        .file-markdown-viewer blockquote {
+                            border-left: 3px solid #666b78; color: #b9bbc4;
+                            padding: 0.15em 0 0.15em 1em;
+                        }
+                        .file-markdown-viewer code {
+                            background: #20212a; border-radius: 4px; padding: 0.15em 0.35em;
+                            font: 0.9em/1.5 Monaco, Consolas, monospace;
+                        }
+                        .file-markdown-viewer pre {
+                            background: #171820; border: 1px solid #333540; border-radius: 6px;
+                            overflow: auto; padding: 12px 14px;
+                        }
+                        .file-markdown-viewer pre code { background: none; padding: 0; }
+                        .file-markdown-viewer table { border-collapse: collapse; width: 100%; }
+                        .file-markdown-viewer th, .file-markdown-viewer td {
+                            border: 1px solid #3b3d48; padding: 6px 9px; text-align: left;
+                        }
+                        .file-markdown-viewer th { background: #242630; }
+                        .file-markdown-viewer img { display: block; max-width: 100%; height: auto; border-radius: 4px; }
+                        .file-markdown-viewer hr { border: 0; border-top: 1px solid #3a3b46; margin: 1.5em 0; }
+                        .file-markdown-image-alt { color: #999; font-style: italic; }
+                    `;
+                    const rendered = document.createElement('article');
+                    rendered.className = 'file-markdown-viewer';
+                    rendered.innerHTML = renderMarkdown(source);
+                    content.append(style, rendered);
+                } else {
+                    const pre = document.createElement('pre');
+                    pre.textContent = source;
+                    pre.style.cssText =
+                        'flex:1;min-height:0;margin:0;overflow:auto;white-space:pre-wrap;word-break:break-word;' +
+                        'font:12px/1.5 Monaco,monospace;color:#ddd;';
+                    content.appendChild(pre);
+                }
                 if (Number(displaySize) > CAP) {
                     const note = document.createElement('div');
                     note.textContent = `Showing first 256 KB of ${this._formatSize(displaySize)} — use Open External for the full file`;
