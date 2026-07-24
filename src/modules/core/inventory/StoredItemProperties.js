@@ -10,8 +10,16 @@ import {
     ObjectMutationMode,
     normalizeObjectMutationAccess
 } from '../permissions/PermissionManager.js';
-import { is3DModelType, resolveMimeType } from '../files/FileTypeSupport.js';
 import { createFileDataView } from '../ui/FileDataView.js';
+import {
+    attachFilePreview,
+    describeFileKind,
+    describeFileStorageState,
+    fileKindIcon,
+    formatFileSize,
+    formatTimestamp,
+    makeCopyable
+} from './FileInfoFormat.js';
 import { normalizeSpawnDefaults } from './SpawnDefaults.js';
 
 const AXES = ['x', 'y', 'z'];
@@ -662,29 +670,15 @@ export class StoredItemProperties {
         preview.appendChild(icon);
         pane.appendChild(preview);
 
+        if (descriptor.type !== 'core:file') return;
         const data = descriptor.data || {};
-        const mimeType = resolveMimeType(data.mimeType, data.name);
-        if (descriptor.type !== 'core:file' || !mimeType.startsWith('image/') || !data.hash) {
-            return;
-        }
-        const files = () => this.grid.modules.get('core.files')?.api;
-        Promise.resolve(files()?.getAuthoritativeFileSize?.(descriptor.id, data))
-            .then((size) => {
-                if (Number(size ?? data.size) > 16 * 1024 * 1024) return false;
-                return files()?.hasBlobFor?.(data.hash);
-            })
-            .then((available) => {
-                if (!available || !preview.isConnected) return;
-                const url = files()?.getBlobUrl?.(data.hash);
-                if (!url) return;
-                const image = document.createElement('img');
-                image.src = url;
-                image.alt = '';
-                image.style.cssText =
-                    'max-width:100%;max-height:120px;border-radius:4px;object-fit:contain;';
-                preview.replaceChildren(image);
-            })
-            .catch(() => {});
+        attachFilePreview(this.grid, preview, {
+            id: descriptor.id,
+            hash: data.hash,
+            name: data.name,
+            mimeType: data.mimeType,
+            size: data.size
+        });
     }
 
     _buildDataPane(descriptor) {
@@ -731,17 +725,7 @@ export class StoredItemProperties {
     }
 
     _describeStoredFileState(data) {
-        if (data.broken === true || data.available === false) return 'Unavailable';
-        if (data.storageKind === 'reference') return 'Referenced original';
-        if (['copy', 'memory', 'owned'].includes(data.storageKind)) {
-            return 'Available locally';
-        }
-        return {
-            local: 'Available locally',
-            remote: 'Stored remotely',
-            transferring: 'Transferring…',
-            unavailable: 'Unavailable'
-        }[data.state] || null;
+        return describeFileStorageState(data);
     }
 
     _kindIcon(descriptor) {
@@ -757,17 +741,7 @@ export class StoredItemProperties {
                 'core:torus': '🍩'
             }[descriptor.type] || '🔷';
         }
-        const mimeType = resolveMimeType(descriptor.data?.mimeType, descriptor.data?.name);
-        if (mimeType.startsWith('image/')) return '🖼️';
-        if (mimeType.startsWith('video/')) return '🎬';
-        if (mimeType.startsWith('audio/')) return '🎵';
-        if (mimeType === 'application/pdf') return '📕';
-        if (mimeType.includes('zip') || mimeType.includes('tar') || mimeType.includes('rar')) {
-            return '🗜️';
-        }
-        if (is3DModelType(mimeType, descriptor.data?.name)) return '🧊';
-        if (mimeType.startsWith('text/') || mimeType === 'application/json') return '📝';
-        return '📄';
+        return fileKindIcon(descriptor.data?.mimeType, descriptor.data?.name || '');
     }
 
     _describeKind(descriptor) {
@@ -784,46 +758,15 @@ export class StoredItemProperties {
             return `${typeName.charAt(0).toUpperCase()}${typeName.slice(1)} object`;
         }
         const data = descriptor.data || {};
-        const mimeType = resolveMimeType(data.mimeType, data.name);
-        const name = data.name || descriptor.name || '';
-        const extension = name.includes('.') ? name.split('.').pop().toUpperCase() : '';
-        const extensionLabel = extension && extension.length <= 5 ? `${extension} ` : '';
-        if (is3DModelType(mimeType, name)) {
-            return `3D model${extension ? ` (${extension})` : ''}`;
-        }
-        if (mimeType.startsWith('image/')) return `${extensionLabel}image`;
-        if (mimeType.startsWith('video/')) return `${extensionLabel}video`;
-        if (mimeType.startsWith('audio/')) return `${extensionLabel}audio`;
-        if (mimeType === 'application/pdf') return 'PDF document';
-        if (mimeType.includes('zip') || mimeType.includes('tar') || mimeType.includes('rar')) {
-            return `${extensionLabel}archive`;
-        }
-        if (mimeType.includes('word') || mimeType.includes('document')) return 'Word document';
-        if (mimeType.includes('sheet') || mimeType.includes('excel')) return 'Spreadsheet';
-        if (mimeType.includes('presentation') || mimeType.includes('powerpoint')) {
-            return 'Presentation';
-        }
-        if (mimeType === 'application/json') return 'JSON document';
-        if (mimeType.startsWith('text/')) return `${extensionLabel}text document`;
-        return extensionLabel ? `${extensionLabel}file` : (mimeType || 'File');
+        return describeFileKind(data.mimeType, data.name || descriptor.name || '');
     }
 
     _formatSize(bytes) {
-        if (bytes < 1024) return `${bytes} bytes`;
-        const units = ['KB', 'MB', 'GB', 'TB'];
-        let value = bytes;
-        let unit = -1;
-        do {
-            value /= 1024;
-            unit++;
-        } while (value >= 1024 && unit < units.length - 1);
-        const rounded = value >= 100 ? Math.round(value) : +value.toFixed(1);
-        return `${rounded} ${units[unit]} (${bytes.toLocaleString()} bytes)`;
+        return formatFileSize(bytes);
     }
 
     _formatDate(value) {
-        const date = new Date(Number(value));
-        return Number.isNaN(date.getTime()) ? null : date.toLocaleString();
+        return formatTimestamp(value);
     }
 
     _describeOwner(owner) {
@@ -838,15 +781,7 @@ export class StoredItemProperties {
     }
 
     _makeCopyable(element, read) {
-        element.title = 'Click to copy';
-        element.style.cursor = 'pointer';
-        element.addEventListener('click', () => {
-            globalThis.navigator?.clipboard?.writeText?.(String(read())).then?.(
-                () => this.grid.modules.get('core.ui')?.api?.showNotification?.(
-                    'Copied to clipboard', 1500),
-                () => {}
-            );
-        });
+        makeCopyable(this.grid, element, read);
     }
 
     _buildAccessPane(descriptor) {
