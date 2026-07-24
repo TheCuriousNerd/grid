@@ -680,7 +680,9 @@ test('dropped folders import under inventory/ and cannot escape it', async () =>
             });
             assert.equal(Buffer.from(read.data, 'base64').toString('utf8'), '# todo\n');
 
-            // A symlink planted in the workspace must not redirect an import.
+            // A symlink planted in the workspace must not redirect an import,
+            // and a path descending through one must not create anything
+            // behind it on the way to being refused.
             await fs.symlink(dataDir, path.join(workspace, 'inventory', 'sneaky'));
             await assert.rejects(
                 () => requestOn(socket, 'workspace/import', {
@@ -688,6 +690,27 @@ test('dropped folders import under inventory/ and cannot escape it', async () =>
                 }),
                 /outside the workspace/
             );
+            await assert.rejects(
+                () => requestOn(socket, 'workspace/import', {
+                    name: 'todo.md', directory: ['sneaky', 'child'], data
+                }),
+                /outside the workspace/
+            );
+            assert.ok(!syncFs.existsSync(path.join(dataDir, 'child')),
+                'a refused import creates no directory behind the link');
+            assert.ok(!syncFs.existsSync(path.join(dataDir, 'todo.md')));
+
+            // The inventory root is walked the same way as the dropped folders.
+            await fs.rename(
+                path.join(workspace, 'inventory'),
+                path.join(workspace, 'inventory-moved')
+            );
+            await fs.symlink(dataDir, path.join(workspace, 'inventory'));
+            await assert.rejects(
+                () => requestOn(socket, 'workspace/import', { name: 'todo.md', data }),
+                /outside the workspace/
+            );
+            assert.ok(!syncFs.existsSync(path.join(dataDir, 'todo.md')));
         } finally {
             await host.close();
         }

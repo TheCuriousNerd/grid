@@ -1679,6 +1679,39 @@ export class IdeHost {
         }
     }
 
+    // Walk `inventory/` and each dropped folder segment one level at a time,
+    // creating what is missing. A recursive mkdir would resolve the components
+    // that already exist, so a symlink planted anywhere along the path — the
+    // IDE's own terminal can create one — would have it build, and then write
+    // into, a directory outside the sandbox before any realpath check could
+    // refuse the import. A missing level is created with a non-recursive
+    // mkdir, which fails outright if the name has meanwhile appeared as a
+    // symlink, and every level that already exists must be a real directory.
+    _openImportDirectory(workspace, segments) {
+        let current = workspace;
+        for (const segment of ['inventory', ...segments]) {
+            current = path.join(current, segment);
+            try {
+                fs.mkdirSync(current, { mode: 0o700 });
+            } catch (error) {
+                if (error?.code !== 'EEXIST') throw error;
+            }
+            const stat = fs.lstatSync(current);
+            if (stat.isSymbolicLink() || !stat.isDirectory()) {
+                throw new Error('The import folder resolves outside the workspace');
+            }
+        }
+        // Confirms the whole walk in one step, including a workspace root that
+        // is itself reached through a link.
+        const resolvedRoot = fs.realpathSync(path.join(workspace, 'inventory'));
+        const resolvedTarget = fs.realpathSync(current);
+        if (resolvedTarget !== resolvedRoot &&
+            !resolvedTarget.startsWith(resolvedRoot + path.sep)) {
+            throw new Error('The import folder resolves outside the workspace');
+        }
+        return current;
+    }
+
     _importWorkspaceFile(session, payload) {
         const workspace = this._ensureWorkspace(session);
         const encoded = typeof payload.data === 'string' ? payload.data : null;
@@ -1696,21 +1729,8 @@ export class IdeHost {
                 `Files over ${Math.floor(MAX_TRANSFER_BYTES / (1024 * 1024))} MB cannot be imported`
             );
         }
-        const inventoryDir = path.join(workspace, 'inventory');
-        fs.mkdirSync(inventoryDir, { recursive: true, mode: 0o700 });
         const segments = safeImportDirectory(payload.directory);
-        const targetDir = path.join(inventoryDir, ...segments);
-        if (segments.length) {
-            fs.mkdirSync(targetDir, { recursive: true, mode: 0o700 });
-            // Sanitized segments cannot traverse, but a symlink planted inside
-            // the workspace could still redirect the write; resolve and refuse.
-            const resolvedRoot = fs.realpathSync(inventoryDir);
-            const resolvedTarget = fs.realpathSync(targetDir);
-            if (resolvedTarget !== resolvedRoot &&
-                !resolvedTarget.startsWith(resolvedRoot + path.sep)) {
-                throw new Error('The import folder resolves outside the workspace');
-            }
-        }
+        const targetDir = this._openImportDirectory(workspace, segments);
         const relativeDir = segments.length ? `${segments.join('/')}/` : '';
         const safeName = safeImportFileName(payload.name);
         const extension = path.extname(safeName);
@@ -1731,6 +1751,15 @@ export class IdeHost {
                 throw error;
             }
             try {
+                // The directory walk validated every level, but nothing pins
+                // them between that walk and this open. Confirm the file that
+                // was actually created is inside the workspace before any bytes
+                // reach it, and take it back out if it is not.
+                const written = fs.realpathSync(target);
+                if (!written.startsWith(fs.realpathSync(workspace) + path.sep)) {
+                    fs.unlinkSync(target);
+                    throw new Error('The import folder resolves outside the workspace');
+                }
                 let offset = 0;
                 while (offset < bytes.length) {
                     offset += fs.writeSync(descriptor, bytes, offset, bytes.length - offset, offset);
