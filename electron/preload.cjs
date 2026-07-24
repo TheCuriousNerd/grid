@@ -336,6 +336,19 @@ contextBridge.exposeInMainWorld('gridDesktop', Object.freeze({
             const view = document.createElement('webview');
             view.setAttribute('partition', surface.partition);
             view.setAttribute('src', surface.url || 'about:blank');
+            // Without this a <webview> drops window.open and target=_blank on
+            // the floor and never consults setWindowOpenHandler, so links that
+            // open a new tab silently do nothing. It has to be the element
+            // attribute — mutating params.allowpopups in will-attach-webview
+            // was verified not to take effect.
+            //
+            // Permission to ask is not permission to open: the main process
+            // denies every request and decides for itself whether to route it
+            // to a pop-out window, subject to a rate limit. Setting it here,
+            // in first-party preload code, is also why the renderer cannot
+            // choose it for a guest of its own — and such a guest is refused
+            // at attach anyway.
+            view.setAttribute('allowpopups', '');
             // Only these two. Setting `display` desyncs guest sizing from the
             // element box and it never recovers across a forced relayout.
             view.style.width = '100%';

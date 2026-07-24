@@ -22,6 +22,7 @@ import {
     scrubAttachParams,
     surfacePartitionAttribute
 } from '../electron/browser-panel-policy.js';
+import { isMaterialPopupDisposition, takePopupToken } from '../electron/browser-popup-policy.js';
 import { createBrowsedSessionHardener } from '../electron/browser-session.js';
 import { isLoopbackHostname, sanitizeBrowserUrl, sanitizeGuestUrl } from '../electron/browser-urls.js';
 import { startServer } from '../server/server.js';
@@ -184,6 +185,41 @@ test('session policy knobs match what each browsed surface needs', () => {
     assert.deepEqual(decide('http://127.0.0.1:312/api/storage/list'), { cancel: true });
     assert.deepEqual(decide('file:///etc/passwd'), { cancel: true });
     assert.deepEqual(decide('not a url'), { cancel: true });
+});
+
+test('the popup brake limits the rate, not just the count', () => {
+    let clock = 0;
+    const now = () => clock;
+    const options = { burst: 3, refillMs: 1500, now };
+    const page = {};
+
+    // A synchronous window.open() loop gets the burst and nothing more.
+    assert.deepEqual(
+        [1, 2, 3, 4, 5].map(() => takePopupToken(page, options)),
+        [true, true, true, false, false]
+    );
+
+    // Slots come back with time, one per interval, and never above the burst.
+    clock += 1500;
+    assert.equal(takePopupToken(page, options), true);
+    assert.equal(takePopupToken(page, options), false);
+    clock += 10_000;
+    assert.deepEqual(
+        [1, 2, 3, 4].map(() => takePopupToken(page, options)),
+        [true, true, true, false],
+        'idle time does not bank unlimited popups'
+    );
+
+    // Each page gets its own bucket.
+    assert.equal(takePopupToken({}, options), true);
+
+    // Only dispositions that mean a visible window are materialized.
+    for (const disposition of [undefined, 'new-window', 'foreground-tab', 'background-tab']) {
+        assert.equal(isMaterialPopupDisposition(disposition), true, String(disposition));
+    }
+    for (const disposition of ['save-to-disk', 'other']) {
+        assert.equal(isMaterialPopupDisposition(disposition), false, disposition);
+    }
 });
 
 function makeRegistry(options = {}) {
