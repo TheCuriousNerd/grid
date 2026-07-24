@@ -104,8 +104,11 @@ export function buildBrowserPanelContent(params = {}, doc = globalThis.document)
     container.appendChild(bar);
     container.appendChild(frameHost);
 
-    const startUrl = normalizeWebUrl(params.url) || DEFAULT_START_URL;
-    navigate(startUrl);
+    // No (valid) start URL leaves the panel on its empty address bar. Search
+    // engines and most big sites refuse cross-origin framing, so there is no
+    // remote start page that could reliably render here.
+    const startUrl = normalizeWebUrl(params.url);
+    if (startUrl) navigate(startUrl);
     return container;
 }
 
@@ -144,8 +147,9 @@ export default {
                 <code>example.com</code> is opened over https.</p>
                 <p>The page opens inside Grid: a managed 2D window with a
                 sandboxed frame that can be placed into the 3D world like any
-                other Grid window. Some sites refuse to be embedded in frames
-                and will stay blank there.</p>
+                other Grid window. Running <code>browse</code> with no address
+                opens the panel on its empty address bar. Some sites refuse to
+                be embedded in frames and will stay blank there.</p>
                 <p>In the desktop app, <code>browse window &lt;url&gt;</code>
                 instead spawns a real browser window with back/forward/reload
                 controls and an isolated cookie session, separate from Grid
@@ -164,21 +168,25 @@ export default {
                 rest.shift();
             }
             const requested = rest.join(' ').trim();
-            const url = requested ? normalizeWebUrl(requested) : DEFAULT_START_URL;
-            if (!url) {
+            if (requested && !normalizeWebUrl(requested)) {
                 consoleApi.log(`Not a web address: ${requested}`, '#f66');
                 return;
             }
             try {
-                const opened = await this.api.open(url, { mode });
+                const opened = await this.api.open(requested || null, { mode });
                 consoleApi.log(
                     opened.desktop
                         ? `Opened browser window for ${opened.url}`
-                        : `Opened browser panel for ${opened.url}`,
+                        : opened.url
+                            ? `Opened browser panel for ${opened.url}`
+                            : 'Opened an empty browser panel',
                     '#0f8'
                 );
             } catch (error) {
-                consoleApi.log(`Could not open ${url}: ${error?.message || error}`, '#f66');
+                consoleApi.log(
+                    `Could not open ${requested || 'a browser window'}: ${error?.message || error}`,
+                    '#f66'
+                );
             }
         }, 'browse [window] <url> — open a page in a 2D Grid window, or a desktop browser window', { owner: grid.moduleId });
 
@@ -191,12 +199,16 @@ export default {
         const self = this;
         this.api = {
             async open(rawUrl, { mode = 'auto' } = {}) {
-                const url = normalizeWebUrl(rawUrl);
-                if (!url) throw new Error('Only http(s) web addresses can be opened');
+                // No URL is allowed: a panel opens on its empty address bar,
+                // a desktop window on the default start page.
+                const requested = typeof rawUrl === 'string' && rawUrl.trim() !== '';
+                const url = requested ? normalizeWebUrl(rawUrl) : null;
+                if (requested && !url) throw new Error('Only http(s) web addresses can be opened');
                 const openDesktopWindow = async () => {
-                    const opened = await globalThis.gridDesktop.openBrowserWindow(url);
+                    const target = url || DEFAULT_START_URL;
+                    const opened = await globalThis.gridDesktop.openBrowserWindow(target);
                     if (opened?.id != null) self.desktopWindowIds.add(opened.id);
-                    return { desktop: true, url: opened?.url || url, id: opened?.id };
+                    return { desktop: true, url: opened?.url || target, id: opened?.id };
                 };
                 if (mode === 'window') {
                     if (!hasDesktopBrowserBridge()) {
@@ -209,11 +221,12 @@ export default {
                     if (mode === 'auto' && hasDesktopBrowserBridge()) return openDesktopWindow();
                     throw new Error('Grid windows are unavailable (core.ui is not ready)');
                 }
+                const params = url ? { url } : {};
                 uiApi.createWindow({
                     kind: WEB_BROWSER_WINDOW_KIND,
-                    params: { url },
+                    params,
                     title: 'Web Browser',
-                    content: buildBrowserPanelContent({ url }),
+                    content: buildBrowserPanelContent(params),
                     width: 720,
                     height: 540,
                     resizable: true
