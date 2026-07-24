@@ -431,7 +431,8 @@ export class SpaceManager {
     }
 
     _isLayerVisible(layerId) {
-        return layerId === this.activeLayer || this.overlayLayers.has(layerId);
+        return layerId === this.activeLayer
+            || (this.context.type === 'personal' && this.overlayLayers.has(layerId));
     }
 
     _getLayerPriority(layerId) {
@@ -679,6 +680,7 @@ export class SpaceManager {
     getVisibleEntityIds() {
         const visible = this.getActiveEntityIds();
         for (const layerId of this.overlayLayers) {
+            if (!this._isLayerVisible(layerId)) continue;
             for (const id of this.layerEntities.get(layerId) || []) visible.add(id);
         }
         for (const [id, pending] of this.pendingLocalEntities) {
@@ -967,7 +969,8 @@ export class SpaceManager {
 
     _pendingContextIsVisible(pending) {
         if (this._pendingContextIsActive(pending)) return true;
-        return pending?.context?.type === 'personal'
+        return this.context.type === 'personal'
+            && pending?.context?.type === 'personal'
             && pending.layerId >= 0
             && this.overlayLayers.has(pending.layerId);
     }
@@ -2085,6 +2088,7 @@ export class SpaceManager {
             owner: null,
             targetLayer: PLAZA_LAYER
         };
+        this._refreshAllLayerVisibility();
         this._refreshPendingEntityVisibility();
 
         this.grid.modules.emit('context:changed', this.context);
@@ -2286,6 +2290,7 @@ export class SpaceManager {
                     owner: publicKey,
                     targetLayer: layerId
                 };
+                this._refreshAllLayerVisibility();
                 // The owner's signed response is the authority for visibility-
                 // based access (public/friends) that has no durable grant.
                 const accessLevel = Number.isInteger(response.accessLevel)
@@ -2374,6 +2379,7 @@ export class SpaceManager {
             owner: currentUser?.publicKey || null,
             targetLayer: layerId
         };
+        this._refreshAllLayerVisibility();
         this._refreshPendingEntityVisibility();
 
         this.grid.modules.emit('context:changed', this.context);
