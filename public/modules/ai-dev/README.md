@@ -154,7 +154,9 @@ the same no-symlink sandbox walk the review path uses, and are not undoable.
   including a fresh starter `module.js` and the bundled references. It also
   clears unsent attachment copies and any frozen review of a workspace file. A
   planted symbolic link is unlinked in place, never followed. The server
-  refuses to reset while a Codex turn is running, so stop the turn first.
+  refuses to reset while a Codex turn is running or starting, so stop the turn
+  first; the window also holds Reset back while a dropped file is still being
+  read or uploaded, since that copy would land in the rebuilt sandbox.
 
 The injected `grid_ai_dev_restricted` permission profile exposes only that
 directory as a read/write workspace, plus Codex's minimal runtime files, with

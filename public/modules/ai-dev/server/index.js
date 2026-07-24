@@ -1973,20 +1973,25 @@ export class AgentHost {
         };
     }
 
+    // `turnStarting` counts: _startTurn sets it before awaiting the adapter and
+    // only learns activeTurnId when that await returns. Websocket requests are
+    // handled concurrently, so a reset arriving in that window would otherwise
+    // pass this check and delete the cwd out from under a starting Codex turn.
     _hasActiveTurn(session) {
         for (const threadId of session.threads) {
-            if (this.threads.get(threadId)?.activeTurnId) return true;
+            const thread = this.threads.get(threadId);
+            if (thread?.activeTurnId || thread?.turnStarting) return true;
         }
         return false;
     }
 
     _dropAttachmentsUnder(session, predicate) {
-        if (!(session.attachments instanceof Map)) return 0;
-        let dropped = 0;
+        if (!(session.attachments instanceof Map)) return [];
+        const dropped = [];
         for (const [id, attachment] of [...session.attachments]) {
             if (!predicate(attachment)) continue;
             session.attachments.delete(id);
-            dropped += 1;
+            dropped.push(id);
         }
         return dropped;
     }
@@ -2007,8 +2012,14 @@ export class AgentHost {
             throw new Error('Workspace file changed before it could be deleted');
         }
         fs.unlinkSync(resolved);
-        this._dropAttachmentsUnder(session, (attachment) => attachment.path === resolved);
-        return { path: relative, deleted: true };
+        // Report the pending imports that went with the file so the client can
+        // drop their composer chips; a tray that kept one would send an
+        // attachmentId this session no longer has.
+        const droppedAttachmentIds = this._dropAttachmentsUnder(
+            session,
+            (attachment) => attachment.path === resolved
+        );
+        return { path: relative, deleted: true, droppedAttachmentIds };
     }
 
     async _resetWorkspace(session) {

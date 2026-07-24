@@ -2518,6 +2518,7 @@ const aiDev = {
             {
                 label: 'Reset Workspace to Default',
                 icon: '⟲',
+                disabled: this.busy || this._hasPendingFileTransfers(),
                 action: () => void this._resetWorkspace()
             }
         ], { source: 'ai-dev-workspace', path: file.path });
@@ -2737,6 +2738,40 @@ const aiDev = {
         if (this.review?.origin === 'workspace' && this.review.path === path) this.review = null;
     },
 
+    // A dropped file is uploaded into the workspace and held as a pending
+    // attachment until the next turn sends it. Deleting or resetting removes
+    // the server's copy, so a composer chip left behind would only fail at the
+    // next Send with an attachmentId the session no longer has.
+    _dropAttachments(ids) {
+        const dropped = new Set(
+            (Array.isArray(ids) ? ids : []).filter((id) => typeof id === 'string' && id)
+        );
+        if (!dropped.size) return 0;
+        let removed = 0;
+        for (const view of this.views) {
+            const kept = view.attachments.filter(
+                (attachment) => !dropped.has(attachment.attachmentId)
+            );
+            if (kept.length === view.attachments.length) continue;
+            removed += view.attachments.length - kept.length;
+            view.attachments = kept;
+            this._renderView(view);
+        }
+        return removed;
+    },
+
+    // Bytes still on their way into the workspace. _addFiles counts an upload
+    // from the moment it starts sending; fileTasks additionally covers reading
+    // a Grid-side blob before that. An upload that lands after a reset would
+    // write a fresh import into the rebuilt sandbox and re-arm its tray, so
+    // reset waits for both to drain.
+    _hasPendingFileTransfers() {
+        for (const view of this.views) {
+            if (view.uploadingFiles > 0 || (view.fileTasks?.size || 0) > 0) return true;
+        }
+        return false;
+    },
+
     async _deleteWorkspaceFile(path) {
         const safePath = safeWorkspacePath(path);
         if (!safePath) {
@@ -2753,19 +2788,30 @@ const aiDev = {
             `Permanently delete ${safePath} from the private AI Dev workspace? ` +
             'This cannot be undone.'
         )) return false;
+        let result;
         try {
-            await this._request('workspace/delete', { path: safePath });
+            result = await this._request('workspace/delete', { path: safePath });
         } catch (error) {
             this._notify(`Delete failed: ${error.message}`);
             return false;
         }
         this._forgetWorkspaceFile(safePath);
+        const unattached = this._dropAttachments(result?.droppedAttachmentIds);
         await this._refreshWorkspaceFiles();
-        this._notify(`Deleted ${safePath}`);
+        this._notify(
+            `Deleted ${safePath}` +
+            (unattached ? ' · removed it from the unsent attachments' : '')
+        );
         return true;
     },
 
     async _resetWorkspace() {
+        // Checked before the modal: confirm() blocks this thread, so no upload
+        // can start or finish between this check and the request going out.
+        if (this._hasPendingFileTransfers()) {
+            this._notify('Wait for the pending file uploads to finish before resetting');
+            return false;
+        }
         if (!window.confirm(
             'Reset the private AI Dev workspace to its default sandbox? Every file Codex ' +
             'created, and every file you dropped into this window, is deleted. ' +
@@ -3313,14 +3359,18 @@ const aiDev = {
             connected && !this.workspaceRefreshing && !!selectedRecord &&
                 !isManagedWorkspaceFile(selectedRecord.path)
         );
-        // The server refuses to clear the sandbox under a running Codex turn.
+        // The server refuses to clear the sandbox under a running Codex turn,
+        // and an in-flight upload would land in the rebuilt one.
+        const uploading = this._hasPendingFileTransfers();
         setButtonEnabled(
             view.resetWorkspace,
-            connected && !this.workspaceRefreshing && !this.busy
+            connected && !this.workspaceRefreshing && !this.busy && !uploading
         );
         view.resetWorkspace.title = this.busy
             ? 'Stop the active Codex turn before resetting the workspace'
-            : 'Delete every workspace file and restore the default sandbox';
+            : uploading
+                ? 'Wait for the pending file uploads to finish before resetting'
+                : 'Delete every workspace file and restore the default sandbox';
     },
 
     _renderView(view) {
