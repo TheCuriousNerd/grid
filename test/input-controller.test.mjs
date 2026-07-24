@@ -34,11 +34,15 @@ class FakeWindow {
 }
 
 function target(tagName, options = {}) {
+    const attributes = options.attributes || {};
     return {
         tagName,
         isContentEditable: options.isContentEditable === true,
         href: options.href,
-        getAttribute: (name) => name === 'href' ? options.href || null : null,
+        getAttribute: (name) => name === 'href'
+            ? options.href || null
+            : (Object.hasOwn(attributes, name) ? attributes[name] : null),
+        hasAttribute: (name) => Object.hasOwn(attributes, name),
         closest: () => options.closest || null
     };
 }
@@ -135,6 +139,32 @@ test('input interaction guard recognizes native, contenteditable, and nested ARI
     assert.equal(keyboardEventTargetsInteractiveUI({ target: body }, { activeElement: body }), false);
     assert.equal(keyboardEventTargetsEditableUI({ target: body }, { activeElement: input }), true);
     assert.equal(keyboardEventTargetsEditableUI({ target: body }, { activeElement: button }), false);
+});
+
+test('a focused browser panel suppresses world actions on its own', () => {
+    // Chromium routes keys straight to a focused guest's process, so these keys
+    // normally never reach Grid and this guard never runs. That is incidental,
+    // not a design: anything that injects keys into the host renderer while a
+    // panel is focused would otherwise walk the avatar as the user types.
+    const body = target('BODY');
+    const webview = target('WEBVIEW');
+    // What document.activeElement actually reports for a Grid panel: the guest
+    // lives in a closed shadow root, so focus retargets to the host div.
+    const panelHost = target('DIV', { attributes: { 'data-grid-browser-host': 'grid-browser-1' } });
+
+    for (const element of [webview, panelHost]) {
+        assert.equal(isInteractiveKeyboardTarget(element), true, element.tagName);
+        // Treated as editable too — the page may be showing a text field, and
+        // from outside the guest there is no way to know that it is not.
+        assert.equal(isEditableKeyboardTarget(element), true, element.tagName);
+        assert.equal(keyboardEventTargetsInteractiveUI({ target: body }, { activeElement: element }), true);
+        assert.equal(keyboardEventTargetsEditableUI({ target: body }, { activeElement: element }), true);
+    }
+
+    // An ordinary div is still not a panel.
+    const plain = target('DIV');
+    assert.equal(isInteractiveKeyboardTarget(plain), false);
+    assert.equal(isEditableKeyboardTarget(plain), false);
 });
 
 test('InputController suppresses world actions in interactive UI and always releases held state', (t) => {
