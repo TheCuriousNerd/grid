@@ -34,6 +34,7 @@
         "test:templates": "node --test test/object-templates.test.mjs",
         "test:modules": "node --test test/module-manager.test.mjs",
         "test:addons": "GRID_DISABLE_P2P=true node --test test/server-addon-loader.test.mjs",
+        "test:code-ide": "GRID_DISABLE_P2P=true node --test public/modules/code-ide/test/ide.test.mjs",
         "test:inventory": "node --test test/file-type-support.test.mjs test/cyberdeck-window.test.mjs",
         "test:browser": "node --test test/web-browser.test.mjs",
         "build": "vite build",
