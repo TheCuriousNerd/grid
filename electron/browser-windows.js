@@ -158,7 +158,10 @@ export function openExternalBrowser(rawUrl, opener, originId = null) {
     // unmanaged behind.
     shell.originId = originId ?? shell.id;
     shells.set(shell.id, shell);
-    shellsByWebContentsId.set(win.webContents.id, shell);
+    // Captured now, because by the time 'closed' fires the window is destroyed
+    // and reading win.webContents throws "Object has been destroyed".
+    const shellContentsId = win.webContents.id;
+    shellsByWebContentsId.set(shellContentsId, shell);
     trackOpener(opener, shell);
 
     // The shell page is trusted chrome from our own origin. It must never
@@ -235,7 +238,7 @@ export function openExternalBrowser(rawUrl, opener, originId = null) {
 
     win.once('closed', () => {
         shells.delete(shell.id);
-        shellsByWebContentsId.delete(win.webContents.id);
+        shellsByWebContentsId.delete(shellContentsId);
         shellsByOpener.get(opener)?.delete(shell);
         try { shell.view.webContents.destroy?.(); } catch { /* already gone */ }
     });
@@ -330,6 +333,20 @@ export function setupExternalBrowserWindows({
             case 'stop':
                 contents.stop();
                 break;
+            case 'pop-in': {
+                // Hand the page back to the Grid window that opened this one,
+                // which turns it into a panel that can be placed in the world.
+                // The URL is all that travels — the two partitions are never
+                // unified, so a signed-in page arrives signed out.
+                const target = sanitizeGuestUrl(contents.getURL() || shell.pendingUrl || '');
+                const opener = shell.opener;
+                if (!target || !opener || opener.isDestroyed()) break;
+                opener.webContents.send('grid:browser-pop-in', { url: target });
+                opener.focus();
+                // Close this whole popup tree; the panel is the page's home now.
+                closeExternalBrowser(shell.id, opener);
+                return shellState(shell);
+            }
             default:
                 break;
         }

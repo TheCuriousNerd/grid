@@ -77,6 +77,25 @@ const gridWindowForContents = (contents) => {
 
 const gridWindowGeneration = (win) => gridWindowGenerations.get(win) ?? -1;
 
+// Downloads from a browsed page. Nothing is written without the user choosing
+// a destination in the system save dialog — Electron shows it whenever a
+// download is neither prevented nor given an explicit save path — so a page
+// cannot drop a file anywhere on its own. The dialog is pointed at the OS
+// Downloads folder so the default destination is never Grid's data directory,
+// where an arbitrary write could corrupt spaces, blobs, or profile vaults.
+const onBrowsedDownload = (_event, item) => {
+    try {
+        const name = item.getFilename() || 'download';
+        item.setSaveDialogOptions({
+            title: 'Save file from a browser panel',
+            defaultPath: path.join(app.getPath('downloads'), name)
+        });
+    } catch {
+        // Older Electron, or a download already resolved. The native dialog
+        // still runs; only its default location is lost.
+    }
+};
+
 const cancelWindowMissingFileSearches = (win) => {
     const jobs = missingFileJobsByWindow.get(win);
     missingFileJobsByWindow.delete(win);
@@ -198,6 +217,7 @@ app.whenReady().then(async () => {
         gridWindowForContents,
         hardenBrowsedSession,
         openExternalBrowser,
+        onDownload: onBrowsedDownload,
         // base64url keeps the token inside the alphabet the partition
         // attribute parser accepts; 24 bytes is well past guessable.
         createToken: () => crypto.randomBytes(24).toString('base64url')

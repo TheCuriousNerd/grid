@@ -95,6 +95,9 @@ export function buildBrowserGuestContent(params = {}, doc = globalThis.document,
     back.disabled = true;
     forward.disabled = true;
 
+    const popOut = navButton(doc, '⇱', 'Open in a desktop browser window');
+    bar.appendChild(popOut);
+
     const status = doc.createElement('div');
     status.style.cssText = 'flex:none;padding:0 8px 6px;background:#181d24;color:#f88;' +
         'font-size:11px;display:none;';
@@ -119,6 +122,35 @@ export function buildBrowserGuestContent(params = {}, doc = globalThis.document,
     back.addEventListener('click', () => send('back'));
     forward.addEventListener('click', () => send('forward'));
     reload.addEventListener('click', () => send(loading ? 'stop' : 'reload'));
+    popOut.addEventListener('click', async () => {
+        if (!surfaceId) return;
+        popOut.disabled = true;
+        try {
+            await bridge.browserPanel.command(surfaceId, 'pop-out');
+        } catch {
+            popOut.disabled = false;
+            return;
+        }
+        // The surface is gone, so this panel has nothing left to show. Close
+        // the window when we own its handle; otherwise say what happened
+        // rather than leaving an empty white box.
+        surfaceId = null;
+        container._gridBrowserSurface = null;
+        if (typeof container._gridWindowHandle?.close === 'function') {
+            container._gridWindowHandle.close();
+            return;
+        }
+        bar.remove();
+        status.remove();
+        host.replaceChildren();
+        host.style.cssText = 'flex:1;min-height:0;display:flex;align-items:center;' +
+            'justify-content:center;background:#11151b;color:#8b97a6;font-size:12px;' +
+            'text-align:center;padding:16px;';
+        // Say it plainly: the cookie jars are separate on purpose, so a signed-in
+        // page will not arrive signed in.
+        host.textContent = 'Opened in a desktop browser window. ' +
+            'That window has its own separate sign-in.';
+    });
 
     const ready = bridge.browserPanel.create({ url: normalizeWebUrl(params.url) || null })
         .then(async (surface) => {
@@ -352,6 +384,18 @@ export default {
             `
         }, { owner: grid.moduleId }));
 
+        // A pop-out window handing its page back to a placeable panel.
+        // Registered through ctx.use so a module reload does not leave two
+        // listeners opening two panels for one click.
+        if (typeof globalThis.gridDesktop?.browserPanel?.onPopIn === 'function') {
+            ctx.use(globalThis.gridDesktop.browserPanel.onPopIn((url) => {
+                if (!normalizeWebUrl(url)) return;
+                this.api.open(url, { mode: 'panel' }).catch(() => {
+                    // Over the panel cap, or core.ui is mid-reload.
+                });
+            }));
+        }
+
         const consoleApi = grid.modules.get('core.console')?.api;
         consoleApi?.registerCommand?.('browse', async (args = []) => {
             const rest = [...args];
@@ -416,11 +460,17 @@ export default {
                     throw new Error('Grid windows are unavailable (core.ui is not ready)');
                 }
                 const params = url ? { url } : {};
-                uiApi.createWindow({
+                const content = buildBrowserPanelContent(params);
+                const handle = uiApi.createWindow({
                     kind: WEB_BROWSER_WINDOW_KIND,
                     params,
-                    ...self._windowOptions(buildBrowserPanelContent(params))
+                    ...self._windowOptions(content)
                 });
+                // Lets the panel close its own window after handing the page
+                // to a desktop browser window. Adopted panels are rebuilt by
+                // the kind builder and have no handle; they show a note
+                // instead.
+                content._gridWindowHandle = handle;
                 return { desktop: false, url };
             }
         };

@@ -36,6 +36,7 @@ export function createBrowsedSessionHardener({ fromPartition }) {
         allowFullscreen = true,
         blockLoopback = false,
         denyDownloads = false,
+        onDownload = null,
         restrictSchemes = false
     } = {}) {
         if (typeof partition !== 'string' || partition === '') {
@@ -64,7 +65,15 @@ export function createBrowsedSessionHardener({ fromPartition }) {
         // getDisplayMedia has its own handler; an empty result denies it.
         ses.setDisplayMediaRequestHandler?.((_request, callback) => callback({}));
 
-        if (denyDownloads) {
+        // A download policy is supplied rather than decided here, because
+        // choosing a destination needs Electron APIs this module deliberately
+        // does not import. `denyDownloads` remains the fallback for a surface
+        // that has no policy of its own.
+        if (typeof onDownload === 'function') {
+            ses.on?.('will-download', (event, item, webContents) => {
+                onDownload(event, item, webContents);
+            });
+        } else if (denyDownloads) {
             ses.on?.('will-download', (event) => event.preventDefault());
         }
 
