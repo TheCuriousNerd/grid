@@ -237,6 +237,49 @@ async function waitForLegacyGrant(file, referencePath = null, grantId = null, ca
     return droppedFiles.acquire(file, referencePath, captureId, captureKey);
 }
 
+// In-Grid browser panels. The guest element is built here, in the preload's
+// isolated world, and the module never receives a reference to it.
+//
+// Two constraints shape this, both measured in Electron 28:
+//   * `window.customElements` is null in a sandboxed preload's isolated world,
+//     and an element created here upgrades in the MAIN world — so this code
+//     can set attributes and styles but cannot call any webview method. That
+//     is the stronger design anyway: all guest control goes through the main
+//     process, which validates every command against the surface's owner.
+//   * a DOM node cannot be handed across contextBridge, so `mount` takes the
+//     host element's id and finds the real node in this world instead of
+//     receiving a proxy of it.
+const panelSurfaces = new Map();   // surfaceId -> { partition, element, host }
+const panelStateListeners = new Map(); // surfaceId -> Set<callback>
+
+ipcRenderer.on('grid:browser-surface-state', (_event, payload = {}) => {
+    const listeners = panelStateListeners.get(payload.surfaceId);
+    if (!listeners) return;
+    for (const callback of listeners) {
+        try { callback(payload.state); } catch { /* a listener must not break the rest */ }
+    }
+});
+
+function findPanelHost(hostId) {
+    // The module creates the host div as part of its window content, which
+    // core.ui appends during window construction — so it may not be in the
+    // document yet when mount() is called, and during adoption it may still be
+    // re-parented afterwards.
+    const selector = `[data-grid-browser-host="${CSS.escape(hostId)}"]`;
+    const existing = document.querySelector(selector);
+    if (existing) return Promise.resolve(existing);
+    return new Promise((resolve) => {
+        const observer = new MutationObserver(() => {
+            const found = document.querySelector(selector);
+            if (!found) return;
+            observer.disconnect();
+            resolve(found);
+        });
+        observer.observe(document.documentElement, { childList: true, subtree: true });
+        setTimeout(() => { observer.disconnect(); resolve(null); }, 10_000);
+    });
+}
+
 contextBridge.exposeInMainWorld('gridDesktop', Object.freeze({
     // Spawn a real desktop browser window (ext.web-browser module). The URL
     // is validated in the main process; only http(s) pages can be opened and
@@ -248,6 +291,80 @@ contextBridge.exposeInMainWorld('gridDesktop', Object.freeze({
     async closeBrowserWindow(id) {
         return await ipcRenderer.invoke('grid:browser-close', { id });
     },
+
+    browserPanel: Object.freeze({
+        available: true,
+
+        async create(options = {}) {
+            const surface = await ipcRenderer.invoke('grid:browser-surface-create', {
+                url: options.url || null
+            });
+            panelSurfaces.set(surface.surfaceId, {
+                partition: surface.partition,
+                url: surface.url || null,
+                element: null,
+                host: null
+            });
+            // The partition attribute is this surface's identity and never
+            // leaves the preload; the module only ever holds the opaque id.
+            return { surfaceId: surface.surfaceId, url: surface.url || null };
+        },
+
+        async mount(surfaceId, hostId) {
+            const surface = panelSurfaces.get(surfaceId);
+            if (!surface) throw new Error('Unknown browser panel surface');
+            const host = await findPanelHost(hostId);
+            if (!host) throw new Error('Browser panel host never appeared');
+            if (surface.element && surface.host === host) return { mounted: true };
+
+            const root = host.shadowRoot || host.attachShadow({ mode: 'closed' });
+            const view = document.createElement('webview');
+            view.setAttribute('partition', surface.partition);
+            view.setAttribute('src', surface.url || 'about:blank');
+            // Only these two. Setting `display` desyncs guest sizing from the
+            // element box and it never recovers across a forced relayout.
+            view.style.width = '100%';
+            view.style.height = '100%';
+            root.replaceChildren(view);
+            surface.element = view;
+            surface.host = host;
+            return { mounted: true };
+        },
+
+        async command(surfaceId, action, payload = {}) {
+            return await ipcRenderer.invoke('grid:browser-surface-command', {
+                surfaceId, action, ...payload
+            });
+        },
+
+        async destroy(surfaceId) {
+            const surface = panelSurfaces.get(surfaceId);
+            panelSurfaces.delete(surfaceId);
+            panelStateListeners.delete(surfaceId);
+            if (surface?.element) surface.element.remove();
+            try {
+                return await ipcRenderer.invoke('grid:browser-surface-destroy', { surfaceId });
+            } catch {
+                // The surface may already be gone with its renderer generation.
+                return { destroyed: false };
+            }
+        },
+
+        onState(surfaceId, callback) {
+            if (typeof callback !== 'function') return () => {};
+            let listeners = panelStateListeners.get(surfaceId);
+            if (!listeners) {
+                listeners = new Set();
+                panelStateListeners.set(surfaceId, listeners);
+            }
+            listeners.add(callback);
+            return () => { listeners.delete(callback); };
+        },
+
+        async count() {
+            return await ipcRenderer.invoke('grid:browser-surface-count');
+        }
+    }),
 
     async startMissingFileSearch(targets) {
         if (Array.isArray(targets) && targets.length > 10_000) {

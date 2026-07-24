@@ -1,5 +1,10 @@
 import { Engine } from './core/Engine.js';
+import { lockGuestIsolation } from './core/guestIsolation.js';
 import { ProfileManager } from './profiles/ProfileManager.js';
+
+// Before anything else runs, and long before any external module is loaded:
+// the browser panel's guest must stay unreachable from renderer code.
+lockGuestIsolation();
 
 window.addEventListener('DOMContentLoaded', async () => {
     const profileManager = new ProfileManager();

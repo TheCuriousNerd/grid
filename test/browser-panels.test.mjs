@@ -14,6 +14,13 @@ import path from 'node:path';
 import test from 'node:test';
 import { WebSocket } from 'ws';
 
+import {
+    createSurfaceRegistry,
+    guestWebPreferences,
+    parseSurfaceToken,
+    scrubAttachParams,
+    surfacePartitionAttribute
+} from '../electron/browser-panel-policy.js';
 import { createBrowsedSessionHardener } from '../electron/browser-session.js';
 import { isLoopbackHostname, sanitizeBrowserUrl, sanitizeGuestUrl } from '../electron/browser-urls.js';
 import { startServer } from '../server/server.js';
@@ -176,6 +183,144 @@ test('session policy knobs match what each browsed surface needs', () => {
     assert.deepEqual(decide('http://127.0.0.1:312/api/storage/list'), { cancel: true });
     assert.deepEqual(decide('file:///etc/passwd'), { cancel: true });
     assert.deepEqual(decide('not a url'), { cancel: true });
+});
+
+function makeRegistry(options = {}) {
+    let counter = 0;
+    let clock = 1000;
+    const registry = createSurfaceRegistry({
+        createToken: () => `tok${String(++counter).padStart(16, '0')}`,
+        now: () => clock,
+        ...options
+    });
+    return { registry, tick: (ms) => { clock += ms; } };
+}
+
+test('a surface token survives every re-attach a placed panel causes', () => {
+    const { registry } = makeRegistry();
+    const owner = { window: 'a' };
+    const surface = registry.mint(owner, 0, 'https://example.com/');
+    assert.ok(surface.surfaceId);
+
+    // Placing and retracting a window re-parents its element, and each
+    // re-parent destroys the guest and re-fires will-attach-webview. One panel
+    // was measured producing nine attach events across three cycles, so the
+    // token must resolve every time or the panel blanks on first placement.
+    for (let attach = 1; attach <= 9; attach++) {
+        assert.equal(registry.resolveAttach(surface.token, owner), surface, `attach ${attach}`);
+    }
+    assert.equal(surface.attachCount, 9);
+
+    // But only for its own window, and never after release.
+    assert.equal(registry.resolveAttach(surface.token, { window: 'b' }), null);
+    assert.equal(registry.resolveAttach('tok0000000000000000', owner), null);
+    registry.release(surface.surfaceId);
+    assert.equal(registry.resolveAttach(surface.token, owner), null);
+});
+
+test('surface authorization checks window, panel and renderer generation', () => {
+    const { registry } = makeRegistry();
+    const owner = { window: 'a' };
+    const other = { window: 'b' };
+    const mine = registry.mint(owner, 3);
+
+    assert.equal(registry.authorize(mine.surfaceId, owner, 3), mine);
+    assert.equal(registry.authorize(mine.surfaceId, other, 3), null, 'foreign window');
+    assert.equal(registry.authorize(mine.surfaceId, owner, 4), null, 'stale generation');
+    assert.equal(registry.authorize('s1', owner, 3), null, 'unknown surface');
+
+    // Every surface in a window shares an owner and a generation, so the id is
+    // the only thing separating one panel from another to a caller that
+    // already passed the window check. It must not be guessable, and it must
+    // not be the partition token — a module holding its own id could otherwise
+    // build partition="grid-surface-<id>" and attach a guest of its own to the
+    // signed-in panel session.
+    assert.notEqual(mine.surfaceId, mine.token);
+    assert.match(mine.surfaceId, /^tok0*\d+$/, 'minted from the token generator, not a counter');
+    assert.equal(registry.resolveAttach(mine.surfaceId, owner), null,
+        'a surface id must never resolve as an attach token');
+
+    // A renderer reload bumps the generation and orphans everything the old
+    // one held; the current generation survives.
+    const fresh = registry.mint(owner, 4);
+    assert.deepEqual(registry.releaseGeneration(owner, 4).map((r) => r.surfaceId), [mine.surfaceId]);
+    assert.equal(registry.authorize(fresh.surfaceId, owner, 4), fresh);
+
+    registry.mint(other, 0);
+    assert.equal(registry.releaseOwner(other).length, 1);
+    assert.equal(registry.size, 1);
+});
+
+test('surface caps are enforced per window and globally', () => {
+    const { registry } = makeRegistry({ maxGlobal: 3, maxPerOwner: 2 });
+    const a = { window: 'a' };
+    const b = { window: 'b' };
+    assert.ok(registry.mint(a, 0));
+    assert.ok(registry.mint(a, 0));
+    assert.equal(registry.mint(a, 0), null, 'per-window cap');
+    assert.ok(registry.mint(b, 0));
+    assert.equal(registry.mint(b, 0), null, 'global cap');
+    assert.equal(registry.size, 3);
+});
+
+test('a detached surface is reaped only after it fails to come back', () => {
+    const { registry, tick } = makeRegistry({ graceMs: 15_000 });
+    const owner = { window: 'a' };
+    const surface = registry.mint(owner, 0);
+
+    // A place/retract detach lasts milliseconds, not seconds.
+    registry.markDetached(surface);
+    tick(200);
+    assert.deepEqual(registry.sweepExpired(), []);
+    assert.equal(registry.resolveAttach(surface.token, owner), surface, 're-attached in time');
+    assert.equal(surface.detachedAt, null);
+
+    tick(60_000);
+    assert.deepEqual(registry.sweepExpired(), [], 'an attached surface never expires');
+
+    registry.markDetached(surface);
+    tick(15_001);
+    assert.deepEqual(registry.sweepExpired().map((r) => r.surfaceId), [surface.surfaceId]);
+    assert.equal(registry.size, 0);
+});
+
+test('guest preferences and attach params are forced, not merely defaulted', () => {
+    // The renderer writes the token into the `partition` attribute because it
+    // is the only forwarded value that survives navigation and re-parent; main
+    // then rewrites the real session. Verified in Electron 28.
+    const attribute = surfacePartitionAttribute('tok0000000000000001');
+    assert.equal(attribute, 'grid-surface-tok0000000000000001');
+    assert.equal(parseSurfaceToken(attribute), 'tok0000000000000001');
+    for (const hostile of [
+        'persist:grid-external-browser',  // the pop-out's jar
+        'grid-surface-',                  // empty token
+        'grid-surface-../../etc',         // outside the alphabet
+        'grid-surface-short',             // too short to be unguessable
+        'persist:grid-surface-tok0000000000000001',
+        '', null, undefined, 42
+    ]) {
+        assert.equal(parseSurfaceToken(hostile), null, String(hostile));
+    }
+
+    const prefs = guestWebPreferences('persist:grid-panel');
+    assert.equal(prefs.partition, 'persist:grid-panel');
+    assert.equal(prefs.preload, undefined);
+    for (const off of ['nodeIntegration', 'nodeIntegrationInSubFrames', 'allowRunningInsecureContent',
+        'plugins', 'webviewTag']) {
+        assert.equal(prefs[off], false, off);
+    }
+    for (const on of ['sandbox', 'contextIsolation', 'webSecurity', 'javascript']) {
+        assert.equal(prefs[on], true, on);
+    }
+
+    const params = {
+        src: 'https://example.com/', partition: 'grid-surface-x', useragent: 'ok',
+        preload: 'file:///evil.js', nodeintegration: 'on', nodeintegrationinsubframes: 'on',
+        disablewebsecurity: 'on', webpreferences: 'nodeIntegration=1', allowpopups: 'on',
+        enableblinkfeatures: 'x', disableblinkfeatures: 'y', blinkfeatures: 'z', plugins: 'on'
+    };
+    scrubAttachParams(params);
+    assert.deepEqual(Object.keys(params).sort(), ['partition', 'src', 'useragent']);
 });
 
 function openSocket(port, headers) {
