@@ -10,6 +10,14 @@
 // Hooking `customElements.define('webview', ...)` with a subclass captures
 // every instance the same way. Both were verified reading real cookies.
 //
+// Re-verified on Electron 43 / Chromium 150, because this lock is only worth
+// keeping if the hole it closes is still open: with the lock absent, main-world
+// code that hooks `attachShadow` still captures the WEBVIEW element (Electron
+// upgrades it with `mode: 'open'` in the main world) and still reads the
+// guest's `document.cookie`. With the lock installed at boot, a strict-mode
+// assignment and `Object.defineProperty` both throw, the method is unchanged,
+// and a guest mounted afterwards still upgrades, attaches and loads normally.
+//
 // Locking the two entry points as non-writable and non-configurable closes
 // both, and does not disturb the element's upgrade or the guest's loading.
 // The session escape that needs no element at all — a module creating its own

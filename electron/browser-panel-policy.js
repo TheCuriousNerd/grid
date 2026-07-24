@@ -23,9 +23,16 @@
 //
 // So the `partition` ATTRIBUTE carries an unguessable, main-minted token, and
 // `will-attach-webview` rewrites `webPreferences.partition` to the real shared
-// session. Verified in Electron 28: the guest gets the rewritten session, not
-// the one its attribute names. Identity and session are therefore decoupled —
-// panels share one browsing session while each stays individually addressable.
+// session. The guest gets the rewritten session, not the one its attribute
+// names. Identity and session are therefore decoupled — panels share one
+// browsing session while each stays individually addressable.
+//
+// That rewrite is the load-bearing half of the panel security model and it is
+// an empirical finding, not a documented Electron contract, so it is re-checked
+// on every Electron bump. Verified on Electron 28 and re-verified on Electron
+// 43 / Chromium 150: the guest's session is the rewritten partition, and a
+// cookie the page sets lands in that jar and not in one named by the token.
+// The forwarded attribute set above was re-checked on 43 too and is unchanged.
 
 const SURFACE_PARTITION_PREFIX = 'grid-surface-';
 

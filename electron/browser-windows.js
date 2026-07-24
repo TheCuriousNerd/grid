@@ -2,12 +2,19 @@
 //
 // Each browser is a real desktop BrowserWindow: a small "shell" page (served
 // from the same trusted HTTP origin as the Grid renderer) draws the toolbar,
-// and the web content itself lives in a separate BrowserView beneath it. The
-// content view runs fully sandboxed with no preload and its own persistent
+// and the web content itself lives in a separate WebContentsView beneath it.
+// The content view runs fully sandboxed with no preload and its own persistent
 // session partition, so browsed pages never share cookies, storage, or any
 // bridge surface with the Grid renderer.
+//
+// WebContentsView, not BrowserView: the latter has been deprecated since
+// Electron 30. The shapes are close but not identical — the child is attached
+// with `win.contentView.addChildView(view)` rather than `win.setBrowserView`,
+// it is torn down with `removeChildView` + `webContents.close()`, and it
+// defaults to an OPAQUE background where BrowserView was transparent, so the
+// explicit transparent background below is load-bearing rather than cosmetic.
 
-import { BrowserView, BrowserWindow, ipcMain } from 'electron';
+import { BrowserWindow, WebContentsView, ipcMain } from 'electron';
 import path from 'path';
 import { fileURLToPath } from 'url';
 
@@ -69,8 +76,12 @@ function shellState(shell) {
         url: contents.getURL() || shell.pendingUrl || '',
         title: contents.getTitle() || '',
         loading: contents.isLoading(),
-        canGoBack: contents.canGoBack(),
-        canGoForward: contents.canGoForward(),
+        // navigationHistory.*, not the top-level canGoBack/goBack pair, which
+        // has been deprecated since Electron 32. Unlike a panel, a pop-out's
+        // view is never re-parented, so the guest's own history is authoritative
+        // here — the panel deliberately keeps its own (see browser-panels.js).
+        canGoBack: contents.navigationHistory.canGoBack(),
+        canGoForward: contents.navigationHistory.canGoForward(),
         error: shell.lastError,
         // Surfaced rather than swallowed: a page whose popups were refused
         // should be able to say so instead of appearing simply broken.
@@ -131,7 +142,7 @@ export function openExternalBrowser(rawUrl, opener, originId = null) {
         }
     });
 
-    const view = new BrowserView({
+    const view = new WebContentsView({
         webPreferences: {
             nodeIntegration: false,
             contextIsolation: true,
@@ -141,6 +152,9 @@ export function openExternalBrowser(rawUrl, opener, originId = null) {
             plugins: true
         }
     });
+    // WebContentsView paints opaque white by default, which flashes over the
+    // toolbar strip during layout. BrowserView did not.
+    view.setBackgroundColor('#00000000');
 
     const shell = {
         id: nextShellId++,
@@ -179,9 +193,9 @@ export function openExternalBrowser(rawUrl, opener, originId = null) {
     // redirects, so a public URL that 302s to http://localhost:312 would
     // otherwise commit unchecked.
     // All three take a `details` event object carrying `.url`; the positional
-    // url argument is deprecated in Electron 28, and 'will-frame-navigate'
-    // never had one. Subframes are checked too — an iframe pointed at Grid's
-    // backend is exactly the case worth refusing.
+    // url argument is long deprecated, and 'will-frame-navigate' never had one.
+    // Subframes are checked too — an iframe pointed at Grid's backend is
+    // exactly the case worth refusing.
     for (const event of ['will-navigate', 'will-redirect', 'will-frame-navigate']) {
         view.webContents.on(event, (details) => {
             if (!sanitizeGuestUrl(details?.url)) details.preventDefault();
@@ -230,7 +244,7 @@ export function openExternalBrowser(rawUrl, opener, originId = null) {
         layoutShell(shell);
     });
 
-    win.setBrowserView(view);
+    win.contentView.addChildView(view);
     for (const event of ['resize', 'maximize', 'unmaximize', 'enter-full-screen', 'leave-full-screen']) {
         win.on(event, () => layoutShell(shell));
     }
@@ -240,7 +254,9 @@ export function openExternalBrowser(rawUrl, opener, originId = null) {
         shells.delete(shell.id);
         shellsByWebContentsId.delete(shellContentsId);
         shellsByOpener.get(opener)?.delete(shell);
-        try { shell.view.webContents.destroy?.(); } catch { /* already gone */ }
+        // A child view is not destroyed with its window; close its contents
+        // explicitly or the browsed page keeps running after the window goes.
+        try { shell.view.webContents.close(); } catch { /* already gone */ }
     });
 
     win.loadURL(resolveShellUrl()).catch((error) => {
@@ -321,10 +337,10 @@ export function setupExternalBrowserWindows({
                 break;
             }
             case 'back':
-                if (contents.canGoBack()) contents.goBack();
+                if (contents.navigationHistory.canGoBack()) contents.navigationHistory.goBack();
                 break;
             case 'forward':
-                if (contents.canGoForward()) contents.goForward();
+                if (contents.navigationHistory.canGoForward()) contents.navigationHistory.goForward();
                 break;
             case 'reload':
                 shell.lastError = null;

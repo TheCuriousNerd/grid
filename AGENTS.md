@@ -4,7 +4,19 @@
 
 Grid is a local-first spatial computing environment. The renderer is a Three.js world in which users place and manipulate entities, files, media, models, and managed DOM windows. It runs in a browser or Electron and synchronizes local spaces over WebSocket and a LAN server mesh.
 
-The repository is native ES modules (`"type": "module"`). The main runtime stack is Node.js 18+, npm 9+, Three.js 0.160, Electron 28 (Chromium 120), Vite 5, Express 5, `ws`, and `pdfjs-dist` 6.
+The repository is native ES modules (`"type": "module"`). The main runtime stack is Node.js 22.13+, npm 9+, Three.js 0.160, Electron 43 (Chromium 150, bundled Node 24), Vite 5, Express 5, `ws`, and `pdfjs-dist` 6. The Node floor comes from `pdfjs-dist` 6's own `engines` (`>=22.13.0 || >=24`), not from Grid's own code.
+
+Electron 43 is deliberate rather than incidental: Electron supports only its three
+newest majors, and 43 is the newest. It is also the last major that publishes
+Windows 32-bit binaries — Electron 44 removes `ia32`, so `build:win` must lose its
+32-bit target before that bump. Electron 43 requires macOS 12 or later.
+
+Two properties of the browser panel are empirical findings about Electron rather
+than documented contracts, and both must be re-measured on every Electron bump
+(they were re-verified on 43): the `webPreferences.partition` rewrite inside
+`will-attach-webview` binding a guest to the rewritten session, and Electron's
+own webview implementation calling `attachShadow` in the main world — which is
+the only reason `src/core/guestIsolation.js` exists.
 
 ## Sources of Truth
 
@@ -272,7 +284,30 @@ Text, JSON, and PDF files open in managed `file-viewer` windows through `WorldIn
 
 PDF/Electron constraints are deliberate:
 
-- Use `pdfjs-dist/legacy/build/*`; Electron 28's Chromium 120 lacks features required by the modern build.
+- Use `pdfjs-dist/legacy/build/*`, and keep using it after the Electron 43 bump.
+  Two separate floors are in play and it is worth being precise, because a
+  vaguer version of this rule was previously misread as describing a violation:
+  - `pdfjs-dist` 6's **modern** build ships untranspiled and unpolyfilled
+    (`SKIP_BABEL`), so its real floor is roughly Chrome 147 — `Math.sumPrecise`,
+    `Map.prototype.getOrInsertComputed`, `Uint8Array.fromBase64`, `Promise.try`.
+    Below that, `getDocument()` **hangs instead of rejecting**, which is why the
+    watchdog in `WorldInteractions._loadPdfDocument` is load-bearing.
+  - The **legacy** build's own declared floor is Chrome >= 125 (pdf.js
+    `ENV_TARGETS`); it adds core-js polyfills but does not transpile syntax.
+  Chromium 150 clears both, so the modern build would now technically run in
+  Electron — but Grid also runs in whatever browser the user has, and that
+  build has no polyfills at all. The legacy pin is what keeps the browser path
+  working, so it is not an Electron-version workaround and does not expire with
+  one. Gate any future switch on the *runtime's* Chrome version, never on
+  "we upgraded Electron".
+- One latent consequence of the old Chromium 120 pairing is now fixed by the
+  bump: `getTextContent()` needs `ReadableStream` async iteration (Chrome 124)
+  and threw below it. Grid never called it, so PDF text selection/search was
+  quietly unavailable; on Chromium 150 it works.
+- Importing the legacy build installs core-js polyfills onto the renderer's
+  globals (`Promise.try`, `URL.parse`, `Set.prototype.union`, …). Since pdf.js
+  is dynamically imported only when a PDF opens, nothing outside the PDF path
+  may rely on those globals — they appear only after a user opens a PDF.
 - Keep PDF.js dynamically imported so it does not enter the initial renderer bundle.
 - `vite.config.js` copies `cmaps`, `standard_fonts`, `wasm`, and `iccs` to `dist/pdfjs/`. Preserve those URLs or scanned/print PDF images may silently disappear.
 - The production app must stay on HTTP, not `file://`, so workers and runtime assets load.

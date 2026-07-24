@@ -365,7 +365,8 @@ test('panel history is kept by Grid, because the guest loses its own on placemen
 test('guest preferences and attach params are forced, not merely defaulted', () => {
     // The renderer writes the token into the `partition` attribute because it
     // is the only forwarded value that survives navigation and re-parent; main
-    // then rewrites the real session. Verified in Electron 28.
+    // then rewrites the real session. Verified on Electron 28, re-verified on
+    // Electron 43 / Chromium 150.
     const attribute = surfacePartitionAttribute('tok0000000000000001');
     assert.equal(attribute, 'grid-surface-tok0000000000000001');
     assert.equal(parseSurfaceToken(attribute), 'tok0000000000000001');
