@@ -53,6 +53,9 @@ const MAX_TRANSFER_MESSAGE_BYTES = Math.ceil(MAX_TRANSFER_BYTES * 4 / 3) + (64 *
 const MAX_WORKSPACE_FILES = 1_000;
 const MAX_WORKSPACE_ENTRIES = 8_000;
 const MAX_WORKSPACE_DEPTH = 16;
+// Dropped inventory folders may recreate their shape under `inventory/`, but
+// only this far down; the renderer applies the same bound before sending.
+const MAX_IMPORT_DIRECTORY_DEPTH = 8;
 
 // Managed IDE backends. Two flavors:
 // - 'code-server' (Coder's fork; macOS/Linux — it publishes no Windows build)
@@ -295,6 +298,25 @@ export function safeImportFileName(value) {
         return 'file';
     }
     return basename;
+}
+
+// A dropped inventory folder keeps its shape under `inventory/`. Segments are
+// sanitized like file names, except that a segment that does not survive
+// sanitization is dropped instead of becoming a placeholder folder.
+export function safeImportDirectory(value, { maxDepth = MAX_IMPORT_DIRECTORY_DEPTH } = {}) {
+    const raw = Array.isArray(value) ? value : String(value ?? '').split(/[/\\]/);
+    const segments = [];
+    for (const entry of raw) {
+        if (segments.length >= maxDepth) break;
+        const cleaned = String(entry ?? '')
+            .replace(/[\u0000-\u001f\u007f]/g, '')
+            .replace(/[^a-zA-Z0-9._() -]/g, '_')
+            .trim()
+            .slice(0, 80);
+        if (!cleaned || cleaned === '.' || cleaned === '..' || cleaned.startsWith('.')) continue;
+        segments.push(cleaned);
+    }
+    return segments;
 }
 
 function workspaceMimeType(filename) {
@@ -1676,13 +1698,27 @@ export class IdeHost {
         }
         const inventoryDir = path.join(workspace, 'inventory');
         fs.mkdirSync(inventoryDir, { recursive: true, mode: 0o700 });
+        const segments = safeImportDirectory(payload.directory);
+        const targetDir = path.join(inventoryDir, ...segments);
+        if (segments.length) {
+            fs.mkdirSync(targetDir, { recursive: true, mode: 0o700 });
+            // Sanitized segments cannot traverse, but a symlink planted inside
+            // the workspace could still redirect the write; resolve and refuse.
+            const resolvedRoot = fs.realpathSync(inventoryDir);
+            const resolvedTarget = fs.realpathSync(targetDir);
+            if (resolvedTarget !== resolvedRoot &&
+                !resolvedTarget.startsWith(resolvedRoot + path.sep)) {
+                throw new Error('The import folder resolves outside the workspace');
+            }
+        }
+        const relativeDir = segments.length ? `${segments.join('/')}/` : '';
         const safeName = safeImportFileName(payload.name);
         const extension = path.extname(safeName);
         const stem = safeName.slice(0, safeName.length - extension.length) || 'file';
         const noFollow = process.platform === 'win32' ? 0 : (fs.constants.O_NOFOLLOW || 0);
         for (let attempt = 0; attempt < 200; attempt++) {
             const candidateName = attempt === 0 ? safeName : `${stem} (${attempt + 1})${extension}`;
-            const target = path.join(inventoryDir, candidateName);
+            const target = path.join(targetDir, candidateName);
             let descriptor;
             try {
                 descriptor = fs.openSync(
@@ -1703,7 +1739,7 @@ export class IdeHost {
                 fs.closeSync(descriptor);
             }
             return {
-                path: `inventory/${candidateName}`,
+                path: `inventory/${relativeDir}${candidateName}`,
                 name: candidateName,
                 size: bytes.length
             };
