@@ -312,7 +312,8 @@ contextBridge.exposeInMainWorld('gridDesktop', Object.freeze({
 
         async create(options = {}) {
             const surface = await ipcRenderer.invoke('grid:browser-surface-create', {
-                url: options.url || null
+                url: options.url || null,
+                persist: options.persist === true
             });
             panelSurfaces.set(surface.surfaceId, {
                 partition: surface.partition,
@@ -322,7 +323,11 @@ contextBridge.exposeInMainWorld('gridDesktop', Object.freeze({
             });
             // The partition attribute is this surface's identity and never
             // leaves the preload; the module only ever holds the opaque id.
-            return { surfaceId: surface.surfaceId, url: surface.url || null };
+            return {
+                surfaceId: surface.surfaceId,
+                url: surface.url || null,
+                persist: surface.persist === true
+            };
         },
 
         async mount(surfaceId, hostId) {
