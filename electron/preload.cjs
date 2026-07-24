@@ -391,6 +391,17 @@ contextBridge.exposeInMainWorld('gridDesktop', Object.freeze({
 
         async count() {
             return await ipcRenderer.invoke('grid:browser-surface-count');
+        },
+
+        // A pop-out window asking to become a panel again. Only the address
+        // arrives; the panel browses in its own session.
+        onPopIn(callback) {
+            if (typeof callback !== 'function') return () => {};
+            const handler = (_event, payload = {}) => {
+                try { callback(payload.url || null); } catch { /* listener's problem */ }
+            };
+            ipcRenderer.on('grid:browser-pop-in', handler);
+            return () => ipcRenderer.removeListener('grid:browser-pop-in', handler);
         }
     }),
 

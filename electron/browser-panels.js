@@ -220,6 +220,7 @@ export function setupBrowserPanels({
     gridWindowForContents,
     hardenBrowsedSession,
     openExternalBrowser,
+    onDownload,
     createToken
 }) {
     deps = { gridWindowForContents, openExternalBrowser };
@@ -228,7 +229,7 @@ export function setupBrowserPanels({
     hardenBrowsedSession(PANEL_PARTITION, {
         allowFullscreen: false,
         blockLoopback: true,
-        denyDownloads: true,
+        onDownload,
         restrictSchemes: true
     });
 
@@ -283,6 +284,13 @@ export function setupBrowserPanels({
     return { attach, registry, PANEL_PARTITION };
 }
 
+function openExternalBrowserRef(url, owner) {
+    if (typeof deps?.openExternalBrowser !== 'function') {
+        throw new Error('Browser windows are unavailable');
+    }
+    return deps.openExternalBrowser(url, owner);
+}
+
 export function registerBrowserPanelIpc({ authorizedGridWindow, gridWindowGeneration }) {
     const resolve = (event, surfaceId) => {
         const owner = authorizedGridWindow(event);
@@ -311,6 +319,31 @@ export function registerBrowserPanelIpc({ authorizedGridWindow, gridWindowGenera
 
     ipcMain.handle('grid:browser-surface-command', (event, payload = {}) => {
         const record = resolve(event, payload.surfaceId);
+        // Hand the page to a real desktop browser window and give up the
+        // surface. Deliberately handled before the attached check: a panel
+        // whose guest is mid-reattach can still be popped out, because the URL
+        // lives in Grid's own record rather than in the guest.
+        //
+        // The handoff carries the URL and nothing else. The two partitions are
+        // never unified: a panel guest is renderer-adjacent — modules can ask
+        // main to navigate it and observe the result — while the pop-out is
+        // not, so merging the cookie jars would silently downgrade the pop-out
+        // to the panel's weaker posture. The user may have to sign in again,
+        // and that is the correct trade.
+        if (payload.action === 'pop-out') {
+            const url = sanitizeBrowserUrl(record.currentUrl || '');
+            const owner = record.ownerKey;
+            registry.release(record.surfaceId);
+            if (record.guest && !record.guest.isDestroyed()) record.guest.close();
+            if (url && !owner.isDestroyed()) {
+                try {
+                    return { poppedOut: true, ...openExternalBrowserRef(url, owner) };
+                } catch (error) {
+                    throw new Error(error?.message || 'Could not open a browser window');
+                }
+            }
+            return { poppedOut: true };
+        }
         const guest = record.guest;
         if (!guest || guest.isDestroyed()) return { attached: false };
         switch (payload.action) {
