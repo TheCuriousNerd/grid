@@ -119,8 +119,13 @@ test('panel content embeds a hardened iframe at the requested URL', () => {
     assert.equal(iframe.attributes.get('sandbox'), 'allow-scripts allow-forms');
     assert.equal(iframe.attributes.get('credentialless'), '');
 
-    const fallback = buildBrowserPanelContent({ url: 'javascript:alert(1)' }, doc);
-    assert.equal(fallback.children[1].children[0].src, DEFAULT_START_URL);
+    // Without a usable URL the panel stays on its empty address bar; no
+    // remote start page reliably allows cross-origin framing.
+    for (const params of [{}, { url: 'javascript:alert(1)' }]) {
+        const blank = buildBrowserPanelContent(params, doc);
+        assert.equal(blank.children[1].children[0].src, undefined);
+        assert.equal(blank.children[0].children[0].value, undefined);
+    }
 });
 
 test('module opens managed panels without the desktop bridge', async (t) => {
@@ -142,6 +147,94 @@ test('module opens managed panels without the desktop bridge', async (t) => {
 
     await browse.callback(['javascript:alert(1)']);
     assert.equal(state.windows.length, 1, 'rejected URL opens nothing');
+
+    // No address opens an empty panel instead of a frame-blocked start page.
+    await browse.callback([]);
+    assert.equal(state.windows.length, 2);
+    assert.deepEqual(state.windows[1].params, {});
+    assert.match(state.logs.at(-1).message, /empty browser panel/);
+
+    webBrowser.onUnload(grid, {});
+});
+
+test('plain browse opens a managed Grid window even with the desktop bridge', async (t) => {
+    globalThis.document = createStubDocument();
+    globalThis.gridDesktop = {
+        async openBrowserWindow() { throw new Error('panel-first browse must not reach the bridge'); },
+        async closeBrowserWindow() { return { closed: true }; }
+    };
+    t.after(() => {
+        delete globalThis.document;
+        delete globalThis.gridDesktop;
+    });
+
+    const { grid, ctx, state } = createFakeGrid();
+    await webBrowser.onLoad(grid, ctx);
+    assert.equal(hasDesktopBrowserBridge(), true);
+
+    const opened = await webBrowser.api.open('example.com');
+    assert.deepEqual(opened, { desktop: false, url: 'https://example.com/' });
+    assert.equal(state.windows.length, 1);
+    assert.equal(state.windows[0].kind, WEB_BROWSER_WINDOW_KIND);
+    assert.deepEqual(state.windows[0].params, { url: 'https://example.com/' });
+
+    // `browse <url>` and the explicit `browse panel <url>` route the same way.
+    const browse = state.commands.get('browse');
+    await browse.callback(['example.org']);
+    await browse.callback(['panel', 'example.net']);
+    assert.equal(state.windows.length, 3);
+    assert.deepEqual(state.windows[1].params, { url: 'https://example.org/' });
+    assert.deepEqual(state.windows[2].params, { url: 'https://example.net/' });
+
+    webBrowser.onUnload(grid, {});
+});
+
+test('auto mode falls back to a desktop window only when core.ui cannot build one', async (t) => {
+    const opened = [];
+    globalThis.gridDesktop = {
+        async openBrowserWindow(url) { opened.push(url); return { id: 9, url }; },
+        async closeBrowserWindow() { return { closed: true }; }
+    };
+    t.after(() => { delete globalThis.gridDesktop; });
+
+    const { grid, ctx } = createFakeGrid();
+    await webBrowser.onLoad(grid, ctx);
+
+    // Simulate core.ui hot-swapping away mid-session.
+    const realGet = grid.modules.get;
+    grid.modules.get = (id) => (id === 'core.ui' ? null : realGet(id));
+
+    const result = await webBrowser.api.open('example.com');
+    assert.deepEqual(result, { desktop: true, url: 'https://example.com/', id: 9 });
+    assert.deepEqual(opened, ['https://example.com/']);
+
+    await assert.rejects(
+        () => webBrowser.api.open('example.com', { mode: 'panel' }),
+        /core\.ui/
+    );
+
+    grid.modules.get = realGet;
+    webBrowser.onUnload(grid, {});
+});
+
+test('window mode without the desktop bridge fails instead of degrading', async (t) => {
+    globalThis.document = createStubDocument();
+    t.after(() => { delete globalThis.document; });
+
+    const { grid, ctx, state } = createFakeGrid();
+    await webBrowser.onLoad(grid, ctx);
+    assert.equal(hasDesktopBrowserBridge(), false);
+
+    await assert.rejects(
+        () => webBrowser.api.open('example.com', { mode: 'window' }),
+        /desktop app/
+    );
+    assert.equal(state.windows.length, 0);
+
+    const browse = state.commands.get('browse');
+    await browse.callback(['window', 'example.com']);
+    assert.equal(state.windows.length, 0);
+    assert.match(state.logs.at(-1).message, /Could not open/);
 
     webBrowser.onUnload(grid, {});
 });
@@ -166,21 +259,24 @@ test('module spawns and tracks desktop windows through the bridge', async (t) =>
     await webBrowser.onLoad(grid, ctx);
     assert.equal(hasDesktopBrowserBridge(), true);
 
-    const first = await webBrowser.api.open('example.com');
+    const first = await webBrowser.api.open('example.com', { mode: 'window' });
     assert.deepEqual(first, { desktop: true, url: 'https://example.com/', id: 1 });
-    await webBrowser.api.open('http://localhost:312/index.html');
-    assert.deepEqual(opened, ['https://example.com/', 'http://localhost:312/index.html']);
+    await webBrowser.api.open('http://localhost:312/index.html', { mode: 'window' });
+    await webBrowser.api.open(null, { mode: 'window' });
+    assert.deepEqual(opened, [
+        'https://example.com/', 'http://localhost:312/index.html', DEFAULT_START_URL
+    ]);
 
     await assert.rejects(() => webBrowser.api.open('file:///etc/passwd'), /http\(s\)/);
 
     // A hot reload keeps tracking the still-open desktop windows...
     const carried = webBrowser.onUnload(grid, { reloading: true });
-    assert.deepEqual(carried.desktopWindowIds.sort(), [1, 2]);
+    assert.deepEqual(carried.desktopWindowIds.sort(), [1, 2, 3]);
     const reload = createFakeGrid();
     reload.ctx.previousState = carried;
     await webBrowser.onLoad(reload.grid, reload.ctx);
 
     // ...and a real unload closes them.
     webBrowser.onUnload(reload.grid, {});
-    assert.deepEqual(closed.sort(), [1, 2]);
+    assert.deepEqual(closed.sort(), [1, 2, 3]);
 });
