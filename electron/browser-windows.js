@@ -11,6 +11,7 @@ import { BrowserView, BrowserWindow, ipcMain } from 'electron';
 import path from 'path';
 import { fileURLToPath } from 'url';
 
+import { isMaterialPopupDisposition, takePopupToken } from './browser-popup-policy.js';
 import { sanitizeBrowserUrl, sanitizeGuestUrl } from './browser-urls.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -22,11 +23,6 @@ const MAX_BROWSER_WINDOWS = 24;
 // windows up to MAX_BROWSER_WINDOWS and refill every slot the user closes.
 // The cap counts the whole popup tree, including the window the user opened.
 const MAX_WINDOWS_PER_ORIGIN = 5;
-const POPUP_BURST = 3;
-const POPUP_REFILL_MS = 1500;
-// Dispositions a user-meaningful popup can have. 'save-to-disk' and 'other'
-// are not windows we should be materializing.
-const POPUP_DISPOSITIONS = new Set(['new-window', 'foreground-tab', 'background-tab']);
 
 const shells = new Map(); // shellId -> shell record
 const shellsByWebContentsId = new Map(); // shell webContents.id -> shell record
@@ -51,24 +47,6 @@ function prepareBrowserSession() {
         denyDownloads: false,
         restrictSchemes: false
     });
-}
-
-// Token bucket per content view, so a synchronous window.open() loop cannot
-// outrun the concurrent cap by reusing slots the user frees.
-function takePopupToken(shell) {
-    const now = Date.now();
-    const elapsed = now - (shell.popupRefilledAt ?? now);
-    const refill = Math.floor(elapsed / POPUP_REFILL_MS);
-    if (refill > 0) {
-        shell.popupTokens = Math.min(POPUP_BURST, (shell.popupTokens ?? POPUP_BURST) + refill);
-        shell.popupRefilledAt = now;
-    } else if (shell.popupTokens === undefined) {
-        shell.popupTokens = POPUP_BURST;
-        shell.popupRefilledAt = now;
-    }
-    if (shell.popupTokens <= 0) return false;
-    shell.popupTokens -= 1;
-    return true;
 }
 
 function popupsForOrigin(originId) {
@@ -215,7 +193,7 @@ export function openExternalBrowser(rawUrl, opener, originId = null) {
             sendState(shell);
             return { action: 'deny' };
         };
-        if (disposition && !POPUP_DISPOSITIONS.has(disposition)) return refuse();
+        if (!isMaterialPopupDisposition(disposition)) return refuse();
         if (!sanitizeGuestUrl(targetUrl)) return refuse();
         if (popupsForOrigin(shell.originId) >= MAX_WINDOWS_PER_ORIGIN) return refuse();
         if (!takePopupToken(shell)) return refuse();

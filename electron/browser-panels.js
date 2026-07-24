@@ -22,6 +22,7 @@
 
 import { ipcMain } from 'electron';
 
+import { isMaterialPopupDisposition, takePopupToken } from './browser-popup-policy.js';
 import {
     createSurfaceRegistry,
     guestWebPreferences,
@@ -77,6 +78,9 @@ function pushState(record, extra = {}) {
             muted: live ? guest.isAudioMuted() : false,
             findMatches: record.findMatches || 0,
             findActive: record.findActive || 0,
+            // Surfaced rather than swallowed, so a page whose popups were
+            // refused can say so instead of just appearing broken.
+            blockedPopups: record.blockedPopups || 0,
             error: record.lastError || null,
             ...extra
         }
@@ -150,15 +154,27 @@ function wireGuest(record, guest) {
         try { guest.executeJavaScript('document.exitFullscreen?.()').catch(() => {}); } catch { /* gone */ }
     });
 
-    // Popups become pop-out browser windows, never new panels: a window.open()
-    // must not silently spawn geometry in the world.
+    // Popups become pop-out browser windows, never new panels. A panel is
+    // placeable, so letting window.open() mint one would let a page spawn
+    // geometry in the user's world.
     guest.setWindowOpenHandler(({ url, disposition }) => {
+        const refuse = () => {
+            record.blockedPopups = (record.blockedPopups || 0) + 1;
+            pushState(record);
+            return { action: 'deny' };
+        };
         const target = sanitizeGuestUrl(url);
-        if (target && typeof deps.openExternalBrowser === 'function' &&
-            (!disposition || disposition === 'new-window' || disposition === 'foreground-tab')) {
-            try {
-                if (!record.ownerKey.isDestroyed()) deps.openExternalBrowser(target, record.ownerKey);
-            } catch { /* URL rejected or window cap reached */ }
+        if (!target) return refuse();
+        if (!isMaterialPopupDisposition(disposition)) return refuse();
+        if (typeof deps.openExternalBrowser !== 'function') return refuse();
+        // Same brake as the pop-out: a concurrent cap alone cannot stop a
+        // window.open() loop from refilling slots as fast as they are freed.
+        if (!takePopupToken(record)) return refuse();
+        try {
+            if (record.ownerKey.isDestroyed()) return refuse();
+            deps.openExternalBrowser(target, record.ownerKey);
+        } catch {
+            return refuse(); // URL rejected or window cap reached
         }
         return { action: 'deny' };
     });
