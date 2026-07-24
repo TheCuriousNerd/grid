@@ -546,11 +546,15 @@ export class WindowManager {
             return false;
         }
         const storage = this._privatePlacementStorage();
-        if (storage?.set) {
-            const records = this._readPrivatePlacements();
-            const next = { ...records, [entityId]: record };
-            if (storage.set(PRIVATE_WINDOW_RECORDS_KEY, next) === false) return false;
-        }
+        // Without a storage backend the kind/params of a private placement live
+        // only in this session's memory, so the window could never be rebuilt
+        // after a reload — the anchor would survive as an unrecoverable blank
+        // placeholder. Report the failure instead of succeeding into that
+        // state; the caller unwinds the anchor and tells the user.
+        if (!storage?.set) return false;
+        const records = this._readPrivatePlacements();
+        const next = { ...records, [entityId]: record };
+        if (storage.set(PRIVATE_WINDOW_RECORDS_KEY, next) === false) return false;
         this.privatePlacementRecords.set(entityId, record);
         return true;
     }
