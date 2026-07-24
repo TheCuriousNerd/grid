@@ -288,6 +288,7 @@ export function createWorldUIComponentDefinition() {
         description: 'Renders a bounded, accessible authored UI document on this object without accepting HTML, scripts, or remote URLs.',
         category: 'UI',
         targets: ['object'],
+        runtimeScope: 'visible',
         allowMultiple: true,
         replication: {
             version: 1,

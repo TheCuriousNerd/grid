@@ -561,6 +561,7 @@ export function createShaderAssetComponentDefinition() {
         category: 'Rendering',
         description: 'Applies a content-addressed, bounded surface shader asset to stable material slots with declared instance uniforms and exact hook restoration.',
         targets: ['object'],
+        runtimeScope: 'visible',
         allowMultiple: true,
         replication: SHADER_REPLICATION,
         defaultProperties: {

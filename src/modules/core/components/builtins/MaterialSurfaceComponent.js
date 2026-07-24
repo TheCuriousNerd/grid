@@ -792,6 +792,7 @@ export function createMaterialSurfaceComponentDefinition() {
         description: 'Non-destructively restyles this object and can add a bounded PBR-preserving surface shader.',
         category: 'Appearance',
         targets: ['object'],
+        runtimeScope: 'visible',
         allowMultiple: false,
         defaultProperties: {
             tint: '#ffffff',

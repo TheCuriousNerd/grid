@@ -763,6 +763,15 @@ test('core components registers space environment types and rebuilds dependency-
         spaceEntries.push({ layerId, event, payload });
         return true;
     };
+    const overlaySync = [];
+    module.runtime.syncActiveObjects = () => overlaySync.push('objects');
+    module.runtime.syncActiveSpace = () => overlaySync.push('space');
+    module.runtime.refreshReplicationRegistrations = () => overlaySync.push('replication');
+    for (const handler of listeners.get('layer:overlay-changed') || []) {
+        handler({ layerId: 2, overlay: true });
+    }
+    assert.deepEqual(overlaySync, ['objects', 'space', 'replication'],
+        'showing an overlay reconciles presentation runtimes and replication interest');
 
     grid.modules.get = (id) => id === 'core.spaces'
         ? { api: {
@@ -1810,6 +1819,155 @@ test('background-scoped runtimes continue in a loaded inactive layer and stop on
     assert.equal(lifecycle.background.frames.length, 4,
         'released background runtimes cannot schedule more work');
 
+    runtime.destroy();
+});
+
+test('visible-scoped runtimes follow active and overlaid layers without widening background work', async () => {
+    const registry = new ComponentRegistry();
+    const entities = new Map();
+    const loadedEntityIds = new Set(['presented-object']);
+    const loadedLayerIds = new Set([1, 2]);
+    const visibleLayerIds = new Set([2]);
+    const lifecycle = {
+        active: { starts: 0, frames: 0, destroys: 0 },
+        visible: { starts: 0, frames: 0, destroys: 0 },
+        background: { starts: 0, frames: 0, destroys: 0 }
+    };
+    let activeLayer = 2;
+
+    const registerProbe = (scope, runtimeScope = undefined) => registry.register({
+        type: `${scope}-visibility-probe`,
+        version: 1,
+        displayName: `${scope} visibility probe`,
+        targets: ['object'],
+        ...(runtimeScope ? { runtimeScope } : {}),
+        defaultProperties: { value: 0 },
+        propertySchema: { value: { type: 'number' } },
+        createRuntime() {
+            return {
+                needsUpdate: true,
+                start() { lifecycle[scope].starts++; },
+                updateFrame() { lifecycle[scope].frames++; },
+                destroy() { lifecycle[scope].destroys++; }
+            };
+        }
+    });
+    registerProbe('active');
+    registerProbe('visible', 'visible');
+    registerProbe('background', 'background');
+    assert.equal(registry.get('active-visibility-probe').runtimeScope, 'active');
+    assert.equal(registry.get('visible-visibility-probe').runtimeScope, 'visible');
+    assert.equal(registry.get('background-visibility-probe').runtimeScope, 'background');
+
+    const object = {
+        id: 'presented-object',
+        visible: true,
+        mesh: { visible: true },
+        data: {
+            components: ['active', 'visible', 'background'].map((scope) =>
+                registry.create(`${scope}-visibility-probe`, {}, {
+                    id: `${scope}-visibility-instance`,
+                    targetKind: 'object'
+                }))
+        }
+    };
+    entities.set(object.id, object);
+
+    const grid = {
+        modules: {
+            get(id) {
+                if (id === 'core.entities') {
+                    return { api: { get: (objectId) => entities.get(objectId) || null } };
+                }
+                if (id === 'core.spaces') {
+                    return { api: {
+                        getActiveLayer: () => activeLayer,
+                        getActiveEntityIds: () => activeLayer === 2
+                            ? new Set(loadedEntityIds)
+                            : new Set(),
+                        getVisibleLayerIds: () => [...visibleLayerIds],
+                        getLoadedEntityIds: () => new Set(loadedEntityIds),
+                        getLoadedLayerIds: () => [...loadedLayerIds],
+                        getEntityLayerId: (objectId) => objectId === object.id ? 2 : null
+                    } };
+                }
+                return null;
+            },
+            emit() {}
+        }
+    };
+    const runtime = new ComponentRuntimeManager(
+        grid,
+        registry,
+        { get: () => null },
+        { api: {} }
+    );
+
+    runtime.syncLoadedObjects();
+    await waitForAsyncWork();
+    runtime.runScheduledFrame(1 / 60);
+    assert.deepEqual(lifecycle, {
+        active: { starts: 1, frames: 1, destroys: 0 },
+        visible: { starts: 1, frames: 1, destroys: 0 },
+        background: { starts: 1, frames: 1, destroys: 0 }
+    });
+    const visibleRuntime = runtime.getRecord('visible-visibility-instance').runtime;
+    const backgroundRuntime = runtime.getRecord('background-visibility-instance').runtime;
+
+    activeLayer = 1;
+    runtime.syncLoadedObjects();
+    await waitForAsyncWork();
+    assert.equal(runtime.getRecord('active-visibility-instance').runtime, null);
+    assert.equal(runtime.getRecord('visible-visibility-instance').runtime, visibleRuntime,
+        'an overlaid visible runtime survives when another layer becomes active');
+    assert.equal(runtime.getRecord('background-visibility-instance').runtime, backgroundRuntime);
+
+    visibleLayerIds.clear();
+    object.mesh.visible = false;
+    runtime.syncLoadedObjects();
+    await waitForAsyncWork();
+    const hiddenVisibleRecord = runtime.getRecord('visible-visibility-instance');
+    assert.equal(hiddenVisibleRecord.runtime, null);
+    assert.equal(hiddenVisibleRecord.status.state, 'paused');
+    assert.match(hiddenVisibleRecord.status.message, /visible as an overlay/);
+    assert.equal(runtime.getRecord('background-visibility-instance').runtime, backgroundRuntime,
+        'hidden retained layers continue only explicitly background-scoped work');
+
+    const editedWhileHidden = structuredClone(object.data.components);
+    editedWhileHidden.find((component) =>
+        component.id === 'visible-visibility-instance').properties.value = 1;
+    const visibleStartsBeforeStaging = lifecycle.visible.starts;
+    const hiddenLease = await runtime.stageCandidate(
+        { kind: 'object', id: object.id },
+        editedWhileHidden,
+        { beforeComponents: object.data.components }
+    );
+    assert.equal(lifecycle.visible.starts, visibleStartsBeforeStaging,
+        'candidate staging respects hidden visible-scope layers');
+    await hiddenLease.dispose();
+
+    visibleLayerIds.add(2);
+    object.mesh.visible = true;
+    runtime.syncLoadedObjects();
+    await waitForAsyncWork();
+    assert.equal(lifecycle.visible.starts, 2);
+    const restartedVisibleRuntime = runtime.getRecord('visible-visibility-instance').runtime;
+    assert.notEqual(restartedVisibleRuntime, visibleRuntime);
+
+    activeLayer = 2;
+    visibleLayerIds.clear();
+    runtime.syncLoadedObjects();
+    await waitForAsyncWork();
+    assert.equal(runtime.getRecord('visible-visibility-instance').runtime, restartedVisibleRuntime,
+        'visible scope also remains live while its layer is active');
+
+    loadedEntityIds.clear();
+    loadedLayerIds.delete(2);
+    runtime.syncLoadedObjects();
+    await waitForAsyncWork();
+    for (const scope of ['active', 'visible', 'background']) {
+        assert.equal(runtime.getRecord(`${scope}-visibility-instance`), null);
+    }
     runtime.destroy();
 });
 

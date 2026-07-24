@@ -231,6 +231,67 @@ test('parent attachment runtime applies only mesh transforms and restores the se
     const definition = createParentAttachmentComponentDefinition();
     assert.equal(definition.allowMultiple, false);
     assert.equal(definition.category, 'Structure');
+    assert.equal(definition.runtimeScope, 'visible');
+});
+
+test('parent attachment overlay runtime resolves parents only within its own layer', () => {
+    const scene = new THREE.Scene();
+    const active = makeObject('active', { position: [40, 0, 0] });
+    const parent = makeObject('parent', { position: [5, 0, 0] });
+    const child = makeObject('child', {
+        position: [20, 3, 4],
+        attachment: {
+            parentObjectId: 'parent',
+            localX: 1,
+            localY: 0,
+            localZ: 0,
+            localRotationX: 0,
+            localRotationY: 0,
+            localRotationZ: 0,
+            localScaleX: 1,
+            localScaleY: 1,
+            localScaleZ: 1
+        }
+    });
+    scene.add(active.mesh, parent.mesh, child.mesh);
+    const entities = new Map([[active.id, active], [parent.id, parent], [child.id, child]]);
+    const layers = new Map([[active.id, 0], [parent.id, 2], [child.id, 2]]);
+    const statuses = [];
+    const context = {
+        object: child,
+        host: { layerId: 2 },
+        setStatus: (state, message) => statuses.push({ state, message }),
+        grid: {
+            modules: {
+                get(id) {
+                    if (id === 'core.entities') {
+                        return { api: { get: (key) => entities.get(key) || null } };
+                    }
+                    if (id === 'core.spaces') {
+                        return {
+                            api: {
+                                getActiveEntityIds: () => new Set([active.id]),
+                                getVisibleEntityIds: () => new Set(entities.keys()),
+                                getEntityLayerId: (entityId) => layers.get(entityId) ?? null
+                            }
+                        };
+                    }
+                    return null;
+                }
+            }
+        }
+    };
+    const runtime = new ParentAttachmentComponentRuntime(context);
+    runtime.start();
+    assert.equal(statuses.at(-1).state, 'ready');
+    assert.ok(child.mesh.position.distanceTo(new THREE.Vector3(6, 0, 0)) < 1e-9);
+
+    child.data.components[0].properties.parentObjectId = active.id;
+    runtime.updateFrame();
+    assert.equal(statuses.at(-1).state, 'error');
+    assert.match(statuses.at(-1).message, /active layer/);
+    assert.ok(child.mesh.position.equals(child.position),
+        'a cross-layer reference restores the authored fallback');
 });
 
 test('base entity updates never overwrite an active attachment after module reordering', () => {

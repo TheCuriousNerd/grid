@@ -1549,6 +1549,7 @@ export function createParticleEffectsComponentDefinition() {
         description: 'Emits a bounded lightweight particle effect from this object.',
         category: 'Effects',
         targets: ['object'],
+        runtimeScope: 'visible',
         allowMultiple: true,
         defaultProperties: {
             autoplay: true,
