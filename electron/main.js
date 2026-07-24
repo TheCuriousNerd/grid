@@ -1,8 +1,9 @@
-import { app, BrowserWindow, dialog, ipcMain } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain, session } from 'electron';
 import path from 'path';
 import { fileURLToPath } from 'url';
 
 import { startServer } from '../server/server.js';
+import { createBrowsedSessionHardener } from './browser-session.js';
 import { setupExternalBrowserWindows } from './browser-windows.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -27,6 +28,12 @@ const gridWindowOrigins = new Map();
 const missingFileJobsByWindow = new Map();
 const gridWindowGenerations = new Map();
 
+// One hardener for the whole app, so its per-partition memo is shared by every
+// browsed-content surface.
+const hardenBrowsedSession = createBrowsedSessionHardener({
+    fromPartition: (partition) => session.fromPartition(partition)
+});
+
 const authorizedGridWindow = (event) => {
     try {
         const win = BrowserWindow.fromWebContents(event.sender);
@@ -34,7 +41,16 @@ const authorizedGridWindow = (event) => {
         const trustedOrigin = senderUrl.protocol === 'http:' && senderUrl.hostname === 'localhost' &&
             senderUrl.origin === gridWindowOrigins.get(win);
         const isMainFrame = event.senderFrame && event.senderFrame === event.sender.mainFrame;
-        return win && gridWindows.has(win) && isMainFrame && trustedOrigin ? win : null;
+        // `BrowserWindow.fromWebContents` walks an embedded guest (a <webview>)
+        // up to its embedder, so a guest navigated to Grid's own origin would
+        // otherwise satisfy every other clause here. Requiring the sender to be
+        // the window's own top-level webContents makes that class structurally
+        // unreachable rather than merely unreachable because guests currently
+        // ship without a preload.
+        const isWindowContents = !!win && event.sender === win.webContents;
+        return win && isWindowContents && gridWindows.has(win) && isMainFrame && trustedOrigin
+            ? win
+            : null;
     } catch {
         return null;
     }
@@ -151,7 +167,8 @@ app.whenReady().then(async () => {
         resolveShellUrl: () => isViteRendererDev
             ? 'http://localhost:5173/browser-shell.html'
             : `http://localhost:${serverPort}/browser-shell.html`,
-        authorizedGridWindow
+        authorizedGridWindow,
+        hardenBrowsedSession
     });
 
     createWindow();
