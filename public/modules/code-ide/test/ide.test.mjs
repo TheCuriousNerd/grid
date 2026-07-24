@@ -33,6 +33,7 @@ import clientDefinition, {
     bytesToBase64,
     dragCarriesInventoryFiles,
     manifest as clientManifest,
+    partitionOversizedImports,
     planWorkspaceImports,
     readInventoryDragPayload,
     resolveIdeWebSocketURL
@@ -362,6 +363,84 @@ test('a dropped selection expands into a bounded import plan', () => {
     const shallow = planWorkspaceImports([{ cid: 'd1', path: [] }], { listItems, maxDepth: 1 });
     assert.deepEqual(shallow.entries.map((entry) => entry.name), ['todo.md']);
     assert.equal(shallow.skipped.folders, 1);
+});
+
+test('an oversized drop is refused before its bytes are read', async () => {
+    const OVER_CAP = 26 * 1024 * 1024;
+    const tree = {
+        '': [
+            { cid: 'big', name: 'huge.bin', size: OVER_CAP },
+            { cid: 'small', name: 'notes.md', size: 12 }
+        ]
+    };
+    const reads = [];
+    const ensured = [];
+    const notifications = [];
+    const imports = [];
+    const modules = new Map([
+        ['core.ui', { api: { showNotification: (text) => notifications.push(text) } }],
+        ['core.inventory', {
+            api: {
+                getItems: (path) => tree[path.join('/')] || [],
+                readFiles: async (records) => {
+                    reads.push(...records);
+                    return records.map((record) => ({
+                        meta: { name: 'notes.md' },
+                        blob: new Blob(['hello grid'])
+                    }));
+                }
+            }
+        }],
+        ['core.files', {
+            api: {
+                ensureBlob: async (id, meta) => {
+                    ensured.push(meta);
+                    return new Blob(['local']);
+                }
+            }
+        }]
+    ]);
+
+    const instance = Object.assign({}, clientDefinition, {
+        grid: { modules },
+        views: new Set(),
+        importProgress: null,
+        disposed: false,
+        _renderAll() {},
+        _hideImportOverlay() {},
+        async _refreshWorkspaceFiles() { return []; },
+        async _request(type, payload) {
+            imports.push([type, payload.name, payload.directory]);
+            return { path: `inventory/${payload.name}`, name: payload.name };
+        }
+    });
+
+    await instance._importDrop({
+        records: [{ cid: 'big', path: [] }, { cid: 'small', path: [] }],
+        localFiles: [{ hash: 'b'.repeat(64), name: 'huge-local.bin', mimeType: '', size: OVER_CAP }]
+    }, {});
+
+    // readFiles/ensureBlob materialize the blob, which can pull a referenced or
+    // peer-held file in full; the cap has to bite before that happens.
+    assert.deepEqual(reads, [{ cid: 'small', path: [] }]);
+    assert.deepEqual(ensured, []);
+    assert.deepEqual(imports, [['workspace/import', 'notes.md', undefined]]);
+    assert.equal(instance.importProgress, null);
+    const summary = notifications.join(' ');
+    assert.match(summary, /Imported 1 files into the IDE workspace/);
+    assert.match(summary, /2 failed: huge\.bin — Files over 25 MB/);
+});
+
+test('oversized entries are split out of a drop plan by their listed size', () => {
+    const jobs = [
+        { name: 'ok.txt', size: 10 },
+        { name: 'big.bin', size: 26 * 1024 * 1024 },
+        { name: 'unknown.bin', size: 0 }
+    ];
+    const { ready, oversized } = partitionOversizedImports(jobs);
+    // A missing size cannot be preflighted; _importBlob still checks the blob.
+    assert.deepEqual(ready.map((job) => job.name), ['ok.txt', 'unknown.bin']);
+    assert.deepEqual(oversized.map((job) => job.name), ['big.bin']);
 });
 
 test('the pinned managed release tables are complete', () => {

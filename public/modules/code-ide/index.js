@@ -22,6 +22,7 @@ const INVENTORY_DRAG_MIME = 'application/x-grid-inventory';
 const LOCAL_FILE_DRAG_MIME = 'application/x-grid-local-file';
 const MAX_DROP_FILES = 64;
 const MAX_DROP_DEPTH = 8;
+const OVERSIZED_IMPORT_MESSAGE = 'Files over 25 MB cannot be imported into the workspace';
 
 export const manifest = {
     id: 'ext.code-ide',
@@ -166,6 +167,20 @@ export function planWorkspaceImports(records = [], {
         visit(meta, parentPath, [], 0);
     }
     return { entries, truncated, skipped };
+}
+
+// Split a drop plan on the transfer cap using the sizes the inventory already
+// listed. Reading first would materialize every blob through ensureBlob — a
+// referenced or peer-held file is fetched in full — only for the import to
+// refuse it afterwards. The Import picker disables the same rows by item.size.
+export function partitionOversizedImports(jobs = [], maxBytes = MAX_TRANSFER_BYTES) {
+    const ready = [];
+    const oversized = [];
+    for (const job of jobs) {
+        if (Number(job?.size) > maxBytes) oversized.push(job);
+        else ready.push(job);
+    }
+    return { ready, oversized };
 }
 
 function formatBytes(size) {
@@ -699,9 +714,9 @@ export default {
     },
 
     async _importBlob(name, blob, directory = []) {
-        if (blob.size > MAX_TRANSFER_BYTES) {
-            throw new Error('Files over 25 MB cannot be imported into the workspace');
-        }
+        // Still checked after the read: a drop preflights on listed sizes, but
+        // an entry can arrive without usable size metadata.
+        if (blob.size > MAX_TRANSFER_BYTES) throw new Error(OVERSIZED_IMPORT_MESSAGE);
         const buffer = new Uint8Array(await blob.arrayBuffer());
         return await this._request('workspace/import', {
             name,
@@ -744,6 +759,7 @@ export default {
             ...plan.entries.map((entry) => ({
                 name: entry.name,
                 directory: entry.directory,
+                size: entry.size,
                 read: async () => {
                     const [stored] = await inventory
                         ?.readFiles?.([{ cid: entry.cid, path: entry.path }]) || [];
@@ -754,6 +770,7 @@ export default {
             ...payload.localFiles.map((file) => ({
                 name: file.name,
                 directory: [],
+                size: file.size,
                 read: async () => {
                     const blob = await files?.ensureBlob?.(
                         null, { hash: file.hash, mimeType: file.mimeType });
@@ -773,13 +790,16 @@ export default {
             return;
         }
 
-        const failures = [];
+        // Refused before a single byte is read, so an oversized drop never
+        // makes the renderer or the backend fetch the blob behind it.
+        const { ready, oversized } = partitionOversizedImports(jobs);
+        const failures = oversized.map((job) => `${job.name} — ${OVERSIZED_IMPORT_MESSAGE}`);
         let imported = 0;
         let lastResult = null;
-        this.importProgress = { done: 0, total: jobs.length };
+        this.importProgress = { done: failures.length, total: jobs.length };
         this._renderAll();
         try {
-            for (const job of jobs) {
+            for (const job of ready) {
                 try {
                     const { name, blob } = await job.read();
                     lastResult = await this._importBlob(name, blob, job.directory);
