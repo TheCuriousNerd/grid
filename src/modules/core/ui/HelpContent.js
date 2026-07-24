@@ -604,9 +604,16 @@ const BUILT_IN_HELP_PAGES = [
             available locally.</p>
             <p>Double-click or press <kbd>ENTER</kbd> to open a compatible text, image, PDF, or model in a
             managed 2D Grid viewer first; other types open externally. The right-click menu calls that preview
-            action <strong>Open in Space</strong>, and also offers <strong>Open External</strong> or
-            <strong>Save to Disk</strong>. Use the viewer's cube control if you later want it in 3D. Missing or
-            changed referenced originals remain listed but cannot be opened or dragged.</p>
+            action <strong>Open in Space</strong>, and also offers <strong>Open External</strong>,
+            <strong>Save to Disk</strong>, and <strong>Properties</strong>. Use the viewer's cube control if you
+            later want it in 3D. Missing or changed referenced originals remain listed but cannot be opened or
+            dragged.</p>
+            <p><strong>Properties</strong> inspects one stored file: its name and any other names it has been
+            saved under, kind, size, whether it is a Grid-managed copy or a referenced original, how many
+            objects in this space use it, when it was stored and last used, and its full SHA-256. The
+            <strong>Data</strong> tab shows live transfer and storage state. Because the list describes bytes
+            rather than objects, the window follows the content hash: it stays accurate while the file's state
+            changes, and removing an object that used those bytes does not delete them.</p>
             <h3>Prefabs</h3>
             <p>Right-click a supported world object and choose <strong>Save as Prefab</strong>. The
             <strong>Prefabs</strong> tab keeps its appearance, scale, rotation, components, drag-lock state,
