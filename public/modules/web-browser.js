@@ -201,8 +201,14 @@ export function buildBrowserGuestContent(params = {}, doc = globalThis.document,
             loading = !!state.loading;
             reload.textContent = loading ? '✕' : '⟳';
             reload.title = loading ? 'Stop' : 'Reload';
-            status.textContent = state.error || '';
-            status.style.display = state.error ? 'block' : 'none';
+            // A fullscreen page covers this whole window, including the bar
+            // these controls live in, so the only useful thing the chrome can
+            // do is name the way out — and it has to be readable the moment
+            // the page leaves fullscreen again.
+            status.textContent = state.error
+                || (state.fullscreen ? 'Full screen — press Escape to leave' : '');
+            status.style.color = state.error ? '#f88' : '#8b97a6';
+            status.style.display = (state.error || state.fullscreen) ? 'block' : 'none';
         });
     };
 

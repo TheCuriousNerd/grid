@@ -1,246 +1,44 @@
 const { contextBridge, ipcRenderer, webUtils } = require('electron');
 
-// Sandboxed Electron preloads have a deliberately tiny `require` surface and
-// cannot load local CommonJS modules. Keep this small authority queue inline
-// so context isolation and the renderer sandbox remain enabled.
-const DEFAULT_GRANT_TTL_MS = 7 * 24 * 60 * 60 * 1000;
-const DEFAULT_GRANT_LIMIT = 4096;
+// Local-file references.
+//
+// `webUtils.getPathForFile` is the whole mechanism: it brand-checks a genuine,
+// browser-vended File and returns its disk path. Measured on Electron 43 —
+// a forged plain object carrying the same public metadata (including its own
+// `path` field) THROWS, and a synthetic `new File([...])` with no disk backing
+// returns an empty string. So the authority is bound to an object only the
+// browser can mint, and no capture queue is needed to prove provenance.
+//
+// This replaces an Electron 28 shaped mechanism: back then the nonstandard
+// `File.path` was the only way to recover a path, it could only be trusted
+// while handling a real trusted `drop` event, and a bounded, TTL'd queue
+// carried each grant from that event to the later bridge call. `File.path` was
+// removed in Electron 32, so that queue could never again be populated — it
+// was unreachable code implementing a security mechanism, which is the worst
+// kind to leave lying around.
+//
+// One behavior change falls out of this: the old queue deliberately did not
+// traverse dropped directories, so files inside one could never be referenced
+// and were always copied. That was a limitation of metadata-keyed matching,
+// not a policy, and the brand check does not share it.
 
-function normalizeCaptureKey(value) {
-    if (value === null || value === undefined || value === '') return '';
-    if (typeof value !== 'string' || value.length > 64) return null;
-    const match = /^(\d+(?:\.\d+)?):(\d+)$/.exec(value);
-    if (!match) return null;
-    const timestamp = Number(match[1]);
-    const itemIndex = Number(match[2]);
-    if (!Number.isFinite(timestamp) || timestamp < 0 || timestamp > Number.MAX_SAFE_INTEGER ||
-        !Number.isSafeInteger(itemIndex) || itemIndex < 0 || itemIndex > 100000) return null;
-    return `${String(timestamp)}:${String(itemIndex)}`;
-}
-
-function grantMetadataKey(value, referencePath = null, captureKey = null) {
-    if (!value || typeof value !== 'object') return null;
-    const normalizedCaptureKey = normalizeCaptureKey(captureKey);
-    if (normalizedCaptureKey === null) return null;
-    const name = typeof value.name === 'string' ? value.name : null;
-    const size = Number(value.size);
-    const lastModified = Number(value.lastModified);
-    const type = typeof value.type === 'string' ? value.type : '';
-    const relativePath = typeof referencePath === 'string' && referencePath.length > 0
-        ? referencePath
-        : (typeof value.webkitRelativePath === 'string' ? value.webkitRelativePath : '');
-    if (name === null || !Number.isSafeInteger(size) || size < 0 ||
-        !Number.isFinite(lastModified) || lastModified < 0) return null;
-    return JSON.stringify([
-        name, size, Math.trunc(lastModified), type, relativePath, normalizedCaptureKey
-    ]);
-}
-
-function createDroppedFileReferenceQueue({
-    now = () => Date.now(),
-    ttlMs = DEFAULT_GRANT_TTL_MS,
-    maxEntries = DEFAULT_GRANT_LIMIT
-} = {}) {
-    const entryLimit = Number.isSafeInteger(maxEntries) && maxEntries > 0
-        ? maxEntries
-        : DEFAULT_GRANT_LIMIT;
-    const grants = [];
-    const captures = new Map();
-    const prune = () => {
-        const cutoff = now() - ttlMs;
-        for (let index = grants.length - 1; index >= 0; index--) {
-            if (grants[index].createdAt <= cutoff) grants.splice(index, 1);
-        }
-        for (const [id, capture] of captures) {
-            if (capture.createdAt <= cutoff) captures.delete(id);
-        }
-    };
-    const beginCapture = (file, referencePath = null, captureKey = null) => {
-        const key = grantMetadataKey(file, referencePath, captureKey);
-        if (!key) return null;
-        prune();
-        if (captures.size >= entryLimit) return null;
-        const id = globalThis.crypto.randomUUID();
-        captures.set(id, {
-            id,
-            key,
-            createdAt: now(),
-            claimed: false,
-            cancelled: false
-        });
-        return id;
-    };
-    const removeCapture = (id) => {
-        const capture = captures.get(id);
-        if (!capture) return false;
-        captures.delete(id);
-        const grantIndex = grants.findIndex((entry) => entry.id === id);
-        if (grantIndex >= 0) grants.splice(grantIndex, 1);
-        return true;
-    };
-    return Object.freeze({
-        beginCapture,
-        grant(file, sourcePath, referencePath = null, captureId = null, captureKey = null) {
-            const key = grantMetadataKey(file, referencePath, captureKey);
-            if (!key || typeof sourcePath !== 'string' || sourcePath.length === 0) return false;
-            prune();
-            let capture = captureId ? captures.get(captureId) : null;
-            if (captureId && (!capture || capture.key !== key || capture.cancelled)) return false;
-            if (grants.length >= entryLimit) return false;
-            if (!capture) {
-                captureId = beginCapture(file, referencePath, captureKey);
-                capture = captureId ? captures.get(captureId) : null;
-            }
-            if (!capture) return false;
-            grants.push({
-                id: capture.id,
-                key,
-                sourcePath,
-                expectedSize: Number(file.size),
-                expectedLastModified: Number(file.lastModified),
-                createdAt: now()
-            });
-            return true;
-        },
-        has(candidate, referencePath = null, captureKey = null) {
-            const key = grantMetadataKey(candidate, referencePath, captureKey);
-            if (!key) return false;
-            prune();
-            return grants.some((entry) => entry.key === key);
-        },
-        claim(candidate, referencePath = null, grantId = null, captureKey = null) {
-            const key = grantMetadataKey(candidate, referencePath, captureKey);
-            if (!key) return null;
-            prune();
-            const capture = typeof grantId === 'string' && grantId.length > 0
-                ? captures.get(grantId)
-                : Array.from(captures.values()).find((entry) =>
-                    entry.key === key && !entry.claimed && !entry.cancelled);
-            if (!capture || capture.key !== key || capture.cancelled) return null;
-            capture.claimed = true;
-            return capture.id;
-        },
-        isCapturePending(captureId) {
-            prune();
-            const capture = captures.get(captureId);
-            return !!capture && !capture.cancelled;
-        },
-        acquire(candidate, referencePath = null, grantId = null, captureKey = null) {
-            const key = grantMetadataKey(candidate, referencePath, captureKey);
-            if (!key) return null;
-            prune();
-            const index = typeof grantId === 'string' && grantId.length > 0
-                ? grants.findIndex((entry) => entry.id === grantId && entry.key === key)
-                : grants.findIndex((entry) => entry.key === key && entry.leased !== true);
-            if (index < 0) return null;
-            const entry = grants[index];
-            entry.leased = true;
-            return {
-                grantId: entry.id,
-                sourcePath: entry.sourcePath,
-                expectedSize: entry.expectedSize,
-                expectedLastModified: entry.expectedLastModified
-            };
-        },
-        release(candidate, referencePath = null, grantId = null, captureKey = null) {
-            const key = grantMetadataKey(candidate, referencePath, captureKey);
-            if (!key) return false;
-            prune();
-            const index = typeof grantId === 'string' && grantId.length > 0
-                ? grants.findIndex((entry) => entry.id === grantId && entry.key === key)
-                : grants.findIndex((entry) => entry.key === key && entry.leased !== true);
-            if (index < 0) return false;
-            return removeCapture(grants[index].id);
-        },
-        cancel(candidate, referencePath = null, grantId = null, captureKey = null) {
-            const key = grantMetadataKey(candidate, referencePath, captureKey);
-            if (!key) return false;
-            prune();
-            const capture = typeof grantId === 'string' && grantId.length > 0
-                ? captures.get(grantId)
-                : Array.from(captures.values()).find((entry) =>
-                    entry.key === key && !entry.cancelled);
-            if (!capture || capture.key !== key) return false;
-            return removeCapture(capture.id);
-        }
-    });
-}
-
-const droppedFiles = createDroppedFileReferenceQueue();
 function supportedPathFor(file) {
     if (!file || typeof file !== 'object' || !webUtils?.getPathForFile) return null;
     try {
         const sourcePath = webUtils.getPathForFile(file);
         return typeof sourcePath === 'string' && sourcePath.length > 0 ? sourcePath : null;
     } catch {
-        // webUtils brand-checks genuine disk-backed File objects. A fabricated
-        // plain object is not a file authority.
+        // The brand check throws for anything that is not a genuine File, so a
+        // fabricated plain object is not a filesystem authority.
         return null;
     }
 }
 
-function trustedLegacyPath(file) {
-    // Electron 28 predates webUtils.getPathForFile. Read File.path only here,
-    // while handling a genuine trusted browser event; bridge method arguments
-    // are never consulted for a path.
-    try {
-        return typeof file?.path === 'string' && file.path.length > 0 ? file.path : null;
-    } catch {
-        return null;
-    }
-}
-
-function grantTrustedFile(file, referencePath = null, captureKey = null) {
-    const sourcePath = supportedPathFor(file) || trustedLegacyPath(file);
-    if (!sourcePath) return false;
-    // Electron 29+ can recover a genuine File's path at bridge-call time, so
-    // it does not need to occupy the legacy Electron 28 authority queue.
-    if (supportedPathFor(file)) return true;
-    const captureId = droppedFiles.beginCapture(file, referencePath, captureKey);
-    if (!captureId) return false;
-    if (droppedFiles.grant(file, sourcePath, referencePath, captureId, captureKey)) return true;
-    droppedFiles.cancel(file, referencePath, captureId, captureKey);
-    return false;
-}
-
-// Capture before Grid's document-level drop handler starts an ingest. Only a
-// browser-generated trusted event can seed this path queue; synthetic events
-// and direct calls to window.gridDesktop cannot add an arbitrary path.
-window.addEventListener('drop', (event) => {
-    if (!event.isTrusted) return;
-    const items = Array.from(event.dataTransfer?.items || []);
-    if (items.length > 0) {
-        // getAsFile() is synchronous. Capture direct items in their exact
-        // DataTransfer order so identical public metadata cannot swap disk
-        // paths. Directories are deliberately not traversed here.
-        for (let index = 0; index < items.length; index++) {
-            const item = items[index];
-            if (item.kind !== 'file') continue;
-            const entry = item.webkitGetAsEntry?.() || null;
-            if (entry?.isDirectory) continue;
-            const file = item.getAsFile?.() || null;
-            if (!file) continue;
-            const captureKey = normalizeCaptureKey(`${String(event.timeStamp)}:${index}`);
-            if (captureKey) grantTrustedFile(file, entry?.fullPath || null, captureKey);
-        }
-        return;
-    }
-}, true);
-
-async function waitForLegacyGrant(file, referencePath = null, grantId = null, captureKey = null) {
-    // Electron 28 has no webUtils brand check, so only a coordinate captured
-    // from the same trusted direct-drop event may resolve filesystem authority.
-    // Missing/invalid keys fail immediately; there is no metadata-only FIFO.
-    if (!captureKey) return null;
-    const captureId = droppedFiles.claim(file, referencePath, grantId, captureKey);
-    if (!captureId || !droppedFiles.isCapturePending(captureId)) return null;
-    return droppedFiles.acquire(file, referencePath, captureId, captureKey);
-}
 
 // In-Grid browser panels. The guest element is built here, in the preload's
 // isolated world, and the module never receives a reference to it.
 //
-// Two constraints shape this, both measured in Electron 28:
+// Two constraints shape this, both measured on Electron 28 and still true on 43:
 //   * `window.customElements` is null in a sandboxed preload's isolated world,
 //     and an element created here upgrades in the MAIN world — so this code
 //     can set attributes and styles but cannot call any webview method. That
@@ -443,47 +241,35 @@ contextBridge.exposeInMainWorld('gridDesktop', Object.freeze({
         });
     },
 
-    canReferenceFile(file, referencePath = null, captureKey = null) {
-        return supportedPathFor(file) !== null ||
-            droppedFiles.has(file, referencePath, captureKey);
+    canReferenceFile(file) {
+        return supportedPathFor(file) !== null;
     },
 
-    async prepareFileReference(file, referencePath = null, grantId = null, captureKey = null) {
-        const supportedPath = supportedPathFor(file);
-        const grant = supportedPath
-            ? {
-                sourcePath: supportedPath,
-                expectedSize: Number.isSafeInteger(file?.size) ? file.size : null,
-                expectedLastModified: Number.isFinite(file?.lastModified) ? file.lastModified : null
-            }
-            : await waitForLegacyGrant(file, referencePath, grantId, captureKey);
-        if (!grant) {
-            throw new Error('The selected file does not have a recent user-granted disk reference');
+    async prepareFileReference(file) {
+        const sourcePath = supportedPathFor(file);
+        if (!sourcePath) {
+            throw new Error('The selected file does not have a user-granted disk reference');
         }
-        try {
-            const prepared = await ipcRenderer.invoke('grid:prepare-file-reference', grant);
-            return {
-                ...prepared,
-                referenceGrantId: grant.grantId || null
-            };
-        } catch (error) {
-            // Token creation failed before the renderer learned the opaque
-            // lease id. Release that exact legacy grant here or repeated bad
-            // paths could occupy the bounded queue for its full TTL.
-            if (grant.grantId) {
-                droppedFiles.release(file, referencePath, grant.grantId, captureKey);
-            }
-            throw error;
-        }
+        const prepared = await ipcRenderer.invoke('grid:prepare-file-reference', {
+            sourcePath,
+            expectedSize: Number.isSafeInteger(file?.size) ? file.size : null,
+            expectedLastModified: Number.isFinite(file?.lastModified) ? file.lastModified : null
+        });
+        // The renderer still threads a lease id through its reference flow.
+        // There is no lease to hold any more — authority is re-derived from the
+        // File itself on every call — so the field stays, always null, rather
+        // than forcing a rename through StorageManager and FileManager.
+        return { ...prepared, referenceGrantId: null };
     },
 
-    releaseFileReference(file, referencePath = null, grantId = null, captureKey = null) {
-        if (supportedPathFor(file)) return true;
-        return droppedFiles.release(file, referencePath, grantId, captureKey);
+    // Retained so the renderer's reference flow keeps its shape. There is no
+    // bounded queue left to release into or cancel out of: a genuine File
+    // resolves on demand and a forged one never resolves at all.
+    releaseFileReference() {
+        return true;
     },
 
-    cancelFileReference(file, referencePath = null, grantId = null, captureKey = null) {
-        if (supportedPathFor(file)) return true;
-        return droppedFiles.cancel(file, referencePath, grantId, captureKey);
+    cancelFileReference() {
+        return true;
     }
 }));
