@@ -21,7 +21,7 @@ import {
 } from './SelectionAppearance.js';
 import { keyboardEventTargetsInteractiveUI } from '../input/InputController.js';
 import { createModelGLTFLoader } from '../assets/ModelAssetLoader.js';
-import { isMarkdownFile, renderMarkdown } from './MarkdownRenderer.js';
+import { hydrateMarkdownView, isMarkdownFile, renderMarkdown } from './MarkdownRenderer.js';
 import {
     attachmentPropertiesForWorldMatrix,
     getParentAttachmentComponent,
@@ -4637,6 +4637,54 @@ export class WorldInteractions {
         return `${owner.slice(0, 12)}…`;
     }
 
+    // A link inside a previewed Markdown file. The file may have come from
+    // another profile or peer, so it never gets to navigate Grid's own window
+    // and never reaches Electron's default popup path — the main window
+    // installs no window-open handler, so `target="_blank"` there would spawn
+    // an unmanaged BrowserWindow. Web pages go to the managed browser
+    // (ext.web-browser, or the desktop bridge that backs it) and only a plain
+    // browser tab is left as the fallback.
+    async _openMarkdownLink(url) {
+        const ui = () => this.grid.modules.get('core.ui')?.api;
+        const isWebPage = /^https?:/i.test(String(url || ''));
+        if (isWebPage) {
+            const browser = this.grid.modules.get('ext.web-browser')?.api;
+            if (typeof browser?.open === 'function') {
+                try {
+                    await browser.open(url, { mode: 'auto' });
+                    return;
+                } catch (error) {
+                    ui()?.showNotification?.(
+                        `Could not open ${url}: ${error?.message || error}`, 4000);
+                    return;
+                }
+            }
+            if (typeof globalThis.gridDesktop?.openBrowserWindow === 'function') {
+                try {
+                    await globalThis.gridDesktop.openBrowserWindow(url);
+                    return;
+                } catch (error) {
+                    ui()?.showNotification?.(
+                        `Could not open ${url}: ${error?.message || error}`, 4000);
+                    return;
+                }
+            }
+        }
+        if (globalThis.gridDesktop) {
+            // Desktop app with no managed target for this link. Showing the
+            // address beats handing it to Electron's default popup path.
+            ui()?.showNotification?.(
+                isWebPage
+                    ? `Install the Web Browser module to open ${url}`
+                    : `This file links to ${url}`,
+                5000
+            );
+            return;
+        }
+        // Plain web build (or a mailto: address there): the host browser owns it.
+        window.open(url, '_blank', 'noopener,noreferrer');
+    }
+
     // --- Managed file viewer window ---
     _openFileViewer(target) {
         if (!this.windowManager) return;
@@ -4904,7 +4952,9 @@ export class WorldInteractions {
                         }
                         .file-markdown-viewer ul, .file-markdown-viewer ol { padding-left: 1.7em; }
                         .file-markdown-viewer li + li { margin-top: 0.25em; }
-                        .file-markdown-viewer a { color: #75b7ff; }
+                        .file-markdown-viewer a.file-markdown-link {
+                            color: #75b7ff; cursor: pointer; text-decoration: underline;
+                        }
                         .file-markdown-viewer blockquote {
                             border-left: 3px solid #666b78; color: #b9bbc4;
                             padding: 0.15em 0 0.15em 1em;
@@ -4926,10 +4976,22 @@ export class WorldInteractions {
                         .file-markdown-viewer img { display: block; max-width: 100%; height: auto; border-radius: 4px; }
                         .file-markdown-viewer hr { border: 0; border-top: 1px solid #3a3b46; margin: 1.5em 0; }
                         .file-markdown-image-alt { color: #999; font-style: italic; }
+                        .file-markdown-remote-image {
+                            display: block; margin: 0.2em 0; padding: 7px 11px; cursor: pointer;
+                            border: 1px dashed #4a4c58; border-radius: 6px; background: #1c1d25;
+                            color: #b9bbc4; font: italic 12px/1.4 system-ui, sans-serif;
+                            text-align: left; max-width: 100%; overflow-wrap: anywhere;
+                        }
+                        .file-markdown-remote-image:hover { border-color: #6c7086; color: #dcdde4; }
                     `;
                     const rendered = document.createElement('article');
                     rendered.className = 'file-markdown-viewer';
                     rendered.innerHTML = renderMarkdown(source);
+                    // Rendered Markdown is inert until this runs: links carry no
+                    // href and remote images have not been fetched.
+                    hydrateMarkdownView(rendered, {
+                        openUrl: (url) => void this._openMarkdownLink(url)
+                    });
                     content.append(style, rendered);
                 } else {
                     const pre = document.createElement('pre');
