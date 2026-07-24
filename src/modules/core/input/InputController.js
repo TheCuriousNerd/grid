@@ -1,3 +1,17 @@
+// A focused browser panel is an arbitrary web page that may be showing a text
+// field, so it counts as both interactive and editable. Two selectors, because
+// two things can be focused: the <webview> itself when it sits in the light
+// DOM, and the panel's host div — which is what `document.activeElement`
+// reports for Grid's own panels, since the guest lives in a closed shadow root
+// and focus retargets to the host.
+//
+// Chromium normally routes keys straight to the focused guest's process, so
+// these keys never reach Grid at all and the checks below rarely fire. That is
+// not something to rely on: anything that injects keys into the host renderer
+// while a panel is focused bypasses the routing entirely and would otherwise
+// walk the avatar while the user types.
+const BROWSER_PANEL_SELECTOR = 'webview,[data-grid-browser-host]';
+
 const INTERACTIVE_KEYBOARD_SELECTOR = [
     'input',
     'textarea',
@@ -12,12 +26,23 @@ const INTERACTIVE_KEYBOARD_SELECTOR = [
     '[role="tab"]',
     '[role="menuitem"]',
     '[role="option"]',
-    '[data-grid-world-surface="true"]'
+    '[data-grid-world-surface="true"]',
+    BROWSER_PANEL_SELECTOR
 ].join(',');
+
+const EDITABLE_KEYBOARD_SELECTOR =
+    `input,textarea,select,[contenteditable="true"],${BROWSER_PANEL_SELECTOR}`;
+
+function isBrowserPanelTarget(element) {
+    const tagName = String(element.tagName || '').toLowerCase();
+    if (tagName === 'webview') return true;
+    return element.hasAttribute?.('data-grid-browser-host') === true;
+}
 
 export function isInteractiveKeyboardTarget(element) {
     if (!element || typeof element !== 'object') return false;
     if (element.isContentEditable) return true;
+    if (isBrowserPanelTarget(element)) return true;
     const tagName = String(element.tagName || '').toLowerCase();
     if (['input', 'textarea', 'select', 'button'].includes(tagName)) return true;
     if (tagName === 'a' && (element.href || element.getAttribute?.('href'))) return true;
@@ -27,9 +52,10 @@ export function isInteractiveKeyboardTarget(element) {
 export function isEditableKeyboardTarget(element) {
     if (!element || typeof element !== 'object') return false;
     if (element.isContentEditable) return true;
+    if (isBrowserPanelTarget(element)) return true;
     const tagName = String(element.tagName || '').toLowerCase();
     if (['input', 'textarea', 'select'].includes(tagName)) return true;
-    return !!element.closest?.('input,textarea,select,[contenteditable="true"]');
+    return !!element.closest?.(EDITABLE_KEYBOARD_SELECTOR);
 }
 
 export function keyboardEventTargetsInteractiveUI(event, documentRef = globalThis.document) {

@@ -64,6 +64,7 @@
     <button id="reload" title="Reload">&#8635;</button>
     <input id="address" type="text" spellcheck="false" autocomplete="off"
            placeholder="Enter a web address">
+    <button id="popin" title="Open this page in a Grid browser panel">&#8690;</button>
 </div>
 <div id="error"></div>
 <script>
@@ -72,6 +73,7 @@
     const forward = document.getElementById('forward');
     const reload = document.getElementById('reload');
     const address = document.getElementById('address');
+    const popin = document.getElementById('popin');
     const error = document.getElementById('error');
     let loading = false;
 
@@ -97,6 +99,13 @@
             if (event.key !== 'Enter') return;
             bridge.command('navigate', address.value).then(apply);
             address.blur();
+        });
+        // Hand the page back to a Grid browser panel, which can be placed in
+        // the world. Only the address travels: the panel browses in its own
+        // session, so a signed-in page will not arrive signed in.
+        popin.addEventListener('click', () => {
+            popin.disabled = true;
+            bridge.command('pop-in').catch(() => { popin.disabled = false; });
         });
     } else {
         error.textContent = 'This page is the Grid browser toolbar and only works inside a Grid browser window.';

@@ -52,12 +52,210 @@ export function hasDesktopBrowserBridge(target = globalThis) {
     return typeof target?.gridDesktop?.openBrowserWindow === 'function';
 }
 
-// Managed-window fallback content: URL bar + sandboxed iframe. Same iframe
-// posture as the Media Screen web surface — credentialless, no referrer,
-// scripts allowed but no ambient cookies/storage. Sites that send
-// X-Frame-Options/frame-ancestors will refuse to render here; the Electron
-// browser window has no such limitation.
-export function buildBrowserPanelContent(params = {}, doc = globalThis.document) {
+// Does this address name the local machine? A browser panel refuses those —
+// its session cancels every loopback request — while a desktop browser window
+// opens them, which is how `browse window localhost:5173` reaches a dev
+// server. Like normalizeWebUrl above this mirrors logic the Electron main
+// process owns authoritatively (isLoopbackHostname in electron/browser-urls.js);
+// here it only decides which surface to offer, never whether to allow.
+export function isLoopbackWebUrl(input) {
+    const url = normalizeWebUrl(input);
+    if (!url) return false;
+    let hostname;
+    try {
+        hostname = new URL(url).hostname.toLowerCase();
+    } catch {
+        return false;
+    }
+    if (hostname === 'localhost' || hostname.endsWith('.localhost')) return true;
+    if (hostname === '[::1]' || hostname === '[::]') return true;
+    const octets = hostname.split('.');
+    if (octets.length === 4 && octets.every((part) => /^\d{1,3}$/.test(part))) {
+        const first = Number(octets[0]);
+        return first === 127 || hostname === '0.0.0.0';
+    }
+    return false;
+}
+
+// The in-Grid panel can host a real browsing session only in the desktop app.
+// In a plain browser there is no such thing, and the sandboxed iframe below
+// stays exactly as it was.
+export function hasPanelBrowserBridge(target = globalThis) {
+    return typeof target?.gridDesktop?.browserPanel?.mount === 'function';
+}
+
+let nextHostId = 1;
+
+function navButton(doc, label, title) {
+    const button = doc.createElement('button');
+    button.type = 'button';
+    button.textContent = label;
+    button.title = title;
+    button.setAttribute('aria-label', title);
+    button.style.cssText = 'flex:none;width:26px;padding:5px 0;border:1px solid #2a3138;' +
+        'border-radius:6px;background:#1f252d;color:#cfd8e3;cursor:pointer;line-height:1;';
+    return button;
+}
+
+// Panel body backed by a real browser guest. The guest element itself is built
+// by the Electron preload inside a closed shadow root on this host div, so
+// nothing here — and nothing else in the renderer — ever holds a reference to
+// it. This function only produces the box it will live in, plus chrome driven
+// entirely by main-process state.
+export function buildBrowserGuestContent(params = {}, doc = globalThis.document, bridge = globalThis.gridDesktop) {
+    const { container, bar, address, go } = buildPanelShell(doc);
+
+    const host = doc.createElement('div');
+    const hostId = `grid-browser-${nextHostId++}`;
+    host.setAttribute('data-grid-browser-host', hostId);
+    // Wheel over a guest never reaches this document at all, so this opt-out
+    // only matters for the host's own non-guest area — but it belongs here,
+    // because with a closed shadow root elementFromPoint resolves to the host.
+    host.setAttribute('data-grid-window-wheel-control', 'true');
+    host.style.cssText = 'flex:1;min-height:0;background:#fff;';
+    const back = navButton(doc, '‹', 'Back');
+    const forward = navButton(doc, '›', 'Forward');
+    const reload = navButton(doc, '⟳', 'Reload');
+    bar.prepend(back, forward, reload);
+    back.disabled = true;
+    forward.disabled = true;
+
+    const popOut = navButton(doc, '⇱', 'Open in a desktop browser window');
+    const staySignedIn = navButton(doc, '🔒', 'Stay signed in on this panel');
+    bar.append(staySignedIn, popOut);
+
+    const status = doc.createElement('div');
+    status.style.cssText = 'flex:none;padding:0 8px 6px;background:#181d24;color:#f88;' +
+        'font-size:11px;display:none;';
+
+    container.appendChild(bar);
+    container.appendChild(status);
+    container.appendChild(host);
+
+    let surfaceId = null;
+    let loading = false;
+    const send = (action, payload) => {
+        if (!surfaceId) return;
+        bridge.browserPanel.command(surfaceId, action, payload).catch(() => {
+            // Main reports the failure through the state channel.
+        });
+    };
+    const navigate = (value) => {
+        const url = normalizeWebUrl(value);
+        if (url) send('navigate', { url });
+    };
+    wirePanelBar(address, go, navigate);
+    back.addEventListener('click', () => send('back'));
+    forward.addEventListener('click', () => send('forward'));
+    reload.addEventListener('click', () => send(loading ? 'stop' : 'reload'));
+    popOut.addEventListener('click', async () => {
+        if (!surfaceId) return;
+        popOut.disabled = true;
+        try {
+            await bridge.browserPanel.command(surfaceId, 'pop-out');
+        } catch {
+            popOut.disabled = false;
+            return;
+        }
+        // The surface is gone, so this panel has nothing left to show. Close
+        // the window when we own its handle; otherwise say what happened
+        // rather than leaving an empty white box.
+        //
+        // Main released its record as part of the pop-out, so tell the bridge
+        // to drop its side too. Clearing _gridBrowserSurface below stops the
+        // window's disposal path from ever reaching destroy(), and without
+        // this the detached guest element and its host would be retained for
+        // the life of the renderer.
+        bridge.browserPanel.forget?.(surfaceId);
+        surfaceId = null;
+        container._gridBrowserSurface = null;
+        if (typeof container._gridWindowHandle?.close === 'function') {
+            container._gridWindowHandle.close();
+            return;
+        }
+        bar.remove();
+        status.remove();
+        host.replaceChildren();
+        host.style.cssText = 'flex:1;min-height:0;display:flex;align-items:center;' +
+            'justify-content:center;background:#11151b;color:#8b97a6;font-size:12px;' +
+            'text-align:center;padding:16px;';
+        // Say it plainly: the cookie jars are separate on purpose, so a signed-in
+        // page will not arrive signed in.
+        host.textContent = 'Opened in a desktop browser window. ' +
+            'That window has its own separate sign-in.';
+    });
+
+    let unsubscribe = null;
+    const subscribe = (id) => {
+        unsubscribe?.();
+        unsubscribe = bridge.browserPanel.onState(id, (state) => {
+            if (!state) return;
+            // Every value here is computed in the main process from the live
+            // guest. The address in particular must never echo what was typed:
+            // a panel shares a window — and when placed, a compositing surface
+            // — with Grid's own chrome, so a stale address left on screen is a
+            // spoofing surface.
+            if (state.url && doc.activeElement !== address) address.value = state.url;
+            back.disabled = !state.canGoBack;
+            forward.disabled = !state.canGoForward;
+            loading = !!state.loading;
+            reload.textContent = loading ? '✕' : '⟳';
+            reload.title = loading ? 'Stop' : 'Reload';
+            status.textContent = state.error || '';
+            status.style.display = state.error ? 'block' : 'none';
+        });
+    };
+
+    let persist = params.persist === true;
+    const syncPersistChrome = () => {
+        staySignedIn.style.color = persist ? '#a78bfa' : '#cfd8e3';
+        staySignedIn.title = persist
+            ? 'Staying signed in on this panel — click to forget on exit'
+            : 'Stay signed in on this panel';
+        staySignedIn.setAttribute('aria-label', staySignedIn.title);
+        staySignedIn.setAttribute('aria-pressed', String(persist));
+    };
+    syncPersistChrome();
+
+    // A surface's session is fixed when its guest attaches, so changing this
+    // means a new surface. The page reloads, which is the same cost placement
+    // already has, and the address is carried across.
+    staySignedIn.addEventListener('click', async () => {
+        staySignedIn.disabled = true;
+        const current = address.value;
+        const previous = surfaceId;
+        surfaceId = null;
+        persist = !persist;
+        syncPersistChrome();
+        try {
+            if (previous) await bridge.browserPanel.destroy(previous);
+            const next = await bridge.browserPanel.create({ url: current || null, persist });
+            surfaceId = next.surfaceId;
+            subscribe(next.surfaceId);
+            await bridge.browserPanel.mount(next.surfaceId, hostId);
+            container._gridBrowserSurface = Promise.resolve(next);
+        } catch {
+            persist = !persist;
+            syncPersistChrome();
+        }
+        staySignedIn.disabled = false;
+    });
+
+    const ready = bridge.browserPanel.create({ url: normalizeWebUrl(params.url) || null, persist })
+        .then(async (surface) => {
+            surfaceId = surface.surfaceId;
+            if (surface.url) address.value = surface.url;
+            subscribe(surface.surfaceId);
+            await bridge.browserPanel.mount(surface.surfaceId, hostId);
+            return surface;
+        });
+    // For the module's own teardown. The id is opaque and grants nothing
+    // without passing main's owner and generation checks.
+    container._gridBrowserSurface = ready;
+    return container;
+}
+
+function buildPanelShell(doc) {
     const container = doc.createElement('div');
     container.style.cssText = 'display:flex;flex-direction:column;width:100%;height:100%;min-height:0;';
 
@@ -76,6 +274,38 @@ export function buildBrowserPanelContent(params = {}, doc = globalThis.document)
     go.style.cssText = 'flex:none;padding:5px 12px;border:1px solid #2a3138;border-radius:6px;' +
         'background:#1f252d;color:#cfd8e3;cursor:pointer;';
 
+    bar.appendChild(address);
+    bar.appendChild(go);
+    return { container, bar, address, go };
+}
+
+function wirePanelBar(address, go, navigate) {
+    go.addEventListener('click', () => navigate(address.value));
+    address.addEventListener('keydown', (event) => {
+        if (event.key === 'Enter') navigate(address.value);
+    });
+}
+
+// Managed-window fallback content: URL bar + sandboxed iframe. Same iframe
+// posture as the Media Screen web surface — credentialless, no referrer,
+// scripts allowed but no ambient cookies/storage. Sites that send
+// X-Frame-Options/frame-ancestors will refuse to render here; the Electron
+// browser window has no such limitation.
+export function buildBrowserPanelContent(params = {}, doc = globalThis.document) {
+    // In the desktop app the panel gets a real browsing session, which renders
+    // the frame-refusing sites the iframe below cannot. Everywhere else the
+    // iframe stays exactly as it was.
+    if (hasPanelBrowserBridge()) {
+        try {
+            return buildBrowserGuestContent(params, doc);
+        } catch {
+            // Over the surface cap, or the bridge failed. An iframe that shows
+            // some sites beats an empty panel.
+        }
+    }
+
+    const { container, bar, address, go } = buildPanelShell(doc);
+
     const frameHost = doc.createElement('div');
     frameHost.style.cssText = 'flex:1;min-height:0;background:#fff;';
 
@@ -93,14 +323,8 @@ export function buildBrowserPanelContent(params = {}, doc = globalThis.document)
         address.value = url;
         iframe.src = url;
     };
+    wirePanelBar(address, go, navigate);
 
-    go.addEventListener('click', () => navigate(address.value));
-    address.addEventListener('keydown', (event) => {
-        if (event.key === 'Enter') navigate(address.value);
-    });
-
-    bar.appendChild(address);
-    bar.appendChild(go);
     container.appendChild(bar);
     container.appendChild(frameHost);
 
@@ -112,25 +336,101 @@ export function buildBrowserPanelContent(params = {}, doc = globalThis.document)
     return container;
 }
 
+// Release the guest behind a panel body, if it has one. Safe to call for the
+// iframe path and safe to call twice.
+export async function releaseBrowserGuest(content, bridge = globalThis.gridDesktop) {
+    const pending = content?._gridBrowserSurface;
+    if (!pending || !bridge?.browserPanel?.destroy) return null;
+    content._gridBrowserSurface = null;
+    try {
+        const surface = await pending;
+        if (!surface?.surfaceId) return null;
+        await bridge.browserPanel.destroy(surface.surfaceId);
+        return surface.surfaceId;
+    } catch {
+        // The surface may already be gone with its renderer generation.
+        return null;
+    }
+}
+
+// Send a command to the guest behind a panel body, once its surface exists.
+// A no-op for the iframe path.
+export async function commandBrowserGuest(content, action, payload = {}, bridge = globalThis.gridDesktop) {
+    const pending = content?._gridBrowserSurface;
+    if (!pending || !bridge?.browserPanel?.command) return null;
+    try {
+        const surface = await pending;
+        if (!surface?.surfaceId) return null;
+        return await bridge.browserPanel.command(surface.surfaceId, action, payload);
+    } catch {
+        // The surface may have gone with its window or renderer generation.
+        return null;
+    }
+}
+
 export default {
+    // Shared window options for both producers: the `browse` command and the
+    // kind builder that rebuilds a placed panel after a reload.
+    _windowOptions(content) {
+        this.panelContents.add(content);
+        return {
+            title: 'Web Browser',
+            content,
+            width: 720,
+            height: 540,
+            resizable: true,
+            // Placing a window publicly serializes its `params` onto a
+            // replicated, persisted anchor — for this kind that is the address
+            // being browsed. A private placement keeps kind and params in
+            // owner-local storage and gives peers a generic anchor.
+            privatePlacement: true,
+            // Closing the window must release the guest; it is a main-process
+            // resource that the window's DOM teardown alone does not account
+            // for in the surface registry.
+            onDispose: () => {
+                this.panelContents.delete(content);
+                void releaseBrowserGuest(content);
+            },
+            // Hiding a window only stops it being drawn. A browsed page keeps
+            // running, and anything it is playing keeps playing — so a
+            // minimized panel, or one on a layer the user has switched away
+            // from, would keep making noise from nowhere.
+            onVisibilityChange: (visible) => {
+                void commandBrowserGuest(content, 'set-visible', { visible });
+            }
+        };
+    },
+
     async onLoad(grid, ctx) {
         this.grid = grid;
         // Electron browser window ids we spawned. Carried across a module
         // hot reload (the windows themselves live in the main process and
         // survive it); closed on a real unload.
         this.desktopWindowIds = new Set(ctx.previousState?.desktopWindowIds || []);
+        // Panel bodies that own a browser guest. Unlike the desktop windows
+        // above these do NOT survive our reload: a guest belongs to its DOM
+        // node, and core.ui destroys the window element while disposing our
+        // registrations. So there is nothing to carry — only to release.
+        this.panelContents = new Set();
 
         const ui = grid.modules.get('core.ui')?.api;
 
         // Window kind for the fallback panel so placed/persisted browser
         // windows rebuild after reloads. Builders must return fresh DOM.
-        ctx.use(ui?.registerWindowKind?.(WEB_BROWSER_WINDOW_KIND, (params = {}) => ({
-            title: 'Web Browser',
-            content: buildBrowserPanelContent(params),
-            width: 720,
-            height: 540,
-            resizable: true
-        })));
+        //
+        // The owner gate is a boundary, not a nicety. Adoption reads `kind`
+        // and `params` straight off a public anchor entity, and anchors
+        // replicate between peers and persist into saved spaces — so without
+        // this check, any peer (or any downloaded world) could make every
+        // client that has this module installed build a browser panel at an
+        // address of the sender's choosing. Resolve core.users live; it may
+        // hot-swap underneath us.
+        ctx.use(ui?.registerWindowKind?.(WEB_BROWSER_WINDOW_KIND, (params = {}, context) => {
+            const me = grid.modules.get('core.users')?.api?.getCurrentUser?.()?.publicKey;
+            // Fail closed: no identity means no adoption of a foreign anchor.
+            if (context?.entity && (!me || context.entity.data?.owner !== me)) return null;
+            return this._windowOptions(buildBrowserPanelContent(params));
+        }));
 
         ctx.use(ui?.registerHelpPage?.({
             id: `${grid.moduleId}:manual`,
@@ -150,6 +450,11 @@ export default {
                 other Grid window. Running <code>browse</code> with no address
                 opens the panel on its empty address bar. Some sites refuse to
                 be embedded in frames and will stay blank there.</p>
+                <p>Addresses on this machine — <code>localhost</code>,
+                <code>127.0.0.1</code> and the like — open in a desktop browser
+                window instead of a panel. A panel browses in a session that is
+                deliberately cut off from the local machine, so your dev server
+                would not load in one.</p>
                 <p>In the desktop app, <code>browse window &lt;url&gt;</code>
                 instead spawns a real browser window with back/forward/reload
                 controls and an isolated cookie session, separate from Grid
@@ -157,6 +462,18 @@ export default {
                 new tabs spawn additional browser windows.</p>
             `
         }, { owner: grid.moduleId }));
+
+        // A pop-out window handing its page back to a placeable panel.
+        // Registered through ctx.use so a module reload does not leave two
+        // listeners opening two panels for one click.
+        if (typeof globalThis.gridDesktop?.browserPanel?.onPopIn === 'function') {
+            ctx.use(globalThis.gridDesktop.browserPanel.onPopIn((url) => {
+                if (!normalizeWebUrl(url)) return;
+                this.api.open(url, { mode: 'panel' }).catch(() => {
+                    // Over the panel cap, or core.ui is mid-reload.
+                });
+            }));
+        }
 
         const consoleApi = grid.modules.get('core.console')?.api;
         consoleApi?.registerCommand?.('browse', async (args = []) => {
@@ -175,11 +492,13 @@ export default {
             try {
                 const opened = await this.api.open(requested || null, { mode });
                 consoleApi.log(
-                    opened.desktop
-                        ? `Opened browser window for ${opened.url}`
-                        : opened.url
-                            ? `Opened browser panel for ${opened.url}`
-                            : 'Opened an empty browser panel',
+                    opened.redirectedFromPanel
+                        ? `Opened a browser window for ${opened.url} — local addresses cannot open in a panel`
+                        : opened.desktop
+                            ? `Opened browser window for ${opened.url}`
+                            : opened.url
+                                ? `Opened browser panel for ${opened.url}`
+                                : 'Opened an empty browser panel',
                     '#0f8'
                 );
             } catch (error) {
@@ -216,27 +535,51 @@ export default {
                     }
                     return openDesktopWindow();
                 }
+                // A panel backed by a real browsing session cannot open the
+                // local machine: its partition cancels every loopback request,
+                // so a local address would produce a blank panel. A desktop
+                // browser window can, and is where a dev server belongs. This
+                // only applies with the panel bridge — the plain-browser iframe
+                // has no such restriction and keeps loading localhost fine.
+                if (url && hasPanelBrowserBridge() && isLoopbackWebUrl(url)) {
+                    if (mode === 'panel') {
+                        throw new Error(
+                            'Local addresses open in a desktop browser window: try browse window ' + url
+                        );
+                    }
+                    return { ...await openDesktopWindow(), redirectedFromPanel: true };
+                }
                 const uiApi = self.grid.modules.get('core.ui')?.api;
                 if (typeof uiApi?.createWindow !== 'function') {
                     if (mode === 'auto' && hasDesktopBrowserBridge()) return openDesktopWindow();
                     throw new Error('Grid windows are unavailable (core.ui is not ready)');
                 }
                 const params = url ? { url } : {};
-                uiApi.createWindow({
+                const content = buildBrowserPanelContent(params);
+                const handle = uiApi.createWindow({
                     kind: WEB_BROWSER_WINDOW_KIND,
                     params,
-                    title: 'Web Browser',
-                    content: buildBrowserPanelContent(params),
-                    width: 720,
-                    height: 540,
-                    resizable: true
+                    ...self._windowOptions(content)
                 });
+                // Lets the panel close its own window after handing the page
+                // to a desktop browser window. Adopted panels are rebuilt by
+                // the kind builder and have no handle; they show a note
+                // instead.
+                content._gridWindowHandle = handle;
                 return { desktop: false, url };
             }
         };
     },
 
     onUnload(grid, { reloading } = {}) {
+        // Panel guests go either way. core.ui disposes our window kind while
+        // tearing down this module's registrations, which removes the window
+        // element — and a guest belongs to its element. Releasing here keeps
+        // the main process's surface registry from holding records whose
+        // guests are already gone.
+        for (const content of this.panelContents) void releaseBrowserGuest(content);
+        this.panelContents.clear();
+
         if (reloading) {
             // The desktop windows live in the main process; keep tracking
             // them across our own hot reload.

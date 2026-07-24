@@ -7,6 +7,7 @@ import webBrowser, {
     WEB_BROWSER_WINDOW_KIND,
     buildBrowserPanelContent,
     hasDesktopBrowserBridge,
+    isLoopbackWebUrl,
     manifest,
     normalizeWebUrl
 } from '../public/modules/web-browser.js';
@@ -126,6 +127,94 @@ test('panel content embeds a hardened iframe at the requested URL', () => {
         assert.equal(blank.children[1].children[0].src, undefined);
         assert.equal(blank.children[0].children[0].value, undefined);
     }
+});
+
+test('placed browser panels are owner-only and never publish the browsed address', async (t) => {
+    globalThis.document = createStubDocument();
+    t.after(() => { delete globalThis.document; });
+
+    const { grid, ctx, state } = createFakeGrid();
+    let currentKey = 'me-key';
+    const realGet = grid.modules.get;
+    grid.modules.get = (id) => (id === 'core.users'
+        ? { api: { getCurrentUser: () => (currentKey ? { publicKey: currentKey } : null) } }
+        : realGet(id));
+
+    await webBrowser.onLoad(grid, ctx);
+    const builder = state.kinds.get(WEB_BROWSER_WINDOW_KIND);
+
+    // Placing serializes `params` onto the anchor unless the placement is
+    // private, and for this kind `params` is the address being browsed.
+    await webBrowser.api.open('example.com');
+    assert.equal(state.windows.at(-1).privatePlacement, true);
+
+    // A window with no anchor yet (a fresh desktop panel) always builds.
+    assert.ok(builder({ url: 'https://example.com/' }, {}));
+
+    const mine = builder({ url: 'https://example.com/' }, { entity: { data: { owner: 'me-key' } } });
+    assert.ok(mine, 'our own anchor is adopted');
+    assert.equal(mine.privatePlacement, true);
+
+    // A peer's anchor is refused. Anchors replicate and persist into saved
+    // spaces, so without this any peer could point our browser at their URL.
+    assert.equal(
+        builder({ url: 'https://evil.example/' }, { entity: { data: { owner: 'peer-key' } } }),
+        null
+    );
+
+    // Fail closed when there is no identity to compare against.
+    currentKey = null;
+    assert.equal(builder({}, { entity: { data: { owner: 'me-key' } } }), null);
+
+    webBrowser.onUnload(grid, {});
+});
+
+test('local addresses go to a desktop window, which is the surface that can open them', async (t) => {
+    globalThis.document = createStubDocument();
+    const opened = [];
+    globalThis.gridDesktop = {
+        async openBrowserWindow(url) { opened.push(url); return { id: 7, url }; },
+        async closeBrowserWindow() { return { closed: true }; },
+        // The panel bridge being present is what makes a panel a real browsing
+        // session, and what makes loopback unreachable from one.
+        browserPanel: { mount() {}, create() {}, command() {}, destroy() {}, onState() {} }
+    };
+    t.after(() => {
+        delete globalThis.document;
+        delete globalThis.gridDesktop;
+    });
+
+    const { grid, ctx, state } = createFakeGrid();
+    await webBrowser.onLoad(grid, ctx);
+
+    for (const local of [
+        'localhost:5173', 'http://127.0.0.1:8080/', 'http://[::1]/', 'http://0.0.0.0:9000/'
+    ]) {
+        assert.equal(isLoopbackWebUrl(local), true, local);
+    }
+    for (const remote of ['example.com', 'https://github.com/', 'http://127.0.0.1.nip.io/']) {
+        assert.equal(isLoopbackWebUrl(remote), false, remote);
+    }
+
+    // A panel session cancels every loopback request, so minting a panel here
+    // would leave a blank window with no explanation.
+    const result = await webBrowser.api.open('localhost:5173');
+    assert.equal(result.desktop, true);
+    assert.equal(result.redirectedFromPanel, true);
+    assert.deepEqual(opened, ['https://localhost:5173/']);
+    assert.equal(state.windows.length, 0, 'no panel was created');
+
+    // Asking for a panel explicitly gets a reason rather than a blank panel.
+    await assert.rejects(
+        () => webBrowser.api.open('http://127.0.0.1:8080/', { mode: 'panel' }),
+        /desktop browser window/
+    );
+
+    // Ordinary addresses still open as panels.
+    await webBrowser.api.open('example.com');
+    assert.equal(state.windows.length, 1);
+
+    webBrowser.onUnload(grid, {});
 });
 
 test('module opens managed panels without the desktop bridge', async (t) => {
