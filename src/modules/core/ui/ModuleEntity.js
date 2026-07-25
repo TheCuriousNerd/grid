@@ -157,6 +157,10 @@ export class ModuleEntity extends Entity {
     }
 
     async expand() {
+        // A queued toggle can still land after the chip is gone; rebuilding
+        // the platform then would leak geometry nothing disposes.
+        if (this._moduleDocsDestroyed) return;
+
         this.childContainer.visible = true;
 
         if (!this.platform) {
