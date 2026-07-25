@@ -241,6 +241,62 @@ test('AI Dev declares the core surfaces required by its in-world workflow', () =
     ]) {
         assert.ok(manifest.dependencies.includes(dependency), dependency);
     }
+    assert.equal(manifest.dataLifecycle, true);
+});
+
+test('AI Dev factory reset clears its client cache after the server confirms profile cleanup', async () => {
+    const removed = [];
+    let namespaceClears = 0;
+    let closed = 0;
+    let requested = null;
+    const instance = Object.assign({}, aiDev, {
+        grid: {
+            storage: {
+                clear() { namespaceClears += 1; }
+            },
+            modules: {
+                get(id) {
+                    if (id === 'core.storage') {
+                        return { api: { remove: (key) => removed.push(key) } };
+                    }
+                    return null;
+                }
+            }
+        },
+        socket: { close() { closed += 1; } },
+        threads: new Map([['thread-1', {}]]),
+        events: new Map([['thread-1', [{}]]]),
+        currentThreadId: 'thread-1',
+        workspaceFiles: [{}],
+        workspaceFilesTruncated: true,
+        workspaceSelectedPath: 'module.js',
+        workspacePreview: {},
+        workspaceFileCache: new Map([['module.js', {}]]),
+        workspaceFileCacheBytes: 42,
+        review: {},
+        limits: { maxSpaceActionsPerTurn: 99 },
+        limitsRevision: 0,
+        busy: true,
+        _request: async (type) => {
+            requested = type;
+            return { cleared: true, deletedThreads: 1 };
+        },
+        _setEmbodimentBusy() {},
+        _renderAll() {}
+    });
+
+    const result = await instance.onClearData();
+
+    assert.equal(requested, 'data/clear');
+    assert.deepEqual(result, { cleared: true, deletedThreads: 1 });
+    assert.equal(namespaceClears, 1);
+    assert.deepEqual(removed, ['aiDevCapabilitySession:v1', 'aiDevLimits:v1']);
+    assert.equal(instance.threads.size, 0);
+    assert.equal(instance.events.size, 0);
+    assert.equal(instance.workspaceFileCache.size, 0);
+    assert.equal(instance.currentThreadId, null);
+    assert.equal(instance.busy, false);
+    assert.equal(closed, 1);
 });
 
 test('AI Dev embodiment components link an interact trigger to the custom launcher', () => {

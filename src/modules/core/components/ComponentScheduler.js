@@ -16,6 +16,12 @@ export const COMPONENT_PHASES = Object.freeze([
     'events'
 ]);
 
+// Core structural transforms must reach the renderer even when ordinary
+// component work has consumed the shared CPU budget. Keep this as a private
+// scheduler capability instead of a string option that installed component
+// definitions could request for themselves.
+export const REQUIRED_COMPONENT_CPU = Symbol('required-component-cpu');
+
 const PHASE_INDEX = new Map(COMPONENT_PHASES.map((phase, index) => [phase, index]));
 const UNLIMITED = Number.POSITIVE_INFINITY;
 
@@ -646,6 +652,10 @@ export class ComponentScheduler {
         this._resetFrameUsage();
 
         const base = {
+            // One shared opaque identity follows every phase context for this
+            // frame. Structural runtimes use it for caches that must never
+            // leak across manager replacement or a scheduler frame-id reset.
+            frameToken: Object.freeze({}),
             frameId: this.frameId,
             realDelta: rawDelta,
             acceptedRealDelta,
@@ -905,6 +915,7 @@ export class ComponentScheduler {
                 gpu: nonNegative(options.cost?.gpu, 0)
             },
             budgetLimits: normalizeLimit(options.budgets || {}, this.budgets.instance),
+            requiredCpu: options[REQUIRED_COMPONENT_CPU] === true,
             disableAfter: positiveInteger(options.disableAfter, this.budgets.disableAfter),
             throttleFrames: positiveInteger(options.throttleFrames, this.budgets.throttleFrames),
             nextEligibleFrame: 0,
@@ -1368,6 +1379,7 @@ export class ComponentScheduler {
     }
 
     _hasCpuCapacity(task, estimate = 0) {
+        if (task.requiredCpu) return true;
         const amount = nonNegative(estimate, 0);
         if (amount > 0) return this._canSpend(task, { cpuMs: amount });
         return this._scopeDescriptors(task).every((scope) => {
@@ -1399,7 +1411,8 @@ export class ComponentScheduler {
         return this._scopeDescriptors(task).every((scope) => {
             const usage = this._usage(scope.kind, scope.key);
             return ['cpuMs', 'gpu', 'events'].every((metric) =>
-                usage[metric] <= scope.limits[metric] + Number.EPSILON);
+                (metric === 'cpuMs' && task.requiredCpu)
+                || usage[metric] <= scope.limits[metric] + Number.EPSILON);
         });
     }
 

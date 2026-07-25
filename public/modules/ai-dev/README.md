@@ -79,11 +79,27 @@ less-frequent controls:
 - **Safety limits** controls approval wait time, optional turn time, world
   actions per turn, files per turn, and per-file size. Values are profile-local
   preferences and remain bounded by server hard ceilings.
-- **Close current thread** releases the ephemeral app-server thread.
+- **Close current thread** deletes that saved AI Dev Codex thread.
 
 Approval requests now open a blocking card over the DEV conversation and also
 remain in the transcript. **Review later** dismisses only the popup; the request
 stays visible until it is answered or expires.
+
+## Durable conversations and reset
+
+AI Dev starts non-ephemeral Codex threads and stores a bounded per-profile
+thread index and transcript replay under `.addons/ai-dev/threads.json`. On a
+Grid/server restart it resumes each thread by Codex thread id with the same
+restricted permission profile and current workspace roots. Reloading,
+unloading, uninstalling, or reinstalling `ext.ai-dev` does not delete this
+state or the profile's private workspace.
+
+To return AI Dev to factory settings for the active Grid profile, open
+Cyberdeck → Modules, right-click `ext.ai-dev`, and choose **Clear related
+data**. After confirmation, Grid deletes that profile's saved Codex threads,
+private AI Dev workspace, pending attachments, pairing authorization,
+capability session, and saved safety limits while keeping the module installed.
+Other Grid profiles and other modules are not affected.
 
 ## Workspace review and files
 

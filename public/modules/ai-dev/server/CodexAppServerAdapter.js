@@ -277,7 +277,7 @@ export class CodexAppServerAdapter extends EventEmitter {
             clientInfo: {
                 name: 'grid_ai_dev',
                 title: 'Grid AI Dev',
-                version: '0.2.0'
+                version: '0.3.0'
             },
             capabilities: { experimentalApi: true }
         }, 15_000, { skipStart: true });
@@ -530,14 +530,30 @@ export class CodexAppServerAdapter extends EventEmitter {
         if (!this.permissionProfileId) {
             throw new Error('AI Dev restricted-read permissions are unavailable');
         }
-        const params = {
+        const params = this._threadRuntimeParams({
+            cwd,
+            mode,
+            runtimeWorkspaceRoots,
+        });
+        params.ephemeral = false;
+        params.dynamicTools = GRID_SPACE_DYNAMIC_TOOLS;
+        if (model) params.model = model;
+        const result = await this.request('thread/start', params);
+        return {
+            threadId: result?.thread?.id || result?.threadId || result?.id,
+            model: result?.model || result?.thread?.model || model,
+            effort: result?.reasoningEffort || result?.effort || null,
+            mode
+        };
+    }
+
+    _threadRuntimeParams({ cwd, mode = 'module', runtimeWorkspaceRoots = [cwd] } = {}) {
+        return {
             cwd,
             approvalPolicy: 'on-request',
             approvalsReviewer: 'user',
             permissions: this.permissionProfileId,
             runtimeWorkspaceRoots,
-            ephemeral: true,
-            dynamicTools: GRID_SPACE_DYNAMIC_TOOLS,
             developerInstructions: mode === 'module'
                 ? `${MODULE_HANDOFF_INSTRUCTIONS}${EMBODIED_DEV_INSTRUCTIONS}`.trim()
                 : ('Work only inside this Grid checkout. Prefer focused tests and preserve local-first,' +
@@ -547,10 +563,27 @@ export class CodexAppServerAdapter extends EventEmitter {
                     ' claim repository changes are loaded or installed and never invent invisible controls.' +
                     EMBODIED_DEV_INSTRUCTIONS).trim()
         };
+    }
+
+    async resumeThread({
+        threadId,
+        cwd,
+        model = null,
+        mode = 'module',
+        runtimeWorkspaceRoots = [cwd]
+    } = {}) {
+        if (!this.permissionProfileId) {
+            throw new Error('AI Dev restricted-read permissions are unavailable');
+        }
+        const params = {
+            threadId,
+            ...this._threadRuntimeParams({ cwd, mode, runtimeWorkspaceRoots }),
+            excludeTurns: true
+        };
         if (model) params.model = model;
-        const result = await this.request('thread/start', params);
+        const result = await this.request('thread/resume', params);
         return {
-            threadId: result?.thread?.id || result?.threadId || result?.id,
+            threadId: result?.thread?.id || result?.threadId || threadId,
             model: result?.model || result?.thread?.model || model,
             effort: result?.reasoningEffort || result?.effort || null,
             mode
@@ -607,12 +640,19 @@ export class CodexAppServerAdapter extends EventEmitter {
     }
 
     async closeThread(threadId) {
-        // AI Dev threads are intentionally ephemeral, so archive/delete are
-        // invalid. Stop any background terminals, then release this app-server
-        // connection's subscription; the server unloads an inactive thread.
+        return await this.releaseThread(threadId);
+    }
+
+    async releaseThread(threadId) {
         await this.request('thread/backgroundTerminals/clean', { threadId }).catch(() => {});
         await this.request('thread/unsubscribe', { threadId });
-        return { closed: true };
+        return { released: true };
+    }
+
+    async deleteThread(threadId) {
+        await this.request('thread/backgroundTerminals/clean', { threadId }).catch(() => {});
+        await this.request('thread/delete', { threadId });
+        return { deleted: true };
     }
 
     async stop() {
