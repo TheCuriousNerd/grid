@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import {
     getEntityPersistenceTransform,
+    getEntityPresentationBob,
     getEntityPresentationSpin
 } from '../../entities/Entity.js';
 
@@ -21,7 +22,7 @@ export function getParentAttachmentComponent(object) {
     ) || null;
 }
 
-function objectBaseMatrix(object, { spin = false } = {}) {
+function objectBaseMatrix(object, { presentation = false } = {}) {
     const position = new THREE.Vector3(
         finiteNumber(object?.position?.x, 0),
         finiteNumber(object?.position?.y, 0),
@@ -42,11 +43,19 @@ function objectBaseMatrix(object, { spin = false } = {}) {
     // Match Entity.onUpdate, which post-multiplies the ambient spin so the
     // object turns around its own axes. Descendants must see the same pose their
     // ancestor is actually rendering with.
-    const ambientSpin = spin ? getEntityPresentationSpin(object) : null;
+    const ambientSpin = presentation ? getEntityPresentationSpin(object) : null;
     if (ambientSpin) {
         quaternion.multiply(new THREE.Quaternion().setFromEuler(ambientSpin));
     }
-    return new THREE.Matrix4().compose(position, quaternion, scale);
+    const matrix = new THREE.Matrix4().compose(position, quaternion, scale);
+    // Entity.onUpdate adds the bob to the already-composed world position, so
+    // the chain adds it the same way. Without it a bobbing parent would hover
+    // away from the children still pinned to its authored position.
+    const ambientBob = presentation ? getEntityPresentationBob(object) : 0;
+    if (ambientBob) {
+        matrix.premultiply(new THREE.Matrix4().makeTranslation(0, ambientBob, 0));
+    }
+    return matrix;
 }
 
 /**
@@ -142,6 +151,11 @@ function attachmentLocalMatrix(properties = {}, presentationObject = null) {
     if (delta) local.multiply(delta);
     const spin = presentationSpinMatrix(presentationObject, properties);
     if (spin) local.multiply(spin);
+    // Bobbing is a hover along the parent's up axis, so it sits outside the
+    // attachment's own rotation and scale — the same place Entity.onUpdate adds
+    // it to an unparented object's world position.
+    const bob = getEntityPresentationBob(presentationObject);
+    if (bob) local.premultiply(new THREE.Matrix4().makeTranslation(0, bob, 0));
     return local;
 }
 
@@ -205,7 +219,7 @@ export function attachmentPropertiesForLocalMatrix(
  * pose so a transient frame can never be baked into a saved local transform.
  */
 export function resolveAttachmentWorldMatrix(object, entitiesApi, options = {}, visited = new Set()) {
-    const baseOptions = { spin: options.presentation === true };
+    const baseOptions = { presentation: options.presentation === true };
     if (!object?.id) {
         return { matrix: objectBaseMatrix(object, baseOptions), error: 'Attachment host is missing' };
     }
@@ -322,13 +336,15 @@ function restoreObjectMeshTransform(object) {
     object.mesh.position?.copy?.(object.position);
     if (object.mesh.rotation?.copy && object.rotation) object.mesh.rotation.copy(object.rotation);
     object.mesh.scale?.copy?.(object.scale);
-    // The authored fallback is still a rendered pose, so ambient spin belongs on
-    // it too — the base entity update leaves the mesh alone while an attachment
-    // component is enabled, error or not.
+    // The authored fallback is still a rendered pose, so ambient motion belongs
+    // on it too — the base entity update leaves the mesh alone while an
+    // attachment component is enabled, error or not.
     const spin = getEntityPresentationSpin(object);
     if (spin && object.mesh.quaternion?.multiply) {
         object.mesh.quaternion.multiply(new THREE.Quaternion().setFromEuler(spin));
     }
+    const bob = getEntityPresentationBob(object);
+    if (bob && Number.isFinite(object.mesh.position?.y)) object.mesh.position.y += bob;
     object.mesh.updateMatrix?.();
     object.mesh.updateMatrixWorld?.(true);
 }
