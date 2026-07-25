@@ -42,6 +42,12 @@ Electron bump (all were verified on 43):
   property is why B hides a browser panel (`minimize`, which sets `hidden` on the
   window element) instead of closing it — closing destroys the element, and a
   guest belongs to its element.
+- User activation is PER FRAME, and a video player usually sits in a subframe. A
+  full screen that propagates up from the clicked frame therefore looks
+  gesture-less to the top frame, which is why the panel's watcher reports from
+  every frame rather than only the top one. Entering a real full screen also
+  CONSUMES the activation, so the native `<video controls>` path always arrives
+  with none left and Chromium's own grant stands in for it.
 - A guest cannot survive its element MOVING in the DOM, and the state-preserving
   move does not help: re-measured on Chromium 150 with both `appendChild` and
   `Element.prototype.moveBefore`, a fresh guest attached and the document was new

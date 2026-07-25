@@ -205,8 +205,14 @@ export const PANEL_FULLSCREEN_SHIM_SOURCE = `(() => {
   // Deliberately not a call into Grid: the main world has no channel out. It
   // dispatches an event that the watcher in the isolated world answers, which is
   // what keeps a page from claiming to be full screen on its own say-so.
+  //
+  // Every frame reports, not just the top one. A video player usually lives in a
+  // subframe, and user activation is per-frame — so when full screen propagates up
+  // from the frame that was clicked, only THAT frame can say a gesture happened.
+  // Reporting from the top frame alone made an embedded player's full screen look
+  // gesture-less, and the panel kept its toolbar over a page that had already gone
+  // full screen inside it.
   var signal = function () {
-    if (!isTop) return;
     try { document.dispatchEvent(new Event('${FULLSCREEN_CHANGE_EVENT}')); } catch (e) {}
   };
 

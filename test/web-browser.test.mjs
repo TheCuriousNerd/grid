@@ -839,6 +839,20 @@ class PanelFakeElement {
 
     remove() { this.parentNode?.removeChild(this); }
 
+    insertBefore(node, reference) {
+        node.parentNode?.removeChild(node);
+        const index = reference ? this.children.indexOf(reference) : -1;
+        if (index === -1) this.children.push(node);
+        else this.children.splice(index, 0, node);
+        node.parentNode = this;
+        return node;
+    }
+
+    /** Layout the test assigns, since there is no engine to compute one. */
+    getBoundingClientRect() {
+        return this._rect || { left: 0, top: 0, width: 0, height: 0, right: 0, bottom: 0 };
+    }
+
     prepend(...nodes) {
         for (const [index, node] of nodes.entries()) {
             node.parentNode?.removeChild(node);
@@ -1277,5 +1291,139 @@ test('the remembered active tab counts among the pages that can be restored', as
     // restorable ones, which is 0, not its position in the full list.
     assert.deepEqual(readPanelSession(grid),
         { tabs: ['https://second.example/'], activeIndex: 0 });
+    await content._gridBrowserPanel.release();
+});
+
+test('the way out of full screen gets out of the way, unless nothing vouched for it', async (t) => {
+    const { grid } = createStorageGrid();
+    globalThis.grid = grid;
+    t.after(() => { delete globalThis.grid; });
+    const bridge = createPanelBridge();
+    const content = buildBrowserGuestContent({ url: 'https://example.com/' }, createPanelDocument(), bridge);
+    await settle();
+    const leave = content.button('Leave full screen');
+    const hotspot = content.children[1].children[1];
+
+    // A full screen with a gesture behind it: the button says its piece and then
+    // fades, because it sits over the page.
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    t.after(() => t.mock.timers.reset());
+    bridge.push('surface-1', {
+        url: 'https://example.com/', fullscreen: true, fullscreenContained: true,
+        fullscreenTrusted: true
+    });
+    assert.equal(leave.style.display, 'block');
+    assert.equal(leave.style.opacity, '1');
+    t.mock.timers.tick(3000);
+    assert.equal(leave.style.opacity, '0');
+    assert.equal(leave.style.pointerEvents, 'none', 'a faded button must not swallow clicks');
+
+    // Reaching for the corner brings it back. Pointer events over the page never
+    // reach this document, so the hotspot is the only thing that can notice.
+    await hotspot.fire('pointerenter');
+    assert.equal(leave.style.opacity, '1');
+    assert.equal(leave.style.pointerEvents, 'auto');
+    // Moving away starts the fade over.
+    await hotspot.fire('pointerleave');
+    t.mock.timers.tick(3000);
+    assert.equal(leave.style.opacity, '0');
+
+    // A full screen Grid could not tie to a gesture keeps the button on screen for
+    // as long as it lasts: it is the only sign that a page hid the panel's toolbar
+    // on its own say-so.
+    bridge.push('surface-1', { url: 'https://example.com/', fullscreen: false });
+    bridge.push('surface-1', {
+        url: 'https://example.com/', fullscreen: true, fullscreenContained: true,
+        fullscreenTrusted: false
+    });
+    assert.equal(leave.style.opacity, '1');
+    t.mock.timers.tick(10_000);
+    assert.equal(leave.style.opacity, '1', 'nothing vouched for this one, so it stays');
+    await content._gridBrowserPanel.release();
+});
+
+test('a tab says when it is making noise, and can be silenced from the strip', async (t) => {
+    const { grid } = createStorageGrid();
+    globalThis.grid = grid;
+    t.after(() => { delete globalThis.grid; });
+    const bridge = createPanelBridge();
+    const content = buildBrowserGuestContent({ url: 'https://example.com/' }, createPanelDocument(), bridge);
+    await settle();
+
+    // Silent: nothing to show.
+    bridge.push('surface-1', { url: 'https://example.com/', title: 'Quiet' });
+    assert.equal(content.button('Mute this tab'), null);
+
+    bridge.push('surface-1', { url: 'https://example.com/', title: 'Loud', audible: true });
+    const mute = content.button('Mute this tab');
+    assert.ok(mute, 'an audible tab shows a speaker');
+    assert.equal(mute.textContent, '🔊');
+
+    await mute.fire('click');
+    assert.deepEqual(bridge.calls.commands.at(-1),
+        { surfaceId: 'surface-1', action: 'set-muted', payload: { muted: true } });
+    // And stays showing while muted, so it can be turned back on.
+    const unmute = content.button('Unmute this tab');
+    assert.ok(unmute);
+    assert.equal(unmute.textContent, '🔇');
+    assert.equal(unmute.getAttribute('aria-pressed'), 'true');
+    await unmute.fire('click');
+    assert.deepEqual(bridge.calls.commands.at(-1),
+        { surfaceId: 'surface-1', action: 'set-muted', payload: { muted: false } });
+
+    // Hiding the panel no longer silences it: B hides the panel, and a video should
+    // keep playing while it is away.
+    const before = bridge.calls.commands.length;
+    content._gridBrowserPanel.setVisible(false);
+    const sent = bridge.calls.commands.slice(before);
+    assert.deepEqual(sent.map((c) => c.action), ['set-visible']);
+    assert.deepEqual(sent[0].payload, { visible: false });
+    await content._gridBrowserPanel.release();
+});
+
+test('tabs can be dragged into a different order, and the order is remembered', async (t) => {
+    const { grid } = createStorageGrid();
+    globalThis.grid = grid;
+    t.after(() => { delete globalThis.grid; });
+    const bridge = createPanelBridge();
+    const content = buildBrowserGuestContent({}, createPanelDocument(), bridge, {
+        restoreTabs: ['https://one.example/', 'https://two.example/', 'https://three.example/'],
+        restoreActiveIndex: 0
+    });
+    await settle();
+
+    const strip = content.children[0].children[0];
+    const chips = () => strip.children.filter((node) => node.getAttribute('role') === 'tab');
+    const labels = () => chips().map((chip) => chip.children[0].title);
+    assert.deepEqual(labels(),
+        ['https://one.example/', 'https://two.example/', 'https://three.example/']);
+
+    // Give the strip a layout: three 100px chips side by side.
+    chips().forEach((chip, index) => {
+        chip._rect = { left: index * 100, width: 100, top: 0, height: 24 };
+    });
+
+    // Pick up the first tab and drag it past the middle of the third.
+    const first = chips()[0];
+    await first.fire('pointerdown', { button: 0, clientX: 50, pointerId: 1 });
+    await first.fire('pointermove', { clientX: 260, pointerId: 1 });
+    assert.deepEqual(labels(),
+        ['https://two.example/', 'https://three.example/', 'https://one.example/'],
+        'the chip moved without the strip being rebuilt mid-gesture');
+    await first.fire('pointerup', { pointerId: 1 });
+
+    // The new order is what gets remembered, so reopening restores it.
+    await new Promise((resolve) => setTimeout(resolve, 450));
+    assert.deepEqual(readPanelSession(grid).tabs,
+        ['https://two.example/', 'https://three.example/', 'https://one.example/']);
+
+    // A click without movement is still a click, not a reorder.
+    const before = labels();
+    const middle = chips()[1];
+    middle._rect = { left: 100, width: 100, top: 0, height: 24 };
+    await middle.fire('pointerdown', { button: 0, clientX: 150, pointerId: 2 });
+    await middle.fire('pointermove', { clientX: 152, pointerId: 2 });
+    await middle.fire('pointerup', { pointerId: 2 });
+    assert.deepEqual(labels(), before, 'two pixels of slop is not a drag');
     await content._gridBrowserPanel.release();
 });
