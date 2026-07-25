@@ -38,7 +38,18 @@ Electron bump (all were verified on 43):
 - Hiding a tab's host div with `display:none` keeps its guest alive with no
   re-attach: the document keeps its identity, timers keep running and
   requestAnimationFrame pauses. That is what makes a panel's background tabs
-  cheap and is why they are mounted guests rather than saved URLs.
+  cheap and is why they are mounted guests rather than saved URLs. The same
+  property is why B hides a browser panel (`minimize`, which sets `hidden` on the
+  window element) instead of closing it — closing destroys the element, and a
+  guest belongs to its element.
+- A guest cannot survive its element MOVING in the DOM, and the state-preserving
+  move does not help: re-measured on Chromium 150 with both `appendChild` and
+  `Element.prototype.moveBefore`, a fresh guest attached and the document was new
+  (identity changed, scroll lost) in both cases. So placing a panel in the world
+  or retracting it reloads the page — exactly one load per transition, measured —
+  and that is a limit rather than a bug to fix. Scroll position is reported from
+  the isolated world and restored after the reload, which is the part of "where I
+  was" that can be recovered.
 
 ## Sources of Truth
 
