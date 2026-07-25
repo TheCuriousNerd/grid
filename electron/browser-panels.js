@@ -22,6 +22,7 @@
 
 import { ipcMain } from 'electron';
 
+import { copyGuestText, showGuestContextMenu } from './browser-menu.js';
 import { isMaterialPopupDisposition, takePopupToken } from './browser-popup-policy.js';
 import {
     classifyPanelKey,
@@ -212,6 +213,53 @@ function refuseNavigation(record, details) {
     pushState(record);
 }
 
+// Hand a URL from a guest to a real desktop browser window. The single path for
+// it, shared by window.open/target=_blank and the context menu's "open link"
+// items, so the rate limit and the URL policy cannot be routed around by
+// whichever one someone adds next. A human cannot outrun the token bucket, so
+// applying it to the menu costs nothing and keeps one thing to reason about.
+function openGuestLink(record, rawUrl) {
+    const refuse = () => {
+        record.blockedPopups = (record.blockedPopups || 0) + 1;
+        pushState(record);
+        return false;
+    };
+    const target = sanitizeGuestUrl(rawUrl);
+    if (!target) return refuse();
+    if (typeof deps.openExternalBrowser !== 'function') return refuse();
+    if (!takePopupToken(record)) return refuse();
+    try {
+        if (record.ownerKey.isDestroyed()) return refuse();
+        deps.openExternalBrowser(target, record.ownerKey);
+    } catch {
+        return refuse(); // URL rejected or window cap reached
+    }
+    return true;
+}
+
+// Walk Grid's own history, which is what a panel's back/forward means. The
+// guest's history cannot be used: a re-parent destroys the guest and its
+// replacement starts empty.
+function stepGuestHistory(record, delta) {
+    const next = record.historyIndex + delta;
+    if (next < 0 || next > record.history.length - 1) return false;
+    return replayHistory(record, next);
+}
+
+// Hand the page to a desktop browser window and give up the surface. Shared by
+// the panel's `pop-out` command and the context menu item, so the registry
+// release, the guest close and the window open stay in one place.
+function popOutGuest(record) {
+    const url = sanitizeBrowserUrl(record.currentUrl || '');
+    const owner = record.ownerKey;
+    leaveGuestFullscreen(record, { push: false });
+    registry.release(record.surfaceId);
+    releaseWindowFullscreenContainment(owner);
+    if (record.guest && !record.guest.isDestroyed()) record.guest.close();
+    if (!url || owner.isDestroyed()) return { poppedOut: true };
+    return { poppedOut: true, ...openExternalBrowserRef(url, owner) };
+}
+
 function wireGuest(record, guest) {
     // Guest-initiated navigation may not reach the local machine. will-navigate
     // alone is not enough: it does not fire for server-side redirects, and it
@@ -264,24 +312,12 @@ function wireGuest(record, guest) {
     // placeable, so letting window.open() mint one would let a page spawn
     // geometry in the user's world.
     guest.setWindowOpenHandler(({ url, disposition }) => {
-        const refuse = () => {
+        if (!isMaterialPopupDisposition(disposition)) {
             record.blockedPopups = (record.blockedPopups || 0) + 1;
             pushState(record);
             return { action: 'deny' };
-        };
-        const target = sanitizeGuestUrl(url);
-        if (!target) return refuse();
-        if (!isMaterialPopupDisposition(disposition)) return refuse();
-        if (typeof deps.openExternalBrowser !== 'function') return refuse();
-        // Same brake as the pop-out: a concurrent cap alone cannot stop a
-        // window.open() loop from refilling slots as fast as they are freed.
-        if (!takePopupToken(record)) return refuse();
-        try {
-            if (record.ownerKey.isDestroyed()) return refuse();
-            deps.openExternalBrowser(target, record.ownerKey);
-        } catch {
-            return refuse(); // URL rejected or window cap reached
         }
+        openGuestLink(record, url);
         return { action: 'deny' };
     });
 
@@ -327,6 +363,62 @@ function wireGuest(record, guest) {
                     meta: !!input.meta
                 }
                 : null
+        });
+    });
+
+    // Electron provides no default context menu for a webContents, so before
+    // this a right-click inside a panel did nothing at all.
+    guest.on('context-menu', (_event, params) => {
+        const owner = record.ownerKey;
+        if (!owner || owner.isDestroyed?.()) return;
+        if (record.guest !== guest || guest.isDestroyed()) return;
+        // The menu is asynchronous and a place/retract destroys and recreates the
+        // guest within milliseconds, so every action re-checks that the surface
+        // it was raised for is still the live one.
+        const alive = () => !!registry.get(record.surfaceId)
+            && record.guest === guest && !guest.isDestroyed();
+        const withState = (run) => () => {
+            if (!alive()) return;
+            run();
+            pushState(record);
+        };
+        showGuestContextMenu({
+            params,
+            window: owner,
+            surface: {
+                kind: 'panel',
+                // Grid's own history, not the guest's — see stepGuestHistory.
+                canGoBack: record.historyIndex > 0,
+                canGoForward: record.historyIndex < record.history.length - 1,
+                canPopOut: true,
+                allowDownloads: true
+            },
+            actions: {
+                back: withState(() => stepGuestHistory(record, -1)),
+                forward: withState(() => stepGuestHistory(record, 1)),
+                reload: withState(() => { record.lastError = null; guest.reload(); }),
+                undo: withState(() => guest.undo()),
+                redo: withState(() => guest.redo()),
+                cut: withState(() => guest.cut()),
+                copy: withState(() => guest.copy()),
+                paste: withState(() => guest.paste()),
+                'select-all': withState(() => guest.selectAll()),
+                'open-link': (item) => { if (alive()) openGuestLink(record, item.url); },
+                'open-image': (item) => { if (alive()) openGuestLink(record, item.url); },
+                // item.url is already the sanitizeGuestUrl output. Never the raw
+                // params value: Grid's world paste turns clipboard text into a
+                // persisted, replicated file entity.
+                'copy-link': (item) => copyGuestText(item.url),
+                'copy-image-address': (item) => copyGuestText(item.url),
+                // Lands on the existing download policy, which only sets the save
+                // dialog's default location — nothing is written without the user
+                // choosing a destination.
+                'save-image': (item) => { if (alive()) guest.downloadURL(item.url); },
+                'pop-out': () => {
+                    if (!alive()) return;
+                    try { popOutGuest(record); } catch { /* window cap or dead owner */ }
+                }
+            }
         });
     });
 
@@ -494,21 +586,11 @@ export function registerBrowserPanelIpc({ authorizedGridWindow, gridWindowGenera
         // to the panel's weaker posture. The user may have to sign in again,
         // and that is the correct trade.
         if (payload.action === 'pop-out') {
-            const url = sanitizeBrowserUrl(record.currentUrl || '');
-            const owner = record.ownerKey;
-            leaveGuestFullscreen(record, { push: false });
-            registry.release(record.surfaceId);
-            // After the release, so the surface no longer counts against it.
-            releaseWindowFullscreenContainment(owner);
-            if (record.guest && !record.guest.isDestroyed()) record.guest.close();
-            if (url && !owner.isDestroyed()) {
-                try {
-                    return { poppedOut: true, ...openExternalBrowserRef(url, owner) };
-                } catch (error) {
-                    throw new Error(error?.message || 'Could not open a browser window');
-                }
+            try {
+                return popOutGuest(record);
+            } catch (error) {
+                throw new Error(error?.message || 'Could not open a browser window');
             }
-            return { poppedOut: true };
         }
         const guest = record.guest;
         if (!guest || guest.isDestroyed()) return { attached: false };
@@ -524,14 +606,8 @@ export function registerBrowserPanelIpc({ authorizedGridWindow, gridWindowGenera
                 guest.loadURL(url).catch(() => { /* did-fail-load reports it */ });
                 break;
             }
-            case 'back':
-                if (record.historyIndex > 0) replayHistory(record, record.historyIndex - 1);
-                break;
-            case 'forward':
-                if (record.historyIndex < record.history.length - 1) {
-                    replayHistory(record, record.historyIndex + 1);
-                }
-                break;
+            case 'back': stepGuestHistory(record, -1); break;
+            case 'forward': stepGuestHistory(record, 1); break;
             case 'reload': record.lastError = null; guest.reload(); break;
             case 'stop': guest.stop(); break;
             case 'set-visible':
