@@ -185,6 +185,12 @@ export default {
                     updatedAt: Date.now()
                 });
             }
+            // A download waiting for its provider to come online must outlive
+            // a core.files reload, or reloading silently strands it.
+            for (const wait of previous.providerWaits || []) {
+                if (!wait?.hash) continue;
+                this.manager._providerWaits.set(wait.hash, { ...wait });
+            }
         }
         await this.manager.init();
         this.missingFilesWindow = new MissingFilesWindow(grid);
@@ -310,6 +316,8 @@ export default {
                 pendingDirectorySpawns: this.manager.pendingDirectorySpawns,
                 autoDownloadQueue: [...this.manager.autoDownloadQueue.values()]
                     .map((queued) => ({ ...queued })),
+                providerWaits: [...this.manager._providerWaits.values()]
+                    .map((wait) => ({ ...wait })),
                 resumeTransfers: [...this.manager.transfers.values()]
                     .filter((transfer) => ['queued', 'downloading', 'verifying'].includes(transfer.state))
                     .map((transfer) => ({

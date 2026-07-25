@@ -768,6 +768,18 @@ class NetworkHub {
         return node.api;
     }
 
+    // Roster events (peer-joined, connected) reach a node directly rather than
+    // through the message transport.
+    emit(nodeId, event, payload) {
+        const node = this.nodesById.get(nodeId);
+        const pending = Promise.resolve().then(async () => {
+            for (const listener of node?.listeners.get(event) || []) await listener(payload);
+        });
+        this.pending.add(pending);
+        void pending.finally(() => this.pending.delete(pending));
+        return pending;
+    }
+
     async flush() {
         do {
             await Promise.all([...this.pending]);
@@ -4572,4 +4584,270 @@ test('manual cleanup keeps current-space and paused hashes while targeting old c
         olderThanMs: 14 * 24 * 60 * 60 * 1000,
         targetRemoteBytes: 0
     }]);
+});
+
+test('a download parked on an offline provider resumes when that peer connects', async (t) => {
+    const bytes = new Uint8Array(Buffer.from('bytes that arrive once the host is back online'));
+    const hash = createHash('sha256').update(bytes).digest('hex');
+    const hostKey = 'host-key';
+    const requesterKey = 'requester-key';
+    const fileId = 'parked-file';
+
+    const hub = new NetworkHub();
+    const requesterNetwork = hub.add('requester-peer', requesterKey);
+    const entity = {
+        id: fileId,
+        type: 'core:file',
+        data: {
+            name: 'parked.bin',
+            size: bytes.byteLength,
+            hash,
+            owner: hostKey,
+            state: 'remote'
+        },
+        updateVisualState(state) { this.data.state = state; },
+        setTransferProgress(progress) { this.progress = progress; }
+    };
+    const requesterStorage = makeStorage();
+    const requester = new FileManager(makeGrid({
+        network: requesterNetwork,
+        storage: requesterStorage,
+        entity,
+        userKey: requesterKey,
+        context: { type: 'visiting', owner: hostKey, targetLayer: 0 }
+    }));
+    t.after(() => requester.destroy());
+    requester._setupTransferHandlers();
+
+    const unavailable = waitFor(requester, 'transfer-unavailable');
+    const first = await requester.requestTransfer(fileId, hostKey);
+    assert.deepEqual(first, { ok: false, reason: 'provider-unreachable' });
+    assert.equal((await unavailable).reason, 'provider-unreachable');
+    assert.equal(requester._providerWaits.has(hash), true,
+        'an offline provider parks the download instead of ending it');
+
+    const hostEntity = {
+        id: 'host-file',
+        type: 'core:file',
+        data: {
+            id: 'host-file',
+            name: 'parked.bin',
+            size: bytes.byteLength,
+            hash,
+            owner: hostKey,
+            state: 'local'
+        }
+    };
+    const host = new FileManager(makeGrid({
+        network: hub.add('host-peer', hostKey),
+        storage: makeStorage(),
+        entity: hostEntity,
+        userKey: hostKey
+    }));
+    t.after(() => host.destroy());
+    host.blobsByHash.set(hash, new Blob([bytes]));
+    host._setupTransferHandlers();
+
+    const completed = waitFor(requester, 'transfer-complete');
+    hub.emit('requester-peer', 'peer-joined', { id: 'host-peer', publicKey: hostKey });
+    const finalSnapshot = await completed;
+
+    assert.equal(finalSnapshot.state, 'available');
+    assert.equal(entity.data.state, 'local');
+    assert.deepEqual(requesterStorage.blobs.get(hash), bytes);
+    assert.equal(requester._providerWaits.has(hash), false);
+});
+
+test('a visited host serves layer content whose uploader has left', async (t) => {
+    const bytes = new Uint8Array(Buffer.from('a file another visitor dropped in the host layer'));
+    const hash = createHash('sha256').update(bytes).digest('hex');
+    const hostKey = 'host-key';
+    const requesterKey = 'requester-key';
+    const uploaderKey = 'departed-uploader-key';
+    const fileId = 'left-behind-file';
+
+    const hub = new NetworkHub();
+    const entity = {
+        id: fileId,
+        type: 'core:file',
+        data: {
+            id: fileId,
+            name: 'left-behind.bin',
+            size: bytes.byteLength,
+            hash,
+            owner: uploaderKey,
+            state: 'remote'
+        },
+        updateVisualState(state) { this.data.state = state; },
+        setTransferProgress(progress) { this.progress = progress; }
+    };
+    const hostEntity = {
+        ...entity,
+        data: { ...entity.data, state: 'local' },
+        updateVisualState() {}
+    };
+    const host = new FileManager(makeGrid({
+        network: hub.add('host-peer', hostKey),
+        storage: makeStorage(),
+        entity: hostEntity,
+        userKey: hostKey
+    }));
+    const requesterStorage = makeStorage();
+    const requester = new FileManager(makeGrid({
+        network: hub.add('requester-peer', requesterKey),
+        storage: requesterStorage,
+        entity,
+        userKey: requesterKey,
+        context: { type: 'visiting', owner: hostKey, targetLayer: 0 }
+    }));
+    t.after(() => {
+        host.destroy();
+        requester.destroy();
+    });
+    host.blobsByHash.set(hash, new Blob([bytes]));
+    host._setupTransferHandlers();
+    requester._setupTransferHandlers();
+
+    const completed = waitFor(requester, 'transfer-complete');
+    const started = await requester.requestTransfer(fileId, uploaderKey);
+    assert.equal(started.ok, true);
+    const finalSnapshot = await completed;
+
+    assert.equal(finalSnapshot.state, 'available');
+    assert.equal(finalSnapshot.provider, hostKey,
+        'the reachable host stands in for the uploader that is gone');
+    assert.deepEqual(requesterStorage.blobs.get(hash), bytes);
+    assert.equal(requester.files.get(fileId)?.owner, uploaderKey,
+        'standing in for a transfer never rewrites the recorded uploader');
+});
+
+test('a host refuses layer content to a peer that may not visit the layer', async (t) => {
+    const bytes = new Uint8Array(Buffer.from('content a stranger must not be able to pull'));
+    const hash = createHash('sha256').update(bytes).digest('hex');
+    const hostKey = 'host-key';
+    const strangerKey = 'stranger-key';
+    const uploaderKey = 'departed-uploader-key';
+    const fileId = 'guarded-file';
+
+    const hub = new NetworkHub();
+    const hostEntity = {
+        id: fileId,
+        type: 'core:file',
+        data: {
+            id: fileId,
+            name: 'guarded.bin',
+            size: bytes.byteLength,
+            hash,
+            owner: uploaderKey,
+            state: 'local'
+        }
+    };
+    const host = new FileManager(makeGrid({
+        network: hub.add('host-peer', hostKey),
+        storage: makeStorage(),
+        entity: hostEntity,
+        userKey: hostKey,
+        canUserVisitLayer: () => false
+    }));
+    const stranger = new FileManager(makeGrid({
+        network: hub.add('stranger-peer', strangerKey),
+        storage: makeStorage(),
+        entity: {
+            id: fileId,
+            type: 'core:file',
+            data: {
+                name: 'guarded.bin',
+                size: bytes.byteLength,
+                hash,
+                owner: uploaderKey,
+                state: 'remote'
+            },
+            updateVisualState(state) { this.data.state = state; },
+            setTransferProgress(progress) { this.progress = progress; }
+        },
+        userKey: strangerKey,
+        context: { type: 'visiting', owner: hostKey, targetLayer: 0 }
+    }));
+    t.after(() => {
+        host.destroy();
+        stranger.destroy();
+    });
+    host.blobsByHash.set(hash, new Blob([bytes]));
+    host._setupTransferHandlers();
+    stranger._setupTransferHandlers();
+
+    const failed = waitFor(stranger, 'transfer-failed');
+    assert.equal((await stranger.requestTransfer(fileId, uploaderKey)).ok, true);
+    assert.equal((await failed).error, 'content not available on this peer');
+    assert.equal(stranger.blobsByHash.has(hash), false);
+});
+
+test('the default policy downloads a joined space instead of leaving placeholders', async (t) => {
+    assert.equal(DEFAULT_FILE_DATA_POLICY.autoDownload, 'always',
+        'a visitor who sees only placeholders has no way to know content is missing');
+
+    const hash = 'd'.repeat(64);
+    const entity = {
+        id: 'joined-space-file',
+        type: 'core:file',
+        data: {
+            name: 'joined.bin',
+            size: 4096,
+            hash,
+            owner: 'host-key',
+            state: 'remote'
+        },
+        updateVisualState(state) { this.data.state = state; }
+    };
+    const storage = makeStorage();
+    const manager = new FileManager(makeGrid({
+        network: new NetworkHub().add('local-peer', 'local-key'),
+        storage,
+        entity,
+        userKey: 'local-key',
+        context: { type: 'visiting', owner: 'host-key', targetLayer: 0 }
+    }));
+    t.after(() => manager.destroy());
+
+    assert.equal(manager.policy.autoDownload, 'always');
+    assert.equal(normalizeFileDataPolicy({}).autoDownload, 'always',
+        'a stored policy that predates this field still syncs the space');
+    assert.equal(await manager.maybeAutoDownload(entity.id), true);
+});
+
+test('blocking the uploader is not routed around by a reachable host', async (t) => {
+    const hash = 'e'.repeat(64);
+    const hostKey = 'host-key';
+    const uploaderKey = 'blocked-uploader-key';
+    const entity = {
+        id: 'blocked-uploader-file',
+        type: 'core:file',
+        data: {
+            name: 'blocked.bin',
+            size: 8,
+            hash,
+            owner: uploaderKey,
+            state: 'remote'
+        },
+        updateVisualState(state) { this.data.state = state; }
+    };
+    const hub = new NetworkHub();
+    hub.add('host-peer', hostKey);
+    const notifications = [];
+    const manager = new FileManager(makeGrid({
+        network: hub.add('local-peer', 'local-key'),
+        storage: makeStorage(),
+        entity,
+        userKey: 'local-key',
+        blockedUsers: [uploaderKey],
+        context: { type: 'visiting', owner: hostKey, targetLayer: 0 },
+        notifications
+    }));
+    t.after(() => manager.destroy());
+
+    const result = await manager.requestTransfer(entity.id, uploaderKey);
+    assert.deepEqual(result, { ok: false, reason: 'provider-blocked' });
+    assert.equal(manager._providerWaits.has(hash), false,
+        'a blocked provider is a decision, not something to retry later');
+    assert.equal(notifications.at(-1)?.message, 'File provider is blocked');
 });
