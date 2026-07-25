@@ -91,8 +91,8 @@ const onBrowsedDownload = (_event, item) => {
             defaultPath: path.join(app.getPath('downloads'), name)
         });
     } catch {
-        // Older Electron, or a download already resolved. The native dialog
-        // still runs; only its default location is lost.
+        // The download was already resolved. The native dialog still runs;
+        // only its default location is lost.
     }
 };
 
@@ -138,8 +138,15 @@ ipcMain.handle('grid:start-missing-file-search', async (event, payload = {}) => 
     const win = authorizedGridWindow(event);
     if (!win) throw new Error('Missing-file search is not authorized');
     const generation = gridWindowGenerations.get(win) || 0;
+    // Authorization is proved ONCE, synchronously, above. Re-running
+    // authorizedGridWindow() after the await would re-read event.senderFrame,
+    // which Electron 33 documents may be null or detached on late access — so
+    // a legitimate search could be cancelled for a reason unrelated to the
+    // renderer's liveness. The window handle and its generation counter carry
+    // the same guarantee (a reload or crash bumps the generation) without
+    // touching the frame.
     const ownerStillCurrent = () => !win.isDestroyed() &&
-        authorizedGridWindow(event) === win &&
+        gridWindows.has(win) &&
         gridWindowGenerations.get(win) === generation;
     if (typeof startMissingFileSearchJob !== 'function') {
         throw new Error('Missing-file search is unavailable');
@@ -150,6 +157,11 @@ ipcMain.handle('grid:start-missing-file-search', async (event, payload = {}) => 
         selection = await dialog.showOpenDialog(win, {
             title: 'Find missing Grid files',
             buttonLabel: 'Search this folder',
+            // Electron 43 defaults an unset defaultPath to the Downloads
+            // folder, which replaced the OS's own last-used-directory memory.
+            // Missing Grid files are rarely in Downloads; start at the user's
+            // home directory, which is at least an ancestor of most of them.
+            defaultPath: app.getPath('home'),
             properties: ['openDirectory']
         });
     } catch {
@@ -201,7 +213,7 @@ app.whenReady().then(async () => {
         console.error('Failed to start background server:', e);
     }
 
-    // External browser windows (ext.web-browser module). The toolbar shell
+    // External browser windows (core.browser). The toolbar shell
     // page is served from the same trusted HTTP origin as the Grid renderer.
     setupExternalBrowserWindows({
         resolveShellUrl: () => isViteRendererDev

@@ -1253,6 +1253,298 @@ test('private window entities are textureless blank planes', async () => {
     entity.onDestroy();
 });
 
+test('a window placeholder can be resized after it is built', async (t) => {
+    // A non-private placeholder draws its title into a canvas, which the fake
+    // DOM the rest of this suite installs does not model.
+    const previousDocument = globalThis.document;
+    globalThis.document = {
+        createElement: (tag) => {
+            if (tag !== 'canvas') throw new Error(`unexpected element: ${tag}`);
+            return {
+                width: 0,
+                height: 0,
+                getContext: () => ({
+                    fillRect() {}, strokeRect() {}, fillText() {},
+                    set fillStyle(_v) {}, set strokeStyle(_v) {},
+                    set lineWidth(_v) {}, set font(_v) {}, set textBaseline(_v) {}
+                })
+            };
+        }
+    };
+    t.after(() => {
+        if (previousDocument === undefined) delete globalThis.document;
+        else globalThis.document = previousDocument;
+    });
+
+    // The owner resizes a placed window with the native resize handle, so a
+    // peer's placeholder has to follow. Size was previously consumed only in
+    // onCreate, which made a resize invisible to everyone else forever.
+    const entity = new WindowEntity('shared-window', 'core:window', {
+        title: 'Notes', width: 260, height: 180
+    }, { modules: { get: () => null } });
+    await entity.onCreate();
+    const mesh = entity.mesh;
+    const firstGeometry = entity.mesh.geometry;
+    const firstTexture = entity.mesh.material.map;
+    assert.equal(firstGeometry.parameters.width, 260 * WINDOW_WORLD_SCALE);
+    assert.notEqual(firstTexture, null);
+
+    let geometryDisposed = false;
+    let textureDisposed = false;
+    firstGeometry.dispose = () => { geometryDisposed = true; };
+    firstTexture.dispose = () => { textureDisposed = true; };
+
+    entity.data.width = 640;
+    entity.data.height = 400;
+    assert.equal(entity.applyPanelSize(), true);
+
+    // The mesh identity survives, because core.entities tagged it for raycasting
+    // and parented it into the scene at spawn.
+    assert.equal(entity.mesh, mesh);
+    assert.equal(entity.mesh.geometry.parameters.width, 640 * WINDOW_WORLD_SCALE);
+    assert.equal(entity.mesh.geometry.parameters.height, 400 * WINDOW_WORLD_SCALE);
+    // The title canvas derives its own height from the aspect ratio, so a pure
+    // geometry swap would leave a stretched title bar.
+    assert.notEqual(entity.mesh.material.map, firstTexture);
+    assert.equal(geometryDisposed, true);
+    assert.equal(textureDisposed, true);
+
+    // Idempotent: a redundant delta must not churn GPU resources.
+    assert.equal(entity.applyPanelSize(), false);
+
+    // A private placeholder stays textureless through a resize.
+    const priv = new WindowEntity('private-window', 'core:window', {
+        title: 'Private panel', width: 420, height: 360, private: true
+    }, { modules: { get: () => null } });
+    await priv.onCreate();
+    priv.data.width = 200;
+    assert.equal(priv.applyPanelSize(), true);
+    assert.equal(priv.mesh.material.map, null);
+    assert.equal(priv.mesh.geometry.parameters.width, 200 * WINDOW_WORLD_SCALE);
+    priv.onDestroy();
+    entity.onDestroy();
+});
+
+test('a placed window commits its settled size, and only when it owns the anchor', (t) => {
+    const { grid, manager } = createHarness(t);
+    const commits = [];
+    const entity = {
+        id: 'anchor-1',
+        type: 'core:window',
+        data: { width: 300, height: 200, owner: 'me' },
+        mesh: { visible: true },
+        position: new THREE.Vector3(),
+        rotation: new THREE.Euler(),
+        scale: new THREE.Vector3(1, 1, 1)
+    };
+    grid.modules.get = (id) => {
+        if (id === 'core.entities') return { api: { get: (entityId) => (entityId === entity.id ? entity : null) } };
+        if (id === 'core.spaces') {
+            return {
+                api: {
+                    commitEntityTransform: (entityId, options) => commits.push({ entityId, options })
+                }
+            };
+        }
+        return null;
+    };
+
+    const win = manager.create({ title: 'Notes', width: 300, height: 200, resizable: true });
+    win.entityId = entity.id;
+    win.ownsEntity = true;
+    win.el.offsetWidth = 640;
+    win.el.offsetHeight = 480;
+
+    assert.equal(manager._commitWindowSize(win), true);
+    // The local write is what persistence serializes; the overrides are what
+    // reach peers. commitEntityTransform never writes its overrides locally.
+    assert.equal(entity.data.width, 640);
+    assert.equal(entity.data.height, 480);
+    assert.deepEqual(commits, [{
+        entityId: 'anchor-1', options: { propertyOverrides: { width: 640, height: 480 } }
+    }]);
+
+    // Unchanged size is not a commit — every broadcast bumps a world revision.
+    assert.equal(manager._commitWindowSize(win), false);
+    assert.equal(commits.length, 1);
+
+    // A hidden placed window measures 0x0 because CSS3DRenderer sets
+    // display:none on it. Committing that would collapse every peer's plane.
+    win.el.offsetWidth = 0;
+    win.el.offsetHeight = 0;
+    assert.equal(manager._commitWindowSize(win), false);
+    assert.equal(commits.length, 1);
+
+    // A foreign anchor is never rewritten by a client that merely shows it.
+    win.el.offsetWidth = 900;
+    win.el.offsetHeight = 700;
+    win.ownsEntity = false;
+    assert.equal(manager._commitWindowSize(win), false);
+    assert.equal(commits.length, 1);
+    assert.equal(entity.data.width, 640);
+
+    // A desktop (unplaced) window has no anchor: it refreshes the fallbacks
+    // that placedWindowPixelSize and _clampDesktopWindow read, and broadcasts
+    // nothing.
+    win.entityId = null;
+    assert.equal(manager._commitWindowSize(win), false);
+    assert.equal(win.desktopWidth, 900);
+    assert.equal(win.desktopHeight, 700);
+    assert.equal(commits.length, 1);
+});
+
+test('a resizable window maximizes to the viewport and restores its old rect', (t) => {
+    const { manager } = createHarness(t);
+    const win = manager.create({ title: 'Notes', width: 300, height: 200, resizable: true });
+    win.el.style.left = '140px';
+    win.el.style.top = '90px';
+    win.el.getBoundingClientRect = () => ({ width: 300, height: 200, left: 140, top: 90 });
+
+    assert.equal(win.isMaximized(), false);
+    assert.equal(win.maximizeBtn.hidden, false);
+    assert.equal(win.maximizeBtn.title, 'Maximize');
+
+    assert.equal(win.toggleMaximize(), true);
+    assert.equal(win.isMaximized(), true);
+    assert.equal(win.maximizeBtn.title, 'Restore');
+    assert.equal(win.maximizeBtn.getAttribute('aria-pressed'), 'true');
+    // Inset by the same margin _clampDesktopWindow uses.
+    assert.equal(win.el.style.left, '20px');
+    assert.equal(win.el.style.top, '20px');
+    assert.equal(win.el.style.width, `${window.innerWidth - 40}px`);
+    assert.equal(win.el.style.height, `${window.innerHeight - 40}px`);
+
+    // A viewport change keeps a maximized window filling it.
+    const previousInnerWidth = window.innerWidth;
+    window.innerWidth = previousInnerWidth + 200;
+    manager._onResize();
+    assert.equal(win.el.style.width, `${window.innerWidth - 40}px`);
+    window.innerWidth = previousInnerWidth;
+
+    assert.equal(win.toggleMaximize(), true);
+    assert.equal(win.isMaximized(), false);
+    assert.equal(win.el.style.left, '140px');
+    assert.equal(win.el.style.top, '90px');
+    assert.equal(win.el.style.width, '300px');
+    assert.equal(win.el.style.height, '200px');
+    assert.equal(win.maximizeBtn.title, 'Maximize');
+});
+
+test('maximize is offered only where it means something', (t) => {
+    const { manager } = createHarness(t);
+    // A fixed-size window would show a control that visibly does nothing.
+    const fixed = manager.create({ title: 'Fixed', width: 300, height: 200, resizable: false });
+    assert.equal(fixed.maximizeBtn.hidden, true);
+    assert.equal(fixed.toggleMaximize(), false);
+    assert.equal(fixed.isMaximized(), false);
+
+    // A placed window is sized by its native handle in the world, where "fill
+    // the viewport" means nothing — hidden while placed, like minimize.
+    const placed = manager.create({ title: 'Notes', width: 300, height: 200, resizable: true });
+    placed.el.getBoundingClientRect = () => ({ width: 300, height: 200, left: 0, top: 0 });
+    assert.equal(placed.toggleMaximize(), true);
+    manager._attachTo3D(placed, {
+        id: 'anchor-2',
+        data: {},
+        position: new THREE.Vector3(),
+        rotation: new THREE.Euler(),
+        scale: new THREE.Vector3(1, 1, 1)
+    });
+    assert.equal(placed.maximizeBtn.hidden, true);
+    assert.equal(placed.toggleMaximize(), false);
+    manager._restoreTo2D(placed);
+    assert.equal(placed.isMaximized(), false);
+    assert.equal(placed.maximizeBtn.hidden, false);
+});
+
+test('placing a maximized window un-maximizes it first', async (t) => {
+    // The trap this closes: _restoreTo2D restores prev2D's left/top only, so a
+    // maximized window that was placed and then retracted kept its viewport-sized
+    // element while the chrome reported it as unmaximized — the saved rect was
+    // unreachable and the next Maximize click would capture the maximized size as
+    // the "previous" one. Un-maximizing before placement means no maximized state
+    // can survive a placement at all.
+    const { grid, manager } = createHarness(t);
+    const spawned = [];
+    const entity = {
+        id: 'anchor-3',
+        data: {},
+        position: new THREE.Vector3(),
+        rotation: new THREE.Euler(),
+        scale: new THREE.Vector3(1, 1, 1)
+    };
+    const camera = new THREE.PerspectiveCamera(75, 16 / 9);
+    camera.position.set(0, 1.6, 0);
+    camera.lookAt(0, 1.6, -3);
+    camera.updateMatrixWorld(true);
+    grid.modules.get = (id) => {
+        if (id === 'core.scene') return { camera };
+        if (id === 'core.entities') {
+            return {
+                api: {
+                    async spawn(type, data) { spawned.push({ type, data }); return entity; },
+                    get: () => entity,
+                    remove() {}
+                }
+            };
+        }
+        return null;
+    };
+
+    const win = manager.create({ title: 'Notes', width: 340, height: 260, resizable: true });
+    win.el.style.left = '150px';
+    win.el.style.top = '100px';
+    win.el.getBoundingClientRect = () => ({
+        width: Number.parseInt(win.el.style.width || '340', 10),
+        height: Number.parseInt(win.el.style.height || '260', 10),
+        left: Number.parseInt(win.el.style.left || '150', 10),
+        top: Number.parseInt(win.el.style.top || '100', 10)
+    });
+
+    assert.equal(win.toggleMaximize(), true);
+    assert.equal(win.isMaximized(), true);
+    assert.equal(win.el.style.width, `${window.innerWidth - 40}px`);
+
+    await win.toggle3D();
+
+    // Restored before the placement rect was measured, so the anchor records the
+    // window's own size rather than the whole viewport — placing a screen-filling
+    // window would otherwise have produced an enormous panel in the world.
+    assert.equal(win.isMaximized(), false);
+    assert.equal(win.el.style.width, '340px');
+    assert.equal(win.el.style.height, '260px');
+    assert.equal(win.maximizeBtn.title, 'Maximize');
+    assert.equal(spawned.length, 1);
+    assert.equal(spawned[0].data.width, 340);
+    assert.equal(spawned[0].data.height, 260);
+});
+
+test('a pending size commit never outlives its window or its placement', (t) => {
+    const { grid, manager } = createHarness(t);
+    let commitCalls = 0;
+    grid.modules.get = () => null;
+    const win = manager.create({ title: 'Notes', width: 300, height: 200, resizable: true });
+    manager._commitWindowSize = () => { commitCalls++; return false; };
+
+    manager._onWindowElementResize(win);
+    assert.notEqual(win.resizeTimer, null);
+    // Placing and retracting each cancel a pending measurement, because the two
+    // forms mean different things: desktop fallbacks versus a replicated anchor.
+    manager._cancelWindowSizeCommit(win);
+    assert.equal(win.resizeTimer, null);
+
+    manager._onWindowElementResize(win);
+    assert.notEqual(win.resizeTimer, null);
+    win.close();
+    assert.equal(win.resizeTimer, null);
+    assert.equal(win.resizeObserver, null);
+
+    // A discarded window must not schedule more work either.
+    manager._onWindowElementResize(win);
+    assert.equal(win.resizeTimer, null);
+    assert.equal(commitCalls, 0);
+});
+
 test('layer unload and replacement discard placed windows instead of duplicating them', (t) => {
     const { grid, manager } = createHarness(t);
 
@@ -1636,9 +1928,9 @@ test('inventory local files drag into the world with copy-only semantics', async
         dropPosition(x, y) {
             return { x: x / 10, y: 1, z: y / 10 };
         },
-        async placeLocalFileInWorld(file, position) {
-            placements.push({ file, position });
-            return { id: 'local-copy' };
+        async placeLocalFilesInWorld(files, position) {
+            placements.push({ files, position });
+            return files.map((_, index) => ({ id: `local-copy-${index}` }));
         }
     };
     const inventory = new InventoryWindow(grid, manager);
@@ -1661,13 +1953,16 @@ test('inventory local files drag into the world with copy-only semantics', async
 
     assert.equal(row.draggable, true);
     assert.equal(dataTransfer.effectAllowed, 'copy');
+    const dragged = {
+        hash: file.hash,
+        name: file.name,
+        size: file.size,
+        mimeType: file.mimeType
+    };
+    // `files` carries a multi-row drag; `file` remains the single-row form.
     assert.deepEqual(JSON.parse(dragData.get(LOCAL_FILE_MIME)), {
-        file: {
-            hash: file.hash,
-            name: file.name,
-            size: file.size,
-            mimeType: file.mimeType
-        }
+        file: dragged,
+        files: [dragged]
     });
 
     await inventory._dropLocalFileIntoWorld({
@@ -1677,15 +1972,15 @@ test('inventory local files drag into the world with copy-only semantics', async
     });
 
     assert.deepEqual(placements, [{
-        file: {
-            hash: file.hash,
-            name: file.name,
-            size: file.size,
-            mimeType: file.mimeType
-        },
+        files: [dragged],
         position: { x: 3, y: 1, z: 5 }
     }]);
     assert.match(notifications[0], /Placed a copy of photo\.png/);
+
+    // A payload written before the catalog had a selection still resolves.
+    dragData.set(LOCAL_FILE_MIME, JSON.stringify({ file: dragged }));
+    await inventory._dropLocalFileIntoWorld({ clientX: 30, clientY: 50, dataTransfer });
+    assert.deepEqual(placements.at(-1).files, [dragged]);
 });
 
 test('generated files enter inventory storage and can be read back for import targets', async () => {

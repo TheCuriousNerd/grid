@@ -190,6 +190,8 @@ const BUILT_IN_HELP_PAGES = [
                 <li><strong>Right-drag</strong> — hold the right mouse button and move the mouse to look</li>
                 <li><strong>Double-click empty space</strong> — enter free-look (pointer lock): the mouse
                     steers the camera directly. Press <kbd>ESC</kbd> to release the pointer.</li>
+                <li>Looking up or down stops just short of straight vertical in both first and third
+                    person, so the view never rolls over and reverses your mouse.</li>
             </ul>
             <h3>Camera view</h3>
             <p>Press <kbd>C</kbd> and open <strong>Avatar</strong> to switch between first- and third-person
@@ -371,7 +373,7 @@ const BUILT_IN_HELP_PAGES = [
         keywords: ['object', 'entity', 'spawn', 'cube', 'create', 'delete', 'context menu', 'select',
             'box select', 'marquee', 'multi-select', 'hierarchy', 'go to', 'transform', 'gizmo', 'snap',
             'undo', 'redo', 'duplicate', 'align', 'distribute', 'properties', 'tag', 'search', 'sort',
-            'file filter', 'manual order', 'reorder',
+            'file filter', 'manual order', 'reorder', 'media', 'playing', 'playback', 'audio', 'video',
             'lock', 'movement lock', 'drag lock', 'prefab', 'template', 'spinner', 'rotate',
             'rotate x', 'rotate y', 'rotate z', 'rotation speed',
             'access', 'permission', 'owner', 'collaborator'],
@@ -387,10 +389,19 @@ const BUILT_IN_HELP_PAGES = [
             file metadata; use <code>file:pdf</code>, <code>mime:image</code>, <code>ext:glb</code>,
             <code>tag:favorite</code>, or <code>#interactive</code> for a focused query. The
             <strong>View</strong> button includes or hides files, users, core objects, other extension entities,
-            tag chips, and hover highlighting, and can sort the list by manual order, name, type, or file size.
-            XYZ values update live while objects move.</p>
+            tag chips, media playback, and hover highlighting, and can sort the list by manual order, name, type,
+            or file size. XYZ values update live while objects move.</p>
+            <p>Audio and video rows carry a small level meter. It stays dim while the media is idle, and turns
+            green and animates while that object is playing — audio and video files as well as objects with a
+            Media Screen or Audio Source component. A playing row also gets a green edge and a ring around its
+            type icon, so you can find whatever is making noise without walking the space. Turn the meters off
+            under <strong>View → Show media playback</strong>.</p>
             <p>Click a row to select it, use <kbd>Cmd</kbd>/<kbd>Ctrl</kbd>-click to toggle rows, use
-            <kbd>Shift</kbd>-click for a range, or drag over rows to marquee-select. Drag a selected row onto
+            <kbd>Shift</kbd>-click for a range, or drag over rows to marquee-select.
+            <kbd>Ctrl</kbd>/<kbd>Cmd</kbd>+<kbd>A</kbd> selects everything the current filter lists and
+            <kbd>Ctrl</kbd>/<kbd>Cmd</kbd>+<kbd>Shift</kbd>+<kbd>A</kbd> deselects; both are also in the
+            right-click menu on empty list space. Objects you may not modify stay out of a range or a
+            Select All. Drag a selected row onto
             another object to parent the entire selection, or onto empty list space to unparent it. Drop near
             the top or bottom edge of a sibling row to set a persistent manual list order. The hierarchy updates
             its Parent / Attachment components automatically and preserves each object's world position.</p>
@@ -567,11 +578,28 @@ const BUILT_IN_HELP_PAGES = [
         blurb: 'Your personal file stash — carry files and folders between spaces.',
         keywords: ['inventory', 'stash', 'bag', 'backpack', 'storage', 'store', 'items', 'copy',
             'alt', 'alt drag', 'duplicate', 'search', 'sort', 'organize', 'prefab',
-            'save as prefab', 'template', 'save as template'],
+            'save as prefab', 'template', 'save as template', 'select', 'select all', 'multi-select',
+            'box select', 'marquee', 'deselect'],
         html: `
             <p>The <strong>Inventory</strong> (<kbd>I</kbd>) is your personal stash of files and folders.
             It belongs to your identity, not to any space — store something in one layer, fly to another
             (or the Plaza), and pull it back out there.</p>
+            <h3>Selecting several at once</h3>
+            <p>Every tab — Inventory, Local Files, and Prefabs — selects the same way:</p>
+            <ul>
+                <li><strong>Click</strong> an item to select it; <kbd>Ctrl</kbd>/<kbd>Cmd</kbd>-click adds
+                    or removes one, and <kbd>Shift</kbd>-click takes the whole run from the last item you
+                    clicked.</li>
+                <li><strong>Drag across empty space</strong> in the list to box-select. Hold
+                    <kbd>Ctrl</kbd>/<kbd>Cmd</kbd> or <kbd>Shift</kbd> while dragging to add to what is
+                    already selected. A click on empty space clears the selection.</li>
+                <li><kbd>Ctrl</kbd>/<kbd>Cmd</kbd>+<kbd>A</kbd> selects everything the tab currently lists —
+                    inside a search, that means the matches — and
+                    <kbd>Ctrl</kbd>/<kbd>Cmd</kbd>+<kbd>Shift</kbd>+<kbd>A</kbd> clears it. Both are also in
+                    the right-click menu on empty list space.</li>
+                <li>Right-clicking or dragging an item that is already selected acts on the whole group:
+                    place, save, delete, move to a folder, or drag the group into the space at once.</li>
+            </ul>
             <h3>Putting things in</h3>
             <ul>
                 <li><strong>Drag a file or folder</strong> from the world onto the inventory window — the
@@ -601,7 +629,10 @@ const BUILT_IN_HELP_PAGES = [
             <h3>Reusing local files</h3>
             <p>The <strong>Local Files</strong> tab lists bytes already stored or referenced on this
             device. Drag an available file from that tab into the 3D space to place a shareable
-            <strong>copy</strong>. The local file always stays in the list, so you can place it again.</p>
+            <strong>copy</strong>. The local file always stays in the list, so you can place it again.
+            Select several rows and the drag carries all of them; their copies fan out in front of you.
+            The right-click menu on a multi-selection can place, open, or save the group, skipping any row
+            whose original is missing.</p>
             <p>File objects share their metadata first. Other people still see the object when their device
             does not have its bytes yet, represented by a missing-file placeholder until the bytes become
             available locally.</p>
@@ -629,6 +660,8 @@ const BUILT_IN_HELP_PAGES = [
             <p>Right-click a Prefab and choose <strong>Properties</strong> to configure its root object's
             spawn defaults, Access policy, and Components. These settings affect future placements; leaving
             a transform axis blank preserves the Prefab's ordinary placement on that axis.</p>
+            <p>Select several cards and the right-click menu places the whole group — plain or linked — or
+            deletes it after a confirmation step. One Prefab failing to place never stops the rest.</p>
             <p><strong>Place Linked</strong> creates a <strong>Linked Prefab Instance</strong> that tracks the
             definition and its revision. Local edits become inspectable property or structural
             <strong>Overrides</strong>. Right-click any linked member to inspect them, <strong>Apply</strong>
@@ -820,11 +853,12 @@ const BUILT_IN_HELP_PAGES = [
         id: 'keybindings',
         icon: '⚙️',
         title: 'Custom Keybindings',
-        blurb: 'Rebinding any key, adding alternates, and resetting to defaults.',
-        keywords: ['rebind', 'keybind', 'remap', 'shortcut', 'customize', 'change key', 'reset', 'defaults'],
+        blurb: 'Rebinding any key, adding alternates, clearing keys, and resetting to defaults.',
+        keywords: ['rebind', 'keybind', 'remap', 'shortcut', 'customize', 'change key', 'clear', 'unbind',
+            'remove', 'reset', 'defaults'],
         html: `
             <p>Every shortcut in Grid — including the <kbd>H</kbd> key that opens this window — can be
-            changed.</p>
+            changed, and any action you do not want a key for can be left unbound.</p>
             <h3>How to rebind</h3>
             <ol>
                 <li>Press <kbd>ESC</kbd> to open the main menu and go to the <strong>Keybinds</strong> tab.</li>
@@ -832,14 +866,22 @@ const BUILT_IN_HELP_PAGES = [
                 <li>Press the new key. Press <kbd>ESC</kbd> instead to cancel, or <kbd>Backspace</kbd> to
                     clear the slot.</li>
             </ol>
+            <h3>How to clear a key</h3>
+            <p>Press the small <strong>✕</strong> on a key slot. That key is removed and nothing replaces
+            it — the action keeps any other key it has, and an action you clear completely stays listed as
+            <em>unbound</em> so you can give it a key again later.</p>
             <h3>Good to know</h3>
             <ul>
                 <li>Each action has <strong>two slots</strong>, so you can bind a primary key and an
                     alternate.</li>
                 <li>If the key you press is already used by another action, it is moved to the new action
                     and you are told what it was unbound from.</li>
-                <li>Your layout is <strong>saved automatically</strong> and restored next time you start Grid.</li>
-                <li><strong>Reset to Defaults</strong> in the Keybinds tab restores the original layout.</li>
+                <li>Your layout is <strong>saved automatically</strong> and restored next time you start
+                    Grid, including the actions you left unbound.</li>
+                <li>The action that opens this menu always keeps at least one key — it is the only way back
+                    into the Keybinds tab.</li>
+                <li><strong>Reset to Defaults</strong> in the Keybinds tab restores the original layout and
+                    brings back every cleared key.</li>
             </ul>
             <p class="help-note">This help window is the action called <em>toggleHelp</em> in the Keybinds list.</p>
         `

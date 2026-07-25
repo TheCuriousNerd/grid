@@ -15,13 +15,20 @@ import test from 'node:test';
 import { WebSocket } from 'ws';
 
 import {
+    classifyPanelKey,
     createSurfaceRegistry,
     guestWebPreferences,
+    isForwardedPanelKeyCode,
     parseSurfaceToken,
     recordHistory,
     scrubAttachParams,
     surfacePartitionAttribute
 } from '../electron/browser-panel-policy.js';
+import {
+    GUEST_MENU_ITEM,
+    buildGuestMenuTemplate,
+    menuLabelText
+} from '../electron/browser-menu-policy.js';
 import { isMaterialPopupDisposition, takePopupToken } from '../electron/browser-popup-policy.js';
 import { createBrowsedSessionHardener } from '../electron/browser-session.js';
 import { isLoopbackHostname, sanitizeBrowserUrl, sanitizeGuestUrl } from '../electron/browser-urls.js';
@@ -151,8 +158,11 @@ test('session policy knobs match what each browsed surface needs', () => {
     popout.permission(null, 'fullscreen', (value) => { granted = value; });
     assert.equal(granted, true);
 
-    // The in-Grid panel shares a window with Grid's own chrome, so a page must
-    // not be able to go fullscreen over it.
+    // Every knob is independent, so a surface that refuses fullscreen still gets
+    // the rest of the hardening. (The real panel now GRANTS fullscreen and
+    // contains it to the embedder window instead — refusing it left the page's
+    // requestFullscreen() promise permanently unsettled rather than declined.
+    // This case exercises the knob, not the panel's current policy.)
     const panel = harden('panel', {
         allowFullscreen: false, blockLoopback: true, denyDownloads: true, restrictSchemes: true
     });
@@ -362,10 +372,64 @@ test('panel history is kept by Grid, because the guest loses its own on placemen
     assert.equal(record.history.at(-1), 'https://n59.example/');
 });
 
+test('only Grid chords are taken from a focused guest, and only as a whole key', () => {
+    const key = (over = {}) => ({
+        type: 'keyDown', key: 'm', code: 'KeyM',
+        control: false, meta: false, shift: false, alt: false, isAutoRepeat: false,
+        ...over
+    });
+
+    // Escape is the way out, and it is not conditional on any modifier.
+    assert.equal(classifyPanelKey(key({ key: 'Escape', code: 'Escape' })), 'release');
+
+    // A bare binding is the PAGE's key. Forwarding it would open the Space Map
+    // while someone types "m" into a search box.
+    assert.equal(classifyPanelKey(key()), null);
+    assert.equal(classifyPanelKey(key({ control: true })), null, 'ctrl alone is not the chord');
+    assert.equal(classifyPanelKey(key({ shift: true })), null, 'shift alone is not the chord');
+
+    // The chord, on either platform's modifier.
+    assert.equal(classifyPanelKey(key({ control: true, shift: true })), 'forward');
+    assert.equal(classifyPanelKey(key({ meta: true, shift: true })), 'forward');
+    // Alt is somebody else's chord.
+    assert.equal(classifyPanelKey(key({ control: true, shift: true, alt: true })), null);
+
+    // Auto-repeat is dropped for chords: nine of the ten toggle handlers do not
+    // guard against key repeat, so a held chord would flap a window open/closed.
+    assert.equal(classifyPanelKey(key({ control: true, shift: true, isAutoRepeat: true })), null);
+    // ...but Escape keeps its behaviour, being idempotent.
+    assert.equal(
+        classifyPanelKey(key({ key: 'Escape', code: 'Escape', isAutoRepeat: true })), 'release');
+
+    // Only keyDown, and only a real input object.
+    assert.equal(classifyPanelKey(key({ type: 'keyUp', control: true, shift: true })), null);
+    assert.equal(classifyPanelKey(null), null);
+    assert.equal(classifyPanelKey({}), null);
+
+    // The forwarded set is exactly Grid's window toggles.
+    for (const code of ['Backquote', 'KeyM', 'KeyO', 'KeyI', 'KeyC', 'KeyF', 'KeyP', 'KeyN', 'KeyH', 'KeyB']) {
+        assert.equal(isForwardedPanelKeyCode(code), true, code);
+        assert.equal(classifyPanelKey(key({ code, control: true, shift: true })), 'forward', code);
+    }
+    // Held movement is excluded: a forwarded keydown for a movement code with no
+    // matching keyup would leave the avatar walking forever, and there is no
+    // meaningful discrete "press" of a held action.
+    for (const code of ['KeyW', 'KeyA', 'KeyS', 'KeyD', 'Space', 'KeyZ', 'ShiftLeft', 'KeyQ', 'KeyE']) {
+        assert.equal(isForwardedPanelKeyCode(code), false, code);
+        assert.equal(classifyPanelKey(key({ code, control: true, shift: true })), null, code);
+    }
+    // World editing is excluded: every one is a live in-page shortcut, and they
+    // edit a world the panel user is not looking at.
+    for (const code of ['KeyZ', 'KeyY', 'KeyD']) {
+        assert.equal(classifyPanelKey(key({ code, control: true, shift: true })), null, code);
+    }
+});
+
 test('guest preferences and attach params are forced, not merely defaulted', () => {
     // The renderer writes the token into the `partition` attribute because it
     // is the only forwarded value that survives navigation and re-parent; main
-    // then rewrites the real session. Verified in Electron 28.
+    // then rewrites the real session. Verified on Electron 28, re-verified on
+    // Electron 43 / Chromium 150.
     const attribute = surfacePartitionAttribute('tok0000000000000001');
     assert.equal(attribute, 'grid-surface-tok0000000000000001');
     assert.equal(parseSurfaceToken(attribute), 'tok0000000000000001');
@@ -411,10 +475,12 @@ function openSocket(port, headers) {
     });
 }
 
-function request(port, headers) {
+// Raw http.request, deliberately: node's fetch() silently rewrites the Host
+// header, which makes every rebinding assertion below pass for the wrong reason.
+function request(port, headers, requestPath = '/api/storage/list') {
     return new Promise((resolve, reject) => {
         const req = http.request(
-            { host: '127.0.0.1', port, path: '/api/storage/list', headers },
+            { host: '127.0.0.1', port, path: requestPath, headers },
             (res) => {
                 res.resume();
                 res.on('end', () => resolve({ status: res.statusCode, headers: res.headers }));
@@ -470,4 +536,367 @@ test('the backend accepts renderer sockets only, and refuses a rebound Host', as
     // 'self', not 'none': the PDF plugin fallback frames a blob: URL created by
     // the Grid document, and a blob: document inherits its creator's CSP.
     assert.equal(renderer.headers['content-security-policy'], "frame-ancestors 'self'");
+});
+
+const menuIds = (template) => template.filter((item) => !item.separator).map((item) => item.id);
+const menuItem = (template, id) => template.find((item) => item.id === id);
+const PANEL_SURFACE = {
+    kind: 'panel', canGoBack: false, canGoForward: false, canPopOut: true, allowDownloads: true
+};
+
+test('the guest context menu offers a link group only for a URL a guest may open', () => {
+    // params.linkURL is whatever the page put in an href. The same filter that
+    // governs guest navigation governs what the menu will act on, so a link the
+    // guest could never follow produces no items rather than dead ones.
+    for (const linkURL of [
+        'javascript:alert(1)',
+        'file:///etc/passwd',
+        'data:text/html,<b>x',
+        'http://localhost:312/api/storage/list',
+        'http://127.0.0.1:8080/',
+        '',
+        undefined
+    ]) {
+        const template = buildGuestMenuTemplate({ linkURL }, PANEL_SURFACE);
+        assert.equal(menuItem(template, GUEST_MENU_ITEM.OPEN_LINK), undefined, String(linkURL));
+        assert.equal(menuItem(template, GUEST_MENU_ITEM.COPY_LINK), undefined, String(linkURL));
+    }
+
+    // The URL on the descriptor is the NORMALIZED one, because that is what gets
+    // written to the clipboard and handed to the window opener.
+    const template = buildGuestMenuTemplate({ linkURL: 'example.com/x' }, PANEL_SURFACE);
+    assert.equal(menuItem(template, GUEST_MENU_ITEM.OPEN_LINK).url, 'https://example.com/x');
+    assert.equal(menuItem(template, GUEST_MENU_ITEM.COPY_LINK).url, 'https://example.com/x');
+    // Deliberately no "open in a new panel": a panel is placeable geometry, and
+    // the popup handler already refuses to let a page mint one.
+    assert.equal(menuIds(template).some((id) => /panel/.test(id)), false);
+});
+
+test('the image group needs a real image, and Save obeys the download policy', () => {
+    const image = { mediaType: 'image', hasImageContents: true, srcURL: 'https://cdn.example/a.png' };
+    const shown = buildGuestMenuTemplate(image, PANEL_SURFACE);
+    assert.equal(menuItem(shown, GUEST_MENU_ITEM.OPEN_IMAGE).url, 'https://cdn.example/a.png');
+    assert.equal(menuItem(shown, GUEST_MENU_ITEM.COPY_IMAGE_ADDRESS).url, 'https://cdn.example/a.png');
+    assert.equal(menuItem(shown, GUEST_MENU_ITEM.SAVE_IMAGE).url, 'https://cdn.example/a.png');
+
+    // A surface that does not take downloads offers no way to start one.
+    const noDownloads = buildGuestMenuTemplate(image, { ...PANEL_SURFACE, allowDownloads: false });
+    assert.equal(menuItem(noDownloads, GUEST_MENU_ITEM.SAVE_IMAGE), undefined);
+    assert.notEqual(menuItem(noDownloads, GUEST_MENU_ITEM.COPY_IMAGE_ADDRESS), undefined);
+
+    for (const params of [
+        { mediaType: 'image', hasImageContents: false, srcURL: 'https://cdn.example/a.png' },
+        { mediaType: 'video', hasImageContents: true, srcURL: 'https://cdn.example/a.mp4' },
+        { mediaType: 'image', hasImageContents: true, srcURL: 'data:image/gif;base64,AA' },
+        { mediaType: 'none' }
+    ]) {
+        const template = buildGuestMenuTemplate(params, PANEL_SURFACE);
+        assert.equal(menuItem(template, GUEST_MENU_ITEM.OPEN_IMAGE), undefined, JSON.stringify(params));
+    }
+});
+
+test('edit items keep a stable shape and take enablement from the renderer', () => {
+    const template = buildGuestMenuTemplate({
+        isEditable: false,
+        editFlags: { canCopy: true, canPaste: true, canSelectAll: true, canCut: true }
+    }, PANEL_SURFACE);
+    // Copy needs a selection, not a text field...
+    assert.equal(menuItem(template, GUEST_MENU_ITEM.COPY).enabled, true);
+    // ...while paste and cut need somewhere to put it, even when the renderer
+    // says it could. editFlags are documented as what the renderer BELIEVES.
+    assert.equal(menuItem(template, GUEST_MENU_ITEM.PASTE).enabled, false);
+    assert.equal(menuItem(template, GUEST_MENU_ITEM.CUT).enabled, false);
+
+    const editable = buildGuestMenuTemplate({
+        isEditable: true, editFlags: { canPaste: true, canCut: true, canUndo: true }
+    }, PANEL_SURFACE);
+    assert.equal(menuItem(editable, GUEST_MENU_ITEM.PASTE).enabled, true);
+    assert.equal(menuItem(editable, GUEST_MENU_ITEM.CUT).enabled, true);
+    assert.equal(menuItem(editable, GUEST_MENU_ITEM.UNDO).enabled, true);
+    assert.equal(menuItem(editable, GUEST_MENU_ITEM.REDO).enabled, false);
+
+    // Present but disabled rather than absent, so the menu does not reshuffle
+    // under the cursor as the selection changes.
+    const empty = buildGuestMenuTemplate({}, PANEL_SURFACE);
+    for (const id of [GUEST_MENU_ITEM.UNDO, GUEST_MENU_ITEM.REDO, GUEST_MENU_ITEM.CUT,
+        GUEST_MENU_ITEM.COPY, GUEST_MENU_ITEM.PASTE, GUEST_MENU_ITEM.SELECT_ALL]) {
+        assert.equal(menuItem(empty, id).enabled, false, id);
+    }
+});
+
+test('back and forward come from the surface, never from the page', () => {
+    // A panel keeps its own history because a re-parent destroys the guest's, so
+    // the menu must not be able to learn navigability from params.
+    const stuck = buildGuestMenuTemplate({ linkURL: 'https://example.com/' }, PANEL_SURFACE);
+    assert.equal(menuItem(stuck, GUEST_MENU_ITEM.BACK).enabled, false);
+    assert.equal(menuItem(stuck, GUEST_MENU_ITEM.FORWARD).enabled, false);
+    // Reload is always available.
+    assert.equal(menuItem(stuck, GUEST_MENU_ITEM.RELOAD).enabled, true);
+
+    const walkable = buildGuestMenuTemplate({}, {
+        ...PANEL_SURFACE, canGoBack: true, canGoForward: true
+    });
+    assert.equal(menuItem(walkable, GUEST_MENU_ITEM.BACK).enabled, true);
+    assert.equal(menuItem(walkable, GUEST_MENU_ITEM.FORWARD).enabled, true);
+});
+
+test('each browsed surface offers only its own handoff', () => {
+    const panel = buildGuestMenuTemplate({}, PANEL_SURFACE);
+    assert.notEqual(menuItem(panel, GUEST_MENU_ITEM.POP_OUT), undefined);
+    assert.equal(menuItem(panel, GUEST_MENU_ITEM.POP_IN), undefined);
+
+    const popOut = buildGuestMenuTemplate({}, {
+        kind: 'window', canGoBack: false, canGoForward: false, canPopIn: true, allowDownloads: true
+    });
+    assert.notEqual(menuItem(popOut, GUEST_MENU_ITEM.POP_IN), undefined);
+    assert.equal(menuItem(popOut, GUEST_MENU_ITEM.POP_OUT), undefined);
+});
+
+test('no menu descriptor ever carries a role', () => {
+    // The regression this guards is severe, and every one of these looks like
+    // exactly the right tool: role 'reload' reloads GRID's renderer (releasing
+    // every panel surface), role 'toggleDevTools' opens DevTools on the owner
+    // Grid window, and the edit roles act on getFocusedWebContents() or, on
+    // macOS, the Cocoa first responder — never reliably on the guest that was
+    // right-clicked.
+    const permutations = [
+        [{}, PANEL_SURFACE],
+        [{ linkURL: 'https://example.com/' }, PANEL_SURFACE],
+        [{ mediaType: 'image', hasImageContents: true, srcURL: 'https://cdn.example/a.png' }, PANEL_SURFACE],
+        [{ isEditable: true, editFlags: { canPaste: true } }, PANEL_SURFACE],
+        [{
+            linkURL: 'https://example.com/', mediaType: 'image',
+            hasImageContents: true, srcURL: 'https://cdn.example/a.png'
+        }, { ...PANEL_SURFACE, canGoBack: true, canGoForward: true }],
+        [{}, { kind: 'window', canPopIn: true, allowDownloads: false }]
+    ];
+    let inspected = 0;
+    for (const [params, surface] of permutations) {
+        for (const item of buildGuestMenuTemplate(params, surface)) {
+            inspected++;
+            assert.equal('role' in item, false, JSON.stringify(item));
+            assert.equal(typeof item.click, 'undefined', 'templates carry no handlers');
+            if (item.separator) continue;
+            assert.equal(typeof item.id, 'string');
+            assert.equal(typeof item.label, 'string');
+            assert.equal(typeof item.enabled, 'boolean');
+        }
+    }
+    assert.ok(inspected > 40, `inspected ${inspected} descriptors`);
+});
+
+test('page text can never rewrite a menu label', () => {
+    // No v1 label embeds page text; this pins the helper the first one will use.
+    assert.equal(menuLabelText('Save & Continue'), 'Save && Continue');
+    assert.equal(menuLabelText('line one\nbreak'), 'line one break');
+    // A bidi override can otherwise make a label read back to front.
+    assert.equal(menuLabelText('a‮b'), 'a b');
+    assert.equal(menuLabelText('ab'), 'a b');
+    assert.equal(menuLabelText('   spaced   out  '), 'spaced out');
+    assert.equal(menuLabelText('x'.repeat(80)).length, 40);
+    assert.match(menuLabelText('x'.repeat(80)), /…$/);
+    assert.equal(menuLabelText(null), '');
+    assert.equal(menuLabelText(undefined), '');
+});
+
+test('a panel partition blackholes hostnames that RESOLVE to loopback', () => {
+    // isLoopbackHostname is a NAME filter against an ADDRESS problem, which the
+    // test above pins as a known limitation. This is the half that closes it:
+    // a PAC that asks DNS instead of matching strings.
+    const made = new Map();
+    const harden = createBrowsedSessionHardener({
+        fromPartition(partition) {
+            if (!made.has(partition)) {
+                const session = fakeSession();
+                session.proxies = [];
+                session.setProxy = (config) => {
+                    session.proxies.push(config);
+                    return Promise.resolve();
+                };
+                made.set(partition, session);
+            }
+            return made.get(partition);
+        }
+    });
+
+    const panel = harden('panel', { blockLoopback: true, blackholeResolvedLoopback: true });
+    assert.equal(panel.proxies.length, 1);
+    assert.equal(panel.proxies[0].mode, 'pac_script');
+    // Inline data: URL, never a fetched one. Electron treats a PAC as MANDATORY:
+    // a script it cannot fetch fails CLOSED with
+    // ERR_MANDATORY_PROXY_CONFIGURATION_FAILED, breaking all browsing in the
+    // partition rather than degrading to DIRECT.
+    assert.match(panel.proxies[0].pacScript, /^data:application\/x-ns-proxy-autoconfig;base64,/);
+
+    // Run the actual script the way a PAC engine would, with a stub resolver.
+    const script = Buffer.from(
+        panel.proxies[0].pacScript.replace(/^data:[^,]+,/, ''), 'base64'
+    ).toString('utf8');
+    // Answers per family. `dnsResolve` is IPv4-ONLY, which is the whole reason
+    // the script also consults dnsResolveEx: a name answering only with `::1`
+    // returns nothing dnsResolve can express.
+    const v4 = {
+        'example.com': '93.184.216.34',
+        '127.0.0.1.nip.io': '127.0.0.1',
+        'localtest.me': '127.0.0.1',
+        'zero.example': '0.0.0.0',
+        'dual.example': '93.184.216.34'
+    };
+    const all = {
+        'example.com': '93.184.216.34',
+        '127.0.0.1.nip.io': '127.0.0.1',
+        'localtest.me': '127.0.0.1',
+        'zero.example': '0.0.0.0',
+        // IPv6 loopback only — the case an IPv4-only script sends DIRECT.
+        'ip6.example': '::1',
+        'ip6-unspecified.example': '::',
+        'mapped.example': '::ffff:127.0.0.1',
+        // A public answer AND a loopback one, so every address must be checked
+        // rather than only the first.
+        'dual.example': '93.184.216.34;::1'
+    };
+    const toV6 = (ip) => {
+        // Enough of an expansion for the prefixes this script uses.
+        if (ip.includes('.') && !ip.includes(':')) {
+            const [a, b, c, d] = ip.split('.').map(Number);
+            return [0, 0, 0, 0, 0, 0, (a << 8) | b, (c << 8) | d];
+        }
+        if (ip.startsWith('::ffff:') && ip.includes('.')) {
+            const [a, b, c, d] = ip.slice(7).split('.').map(Number);
+            return [0, 0, 0, 0, 0, 0xffff, (a << 8) | b, (c << 8) | d];
+        }
+        const halves = ip.split('::');
+        const parse = (part) => (part ? part.split(':').filter(Boolean).map((g) => parseInt(g, 16)) : []);
+        const head = parse(halves[0]);
+        const tail = halves.length > 1 ? parse(halves[1]) : [];
+        return [...head, ...new Array(8 - head.length - tail.length).fill(0), ...tail];
+    };
+    const sandbox = {
+        dnsResolve: (host) => v4[host] ?? null,
+        dnsResolveEx: (host) => all[host] ?? null,
+        isInNet: (ip, pattern, mask) => {
+            if (!ip || ip.includes(':')) return false;
+            const octets = (value) => value.split('.').map(Number);
+            const [a, b, c, d] = octets(ip);
+            const [pa, pb, pc, pd] = octets(pattern);
+            const [ma, mb, mc, md] = octets(mask);
+            return ((a & ma) === (pa & ma)) && ((b & mb) === (pb & mb))
+                && ((c & mc) === (pc & mc)) && ((d & md) === (pd & md));
+        },
+        // Prefix form, matching Chromium's IPv6-capable extension.
+        isInNetEx: (ip, prefix) => {
+            if (!ip) return false;
+            const [pattern, bitsText] = prefix.split('/');
+            const bits = Number(bitsText);
+            const isV4Prefix = pattern.includes('.') && !pattern.includes(':');
+            if (isV4Prefix) {
+                if (ip.includes(':')) return false;
+                const value = (text) => text.split('.').reduce((acc, part) => (acc << 8) | Number(part), 0) >>> 0;
+                const mask = bits === 0 ? 0 : (0xffffffff << (32 - bits)) >>> 0;
+                return (value(ip) & mask) === (value(pattern) & mask);
+            }
+            const left = toV6(ip);
+            const right = toV6(pattern);
+            let remaining = bits;
+            for (let index = 0; index < 8 && remaining > 0; index++) {
+                const width = Math.min(16, remaining);
+                const mask = width === 0 ? 0 : (0xffff << (16 - width)) & 0xffff;
+                if ((left[index] & mask) !== (right[index] & mask)) return false;
+                remaining -= width;
+            }
+            return true;
+        }
+    };
+    // eslint-disable-next-line no-new-func
+    const FindProxyForURL = new Function(
+        'dnsResolve', 'dnsResolveEx', 'isInNet', 'isInNetEx',
+        `${script}; return FindProxyForURL;`
+    )(sandbox.dnsResolve, sandbox.dnsResolveEx, sandbox.isInNet, sandbox.isInNetEx);
+
+    // A public host browses normally.
+    assert.equal(FindProxyForURL('https://example.com/', 'example.com'), 'DIRECT');
+    // The IPv4 cases the name filter cannot see.
+    assert.equal(FindProxyForURL('http://127.0.0.1.nip.io:312/', '127.0.0.1.nip.io'), 'PROXY 0.0.0.0:1');
+    assert.equal(FindProxyForURL('http://localtest.me/', 'localtest.me'), 'PROXY 0.0.0.0:1');
+    assert.equal(FindProxyForURL('http://zero.example/', 'zero.example'), 'PROXY 0.0.0.0:1');
+    // IPv6, which an IPv4-only script sends DIRECT. Verified against real
+    // Electron 43 too: `ip6-localhost` resolves to ::1 alone on this machine and
+    // was DIRECT before this and is refused after.
+    assert.equal(FindProxyForURL('http://ip6.example/', 'ip6.example'), 'PROXY 0.0.0.0:1');
+    assert.equal(FindProxyForURL('http://ip6-unspecified.example/', 'ip6-unspecified.example'), 'PROXY 0.0.0.0:1');
+    assert.equal(FindProxyForURL('http://mapped.example/', 'mapped.example'), 'PROXY 0.0.0.0:1');
+    // One public answer does not excuse a loopback one alongside it.
+    assert.equal(FindProxyForURL('http://dual.example/', 'dual.example'), 'PROXY 0.0.0.0:1');
+    // A name that does not resolve is left alone rather than being blackholed —
+    // the load fails on its own, and guessing would break split-horizon DNS.
+    assert.equal(FindProxyForURL('http://unresolvable.invalid/', 'unresolvable.invalid'), 'DIRECT');
+
+    // The pop-out must NEVER get this: `browse window localhost:5173` reaching a
+    // dev server is a supported use of it.
+    const popout = harden('persist:popout', { blockLoopback: false });
+    assert.deepEqual(popout.proxies, [], 'no proxy is configured for the pop-out');
+});
+
+test('the two loopback defenses cover disjoint cases, so both stay', () => {
+    // Chromium's implicit proxy bypass sends LITERAL loopback DIRECT without ever
+    // consulting a PAC (verified on Electron 43), so the PAC cannot replace the
+    // name filter — and the name filter cannot see a rebinding host, so it cannot
+    // replace the PAC.
+    assert.equal(isLoopbackHostname('127.0.0.1'), true, 'the name filter catches this one');
+    assert.equal(isLoopbackHostname('127.0.0.1.nip.io'), false, 'and cannot catch this one');
+
+    const made = new Map();
+    const harden = createBrowsedSessionHardener({
+        fromPartition() {
+            const session = fakeSession();
+            session.proxies = [];
+            session.setProxy = (config) => { session.proxies.push(config); return Promise.resolve(); };
+            made.set('panel', session);
+            return session;
+        }
+    });
+    const panel = harden('panel', { blockLoopback: true, blackholeResolvedLoopback: true });
+    // Both installed on the same partition.
+    assert.equal(panel.calls.before, 1, 'the request filter is installed');
+    assert.equal(panel.proxies.length, 1, 'and so is the PAC');
+
+    // The request filter still cancels literal loopback.
+    let verdict = null;
+    panel.webRequest.handler({ url: 'http://127.0.0.1:312/api/storage/list' }, (result) => { verdict = result; });
+    assert.deepEqual(verdict, { cancel: true });
+    // And leaves ordinary web traffic alone.
+    panel.webRequest.handler({ url: 'https://example.com/' }, (result) => { verdict = result; });
+    assert.deepEqual(verdict, {});
+});
+
+test('the built bundle is behind the same rebound-Host guard as the API', async (t) => {
+    // Every /api route already sat behind the storage guard, which left the
+    // static bundle as the one thing a page on a rebound hostname could still
+    // fetch: Grid's own app shell, served at an origin that is not Grid's.
+    const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'grid-static-guard-'));
+    const staticDir = await fs.mkdtemp(path.join(os.tmpdir(), 'grid-static-dist-'));
+    await fs.writeFile(path.join(staticDir, 'index.html'), '<!doctype html><title>Grid</title>');
+    const started = await startServer(4500, dataDir, staticDir);
+    t.after(async () => {
+        await new Promise((resolve) => started.wss.close(resolve));
+        await new Promise((resolve) => started.server.close(resolve));
+        await fs.rm(dataDir, { recursive: true, force: true });
+        await fs.rm(staticDir, { recursive: true, force: true });
+    });
+    const { port } = started;
+
+    // The real renderer, in both the packaged and the Vite dev shape.
+    assert.equal((await request(port, { Host: `localhost:${port}` }, '/index.html')).status, 200);
+    assert.equal((await request(port, { Host: `127.0.0.1:${port}` }, '/index.html')).status, 200);
+    // A native local tool sends no Host at all, which HTTP/1.1 forbids for
+    // browsers and which scripts cannot forge.
+    assert.equal((await request(port, {}, '/index.html')).status, 200);
+
+    // A rebound hostname gets nothing, matching the API.
+    for (const host of [`evil.test:${port}`, `127.0.0.1.nip.io:${port}`, `localtest.me:${port}`]) {
+        assert.equal(
+            (await request(port, { Host: host }, '/index.html')).status, 403, host);
+        assert.equal(
+            (await request(port, { Host: host }, '/api/storage/list')).status, 403, host);
+    }
 });

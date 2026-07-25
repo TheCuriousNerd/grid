@@ -9,6 +9,14 @@ import {
     SELECTION_HIGHLIGHT_COLOR_SETTING,
     selectionColorNumber
 } from './SelectionAppearance.js';
+import {
+    LIST_MARQUEE_CSS,
+    ListMarquee,
+    isDeselectAllShortcut,
+    isSelectAllShortcut,
+    isTextEntryTarget,
+    resolveListClickSelection
+} from './ListSelection.js';
 
 /**
  * ObjectsMenu - a hierarchy-style window (O key) for the current space.
@@ -51,6 +59,26 @@ const CORE_OBJECT_TYPES = new Set([
 
 const FILE_ENTITY_TYPES = new Set(['core:file', 'core:directory']);
 
+// Components that own their own media element. Their runtime publishes the
+// same inspector playback state the component editor already polls.
+const MEDIA_COMPONENT_KINDS = Object.freeze({
+    'media-screen': 'video',
+    'audio-source': 'audio'
+});
+
+const MEDIA_KIND_LABELS = Object.freeze({
+    video: 'Video',
+    audio: 'Audio',
+    media: 'Media'
+});
+
+const NO_MEDIA_STATE = Object.freeze({ media: false, playing: false, kind: null });
+
+// Seconds between playback samples. Playback state lives on live media
+// elements and component runtimes rather than on entity data, so it has to be
+// polled; the equalizer animation itself is CSS and needs no frame work.
+const MEDIA_ACTIVITY_INTERVAL = 0.25;
+
 const TYPE_ICONS = {
     'core:cube': '⬛',
     'core:sphere': '⚪',
@@ -78,6 +106,7 @@ export const DEFAULT_OBJECTS_MENU_VIEW = Object.freeze({
     includePlayers: false,
     includeOtherEntities: true,
     showTags: true,
+    showMediaActivity: true,
     highlightOnHover: true,
     sortBy: 'name',
     sortDirection: 'asc'
@@ -103,6 +132,9 @@ function normalizeViewPreferences(value = {}) {
         showTags: typeof value.showTags === 'boolean'
             ? value.showTags
             : DEFAULT_OBJECTS_MENU_VIEW.showTags,
+        showMediaActivity: typeof value.showMediaActivity === 'boolean'
+            ? value.showMediaActivity
+            : DEFAULT_OBJECTS_MENU_VIEW.showMediaActivity,
         highlightOnHover: typeof value.highlightOnHover === 'boolean'
             ? value.highlightOnHover
             : DEFAULT_OBJECTS_MENU_VIEW.highlightOnHover,
@@ -313,6 +345,60 @@ export function getEntityTags(entity) {
     return [...unique.values()];
 }
 
+function fileMediaKind(entity) {
+    if (entity?.type !== 'core:file') return null;
+    // Deliberately the same raw mimeType test FileEntity.isMediaFile() uses,
+    // so the row indicator and the Play/Pause action always agree.
+    const mimeType = String(entity?.data?.mimeType || '').toLocaleLowerCase();
+    if (mimeType.startsWith('video/')) return 'video';
+    if (mimeType.startsWith('audio/')) return 'audio';
+    return null;
+}
+
+/**
+ * Summarize what an entity can play and whether anything is playing right now.
+ *
+ * `resolveComponentPlayback(componentId, component)` supplies the runtime
+ * playback state of one media component. It stays injected so this helper
+ * remains a pure function of entity data plus that lookup.
+ */
+export function describeEntityMedia(entity, resolveComponentPlayback = null) {
+    const available = new Set();
+    const active = new Set();
+
+    const fileKind = fileMediaKind(entity);
+    if (fileKind) {
+        available.add(fileKind);
+        // The media element is lazy: an untouched file reports "not playing"
+        // rather than creating one just to answer the hierarchy.
+        if (entity.isMediaPlaying?.() === true) active.add(fileKind);
+    }
+
+    for (const component of entity?.data?.components || []) {
+        const kind = MEDIA_COMPONENT_KINDS[component?.type];
+        if (!kind || component?.enabled === false) continue;
+        available.add(kind);
+        const playback = resolveComponentPlayback?.(component.id, component) || null;
+        if (playback?.available === true
+            && playback.paused !== true
+            && playback.ended !== true) {
+            active.add(kind);
+        }
+    }
+
+    const playing = active.size > 0;
+    const kinds = playing ? active : available;
+    return {
+        media: available.size > 0,
+        playing,
+        kind: kinds.size > 1 ? 'media' : [...kinds][0] || null
+    };
+}
+
+export function mediaActivityLabel({ playing, kind } = {}) {
+    return `${MEDIA_KIND_LABELS[kind] || MEDIA_KIND_LABELS.media} is ${playing ? 'playing' : 'not playing'}`;
+}
+
 export function getEntityCategory(entity) {
     if (entity?.type === 'core:avatar') return 'player';
     if (FILE_ENTITY_TYPES.has(entity?.type)) return 'file';
@@ -447,11 +533,12 @@ export class ObjectsMenu {
         this.preferences = { ...DEFAULT_OBJECTS_MENU_VIEW };
         this.manualOrder = [];
         this._refreshTimer = null;
+        this._mediaElapsed = 0;
         this._presenceApi = null;
         this._localSelection = new Map();
         this._hoverHighlight = null;
         this._draggedEntityIds = [];
-        this._marqueeState = null;
+        this._listMarquee = null;
     }
 
     init() {
@@ -609,6 +696,14 @@ export class ObjectsMenu {
                 padding: 1px 4px 4px;
                 scrollbar-width: thin;
                 scrollbar-color: #555 transparent;
+                outline: 0;
+                user-select: none;
+            }
+            /* The list is a tab stop only so Select All has a home; a ring
+               around the whole panel would read as a focused control. */
+            .objects-menu-list:focus-visible {
+                outline: 1px solid rgba(68,170,255,0.45);
+                outline-offset: -2px;
             }
             .objects-menu-list::-webkit-scrollbar { width: 8px; }
             .objects-menu-list::-webkit-scrollbar-track { background: transparent; }
@@ -648,6 +743,61 @@ export class ObjectsMenu {
                 background: var(--grid-selection-highlight-color-18, rgba(68,170,255,0.18));
                 box-shadow: inset 2px 0 0 var(--grid-selection-highlight-color, #44aaff);
             }
+            /* Playing rows keep their own accent after selection and focus so
+               a selected or keyboard-focused row never loses its indicator. */
+            .objects-menu-row.media-playing:not(.selected):not(:hover) {
+                border-color: rgba(52,211,153,0.32);
+                background: rgba(16,185,129,0.08);
+            }
+            .objects-menu-row.media-playing:not(.selected):not(:focus-visible) {
+                box-shadow: inset 2px 0 0 rgba(52,211,153,0.8);
+            }
+            .objects-menu-row.media-playing .objects-menu-row-icon {
+                background: rgba(16,185,129,0.16);
+                box-shadow: 0 0 0 1px rgba(52,211,153,0.55);
+            }
+            .objects-menu-media {
+                display: inline-flex;
+                align-items: flex-end;
+                flex: 0 0 auto;
+                gap: 2px;
+                height: 11px;
+                box-sizing: border-box;
+                padding: 0 3px 1px;
+                border-radius: 3px;
+                background: rgba(255,255,255,0.06);
+                opacity: 0.45;
+            }
+            .objects-menu-media-bar {
+                width: 2px;
+                height: 4px;
+                border-radius: 1px;
+                background: #9494a1;
+            }
+            .objects-menu-media[data-playing="true"] {
+                background: rgba(16,185,129,0.18);
+                opacity: 1;
+            }
+            .objects-menu-media[data-playing="true"] .objects-menu-media-bar {
+                background: #34d399;
+                animation: objects-menu-media-pulse 900ms ease-in-out infinite;
+            }
+            .objects-menu-media[data-playing="true"] .objects-menu-media-bar:nth-child(2) {
+                animation-delay: 150ms;
+            }
+            .objects-menu-media[data-playing="true"] .objects-menu-media-bar:nth-child(3) {
+                animation-delay: 300ms;
+            }
+            @keyframes objects-menu-media-pulse {
+                0%, 100% { height: 4px; }
+                50% { height: 10px; }
+            }
+            @media (prefers-reduced-motion: reduce) {
+                .objects-menu-media[data-playing="true"] .objects-menu-media-bar {
+                    height: 7px;
+                    animation: none;
+                }
+            }
             .objects-menu-row[data-depth]:not([data-depth="0"])::before {
                 content: '';
                 position: absolute;
@@ -678,14 +828,7 @@ export class ObjectsMenu {
                 outline-offset: -3px;
                 background: rgba(0,230,118,0.045);
             }
-            .objects-menu-marquee {
-                position: fixed;
-                z-index: 2147483000;
-                box-sizing: border-box;
-                border: 1px solid var(--grid-selection-drag-color, #44aaff);
-                background: var(--grid-selection-drag-color-16, rgba(68,170,255,0.16));
-                pointer-events: none;
-            }
+            .objects-menu-marquee { ${LIST_MARQUEE_CSS} }
             .objects-menu-row-lock,
             .objects-menu-row-lock-spacer {
                 width: 20px;
@@ -842,7 +985,8 @@ export class ObjectsMenu {
             this._refreshTimer = null;
         }
         this._clearHoverHighlight();
-        this._finishMarquee(null, { cancel: true });
+        this._listMarquee?.destroy();
+        this._listMarquee = null;
         this._clearDragClasses();
         this._localSelection.clear();
         this._unbindPresence();
@@ -938,7 +1082,12 @@ export class ObjectsMenu {
         list.className = 'objects-menu-list';
         list.setAttribute('role', 'tree');
         list.setAttribute('aria-label', 'Objects and users in the current space');
-        list.title = 'Drag on empty list space to select rows. Drop selected objects here to unparent them.';
+        list.setAttribute('aria-multiselectable', 'true');
+        // The list itself is the tab stop so Ctrl/Cmd+A has somewhere to land
+        // before any individual row has been focused.
+        list.tabIndex = 0;
+        list.title = 'Click to select, Shift or Ctrl/Cmd click to extend, Ctrl/Cmd+A for all. '
+            + 'Drag on empty list space to box-select rows. Drop selected objects here to unparent them.';
         list.addEventListener('dragover', (event) => {
             if (event.target?.closest?.('.objects-menu-row')) return;
             const entityIds = this._readDraggedEntityIds(event.dataTransfer);
@@ -963,14 +1112,24 @@ export class ObjectsMenu {
         });
         list.addEventListener('pointerdown', (event) => {
             if (event.button !== 0 || event.target?.closest?.('.objects-menu-row')) return;
+            list.focus?.();
             this._startMarquee(event, list);
+        });
+        list.addEventListener('contextmenu', (event) => {
+            if (event.target?.closest?.('.objects-menu-row')) return;
+            event.preventDefault();
+            event.stopPropagation();
+            this._showListMenu(event, root);
         });
 
         root.append(toolbar, summary, list);
         // Form controls, rows, and tag/action buttons own their keystrokes.
         // Do not let O/WASD/Space bubble into InputController while this
         // hierarchy has keyboard focus.
-        root.addEventListener('keydown', (event) => event.stopPropagation());
+        root.addEventListener('keydown', (event) => {
+            event.stopPropagation();
+            this._handleListShortcut(event, root);
+        });
         root.addEventListener('keyup', (event) => event.stopPropagation());
         this._renderRoot(root);
 
@@ -994,7 +1153,7 @@ export class ObjectsMenu {
     // transforms, animation, and remote presence updates. Rebuilding the
     // hierarchy at frame rate would throw away focused controls and open-menu
     // focus, so update only the lightweight XYZ readouts in place.
-    update() {
+    update(deltaTime = 0) {
         const roots = [...document.querySelectorAll('.objects-menu-root')];
         if (!roots.length) return;
 
@@ -1003,15 +1162,24 @@ export class ObjectsMenu {
         );
         this._hoverHighlight?.helper?.update?.();
         const selection = this._selectionMap();
+        this._mediaElapsed += Math.max(0, Number(deltaTime) || 0);
+        const refreshMedia = this._mediaElapsed >= MEDIA_ACTIVITY_INTERVAL;
+        if (refreshMedia) this._mediaElapsed = 0;
         for (const root of roots) {
+            let selectedCount = 0;
             for (const row of root.querySelectorAll('.objects-menu-row')) {
                 const entity = currentById.get(String(row.dataset.entityId));
                 const position = row.querySelector('.objects-menu-position');
                 if (entity && position) this._updatePositionReadout(position, entity);
+                if (refreshMedia && entity) this._applyMediaIndicator(row, entity);
                 const selected = selection.has(String(row.dataset.entityId));
+                if (selected) selectedCount++;
                 row.classList.toggle('selected', selected);
                 row.setAttribute('aria-selected', String(selected));
             }
+            // Selecting in the world updates this list too, so the readout is
+            // refreshed from the same pass rather than re-walking the rows.
+            this._updateSelectionSummary(root, selectedCount);
         }
     }
 
@@ -1130,6 +1298,13 @@ export class ObjectsMenu {
                 role: 'menuitemcheckbox',
                 checked: this.preferences.showTags,
                 action: toggle('showTags')
+            },
+            {
+                label: 'Show media playback',
+                icon: checked(this.preferences.showMediaActivity),
+                role: 'menuitemcheckbox',
+                checked: this.preferences.showMediaActivity,
+                action: toggle('showMediaActivity')
             },
             {
                 label: 'Highlight hovered objects',
@@ -1301,7 +1476,8 @@ export class ObjectsMenu {
             { ...this.preferences, manualOrder: this.manualOrder }
         );
 
-        count.textContent = `${filtered.length} of ${current.length}`;
+        count.dataset.listSummary = `${filtered.length} of ${current.length}`;
+        count.textContent = count.dataset.listSummary;
         const visibleKinds = [];
         if (this.preferences.includeObjects) visibleKinds.push('objects');
         if (this.preferences.includeFiles) visibleKinds.push('files');
@@ -1325,6 +1501,7 @@ export class ObjectsMenu {
         for (const { entity, depth, parentId } of arrangeObjectMenuHierarchy(filtered)) {
             list.appendChild(this._buildEntityRow(entity, root, depth, parentId));
         }
+        this._updateSelectionSummary(root);
         this._restoreListFocus(list, activeFocus, true);
         if (contextMenu && returnFocus) {
             contextMenu.returnFocus = this._restoreListFocus(list, returnFocus, false);
@@ -1432,6 +1609,11 @@ export class ObjectsMenu {
                 meta.appendChild(localBadge);
             }
         }
+
+        // Media capability comes from entity data, so the badge is created
+        // once per row build; only its playing state is polled afterwards.
+        const media = this._mediaStateFor(entity);
+        if (media.media) meta.appendChild(this._buildMediaBadge());
 
         const type = document.createElement('span');
         type.className = 'objects-menu-type';
@@ -1632,7 +1814,53 @@ export class ObjectsMenu {
         }
 
         row.append(movementLock, icon, main, pos, action);
+        this._applyMediaIndicator(row, entity, media);
         return row;
+    }
+
+    _buildMediaBadge() {
+        const badge = document.createElement('span');
+        badge.className = 'objects-menu-media';
+        badge.setAttribute('role', 'img');
+        for (let index = 0; index < 3; index++) {
+            const bar = document.createElement('i');
+            bar.className = 'objects-menu-media-bar';
+            badge.appendChild(bar);
+        }
+        return badge;
+    }
+
+    _mediaStateFor(entity) {
+        if (!this.preferences.showMediaActivity) return NO_MEDIA_STATE;
+        const components = this.grid.modules.get('core.components')?.api;
+        const resolve = typeof components?.getComponentRuntimeState === 'function'
+            ? (componentId) => {
+                try {
+                    return components.getComponentRuntimeState(
+                        { kind: 'object', id: entity.id },
+                        componentId
+                    )?.playback || null;
+                } catch (error) {
+                    // Inspector-style runtime state must never break the list.
+                    return null;
+                }
+            }
+            : null;
+        return describeEntityMedia(entity, resolve);
+    }
+
+    _applyMediaIndicator(row, entity, state = null) {
+        const badge = row.querySelector('.objects-menu-media');
+        if (!badge) return false;
+
+        const media = state || this._mediaStateFor(entity);
+        const playing = String(media.playing === true);
+        const label = mediaActivityLabel(media);
+        if (badge.dataset.playing !== playing) badge.dataset.playing = playing;
+        if (badge.getAttribute('aria-label') !== label) badge.setAttribute('aria-label', label);
+        if (badge.title !== label) badge.title = label;
+        row.classList.toggle('media-playing', media.playing === true);
+        return media.playing === true;
     }
 
     _worldInteractions() {
@@ -1797,46 +2025,86 @@ export class ObjectsMenu {
     _syncSelectionRows() {
         const selection = this._selectionMap();
         for (const root of document.querySelectorAll('.objects-menu-root')) {
+            let selectedCount = 0;
             for (const row of root.querySelectorAll('.objects-menu-row')) {
                 const selected = selection.has(String(row.dataset.entityId));
+                if (selected) selectedCount++;
                 row.classList.toggle('selected', selected);
                 row.setAttribute('aria-selected', String(selected));
             }
+            this._updateSelectionSummary(root, selectedCount);
         }
     }
 
-    _handleRowSelection(entity, row, root, event = {}) {
-        const id = String(entity.id);
+    // Selection changes far more often than the list is rebuilt — a marquee
+    // updates it per pointer move — so the count is appended to the summary
+    // the last render produced instead of re-deriving the filtered set.
+    _updateSelectionSummary(root, selectedCount = null) {
+        const count = root?.querySelector?.('.objects-menu-summary-count');
+        if (!count) return;
+        const base = count.dataset?.listSummary ?? count.textContent ?? '';
         const selection = this._selectionMap();
-        const toggle = event.metaKey || event.ctrlKey;
-        if (event.shiftKey && root?._objectsMenuState?.selectionAnchorId) {
-            const rows = [...root.querySelectorAll('.objects-menu-row')]
-                .filter((candidate) => this._isSelectableEntity(
-                    this._getEntity(candidate.dataset.entityId)
-                ));
-            const anchor = rows.findIndex((candidate) =>
-                candidate.dataset.entityId === root._objectsMenuState.selectionAnchorId);
-            const target = rows.indexOf(row);
-            if (anchor >= 0 && target >= 0) {
-                const [start, end] = anchor < target ? [anchor, target] : [target, anchor];
-                const rangeIds = rows.slice(start, end + 1).map(
-                    (candidate) => candidate.dataset.entityId);
-                this._setSelectedEntityIds(toggle
-                    ? [...selection.keys(), ...rangeIds]
-                    : rangeIds);
-                return;
-            }
-        }
+        const selected = selectedCount === null
+            ? [...(root.querySelectorAll?.('.objects-menu-row') || [])]
+                .filter((row) => selection.has(String(row.dataset?.entityId))).length
+            : selectedCount;
+        count.textContent = selected ? `${base} · ${selected} selected` : base;
+    }
 
-        if (toggle) {
-            const next = new Set([...selection.keys()].map(String));
-            if (next.has(id)) next.delete(id);
-            else next.add(id);
-            this._setSelectedEntityIds(next);
-        } else {
-            this._setSelectedEntityIds([id]);
+    // Every selectable row currently listed, in display order — the run a
+    // Shift click or Select All can reach. Rows the local user may not modify
+    // stay out of it, so a range never silently includes something the world
+    // would refuse to move.
+    _selectableRowIds(root) {
+        return [...(root?.querySelectorAll?.('.objects-menu-row') || [])]
+            .map((row) => row.dataset?.entityId)
+            .filter((id) => id && this._isSelectableEntity(this._getEntity(id)))
+            .map(String);
+    }
+
+    _handleRowSelection(entity, row, root, event = {}) {
+        const { ids, anchorId } = resolveListClickSelection({
+            selectedIds: [...this._selectionMap().keys()],
+            orderedIds: this._selectableRowIds(root),
+            anchorId: root?._objectsMenuState?.selectionAnchorId ?? null,
+            targetId: entity.id,
+            toggle: !!(event.metaKey || event.ctrlKey),
+            range: !!event.shiftKey
+        });
+        this._setSelectedEntityIds(ids);
+        if (root?._objectsMenuState) root._objectsMenuState.selectionAnchorId = anchorId;
+    }
+
+    _selectAllRows(root) {
+        const ids = this._selectableRowIds(root);
+        this._setSelectedEntityIds(ids);
+        if (root?._objectsMenuState) {
+            root._objectsMenuState.selectionAnchorId = ids[0] ?? null;
         }
-        if (root?._objectsMenuState) root._objectsMenuState.selectionAnchorId = id;
+        return ids.length;
+    }
+
+    _clearRowSelection(root) {
+        this._setSelectedEntityIds([]);
+        if (root?._objectsMenuState) root._objectsMenuState.selectionAnchorId = null;
+    }
+
+    // Ctrl/Cmd+A over the list selects everything the current filter shows,
+    // and Ctrl/Cmd+Shift+A clears it. Text fields keep their own select-all.
+    _handleListShortcut(event, root) {
+        if (isTextEntryTarget(event?.target)) return false;
+        if (isDeselectAllShortcut(event)) {
+            event.preventDefault?.();
+            this._clearRowSelection(root);
+            return true;
+        }
+        if (!isSelectAllShortcut(event)) return false;
+        event.preventDefault?.();
+        const count = this._selectAllRows(root);
+        this._notify(count
+            ? `Selected ${count} object${count === 1 ? '' : 's'}`
+            : 'Nothing in this list can be selected');
+        return true;
     }
 
     _showHoverHighlight(entity) {
@@ -1951,67 +2219,34 @@ export class ObjectsMenu {
         return true;
     }
 
+    // Rows span the list, so the drag box is a vertical band; the shared
+    // controller draws it and reports which rows it covers, and this class
+    // keeps ownership of what "selected" means for a world entity.
+    _marquee() {
+        if (!this._listMarquee) {
+            this._listMarquee = new ListMarquee({
+                axis: 'y',
+                className: 'objects-menu-marquee',
+                itemSelector: '.objects-menu-row',
+                idOf: (row) => row.dataset?.entityId ?? null,
+                onSelect: (ids) => this._setSelectedEntityIds(ids)
+            });
+        }
+        return this._listMarquee;
+    }
+
     _startMarquee(event, list) {
-        this._finishMarquee(null, { cancel: true });
-        const rect = list.getBoundingClientRect();
-        this._marqueeState = {
-            list,
-            startY: event.clientY,
-            currentY: event.clientY,
-            moved: false,
-            additive: !!(event.metaKey || event.ctrlKey),
-            baseIds: [...this._selectionMap().keys()].map(String),
-            left: rect.left,
-            right: rect.right
-        };
-        this._marqueeMoveHandler = (moveEvent) => this._updateMarquee(moveEvent);
-        this._marqueeUpHandler = (upEvent) => this._finishMarquee(upEvent);
-        window.addEventListener('pointermove', this._marqueeMoveHandler, true);
-        window.addEventListener('pointerup', this._marqueeUpHandler, true);
-        event.preventDefault();
+        this._marquee().start(event, list, {
+            baseIds: [...this._selectionMap().keys()].map(String)
+        });
     }
 
     _updateMarquee(event) {
-        const state = this._marqueeState;
-        if (!state) return;
-        state.currentY = event.clientY;
-        if (!state.moved && Math.abs(state.currentY - state.startY) < 4) return;
-        state.moved = true;
-        if (!state.overlay) {
-            state.overlay = document.createElement('div');
-            state.overlay.className = 'objects-menu-marquee';
-            document.body.appendChild(state.overlay);
-        }
-        const top = Math.min(state.startY, state.currentY);
-        const bottom = Math.max(state.startY, state.currentY);
-        state.overlay.style.left = `${state.left}px`;
-        state.overlay.style.top = `${top}px`;
-        state.overlay.style.width = `${Math.max(1, state.right - state.left)}px`;
-        state.overlay.style.height = `${Math.max(1, bottom - top)}px`;
-
-        const hitIds = [...state.list.querySelectorAll('.objects-menu-row')]
-            .filter((row) => {
-                const rect = row.getBoundingClientRect();
-                return rect.bottom >= top && rect.top <= bottom;
-            })
-            .map((row) => row.dataset.entityId);
-        this._setSelectedEntityIds(state.additive
-            ? [...state.baseIds, ...hitIds]
-            : hitIds);
-        event.preventDefault();
+        this._listMarquee?.update(event);
     }
 
     _finishMarquee(event, { cancel = false } = {}) {
-        const state = this._marqueeState;
-        if (!state) return;
-        window.removeEventListener('pointermove', this._marqueeMoveHandler, true);
-        window.removeEventListener('pointerup', this._marqueeUpHandler, true);
-        state.overlay?.remove?.();
-        if (!cancel && !state.moved && !state.additive) this._setSelectedEntityIds([]);
-        this._marqueeState = null;
-        this._marqueeMoveHandler = null;
-        this._marqueeUpHandler = null;
-        event?.preventDefault?.();
+        this._listMarquee?.finish(event, { cancel });
     }
 
     _selectedHierarchyRoots(entityIds) {
@@ -2367,6 +2602,35 @@ export class ObjectsMenu {
         if (element.textContent !== text) element.textContent = text;
         const title = `Position: ${values.join(', ')}`;
         if (element.title !== title) element.title = title;
+    }
+
+    // Right-clicking empty list space. The shortcuts are spelled out here
+    // because a drag box and a modifier chord are not discoverable on their
+    // own, and a pointer-only user still needs a way to select everything.
+    _showListMenu(event, root) {
+        const ui = this.grid.modules.get('core.ui');
+        if (!ui?.api?.showContextMenu) return;
+        const selectableIds = this._selectableRowIds(root);
+        const selectable = selectableIds.length;
+        // Count only what this list shows: the shared selection can also hold
+        // objects that the current filter or category set hides.
+        const selection = this._selectionMap();
+        const selected = selectableIds.filter((id) => selection.has(id)).length;
+        ui.api.showContextMenu(event.clientX, event.clientY, [
+            { header: selected ? `${selected} selected` : 'Object list' },
+            {
+                label: `Select All (${selectable})`,
+                icon: '▤',
+                disabled: !selectable,
+                action: () => this._selectAllRows(root)
+            },
+            {
+                label: 'Deselect All',
+                icon: '▢',
+                disabled: !selected,
+                action: () => this._clearRowSelection(root)
+            }
+        ]);
     }
 
     _openEntityMenu(entity, screenX, screenY) {
