@@ -18,6 +18,7 @@
 
 import {
     MAX_PANEL_TABS,
+    forgetPlacedTabs,
     PANEL_MAX_ZOOM_LEVEL,
     PANEL_MIN_ZOOM_LEVEL,
     PANEL_ZOOM_STEP,
@@ -197,14 +198,62 @@ export function buildBrowserGuestContent(
     // what reopening with B restores.
     let scope = options.entityId || null;
     let persistTimer = null;
+    let released = false;
     const writeSession = () => {
-        const session = {
-            tabs: panel.tabs.map((tab) => tab.url).filter(Boolean),
-            activeIndex: Math.max(0, panel.tabs.findIndex((tab) => tab.id === panel.activeId))
-        };
-        if (scope) writePlacedTabs(scope, session);
-        else writePanelSession(session);
+        // Only tabs with an address can be restored, so the active index has to be
+        // counted among those — against the full list it points at the wrong page
+        // whenever an earlier tab is still on its empty address bar.
+        const restorable = panel.tabs.filter((tab) => tab.url);
+        if (scope) {
+            writePlacedTabs(scope, {
+                tabs: restorable.map((tab) => tab.url),
+                activeIndex: Math.max(0, restorable.findIndex((tab) => tab.id === panel.activeId))
+            });
+            return;
+        }
+        writePanelSession({
+            tabs: restorable.map((tab) => tab.url),
+            activeIndex: Math.max(0, restorable.findIndex((tab) => tab.id === panel.activeId))
+        });
     };
+
+    // Releasing a tab's guest. A surface whose create() is still in flight has no
+    // id here yet, and one that never attaches has no detach time to expire from
+    // either — so a tab closed in that window would strand a live guest in the
+    // main process for the life of the window. Waiting for the id is the only way
+    // to hand it back.
+    const releaseTabSurface = async (tab) => {
+        tab.unsubscribe?.();
+        tab.unsubscribe = null;
+        if (!tab.surfaceId) {
+            try {
+                const surface = await tab.ready;
+                tab.surfaceId = surface?.surfaceId || null;
+            } catch {
+                return; // create() failed, so there is nothing to release
+            }
+        }
+        if (!tab.surfaceId) return;
+        const id = tab.surfaceId;
+        tab.surfaceId = null;
+        try { await bridge.browserPanel.destroy(id); } catch { /* already gone */ }
+    };
+    // Throttled: the first visit lands at once, then at most one write per window,
+    // so a page calling pushState in a loop cannot spend the renderer's time
+    // rewriting this record or push every real page out of it.
+    let historyTimer = null;
+    let pendingVisit = null;
+    const rememberVisit = (entry) => {
+        if (historyTimer) { pendingVisit = entry; return; }
+        recordBrowsingHistory(entry);
+        historyTimer = setTimeout(() => {
+            historyTimer = null;
+            const next = pendingVisit;
+            pendingVisit = null;
+            if (next) rememberVisit(next);
+        }, 400);
+    };
+
     const persistSession = () => {
         clearTimeout(persistTimer);
         // Debounced: state arrives on every in-page navigation and loading
@@ -369,7 +418,7 @@ export function buildBrowserGuestContent(
         // touch the stored records when something they hold actually changed.
         const titleArrived = tab.title && tab.title !== previousTitle;
         if (tab.url && (tab.url !== previousUrl || titleArrived)) {
-            recordBrowsingHistory({ url: tab.url, title: tab.title });
+            rememberVisit({ url: tab.url, title: tab.title });
         }
         if (tab.url !== previousUrl) persistSession();
 
@@ -380,7 +429,11 @@ export function buildBrowserGuestContent(
             if (fullscreen !== panel.fullscreen || contained !== panel.contained) {
                 panel.fullscreen = fullscreen;
                 panel.contained = contained;
-                applyFullscreen(fullscreen);
+                // Only a contained full screen is worth rearranging the panel for.
+                // An uncontained one covers the whole Grid window anyway, so
+                // hiding this chrome would achieve nothing except leaving the note
+                // that says how to get out somewhere the user cannot read it.
+                applyFullscreen(fullscreen && contained);
             }
             syncToolbar();
             syncFindChrome();
@@ -477,11 +530,9 @@ export function buildBrowserGuestContent(
         const index = panel.tabs.findIndex((tab) => tab.id === id);
         if (index === -1) return false;
         const [tab] = panel.tabs.splice(index, 1);
-        tab.unsubscribe?.();
+        if (panel.activeId === id) leaveActiveTab({ exitFullscreen: false });
         tab.host.remove();
-        if (tab.surfaceId) {
-            try { await bridge.browserPanel.destroy(tab.surfaceId); } catch { /* already gone */ }
-        }
+        const releasing = releaseTabSurface(tab);
         if (panel.activeId === id) {
             panel.fullscreen = false;
             applyFullscreen(false);
@@ -493,6 +544,7 @@ export function buildBrowserGuestContent(
         renderTabs();
         syncToolbar();
         persistSession();
+        await releasing;
         // Closing the last tab closes the panel, as it closes a browser window.
         // An adopted panel has no handle of its own, so it opens a fresh tab
         // instead of becoming an empty white box.
@@ -688,11 +740,11 @@ export function buildBrowserGuestContent(
     // Whatever belonged to the page the user is walking away from. Shared by
     // switching tab and by opening a new one, which also changes which page the
     // chrome is describing.
-    const leaveActiveTab = () => {
+    const leaveActiveTab = ({ exitFullscreen = true } = {}) => {
         const leaving = activeTab();
         // A tab left full screen would keep the panel's chrome hidden from behind
-        // a host that is no longer shown.
-        if (leaving && panel.fullscreen) {
+        // a host that is no longer shown. A tab being closed needs no telling.
+        if (exitFullscreen && leaving && panel.fullscreen) {
             send(leaving, 'exit-fullscreen');
             panel.fullscreen = false;
             applyFullscreen(false);
@@ -729,7 +781,15 @@ export function buildBrowserGuestContent(
     findNext.addEventListener('click', () => runFind({ forward: true, step: true }));
     findClose.addEventListener('click', () => toggleFind(false));
     historyButton.addEventListener('click', () => toggleHistory());
-    leaveFullscreen.addEventListener('click', () => send(activeTab(), 'exit-fullscreen'));
+    leaveFullscreen.addEventListener('click', () => {
+        send(activeTab(), 'exit-fullscreen');
+        // Optimistic, like the zoom controls: the chrome comes back on the click
+        // rather than on the round trip, so the way out cannot be held up by the
+        // page whose full screen is being left.
+        panel.fullscreen = false;
+        applyFullscreen(false);
+        syncToolbar();
+    });
 
     const setZoom = (level) => {
         const tab = activeTab();
@@ -767,15 +827,15 @@ export function buildBrowserGuestContent(
         syncPersistChrome();
         try {
             for (const tab of [...panel.tabs]) {
-                tab.unsubscribe?.();
                 tab.host.remove();
-                if (tab.surfaceId) {
-                    await bridge.browserPanel.destroy(tab.surfaceId).catch(() => { /* gone */ });
-                }
+                await releaseTabSurface(tab);
             }
             panel.tabs = [];
             panel.activeId = null;
             for (const [index, url] of open.entries()) {
+                // The panel can be closed mid-recreate, and minting surfaces into
+                // a released panel would leave guests nobody owns.
+                if (released) break;
                 await openTab({ url, activate: index === activeIndex });
             }
         } catch {
@@ -825,22 +885,25 @@ export function buildBrowserGuestContent(
         setScope(nextScope) {
             const next = nextScope || null;
             if (next === scope) return;
+            const previous = scope;
             scope = next;
+            // The pages move with the panel, so the record they came from goes.
+            if (previous) forgetPlacedTabs(previous);
             flushSession();
         },
         async release() {
+            released = true;
             // Flush before releasing: the debounced write is what remembers the
             // open pages, and closing the panel is exactly when it matters.
             flushSession();
+            clearTimeout(historyTimer);
+            historyTimer = null;
+            pendingVisit = null;
             closeMenu?.();
-            for (const tab of [...panel.tabs]) {
-                tab.unsubscribe?.();
-                if (!tab.surfaceId) continue;
-                try { await bridge.browserPanel.destroy(tab.surfaceId); } catch { /* gone */ }
-                tab.surfaceId = null;
-            }
+            const releasing = panel.tabs.map((tab) => releaseTabSurface(tab));
             panel.tabs = [];
             panel.activeId = null;
+            await Promise.all(releasing);
         },
         openTab
     };
