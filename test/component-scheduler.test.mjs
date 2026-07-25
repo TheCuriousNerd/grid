@@ -831,3 +831,223 @@ test('replacement registration cannot take over another owner or component insta
     assert.equal(disposeOriginal(), true);
     scheduler.destroy();
 });
+
+test('a crowded layer runs everything more slowly instead of killing the tail', () => {
+    // The reported failure: past the point where the shared pools are full,
+    // admission walked the same stable order every frame, so the same tail was
+    // refused every frame, took a strike every frame, and was permanently
+    // disabled about 50ms after the space loaded — having never run once.
+    let now = 0;
+    const scheduler = new ComponentScheduler({ now: () => now });
+    const runs = new Map();
+    for (let index = 0; index < 200; index++) {
+        const id = `obj-${String(index).padStart(3, '0')}`;
+        runs.set(id, 0);
+        scheduler.registerTask({
+            id, instanceId: id, type: 'transform-animator', spaceId: '1',
+            phase: 'update', continuous: true,
+            run() { runs.set(id, runs.get(id) + 1); now += 0.05; }
+        });
+    }
+
+    for (let frame = 0; frame < 30; frame++) scheduler.runFrame(1 / 60);
+
+    const snapshot = scheduler.getProfilerSnapshot();
+    assert.equal(snapshot.instances.filter((entry) => entry.disabled).length, 0,
+        'contention for a shared pool never disables a component');
+    assert.equal([...runs.values()].filter((count) => count === 0).length, 0,
+        'every component gets a turn, none is starved out entirely');
+    assert.equal([...runs.values()].some((count) => count >= 30), false,
+        'and the budget still binds — nobody runs every frame');
+    assert.ok(snapshot.budgets.usage.space['1'].cpuMs <= 12 + Number.EPSILON,
+        'the space pool is still enforced');
+    scheduler.destroy();
+});
+
+test('a deferred task keeps its strikes, its events and the time it is owed', () => {
+    let now = 0;
+    const deltas = [];
+    const scheduler = new ComponentScheduler({
+        now: () => now,
+        budgets: {
+            instance: { cpuMs: 10, gpu: 10, events: 10, queue: 10 },
+            type: { cpuMs: 10, gpu: 10, events: 10, queue: 10 },
+            space: { cpuMs: 10, gpu: 10, events: 10, queue: 10 },
+            global: { cpuMs: 1, gpu: 10, events: 10, queue: 10 },
+            disableAfter: 2
+        }
+    });
+    scheduler.registerTask({
+        id: 'hog', instanceId: 'hog', type: 'probe', phase: 'update',
+        stableKey: 'a', continuous: true, run() { now += 1; }
+    });
+    scheduler.registerTask({
+        id: 'quiet', instanceId: 'quiet', type: 'probe', phase: 'update',
+        stableKey: 'b', continuous: true,
+        run(context) { deltas.push(context.delta); }
+    });
+
+    // Frame 1 exhausts the shared global pool on 'hog', so 'quiet' is refused.
+    scheduler.runFrame(1 / 60);
+    assert.deepEqual(deltas, [], 'the refused task did not run');
+    const deferred = scheduler.getProfilerSnapshot().instances
+        .find((entry) => entry.id === 'quiet');
+    assert.equal(deferred.status, 'throttled', 'and is reported as throttled');
+    assert.equal(deferred.budgetStrikes, 0,
+        'but takes no strike for losing a pool it shares with everyone');
+    assert.equal(deferred.deferrals, 1, 'the deferral is counted for diagnosis');
+
+    // Rotation puts it first next frame, and it is paid the time it missed so
+    // its animation advances at the right speed rather than in slow motion.
+    scheduler.runFrame(1 / 60);
+    assert.equal(deltas.length, 1, 'the deferred task is served next frame');
+    assert.ok(Math.abs(deltas[0] - 2 / 60) < 1e-9,
+        'and advances by the time that actually passed for it');
+    scheduler.destroy();
+});
+
+test('a component disabled for its own overspend returns on probation', () => {
+    let now = 0;
+    let cost = 2;
+    let runs = 0;
+    const scheduler = new ComponentScheduler({
+        now: () => now,
+        budgets: {
+            instance: { cpuMs: 1, gpu: 100, events: 10, queue: 10 },
+            type: { cpuMs: 100, gpu: 100, events: 10, queue: 10 },
+            space: { cpuMs: 100, gpu: 100, events: 10, queue: 10 },
+            global: { cpuMs: 100, gpu: 100, events: 10, queue: 10 },
+            disableAfter: 2,
+            probationFrames: 4,
+            maxProbations: 3
+        }
+    });
+    scheduler.registerTask({
+        id: 'spike', instanceId: 'spike', type: 'expensive', phase: 'update',
+        continuous: true, run() { runs++; now += cost; }
+    });
+
+    for (let frame = 0; frame < 3; frame++) scheduler.runFrame(1 / 60);
+    assert.equal(scheduler.getProfilerSnapshot().instances[0].status, 'disabled',
+        'a task that cannot fit inside its OWN budget is still contained');
+    assert.equal(runs, 1);
+
+    // One expensive first frame — a lazy mesh build, say — must not be a life
+    // sentence: the component is re-measured, and this time it fits.
+    cost = 0.1;
+    const before = runs;
+    for (let frame = 0; frame < 40; frame++) scheduler.runFrame(1 / 60);
+    assert.ok(runs > before, 'probation re-admits it and it re-measures itself');
+    assert.equal(scheduler.getProfilerSnapshot().instances[0].status, 'ready',
+        'a component that now behaves is fully back');
+    scheduler.destroy();
+});
+
+test('a genuine runaway re-dies on probation and stops trying', () => {
+    let now = 0;
+    const scheduler = new ComponentScheduler({
+        now: () => now,
+        budgets: {
+            instance: { cpuMs: 1, gpu: 100, events: 10, queue: 10 },
+            type: { cpuMs: 100, gpu: 100, events: 10, queue: 10 },
+            space: { cpuMs: 100, gpu: 100, events: 10, queue: 10 },
+            global: { cpuMs: 100, gpu: 100, events: 10, queue: 10 },
+            disableAfter: 2,
+            probationFrames: 2,
+            maxProbations: 2
+        }
+    });
+    let runs = 0;
+    scheduler.registerTask({
+        id: 'runaway', instanceId: 'runaway', type: 'expensive', phase: 'update',
+        continuous: true, run() { runs++; now += 5; }
+    });
+
+    for (let frame = 0; frame < 400; frame++) scheduler.runFrame(1 / 60);
+    assert.equal(scheduler.getProfilerSnapshot().instances[0].status, 'disabled',
+        'it converges to off');
+    assert.ok(runs <= 4,
+        `a runaway gets a bounded number of retries, not one per frame (ran ${runs})`);
+    scheduler.destroy();
+});
+
+test('fixed catch-up steps cannot spend the whole frame before update is offered any', () => {
+    let now = 0;
+    const calls = [];
+    const scheduler = new ComponentScheduler({
+        now: () => now,
+        fixedStep: 1 / 60,
+        budgets: {
+            instance: { cpuMs: 100, gpu: 100, events: 10, queue: 10 },
+            type: { cpuMs: 100, gpu: 100, events: 10, queue: 10 },
+            space: { cpuMs: 100, gpu: 100, events: 10, queue: 10 },
+            global: { cpuMs: 10, gpu: 100, events: 10, queue: 10 },
+            disableAfter: 3
+        }
+    });
+    scheduler.registerTask({
+        id: 'physics', instanceId: 'physics', type: 'body', phase: 'fixed',
+        continuous: true, run() { calls.push('fixed'); now += 2; }
+    });
+    scheduler.registerTask({
+        id: 'animator', instanceId: 'animator', type: 'anim', phase: 'update',
+        continuous: true, run() { calls.push('update'); now += 1; }
+    });
+
+    // A load hitch: five catch-up steps land in one frame.
+    scheduler.runFrame(0.2);
+    assert.ok(calls.includes('update'),
+        'the update phase still gets served on a hitchy frame');
+    assert.equal(scheduler.getProfilerSnapshot().instances
+        .find((entry) => entry.id === 'animator').budgetStrikes, 0,
+        'and takes no strike for the fixed phase having been busy');
+    scheduler.destroy();
+});
+
+test('probation re-measures a component instead of judging it on the average that disabled it', () => {
+    // The trap: profile.averageMs blends 1/60th of each run, so after a long
+    // expensive spell one cheap probation run barely moves it. The stale
+    // estimate then rejects the task WITHOUT running it, those rejections
+    // spend the remaining probations, and a component that is now cheap dies
+    // anyway.
+    let now = 0;
+    let cost = 3;
+    const scheduler = new ComponentScheduler({
+        now: () => now,
+        budgets: {
+            instance: { cpuMs: 1, gpu: 100, events: 10, queue: 10 },
+            type: { cpuMs: 100, gpu: 100, events: 10, queue: 10 },
+            space: { cpuMs: 100, gpu: 100, events: 10, queue: 10 },
+            global: { cpuMs: 100, gpu: 100, events: 10, queue: 10 },
+            disableAfter: 2,
+            probationFrames: 2,
+            maxProbations: 4
+        }
+    });
+    let runs = 0;
+    scheduler.registerTask({
+        id: 'lazy', instanceId: 'lazy', type: 'expensive', phase: 'update',
+        continuous: true, run() { runs++; now += cost; }
+    });
+
+    // Settle a high average over many runs, the way a component that is
+    // expensive for a while genuinely would.
+    for (let frame = 0; frame < 200; frame++) {
+        scheduler.runFrame(1 / 60);
+        if (scheduler.getTaskStatus('lazy')[0].disabled) scheduler.setEnabled('lazy', true);
+    }
+    assert.ok(scheduler.getProfilerSnapshot().instances[0].timing.averageMs > 1,
+        'the recorded average is above the instance limit');
+
+    // The expensive phase ends — a lazily built mesh is now cached, say.
+    cost = 0.01;
+    for (let frame = 0; frame < 200; frame++) scheduler.runFrame(1 / 60);
+
+    const instance = scheduler.getProfilerSnapshot().instances[0];
+    assert.notEqual(instance.status, 'disabled',
+        'a component that became cheap is not left permanently disabled');
+    const settled = runs;
+    for (let frame = 0; frame < 30; frame++) scheduler.runFrame(1 / 60);
+    assert.equal(runs - settled, 30, 'and is running every frame again');
+    scheduler.destroy();
+});

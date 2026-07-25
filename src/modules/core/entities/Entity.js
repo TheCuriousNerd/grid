@@ -19,6 +19,8 @@ export const OBJECT_ROTATION_AXIS_FLAGS = Object.freeze({
     z: 'rotateZ'
 });
 
+const SPIN_AXES = Object.freeze(['x', 'y', 'z']);
+
 export function normalizeObjectRotationSpeed(value) {
     const numeric = Number(value);
     if (!Number.isFinite(numeric)) return DEFAULT_OBJECT_ROTATION_SPEED;
@@ -132,15 +134,51 @@ export function getEntityPresentationBob(entity) {
     return Number.isFinite(offset) ? offset : 0;
 }
 
+/**
+ * How long an attachment runtime's last write keeps it the pose owner. Long
+ * enough that an oversubscribed scheduler running it at a reduced rate still
+ * holds the claim, short enough that a runtime which actually stopped hands
+ * the mesh back within a blink.
+ */
+const PARENT_ATTACHMENT_CLAIM_MS = 500;
+
+function nowMs() {
+    return globalThis.performance?.now?.() ?? Date.now();
+}
+
+/**
+ * Called by the Parent / Attachment runtime on every frame it writes the mesh.
+ * Owning the pose is something a runtime demonstrates by doing the work, not
+ * something the authored record asserts on its behalf.
+ */
+export function claimParentAttachmentPose(entity) {
+    if (entity) entity._parentAttachmentClaimedAt = nowMs();
+}
+
+export function releaseParentAttachmentPose(entity) {
+    if (entity) entity._parentAttachmentClaimedAt = null;
+}
+
 function parentAttachmentOwnsMeshTransform(entity) {
     if (entity?._suspendParentAttachment === true) return false;
     const components = entity?.data?.components;
     if (!Array.isArray(components)) return false;
-    return components.some((component) =>
+    const authored = components.some((component) =>
         component?.type === 'parent-attachment'
         && component.enabled !== false
         && component.properties
     );
+    if (!authored) return false;
+    // An authored component is not a running one. If its runtime never
+    // started, was disabled, or the scheduler stopped calling it, nothing
+    // else writes this mesh — so the base entity takes the pose back rather
+    // than leaving the object frozen with its Spinner still ticking.
+    // Strictly a number: a released claim is null, and `Number(null)` is 0,
+    // which reads as a fresh claim while the clock is still under half a
+    // second old.
+    const claimedAt = entity._parentAttachmentClaimedAt;
+    return typeof claimedAt === 'number' && Number.isFinite(claimedAt)
+        && nowMs() - claimedAt < PARENT_ATTACHMENT_CLAIM_MS;
 }
 
 export class Entity {
@@ -267,9 +305,18 @@ export class Entity {
      */
     _advanceAmbientSpin(deltaTime) {
         const tumble = this.data?.animate === true;
-        const axes = ['x', 'y', 'z'].filter((axis) =>
-            this.data?.[OBJECT_ROTATION_AXIS_FLAGS[axis]] === true);
-        if (!tumble && !axes.length) {
+        // This runs for every object on every frame, so the far more common
+        // idle case allocates nothing. The axis list used to be rebuilt by
+        // filter() before the early return, which at a few thousand objects
+        // is hundreds of thousands of throwaway arrays a second.
+        let rotating = false;
+        for (let index = 0; index < SPIN_AXES.length; index++) {
+            if (this.data?.[OBJECT_ROTATION_AXIS_FLAGS[SPIN_AXES[index]]] === true) {
+                rotating = true;
+                break;
+            }
+        }
+        if (!tumble && !rotating) {
             this._ambientSpin = null;
             return null;
         }
@@ -289,11 +336,14 @@ export class Entity {
         const step = THREE.MathUtils.degToRad(
             normalizeObjectRotationSpeed(this.data.rotationSpeed)
         ) * elapsed;
-        for (const axis of axes) spin[axis] += step;
         // A full turn is the identity, so wrapping keeps a long session from
         // losing angular precision to an ever-growing phase.
         const turn = Math.PI * 2;
-        for (const axis of ['x', 'y', 'z']) spin[axis] %= turn;
+        for (let index = 0; index < SPIN_AXES.length; index++) {
+            const axis = SPIN_AXES[index];
+            if (this.data?.[OBJECT_ROTATION_AXIS_FLAGS[axis]] === true) spin[axis] += step;
+            spin[axis] %= turn;
+        }
         return spin;
     }
 
@@ -341,8 +391,9 @@ export class Entity {
                 // Post-multiplying turns the object around its own axes, so a
                 // non-uniformly scaled object spins rigidly instead of shearing.
                 if (spin) {
+                    this._spinQuaternion ??= new THREE.Quaternion();
                     this.mesh.quaternion.multiply(
-                        new THREE.Quaternion().setFromEuler(spin));
+                        this._spinQuaternion.setFromEuler(spin));
                 }
                 // Bobbing is toggleable per object in the Properties panel
                 // (data.bob). Visual-only — the entity's real position is
