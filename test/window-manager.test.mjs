@@ -11,6 +11,11 @@ import {
     localStorageTags
 } from '../src/modules/core/inventory/InventoryWindow.js';
 import { InventoryManager } from '../src/modules/core/inventory/InventoryManager.js';
+import {
+    CATALOG_RETRY_DELAYS_MS,
+    LocalFileProperties
+} from '../src/modules/core/inventory/LocalFileProperties.js';
+import { createFileDataView } from '../src/modules/core/ui/FileDataView.js';
 import { PrefabPane } from '../src/modules/core/inventory/ObjectTemplatePane.js';
 import { StoredItemProperties } from '../src/modules/core/inventory/StoredItemProperties.js';
 import { HelpMenu } from '../src/modules/core/ui/HelpMenu.js';
@@ -122,6 +127,37 @@ class FakeElement {
         };
         for (const listener of this.listeners.get(type) || []) listener(event);
         return event;
+    }
+
+    // Views that draw to a canvas must fall back cleanly rather than throw
+    // here, so the code after the draw stays reachable in these tests.
+    getContext() {
+        return null;
+    }
+
+    get classList() {
+        const names = () => this.className.split(/\s+/).filter(Boolean);
+        const write = (values) => { this.className = values.join(' '); };
+        const api = {
+            add: (...added) => write([...new Set([...names(), ...added])]),
+            remove: (...removed) => write(names().filter((name) => !removed.includes(name))),
+            contains: (name) => names().includes(name),
+            toggle: (name, force) => {
+                const next = force === undefined ? !api.contains(name) : !!force;
+                if (next) api.add(name);
+                else api.remove(name);
+                return next;
+            }
+        };
+        return api;
+    }
+
+    // Polling views only render once they are in the document, so a test that
+    // wants their live output has to attach them.
+    get isConnected() {
+        let node = this;
+        while (node.parentNode) node = node.parentNode;
+        return node === this.ownerDocument?.body || node === this.ownerDocument?.head;
     }
 
     focus() {
@@ -1981,6 +2017,175 @@ test('local file Properties opens one live catalog window per content hash', asy
     assert.equal(inventory._buildLocalFilePropertiesOptions({ owner: 'me', hash: 'nope' }), null);
     rebuilt.onDispose();
     created[0].onDispose?.();
+});
+
+test('local file Properties retries a failed catalog read instead of reporting the bytes gone', async (t) => {
+    const { grid } = createHarness(t);
+    const hash = 'f'.repeat(64);
+    const row = {
+        hash,
+        name: 'clip.mp4',
+        size: 10,
+        mimeType: 'video/mp4',
+        storageKind: 'copy',
+        available: true
+    };
+    const scheduled = [];
+    grid.ctx = { setTimeout: (fn, delay) => scheduled.push({ fn, delay }) };
+    let read = () => Promise.reject(new Error('Local file storage is still loading'));
+    const textTree = (node) => [
+        node?.textContent || '',
+        ...(node?.children || []).map(textTree)
+    ].join(' ');
+
+    const inspector = new LocalFileProperties(grid, {
+        hash,
+        seed: row,
+        getFile: () => read()
+    });
+    const options = inspector.buildOptions({ tab: 'Info' });
+    await new Promise((resolve) => setImmediate(resolve));
+
+    // A read that rejects must not be mistaken for a row that disappeared.
+    const failedText = textTree(options.content);
+    assert.match(failedText, /showing what it reported before/);
+    assert.match(failedText, /clip\.mp4/);
+    assert.doesNotMatch(failedText, /no longer in local storage/);
+    assert.deepEqual(scheduled.map((entry) => entry.delay), [CATALOG_RETRY_DELAYS_MS[0]]);
+
+    // Retries are bounded, so the copy stops promising one once they run out.
+    for (let attempt = 1; attempt < CATALOG_RETRY_DELAYS_MS.length; attempt++) {
+        scheduled[attempt - 1].fn();
+        await new Promise((resolve) => setImmediate(resolve));
+    }
+    assert.deepEqual(scheduled.map((entry) => entry.delay), CATALOG_RETRY_DELAYS_MS);
+    assert.match(textTree(options.content), /Retrying…/);
+    scheduled[scheduled.length - 1].fn();
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(scheduled.length, CATALOG_RETRY_DELAYS_MS.length,
+        'retries must be bounded rather than looping forever');
+    assert.match(textTree(options.content), /Refresh Local Files/);
+
+    read = () => Promise.resolve(row);
+    options.refresh(null);
+    await new Promise((resolve) => setImmediate(resolve));
+    const recoveredText = textTree(options.content);
+    assert.doesNotMatch(recoveredText, /showing what it reported before/);
+    assert.match(recoveredText, /clip\.mp4/);
+
+    // A row that really went missing still says so.
+    read = () => Promise.resolve(null);
+    options.refresh(null);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.match(textTree(options.content), /no longer in local storage/);
+
+    // Retries stop with the window.
+    options.onDispose();
+    read = () => Promise.reject(new Error('gone'));
+    const before = scheduled.length;
+    options.refresh(null);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(scheduled.length, before);
+});
+
+test('local file lookups distrust a stale Inventory pane before reporting a file missing', async (t) => {
+    const { document, grid } = createHarness(t);
+    const wanted = 'a'.repeat(64);
+    const catalogued = 'c'.repeat(64);
+    const fresh = { hash: wanted, name: 'new.png' };
+    const stale = { _localState: { loaded: true, rows: [{ hash: 'b'.repeat(64), name: 'old.png' }] } };
+    const current = { _localState: { loaded: true, rows: [fresh] } };
+    document.querySelectorAll = (selector) =>
+        selector === '.ginv-root' ? [stale, current] : [];
+
+    let listings = 0;
+    const catalogRow = { hash: catalogued, name: 'elsewhere.png' };
+    grid.modules.get = (id) => id === 'core.files' ? {
+        api: {
+            async listLocalStorageFiles() {
+                listings++;
+                return [catalogRow];
+            }
+        }
+    } : null;
+    const inventory = new InventoryWindow(grid, {});
+
+    // The first loaded pane predates the file; the second one has it.
+    assert.equal(await inventory._findLocalFile(wanted), fresh);
+    assert.equal(listings, 0);
+
+    // Absent from every pane means asking the catalog, not reporting a miss.
+    assert.equal(await inventory._findLocalFile(catalogued), catalogRow);
+    assert.equal(listings, 1);
+    assert.equal(await inventory._findLocalFile('d'.repeat(64)), null);
+    assert.equal(listings, 2);
+
+    // core.files being away is a transient failure, not an absent row.
+    grid.modules.get = () => null;
+    await assert.rejects(() => inventory._findLocalFile('d'.repeat(64)));
+    assert.equal(await inventory._findLocalFile(wanted), fresh,
+        'a pane that has the row still answers without the catalog');
+});
+
+test('local file Data reports transfer state without offering an unservable transfer', async (t) => {
+    const { document, grid } = createHarness(t);
+    const hash = '9'.repeat(64);
+    const requested = [];
+    grid.ctx = { setTimeout: () => 0 };
+    grid.modules.get = (id) => id === 'core.files' ? {
+        api: {
+            getTransferSnapshot: () => null,
+            getLocalStorageStatus: () => ({
+                storageKind: 'reference',
+                referenced: true,
+                available: false,
+                broken: true
+            }),
+            requestTransfer: (...args) => requested.push(args)
+        }
+    } : null;
+    const row = {
+        hash,
+        name: 'missing.png',
+        size: 2048,
+        mimeType: 'image/png',
+        storageKind: 'reference',
+        referenced: true,
+        available: false,
+        broken: true
+    };
+
+    const inspector = new LocalFileProperties(grid, {
+        hash,
+        seed: row,
+        getFile: async () => row
+    });
+    const options = inspector.buildOptions({ tab: 'Data' });
+    // These views only render once attached, so both go into the document.
+    document.body.appendChild(options.content);
+    const owned = createFileDataView(grid, {
+        id: 'file-1',
+        data: { name: 'missing.png', size: 2048, hash, owner: 'peer-key', state: 'remote' }
+    });
+    document.body.appendChild(owned);
+    await new Promise((resolve) => setImmediate(resolve));
+
+    const catalogView = options.content.querySelector('.file-data-view');
+    assert.match(catalogView.querySelector('.file-data-state').textContent, /\w/,
+        'the catalog Data pane still reports transfer state');
+    assert.deepEqual(catalogView.querySelector('.file-data-actions').children, [],
+        'a catalog row has no provider, so it must not offer a download');
+
+    // The suppression is the opt-out, not the environment: an owned file
+    // identity still offers one.
+    assert.deepEqual(
+        owned.querySelector('.file-data-actions').children.map((button) => button.textContent),
+        ['Download']
+    );
+    assert.deepEqual(requested, []);
+
+    options.onDispose();
+    owned._disposeFileDataView?.();
 });
 
 test('world-placed windows cannot create desktop minimize boxes', (t) => {

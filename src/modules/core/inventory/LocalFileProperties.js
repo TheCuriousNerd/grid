@@ -12,6 +12,9 @@ import {
 
 export const LOCAL_FILE_PROPERTIES_KIND = 'local-file-properties';
 
+// Backoff for a catalog read that failed rather than came back empty.
+export const CATALOG_RETRY_DELAYS_MS = [1000, 3000, 8000];
+
 /**
  * Properties window for a Local Files catalog row.
  *
@@ -47,6 +50,8 @@ export class LocalFileProperties {
         const content = document.createElement('div');
         let file = this.seed;
         let resolved = !!this.seed;
+        let failed = false;
+        let retrying = false;
         let disposed = false;
         let generation = 0;
         let disposePane = () => {};
@@ -58,11 +63,14 @@ export class LocalFileProperties {
             content.replaceChildren();
             win?.setTitle?.(this._title(file));
             if (!file) {
-                content.appendChild(resolved
-                    ? this._unavailable()
-                    : this._message('Reading local storage…'));
+                content.appendChild(this._message(failed
+                    ? `Local storage did not answer. ${this._retryHint(retrying)}`
+                    : resolved
+                        ? 'These bytes are no longer in local storage.'
+                        : 'Reading local storage…'));
                 return;
             }
+            if (failed) content.appendChild(this._staleNotice(retrying));
 
             const tabs = document.createElement('div');
             tabs.style.cssText =
@@ -103,17 +111,33 @@ export class LocalFileProperties {
 
         // The catalog read is asynchronous, so the first paint may be the
         // seed row (right-click) or a placeholder (window rebuilt from params).
-        const reload = () => {
+        // A read that rejects is a service problem, not a missing row: keep the
+        // last known row and retry, because reporting the bytes as gone while
+        // core.files reloads would be a lie the window never corrects itself.
+        const reload = (attempt = 0) => {
             const mine = ++generation;
-            Promise.resolve()
-                .then(() => this.getFile())
-                .then((next) => next || null, () => null)
-                .then((next) => {
+            Promise.resolve().then(() => this.getFile()).then(
+                (next) => {
                     if (disposed || mine !== generation) return;
-                    file = next;
+                    file = next || null;
                     resolved = true;
+                    failed = false;
+                    retrying = false;
                     render();
-                });
+                },
+                () => {
+                    if (disposed || mine !== generation) return;
+                    const delay = CATALOG_RETRY_DELAYS_MS[attempt];
+                    failed = true;
+                    retrying = delay !== undefined;
+                    render();
+                    if (!retrying) return;
+                    this._schedule(() => {
+                        if (disposed || mine !== generation) return;
+                        reload(attempt + 1);
+                    }, delay);
+                }
+            );
         };
 
         render(null);
@@ -140,6 +164,14 @@ export class LocalFileProperties {
         };
     }
 
+    // Module-owned timer when one is available, so a retry cannot outlive the
+    // module; the disposal guard covers the plain-timeout fallback.
+    _schedule(callback, delay) {
+        const ctx = this.grid?.ctx;
+        if (typeof ctx?.setTimeout === 'function') ctx.setTimeout(callback, delay);
+        else setTimeout(callback, delay);
+    }
+
     _openWindow() {
         const manager = this.grid.modules.get('core.ui')?.windowManager;
         for (const win of manager?.windows || []) {
@@ -164,8 +196,23 @@ export class LocalFileProperties {
         return element;
     }
 
-    _unavailable() {
-        return this._message('These bytes are no longer in local storage.');
+    // Retries are bounded, so the copy has to stop promising one.
+    _retryHint(retrying) {
+        return retrying
+            ? 'Retrying…'
+            : 'Refresh Local Files in the Inventory to try again.';
+    }
+
+    _staleNotice(retrying = true) {
+        const notice = document.createElement('div');
+        notice.className = 'local-file-stale-notice';
+        notice.textContent =
+            'Local storage did not answer the last read — showing what it reported before. ' +
+            this._retryHint(retrying);
+        notice.style.cssText =
+            'padding:7px 9px;margin-bottom:8px;border-radius:6px;font-size:10px;line-height:1.4;' +
+            'color:#fde68a;background:rgba(180,83,9,.16);border:1px solid rgba(217,119,6,.35);';
+        return notice;
     }
 
     _buildTools(file) {
@@ -263,6 +310,9 @@ export class LocalFileProperties {
         return pane;
     }
 
+    // Read-only: a catalog row names bytes, not an owned file, so it has no
+    // provider a transfer could be requested from — and requesting one would
+    // record a failed transfer against a hash real file entities share.
     _buildDataPane(file) {
         const wrapper = document.createElement('div');
         wrapper.className = 'local-file-data-pane';
@@ -275,7 +325,7 @@ export class LocalFileProperties {
                 mimeType: resolveMimeType(file.mimeType, file.name),
                 state: file.available === false ? 'unavailable' : 'local'
             }
-        });
+        }, { transferActions: false });
         wrapper.appendChild(view);
         wrapper._disposeFileDataView = () => view._disposeFileDataView?.();
         return wrapper;
