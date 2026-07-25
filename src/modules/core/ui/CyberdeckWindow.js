@@ -903,7 +903,7 @@ export class CyberdeckWindow {
         // Modules tab live refresh + error capture (bus, auto-cleaned).
         for (const event of ['module:loaded', 'module:unloaded', 'module:reloaded',
             'module:enabled', 'module:disabled', 'modules:ready',
-            'modules:order-changed', 'modules:safe-mode']) {
+            'modules:order-changed', 'modules:safe-mode', 'module:data-cleared']) {
             this.grid.modules.on(event, this._refreshHandler);
         }
         this.grid.modules.on('module:error', ({ id, error, phase }) => {
@@ -3101,6 +3101,20 @@ export class CyberdeckWindow {
         };
 
         const isEssential = ESSENTIAL_MODULES.includes(row.id);
+        if (!row.isCore) {
+            el.addEventListener('contextmenu', (event) => {
+                event.preventDefault();
+                event.stopPropagation();
+                const ui = this.grid.modules.get('core.ui')?.api;
+                ui?.showContextMenu?.(event.clientX, event.clientY, [
+                    {
+                        label: `Clear related data for ${row.id}…`,
+                        icon: '🧹',
+                        action: () => void this._clearModuleData(row)
+                    }
+                ]);
+            });
+        }
         if (row.state === 'active' || row.state === 'disabled') {
             if (row.state === 'active') {
                 if (row.disabledPersistent) {
@@ -3220,6 +3234,24 @@ export class CyberdeckWindow {
             el.append(dot, main, actions);
         }
         return el;
+    }
+
+    async _clearModuleData(row) {
+        const message =
+            `Clear all data ${row.id} registered for this profile?\n\n` +
+            'This keeps the module installed, but resets its saved settings, ' +
+            'threads, workspaces, and other custom data. This cannot be undone.';
+        if (typeof globalThis.confirm === 'function' && !globalThis.confirm(message)) return;
+        await this._moduleOp(async () => {
+            const result = await this.grid.modules.clearRelatedData(row.id);
+            const cleared = result.localDataCleared || result.custom;
+            this._notify(
+                cleared
+                    ? `${row.id} related data cleared`
+                    : `${row.id} had no registered data for this profile`,
+                4000
+            );
+        });
     }
 
     async _resolveModuleExport(row) {

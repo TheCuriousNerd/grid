@@ -39,6 +39,14 @@ const REPO_AUTH_PURPOSE = 'grid-ai-dev-repo-v1';
 const BOOTSTRAP_TTL_MS = 30_000;
 const PAIRING_TTL_MS = 10 * 60 * 1000;
 const MAX_BOOTSTRAP_ATTEMPTS = 4;
+const THREAD_STATE_VERSION = 1;
+const THREAD_STATE_WRITE_DELAY_MS = 250;
+
+function isMissingCodexThreadError(error) {
+    const message = String(error?.message || '');
+    return /(?:thread[^.\n]*(?:not found|does not exist|unknown)|(?:not found|unknown)[^.\n]*thread)/i
+        .test(message);
+}
 
 export const DEFAULT_AI_DEV_LIMITS = Object.freeze({
     approvalTimeoutSeconds: 120,
@@ -756,7 +764,10 @@ export class AgentHost {
         this.stateRoot = path.join(dataDir, '.addons', 'ai-dev');
         this.workspaceRoot = path.join(this.stateRoot, 'workspaces');
         this.authorizedProfilesFile = path.join(this.stateRoot, 'authorized-profiles.json');
+        this.threadStateFile = path.join(this.stateRoot, 'threads.json');
         this.authorizedProfiles = new Set();
+        this.persistedProfiles = new Map();
+        this.threadStatePersistTimer = null;
         const configuredProfiles = authorizedProfiles || String(process.env.GRID_AI_DEV_PROFILE || '')
             .split(',').map((value) => value.trim()).filter(Boolean);
         for (const value of configuredProfiles) {
@@ -788,6 +799,7 @@ export class AgentHost {
         if (this.enabled) {
             fs.mkdirSync(this.workspaceRoot, { recursive: true, mode: 0o700 });
             this._loadAuthorizedProfiles();
+            this._loadThreadState();
         }
     }
 
@@ -814,6 +826,203 @@ export class AgentHost {
         }, null, 2), { mode: 0o600 });
         fs.renameSync(temp, this.authorizedProfilesFile);
         try { fs.chmodSync(this.authorizedProfilesFile, 0o600); } catch { /* non-POSIX filesystem */ }
+    }
+
+    _loadThreadState() {
+        try {
+            const parsed = JSON.parse(fs.readFileSync(this.threadStateFile, 'utf8'));
+            if (parsed?.version !== THREAD_STATE_VERSION || !Array.isArray(parsed.profiles)) {
+                throw new Error('unsupported AI Dev thread-state format');
+            }
+            for (const profile of parsed.profiles) {
+                const ownerPublicKey = normalizedPublicKey(profile?.ownerPublicKey);
+                if (!ownerPublicKey || !Array.isArray(profile?.threads)) continue;
+                const threads = profile.threads.slice(0, MAX_THREADS_PER_SESSION)
+                    .map((thread) => this._normalizePersistedThread(thread))
+                    .filter(Boolean);
+                if (!threads.length) continue;
+                this.persistedProfiles.set(ownerPublicKey, {
+                    ownerPublicKey,
+                    profileId: typeof profile.profileId === 'string'
+                        ? profile.profileId.slice(0, 128)
+                        : null,
+                    threads
+                });
+                for (const thread of threads) {
+                    for (const event of thread.events) {
+                        this.nextSequence = Math.max(
+                            this.nextSequence,
+                            Number(event.sequence || 0) + 1
+                        );
+                    }
+                }
+            }
+        } catch (error) {
+            if (error?.code !== 'ENOENT') {
+                console.warn(`[AI Dev] Could not read persisted threads: ${error.message}`);
+            }
+        }
+    }
+
+    _normalizePersistedThread(value) {
+        if (!value || typeof value !== 'object' ||
+            typeof value.id !== 'string' || value.id.length > 160) {
+            return null;
+        }
+        const mode = value.mode === 'repo' ? 'repo' : 'module';
+        const events = Array.isArray(value.events)
+            ? value.events.slice(-MAX_EVENTS_PER_THREAD).filter((event) =>
+                event && typeof event === 'object' && !Array.isArray(event))
+            : [];
+        let eventBytes = 0;
+        const boundedEvents = [];
+        for (const event of events) {
+            let bytes;
+            try { bytes = Buffer.byteLength(JSON.stringify(event), 'utf8'); } catch { continue; }
+            if (bytes > MAX_EVENT_BYTES_PER_THREAD) continue;
+            boundedEvents.push(event);
+            eventBytes += bytes;
+            while (eventBytes > MAX_EVENT_BYTES_PER_THREAD && boundedEvents.length) {
+                const removed = boundedEvents.shift();
+                eventBytes -= Buffer.byteLength(JSON.stringify(removed), 'utf8');
+            }
+        }
+        return {
+            id: value.id,
+            mode,
+            model: typeof value.model === 'string' ? value.model.slice(0, 160) : null,
+            effort: typeof value.effort === 'string' ? value.effort.slice(0, 40) : null,
+            createdAt: Number.isFinite(value.createdAt) ? value.createdAt : Date.now(),
+            events: boundedEvents
+        };
+    }
+
+    _serializeThread(thread) {
+        return {
+            id: thread.id,
+            mode: thread.mode,
+            model: thread.model || null,
+            effort: thread.effort || null,
+            createdAt: thread.createdAt || Date.now(),
+            events: thread.events || []
+        };
+    }
+
+    _syncSessionThreadState(session) {
+        if (!session?.ownerPublicKey) return;
+        const threads = [...session.threads]
+            .map((id) => this.threads.get(id))
+            .filter(Boolean)
+            .map((thread) => this._serializeThread(thread))
+            .concat(Array.isArray(session.deferredThreads) ? session.deferredThreads : [])
+            .slice(0, MAX_THREADS_PER_SESSION);
+        if (!threads.length) {
+            this.persistedProfiles.delete(session.ownerPublicKey);
+            return;
+        }
+        this.persistedProfiles.set(session.ownerPublicKey, {
+            ownerPublicKey: session.ownerPublicKey,
+            profileId: session.profileId || null,
+            threads
+        });
+    }
+
+    _persistThreadStateNow() {
+        clearTimeout(this.threadStatePersistTimer);
+        this.threadStatePersistTimer = null;
+        for (const session of this.sessions.values()) {
+            this._syncSessionThreadState(session);
+        }
+        fs.mkdirSync(this.stateRoot, { recursive: true, mode: 0o700 });
+        const temp = `${this.threadStateFile}.${crypto.randomUUID()}.tmp`;
+        fs.writeFileSync(temp, JSON.stringify({
+            version: THREAD_STATE_VERSION,
+            profiles: [...this.persistedProfiles.values()]
+        }, null, 2), { mode: 0o600 });
+        fs.renameSync(temp, this.threadStateFile);
+        try { fs.chmodSync(this.threadStateFile, 0o600); } catch { /* non-POSIX filesystem */ }
+    }
+
+    _scheduleThreadStatePersist() {
+        clearTimeout(this.threadStatePersistTimer);
+        this.threadStatePersistTimer = setTimeout(() => {
+            try {
+                this._persistThreadStateNow();
+            } catch (error) {
+                console.warn(`[AI Dev] Could not persist thread state: ${error.message}`);
+            }
+        }, THREAD_STATE_WRITE_DELAY_MS);
+        this.threadStatePersistTimer.unref?.();
+    }
+
+    async _restoreSessionThreads(session, controllerSocket = null) {
+        const profile = this.persistedProfiles.get(session.ownerPublicKey);
+        session.deferredThreads = [];
+        if (!profile?.threads?.length) return;
+
+        const adapter = await this._getAdapter();
+        let prunedMissingThread = false;
+        for (const saved of profile.threads.slice(0, MAX_THREADS_PER_SESSION)) {
+            const mode = saved.mode === 'repo' ? 'repo' : 'module';
+            if (mode === 'repo' && !this.repoDir) {
+                session.deferredThreads.push(saved);
+                continue;
+            }
+            const cwd = mode === 'repo' ? this.repoDir : this._ensureWorkspace(session);
+            const attachmentRoot = this._ensureWorkspace(session);
+            const runtimeWorkspaceRoots = [...new Set([cwd, attachmentRoot])];
+            try {
+                const resumed = await adapter.resumeThread({
+                    threadId: saved.id,
+                    cwd,
+                    model: saved.model,
+                    mode,
+                    runtimeWorkspaceRoots
+                });
+                const events = Array.isArray(saved.events) ? saved.events : [];
+                const thread = {
+                    id: resumed.threadId || saved.id,
+                    sessionId: session.id,
+                    mode,
+                    cwd,
+                    runtimeWorkspaceRoots,
+                    model: resumed.model || saved.model || null,
+                    effort: resumed.effort || saved.effort || null,
+                    activeTurnId: null,
+                    turnStarting: false,
+                    completedTurnIds: new Set(),
+                    completedUnknownTurnWhileStarting: false,
+                    controllerSocket,
+                    spaceToolCallsByTurn: new Map(),
+                    events,
+                    eventBytes: events.reduce((total, event) =>
+                        total + Buffer.byteLength(JSON.stringify(event), 'utf8'), 0),
+                    turnTimeout: null,
+                    createdAt: saved.createdAt || Date.now()
+                };
+                this.threads.set(thread.id, thread);
+                session.threads.add(thread.id);
+            } catch (error) {
+                if (isMissingCodexThreadError(error)) {
+                    prunedMissingThread = true;
+                    continue;
+                }
+                // Keep the record instead of converting a transient app-server
+                // failure into data loss. A later Grid restart can retry it.
+                session.deferredThreads.push(saved);
+                console.warn(
+                    `[AI Dev] Could not resume thread ${saved.id}: ${error.message}`
+                );
+            }
+        }
+        if (prunedMissingThread) {
+            this._syncSessionThreadState(session);
+            try {
+                this._persistThreadStateNow();
+            } catch (error) {
+                console.warn(`[AI Dev] Could not prune missing thread state: ${error.message}`);
+            }
+        }
     }
 
     _createPairingConfirmation(ws, signer, profileId) {
@@ -1057,10 +1266,12 @@ export class AgentHost {
                 lastSeenAt: Date.now(),
                 disconnectTimer: null,
                 workspace: null,
+                deferredThreads: [],
                 attachments: new Map(),
                 limits: { ...DEFAULT_AI_DEV_LIMITS }
             };
             this.sessions.set(sessionId, session);
+            await this._restoreSessionThreads(session, ws);
         }
 
         clearTimeout(session.disconnectTimer);
@@ -1184,6 +1395,12 @@ export class AgentHost {
             case 'workspace/reset':
                 this._result(ws, message.requestId, true, await this._resetWorkspace(session));
                 break;
+            case 'data/clear': {
+                const result = await this._clearProfileData(session);
+                this._result(ws, message.requestId, true, result);
+                this._invalidateClearedSession(session);
+                break;
+            }
             case 'module/check':
                 this._result(ws, message.requestId, true, await this._checkModuleSource(payload));
                 break;
@@ -1446,6 +1663,14 @@ export class AgentHost {
             };
             this.threads.set(thread.id, thread);
             session.threads.add(thread.id);
+            try {
+                this._persistThreadStateNow();
+            } catch (error) {
+                session.threads.delete(thread.id);
+                this.threads.delete(thread.id);
+                await adapter.deleteThread?.(thread.id).catch(() => {});
+                throw new Error(`Could not persist the new AI Dev thread: ${error.message}`);
+            }
             return {
                 threadId: thread.id,
                 mode,
@@ -1467,10 +1692,110 @@ export class AgentHost {
         this._clearThreadApprovals(thread.id, 'cancel');
         this._clearThreadSpaceTools(thread.id, 'The Grid thread was closed');
         const adapter = await this._getAdapter();
-        await adapter.closeThread?.(thread.id);
+        if (adapter.deleteThread) await adapter.deleteThread(thread.id);
+        else await adapter.closeThread?.(thread.id);
         session.threads.delete(thread.id);
         this.threads.delete(thread.id);
+        session.deferredThreads = (session.deferredThreads || [])
+            .filter((saved) => saved.id !== thread.id);
+        this._persistThreadStateNow();
         return { threadId: thread.id, closed: true };
+    }
+
+    async _clearProfileData(session) {
+        const adapter = await this._getAdapter();
+        if (typeof adapter.deleteThread !== 'function') {
+            throw new Error('The active Codex adapter cannot delete saved threads');
+        }
+        const deferredById = new Map(
+            (session.deferredThreads || []).map((thread) => [thread.id, thread])
+        );
+        const threadIds = [...new Set([...session.threads, ...deferredById.keys()])];
+        const failedThreadIds = new Set();
+        let deletedThreads = 0;
+        for (const threadId of threadIds) {
+            const thread = this.threads.get(threadId);
+            this._clearTurnTimeout(thread);
+            if (thread?.activeTurnId) {
+                await adapter.interruptTurn?.(thread.id, thread.activeTurnId).catch(() => {});
+            }
+            this._clearThreadApprovals(threadId, 'cancel');
+            this._clearThreadSpaceTools(threadId, 'AI Dev data was cleared');
+            try {
+                await adapter.deleteThread(threadId);
+            } catch (error) {
+                if (!isMissingCodexThreadError(error)) {
+                    failedThreadIds.add(threadId);
+                    console.warn(`[AI Dev] Could not delete Codex thread ${threadId}: ${error.message}`);
+                    continue;
+                }
+            }
+            deletedThreads += 1;
+            session.threads.delete(threadId);
+            this.threads.delete(threadId);
+        }
+        session.deferredThreads = [...failedThreadIds]
+            .map((threadId) => deferredById.get(threadId))
+            .filter(Boolean);
+        this._syncSessionThreadState(session);
+        this._persistThreadStateNow();
+        if (failedThreadIds.size) {
+            throw new Error(
+                `Could not delete ${failedThreadIds.size} saved Codex ` +
+                `thread${failedThreadIds.size === 1 ? '' : 's'}`
+            );
+        }
+
+        for (const attachment of session.attachments?.values?.() || []) {
+            try { fs.unlinkSync(attachment.path); } catch { /* already absent */ }
+        }
+        session.attachments?.clear?.();
+
+        const root = fs.realpathSync(this.workspaceRoot);
+        const workspaceName = String(session.workspaceKey || '');
+        if (/^[a-zA-Z0-9_-]{1,160}$/.test(workspaceName)) {
+            const candidate = path.join(root, workspaceName);
+            try {
+                const stat = fs.lstatSync(candidate);
+                if (stat.isSymbolicLink()) {
+                    fs.unlinkSync(candidate);
+                } else if (stat.isDirectory()) {
+                    const resolved = fs.realpathSync(candidate);
+                    if (!resolved.startsWith(`${root}${path.sep}`)) {
+                        throw new Error('AI Dev workspace resolved outside its private root');
+                    }
+                    fs.rmSync(resolved, { recursive: true, force: true });
+                } else {
+                    fs.unlinkSync(candidate);
+                }
+            } catch (error) {
+                if (error?.code !== 'ENOENT') throw error;
+            }
+        }
+        session.workspace = null;
+        session.limits = { ...DEFAULT_AI_DEV_LIMITS };
+        this.persistedProfiles.delete(session.ownerPublicKey);
+        this.authorizedProfiles.delete(session.ownerPublicKey);
+        this._persistAuthorizedProfiles();
+        this._persistThreadStateNow();
+        return {
+            cleared: true,
+            deletedThreads,
+            workspaceCleared: true,
+            authorizationCleared: true
+        };
+    }
+
+    _invalidateClearedSession(session) {
+        clearTimeout(session.disconnectTimer);
+        session.disconnectTimer = null;
+        session.secret = null;
+        this.sessions.delete(session.id);
+        for (const socket of session.sockets) {
+            socket.aiSession = null;
+            try { socket.close(1000, 'AI Dev data cleared'); } catch { /* already closed */ }
+        }
+        session.sockets.clear();
     }
 
     async _startTurn(session, payload, controllerSocket = null) {
@@ -2391,6 +2716,7 @@ export class AgentHost {
         }
         const session = this.sessions.get(thread.sessionId);
         if (session) this._broadcastSession(session, { type: 'thread/event', payload: entry });
+        this._scheduleThreadStatePersist();
     }
 
     _clearThreadApprovals(threadId, decision = 'cancel') {
@@ -2459,12 +2785,19 @@ export class AgentHost {
 
     _removeSession(session) {
         clearTimeout(session.disconnectTimer);
+        this._syncSessionThreadState(session);
+        try {
+            this._persistThreadStateNow();
+        } catch (error) {
+            console.warn(`[AI Dev] Could not persist threads before session cleanup: ${error.message}`);
+        }
         for (const threadId of session.threads) {
             this._clearTurnTimeout(this.threads.get(threadId));
             this._clearThreadApprovals(threadId, 'cancel');
             this._clearThreadSpaceTools(threadId, 'The Grid session ended');
             this.threads.delete(threadId);
-            void this.adapter?.closeThread?.(threadId).catch(() => {});
+            const release = this.adapter?.releaseThread || this.adapter?.closeThread;
+            void release?.call(this.adapter, threadId).catch(() => {});
         }
         for (const attachment of session.attachments?.values?.() || []) {
             try { fs.unlinkSync(attachment.path); } catch { /* best-effort cleanup of unsent copies */ }
@@ -2517,13 +2850,21 @@ export class AgentHost {
         this.pendingSpaceTools.clear();
         for (const session of this.sessions.values()) {
             clearTimeout(session.disconnectTimer);
+            this._syncSessionThreadState(session);
             for (const ws of session.sockets) {
                 try { ws.close(1001, 'Grid is shutting down'); } catch { /* already closed */ }
             }
         }
-        if (this.adapter?.closeThread) {
+        try {
+            this._persistThreadStateNow();
+        } catch (error) {
+            console.warn(`[AI Dev] Could not persist threads during shutdown: ${error.message}`);
+        }
+        const releaseThread = this.adapter?.releaseThread || this.adapter?.closeThread;
+        if (releaseThread) {
             await Promise.allSettled(
-                [...this.threads.keys()].map((threadId) => this.adapter.closeThread(threadId))
+                [...this.threads.keys()].map((threadId) =>
+                    releaseThread.call(this.adapter, threadId))
             );
         }
         for (const thread of this.threads.values()) this._clearTurnTimeout(thread);

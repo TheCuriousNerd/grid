@@ -998,6 +998,81 @@ export class ModuleManager {
         }
     }
 
+    /**
+     * Report whether an external module has registered profile-local data or
+     * declares a custom data lifecycle. Install/uninstall records and disabled
+     * flags are intentionally not counted: those belong to Grid's module
+     * manager rather than to the module.
+     */
+    hasRelatedData(id) {
+        const known = this.modules.has(id) ||
+            this._installedEntries().some((entry) => entry.id === id);
+        if (!known || id.startsWith('core.')) return false;
+        const context = this.contexts.get(id);
+        if (context?.storage?.hasData?.()) return true;
+        const manifest = this.manifests.get(id);
+        const installed = this._installedEntries().find((entry) => entry.id === id);
+        return manifest?.dataLifecycle === true || installed?.dataLifecycle === true;
+    }
+
+    /**
+     * Explicit factory reset for one external module in the active profile.
+     *
+     * Uninstall never calls this method. A loaded module may implement
+     * onClearData(grid) to clear server-side or otherwise custom state before
+     * its profile-local namespace is removed. Persisted custom lifecycle
+     * metadata prevents a disabled module from pretending its whole reset
+     * completed while its hook could not run.
+     */
+    async clearRelatedData(id) {
+        if (typeof id !== 'string' || !id) {
+            throw new TypeError('A module id is required');
+        }
+        if (id.startsWith('core.')) {
+            throw new Error('Core module data cannot be cleared from the external-module reset');
+        }
+        const installed = this._installedEntries().find((entry) => entry.id === id);
+        const module = this.modules.get(id);
+        if (!installed && !module) {
+            throw new Error(`Module '${id}' is not loaded or installed`);
+        }
+        const manifest = this.manifests.get(id);
+        const customLifecycle = manifest?.dataLifecycle === true ||
+            installed?.dataLifecycle === true;
+        if (customLifecycle && !module) {
+            throw new Error(
+                `Load '${id}' before clearing its custom data`
+            );
+        }
+
+        let custom = null;
+        if (typeof module?.onClearData === 'function') {
+            custom = await module.onClearData(this.scopedGrids.get(id));
+        } else if (customLifecycle) {
+            throw new Error(`'${id}' declares custom data but has no onClearData hook`);
+        }
+
+        const context = this.contexts.get(id);
+        let localDataCleared = false;
+        if (context?.storage) {
+            localDataCleared = context.storage.clear();
+        } else {
+            const storage = this.get('core.storage')?.api;
+            if (!storage?.get || !storage?.remove) {
+                throw new Error('Profile storage is unavailable');
+            }
+            const key = `moduleData:v1:${id}`;
+            const current = storage.get(key, {});
+            localDataCleared = !!current && typeof current === 'object' &&
+                !Array.isArray(current) && Object.keys(current).length > 0;
+            storage.remove(key);
+        }
+
+        const result = { id, localDataCleared, custom };
+        this.emit('module:data-cleared', result);
+        return result;
+    }
+
     // Installed records with a usable id, in persisted (load) order.
     _installedEntries() {
         const stored = this.get('core.storage')?.api?.get?.(INSTALLED_KEY, []) || [];
@@ -1091,6 +1166,8 @@ export class ModuleManager {
                     else delete entry.dependencies;
                     if ('loadAfter' in stamped) entry.loadAfter = stamped.loadAfter;
                     else delete entry.loadAfter;
+                    if (stamped.dataLifecycle === true) entry.dataLifecycle = true;
+                    else delete entry.dataLifecycle;
                 }
                 if (storage.api.set(INSTALLED_KEY, current) === false) {
                     console.warn('[Modules] Could not refresh installed module metadata (storage write failed)');
@@ -1140,15 +1217,19 @@ export class ModuleManager {
         const loadAfter = Array.isArray(manifest?.loadAfter)
             ? manifest.loadAfter.filter((dep) => typeof dep === 'string')
             : [];
+        const dataLifecycle = manifest?.dataLifecycle === true;
         const changed =
             JSON.stringify(deps) !== JSON.stringify(entry.dependencies ?? null) ||
             JSON.stringify(loadAfter.length ? loadAfter : null) !==
-                JSON.stringify(entry.loadAfter ?? null);
+                JSON.stringify(entry.loadAfter ?? null) ||
+            dataLifecycle !== (entry.dataLifecycle === true);
         if (!changed) return false;
         if (deps) entry.dependencies = deps;
         else delete entry.dependencies;
         if (loadAfter.length) entry.loadAfter = loadAfter;
         else delete entry.loadAfter;
+        if (dataLifecycle) entry.dataLifecycle = true;
+        else delete entry.dataLifecycle;
         return true;
     }
 
