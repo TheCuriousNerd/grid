@@ -269,6 +269,13 @@ const BUILT_IN_HELP_PAGES = [
                     widgets and dock them at the top or bottom, aligned left, center, or right.</li>
                 <li>Use a widget's own header controls to collapse or dismiss it when those actions are available.</li>
             </ul>
+            <h3>Minimap markers</h3>
+            <ul>
+                <li><strong>Point at a marker</strong> to see that object's name, what it is, and how far away it is.</li>
+                <li><strong>Right-click a marker</strong> for the same menu that object, file, or person gives you
+                    in the world, plus <strong>Go To</strong> for travelling there.</li>
+                <li>Right-clicking empty map space still opens the widget's own movement menu.</li>
+            </ul>
             <h3>Saved per profile</h3>
             <p>Visibility, collapse state, dock, free position, and movement lock are saved for the active
             profile. Hiding or removing a live widget does not erase that saved layout, so recreating the same

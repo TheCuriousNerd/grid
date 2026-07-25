@@ -1602,7 +1602,10 @@ export class WorldInteractions {
             { header: typeName.charAt(0).toUpperCase() + typeName.slice(1) }
         ];
 
-        if (source === 'objects-menu') {
+        // Surfaces that name an object away from the pointer (the Objects menu
+        // list, the minimap) need a way to reach it; a world right-click is
+        // already looking at it.
+        if (source === 'objects-menu' || source === 'minimap') {
             items.push({
                 label: 'Go To',
                 icon: '➜',
