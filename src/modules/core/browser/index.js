@@ -419,7 +419,7 @@ export default {
             section: 'Create & Organize',
             order: 170,
             keywords: ['browser', 'web', 'internet', 'url', 'browse', 'full screen', 'tabs',
-                'history', 'home page'],
+                'history', 'home page', 'find'],
             related: ['console', 'windows'],
             html: `
                 <p>Press <strong>B</strong> to open a browser panel, or run
@@ -445,6 +445,9 @@ export default {
                 <p><strong>Home.</strong> <strong>⌂</strong> goes to your home page.
                 Right-click it to set the current page as home, open home in a new
                 tab, or go back to the default.</p>
+                <p><strong>Find on page.</strong> <strong>⌕</strong> opens a find bar
+                with the match count; Enter steps forward, Shift+Enter back, and
+                Escape closes it. A find belongs to its tab.</p>
                 <p><strong>History.</strong> <strong>🕘</strong> lists the pages you
                 have visited in a panel, newest first; click one to open it, or
                 Clear to forget them. History, your home page and per-site zoom are

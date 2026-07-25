@@ -1157,3 +1157,61 @@ test('the pop-out asks for a page even when the panel never navigated', async (t
     assert.equal(popOut.payload.url, DEFAULT_START_URL);
     await content._gridBrowserPanel.release();
 });
+
+test('find on page reaches the main-process search that had no UI at all', async (t) => {
+    const { grid } = createStorageGrid();
+    globalThis.grid = grid;
+    t.after(() => { delete globalThis.grid; });
+    const bridge = createPanelBridge();
+    const content = buildBrowserGuestContent({ url: 'https://example.com/' }, createPanelDocument(), bridge);
+    await settle();
+    bridge.push('surface-1', { url: 'https://example.com/' });
+
+    const findRow = content.children[0].children[2];
+    assert.equal(findRow.style.display, 'none', 'closed until asked for');
+    await content.button('Find on page').fire('click');
+    assert.equal(findRow.style.display, 'flex');
+
+    const input = findRow.children[0];
+    const count = findRow.children[1];
+    input.value = 'example';
+    await input.fire('input');
+    assert.deepEqual(bridge.calls.commands.at(-1), {
+        surfaceId: 'surface-1',
+        action: 'find',
+        payload: { query: 'example', forward: true, step: false }
+    });
+
+    // The match counts come from the guest, through main.
+    bridge.push('surface-1', { url: 'https://example.com/', findMatches: 4, findActive: 1 });
+    assert.equal(count.textContent, '1/4');
+    // Enter walks the matches; Shift+Enter walks them backwards.
+    await input.fire('keydown', { key: 'Enter' });
+    assert.deepEqual(bridge.calls.commands.at(-1).payload,
+        { query: 'example', forward: true, step: true });
+    await input.fire('keydown', { key: 'Enter', shiftKey: true });
+    assert.deepEqual(bridge.calls.commands.at(-1).payload,
+        { query: 'example', forward: false, step: true });
+
+    bridge.push('surface-1', { url: 'https://example.com/', findMatches: 0, findActive: 0 });
+    assert.equal(count.textContent, 'No results');
+    assert.equal(findRow.children[2].disabled, true, 'nothing to step through');
+
+    // Emptying the box stops the search rather than leaving the page highlighted.
+    input.value = '';
+    await input.fire('input');
+    assert.equal(bridge.calls.commands.at(-1).action, 'stop-find');
+    assert.equal(count.textContent, '');
+
+    // Escape closes it, and so does switching tab — a find belongs to its page.
+    input.value = 'again';
+    await input.fire('keydown', { key: 'Escape' });
+    assert.equal(findRow.style.display, 'none');
+    await content.button('Find on page').fire('click');
+    assert.equal(findRow.style.display, 'flex');
+    const newTab = content.find((node) => node.getAttribute('aria-label') === 'New tab');
+    await newTab.fire('click');
+    await settle();
+    assert.equal(findRow.style.display, 'none');
+    await content._gridBrowserPanel.release();
+});
