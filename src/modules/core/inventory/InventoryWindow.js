@@ -3,6 +3,7 @@ import {
     WORLD_SAVE_DRAG_MIME,
     worldSaveDescriptorToFile
 } from '../spaces/WorldSaveFile.js';
+import { LOCAL_FILE_PROPERTIES_KIND, LocalFileProperties } from './LocalFileProperties.js';
 import { PrefabPane } from './ObjectTemplatePane.js';
 import { StoredItemProperties } from './StoredItemProperties.js';
 
@@ -64,6 +65,9 @@ export function canOpenLocalFileInSpace(file) {
  *   data-grid-entity-drop) when a carried entity is released over it.
  * - Right-click items or empty space for organize actions (open, place,
  *   rename, delete, new folder, sort).
+ * - The Local Files tab catalogs durable content-addressed bytes rather than
+ *   stored items; right-click a row to open, save, or inspect it in a
+ *   LocalFileProperties window keyed by content hash.
  *
  * Window kind 'inventory' so placed-in-world copies rebuild after reload —
  * only for their owner; other users keep the placeholder panel.
@@ -104,6 +108,11 @@ export class InventoryWindow {
             ?.registerWindowKind?.(
                 'stored-item-properties',
                 (params) => this._buildStoredPropertiesOptions(params)
+            );
+        this._disposeLocalPropertiesKind = this.grid.modules.get('core.ui')?.api
+            ?.registerWindowKind?.(
+                LOCAL_FILE_PROPERTIES_KIND,
+                (params) => this._buildLocalFilePropertiesOptions(params)
             );
 
         // Module bus registrations are auto-removed when this module unloads.
@@ -156,6 +165,8 @@ export class InventoryWindow {
         this._disposeKind = null;
         this._disposeStoredPropertiesKind?.();
         this._disposeStoredPropertiesKind = null;
+        this._disposeLocalPropertiesKind?.();
+        this._disposeLocalPropertiesKind = null;
         document.removeEventListener('dragover', this._onDocDragOver);
         document.removeEventListener('drop', this._onDocDrop);
         document.getElementById('grid-inventory-styles')?.remove();
@@ -261,6 +272,82 @@ export class InventoryWindow {
                 ?.manager?.renameItem?.(params.cid, path, name)
         });
         return inspector.buildOptions(params);
+    }
+
+    // Local Files rows are catalog entries, not stored items: their window is
+    // keyed by content hash and re-reads the catalog instead of holding a copy
+    // of the row it was opened from.
+    _buildLocalFilePropertiesOptions(params, seed = null) {
+        const myKey = this.grid.modules.get('core.users')?.api?.getCurrentUser?.()?.publicKey || null;
+        if (params?.owner && myKey && params.owner !== myKey) return null;
+        const hash = String(params?.hash || '').toLowerCase();
+        if (!/^[a-f0-9]{64}$/.test(hash)) return null;
+        const inspector = new LocalFileProperties(this.grid, {
+            hash,
+            seed: seed?.hash === hash ? seed : null,
+            getFile: () => this._findLocalFile(hash),
+            canOpenInSpace: (file) => canOpenLocalFileInSpace(file),
+            openInSpace: (file) => this._openLocalFileInSpace(file),
+            openExternal: (file) => this._openLocalFileExternal(file),
+            saveToDisk: (file) => this.manager.saveToDisk(file)
+        });
+        return inspector.buildOptions(params);
+    }
+
+    // Answer from rows an open Local Files pane already loaded — that list is
+    // refreshed by the same events this window listens to, so a catalog scan
+    // per open properties window would repeat work that just happened. A miss
+    // is never trusted: a second window can hold an older list that predates
+    // the file, so absence is confirmed against the catalog itself. Throwing
+    // while core.files is away keeps a transient outage distinct from a row
+    // that really went missing.
+    async _findLocalFile(hash) {
+        if (!hash) return null;
+        for (const root of document.querySelectorAll?.('.ginv-root') || []) {
+            const state = root._localState;
+            if (!state?.loaded || !Array.isArray(state.rows)) continue;
+            const row = state.rows.find((candidate) => candidate.hash === hash);
+            if (row) return row;
+        }
+        const files = this.grid.modules.get('core.files')?.api;
+        if (typeof files?.listLocalStorageFiles !== 'function') {
+            throw new Error('Local file storage is still loading');
+        }
+        const rows = await files.listLocalStorageFiles();
+        return (Array.isArray(rows) ? rows : []).find((row) => row.hash === hash) || null;
+    }
+
+    openLocalFileProperties(file, x = 40, y = 60) {
+        const ui = this.grid.modules.get('core.ui');
+        const windowManager = ui?.windowManager;
+        const hash = String(file?.hash || '').toLowerCase();
+        if (!windowManager || !/^[a-f0-9]{64}$/.test(hash)) return null;
+        const existing = [...windowManager.windows].find((win) =>
+            win.kind === LOCAL_FILE_PROPERTIES_KIND && win.params?.hash === hash);
+        if (existing) {
+            existing.activate?.();
+            return existing;
+        }
+        const owner = this.grid.modules.get('core.users')?.api?.getCurrentUser?.()?.publicKey || null;
+        const params = { owner, hash, name: file?.name || null, tab: 'Info' };
+        const options = this._buildLocalFilePropertiesOptions(params, file);
+        if (!options) return null;
+        return ui.api?.createWindow?.({
+            ...options,
+            x,
+            y,
+            kind: LOCAL_FILE_PROPERTIES_KIND,
+            params
+        });
+    }
+
+    // Keep open local-file Properties windows in step with the catalog the
+    // Local Files pane just re-read.
+    _refreshLocalPropertiesWindows() {
+        const windowManager = this.grid.modules.get('core.ui')?.windowManager;
+        for (const win of windowManager?.windows || []) {
+            if (win.kind === LOCAL_FILE_PROPERTIES_KIND) win.refresh?.();
+        }
     }
 
     openStoredProperties({ source, cid = null, path = [], prefabId = null, x = 40, y = 60 }) {
@@ -678,6 +765,7 @@ export class InventoryWindow {
             if (!this._destroyed && requestId === state.requestId) {
                 state.loading = false;
                 this._renderLocalFiles(root);
+                if (state.loaded) this._refreshLocalPropertiesWindows();
             }
         }
     }
@@ -870,6 +958,11 @@ export class InventoryWindow {
                 icon: '💾',
                 disabled: unavailable,
                 action: () => this.manager.saveToDisk(file)
+            },
+            {
+                label: 'Properties',
+                icon: '⚙️',
+                action: () => this.openLocalFileProperties(file, event.clientX, event.clientY)
             }
         );
         this.grid.modules.get('core.ui')?.api?.showContextMenu?.(
