@@ -61,12 +61,104 @@ import {
     selectionColorNumber,
     selectionColorRgba
 } from '../src/modules/core/ui/SelectionAppearance.js';
+import {
+    shouldConfirmObjectDelete
+} from '../src/modules/core/ui/DeletionPreferences.js';
 
 test('selection appearance colors normalize for storage, Three, and marquee CSS', () => {
     assert.equal(normalizeSelectionColor('#AbC'), '#aabbcc');
     assert.equal(normalizeSelectionColor('not-a-color', '#123456'), '#123456');
     assert.equal(selectionColorNumber('#12abef'), 0x12abef);
     assert.equal(selectionColorRgba('#12abef', 0.16), 'rgba(18,171,239,0.16)');
+});
+
+test('object deletion confirmation defaults protect groups but not single objects', () => {
+    assert.equal(shouldConfirmObjectDelete({}, 1), false);
+    assert.equal(shouldConfirmObjectDelete({}, 2), true);
+    assert.equal(shouldConfirmObjectDelete({ confirmSingleObjectDelete: true }, 1), true);
+    assert.equal(shouldConfirmObjectDelete({ confirmGroupObjectDelete: false }, 2), false);
+});
+
+test('Delete action targets the current selection and prevents the browser default', () => {
+    const interactions = Object.create(WorldInteractions.prototype);
+    const first = { id: 'first' };
+    const second = { id: 'second' };
+    interactions.selection = new Map([
+        [first.id, { entity: first }],
+        [second.id, { entity: second }]
+    ]);
+    interactions.moveState = null;
+    interactions.dragState = null;
+    interactions.rotateState = null;
+    interactions.boxState = null;
+    let requested = null;
+    interactions._confirmAndDeleteEntities = (targets) => {
+        requested = targets;
+        return Promise.resolve(true);
+    };
+    let prevented = false;
+
+    interactions._onDeleteSelection({
+        preventDefault() { prevented = true; }
+    });
+
+    assert.equal(prevented, true);
+    assert.deepEqual(requested, [first, second]);
+});
+
+test('object delete warnings cancel or allow deletion according to single and group settings', async (t) => {
+    const previousConfirm = globalThis.confirm;
+    t.after(() => {
+        if (previousConfirm === undefined) delete globalThis.confirm;
+        else globalThis.confirm = previousConfirm;
+    });
+
+    const settings = {};
+    const interactions = Object.create(WorldInteractions.prototype);
+    interactions._deleteConfirmationPending = false;
+    interactions.grid = {
+        modules: {
+            get(id) {
+                if (id === 'core.storage') return {
+                    api: { getUserSettings: async () => ({ ...settings }) }
+                };
+                return null;
+            }
+        }
+    };
+    interactions._canLocally = () => true;
+    const deleted = [];
+    interactions._deleteEntities = (targets) => {
+        deleted.push(targets.map(({ id }) => id));
+        return true;
+    };
+    const first = { id: 'first', data: {} };
+    const second = { id: 'second', data: {} };
+    const prompts = [];
+    globalThis.confirm = (message) => {
+        prompts.push(message);
+        return false;
+    };
+
+    assert.equal(await interactions._confirmAndDeleteEntities([first]), true);
+    assert.deepEqual(deleted, [['first']]);
+    assert.deepEqual(prompts, []);
+
+    assert.equal(await interactions._confirmAndDeleteEntities([first, second]), false);
+    assert.deepEqual(deleted, [['first']]);
+    assert.match(prompts.at(-1), /delete these 2 objects/i);
+
+    settings.confirmGroupObjectDelete = false;
+    assert.equal(await interactions._confirmAndDeleteEntities([first, second]), true);
+    assert.deepEqual(deleted.at(-1), ['first', 'second']);
+
+    settings.confirmSingleObjectDelete = true;
+    globalThis.confirm = (message) => {
+        prompts.push(message);
+        return true;
+    };
+    assert.equal(await interactions._confirmAndDeleteEntities([second]), true);
+    assert.match(prompts.at(-1), /delete this object/i);
 });
 
 test('selection appearance ignores a settings load that finishes after UI teardown', async (t) => {
@@ -2930,9 +3022,14 @@ test('object rows synchronize click, modifier, shift-range, marquee, and drag se
     });
     harness.modulesById.set('core.scene', { scene: new THREE.Scene() });
     const selection = new Map();
+    const deleteRequests = [];
     const interactions = {
         selection,
         _canLocally: () => true,
+        _onDeleteSelection(event) {
+            deleteRequests.push([...selection.keys()]);
+            event.preventDefault?.();
+        },
         _deselect(id) {
             const entry = selection.get(id);
             entry?.helper?.removeFromParent?.();
@@ -2989,6 +3086,14 @@ test('object rows synchronize click, modifier, shift-range, marquee, and drag se
     assert.equal(root._objectsMenuState.selectionAnchorId, 'a');
     assert.match(root.querySelector('.objects-menu-summary-count').textContent,
         /3 selected$/);
+
+    root.dispatch('keydown', {
+        key: 'Delete', code: 'Delete', target: rows[0], preventDefault() { prevented++; }
+    });
+    assert.deepEqual(deleteRequests, [['a', 'b', 'c']],
+        'the Objects window routes Delete before stopping world shortcuts');
+    assert.equal(prevented, 3,
+        'the list and the shared delete handler both consume the destructive key');
 
     root.dispatch('keydown', { key: 'a', ctrlKey: true, shiftKey: true, target: list });
     assert.deepEqual([...selection.keys()], []);
