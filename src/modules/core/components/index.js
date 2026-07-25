@@ -126,14 +126,15 @@ const BUILTIN_DEFINITIONS = [
 ];
 
 const TRANSACTION_OBJECT_PROPERTIES = new Set([
-    'name', 'animate', 'rotate', 'rotationSpeed', 'movementLocked',
-    'mutationAccess', 'visible', 'bob', 'showNameTag', 'wireframe',
-    'directoryChildren', 'modelUpAxis', 'loopAnimation', 'autoplay',
+    'name', 'animate', 'rotate', 'rotateX', 'rotateZ', 'rotationSpeed',
+    'movementLocked', 'mutationAccess', 'visible', 'bob', 'showNameTag',
+    'wireframe', 'directoryChildren', 'modelUpAxis', 'loopAnimation', 'autoplay',
     'animationSpeed', 'volume', 'showBezel', 'showModel'
 ]);
 const TRANSACTION_BOOLEAN_PROPERTIES = new Set([
-    'animate', 'rotate', 'movementLocked', 'visible', 'bob', 'showNameTag',
-    'wireframe', 'loopAnimation', 'autoplay', 'showBezel', 'showModel'
+    'animate', 'rotate', 'rotateX', 'rotateZ', 'movementLocked', 'visible',
+    'bob', 'showNameTag', 'wireframe', 'loopAnimation', 'autoplay', 'showBezel',
+    'showModel'
 ]);
 const FILE_TRANSACTION_PROPERTIES = new Set([
     'modelUpAxis', 'loopAnimation', 'autoplay', 'animationSpeed', 'volume',

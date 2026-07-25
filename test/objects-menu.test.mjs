@@ -36,6 +36,7 @@ import { intersectEntityPickupTarget } from '../src/modules/core/scene/index.js'
 import { PresenceManager } from '../src/modules/core/presence/PresenceManager.js';
 import { SpaceManager } from '../src/modules/core/spaces/SpaceManager.js';
 import { FileEntity } from '../src/modules/core/files/entities/FileEntity.js';
+import { DirectoryEntity } from '../src/modules/core/files/entities/DirectoryEntity.js';
 import {
     COMPONENT_DRAG_MIME,
     COMPONENT_TEMPLATE_DRAG_MIME,
@@ -475,8 +476,16 @@ function makeEntity(id, type, {
 function createHarness(t, { entities = [], activeIds = [], currentUser = null, localPresence = null } = {}) {
     const previousDocument = globalThis.document;
     const previousWindow = globalThis.window;
+    const previousOption = globalThis.Option;
     const document = new FakeDocument();
     globalThis.document = document;
+    // Select-based panes construct options with the DOM's `Option` constructor.
+    globalThis.Option = function Option(text, value) {
+        const option = document.createElement('option');
+        option.textContent = text;
+        option.value = value;
+        return option;
+    };
     globalThis.window = {
         innerWidth: 1280,
         innerHeight: 800,
@@ -592,6 +601,8 @@ function createHarness(t, { entities = [], activeIds = [], currentUser = null, l
         else globalThis.document = previousDocument;
         if (previousWindow === undefined) delete globalThis.window;
         else globalThis.window = previousWindow;
+        if (previousOption === undefined) delete globalThis.Option;
+        else globalThis.Option = previousOption;
     });
 
     return {
@@ -1188,7 +1199,7 @@ test('multi-selection context menu opens an undoable shared-toggle inspector', a
         win.content.children
             .map((candidate) => candidate.children[1]?.children[0]?.textContent)
             .filter(Boolean),
-        ['Visible', 'Lock movement', 'Spinner', 'Rotate Y', 'Bobbing'],
+        ['Visible', 'Lock movement', 'Spinner', 'Rotate X', 'Rotate Y', 'Rotate Z', 'Bobbing'],
         'only toggles exposed by every selected object are shown'
     );
 
@@ -4182,7 +4193,7 @@ test('model up-axis property absorbs a legacy correction and undo restores both 
     assert.equal(model.modelGroup.rotation.x, -Math.PI / 2);
 });
 
-test('Properties keeps legacy Spinner separate from authored Y-axis rotation', (t) => {
+test('Properties keeps legacy Spinner separate from per-axis authored rotation', (t) => {
     const harness = createHarness(t);
     const entity = {
         id: 'rotating-cube',
@@ -4203,15 +4214,21 @@ test('Properties keeps legacy Spinner separate from authored Y-axis rotation', (
     const row = (label) => pane.children.find(
         (candidate) => candidate.children[0]?.textContent === label);
     const spinnerRow = row('Spinner');
+    const rotateXRow = row('Rotate X');
     const rotateRow = row('Rotate Y');
-    const speedRow = row('Y speed');
+    const rotateZRow = row('Rotate Z');
+    const speedRow = row('Rotate speed');
     assert.ok(spinnerRow);
     assert.equal(row('Lock movement'), undefined,
         'movement lock is rendered in the Properties window header tools');
+    assert.ok(rotateXRow);
     assert.ok(rotateRow);
+    assert.ok(rotateZRow);
     assert.ok(speedRow);
     assert.equal(spinnerRow.children[1].checked, true);
+    assert.equal(rotateXRow.children[1].checked, false);
     assert.equal(rotateRow.children[1].checked, false);
+    assert.equal(rotateZRow.children[1].checked, false);
     assert.equal(speedRow.children[1].value, '45');
     assert.equal(speedRow.children[2].value, '45');
 
@@ -4219,14 +4236,20 @@ test('Properties keeps legacy Spinner separate from authored Y-axis rotation', (
     spinnerRow.children[1].dispatch('change');
     rotateRow.children[1].checked = true;
     rotateRow.children[1].dispatch('change');
+    rotateXRow.children[1].checked = true;
+    rotateXRow.children[1].dispatch('change');
+    rotateZRow.children[1].checked = true;
+    rotateZRow.children[1].dispatch('change');
     speedRow.children[2].value = '120';
     speedRow.children[2].dispatch('change');
 
     assert.equal(entity.data.animate, false);
     assert.equal(entity.data.movementLocked, undefined);
-    assert.equal(entity.data.rotate, true);
+    assert.equal(entity.data.rotate, true, 'the legacy flag remains the Y axis');
+    assert.equal(entity.data.rotateX, true);
+    assert.equal(entity.data.rotateZ, true);
     assert.equal(entity.data.rotationSpeed, 120);
-    assert.equal(commits, 3);
+    assert.equal(commits, 5);
 });
 
 test('movement lock persists through transient folder metadata', (t) => {
@@ -4267,6 +4290,94 @@ test('movement lock persists through transient folder metadata', (t) => {
         harness.emitted.filter(({ event }) => event === 'entity:changed').length,
         2
     );
+});
+
+test('per-axis rotation round-trips through transient folder metadata', async (t) => {
+    const childMeta = { cid: 'child-file', name: 'notes.txt' };
+    let rootCommits = 0;
+    const parent = {
+        id: 'parent-folder',
+        children: [childMeta],
+        _commitRoot() { rootCommits++; }
+    };
+    const child = {
+        id: 'child-view',
+        type: 'core:file',
+        data: {
+            parentDir: parent.id,
+            childId: childMeta.cid,
+            owner: 'owner',
+            name: 'notes.txt'
+        },
+        position: new THREE.Vector3(),
+        rotation: new THREE.Euler(),
+        scale: new THREE.Vector3(1, 1, 1),
+        mesh: new THREE.Group()
+    };
+    const harness = createHarness(t, {
+        entities: [parent, child],
+        activeIds: [parent.id]
+    });
+    harness.modulesById.get('core.entities').api.get = (id) =>
+        id === parent.id ? parent : id === child.id ? child : null;
+    let entityCommits = 0;
+    harness.modulesById.get('core.spaces').api.commitEntityTransform = () => { entityCommits++; };
+    const interactions = new WorldInteractions(harness.grid, harness.windowManager);
+
+    // A transient folder child is not layer content, so an entity commit would
+    // drop the edit; the durable child metadata has to carry it.
+    const pane = interactions._buildPropertiesPane(child);
+    const row = (label) => pane.children.find(
+        (candidate) => candidate.children[0]?.textContent === label);
+    for (const label of ['Rotate X', 'Rotate Y', 'Rotate Z', 'Spinner']) {
+        const box = row(label).children[1];
+        box.checked = true;
+        box.dispatch('change');
+    }
+    const speed = row('Rotate speed').children[2];
+    speed.value = '210';
+    speed.dispatch('change');
+
+    assert.deepEqual(
+        {
+            animate: childMeta.animate,
+            rotate: childMeta.rotate,
+            rotateX: childMeta.rotateX,
+            rotateZ: childMeta.rotateZ,
+            rotationSpeed: childMeta.rotationSpeed
+        },
+        { animate: true, rotate: true, rotateX: true, rotateZ: true, rotationSpeed: 210 }
+    );
+    assert.equal(entityCommits, 0, 'the outer folder is the commit boundary');
+    assert.equal(rootCommits, 5);
+
+    // Reopening the folder must respawn the child with every axis intact.
+    const directory = new DirectoryEntity(parent.id, 'core:directory', {
+        children: [childMeta]
+    }, harness.grid);
+    const spawned = directory._childBooleanProperties(childMeta, [
+        'animate', 'rotate', 'rotateX', 'rotateZ'
+    ]);
+    assert.deepEqual(spawned, {
+        animate: true, rotate: true, rotateX: true, rotateZ: true
+    });
+
+    // Dropping a spinning object into a folder keeps it spinning.
+    const captured = interactions._folderMetaFromEntity({
+        type: 'core:file',
+        data: {
+            name: 'spinner.txt',
+            childId: 'captured',
+            rotate: true,
+            rotateZ: true,
+            rotationSpeed: 300
+        },
+        rotation: new THREE.Euler()
+    });
+    assert.equal(captured.rotate, true);
+    assert.equal(captured.rotateZ, true);
+    assert.equal(captured.rotateX, undefined);
+    assert.equal(captured.rotationSpeed, 300);
 });
 
 test('multi-properties retains explicit folder-child toggle values', (t) => {

@@ -374,7 +374,8 @@ const BUILT_IN_HELP_PAGES = [
             'box select', 'marquee', 'multi-select', 'hierarchy', 'go to', 'transform', 'gizmo', 'snap',
             'undo', 'redo', 'duplicate', 'align', 'distribute', 'properties', 'tag', 'search', 'sort',
             'file filter', 'manual order', 'reorder', 'media', 'playing', 'playback', 'audio', 'video',
-            'lock', 'movement lock', 'drag lock', 'prefab', 'template', 'spinner', 'rotate', 'rotation speed',
+            'lock', 'movement lock', 'drag lock', 'prefab', 'template', 'spinner', 'rotate',
+            'rotate x', 'rotate y', 'rotate z', 'rotation speed',
             'access', 'permission', 'owner', 'collaborator'],
         html: `
             <p>Everything placed in a space — cubes, files, folders, avatars, placed windows — is an
@@ -434,8 +435,10 @@ const BUILT_IN_HELP_PAGES = [
                     tab lets an object owner choose layer inheritance, owner-only editing, layer Editors, or
                     specific collaborators; the layer owner always retains moderation. Components remain in
                     their own tab, and <strong>Get Info</strong> shows identity and ownership details.</li>
-                <li>Properties keeps the original fixed-speed X/Y <strong>Spinner</strong> and adds a separate,
-                    upright <strong>Rotate Y</strong> toggle with slider and numeric speed in degrees per second.</li>
+                <li>Properties keeps the original fixed-speed X/Y <strong>Spinner</strong> and adds separate
+                    <strong>Rotate X</strong>, <strong>Rotate Y</strong> and <strong>Rotate Z</strong> toggles
+                    sharing one slider and numeric speed in degrees per second. Ambient rotation is visual: it
+                    leaves the saved rotation alone and keeps spinning objects parented to another object.</li>
             </ul>
             <h3>Undo &amp; redo</h3>
             <p><kbd>Ctrl</kbd>/<kbd>Cmd</kbd>+<kbd>Z</kbd> undoes recent world edits.

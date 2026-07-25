@@ -1,4 +1,8 @@
 import * as THREE from 'three';
+import {
+    getEntityPersistenceTransform,
+    getEntityPresentationSpin
+} from '../../entities/Entity.js';
 
 const MAX_OFFSET = 1000000;
 const MAX_SCALE = 10000;
@@ -17,7 +21,7 @@ export function getParentAttachmentComponent(object) {
     ) || null;
 }
 
-function objectBaseMatrix(object) {
+function objectBaseMatrix(object, { spin = false } = {}) {
     const position = new THREE.Vector3(
         finiteNumber(object?.position?.x, 0),
         finiteNumber(object?.position?.y, 0),
@@ -34,11 +38,50 @@ function objectBaseMatrix(object) {
         finiteNumber(object?.scale?.y, 1),
         finiteNumber(object?.scale?.z, 1)
     );
-    return new THREE.Matrix4().compose(
-        position,
-        new THREE.Quaternion().setFromEuler(rotation),
-        scale
-    );
+    const quaternion = new THREE.Quaternion().setFromEuler(rotation);
+    // Match Entity.onUpdate, which post-multiplies the ambient spin so the
+    // object turns around its own axes. Descendants must see the same pose their
+    // ancestor is actually rendering with.
+    const ambientSpin = spin ? getEntityPresentationSpin(object) : null;
+    if (ambientSpin) {
+        quaternion.multiply(new THREE.Quaternion().setFromEuler(ambientSpin));
+    }
+    return new THREE.Matrix4().compose(position, quaternion, scale);
+}
+
+/**
+ * The transform an object is animating away from its own serializable base.
+ * Behaviors, the Transform Animator and the scripting API all move an object by
+ * writing its live entity transform on top of a persistence base. An attachment
+ * replaces that base with its local transform, so only the delta belongs in the
+ * chain — otherwise every self-animated object would freeze once parented.
+ */
+function presentationDeltaMatrix(object) {
+    const base = getEntityPersistenceTransform(object);
+    if (!base || base === object) return null;
+    const baseMatrix = objectBaseMatrix(base);
+    if (Math.abs(baseMatrix.determinant()) < 1e-12) return null;
+    const delta = baseMatrix.invert().multiply(objectBaseMatrix(object));
+    if (!delta.elements.every(Number.isFinite)) return null;
+    const identity = new THREE.Matrix4();
+    return delta.elements.every((value, index) =>
+        Math.abs(value - identity.elements[index]) <= 1e-12) ? null : delta;
+}
+
+/**
+ * The object's ambient spin as a local-frame matrix. Inserting it between the
+ * attachment's rotation and its scale keeps a non-uniformly scaled object
+ * turning rigidly instead of shearing as it spins.
+ */
+function presentationSpinMatrix(object, properties = {}) {
+    const spin = getEntityPresentationSpin(object);
+    if (!spin) return null;
+    const [, , , , , , scaleX, scaleY, scaleZ] = attachmentTrsValues(properties);
+    return new THREE.Matrix4()
+        .makeScale(1 / scaleX, 1 / scaleY, 1 / scaleZ)
+        .multiply(new THREE.Matrix4().makeRotationFromEuler(
+            new THREE.Euler(spin.x, spin.y, spin.z)))
+        .multiply(new THREE.Matrix4().makeScale(scaleX, scaleY, scaleZ));
 }
 
 function attachmentTrsValues(properties = {}) {
@@ -83,14 +126,23 @@ function exactAttachmentLocalMatrix(properties = {}) {
     return new THREE.Matrix4().fromArray(elements);
 }
 
-function attachmentLocalMatrix(properties = {}) {
+function attachmentLocalMatrix(properties = {}, presentationObject = null) {
     // A rotated non-uniform ancestor can make a world-preserving local
     // transform contain shear. Keep that exact matrix as an internal
     // fallback, while the ordinary TRS fields remain the editable contract.
     // Changing any TRS field invalidates the saved signature and naturally
     // returns the component to the authored TRS path.
-    return exactAttachmentLocalMatrix(properties)
+    const local = exactAttachmentLocalMatrix(properties)
         || composedAttachmentLocalMatrix(properties);
+    if (!presentationObject) return local;
+    // Presentation offsets apply inside the attachment frame, innermost last,
+    // so an object's own animation and spin read as local motion under its
+    // parent instead of being discarded.
+    const delta = presentationDeltaMatrix(presentationObject);
+    if (delta) local.multiply(delta);
+    const spin = presentationSpinMatrix(presentationObject, properties);
+    if (spin) local.multiply(spin);
+    return local;
 }
 
 export function attachmentPropertiesForLocalMatrix(
@@ -146,10 +198,18 @@ export function attachmentPropertiesForLocalMatrix(
  * Resolve an attachment tree entirely from serializable entity transforms.
  * No entity transform is written, so removing a component restores the exact
  * authored world fallback that existed before attachment.
+ *
+ * `options.presentation` adds the live, never-serialized offsets each node is
+ * animating with (ambient spin, behavior and Transform Animator motion). The
+ * runtime renders with it; authoring paths deliberately resolve the authored
+ * pose so a transient frame can never be baked into a saved local transform.
  */
 export function resolveAttachmentWorldMatrix(object, entitiesApi, options = {}, visited = new Set()) {
-    if (!object?.id) return { matrix: objectBaseMatrix(object), error: 'Attachment host is missing' };
-    const fallback = objectBaseMatrix(object);
+    const baseOptions = { spin: options.presentation === true };
+    if (!object?.id) {
+        return { matrix: objectBaseMatrix(object, baseOptions), error: 'Attachment host is missing' };
+    }
+    const fallback = objectBaseMatrix(object, baseOptions);
     const seen = new Set([...visited].map(String));
     const localMatrices = [];
     let cursor = object;
@@ -174,13 +234,13 @@ export function resolveAttachmentWorldMatrix(object, entitiesApi, options = {}, 
             break;
         }
         if (cursor._suspendParentAttachment === true) {
-            worldMatrix = objectBaseMatrix(cursor);
+            worldMatrix = objectBaseMatrix(cursor, baseOptions);
             break;
         }
 
         const component = getParentAttachmentComponent(cursor);
         if (!component) {
-            worldMatrix = objectBaseMatrix(cursor);
+            worldMatrix = objectBaseMatrix(cursor, baseOptions);
             break;
         }
         const parentId = String(component.properties?.parentObjectId || '').trim();
@@ -190,7 +250,10 @@ export function resolveAttachmentWorldMatrix(object, entitiesApi, options = {}, 
         }
         const parent = entitiesApi?.get?.(parentId);
         if (!parent) return { matrix: fallback, error: `Parent '${parentId}' is unavailable` };
-        localMatrices.push(attachmentLocalMatrix(component.properties));
+        localMatrices.push(attachmentLocalMatrix(
+            component.properties,
+            options.presentation === true ? cursor : null
+        ));
         cursor = parent;
     }
 
@@ -239,14 +302,33 @@ function applyWorldMatrixToMesh(mesh, worldMatrix) {
     }
     localMatrix.decompose(mesh.position, mesh.quaternion, mesh.scale);
     mesh.updateMatrix?.();
+    // A rotated ancestor with non-uniform scale produces a world matrix
+    // containing shear, which position/quaternion/scale cannot express.
+    // Rendering only the decomposed approximation makes a nested child visibly
+    // wobble and breathe as that ancestor turns, so keep the exact matrix and
+    // stop Three.js from recomposing it from the lossy TRS.
+    const sheared = typeof mesh?.updateMatrix === 'function'
+        && Array.isArray(mesh.matrix?.elements)
+        && mesh.matrix.elements.some((value, index) =>
+            Math.abs(value - localMatrix.elements[index]) > 1e-6);
+    if (sheared) mesh.matrix.copy(localMatrix);
+    if (typeof mesh?.matrixAutoUpdate === 'boolean') mesh.matrixAutoUpdate = !sheared;
     mesh.updateMatrixWorld?.(true);
 }
 
 function restoreObjectMeshTransform(object) {
     if (!object?.mesh) return;
+    if (typeof object.mesh.matrixAutoUpdate === 'boolean') object.mesh.matrixAutoUpdate = true;
     object.mesh.position?.copy?.(object.position);
     if (object.mesh.rotation?.copy && object.rotation) object.mesh.rotation.copy(object.rotation);
     object.mesh.scale?.copy?.(object.scale);
+    // The authored fallback is still a rendered pose, so ambient spin belongs on
+    // it too — the base entity update leaves the mesh alone while an attachment
+    // component is enabled, error or not.
+    const spin = getEntityPresentationSpin(object);
+    if (spin && object.mesh.quaternion?.multiply) {
+        object.mesh.quaternion.multiply(new THREE.Quaternion().setFromEuler(spin));
+    }
     object.mesh.updateMatrix?.();
     object.mesh.updateMatrixWorld?.(true);
 }
@@ -293,7 +375,11 @@ export class ParentAttachmentComponentRuntime {
         if (this.object._suspendParentAttachment === true) return;
         const entitiesApi = this.context.grid.modules.get('core.entities')?.api;
         const activeIds = getRuntimeLayerEntityIds(this.context);
-        const result = resolveAttachmentWorldMatrix(this.object, entitiesApi, { activeIds });
+        const result = resolveAttachmentWorldMatrix(
+            this.object,
+            entitiesApi,
+            { activeIds, presentation: true }
+        );
         if (result.error) {
             restoreObjectMeshTransform(this.object);
             this.context.setStatus('error', result.error);

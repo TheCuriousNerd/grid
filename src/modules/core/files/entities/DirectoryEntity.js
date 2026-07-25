@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { Entity } from '../../entities/Entity.js';
+import { Entity, normalizeObjectRotationSpeed } from '../../entities/Entity.js';
 import { NameTag } from '../../entities/NameTag.js';
 import { getDefaultModelUpAxis, resolveMimeType } from '../FileTypeSupport.js';
 
@@ -22,7 +22,8 @@ const EXPANDED_CHILD_CLEARANCE = 0.6;
  *   space's blob store rather than on disk somewhere.
  *
  * Contents live in data.children (persisted with the entity): an array of
- * { cid, name, isDirectory, size, mimeType, modelUpAxis, animate, rotate, bob,
+ * { cid, name, isDirectory, size, mimeType, modelUpAxis, animate, rotate,
+ *   rotateX, rotateZ, rotationSpeed, bob,
  *   showNameTag, showModel, loopAnimation, autoplay, animationSpeed, volume, showBezel,
  *   movementLocked, visible, color, opacity, hash, lastModified, children }.
  * Expanding spawns transient child entities from that metadata; they are
@@ -339,10 +340,16 @@ export class DirectoryEntity extends Entity {
                     'visible',
                     'movementLocked',
                     'animate',
+                    // `rotate` is the Y axis; X and Z are separate flags.
                     'rotate',
+                    'rotateX',
+                    'rotateZ',
                     'bob',
                     'showNameTag'
                 ]),
+                ...(Number.isFinite(Number(child.rotationSpeed))
+                    ? { rotationSpeed: normalizeObjectRotationSpeed(child.rotationSpeed) }
+                    : {}),
                 owner: this.data.owner || null
             };
 

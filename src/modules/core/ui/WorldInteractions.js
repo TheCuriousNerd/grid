@@ -30,6 +30,7 @@ import {
 import { constrainPlanarResizeScale } from '../components/builtins/ResizableComponent.js';
 import {
     DEFAULT_OBJECT_ROTATION_SPEED,
+    OBJECT_ROTATION_AXIS_FLAGS,
     normalizeObjectRotationSpeed
 } from '../entities/Entity.js';
 import {
@@ -252,12 +253,30 @@ const SHARED_TOGGLE_DEFINITIONS = Object.freeze([
         read: (entity) => entity.data?.animate === true
     },
     {
+        key: 'rotateX',
+        label: 'Rotate X',
+        description: 'Continuously rotate around the X axis',
+        defaultValue: false,
+        applies: () => true,
+        read: (entity) => entity.data?.rotateX === true
+    },
+    {
+        // `rotate` predates the X and Z toggles and stays the Y-axis flag so
+        // existing spaces, prefabs and property patches keep working.
         key: 'rotate',
         label: 'Rotate Y',
         description: 'Continuously rotate around the Y axis',
         defaultValue: false,
         applies: () => true,
         read: (entity) => entity.data?.rotate === true
+    },
+    {
+        key: 'rotateZ',
+        label: 'Rotate Z',
+        description: 'Continuously rotate around the Z axis',
+        defaultValue: false,
+        applies: () => true,
+        read: (entity) => entity.data?.rotateZ === true
     },
     {
         key: 'bob',
@@ -868,6 +887,11 @@ export class WorldInteractions {
 
     _syncPreviewMesh(entity, transform) {
         if (!entity?.mesh) return;
+        // Parent / Attachment can leave the mesh on a manually written matrix to
+        // render shear. An editor preview owns the pose as ordinary TRS again.
+        if (typeof entity.mesh.matrixAutoUpdate === 'boolean') {
+            entity.mesh.matrixAutoUpdate = true;
+        }
         entity.mesh.position?.set?.(
             transform.position.x,
             transform.position.y,
@@ -2637,7 +2661,10 @@ export class WorldInteractions {
             }
         });
 
-        entity._suspendBob = true;
+        // Bobbing and ambient spin are visual offsets. Pause both while the
+        // gizmo owns the mesh so its write-back cannot absorb them into the
+        // real transform.
+        entity._suspendAmbientMotion = true;
         if (entity.mesh) entity.mesh.position.copy(entity.position);
         this.freeTransform = {
             entity,
@@ -2781,7 +2808,7 @@ export class WorldInteractions {
         this._gizmoResizeStart = null;
         this._releaseTransformEdit(entity);
 
-        entity._suspendBob = false;
+        entity._suspendAmbientMotion = false;
         hud?.el?.remove();
         controls.detach();
         controls.removeFromParent();
@@ -3689,10 +3716,11 @@ export class WorldInteractions {
         // the current transform.
         const commit = () => this.grid.modules.get('core.spaces')?.api?.commitEntityTransform?.(entity.id);
 
-        // Expanded-folder children are transient views. Persist file-specific
-        // options in the durable child metadata and commit the outer folder;
-        // standalone files use the normal entity commit boundary.
-        const commitFileProperty = (key, value, defaultValue) => {
+        // Expanded-folder children are transient views, so committing the entity
+        // would drop the edit. Persist the authored value in the durable child
+        // metadata and commit the outer folder; standalone objects use the normal
+        // entity commit boundary.
+        const commitChildAwareProperty = (key, value, defaultValue) => {
             entity.data[key] = value;
             const entities = this.grid.modules.get('core.entities');
             const parent = entity.data.parentDir
@@ -4035,7 +4063,7 @@ export class WorldInteractions {
 
             speed.addEventListener('input', () => applySpeed(parseFloat(speed.value)));
             speed.addEventListener('change', () => {
-                commitFileProperty('animationSpeed', entity.data.animationSpeed, 1);
+                commitChildAwareProperty('animationSpeed', entity.data.animationSpeed, 1);
             });
             readout.addEventListener('change', () => {
                 const pct = parseFloat(readout.value);
@@ -4044,7 +4072,7 @@ export class WorldInteractions {
                     return;
                 }
                 applySpeed(pct);
-                commitFileProperty('animationSpeed', entity.data.animationSpeed, 1);
+                commitChildAwareProperty('animationSpeed', entity.data.animationSpeed, 1);
             });
             readout.addEventListener('keydown', (e) => {
                 if (e.key === 'Enter') readout.blur();
@@ -4071,7 +4099,7 @@ export class WorldInteractions {
                 const applied = this.grid.modules.get('core.files')
                     ?.api?.applyAnimationLoop?.(entity.id);
                 if (!applied) entity.applyAnimationLoop?.();
-                commitFileProperty('loopAnimation', loopBox.checked, false);
+                commitChildAwareProperty('loopAnimation', loopBox.checked, false);
             });
             addRow('Loop', loopBox);
         }
@@ -4106,7 +4134,7 @@ export class WorldInteractions {
                 entity.data.autoplay = autoplayBox.checked;
                 const applied = this.grid.modules.get('core.files')?.api?.applyAutoplay?.(entity.id);
                 if (!applied) entity.applyAutoplay?.();
-                commitFileProperty('autoplay', autoplayBox.checked, false);
+                commitChildAwareProperty('autoplay', autoplayBox.checked, false);
             });
             addRow('Autoplay', autoplayBox, state);
         }
@@ -4125,7 +4153,7 @@ export class WorldInteractions {
                 const applied = this.grid.modules.get('core.files')
                     ?.api?.applyBezelVisibility?.(entity.id);
                 if (!applied) entity.applyBezelVisibility?.();
-                commitFileProperty('showBezel', bezelBox.checked, false);
+                commitChildAwareProperty('showBezel', bezelBox.checked, false);
             });
             addRow('Bezel', bezelBox);
         }
@@ -4247,23 +4275,26 @@ export class WorldInteractions {
         spinnerBox.style.cursor = 'pointer';
         spinnerBox.title = 'Original fixed-speed X and Y tumble';
         spinnerBox.addEventListener('change', () => {
-            entity.data.animate = spinnerBox.checked;
-            commit();
+            commitChildAwareProperty('animate', spinnerBox.checked, false);
         });
         addRow('Spinner', spinnerBox);
 
-        // Authored Y-axis rotation, available on every object.
-        const rotateBox = document.createElement('input');
-        rotateBox.type = 'checkbox';
-        rotateBox.checked = !!entity.data.rotate;
-        rotateBox.disabled = !canModify;
-        rotateBox.style.cursor = 'pointer';
-        rotateBox.title = 'Continuously rotate this object around its Y axis';
-        rotateBox.addEventListener('change', () => {
-            entity.data.rotate = rotateBox.checked;
-            commit();
-        });
-        addRow('Rotate Y', rotateBox);
+        // Authored per-axis rotation, available on every object. All enabled axes
+        // share one speed, matching the single Properties speed control.
+        for (const axis of ['x', 'y', 'z']) {
+            const flag = OBJECT_ROTATION_AXIS_FLAGS[axis];
+            const label = axis.toUpperCase();
+            const rotateBox = document.createElement('input');
+            rotateBox.type = 'checkbox';
+            rotateBox.checked = entity.data[flag] === true;
+            rotateBox.disabled = !canModify;
+            rotateBox.style.cursor = 'pointer';
+            rotateBox.title = `Continuously rotate this object around its ${label} axis`;
+            rotateBox.addEventListener('change', () => {
+                commitChildAwareProperty(flag, rotateBox.checked, false);
+            });
+            addRow(`Rotate ${label}`, rotateBox);
+        }
 
         const rotateSpeed = document.createElement('input');
         rotateSpeed.type = 'range';
@@ -4272,7 +4303,7 @@ export class WorldInteractions {
         rotateSpeed.step = '5';
         rotateSpeed.disabled = !canModify;
         rotateSpeed.style.cssText = 'flex:1;min-width:0;cursor:pointer;';
-        rotateSpeed.title = 'Y-axis rotation speed in degrees per second';
+        rotateSpeed.title = 'Rotation speed in degrees per second, shared by every enabled axis';
 
         const rotateSpeedNumber = document.createElement('input');
         rotateSpeedNumber.type = 'number';
@@ -4280,7 +4311,7 @@ export class WorldInteractions {
         rotateSpeedNumber.max = '1440';
         rotateSpeedNumber.step = '5';
         rotateSpeedNumber.disabled = !canModify;
-        rotateSpeedNumber.title = 'Y-axis rotation speed in degrees per second (0–1440)';
+        rotateSpeedNumber.title = 'Rotation speed in degrees per second (0–1440)';
         rotateSpeedNumber.style.cssText =
             'width:52px;flex-shrink:0;box-sizing:border-box;text-align:right;background:#222;' +
             'color:#eee;border:1px solid #555;border-radius:3px;padding:2px 4px;' +
@@ -4295,11 +4326,16 @@ export class WorldInteractions {
             entity.data.rotationSpeed = normalizeObjectRotationSpeed(value);
             syncRotateSpeed();
         };
+        const commitRotateSpeed = () => commitChildAwareProperty(
+            'rotationSpeed',
+            normalizeObjectRotationSpeed(entity.data.rotationSpeed),
+            DEFAULT_OBJECT_ROTATION_SPEED
+        );
         rotateSpeed.addEventListener('input', () => applyRotateSpeed(rotateSpeed.value));
-        rotateSpeed.addEventListener('change', commit);
+        rotateSpeed.addEventListener('change', commitRotateSpeed);
         rotateSpeedNumber.addEventListener('change', () => {
             applyRotateSpeed(rotateSpeedNumber.value || DEFAULT_OBJECT_ROTATION_SPEED);
-            commit();
+            commitRotateSpeed();
         });
         rotateSpeedNumber.addEventListener('keydown', (event) => {
             if (event.key === 'Enter') rotateSpeedNumber.blur();
@@ -4309,7 +4345,7 @@ export class WorldInteractions {
         const speedUnit = document.createElement('span');
         speedUnit.textContent = '°/s';
         speedUnit.style.cssText = 'color:#999;white-space:nowrap;';
-        addRow('Y speed', rotateSpeed, rotateSpeedNumber, speedUnit);
+        addRow('Rotate speed', rotateSpeed, rotateSpeedNumber, speedUnit);
 
         // Bobbing: subtle vertical hover (files/directories default on)
         const bobBox = document.createElement('input');
@@ -4322,6 +4358,8 @@ export class WorldInteractions {
             entity.data.bob = bobBox.checked;
             // Settle back onto the exact position when turned off.
             if (!bobBox.checked && entity.mesh) entity.mesh.position.copy(entity.position);
+            // Not routed through the child-aware commit: directories default bob
+            // on, so an explicit false is not the same as an absent value.
             commit();
         });
         const bobRow = addRow('Bobbing', bobBox);
@@ -6189,6 +6227,14 @@ export class WorldInteractions {
         };
         if (data.visible === false) meta.visible = false;
         if (data.movementLocked === true) meta.movementLocked = true;
+        // Ambient motion is an authored object property, so dropping a spinning
+        // object into a folder must not quietly stop it.
+        for (const flag of ['animate', 'rotate', 'rotateX', 'rotateZ']) {
+            if (data[flag] === true) meta[flag] = true;
+        }
+        if (normalizeObjectRotationSpeed(data.rotationSpeed) !== DEFAULT_OBJECT_ROTATION_SPEED) {
+            meta.rotationSpeed = normalizeObjectRotationSpeed(data.rotationSpeed);
+        }
         if (meta.isDirectory) {
             meta.origin = data.origin || 'imported';
             meta.children = JSON.parse(JSON.stringify(data.children || []));
