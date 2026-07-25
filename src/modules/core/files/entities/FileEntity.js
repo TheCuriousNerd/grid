@@ -512,9 +512,17 @@ export class FileEntity extends Entity {
         return group;
     }
 
+    // A load that started under an older budget must not paint its texture
+    // after the budget changed — every resume point re-checks this.
+    _imagePreviewCurrent(generation) {
+        return !this._destroyed && !!this.imagePlane
+            && generation === (this._imagePreviewGeneration || 0);
+    }
+
     async _loadImagePreview() {
         const files = this.grid?.modules?.get('core.files');
         if (!files || this._destroyed || this._previewLoaded || this._previewLoading) return;
+        const generation = this._imagePreviewGeneration || 0;
         this._previewLoading = true;
         let texture = null;
         let keepObjectUrl = false;
@@ -523,6 +531,7 @@ export class FileEntity extends Entity {
             this._pendingImagePreviewLimits = undefined;
             this._imagePreviewLimits = limits;
             const authoritativeSize = await files.api.getAuthoritativeFileSize?.(this.id, this.data);
+            if (!this._imagePreviewCurrent(generation)) return;
             if (Number(authoritativeSize ?? this.data.size) > limits.imageMaxBytes) return;
             const blob = files.api.getFileBlob?.(this.id) || null;
             let url = null;
@@ -533,7 +542,7 @@ export class FileEntity extends Entity {
                 url = URL.createObjectURL(blob);
                 this._previewObjectUrl = url;
             }
-            if (!url || this._destroyed || !this.imagePlane) return;
+            if (!url || !this._imagePreviewCurrent(generation)) return;
 
             let previewBlob = blob;
             // A restored image can have an HTTP blob URL without a memory
@@ -549,7 +558,7 @@ export class FileEntity extends Entity {
             }
             if (previewBlob && isGifType(this.data.mimeType, this.data.name)) {
                 previewBlob = await configureGifLoop(previewBlob, this.animationLoops());
-                if (this._destroyed || !this.imagePlane) return;
+                if (!this._imagePreviewCurrent(generation)) return;
                 if (this._previewObjectUrl) URL.revokeObjectURL(this._previewObjectUrl);
                 url = URL.createObjectURL(previewBlob);
                 this._previewObjectUrl = url;
@@ -567,7 +576,7 @@ export class FileEntity extends Entity {
             });
             const needsFrameUpdates = await animationCheck;
 
-            if (this._destroyed || !this.imagePlane) {
+            if (!this._imagePreviewCurrent(generation)) {
                 texture.dispose();
                 return;
             }
@@ -602,6 +611,12 @@ export class FileEntity extends Entity {
                 );
             }
 
+            // The animated decode above awaits again, so re-check before the
+            // texture becomes the visible preview.
+            if (!this._imagePreviewCurrent(generation)) {
+                texture.dispose();
+                return;
+            }
             this._previewTexture = texture;
             this._previewNeedsFrameUpdates = needsFrameUpdates;
             const previewSource = this._animatedImageSource || texture.image;
@@ -654,6 +669,10 @@ export class FileEntity extends Entity {
         const authoritativeSize = await files.api.getAuthoritativeFileSize?.(this.id, this.data);
         if (this._destroyed || !this.imagePlane) return false;
         this._imagePreviewLimits = limits;
+        // A decode already in flight captured the previous budget. Retire it
+        // here so it cannot paint an over-budget or over-resolution texture
+        // after this call decides what the preview should be.
+        this._imagePreviewGeneration = (this._imagePreviewGeneration || 0) + 1;
         if (Number(authoritativeSize ?? this.data.size) > limits.imageMaxBytes) {
             this._pendingImagePreviewLimits = undefined;
             this._previewReloadPending = false;
