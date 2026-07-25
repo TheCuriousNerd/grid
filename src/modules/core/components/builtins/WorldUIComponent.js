@@ -79,6 +79,8 @@ export class WorldUIComponentRuntime {
         this.view = null;
         this.urls = new Set();
         this.references = new Set();
+        this.hostActive = this._readHostActive();
+        this.requestedInteractive = true;
         this._build();
     }
 
@@ -92,6 +94,44 @@ export class WorldUIComponentRuntime {
     _build() {
         const properties = this.context.getComponent()?.properties || {};
         this.model = normalizeWorldUIDocument(properties.document || DEFAULT_WORLD_UI_DOCUMENT);
+        this.requestedInteractive = properties.interactive !== false;
+    }
+
+    _readHostActive() {
+        if (typeof this.context.isHostActive !== 'function') return true;
+        try {
+            return this.context.isHostActive() === true;
+        } catch {
+            // A replaced runtime must never retain an interactive overlay.
+            return false;
+        }
+    }
+
+    _effectiveInteractive() {
+        return this.hostActive && this.requestedInteractive;
+    }
+
+    _applyInteractionPolicy() {
+        const enabled = this._effectiveInteractive();
+        // Gate the document before WindowManager blurs descendants so the
+        // blur cannot escape as an authored event after input is disabled.
+        if (!enabled) this.view?.setInteractive?.(false);
+        const changed = this.surface?.setInteractive?.(enabled) || false;
+        if (enabled && changed) this.view?.setInteractive?.(true);
+        return changed;
+    }
+
+    _syncHostActivity() {
+        const active = this._readHostActive();
+        return this.setHostActive(active);
+    }
+
+    _canInteract() {
+        // Re-read at the action/event boundary too. This closes the brief
+        // interval between SpaceManager changing its active layer and emitting
+        // the lifecycle event that updates the DOM surface.
+        this._syncHostActivity();
+        return this._effectiveInteractive() && this.surface?.interactive === true;
     }
 
     async _localize(key, fallback, metadata = {}) {
@@ -124,6 +164,8 @@ export class WorldUIComponentRuntime {
         if (!ui?.api?.createWorldSurface) throw new Error('World UI surfaces are unavailable');
         const properties = this.context.getComponent()?.properties || {};
         const generation = ++this.generation;
+        this.hostActive = this._readHostActive();
+        const interactive = this._effectiveInteractive();
         const anchor = new THREE.Group();
         anchor.name = `grid-world-ui:${this.context.component?.id || 'unknown'}`;
         const offset = normalizeOffset(properties.offset);
@@ -135,7 +177,7 @@ export class WorldUIComponentRuntime {
         this.anchor = anchor;
         try {
             this.view = renderWorldUIDocument(this.model, {
-                interactive: properties.interactive !== false,
+                interactive,
                 localize: (key, fallback, metadata) => this._localize(key, fallback, metadata),
                 resolveAssetURL: async (asset) => {
                     const resolved = await this.context.resolveAsset(asset, 'document');
@@ -155,7 +197,7 @@ export class WorldUIComponentRuntime {
             const surface = ui.api.createWorldSurface({
                 element: this.view.element,
                 anchor,
-                interactive: properties.interactive !== false,
+                interactive,
                 doubleSided: properties.doubleSided === true,
                 // Authored documents may contain translucent colors, rounded
                 // corners, images, and nested DOM alpha. Their scene backdrop
@@ -177,7 +219,7 @@ export class WorldUIComponentRuntime {
     }
 
     _emit(event) {
-        if (this.destroyed || !this.surface?.interactive) return false;
+        if (this.destroyed || !this._canInteract()) return false;
         const payload = {
             version: 1,
             documentId: String(event.documentId || this.model.id),
@@ -223,31 +265,39 @@ export class WorldUIComponentRuntime {
 
     setInteractive(value = true) {
         const enabled = value !== false;
-        // Gate the document before WindowManager blurs descendants so the
-        // blur cannot escape as an authored event after input is disabled.
-        if (!enabled) this.view?.setInteractive?.(false);
-        const changed = this.surface?.setInteractive?.(enabled) || false;
-        if (enabled && changed) this.view?.setInteractive?.(true);
-        return changed;
+        this._syncHostActivity();
+        // An inactive overlay may display authored UI, but no action may arm a
+        // previously disabled surface for input after the user returns.
+        if (enabled && !this.hostActive) return false;
+        this.requestedInteractive = enabled;
+        return this._applyInteractionPolicy();
+    }
+
+    setHostActive(active) {
+        const enabled = active === true;
+        if (enabled === this.hostActive) return false;
+        this.hostActive = enabled;
+        this._applyInteractionPolicy();
+        return true;
     }
 
     focus(nodeId) {
-        if (!this.surface?.interactive) return false;
+        if (!this._canInteract()) return false;
         return nodeId ? this.view?.focus?.(nodeId) || false : this.view?.focusInitial?.() || false;
     }
 
     navigate(direction, fromNodeId = null) {
-        if (!this.surface?.interactive) return false;
+        if (!this._canInteract()) return false;
         return this.view?.navigate?.(direction, fromNodeId) || false;
     }
 
     activate(nodeId = null) {
-        if (!this.surface?.interactive) return false;
+        if (!this._canInteract()) return false;
         return this.view?.activate?.(nodeId || this.view?.diagnostics?.activeNodeId) || false;
     }
 
     setValue(nodeId, value, options = {}) {
-        if (!this.surface?.interactive) return false;
+        if (!this._canInteract()) return false;
         return this.view?.setValue?.(nodeId, value, { emit: options.emit === true }) || false;
     }
 

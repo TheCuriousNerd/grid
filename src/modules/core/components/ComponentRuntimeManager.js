@@ -1091,6 +1091,17 @@ export class ComponentRuntimeManager {
             return;
         }
 
+        if (record.runtime && typeof record.runtime.setHostActive === 'function') {
+            try {
+                record.runtime.setHostActive(this._hostIsActive(host));
+            } catch (error) {
+                record.status = {
+                    state: 'error',
+                    message: `Host activity update failed: ${error?.message || String(error)}`
+                };
+            }
+        }
+
         if (record.runtime && record.snapshot !== snapshot) {
             const previous = record.snapshot;
             record.snapshot = snapshot;
@@ -1370,6 +1381,9 @@ export class ComponentRuntimeManager {
                 return trusted?.componentId === String(record.component.id)
                     && trusted?.targetKey === record.host.key
                     && trusted?.actionName === String(actionName || '');
+            },
+            isHostActive() {
+                return isCurrent() && manager._hostIsActive(record.host);
             },
             getComponent() {
                 return isCurrent() ? record.component : originalComponent;

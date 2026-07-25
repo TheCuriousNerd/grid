@@ -235,6 +235,14 @@ export class MediaScreenComponentRuntime {
         return !this.destroyed && generation === this.generation && !!this.root;
     }
 
+    _webSurfaceShouldBeInteractive(properties = this.context.getComponent()?.properties || {}) {
+        if (this.context.isHostActive?.() === false) return false;
+        // The local activation gate remains usable regardless of the authored
+        // website-interaction toggle. Once the iframe exists, that toggle owns
+        // whether the embedded page can accept input.
+        return this.iframe ? properties.interactive !== false : true;
+    }
+
     async _loadImage(url, generation, {
         animated = false,
         blob = null,
@@ -605,7 +613,7 @@ export class MediaScreenComponentRuntime {
         this.webSurface = ui.api.createWorldSurface({
             element: frame,
             anchor,
-            interactive: true,
+            interactive: this._webSurfaceShouldBeInteractive(properties),
             doubleSided: properties.doubleSided === true,
             compositingMode: mediaScreenWebCompositingMode(properties)
         });
@@ -706,7 +714,8 @@ export class MediaScreenComponentRuntime {
     }
 
     _activateWebSurface(url = this.webUrl) {
-        if (!this.webFrame || !url || this.iframe || this.destroyed) return false;
+        if (!this.webFrame || !url || this.iframe || this.destroyed
+            || this.context.isHostActive?.() === false) return false;
         const properties = this.context.getComponent()?.properties || {};
         const iframe = document.createElement('iframe');
         iframe.title = properties.title || 'Media Screen';
@@ -721,7 +730,9 @@ export class MediaScreenComponentRuntime {
         this.webConsent = null;
         this.webFrame.appendChild(iframe);
         this.iframe = iframe;
-        this.webSurface?.setInteractive?.(properties.interactive !== false);
+        this.webSurface?.setInteractive?.(
+            this._webSurfaceShouldBeInteractive(properties)
+        );
         // Assign last: this is the point where local consent causes network IO.
         iframe.src = url;
         this.context.setStatus('ready', 'Some sites prevent embedding with browser security headers');
@@ -774,20 +785,37 @@ export class MediaScreenComponentRuntime {
             mediaScreenWebCompositingMode(properties)
         );
         this.webSurface?.setDoubleSided?.(properties.doubleSided === true);
-        // The local activation gate must stay clickable. Once loaded, the
-        // authored interactive toggle controls whether the website takes input.
-        this.webSurface?.setInteractive?.(this.iframe ? properties.interactive !== false : true);
+        this.webSurface?.setInteractive?.(
+            this._webSurfaceShouldBeInteractive(properties)
+        );
         if (this.iframe) this.iframe.title = properties.title || 'Media Screen';
         const consentHeading = this.webConsent?.firstElementChild;
         if (consentHeading) consentHeading.textContent = properties.title || 'Media Screen';
         setBaseVisualReplacement(this.hiddenMaterials, properties.replaceBaseVisual === true);
     }
 
+    setHostActive(active) {
+        const properties = this.context.getComponent()?.properties || {};
+        const interactive = active !== false
+            && (this.iframe ? properties.interactive !== false : true);
+        const changed = this.webSurface?.setInteractive?.(interactive) || false;
+        if (this.video) {
+            // Media Screens remain visually live in overlays, but audio belongs
+            // to the active layer just like dedicated audio components.
+            this.video.muted = active === true
+                ? properties.muted !== false
+                : true;
+        }
+        return changed;
+    }
+
     _applyPlaybackSettings(component = this.context.getComponent()) {
         if (!this.video) return;
         const properties = component?.properties || {};
         this.video.loop = properties.loop === true;
-        this.video.muted = properties.muted !== false;
+        this.video.muted = this.context.isHostActive?.() === false
+            ? true
+            : properties.muted !== false;
         this.video.volume = finiteNumber(properties.volume, 1, 0, 1);
         const rate = finiteNumber(properties.playbackRate, 1, 0.1, 4);
         this.video.defaultPlaybackRate = rate;

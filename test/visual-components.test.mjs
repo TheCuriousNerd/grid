@@ -778,6 +778,102 @@ test('one-shot model animation reports completion and Toggle restarts from the b
     runtime.destroy();
 });
 
+test('overlaid model animation stays live without firing inactive-layer completion effects', async () => {
+    const root = new THREE.Group();
+    const model = animatedModel('OverlayOneShot', 2);
+    root.add(model);
+    const object = { id: 'overlay-one-shot-host', mesh: root };
+    const component = makeComponent('model-animation', {
+        clip: 'OverlayOneShot',
+        speed: 1,
+        loop: 'once',
+        autoplay: true,
+        crossFade: 0,
+        onFinished: [{ id: 'finished-action', type: 'test-action' }]
+    });
+    let hostActive = false;
+    const actions = [];
+    const messages = [];
+    const harness = makeContext(component, object);
+    harness.context.isHostActive = () => hostActive;
+    harness.context.manager = {
+        async executeTriggerAction(_host, action, event) {
+            actions.push({ action, event });
+            return true;
+        },
+        emitMessage(target, name, payload, source) {
+            messages.push({ target, name, payload, source });
+            return true;
+        }
+    };
+    const runtime = new ModelAnimationComponentRuntime(harness.context);
+    runtime.start();
+
+    for (let frame = 0; frame < 4; frame++) runtime.updateFrame(0.25);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(runtime.playbackState, 'finished');
+    assert.ok(Math.abs(model.position.x - 2) < 1e-9,
+        'the overlaid animation still presents its final pose');
+    assert.deepEqual(actions, []);
+    assert.deepEqual(messages, []);
+
+    hostActive = true;
+    runtime.restart();
+    for (let frame = 0; frame < 4; frame++) runtime.updateFrame(0.25);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(actions.length, 1);
+    assert.equal(actions[0].event.type, 'animation-finished');
+    assert.deepEqual(messages.map(({ name }) => name), ['animation-finished']);
+    runtime.destroy();
+});
+
+test('Model Animation aborts an in-flight completion sequence when its host becomes overlaid', async () => {
+    const component = makeComponent('model-animation', {
+        onFinished: [
+            { id: 'wait', type: 'wait', seconds: 60 },
+            { id: 'tail', type: 'test-action' }
+        ]
+    });
+    const object = { id: 'delayed-overlay-host', mesh: new THREE.Group() };
+    let hostActive = true;
+    let aborted = 0;
+    const executed = [];
+    const messages = [];
+    const harness = makeContext(component, object);
+    harness.context.isHostActive = () => hostActive;
+    harness.context.manager = {
+        executeTriggerAction(_host, action, event) {
+            executed.push(action.id);
+            if (action.id !== 'wait') return true;
+            return new Promise((resolve) => {
+                event._actionSignal.addEventListener('abort', () => {
+                    aborted++;
+                    resolve(false);
+                }, { once: true });
+            });
+        },
+        emitMessage(...args) {
+            messages.push(args);
+            return true;
+        }
+    };
+    const runtime = new ModelAnimationComponentRuntime(harness.context);
+
+    const pending = runtime._handleFinished({
+        action: { getClip: () => ({ name: 'Delayed' }) }
+    });
+    assert.deepEqual(executed, ['wait']);
+    hostActive = false;
+    assert.equal(runtime.setHostActive(false), true);
+    await pending;
+
+    assert.equal(aborted, 1);
+    assert.deepEqual(executed, ['wait'],
+        'deactivation cancels the wait before its authored tail can run');
+    assert.deepEqual(messages, []);
+    runtime.destroy();
+});
+
 test('model animation binds a late model and leased clones preserve clips and tracks', () => {
     const root = new THREE.Group();
     const object = { id: 'late-animation-host', mesh: root };

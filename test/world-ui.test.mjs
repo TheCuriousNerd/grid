@@ -373,3 +373,116 @@ test('World UI runtime remounts authored documents and disposes its local surfac
         globalThis.document = previousDocument;
     }
 });
+
+test('World UI overlays stay rendered but inert until their host layer is active', () => {
+    const previousDocument = globalThis.document;
+    const document = createMockDocument();
+    globalThis.document = document;
+    try {
+        let hostActive = false;
+        const component = {
+            id: 'world-ui-overlay',
+            type: 'world-ui',
+            properties: {
+                document: authoredDocument(),
+                offset: { x: 0, y: 0, z: 0.01 },
+                scale: 1,
+                interactive: true,
+                doubleSided: false
+            }
+        };
+        const initialInteractionModes = [];
+        const messages = [];
+        let destroyedSurfaces = 0;
+        const ui = {
+            api: {
+                createWorldSurface({ element, anchor, interactive }) {
+                    initialInteractionModes.push(interactive);
+                    return {
+                        element,
+                        anchor,
+                        interactive,
+                        setInteractive(value) {
+                            this.interactive = value === true;
+                            return true;
+                        },
+                        destroy() {
+                            destroyedSurfaces++;
+                            element.remove();
+                            return true;
+                        }
+                    };
+                }
+            }
+        };
+        const context = {
+            target: { kind: 'object', id: 'overlay-object' },
+            object: { mesh: new THREE.Group() },
+            component,
+            grid: {
+                modules: { get: (id) => id === 'core.ui' ? ui : null },
+                hooks: { first: async (_name, request) => request.fallback }
+            },
+            isHostActive: () => hostActive,
+            getComponent: () => component,
+            setStatus() {},
+            manager: {
+                emitMessage(target, name, payload) {
+                    messages.push({ target, name, payload });
+                    return true;
+                }
+            },
+            resolveAsset: async () => { throw new Error('not used'); },
+            releaseAsset() {}
+        };
+
+        const runtime = new WorldUIComponentRuntime(context);
+        runtime.start();
+        assert.deepEqual(initialInteractionModes, [false]);
+        assert.equal(context.object.mesh.children.length, 1,
+            'the inactive-layer overlay remains visually mounted');
+        assert.equal(runtime.surface.interactive, false);
+        assert.equal(runtime.view.element.inert, true);
+        runtime.view.nodes.get('primary').dispatch('click');
+        assert.equal(runtime.activate('primary'), false);
+        assert.equal(runtime.focus('primary'), false);
+        assert.equal(runtime.navigate('right', 'primary'), false);
+        assert.equal(runtime.setValue('name', 'blocked', { emit: true }), false);
+        assert.equal(runtime.setInteractive(true), false,
+            'enableInput cannot bypass the inactive-layer gate');
+        assert.equal(messages.length, 0);
+
+        hostActive = true;
+        assert.equal(runtime.setHostActive(true), true);
+        assert.equal(runtime.surface.interactive, true);
+        assert.equal(runtime.view.element.inert, false);
+        runtime.view.nodes.get('primary').dispatch('click');
+        assert.equal(messages.at(-1).name, 'hud.activate',
+            'the authored active-layer interaction remains unchanged');
+
+        assert.equal(runtime.setInteractive(false), true);
+        hostActive = false;
+        runtime.setHostActive(false);
+        assert.equal(runtime.setInteractive(true), false);
+        hostActive = true;
+        runtime.setHostActive(true);
+        assert.equal(runtime.surface.interactive, false,
+            'a refused overlay enable does not overwrite the runtime input preference');
+        assert.equal(runtime.setInteractive(true), true);
+
+        const activeMessages = messages.length;
+        hostActive = false;
+        runtime.view.nodes.get('primary').dispatch('click');
+        assert.equal(runtime.activate('primary'), false);
+        assert.equal(messages.length, activeMessages,
+            'event-boundary activity checks reject stale DOM input before reconciliation');
+        assert.equal(runtime.surface.interactive, false);
+        assert.equal(destroyedSurfaces, 0,
+            'scope changes do not tear down the visual overlay');
+
+        runtime.destroy();
+        assert.equal(destroyedSurfaces, 1);
+    } finally {
+        globalThis.document = previousDocument;
+    }
+});

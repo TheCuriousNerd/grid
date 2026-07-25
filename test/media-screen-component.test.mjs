@@ -339,6 +339,45 @@ test('media screen exposes elapsed and duration seconds and clamps seek actions'
     assert.equal(runtime.seek({ value: 'not-a-time' }), false);
 });
 
+test('overlaid video screens stay muted and restore authored audio only when active', () => {
+    let hostActive = false;
+    const component = {
+        properties: {
+            loop: true,
+            muted: false,
+            volume: 0.6,
+            playbackRate: 1.5
+        }
+    };
+    const runtime = new MediaScreenComponentRuntime({
+        getComponent: () => component,
+        isHostActive: () => hostActive
+    });
+    runtime.video = {};
+
+    runtime._applyPlaybackSettings();
+    assert.equal(runtime.video.muted, true,
+        'inactive overlay playback cannot contribute audio');
+    assert.equal(runtime.video.loop, true);
+    assert.equal(runtime.video.volume, 0.6);
+    assert.equal(runtime.video.playbackRate, 1.5);
+
+    hostActive = true;
+    runtime.setHostActive(true);
+    assert.equal(runtime.video.muted, false,
+        'the authored unmuted state returns in the active layer');
+
+    component.properties.muted = true;
+    runtime.setHostActive(true);
+    assert.equal(runtime.video.muted, true,
+        'authored mute remains authoritative while active');
+
+    component.properties.muted = false;
+    hostActive = false;
+    runtime.setHostActive(false);
+    assert.equal(runtime.video.muted, true);
+});
+
 test('media screen web URLs reject blank and relative app-recursive sources', () => {
     const previousDocument = globalThis.document;
     globalThis.document = { baseURI: 'http://localhost:5173/index.html' };
@@ -434,6 +473,76 @@ test('web screens require local activation before making a request', async () =>
             'live opacity updates migrate the existing web surface between compositing paths');
         await runtime.destroy();
     } finally {
+        globalThis.document = previousDocument;
+    }
+});
+
+test('overlaid web screens stay noninteractive and cannot activate until their layer is active', async () => {
+    const previousDocument = globalThis.document;
+    globalThis.document = {
+        baseURI: 'http://localhost:5173/index.html',
+        createElement: (tagName) => new FakeElement(tagName)
+    };
+    let hostActive = false;
+    const interactiveStates = [];
+    const definition = createMediaScreenComponentDefinition();
+    const component = {
+        id: 'overlay-web-screen',
+        properties: {
+            ...definition.defaultProperties,
+            sourceMode: 'url',
+            url: 'https://example.com/overlay'
+        }
+    };
+    const context = {
+        object: { id: 'overlay-web-object', mesh: new THREE.Group() },
+        getComponent: () => component,
+        isHostActive: () => hostActive,
+        setStatus() {},
+        grid: { modules: { get(id) {
+            if (id !== 'core.ui') return null;
+            return { api: { createWorldSurface(options) {
+                return {
+                    element: options.element,
+                    interactive: options.interactive,
+                    setInteractive(value) {
+                        this.interactive = value !== false;
+                        interactiveStates.push(this.interactive);
+                        return true;
+                    },
+                    setDoubleSided() {},
+                    setCompositingMode() {},
+                    destroy() { options.element.remove(); }
+                };
+            } } };
+        } } },
+        releaseAsset() {}
+    };
+    const runtime = new MediaScreenComponentRuntime(context);
+    try {
+        await runtime.start();
+        assert.equal(runtime.webSurface.interactive, false);
+        runtime.webConsent.children[2].dispatch('click');
+        assert.equal(runtime.iframe, null,
+            'an overlaid activation gate cannot begin external network I/O');
+
+        hostActive = true;
+        runtime.setHostActive(true);
+        assert.equal(runtime.webSurface.interactive, true);
+        runtime.webConsent.children[2].dispatch('click');
+        assert.equal(runtime.iframe?.src, 'https://example.com/overlay');
+
+        hostActive = false;
+        runtime.setHostActive(false);
+        assert.equal(runtime.webSurface.interactive, false);
+        const previousSnapshot = JSON.stringify(component);
+        component.properties.opacity = 0.75;
+        await runtime.update(component, previousSnapshot);
+        assert.equal(runtime.webSurface.interactive, false,
+            'a property update cannot re-enable input while the layer is overlaid');
+        assert.equal(interactiveStates.at(-1), false);
+    } finally {
+        await runtime.destroy();
         globalThis.document = previousDocument;
     }
 });
