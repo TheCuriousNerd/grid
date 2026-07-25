@@ -1246,32 +1246,50 @@ export class AgentHost {
             }
             ws.aiPairingConfirmation = null;
 
-            this._pruneForCapacity();
-            if (this.sessions.size >= MAX_SESSIONS) {
-                ws.close(1013, 'Too many AI Dev sessions');
-                return;
+            // The signing key is the durable Grid-profile boundary. A second
+            // browser origin can lack the first origin's cached bearer, but a
+            // fresh proof from the same key must still join the same live
+            // capability session. Otherwise the two sessions independently
+            // replace one per-profile thread record on disk.
+            session = [...this.sessions.values()].find((candidate) =>
+                candidate.ownerPublicKey === signer
+            ) || null;
+            if (session) {
+                issuedSecret = session.secret;
+                if (session.restorePromise) await session.restorePromise;
+            } else {
+                this._pruneForCapacity();
+                if (this.sessions.size >= MAX_SESSIONS) {
+                    ws.close(1013, 'Too many AI Dev sessions');
+                    return;
+                }
+                const sessionId = crypto.randomUUID();
+                issuedSecret = crypto.randomBytes(32).toString('base64url');
+                session = {
+                    id: sessionId,
+                    secret: issuedSecret,
+                    ownerPublicKey: signer,
+                    profileId,
+                    workspaceKey: crypto.createHash('sha256').update(signer).digest('hex').slice(0, 40),
+                    sockets: new Set(),
+                    threads: new Set(),
+                    pendingThreadStarts: 0,
+                    createdAt: Date.now(),
+                    lastSeenAt: Date.now(),
+                    disconnectTimer: null,
+                    workspace: null,
+                    deferredThreads: [],
+                    attachments: new Map(),
+                    limits: { ...DEFAULT_AI_DEV_LIMITS }
+                };
+                this.sessions.set(sessionId, session);
+                session.restorePromise = this._restoreSessionThreads(session, ws);
+                try {
+                    await session.restorePromise;
+                } finally {
+                    session.restorePromise = null;
+                }
             }
-            const sessionId = crypto.randomUUID();
-            issuedSecret = crypto.randomBytes(32).toString('base64url');
-            session = {
-                id: sessionId,
-                secret: issuedSecret,
-                ownerPublicKey: signer,
-                profileId,
-                workspaceKey: crypto.createHash('sha256').update(signer).digest('hex').slice(0, 40),
-                sockets: new Set(),
-                threads: new Set(),
-                pendingThreadStarts: 0,
-                createdAt: Date.now(),
-                lastSeenAt: Date.now(),
-                disconnectTimer: null,
-                workspace: null,
-                deferredThreads: [],
-                attachments: new Map(),
-                limits: { ...DEFAULT_AI_DEV_LIMITS }
-            };
-            this.sessions.set(sessionId, session);
-            await this._restoreSessionThreads(session, ws);
         }
 
         clearTimeout(session.disconnectTimer);
