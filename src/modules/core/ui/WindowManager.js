@@ -12,6 +12,18 @@ const PRIVATE_WINDOW_RECORDS_KEY = 'privateWindowPlacements:v1';
 const MIN_WINDOW_PLACEMENT_DISTANCE = 3.5;
 const WINDOW_PLACEMENT_MARGIN = 1.15;
 const DESKTOP_WINDOW_MARGIN = 20;
+// How long the element size must hold still before a placed window commits it.
+// Long enough that a resize drag is one commit rather than one per frame, short
+// enough that letting go feels like it took effect.
+const WINDOW_RESIZE_COMMIT_DELAY = 200;
+const MAXIMIZE_ICON =
+    '<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" ' +
+    'stroke-width="2.5" stroke-linejoin="round" aria-hidden="true">' +
+    '<rect x="4" y="4" width="16" height="16" rx="1"/></svg>';
+const RESTORE_ICON =
+    '<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" ' +
+    'stroke-width="2.5" stroke-linejoin="round" aria-hidden="true">' +
+    '<rect x="4" y="9" width="11" height="11" rx="1"/><path d="M9 9 V4 H20 V15 H15"/></svg>';
 const PLACED_WINDOW_HEADER_GAP = 8;
 const PLACED_WINDOW_OCCLUSION_INTERVAL_SECONDS = 0.25;
 const PLACED_WINDOW_OCCLUSION_EPSILON = 0.001;
@@ -341,7 +353,16 @@ export class WindowManager {
         this._onResize = () => {
             this.cssRenderer?.setSize(window.innerWidth, window.innerHeight);
             this.cssUnderlayRenderer?.setSize(window.innerWidth, window.innerHeight);
-            for (const win of this.windows) this._clampDesktopWindow(win);
+            for (const win of this.windows) {
+                // A maximized window tracks the viewport rather than being
+                // clamped to it, or it would keep its old size and stop looking
+                // maximized once the viewport changed.
+                if (win.preMaximize !== null && !win.entityId && !win.minimized) {
+                    this._applyMaximizedRect(win);
+                    continue;
+                }
+                this._clampDesktopWindow(win);
+            }
         };
         window.addEventListener('resize', this._onResize);
 
@@ -498,8 +519,18 @@ export class WindowManager {
             return;
         }
 
+        // Rebuild at the size recorded on the anchor, not the size the kind
+        // builder declares. The anchor is authoritative — it is what the owner's
+        // resizes commit to and what peers render — so without this a persistence
+        // reload, a core.ui hot reload, or a kind re-registration would silently
+        // snap every resized window back to its builder's default. A legacy
+        // anchor from before sizes were committed simply has neither field.
+        const storedWidth = Number(entity.data?.width);
+        const storedHeight = Number(entity.data?.height);
         const win = this.create({
             ...options,
+            ...(Number.isFinite(storedWidth) && storedWidth > 0 ? { width: storedWidth } : {}),
+            ...(Number.isFinite(storedHeight) && storedHeight > 0 ? { height: storedHeight } : {}),
             kind,
             params,
             privatePlacement
@@ -1944,6 +1975,13 @@ export class WindowManager {
             '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2 V22 M2 12 H22"/><path d="M9 5 L12 2 L15 5 M9 19 L12 22 L15 19 M5 9 L2 12 L5 15 M19 9 L22 12 L19 15"/></svg>';
         const minimizeBtn = chromeBtn('Minimize');
         minimizeBtn.textContent = '−';
+        // Only for a window the user can actually resize; maximizing one with a
+        // fixed size would be a control that visibly does nothing.
+        const maximizeBtn = chromeBtn('Maximize');
+        maximizeBtn.className = 'grid-window-maximize';
+        maximizeBtn.hidden = !resizable;
+        maximizeBtn.disabled = !resizable;
+        maximizeBtn.innerHTML = MAXIMIZE_ICON;
         const closeBtn = chromeBtn('Close');
         closeBtn.textContent = '✕';
 
@@ -1953,6 +1991,7 @@ export class WindowManager {
             move3dBtn,
             toggle3dBtn,
             privacyBtn,
+            maximizeBtn,
             minimizeBtn,
             closeBtn
         );
@@ -1985,6 +2024,14 @@ export class WindowManager {
             prev2D: null,
             minimized: false,
             minimizedEl: null,
+            // Resizing is the native CSS `resize` handle, which has no JS event
+            // and no gesture end. A ResizeObserver plus a trailing debounce is
+            // how a settled size becomes a commit; see _onWindowElementResize.
+            resizeObserver: null,
+            resizeTimer: null,
+            // The rect to go back to when a maximized window is restored. Its
+            // presence IS the maximized flag.
+            preMaximize: null,
             onDispose: typeof onDispose === 'function' ? onDispose : null,
             onPlacementChange: typeof onPlacementChange === 'function'
                 ? onPlacementChange
@@ -2028,6 +2075,8 @@ export class WindowManager {
             close: () => this._close(win),
             minimize: () => this._minimize(win),
             restore: () => this._restoreMinimized(win),
+            toggleMaximize: () => this._toggleMaximize(win),
+            isMaximized: () => win.preMaximize !== null,
             setPrivatePlacement: (value) => {
                 if (!this.windows.has(win) || win.entityId || !win.placeable) return false;
                 win.privatePlacement = value === true;
@@ -2059,6 +2108,7 @@ export class WindowManager {
 
         closeBtn.addEventListener('click', () => win.close());
         minimizeBtn.addEventListener('click', () => win.minimize());
+        maximizeBtn.addEventListener('click', () => win.toggleMaximize());
         toggle3dBtn.addEventListener('click', () => win.toggle3D());
         privacyBtn.addEventListener('click', () => {
             win.setPrivatePlacement(!win.privatePlacement);
@@ -2073,6 +2123,8 @@ export class WindowManager {
         // badge above. Existing callers may still inspect the desktop toggle.
         win.privateIndicator = privacyBtn;
         win.minimizeBtn = minimizeBtn;
+        win.maximizeBtn = maximizeBtn;
+        this._syncMaximizeChrome(win);
         syncPrivacyChrome();
 
         // Focus desktop windows. A placed window lives in a full-screen CSS3D
@@ -2108,7 +2160,7 @@ export class WindowManager {
 
         header.addEventListener('mousedown', (e) => {
             const chromeButtons = [
-                closeBtn, minimizeBtn, toggle3dBtn, privacyBtn, move3dBtn
+                closeBtn, minimizeBtn, maximizeBtn, toggle3dBtn, privacyBtn, move3dBtn
             ];
             if (e.button !== 0 || chromeButtons.some((btn) => btn.contains(e.target))) return;
             if (beginPlacedDrag(e)) return;
@@ -2145,7 +2197,7 @@ export class WindowManager {
         // own (the Objects hierarchy is one example).
         header.addEventListener('contextmenu', (e) => {
             const chromeButtons = [
-                closeBtn, minimizeBtn, toggle3dBtn, privacyBtn, move3dBtn
+                closeBtn, minimizeBtn, maximizeBtn, toggle3dBtn, privacyBtn, move3dBtn
             ];
             if (!win.entityId || chromeButtons.some((btn) => btn.contains(e.target))) return;
             e.preventDefault();
@@ -2161,7 +2213,139 @@ export class WindowManager {
         document.body.appendChild(el);
         this.windows.add(win);
         this._clampDesktopWindow(win);
+        // Observed for the window's whole life, not only while placed: a desktop
+        // resize has to refresh the fallback dimensions too, and one
+        // construction site with one teardown site in _discard is what survives
+        // the hot-reload matrix. The guard is required — the fake DOM in
+        // test/window-manager.test.mjs has no ResizeObserver.
+        if (typeof ResizeObserver === 'function') {
+            win.resizeObserver = new ResizeObserver(() => this._onWindowElementResize(win));
+            win.resizeObserver.observe(el);
+        }
         return win;
+    }
+
+    // The native resize handle produces no JS event and no gesture end, so a
+    // settled size is inferred from the observer going quiet. Trailing debounce,
+    // in the house style (cf. SpaceManager._schedulePersist): a drag collapses to
+    // one commit, which matters because every broadcast bumps a world revision
+    // and peers hard-fail on revision gaps.
+    _onWindowElementResize(win) {
+        if (this._destroyed || !this.windows.has(win)) return;
+        if (win.resizeTimer) clearTimeout(win.resizeTimer);
+        win.resizeTimer = setTimeout(() => {
+            win.resizeTimer = null;
+            this._commitWindowSize(win);
+        }, WINDOW_RESIZE_COMMIT_DELAY);
+    }
+
+    _cancelWindowSizeCommit(win) {
+        if (!win?.resizeTimer) return;
+        clearTimeout(win.resizeTimer);
+        win.resizeTimer = null;
+    }
+
+    // Fill the viewport, or go back to the previous rect. Only for desktop
+    // windows: a placed window's size is its shape in the world, and "the
+    // viewport" means nothing to it — the 3D form keeps the native handle and
+    // the maximize control is hidden while placed, exactly like minimize.
+    _toggleMaximize(win, { maximized = null } = {}) {
+        if (!win?.el || !this.windows.has(win) || !win.resizable) return false;
+        if (win.entityId) return false;
+        const shouldMaximize = maximized === null ? win.preMaximize === null : maximized === true;
+        if (shouldMaximize === (win.preMaximize !== null)) return false;
+        // A maximize on a minimized window would restore into a rect the user
+        // cannot see being replaced.
+        if (win.minimized) this._restoreMinimized(win, { focus: false });
+
+        if (shouldMaximize) {
+            const rect = win.el.getBoundingClientRect();
+            win.preMaximize = {
+                left: win.el.style.left,
+                top: win.el.style.top,
+                width: `${Math.round(rect.width)}px`,
+                height: `${Math.round(rect.height)}px`
+            };
+            this._applyMaximizedRect(win);
+        } else {
+            const previous = win.preMaximize;
+            win.preMaximize = null;
+            win.el.style.left = previous.left;
+            win.el.style.top = previous.top;
+            win.el.style.width = previous.width;
+            win.el.style.height = previous.height;
+            this._clampDesktopWindow(win);
+        }
+        this._syncMaximizeChrome(win);
+        this._activate(win);
+        return true;
+    }
+
+    // Fill the viewport, inset by the same margin _clampDesktopWindow uses so
+    // maximized and clamped agree on how large a window may be.
+    _applyMaximizedRect(win) {
+        win.el.style.left = `${DESKTOP_WINDOW_MARGIN}px`;
+        win.el.style.top = `${DESKTOP_WINDOW_MARGIN}px`;
+        win.el.style.width = `${Math.max(80, window.innerWidth - DESKTOP_WINDOW_MARGIN * 2)}px`;
+        win.el.style.height = `${Math.max(80, window.innerHeight - DESKTOP_WINDOW_MARGIN * 2)}px`;
+    }
+
+    _syncMaximizeChrome(win) {
+        const button = win?.maximizeBtn;
+        if (!button) return;
+        const maximized = win.preMaximize !== null;
+        button.innerHTML = maximized ? RESTORE_ICON : MAXIMIZE_ICON;
+        button.title = maximized ? 'Restore' : 'Maximize';
+        button.setAttribute('aria-label', button.title);
+        button.setAttribute('aria-pressed', String(maximized));
+    }
+
+    // Write a settled pixel size onto the anchor entity and commit it through the
+    // same boundary every other property change uses, so it replicates to peers
+    // and persists with the space. Before this, `entity.data.width/height` were
+    // written once at placement and never again, so another user's placeholder
+    // plane kept the size the window had when it was placed.
+    _commitWindowSize(win) {
+        if (this._destroyed || !this.windows.has(win) || !win.el) return false;
+        const width = Math.round(win.el.offsetWidth || win.el.clientWidth || 0);
+        const height = Math.round(win.el.offsetHeight || win.el.clientHeight || 0);
+        // A hidden placed window measures 0x0: CSS3DRenderer writes
+        // `display:none` on the element when its CSS3DObject is invisible, which
+        // _syncPlacedWindowVisibility does for a layer the user switched away
+        // from. Committing that would collapse every peer's placeholder.
+        if (width <= 0 || height <= 0) return false;
+
+        if (!win.entityId) {
+            // A desktop resize. Nothing to replicate, but these are the
+            // fallbacks placedWindowPixelSize and _clampDesktopWindow read, and
+            // they were previously frozen at their construction values.
+            win.desktopWidth = width;
+            win.desktopHeight = height;
+            return false;
+        }
+        // Never rewrite an anchor this client does not own; a foreign live view
+        // is a courtesy, not authority over someone else's object.
+        if (!win.ownsEntity) return false;
+
+        const entity = this.grid.modules.get('core.entities')?.api?.get?.(win.entityId);
+        if (!entity?.data) return false;
+        if (entity.data.width === width && entity.data.height === height) return false;
+
+        // Both halves are required: the local write is what persistence
+        // serializes (it deep-clones entity.data), and the overrides are what
+        // reach peers — commitEntityTransform deliberately never writes its
+        // overrides into local data.
+        entity.data.width = width;
+        entity.data.height = height;
+        // The owner's own placeholder mesh is hidden behind the live DOM view, so
+        // this is invisible to them — but leaving it at the placement size makes
+        // the anchor's data and its geometry disagree, which anything reading the
+        // mesh (raycasting, occlusion, a later re-adoption) would then get wrong.
+        entity.applyPanelSize?.();
+        this.grid.modules.get('core.spaces')?.api?.commitEntityTransform?.(win.entityId, {
+            propertyOverrides: { width, height }
+        });
+        return true;
     }
 
     _clampDesktopWindow(win) {
@@ -2431,6 +2615,12 @@ export class WindowManager {
         // cannot re-enter teardown. Every terminal path funnels through this
         // method; minimize and 2D/3D transitions deliberately do not.
         if (!this.windows.delete(win)) return;
+        // Before the disposers: a pending size commit must never outlive the
+        // window, and destroy() during a core.ui reload routes every window
+        // through here.
+        this._cancelWindowSizeCommit(win);
+        win.resizeObserver?.disconnect?.();
+        win.resizeObserver = null;
         this.placedWindowOcclusionDirty = true;
         this._clearActiveFallbackTarget({ win });
         this._removeMinimizedEntry(win);
@@ -2613,6 +2803,17 @@ export class WindowManager {
         // programmatic place-in-world request (the visible button itself is
         // inaccessible while minimized).
         if (win.minimized) this._restoreMinimized(win, { focus: false });
+        // Same reasoning for maximized, and it is the fix for a real trap: a
+        // maximized window placed and then retracted kept its viewport-sized
+        // element (_restoreTo2D restores prev2D's left/top only) while the chrome
+        // reported it as unmaximized, so the saved rect was unreachable and the
+        // next Maximize click captured the maximized size as the "previous" one.
+        // Un-maximizing first means no maximized state can survive a placement —
+        // and placing a screen-filling window would have produced an enormous
+        // world panel anyway.
+        if (win.preMaximize !== null && !win.entityId) {
+            this._toggleMaximize(win, { maximized: false });
+        }
 
         if (win.entityId) {
             if (win.ownsEntity) {
@@ -2697,6 +2898,10 @@ export class WindowManager {
 
     _attachTo3D(win, entity) {
         if (win.minimized) this._restoreMinimized(win, { focus: false });
+        // A measurement taken as a desktop window must not land as a placed one
+        // (or the reverse, in _restoreTo2D): the two mean different things —
+        // desktop fallbacks versus a replicated anchor size.
+        this._cancelWindowSizeCommit(win);
 
         // The user with the live window sees it instead of the placeholder.
         if (entity.mesh) entity.mesh.visible = false;
@@ -2725,6 +2930,10 @@ export class WindowManager {
         win.privacyBtn.hidden = true;
         win.privacyBtn.disabled = true;
         win.minimizeBtn.hidden = true;
+        // A placed window is sized by its native handle; "fill the viewport"
+        // has no meaning for a plane in the world.
+        win.maximizeBtn.hidden = true;
+        win.maximizeBtn.disabled = true;
 
         win.cssObj = new CSS3DObject(win.el);
         this.placedWindowOcclusionDirty = true;
@@ -2866,6 +3075,13 @@ export class WindowManager {
     _restoreTo2D(win) {
         if (!win.entityId) return;
 
+        // See _attachTo3D: a measurement from the placed form must not commit
+        // after the window is back on the desktop, where its anchor is gone.
+        this._cancelWindowSizeCommit(win);
+        // Coming back from the world restores prev2D, so a maximized rect saved
+        // before placement is stale — the window is not maximized any more.
+        win.preMaximize = null;
+        this._syncMaximizeChrome(win);
         this.placedWindowOcclusionDirty = true;
         this._clearActiveFallbackTarget({ win });
 
@@ -2898,6 +3114,8 @@ export class WindowManager {
         win.privacyBtn.hidden = false;
         win.privacyBtn.disabled = false;
         win.minimizeBtn.hidden = false;
+        win.maximizeBtn.hidden = !win.resizable;
+        win.maximizeBtn.disabled = !win.resizable;
         this._clampDesktopWindow(win);
         this._syncPlacedWindowHover();
         win.onPlacementChange?.('desktop', win);

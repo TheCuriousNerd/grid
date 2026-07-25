@@ -39,9 +39,9 @@ current source; planned work is kept separate under [What is next?](#what-is-nex
 
 | Area | Technology |
 |---|---|
-| Runtime | Node.js 18+, native ES modules |
+| Runtime | Node.js 22+, native ES modules |
 | 3D | Three.js 0.160 |
-| Desktop | Electron 28 |
+| Desktop | Electron 43 (Chromium 150, Node 24) |
 | Build | Vite 5 |
 | Backend | Express 5 + `ws` |
 | Voice | WebRTC, spatial audio, voice activity detection |
@@ -88,7 +88,7 @@ npm run dev          # Vite renderer only, http://localhost:5173
 npm run server       # Backend only, starts at port 312
 npm run preview      # Preview dist/; start the backend for full features
 npm run build:mac    # macOS package in dist-electron/
-npm run build:win    # 32-bit Windows portable build in dist-electron/
+npm run build:win    # Windows portable builds (x64 + 32-bit) in dist-electron/
 ```
 
 The backend tries port 312 and increments if it is occupied. Browser clients can
@@ -102,7 +102,10 @@ application data directory.
 
 ## Controls
 
-Bindings are editable in **Escape menu → Keybinds**. Defaults include:
+Bindings are editable in **Escape menu → Keybinds**. Click a slot to rebind it,
+or press its **✕** to clear that key; a cleared action stays listed as unbound
+and stays that way across restarts until you bind it again or reset to defaults.
+Defaults include:
 
 | Input | Action |
 |---|---|

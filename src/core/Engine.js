@@ -15,6 +15,7 @@ import CoreComponents from '../modules/core/components/index.js';
 import CorePhysics from '../modules/core/physics/index.js';
 import CoreNavigation from '../modules/core/navigation/index.js';
 import CoreInventory from '../modules/core/inventory/index.js';
+import CoreBrowser from '../modules/core/browser/index.js';
 import CoreVoice from '../modules/core/voice/index.js';
 import CoreChat from '../modules/core/chat/index.js';
 import CoreAudio from '../modules/core/audio/index.js';
@@ -55,6 +56,7 @@ if (import.meta.hot) {
         ['core.physics', '../modules/core/physics/index.js'],
         ['core.navigation', '../modules/core/navigation/index.js'],
         ['core.inventory', '../modules/core/inventory/index.js'],
+        ['core.browser', '../modules/core/browser/index.js'],
         ['core.voice', '../modules/core/voice/index.js'],
     ];
 
@@ -128,6 +130,10 @@ export class Engine {
         await this.modules.loadModule('core.physics', CorePhysics);
         await this.modules.loadModule('core.navigation', CoreNavigation);
         await this.modules.loadModule('core.inventory', CoreInventory);
+        // After core.ui and core.console (it registers a window kind and the
+        // `browse` command) and after core.users, whose identity the placed-panel
+        // owner gate depends on.
+        await this.modules.loadModule('core.browser', CoreBrowser);
 
         // Phase 5: Voice
         await this.modules.loadModule('core.voice', CoreVoice);

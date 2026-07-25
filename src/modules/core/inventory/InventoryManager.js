@@ -9,6 +9,7 @@ import {
 import {
     applySpawnData,
     applySpawnVector,
+    batchPlacementPosition,
     hasSpawnVector,
     normalizeSpawnDefaults
 } from './SpawnDefaults.js';
@@ -356,11 +357,9 @@ export class InventoryManager {
     async placeRecords(records, position = null, opts = {}) {
         const spawned = [];
         for (const group of this._groupByPath(records)) {
-            const offset = spawned.length ? {
-                x: (position?.x ?? 0) + (spawned.length % 4) * 1.2,
-                y: position?.y ?? 1,
-                z: (position?.z ?? 0) + Math.floor(spawned.length / 4) * 1.2
-            } : position;
+            const offset = spawned.length
+                ? batchPlacementPosition(position, spawned.length)
+                : position;
             spawned.push(...await this.placeInWorld(group.cids, group.path, offset, opts));
         }
         return spawned;
@@ -614,12 +613,7 @@ export class InventoryManager {
         const spawned = [];
         for (let i = 0; i < metas.length; i++) {
             const meta = metas[i];
-            const pos = {
-                x: base.x + (i % 4) * 1.2,
-                y: base.y,
-                z: base.z + Math.floor(i / 4) * 1.2
-            };
-            const entity = await this._spawnManifest(meta, pos);
+            const entity = await this._spawnManifest(meta, batchPlacementPosition(base, i));
             if (entity) spawned.push({ entity, cid: meta.cid });
         }
 
@@ -664,6 +658,20 @@ export class InventoryManager {
             isDirectory: false,
             mimeType: resolveMimeType(meta.mimeType, meta.name)
         }, position || this._positionInFront());
+    }
+
+    // Several catalog rows at once. The copies are fanned out on the same 4-wide
+    // grid stored items use, so a multi-row drag does not stack everything on
+    // one point. Rows that cannot be placed are skipped, not fatal.
+    async placeLocalFilesInWorld(metas = [], position = null) {
+        const base = position || this._positionInFront();
+        const spawned = [];
+        for (const meta of metas) {
+            const entity = await this.placeLocalFileInWorld(
+                meta, batchPlacementPosition(base, spawned.length));
+            if (entity) spawned.push(entity);
+        }
+        return spawned;
     }
 
     async _spawnManifest(meta, position) {

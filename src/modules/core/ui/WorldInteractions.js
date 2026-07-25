@@ -4679,14 +4679,17 @@ export class WorldInteractions {
     // another profile or peer, so it never gets to navigate Grid's own window
     // and never reaches Electron's default popup path — the main window
     // installs no window-open handler, so `target="_blank"` there would spawn
-    // an unmanaged BrowserWindow. Web pages go to the managed browser
-    // (ext.web-browser, or the desktop bridge that backs it) and only a plain
-    // browser tab is left as the fallback.
+    // an unmanaged BrowserWindow. Web pages go to core.browser (or the desktop
+    // bridge that backs it) and only a plain browser tab is left as the
+    // fallback. core.browser is resolved live and still optional here: it can
+    // be disabled for the session like any core module, and the old installable
+    // module is accepted so a profile that has not yet migrated still works.
     async _openMarkdownLink(url) {
         const ui = () => this.grid.modules.get('core.ui')?.api;
         const isWebPage = /^https?:/i.test(String(url || ''));
         if (isWebPage) {
-            const browser = this.grid.modules.get('ext.web-browser')?.api;
+            const browser = this.grid.modules.get('core.browser')?.api
+                || this.grid.modules.get('ext.web-browser')?.api;
             if (typeof browser?.open === 'function') {
                 try {
                     await browser.open(url, { mode: 'auto' });
@@ -4713,7 +4716,7 @@ export class WorldInteractions {
             // address beats handing it to Electron's default popup path.
             ui()?.showNotification?.(
                 isWebPage
-                    ? `Install the Web Browser module to open ${url}`
+                    ? `Enable the Web Browser to open ${url}`
                     : `This file links to ${url}`,
                 5000
             );

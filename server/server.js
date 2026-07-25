@@ -332,7 +332,21 @@ async function startServerLocked(preferredPort, DATA_DIR, staticDir, releaseData
     // real Workers, fetch of wasm/font assets (pdf.js image decoding),
     // blob workers — none of which work from file URLs.
     if (staticDir && fs.existsSync(staticDir)) {
-        app.use(express.static(staticDir));
+        // Same Host requirement as the storage guard above, for the same
+        // rebinding reason. Every /api route already sat behind that guard, so
+        // the bundle was the one thing a page on a rebound hostname
+        // (evil.test, or 127.0.0.1.nip.io, resolving to 127.0.0.1) could still
+        // fetch — Grid's own app shell, served at an origin that is not Grid's.
+        // Little is gained by loading it there (its storage fetches are
+        // hardcoded to http://localhost:<port> and get 403 + a CORS refusal, its
+        // WebSocket carries an untrusted Origin, and `frame-ancestors 'self'`
+        // stops it framing the real origin) but there is no reason to serve it
+        // either, and "the API is guarded, the bundle is not" is a distinction
+        // no future reader should have to rediscover.
+        app.use((req, res, next) => {
+            if (isLoopbackHostHeader(req.get('host'))) return next();
+            return res.status(403).type('text/plain').send('Local Grid access only');
+        }, express.static(staticDir));
         console.log(`Serving app from ${staticDir}`);
     }
 

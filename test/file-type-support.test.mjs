@@ -688,6 +688,57 @@ test('local storage placement spawns a persistent world copy without changing in
     assert.deepEqual(commits, ['local-copy']);
 });
 
+test('a multi-row local storage placement fans copies out and skips missing bytes', async () => {
+    const spawned = [];
+    const available = new Set(['a'.repeat(64), 'b'.repeat(64)]);
+    const modules = new Map([
+        ['core.entities', { api: {
+            async spawn(type, data) {
+                spawned.push({ type, data });
+                return { id: `copy-${spawned.length}`, type, data };
+            }
+        } }],
+        ['core.files', { api: {
+            async getLocalStorageStatus(hash) {
+                return { available: available.has(hash), storageKind: 'copy' };
+            },
+            async prepareManifestForCurrentSpace(manifest) {
+                return manifest;
+            }
+        } }],
+        ['core.spaces', { api: {
+            getContext: () => ({ type: 'personal' }),
+            getActiveLayer: () => 0,
+            commitEntityTransform: () => {}
+        } }],
+        ['core.users', { api: { getCurrentUser: () => ({ publicKey: 'local-user' }) } }],
+        ['core.permissions', { api: { can: () => true } }],
+        ['core.ui', { api: { showNotification: () => {} } }]
+    ]);
+    const inventory = new InventoryManager({
+        modules: { get: (id) => modules.get(id) || null }
+    });
+
+    const rows = ['a', 'b', 'c'].map((letter) => ({
+        hash: letter.repeat(64),
+        name: `${letter}.png`,
+        size: 42,
+        mimeType: 'image/png',
+        available: true
+    }));
+    const placed = await inventory.placeLocalFilesInWorld(rows, { x: 0, y: 1, z: 0 });
+
+    assert.equal(placed.length, 2, 'the row whose bytes are gone is skipped, not fatal');
+    assert.deepEqual(spawned.map((entry) => entry.data.name), ['a.png', 'b.png']);
+    assert.deepEqual(
+        spawned.map((entry) => entry.data.position),
+        [{ x: 0, y: 1, z: 0 }, { x: 1.2, y: 1, z: 0 }],
+        'copies fan out instead of stacking on one point'
+    );
+    assert.deepEqual(inventory.items, [],
+        'placing catalog rows never mutates stored inventory');
+});
+
 test('animated GIF, WebP, APNG, and AVIF sequences request frame uploads', async () => {
     assert.equal(await imageNeedsFrameUpdates(
         new Blob(['GIF89a'], { type: 'image/gif' }), { name: 'animation.gif' }), true);

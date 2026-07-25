@@ -3,14 +3,24 @@ import test from 'node:test';
 
 import { sanitizeBrowserUrl } from '../electron/browser-urls.js';
 import webBrowser, {
+    PANEL_MAX_ZOOM_LEVEL,
+    PANEL_MIN_ZOOM_LEVEL,
+    PANEL_ZOOM_KEY,
+    clampPanelZoom,
+    formatZoomPercent,
+    hostOfPanelUrl,
+    readHostZoom,
+    rememberHostZoom,
+    CORE_BROWSER_WINDOW_KIND,
     DEFAULT_START_URL,
+    LEGACY_MODULE_ID,
+    LEGACY_WEB_BROWSER_WINDOW_KIND,
     WEB_BROWSER_WINDOW_KIND,
     buildBrowserPanelContent,
     hasDesktopBrowserBridge,
     isLoopbackWebUrl,
-    manifest,
     normalizeWebUrl
-} from '../public/modules/web-browser.js';
+} from '../src/modules/core/browser/index.js';
 
 function createStubDocument() {
     const createElement = (tag) => ({
@@ -32,7 +42,18 @@ function createFakeGrid() {
         windows: [],
         helpPages: [],
         kinds: new Map(),
-        logs: []
+        logs: [],
+        installed: [],
+        uninstalled: [],
+        notifications: [],
+        bindings: new Map(),
+        actions: new Map(),
+        managedWindows: new Set()
+    };
+    const inputApi = {
+        bind(code, action) { state.bindings.set(code, action); },
+        on(action, handler) { state.actions.set(action, handler); },
+        off(action) { state.actions.delete(action); }
     };
     const ui = {
         registerWindowKind(kind, builder) {
@@ -46,6 +67,9 @@ function createFakeGrid() {
         createWindow(options) {
             state.windows.push(options);
             return { close() {} };
+        },
+        showNotification(message, duration) {
+            state.notifications.push({ message, duration });
         }
     };
     const consoleApi = {
@@ -61,16 +85,24 @@ function createFakeGrid() {
         hooks: { register() {} }
     };
     const grid = {
-        moduleId: 'ext.web-browser',
+        moduleId: 'core.browser',
         ctx,
         hooks: ctx.hooks,
         modules: {
             get(id) {
-                if (id === 'core.ui') return { api: ui };
+                if (id === 'core.ui') {
+                    return { api: ui, windowManager: { windows: state.managedWindows } };
+                }
                 if (id === 'core.console') return { api: consoleApi };
+                if (id === 'core.input') return { api: inputApi };
                 return null;
             },
-            on() {}
+            on() {},
+            getInstalled() { return state.installed.map((entry) => ({ ...entry })); },
+            async uninstall(id) {
+                state.uninstalled.push(id);
+                state.installed = state.installed.filter((entry) => entry.id !== id);
+            }
         }
     };
     return { grid, ctx, state };
@@ -103,10 +135,62 @@ test('module URL normalization matches the Electron sanitizer', () => {
     }
 });
 
-test('manifest declares a valid external module', () => {
-    assert.equal(manifest.id, 'ext.web-browser');
-    assert.deepEqual(manifest.dependencies, ['core.ui', 'core.console']);
-    assert.equal(WEB_BROWSER_WINDOW_KIND, 'ext.web-browser:browser');
+test('the core browser keeps the external module window kind as an alias', async (t) => {
+    // New windows are stamped with the core kind...
+    assert.equal(CORE_BROWSER_WINDOW_KIND, 'core.browser:browser');
+    assert.equal(WEB_BROWSER_WINDOW_KIND, CORE_BROWSER_WINDOW_KIND);
+    // ...but the id the installable module used must still RESOLVE, or every
+    // browser panel a user already placed becomes a dead placeholder. Placed
+    // windows record their kind (on the anchor, or in owner-local storage for a
+    // private placement), and nothing rewrites those records.
+    assert.equal(LEGACY_WEB_BROWSER_WINDOW_KIND, 'ext.web-browser:browser');
+    assert.notEqual(LEGACY_WEB_BROWSER_WINDOW_KIND, CORE_BROWSER_WINDOW_KIND);
+
+    globalThis.document = createStubDocument();
+    t.after(() => { delete globalThis.document; });
+    const { grid, state, ctx } = createFakeGrid();
+    await webBrowser.onLoad(grid, ctx);
+    t.after(() => webBrowser.onUnload(grid, { reloading: false }));
+
+    for (const kind of [CORE_BROWSER_WINDOW_KIND, LEGACY_WEB_BROWSER_WINDOW_KIND]) {
+        assert.equal(state.kinds.has(kind), true, kind);
+        // Both resolve to a real panel, not a placeholder.
+        const built = state.kinds.get(kind)({ url: 'https://example.com/' }, {});
+        assert.equal(typeof built?.content, 'object');
+        assert.equal(built.title, 'Web Browser');
+    }
+});
+
+test('loading the core browser retires the installable module it replaces', async (t) => {
+    // Both would register the same window kind and the same `browse` command,
+    // and the registries refuse a second owner rather than picking a winner —
+    // so leaving the record in place is a correctness problem, not untidiness.
+    const { grid, state, ctx } = createFakeGrid();
+    state.installed.push({ id: LEGACY_MODULE_ID, url: '/modules/web-browser.js' });
+    await webBrowser.onLoad(grid, ctx);
+    t.after(() => webBrowser.onUnload(grid, { reloading: false }));
+    // The retirement is deliberately not awaited into the load path.
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.deepEqual(state.uninstalled, [LEGACY_MODULE_ID]);
+
+    // Nothing to migrate is the common case and must stay silent.
+    const fresh = createFakeGrid();
+    await webBrowser.onLoad(fresh.grid, fresh.ctx);
+    t.after(() => webBrowser.onUnload(fresh.grid, { reloading: false }));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.deepEqual(fresh.state.uninstalled, []);
+});
+
+test('a storage failure while retiring the old module still leaves browsing usable', async (t) => {
+    const { grid, state, ctx } = createFakeGrid();
+    state.installed.push({ id: LEGACY_MODULE_ID, url: '/modules/web-browser.js' });
+    grid.modules.uninstall = async () => { throw new Error('storage is read-only'); };
+    await webBrowser.onLoad(grid, ctx);
+    t.after(() => webBrowser.onUnload(grid, { reloading: false }));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    // The command and the window kind are still registered.
+    assert.equal(state.commands.has('browse'), true);
+    assert.equal(state.kinds.has(CORE_BROWSER_WINDOW_KIND), true);
 });
 
 test('panel content embeds a hardened iframe at the requested URL', () => {
@@ -368,4 +452,150 @@ test('module spawns and tracks desktop windows through the bridge', async (t) =>
     // ...and a real unload closes them.
     webBrowser.onUnload(reload.grid, {});
     assert.deepEqual(closed.sort(), [1, 2, 3]);
+});
+
+test('panel zoom is stored per host, profile-scoped, and bounded', () => {
+    const documents = new Map();
+    const grid = {
+        modules: {
+            get: (id) => (id === 'core.storage'
+                ? {
+                    api: {
+                        get: (key, fallback) => (documents.has(key) ? documents.get(key) : fallback),
+                        set: (key, value) => { documents.set(key, value); return true; }
+                    }
+                }
+                : null)
+        }
+    };
+
+    // Levels are exponents of 1.2, so 0 is 100% — the same scale Chromium uses.
+    assert.equal(formatZoomPercent(0), 100);
+    assert.equal(formatZoomPercent(PANEL_MAX_ZOOM_LEVEL), 500);
+    assert.equal(formatZoomPercent(PANEL_MIN_ZOOM_LEVEL), 25);
+    // Clamped, never rejected: a stored value from another build must degrade.
+    assert.equal(clampPanelZoom(1000), PANEL_MAX_ZOOM_LEVEL);
+    assert.equal(clampPanelZoom(-1000), PANEL_MIN_ZOOM_LEVEL);
+    assert.equal(clampPanelZoom('nope'), 0);
+    assert.equal(clampPanelZoom(undefined), 0);
+
+    // Keyed by host alone — no scheme, no port — matching Chromium's own map, so
+    // the two never disagree within a session.
+    assert.equal(hostOfPanelUrl('https://example.com/a/b'), 'example.com');
+    assert.equal(hostOfPanelUrl('http://example.com:8080/'), 'example.com');
+    // '' is what main sends for anything that is not http(s), including
+    // about:blank.
+    assert.equal(hostOfPanelUrl(''), null);
+    assert.equal(hostOfPanelUrl('nullblank'), null);
+    assert.equal(hostOfPanelUrl(undefined), null);
+
+    assert.equal(readHostZoom('example.com', grid), null);
+    assert.equal(rememberHostZoom('example.com', 2, grid), true);
+    assert.equal(readHostZoom('example.com', grid), 2);
+    // Port and scheme do not create a second entry.
+    assert.equal(readHostZoom(hostOfPanelUrl('http://example.com:9000/x'), grid), 2);
+
+    // 100% is the default, so it is REMOVED rather than stored — otherwise the
+    // map grows one entry per site the user ever visited and left alone.
+    assert.equal(rememberHostZoom('example.com', 0, grid), true);
+    assert.equal(readHostZoom('example.com', grid), null);
+    assert.deepEqual(documents.get(PANEL_ZOOM_KEY), {});
+
+    // Bounded: this is user-driven growth in localStorage.
+    for (let index = 0; index < 260; index++) {
+        rememberHostZoom(`host-${index}.example`, 1, grid);
+    }
+    const map = documents.get(PANEL_ZOOM_KEY);
+    assert.equal(Object.keys(map).length, 200);
+    // The oldest writes are the ones dropped.
+    assert.equal(Object.hasOwn(map, 'host-0.example'), false);
+    assert.equal(Object.hasOwn(map, 'host-259.example'), true);
+
+    // No storage module (core.storage disabled, or a plain browser without it)
+    // degrades to "no memory" rather than throwing.
+    const bare = { modules: { get: () => null } };
+    assert.equal(readHostZoom('example.com', bare), null);
+    assert.equal(rememberHostZoom('example.com', 2, bare), false);
+});
+
+test('B toggles the desktop browser panel and leaves placed ones alone', async (t) => {
+    globalThis.document = createStubDocument();
+    t.after(() => { delete globalThis.document; });
+    const { grid, state, ctx } = createFakeGrid();
+    await webBrowser.onLoad(grid, ctx);
+    t.after(() => webBrowser.onUnload(grid, { reloading: false }));
+
+    // Registered as a default binding, so a user who rebound B keeps their choice.
+    assert.equal(state.bindings.get('KeyB'), 'toggleBrowser');
+    const fire = state.actions.get('toggleBrowser');
+    assert.equal(typeof fire, 'function');
+
+    // Nothing open: the key opens a panel.
+    fire();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(state.windows.length, 1);
+    assert.equal(state.windows[0].kind, CORE_BROWSER_WINDOW_KIND);
+
+    const makeWindow = (over = {}) => ({
+        kind: CORE_BROWSER_WINDOW_KIND,
+        entityId: null,
+        minimized: false,
+        el: { style: { zIndex: '10' } },
+        closed: 0,
+        activated: 0,
+        close() { this.closed++; },
+        activate() { this.activated++; },
+        ...over
+    });
+
+    // An open desktop panel is closed rather than duplicated.
+    const desktop = makeWindow();
+    state.managedWindows.add(desktop);
+    fire();
+    assert.equal(desktop.closed, 1);
+    assert.equal(state.windows.length, 1, 'no second panel was opened');
+
+    // A minimized one is brought back instead — it is not on screen to close.
+    desktop.minimized = true;
+    fire();
+    assert.equal(desktop.activated, 1);
+    assert.equal(desktop.closed, 1);
+    state.managedWindows.delete(desktop);
+
+    // A panel PLACED in the world is not the desktop copy, so B opens a fresh
+    // desktop panel and leaves the placed one where the user put it.
+    const placed = makeWindow({ entityId: 'anchor-1' });
+    state.managedWindows.add(placed);
+    fire();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(placed.closed, 0);
+    assert.equal(placed.activated, 0);
+    assert.equal(state.windows.length, 2);
+    state.managedWindows.delete(placed);
+
+    // With several desktop panels the key acts on the topmost, so it operates on
+    // the one the user is actually looking at.
+    const lower = makeWindow({ el: { style: { zIndex: '5' } } });
+    const upper = makeWindow({ el: { style: { zIndex: '42' } } });
+    state.managedWindows.add(lower);
+    state.managedWindows.add(upper);
+    fire();
+    assert.equal(upper.closed, 1);
+    assert.equal(lower.closed, 0);
+    state.managedWindows.clear();
+
+    // A panel placed by the OLD external module carries the legacy kind and must
+    // still be recognised.
+    const legacy = makeWindow({ kind: LEGACY_WEB_BROWSER_WINDOW_KIND });
+    state.managedWindows.add(legacy);
+    fire();
+    assert.equal(legacy.closed, 1);
+
+    // The handler is removed on unload, so a reload cannot leave two listeners
+    // opening two panels for one keypress.
+    webBrowser.onUnload(grid, { reloading: false });
+    for (const dispose of ctx.used) {
+        if (typeof dispose === 'function') dispose();
+    }
+    assert.equal(state.actions.has('toggleBrowser'), false);
 });

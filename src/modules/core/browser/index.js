@@ -1,31 +1,43 @@
-// Web Browser external module.
+// core.browser — web browsing as a first-class Grid capability.
 //
-// Install it at runtime from the in-game console (` key):
-//   mod install /modules/web-browser.js
-// Remove it again with:
-//   mod uninstall ext.web-browser
+// `browse <url>` opens a managed 2D Grid window that can be placed into the 3D
+// world. In the desktop app that window hosts a real browsing session (a
+// <webview> guest governed entirely by the Electron main process); everywhere
+// else it falls back to a sandboxed iframe. `browse window <url>` instead spawns
+// a real desktop browser window with its own toolbar and its own cookie jar.
 //
-// `browse <url>` opens a managed 2D Grid window embedding a sandboxed
-// iframe, which can be placed into the 3D world. In the Electron desktop
-// app `browse window <url>` instead spawns a real browser window: a formal
-// window with back/forward/reload chrome, its own isolated cookie session,
-// and full web content, managed by the Electron main process via the
-// narrow window.gridDesktop bridge.
+// This began life as an installable external module (`ext.web-browser`, served
+// from public/modules/web-browser.js). It is core now because browsing is not an
+// optional add-on: the panel's whole security model lives in the Electron main
+// process — the attach veto, the surface registry, the URL policy, the session
+// hardening — and shipping the renderer half as third-party-installable code
+// implied a choice users never actually had. Two consequences are load-bearing
+// and preserved below: the legacy window kind is still registered so panels
+// placed by the old module keep rebuilding, and a leftover `ext.web-browser`
+// install record is retired at load so the two cannot both claim the same
+// window kind and console command.
 
-export const manifest = {
-    id: 'ext.web-browser',
-    name: 'Web Browser',
-    version: '1.0.0',
-    description: 'Browse the web in embedded Grid windows or real desktop browser windows (Electron)',
-    dependencies: ['core.ui', 'core.console'],
-};
-
-export const WEB_BROWSER_WINDOW_KIND = 'ext.web-browser:browser';
+export const CORE_BROWSER_WINDOW_KIND = 'core.browser:browser';
+// The kind the external module registered. Placed panels store their kind — for
+// a private placement in owner-local storage, otherwise on the replicated
+// anchor — so dropping this would turn every already-placed browser panel into
+// a dead placeholder. Registered as an alias, never produced for new windows.
+export const LEGACY_WEB_BROWSER_WINDOW_KIND = 'ext.web-browser:browser';
+// Retained as the historical export name so existing imports keep working.
+export const WEB_BROWSER_WINDOW_KIND = CORE_BROWSER_WINDOW_KIND;
+export const LEGACY_MODULE_ID = 'ext.web-browser';
+// Both ids, because a panel placed by the old module still carries the legacy one
+// and the B key should act on it like any other.
+export const BROWSER_WINDOW_KINDS = new Set([
+    CORE_BROWSER_WINDOW_KIND,
+    LEGACY_WEB_BROWSER_WINDOW_KIND
+]);
 export const DEFAULT_START_URL = 'https://duckduckgo.com/';
 
-// Mirrors electron/browser-urls.js sanitizeBrowserUrl. External modules are
-// standalone ES modules loaded over HTTP, so the logic is duplicated here;
-// the Electron main process re-validates authoritatively either way.
+// Mirrors electron/browser-urls.js sanitizeBrowserUrl. The Electron main
+// process re-validates authoritatively either way; this copy exists because the
+// renderer must decide which surface to offer before it asks main for anything,
+// and main's copy is not importable from renderer code.
 export function normalizeWebUrl(input) {
     if (typeof input !== 'string') return null;
     const trimmed = input.trim();
@@ -86,6 +98,82 @@ export function hasPanelBrowserBridge(target = globalThis) {
 
 let nextHostId = 1;
 
+// Zoom levels are exponents of 1.2, matching Chromium: level 0 is 100%. The
+// bounds are the ends of the preset range Chromium's own UI offers, 25% to 500%,
+// derived rather than written as rounded decimals so the ends land exactly on
+// those percentages.
+const ZOOM_BASE = 1.2;
+const zoomLevelForScale = (scale) => Math.log(scale) / Math.log(ZOOM_BASE);
+export const PANEL_MIN_ZOOM_LEVEL = zoomLevelForScale(0.25);
+export const PANEL_MAX_ZOOM_LEVEL = zoomLevelForScale(5);
+export const PANEL_ZOOM_STEP = 0.5;
+// Versioned and profile-scoped, like WindowManager's private placements. Keyed by
+// HOST alone — no scheme, no port — which is how Chromium keys its own per-origin
+// zoom map, so Grid and Chromium never disagree within a session.
+export const PANEL_ZOOM_KEY = 'core.browser:zoomByHost:v1';
+// User-driven growth in localStorage, so it is bounded. Oldest-written entries go
+// first; a zoom nobody has touched in 200 sites is not worth keeping.
+const MAX_REMEMBERED_ZOOM_HOSTS = 200;
+
+export function clampPanelZoom(level) {
+    const numeric = Number(level);
+    if (!Number.isFinite(numeric)) return 0;
+    return Math.min(PANEL_MAX_ZOOM_LEVEL, Math.max(PANEL_MIN_ZOOM_LEVEL, numeric));
+}
+
+export function formatZoomPercent(level) {
+    return Math.round(ZOOM_BASE ** clampPanelZoom(level) * 100);
+}
+
+// The panel's state carries origin + pathname only, and '' for anything that is
+// not http(s) — so this is deliberately tolerant of both.
+export function hostOfPanelUrl(url) {
+    if (typeof url !== 'string' || url === '') return null;
+    try {
+        const { hostname } = new URL(url);
+        return hostname || null;
+    } catch {
+        return null;
+    }
+}
+
+// Resolved live per call, never cached: core.storage may hot-swap underneath us,
+// and a panel outlives any single instance of it.
+function zoomStore(grid = globalThis.grid) {
+    return grid?.modules?.get?.('core.storage')?.api || null;
+}
+
+export function readHostZoom(host, grid = globalThis.grid) {
+    if (!host) return null;
+    const stored = zoomStore(grid)?.get?.(PANEL_ZOOM_KEY, {});
+    if (!stored || typeof stored !== 'object' || Array.isArray(stored)) return null;
+    const level = Number(stored[host]);
+    return Number.isFinite(level) ? clampPanelZoom(level) : null;
+}
+
+export function rememberHostZoom(host, level, grid = globalThis.grid) {
+    const storage = zoomStore(grid);
+    if (!host || !storage?.get || !storage?.set) return false;
+    const stored = storage.get(PANEL_ZOOM_KEY, {});
+    const map = stored && typeof stored === 'object' && !Array.isArray(stored) ? { ...stored } : {};
+    const clamped = clampPanelZoom(level);
+    // 100% is the default, so store nothing rather than one entry per site the
+    // user ever visited and left alone.
+    if (clamped === 0) {
+        if (!Object.hasOwn(map, host)) return false;
+        delete map[host];
+    } else {
+        // Re-insert so insertion order tracks recency for the eviction below.
+        delete map[host];
+        map[host] = clamped;
+    }
+    const hosts = Object.keys(map);
+    for (const stale of hosts.slice(0, Math.max(0, hosts.length - MAX_REMEMBERED_ZOOM_HOSTS))) {
+        delete map[stale];
+    }
+    return storage.set(PANEL_ZOOM_KEY, map) !== false;
+}
+
 function navButton(doc, label, title) {
     const button = doc.createElement('button');
     button.type = 'button';
@@ -120,9 +208,19 @@ export function buildBrowserGuestContent(params = {}, doc = globalThis.document,
     back.disabled = true;
     forward.disabled = true;
 
+    const zoomOut = navButton(doc, '−', 'Zoom out');
+    const zoomLabel = doc.createElement('button');
+    zoomLabel.type = 'button';
+    zoomLabel.textContent = '100%';
+    zoomLabel.title = 'Reset zoom';
+    zoomLabel.setAttribute('aria-label', zoomLabel.title);
+    zoomLabel.style.cssText = 'flex:none;min-width:42px;padding:5px 4px;border:1px solid #2a3138;' +
+        'border-radius:6px;background:#1f252d;color:#cfd8e3;cursor:pointer;line-height:1;' +
+        'font-size:11px;font-variant-numeric:tabular-nums;';
+    const zoomIn = navButton(doc, '+', 'Zoom in');
     const popOut = navButton(doc, '⇱', 'Open in a desktop browser window');
     const staySignedIn = navButton(doc, '🔒', 'Stay signed in on this panel');
-    bar.append(staySignedIn, popOut);
+    bar.append(zoomOut, zoomLabel, zoomIn, staySignedIn, popOut);
 
     const status = doc.createElement('div');
     status.style.cssText = 'flex:none;padding:0 8px 6px;background:#181d24;color:#f88;' +
@@ -148,6 +246,30 @@ export function buildBrowserGuestContent(params = {}, doc = globalThis.document,
     back.addEventListener('click', () => send('back'));
     forward.addEventListener('click', () => send('forward'));
     reload.addEventListener('click', () => send(loading ? 'stop' : 'reload'));
+
+    // Per-host zoom. `zoomLevel` is always what main last reported, so the
+    // buttons step from the guest's real level rather than from a local guess
+    // that could drift after a ctrl+wheel or a stored level being applied.
+    let zoomLevel = 0;
+    let zoomHost = null;
+    const setZoom = (level) => {
+        const next = clampPanelZoom(level);
+        send('set-zoom', { level: next });
+        // Optimistic, so repeated clicks compound instead of all stepping from
+        // the same stale level while the state push is in flight.
+        zoomLevel = next;
+        syncZoomChrome();
+        if (zoomHost) rememberHostZoom(zoomHost, next);
+    };
+    const syncZoomChrome = () => {
+        zoomLabel.textContent = `${formatZoomPercent(zoomLevel)}%`;
+        zoomOut.disabled = zoomLevel <= PANEL_MIN_ZOOM_LEVEL;
+        zoomIn.disabled = zoomLevel >= PANEL_MAX_ZOOM_LEVEL;
+    };
+    syncZoomChrome();
+    zoomOut.addEventListener('click', () => setZoom(zoomLevel - PANEL_ZOOM_STEP));
+    zoomIn.addEventListener('click', () => setZoom(zoomLevel + PANEL_ZOOM_STEP));
+    zoomLabel.addEventListener('click', () => setZoom(0));
     popOut.addEventListener('click', async () => {
         if (!surfaceId) return;
         popOut.disabled = true;
@@ -201,8 +323,30 @@ export function buildBrowserGuestContent(params = {}, doc = globalThis.document,
             loading = !!state.loading;
             reload.textContent = loading ? '✕' : '⟳';
             reload.title = loading ? 'Stop' : 'Reload';
-            status.textContent = state.error || '';
-            status.style.display = state.error ? 'block' : 'none';
+            // A fullscreen page covers this whole window, including the bar
+            // these controls live in, so the only useful thing the chrome can
+            // do is name the way out — and it has to be readable the moment
+            // the page leaves fullscreen again.
+            status.textContent = state.error
+                || (state.fullscreen ? 'Full screen — press Escape to leave' : '');
+            status.style.color = state.error ? '#f88' : '#8b97a6';
+            status.style.display = (state.error || state.fullscreen) ? 'block' : 'none';
+
+            if (Number.isFinite(state.zoom)) zoomLevel = state.zoom;
+            // Apply a stored level only when the HOST changes, never on every
+            // push. State arrives often — each did-navigate-in-page, each
+            // loading toggle, each find result — and re-applying on all of them
+            // would fight a level the user is in the middle of adjusting.
+            const nextHost = hostOfPanelUrl(state.url);
+            if (nextHost && nextHost !== zoomHost) {
+                zoomHost = nextHost;
+                const stored = readHostZoom(nextHost);
+                if (stored !== null && stored !== zoomLevel) {
+                    zoomLevel = stored;
+                    send('set-zoom', { level: stored });
+                }
+            }
+            syncZoomChrome();
         });
     };
 
@@ -401,6 +545,61 @@ export default {
         };
     },
 
+    // B, matching every other Grid window toggle. Toggles the DESKTOP panel only;
+    // copies placed into the world stay, exactly as I does for the Inventory.
+    //
+    // A second press closes the panel, which discards that browsing session — the
+    // uniform behaviour of Grid's toggles is worth more than special-casing this
+    // one, and `browse <url>` still opens additional panels for anyone who wants
+    // several. The topmost panel is chosen rather than an arbitrary match, so with
+    // more than one open the key acts on the one the user is looking at.
+    toggle() {
+        const windowManager = this.grid?.modules?.get?.('core.ui')?.windowManager;
+        if (!windowManager) return false;
+        const desktopPanels = [...windowManager.windows].filter(
+            (win) => BROWSER_WINDOW_KINDS.has(win.kind) && !win.entityId);
+        const topmost = desktopPanels.reduce((best, win) => {
+            const depth = Number.parseInt(win.el?.style?.zIndex || '0', 10) || 0;
+            const bestDepth = Number.parseInt(best?.el?.style?.zIndex || '0', 10) || 0;
+            return !best || depth >= bestDepth ? win : best;
+        }, null);
+        if (topmost) {
+            // Minimized counts as "not on screen", so bring it back rather than
+            // closing something the user cannot currently see.
+            if (topmost.minimized) topmost.activate();
+            else topmost.close();
+            return true;
+        }
+        this.api?.open?.(null, { mode: 'panel' }).catch(() => {
+            // Over the panel cap, or core.ui is mid-reload.
+        });
+        return true;
+    },
+
+    // One-time migration off the installable `ext.web-browser`. Uses the public
+    // uninstall path so the disable flag is pruned too, and stays quiet when
+    // there is nothing to migrate (the overwhelmingly common case).
+    async _retireLegacyModule(grid) {
+        try {
+            const installed = grid.modules.getInstalled?.() || [];
+            if (!installed.some((entry) => entry?.id === LEGACY_MODULE_ID)) return false;
+            await grid.modules.uninstall(LEGACY_MODULE_ID);
+            console.log(
+                `[Browser] Removed the installed '${LEGACY_MODULE_ID}' module; ` +
+                'web browsing is built in now. Panels it placed keep working.'
+            );
+            grid.modules.get('core.ui')?.api?.showNotification?.(
+                'Web browsing is built in now — the installed Web Browser module was removed', 6000
+            );
+            return true;
+        } catch (error) {
+            // A stale record left behind only costs one skipped load and a
+            // console error at the next boot; browsing still works.
+            console.warn(`[Browser] Could not retire '${LEGACY_MODULE_ID}':`, error);
+            return false;
+        }
+    },
+
     async onLoad(grid, ctx) {
         this.grid = grid;
         // Electron browser window ids we spawned. Carried across a module
@@ -425,31 +624,90 @@ export default {
         // client that has this module installed build a browser panel at an
         // address of the sender's choosing. Resolve core.users live; it may
         // hot-swap underneath us.
-        ctx.use(ui?.registerWindowKind?.(WEB_BROWSER_WINDOW_KIND, (params = {}, context) => {
+        const buildPanel = (params = {}, context) => {
             const me = grid.modules.get('core.users')?.api?.getCurrentUser?.()?.publicKey;
             // Fail closed: no identity means no adoption of a foreign anchor.
             if (context?.entity && (!me || context.entity.data?.owner !== me)) return null;
             return this._windowOptions(buildBrowserPanelContent(params));
-        }));
+        };
+        // Both kinds resolve to the same builder. The legacy id is what panels
+        // placed by the external module recorded, and a kind that no longer
+        // resolves leaves a dead placeholder rather than failing loudly.
+        for (const kind of [CORE_BROWSER_WINDOW_KIND, LEGACY_WEB_BROWSER_WINDOW_KIND]) {
+            ctx.use(ui?.registerWindowKind?.(kind, buildPanel));
+        }
+
+        // B opens the browser, alongside M/O/I/C/F/P/N/H. `bind` records a default
+        // that defers to a saved custom layout, so a user who rebound B keeps
+        // their choice. core.input's emitter is not context tracked (hot-reload
+        // rule 2), so the handler reference is kept and removed with off().
+        const input = grid.modules.get('core.input')?.api;
+        if (input?.bind && input?.on) {
+            input.bind('KeyB', 'toggleBrowser');
+            this._toggleHandler = () => this.toggle();
+            input.on('toggleBrowser', this._toggleHandler);
+            ctx.use(() => {
+                // Resolved live: core.input may have hot-swapped since load.
+                const live = this.grid?.modules?.get?.('core.input')?.api;
+                if (this._toggleHandler) live?.off?.('toggleBrowser', this._toggleHandler);
+                this._toggleHandler = null;
+            });
+        }
+
+        // Retire the external module this one replaces. Both would register the
+        // same window kind and the same `browse` command, and the registries
+        // refuse a second owner rather than silently letting one win — so this
+        // is required for correctness, not tidiness. Core modules load before
+        // loadInstalled() reads the install list, so pruning the record here
+        // keeps it from ever being evaluated. Deliberately not awaited into the
+        // load path: a storage failure must not stop browsing from working.
+        void this._retireLegacyModule(grid);
 
         ctx.use(ui?.registerHelpPage?.({
             id: `${grid.moduleId}:manual`,
             icon: '🌐',
             title: 'Web Browser',
-            blurb: 'Open web pages in desktop browser windows or an embedded panel.',
-            section: 'Extensions',
-            order: 1010,
-            keywords: ['browser', 'web', 'internet', 'url', 'browse'],
-            related: ['extensions', 'console'],
+            blurb: 'Browse the web in a placeable Grid panel or a desktop browser window.',
+            section: 'Create & Organize',
+            order: 170,
+            keywords: ['browser', 'web', 'internet', 'url', 'browse', 'full screen'],
+            related: ['console', 'windows'],
             html: `
-                <p>Run <code>browse &lt;url&gt;</code> in the Console to open a web page.
-                Only <code>http(s)</code> addresses are accepted; a bare host like
-                <code>example.com</code> is opened over https.</p>
-                <p>The page opens inside Grid: a managed 2D window with a
-                sandboxed frame that can be placed into the 3D world like any
-                other Grid window. Running <code>browse</code> with no address
-                opens the panel on its empty address bar. Some sites refuse to
-                be embedded in frames and will stay blank there.</p>
+                <p>Press <strong>B</strong> to open a browser panel, or run
+                <code>browse &lt;url&gt;</code> in the Console to go straight to a
+                page. Only <code>http(s)</code> addresses are accepted; a bare host
+                like <code>example.com</code> is opened over https. B toggles the
+                panel on your desktop — panels you have placed into the world stay
+                where they are.</p>
+                <p>The page opens inside Grid: a managed window that can be placed
+                into the 3D world like any other Grid window. Running
+                <code>browse</code> with no address opens the panel on its empty
+                address bar.</p>
+                <p>In the desktop app the panel hosts a real browsing session, so
+                sites that refuse to be embedded in a frame still render, and you
+                can sign in. Placing the panel in the world or bringing it back
+                reloads the page — the panel keeps its own back/forward history
+                across that. In a plain browser the panel falls back to a
+                sandboxed frame, and frame-refusing sites stay blank there.</p>
+                <p>A panel's session is forgotten when Grid exits. Click the
+                padlock to keep it signed in instead; that switches the panel to a
+                persistent session, which reloads the page.</p>
+                <p>Full screen works inside the panel: it fills the Grid window
+                rather than taking over the whole display, and Escape leaves it.
+                While a window has a browser panel in it, that window cannot
+                itself be put into full screen — maximizing still works.</p>
+                <p>Zoom with the −/+ controls or Ctrl/Cmd and the scroll wheel,
+                and click the percentage to go back to 100%. A site's zoom is
+                remembered per site, for this profile, and applies the next time
+                you open it.</p>
+                <p>While a panel has focus its page receives your typing, so Grid's
+                single-key shortcuts belong to the page. Grid's window shortcuts
+                are still reachable as Ctrl/Cmd+Shift with the same key — so
+                Ctrl/Cmd+Shift and the backquote key opens the Console. Escape
+                hands the keyboard back to Grid.</p>
+                <p>Right-click a page for back/forward/reload, the usual
+                copy/paste items, and actions for whatever is under the
+                pointer.</p>
                 <p>Addresses on this machine — <code>localhost</code>,
                 <code>127.0.0.1</code> and the like — open in a desktop browser
                 window instead of a panel. A panel browses in a session that is
@@ -457,9 +715,11 @@ export default {
                 would not load in one.</p>
                 <p>In the desktop app, <code>browse window &lt;url&gt;</code>
                 instead spawns a real browser window with back/forward/reload
-                controls and an isolated cookie session, separate from Grid
-                itself. It renders frame-refusing sites too, and links that open
-                new tabs spawn additional browser windows.</p>
+                controls and an isolated cookie session, separate both from Grid
+                and from the panel's. It renders frame-refusing sites too, and
+                links that open new tabs spawn additional browser windows. A page
+                can be handed either way between the two surfaces, but the cookie
+                jars are deliberately never shared, so it arrives signed out.</p>
             `
         }, { owner: grid.moduleId }));
 

@@ -8,6 +8,7 @@ import {
     keyboardEventTargetsEditableUI,
     keyboardEventTargetsInteractiveUI
 } from '../src/modules/core/input/InputController.js';
+import { readSavedLayout } from '../src/modules/core/input/index.js';
 import { PartyHUD } from '../src/modules/core/ui/PartyHUD.js';
 
 class FakeWindow {
@@ -78,6 +79,122 @@ test('movement defaults reserve Control for shortcuts while saved custom down bi
     assert.equal(controller.bindings.has('ControlLeft'), false);
     assert.equal(controller.bindings.get('KeyP'), 'toggleParty');
     controller.dispose();
+});
+
+test('a cleared action stays cleared instead of reverting to its default key', (t) => {
+    const previousWindow = globalThis.window;
+    const previousDocument = globalThis.document;
+    globalThis.window = new FakeWindow();
+    globalThis.document = { activeElement: target('BODY') };
+    t.after(() => {
+        if (previousWindow === undefined) delete globalThis.window;
+        else globalThis.window = previousWindow;
+        if (previousDocument === undefined) delete globalThis.document;
+        else globalThis.document = previousDocument;
+    });
+
+    const session = new InputController();
+    session.bind('KeyF', 'toggleFriends');
+    session.removeBinding('KeyF');
+    assert.equal(session.bindings.has('KeyF'), false);
+    assert.equal(session.isActionUnbound('toggleFriends'), true);
+
+    // Hot reload: the module re-registers its default the moment it comes back.
+    session.bind('KeyF', 'toggleFriends');
+    assert.equal(session.bindings.has('KeyF'), false,
+        'a re-registered default must not resurrect a key the user cleared');
+
+    // The action still needs a row in the editor, or nothing can rebind it.
+    assert.ok(session.getActions().includes('toggleFriends'));
+
+    // Restart: the saved layout carries the clear across the boot.
+    const map = {};
+    for (const { key, action } of session.getBindings()) map[key] = action;
+    const restarted = new InputController();
+    restarted.applySavedBindings(map, [...session.unboundActions]);
+    restarted.bind('KeyF', 'toggleFriends');
+    assert.equal(restarted.bindings.has('KeyF'), false);
+    assert.ok(restarted.getActions().includes('toggleFriends'));
+
+    // Binding it again revives it, and that survives the next re-registration.
+    restarted.addBinding('KeyJ', 'toggleFriends');
+    assert.equal(restarted.isActionUnbound('toggleFriends'), false);
+    restarted.bind('KeyF', 'toggleFriends');
+    assert.equal(restarted.bindings.has('KeyF'), false, 'the revived key is the one the user chose');
+    assert.equal(restarted.bindings.get('KeyJ'), 'toggleFriends');
+
+    // Reset forgets every clear along with the rest of the custom layout.
+    restarted.resetToDefaults();
+    assert.equal(restarted.bindings.get('KeyF'), 'toggleFriends');
+    assert.equal(restarted.isActionUnbound('toggleFriends'), false);
+
+    session.dispose();
+    restarted.dispose();
+});
+
+test('clearing keys and stealing them leave actions unbound, and survive hot reload', (t) => {
+    const previousWindow = globalThis.window;
+    const previousDocument = globalThis.document;
+    globalThis.window = new FakeWindow();
+    globalThis.document = { activeElement: target('BODY') };
+    t.after(() => {
+        if (previousWindow === undefined) delete globalThis.window;
+        else globalThis.window = previousWindow;
+        if (previousDocument === undefined) delete globalThis.document;
+        else globalThis.document = previousDocument;
+    });
+
+    const controller = new InputController();
+    controller.bind('KeyH', 'toggleHelp');
+    controller.bind('KeyN', 'toggleNetworkPanel');
+
+    // An action with a spare key is not unbound when one of them goes.
+    controller.addBinding('KeyJ', 'toggleHelp');
+    controller.removeBinding('KeyH');
+    assert.equal(controller.isActionUnbound('toggleHelp'), false);
+    controller.removeBinding('KeyJ');
+    assert.equal(controller.isActionUnbound('toggleHelp'), true);
+
+    // Stealing another action's last key strands that action deliberately;
+    // otherwise its module would re-claim the key on the next boot.
+    const displaced = controller.rebindKey('KeyW', 'KeyN');
+    assert.equal(displaced, 'toggleNetworkPanel');
+    assert.equal(controller.isActionUnbound('toggleNetworkPanel'), true);
+    controller.bind('KeyN', 'toggleNetworkPanel');
+    assert.equal(controller.bindings.get('KeyN'), 'forward');
+
+    // clearAction drops every key an action holds at once.
+    controller.addBinding('KeyB', 'toggleHelp');
+    controller.addBinding('KeyV', 'toggleHelp');
+    controller.clearAction('toggleHelp');
+    assert.equal(controller.getBindings().some(({ action }) => action === 'toggleHelp'), false);
+    assert.equal(controller.isActionUnbound('toggleHelp'), true);
+
+    const captured = controller.captureState();
+    const reloaded = new InputController();
+    reloaded.restoreState(captured);
+    assert.deepEqual([...reloaded.unboundActions].sort(), ['toggleHelp', 'toggleNetworkPanel']);
+    reloaded.bind('KeyH', 'toggleHelp');
+    assert.equal(reloaded.bindings.has('KeyH'), false);
+
+    controller.dispose();
+    reloaded.dispose();
+});
+
+test('saved keybind layouts read both the legacy map and the cleared-action format', () => {
+    assert.equal(readSavedLayout(null), null);
+    assert.equal(readSavedLayout('nope'), null);
+    assert.equal(readSavedLayout({}), null);
+
+    assert.deepEqual(readSavedLayout({ KeyW: 'forward' }),
+        { bindings: { KeyW: 'forward' }, unbound: [] });
+    assert.deepEqual(readSavedLayout({ bindings: { KeyW: 'forward' }, unbound: ['toggleHelp'] }),
+        { bindings: { KeyW: 'forward' }, unbound: ['toggleHelp'] });
+    // A layout whose only content is a clear still has to be applied.
+    assert.deepEqual(readSavedLayout({ bindings: {}, unbound: ['toggleHelp'] }),
+        { bindings: {}, unbound: ['toggleHelp'] });
+    assert.deepEqual(readSavedLayout({ bindings: { KeyW: 'forward' } }),
+        { bindings: { KeyW: 'forward' }, unbound: [] });
 });
 
 test('PartyHUD registers P as a rebindable action and ignores key repeat', (t) => {
@@ -165,6 +282,59 @@ test('a focused browser panel suppresses world actions on its own', () => {
     const plain = target('DIV');
     assert.equal(isInteractiveKeyboardTarget(plain), false);
     assert.equal(isEditableKeyboardTarget(plain), false);
+});
+
+test('a chord replayed out of a panel reaches Grid only once focus has left it', (t) => {
+    // The panel forwarding path: the guest swallowed the real key, so main sends
+    // it back and the preload blurs the guest and re-dispatches it. That only
+    // works if the blur happens FIRST — a focused panel host counts as editable
+    // and suppresses every shortcut.
+    const previousWindow = globalThis.window;
+    const previousDocument = globalThis.document;
+    const fakeWindow = new FakeWindow();
+    const body = target('BODY');
+    const panelHost = target('DIV', { attributes: { 'data-grid-browser-host': 'grid-browser-1' } });
+    const fakeDocument = { activeElement: panelHost, body };
+    globalThis.window = fakeWindow;
+    globalThis.document = fakeDocument;
+    const controller = new InputController();
+    // Disposal has to happen while the fake window is still installed, so it is
+    // registered first — after-hooks run in registration order.
+    t.after(() => {
+        controller.dispose();
+        globalThis.window = previousWindow;
+        globalThis.document = previousDocument;
+    });
+
+    // core.ui and core.console register these; bind them the same way here.
+    controller.bind('KeyM', 'toggleSpaceMap');
+    controller.bind('Backquote', 'toggleConsole');
+    const fired = [];
+    controller.on('toggleSpaceMap', () => fired.push('toggleSpaceMap'));
+    controller.on('toggleConsole', () => fired.push('toggleConsole'));
+
+    // Exactly what the preload dispatches, while the guest still holds focus.
+    const chord = { code: 'KeyM', key: 'm', ctrlKey: true, shiftKey: true, target: body };
+    fakeWindow.dispatch('keydown', chord);
+    assert.deepEqual(fired, [], 'a focused panel suppresses the replay');
+
+    // After the blur, focus is on the document and the same event lands.
+    fakeDocument.activeElement = body;
+    fakeWindow.dispatch('keydown', chord);
+    assert.deepEqual(fired, ['toggleSpaceMap']);
+
+    // Bindings resolve from `event.code` alone and never inspect modifiers,
+    // which is exactly why this chord is a subset of the existing keymap rather
+    // than a second one that could drift from it.
+    fakeWindow.dispatch('keydown', { code: 'Backquote', key: '~', ctrlKey: true, shiftKey: true, target: body });
+    assert.deepEqual(fired, ['toggleSpaceMap', 'toggleConsole']);
+
+    // The paired keyup is what keeps held movement state clean: a forwarded
+    // keydown alone on a movement code would leave the avatar walking.
+    fakeWindow.dispatch('keydown', { code: 'KeyW', key: 'w', ctrlKey: true, shiftKey: true, target: body });
+    assert.equal(controller.keys.forward, true);
+    fakeWindow.dispatch('keyup', { code: 'KeyW', key: 'w', ctrlKey: true, shiftKey: true, target: body });
+    assert.equal(controller.keys.forward, false);
 });
 
 test('InputController suppresses world actions in interactive UI and always releases held state', (t) => {

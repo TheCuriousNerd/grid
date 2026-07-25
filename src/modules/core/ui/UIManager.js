@@ -18,7 +18,11 @@ export class UIManager {
         this.root.style.flexDirection = 'column';
         this.root.style.zIndex = '1000';
 
-        // Notifications area
+        // Notifications area. Deliberately a sibling of the HUD root rather
+        // than a child: the root's z-index makes a stacking context, so
+        // anything inside it paints below full-screen surfaces such as the
+        // main menu (10000) — which is exactly where notifications about a
+        // menu action need to be visible.
         this.notifications = document.createElement('div');
         this.notifications.id = 'ui-notifications';
         this.notifications.style.position = 'absolute';
@@ -28,14 +32,17 @@ export class UIManager {
         this.notifications.style.flexDirection = 'column';
         this.notifications.style.alignItems = 'flex-end';
         this.notifications.style.gap = '10px';
+        this.notifications.style.pointerEvents = 'none'; // Individual notes opt back in.
+        this.notifications.style.zIndex = '100002';
 
-        this.root.appendChild(this.notifications);
         document.body.appendChild(this.root);
+        document.body.appendChild(this.notifications);
     }
 
     destroy() {
         // Takes every HUD element added via addElement with it.
         this.root?.remove();
+        this.notifications?.remove();
         this.root = null;
         this.notifications = null;
     }

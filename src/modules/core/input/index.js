@@ -1,5 +1,19 @@
 import { InputController } from './InputController.js';
 
+// Saved layouts used to be a bare { code: action } map. They now also carry the
+// actions the user emptied, which a bare map cannot express — an absent action
+// there is ambiguous between "cleared" and "module not loaded yet".
+export function readSavedLayout(saved) {
+    if (!saved || typeof saved !== 'object') return null;
+
+    const isCurrentFormat = saved.bindings && typeof saved.bindings === 'object';
+    const bindings = isCurrentFormat ? saved.bindings : saved;
+    const unbound = isCurrentFormat && Array.isArray(saved.unbound) ? saved.unbound : [];
+    if (Object.keys(bindings).length === 0 && unbound.length === 0) return null;
+
+    return { bindings, unbound };
+}
+
 export default {
     async onLoad(grid, ctx) {
         this.grid = grid;
@@ -7,9 +21,9 @@ export default {
         this.controller = new InputController();
 
         // Apply a user-customized layout saved from the Keybinds menu.
-        const saved = grid.modules.get('core.storage')?.api?.get?.('keybindings', null);
-        if (saved && typeof saved === 'object' && Object.keys(saved).length > 0) {
-            this.controller.applySavedBindings(saved);
+        const layout = readSavedLayout(grid.modules.get('core.storage')?.api?.get?.('keybindings', null));
+        if (layout) {
+            this.controller.applySavedBindings(layout.bindings, layout.unbound);
             console.log('[Input] Applied saved keybindings');
         }
 
@@ -29,6 +43,9 @@ export default {
         this.api.rebindKey = this.api.rebindKey.bind(this);
         this.api.addBinding = this.api.addBinding.bind(this);
         this.api.removeBinding = this.api.removeBinding.bind(this);
+        this.api.clearAction = this.api.clearAction.bind(this);
+        this.api.getActions = this.api.getActions.bind(this);
+        this.api.isActionUnbound = this.api.isActionUnbound.bind(this);
         this.api.resetBindings = this.api.resetBindings.bind(this);
         this.api.on = this.api.on.bind(this);
         this.api.off = this.api.off.bind(this);
@@ -52,7 +69,10 @@ export default {
         for (const { key, action } of this.controller.getBindings()) {
             map[key] = action;
         }
-        storage?.api?.set?.('keybindings', map);
+        storage?.api?.set?.('keybindings', {
+            bindings: map,
+            unbound: [...this.controller.unboundActions]
+        });
     },
 
     // Keep direct methods for backward compatibility
@@ -101,6 +121,21 @@ export default {
         removeBinding(code) {
             this.controller.removeBinding(code);
             this._saveBindings();
+        },
+
+        // Leave an action with no keys at all, and keep it that way.
+        clearAction(action) {
+            this.controller.clearAction(action);
+            this._saveBindings();
+        },
+
+        // Actions the editor should list, including ones the user emptied.
+        getActions() {
+            return this.controller.getActions();
+        },
+
+        isActionUnbound(action) {
+            return this.controller.isActionUnbound(action);
         },
 
         // Restore the default layout and clear the saved one.
