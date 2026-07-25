@@ -21,7 +21,7 @@ import {
     resolveMimeType
 } from '../FileTypeSupport.js';
 
-const INLINE_IMAGE_PREVIEW_MAX_BYTES = 64 * 1024 * 1024;
+const INLINE_IMAGE_PREVIEW_MAX_BYTES = 128 * 1024 * 1024;
 export const WORLD_IMAGE_PREVIEW_MAX_DIMENSION = 2048;
 export const WORLD_ANIMATED_IMAGE_PREVIEW_MAX_DIMENSION = 1024;
 // File image planes must populate depth before ordinary transparent effects.

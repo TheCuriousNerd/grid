@@ -66,8 +66,8 @@ export const DEFAULT_FILE_DATA_POLICY = Object.freeze({
     cleanupAfterDays: 30,
     // Source-byte ceiling for automatic in-world 3D model parsing. Model
     // parsers can expand files several-fold in renderer and GPU memory, so
-    // keep the default conservative while allowing a local user override.
-    modelPreviewMaxBytes: 16 * MIB,
+    // the default stays well under the 5 GiB a user may configure.
+    modelPreviewMaxBytes: 50 * MIB,
     // Geometry budget for the same automatic previews. A small source file can
     // still decompress into tens of millions of vertices, so bytes alone do
     // not bound what a preview costs to draw.
@@ -75,7 +75,7 @@ export const DEFAULT_FILE_DATA_POLICY = Object.freeze({
     // Source-byte ceiling for in-world image/texture previews, plus the pixel
     // ceilings the decoded image is resampled to before upload. Animated
     // formats re-upload their texture every frame, so they get a lower one.
-    imagePreviewMaxBytes: 64 * MIB,
+    imagePreviewMaxBytes: 128 * MIB,
     imagePreviewMaxDimension: 2048,
     animatedImagePreviewMaxDimension: 1024,
     // Referencing avoids a second managed copy, but the original path must

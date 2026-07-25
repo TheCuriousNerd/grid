@@ -2429,9 +2429,9 @@ test('Previews settings edit every preview budget and save them in one policy wr
     const { document, grid } = createHarness(t);
     grid.ctx = { setTimeout: () => 0 };
     let policy = {
-        modelPreviewMaxBytes: 16 * 1024 * 1024,
+        modelPreviewMaxBytes: 50 * 1024 * 1024,
         modelPreviewMaxVertices: 2_000_000,
-        imagePreviewMaxBytes: 64 * 1024 * 1024,
+        imagePreviewMaxBytes: 128 * 1024 * 1024,
         imagePreviewMaxDimension: 2048,
         animatedImagePreviewMaxDimension: 1024
     };
@@ -2460,7 +2460,7 @@ test('Previews settings edit every preview budget and save them in one policy wr
     const [modelLimit, modelVertices, imageLimit, imageDimension, animatedDimension] = inputs;
     assert.equal(inputs.length, 5, 'models and images each carry their own budgets');
     assert.deepEqual(inputs.map((input) => input.value),
-        ['16', '2000000', '64', '2048', '1024'],
+        ['50', '2000000', '128', '2048', '1024'],
         'the saved policy is shown in MiB, vertices, and pixels');
     assert.equal(modelLimit.max, '5120', 'model previews go up to 5 GiB, still entered in MiB');
     assert.equal(imageLimit.max, '5120');
@@ -2499,7 +2499,7 @@ test('Previews settings edit every preview budget and save them in one policy wr
 
     buttons.find((button) => button.textContent === 'Restore defaults').dispatch('click');
     assert.deepEqual(inputs.map((input) => input.value),
-        ['16', '2000000', '64', '2048', '1024']);
+        ['50', '2000000', '128', '2048', '1024']);
     assert.equal(saved.length, 2, 'restoring defaults fills the fields without writing them');
 
     view._disposeFileDataView?.();

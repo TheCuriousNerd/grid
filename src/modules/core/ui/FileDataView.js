@@ -8,9 +8,9 @@ const MAX_PREVIEW_VERTICES = 64_000_000;
 const MIN_PREVIEW_DIMENSION = 64;
 const MAX_PREVIEW_DIMENSION = 16384;
 const PREVIEW_DEFAULTS = Object.freeze({
-    modelPreviewMaxBytes: 16 * MIB,
+    modelPreviewMaxBytes: 50 * MIB,
     modelPreviewMaxVertices: 2_000_000,
-    imagePreviewMaxBytes: 64 * MIB,
+    imagePreviewMaxBytes: 128 * MIB,
     imagePreviewMaxDimension: 2048,
     animatedImagePreviewMaxDimension: 1024
 });
@@ -302,12 +302,12 @@ function createPreviewSettingsPane(grid, notify) {
                 await api.setDownloadCachePolicy({
                     ...current,
                     modelPreviewMaxBytes: clamp(
-                        firstNumber(modelLimit.value, 16), 0, MAX_PREVIEW_MIB) * MIB,
+                        firstNumber(modelLimit.value, 50), 0, MAX_PREVIEW_MIB) * MIB,
                     modelPreviewMaxVertices: Math.round(clamp(
                         firstNumber(modelVertices.value, PREVIEW_DEFAULTS.modelPreviewMaxVertices),
                         0, MAX_PREVIEW_VERTICES)),
                     imagePreviewMaxBytes: clamp(
-                        firstNumber(imageLimit.value, 64), 0, MAX_PREVIEW_MIB) * MIB,
+                        firstNumber(imageLimit.value, 128), 0, MAX_PREVIEW_MIB) * MIB,
                     imagePreviewMaxDimension: Math.round(clamp(
                         firstNumber(imageDimension.value, PREVIEW_DEFAULTS.imagePreviewMaxDimension),
                         MIN_PREVIEW_DIMENSION, MAX_PREVIEW_DIMENSION)),
