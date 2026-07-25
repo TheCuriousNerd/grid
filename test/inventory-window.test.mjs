@@ -392,8 +392,15 @@ function createHarness(t, {
     const templateManager = prefabs ? {
         prefabs,
         list: () => [...prefabs],
-        instantiate: async (id) => { placed.push(id); return { id }; },
-        instantiateLinked: async (id) => { placed.push(`${id}:linked`); return { id }; },
+        placementBasePosition: () => ({ x: 10, y: 2, z: -5 }),
+        instantiate: async (id, position = null) => {
+            placed.push({ id, position });
+            return { id };
+        },
+        instantiateLinked: async (id, position = null) => {
+            placed.push({ id: `${id}:linked`, position });
+            return { id };
+        },
         remove: async (id) => { removedPrefabs.push(id); return true; },
         rename: async () => true,
         getSpawnDescriptor: () => null,
@@ -833,11 +840,48 @@ test('local file rows select like a list and drag as a group', async (t) => {
     });
     const payload = JSON.parse(transferred.get(LOCAL_FILE_MIME));
     assert.deepEqual(payload.files.map((file) => file.name), ['a.png', 'b.png', 'c.png']);
-    assert.equal(payload.file.name, 'a.png',
-        'the single-file field stays populated for readers that predate multi-drag');
+    // Single-file consumers — component asset slots, the Space Map save
+    // import, the Cyberdeck module drop — read only `file`, so it has to be
+    // the row the pointer picked up rather than the first of the group.
+    assert.equal(payload.file.name, 'b.png');
 
     rows[0].dispatch('click');
     assert.equal(harness.root._localState.selection.size, 1);
+});
+
+test('a local drag from within a selection names the dragged row, not the first', async (t) => {
+    const harness = createHarness(t, {
+        localFiles: [
+            makeLocalFile('1', 'a.png'),
+            makeLocalFile('2', 'gone.png', { available: false, referenced: true }),
+            makeLocalFile('3', 'c.png')
+        ]
+    });
+    await openLocalTab(harness);
+    harness.window._selectAllLocalRows(harness.root);
+
+    // Rows sort by name: a.png, c.png, gone.png.
+    const rows = harness.root._localList.querySelectorAll('.ginv-local-file');
+    const transferred = new Map();
+    rows[1].dispatch('dragstart', {
+        dataTransfer: {
+            setData: (type, value) => transferred.set(type, value),
+            getData: (type) => transferred.get(type) || ''
+        }
+    });
+    const payload = JSON.parse(transferred.get(LOCAL_FILE_MIME));
+    assert.equal(payload.file.name, 'c.png', 'not a.png, which heads the group');
+    assert.deepEqual(payload.files.map((file) => file.name), ['a.png', 'c.png'],
+        'the group drops the row whose original is missing');
+
+    // An unavailable row cannot start a drag at all.
+    const blocked = rows[2].dispatch('dragstart', {
+        dataTransfer: {
+            setData: () => assert.fail('an unavailable row must not write a drag payload'),
+            getData: () => ''
+        }
+    });
+    assert.equal(blocked.defaultPrevented, true);
 });
 
 test('dropping a multi-file local drag into the world places every file', async (t) => {
@@ -955,12 +999,44 @@ test('prefab cards select as a group and expose batch place and delete', async (
     cards[1].dispatch('contextmenu', { clientX: 1, clientY: 2, target: cards[1] });
     const entries = harness.contextMenus.at(-1).entries;
     assert.equal(entries[0].header, '3 Prefabs');
+
+    // Each Prefab gets its own position: instantiate() re-derives the same
+    // camera-forward point on every positionless call, so a bare loop would
+    // land the whole group in one pile.
     await entries.find((entry) => entry.label === 'Place 3 in Space').action();
-    assert.deepEqual(harness.placed, ['p1', 'p2', 'p3']);
+    assert.deepEqual(harness.placed.map((entry) => entry.id), ['p1', 'p2', 'p3']);
+    assert.deepEqual(harness.placed.map((entry) => entry.position), [
+        { x: 10, y: 2, z: -5 },
+        { x: 11.2, y: 2, z: -5 },
+        { x: 12.4, y: 2, z: -5 }
+    ]);
+    assert.equal(harness.notifications.at(-1), 'Placed 3 of 3 Prefabs',
+        'a batch reports once instead of one toast per Prefab');
 
     harness.placed.length = 0;
     await entries.find((entry) => entry.label === 'Place 3 Linked').action();
-    assert.deepEqual(harness.placed, ['p1:linked', 'p2:linked', 'p3:linked']);
+    assert.deepEqual(
+        harness.placed.map((entry) => entry.id),
+        ['p1:linked', 'p2:linked', 'p3:linked']
+    );
+    assert.notDeepEqual(harness.placed[0].position, harness.placed[1].position);
+    assert.equal(harness.notifications.at(-1), 'Placed 3 of 3 linked Prefabs');
+});
+
+test('a batch Prefab placement keeps stacking behaviour if no base point is available', async (t) => {
+    const harness = createHarness(t, {
+        prefabs: [makePrefab('p1', 'Bench'), makePrefab('p2', 'Lamp')]
+    });
+    delete harness.templateManager.placementBasePosition;
+    harness.window._setTab(harness.root, 'templates');
+    harness.window.templatePane.selectAll(harness.root._templatePane);
+
+    const cards = prefabCards(harness.root);
+    cards[0].dispatch('contextmenu', { clientX: 1, clientY: 2, target: cards[0] });
+    await harness.contextMenus.at(-1).entries
+        .find((entry) => entry.label === 'Place 2 in Space').action();
+    assert.deepEqual(harness.placed.map((entry) => entry.position), [null, null],
+        'a manager that cannot report a base point falls back to its own placement');
 });
 
 test('a prefab batch delete removes every selected definition', async (t) => {

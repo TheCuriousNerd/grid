@@ -1216,18 +1216,21 @@ export class InventoryWindow {
             if (root && !state?.selection?.has(String(file.hash))) {
                 this._applyLocalSelection(root, [file.hash]);
             }
-            const dragged = root ? this._selectedLocalFiles(root) : [];
-            const files = (dragged.length ? dragged : [file])
+            const group = root ? this._selectedLocalFiles(root) : [];
+            const files = (group.length ? group : [file])
                 .filter((candidate) => candidate.available !== false)
                 .map((candidate) => localFileDragPayload(candidate));
             if (!files.length) {
                 event.preventDefault();
                 return;
             }
-            // `file` stays the first entry so a reader that only knows about
-            // single-file drags keeps working.
+            // `file` must be the row the pointer actually picked up, not just
+            // the first of the group: single-file targets — component asset
+            // slots, the Space Map world-save import, the Cyberdeck module
+            // drop — read only this field, and would otherwise silently
+            // consume a different member of the selection.
             event.dataTransfer.setData(LOCAL_FILE_MIME, JSON.stringify({
-                file: files[0],
+                file: localFileDragPayload(file),
                 files
             }));
             event.dataTransfer.effectAllowed = 'copy';
@@ -1709,10 +1712,15 @@ export class InventoryWindow {
         const position = this.manager.dropPosition(e.clientX, e.clientY);
         const spawned = await this.manager.placeLocalFilesInWorld(files, position);
         if (!spawned.length) return;
+        // Name the file only when one was dragged. Naming files[0] after a
+        // partial group placement would credit a row that may not be the one
+        // that actually landed.
         this.grid.modules.get('core.ui')?.api?.showNotification?.(
-            spawned.length === 1
+            files.length === 1
                 ? `Placed a copy of ${files[0].name || 'local file'} in the world`
-                : `Placed copies of ${spawned.length} local files in the world`,
+                : `Placed copies of ${spawned.length === files.length
+                    ? spawned.length
+                    : `${spawned.length} of ${files.length}`} local files in the world`,
             2500);
     }
 

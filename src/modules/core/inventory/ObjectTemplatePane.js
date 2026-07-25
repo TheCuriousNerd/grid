@@ -2,6 +2,7 @@ import {
     ListMarquee,
     resolveListClickSelection
 } from '../ui/ListSelection.js';
+import { batchPlacementPosition } from './SpawnDefaults.js';
 
 function templateIcon(type) {
     return {
@@ -203,8 +204,24 @@ export class ObjectTemplatePane {
     // handling, so one failure never aborts the rest of the group.
     _showBatchMenu(event, pane, selected) {
         const ui = () => this.grid.modules.get('core.ui')?.api;
-        const placeAll = async (options) => {
-            for (const template of selected) await this._place(template, options);
+        // One base point for the whole group. instantiate() re-derives the same
+        // camera-forward point on every positionless call, so without this the
+        // group would land in a single pile. Prefabs that author a spawn
+        // position override still win on the axes they set.
+        const placeAll = async ({ linked = false } = {}) => {
+            const base = this.manager.placementBasePosition?.() ?? null;
+            let placed = 0;
+            for (const [index, template] of selected.entries()) {
+                const ok = await this._place(template, {
+                    linked,
+                    position: base ? batchPlacementPosition(base, index) : null,
+                    notify: false
+                });
+                if (ok) placed++;
+            }
+            ui()?.showNotification?.(
+                `Placed ${placed} of ${selected.length}${linked ? ' linked' : ''} Prefabs`,
+                3000);
         };
         ui()?.showContextMenu?.(event.clientX, event.clientY, [
             { header: `${selected.length} Prefabs` },
@@ -423,25 +440,35 @@ export class ObjectTemplatePane {
         return card;
     }
 
-    async _place(template, { linked = false } = {}) {
+    // `position` is null for an ordinary single placement, which lets the
+    // manager pick its own camera-forward point. A batch passes one explicit
+    // position per Prefab; `notify: false` lets the batch report once instead
+    // of stacking a toast per item.
+    async _place(template, { linked = false, position = null, notify = true } = {}) {
         const placementKey = `${template.id}:${linked ? 'linked' : 'detached'}`;
-        if (this.placements.has(placementKey)) return;
+        if (this.placements.has(placementKey)) return false;
         this.placements.add(placementKey);
+        const announce = (message, duration) => {
+            if (notify) {
+                this.grid.modules.get('core.ui')?.api?.showNotification?.(message, duration);
+            }
+        };
         try {
             const entity = linked && this.manager.instantiateLinked
-                ? await this.manager.instantiateLinked(template.id)
+                ? await this.manager.instantiateLinked(template.id, position)
                 : linked
-                    ? await this.manager.instantiate(template.id, null, { linked: true })
-                    : await this.manager.instantiate(template.id);
-            this.grid.modules.get('core.ui')?.api?.showNotification?.(
+                    ? await this.manager.instantiate(template.id, position, { linked: true })
+                    : await this.manager.instantiate(template.id, position);
+            announce(
                 entity
                     ? `Placed ${linked ? 'linked ' : ''}${template.name}`
                     : `Could not place ${template.name}`,
                 2500
             );
+            return !!entity;
         } catch (error) {
-            this.grid.modules.get('core.ui')?.api?.showNotification?.(
-                error?.message || 'Could not place Prefab', 3500);
+            announce(error?.message || 'Could not place Prefab', 3500);
+            return false;
         } finally {
             this.placements.delete(placementKey);
         }

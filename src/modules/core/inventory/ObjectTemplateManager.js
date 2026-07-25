@@ -2218,6 +2218,14 @@ export class ObjectTemplateManager {
         const position = scene.camera.position.clone().addScaledVector(direction, 3);
         return { x: position.x, y: Math.max(position.y, 0.5), z: position.z };
     }
+
+    // The point a positionless instantiate() would pick. A caller placing
+    // several Prefabs at once needs it up front: instantiate() re-derives the
+    // same camera-forward point every call, so a loop would stack the whole
+    // group on one spot.
+    placementBasePosition() {
+        return this._positionInFront();
+    }
 }
 
 // Additive class alias for new callers. The historical export remains usable
