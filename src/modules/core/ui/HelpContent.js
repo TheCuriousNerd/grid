@@ -817,11 +817,12 @@ const BUILT_IN_HELP_PAGES = [
         id: 'keybindings',
         icon: '⚙️',
         title: 'Custom Keybindings',
-        blurb: 'Rebinding any key, adding alternates, and resetting to defaults.',
-        keywords: ['rebind', 'keybind', 'remap', 'shortcut', 'customize', 'change key', 'reset', 'defaults'],
+        blurb: 'Rebinding any key, adding alternates, clearing keys, and resetting to defaults.',
+        keywords: ['rebind', 'keybind', 'remap', 'shortcut', 'customize', 'change key', 'clear', 'unbind',
+            'remove', 'reset', 'defaults'],
         html: `
             <p>Every shortcut in Grid — including the <kbd>H</kbd> key that opens this window — can be
-            changed.</p>
+            changed, and any action you do not want a key for can be left unbound.</p>
             <h3>How to rebind</h3>
             <ol>
                 <li>Press <kbd>ESC</kbd> to open the main menu and go to the <strong>Keybinds</strong> tab.</li>
@@ -829,14 +830,22 @@ const BUILT_IN_HELP_PAGES = [
                 <li>Press the new key. Press <kbd>ESC</kbd> instead to cancel, or <kbd>Backspace</kbd> to
                     clear the slot.</li>
             </ol>
+            <h3>How to clear a key</h3>
+            <p>Press the small <strong>✕</strong> on a key slot. That key is removed and nothing replaces
+            it — the action keeps any other key it has, and an action you clear completely stays listed as
+            <em>unbound</em> so you can give it a key again later.</p>
             <h3>Good to know</h3>
             <ul>
                 <li>Each action has <strong>two slots</strong>, so you can bind a primary key and an
                     alternate.</li>
                 <li>If the key you press is already used by another action, it is moved to the new action
                     and you are told what it was unbound from.</li>
-                <li>Your layout is <strong>saved automatically</strong> and restored next time you start Grid.</li>
-                <li><strong>Reset to Defaults</strong> in the Keybinds tab restores the original layout.</li>
+                <li>Your layout is <strong>saved automatically</strong> and restored next time you start
+                    Grid, including the actions you left unbound.</li>
+                <li>The action that opens this menu always keeps at least one key — it is the only way back
+                    into the Keybinds tab.</li>
+                <li><strong>Reset to Defaults</strong> in the Keybinds tab restores the original layout and
+                    brings back every cleared key.</li>
             </ul>
             <p class="help-note">This help window is the action called <em>toggleHelp</em> in the Keybinds list.</p>
         `
