@@ -1,16 +1,24 @@
-// External browser windows for the ext.web-browser module.
+// External browser windows for core.browser.
 //
 // Each browser is a real desktop BrowserWindow: a small "shell" page (served
 // from the same trusted HTTP origin as the Grid renderer) draws the toolbar,
-// and the web content itself lives in a separate BrowserView beneath it. The
-// content view runs fully sandboxed with no preload and its own persistent
+// and the web content itself lives in a separate WebContentsView beneath it.
+// The content view runs fully sandboxed with no preload and its own persistent
 // session partition, so browsed pages never share cookies, storage, or any
 // bridge surface with the Grid renderer.
+//
+// WebContentsView, not BrowserView: the latter has been deprecated since
+// Electron 30. The shapes are close but not identical — the child is attached
+// with `win.contentView.addChildView(view)` rather than `win.setBrowserView`,
+// it is torn down with `removeChildView` + `webContents.close()`, and it
+// defaults to an OPAQUE background where BrowserView was transparent, so the
+// explicit transparent background below is load-bearing rather than cosmetic.
 
-import { BrowserView, BrowserWindow, ipcMain } from 'electron';
+import { BrowserWindow, WebContentsView, ipcMain } from 'electron';
 import path from 'path';
 import { fileURLToPath } from 'url';
 
+import { copyGuestText, showGuestContextMenu } from './browser-menu.js';
 import { isMaterialPopupDisposition, takePopupToken } from './browser-popup-policy.js';
 import { sanitizeBrowserUrl, sanitizeGuestUrl } from './browser-urls.js';
 
@@ -57,6 +65,46 @@ function popupsForOrigin(originId) {
     return count;
 }
 
+// The single path from a pop-out to another pop-out, shared by
+// window.open/target=_blank and the context menu's "open link" items, so the
+// per-origin cap, the token bucket and the URL policy cannot be routed around by
+// whichever caller someone adds next. Threading originId is what keeps
+// closeExternalBrowser able to close the whole popup tree.
+function openPopupWindow(shell, rawUrl) {
+    const refuse = () => {
+        shell.blockedPopups++;
+        sendState(shell);
+        return false;
+    };
+    const url = sanitizeGuestUrl(rawUrl);
+    if (!url) return refuse();
+    if (popupsForOrigin(shell.originId) >= MAX_WINDOWS_PER_ORIGIN) return refuse();
+    if (!takePopupToken(shell)) return refuse();
+    try {
+        if (shell.opener.isDestroyed()) return refuse();
+        openExternalBrowser(url, shell.opener, shell.originId);
+    } catch {
+        return refuse(); // rejected URL or window cap
+    }
+    return true;
+}
+
+// Hand this window's page back to the Grid window that opened it, which turns it
+// into a panel that can be placed in the world. Shared by the toolbar's `pop-in`
+// command and the context menu item. Only the address travels — the two
+// partitions are never unified, so a signed-in page arrives signed out.
+function popInShell(shell) {
+    const contents = shell.view?.webContents;
+    const target = sanitizeGuestUrl(contents?.getURL() || shell.pendingUrl || '');
+    const opener = shell.opener;
+    if (!target || !opener || opener.isDestroyed()) return false;
+    opener.webContents.send('grid:browser-pop-in', { url: target });
+    opener.focus();
+    // Close this whole popup tree; the panel is the page's home now.
+    closeExternalBrowser(shell.id, opener);
+    return true;
+}
+
 function shellState(shell) {
     const contents = shell.view?.webContents;
     if (!contents || contents.isDestroyed()) {
@@ -69,8 +117,12 @@ function shellState(shell) {
         url: contents.getURL() || shell.pendingUrl || '',
         title: contents.getTitle() || '',
         loading: contents.isLoading(),
-        canGoBack: contents.canGoBack(),
-        canGoForward: contents.canGoForward(),
+        // navigationHistory.*, not the top-level canGoBack/goBack pair, which
+        // has been deprecated since Electron 32. Unlike a panel, a pop-out's
+        // view is never re-parented, so the guest's own history is authoritative
+        // here — the panel deliberately keeps its own (see browser-panels.js).
+        canGoBack: contents.navigationHistory.canGoBack(),
+        canGoForward: contents.navigationHistory.canGoForward(),
         error: shell.lastError,
         // Surfaced rather than swallowed: a page whose popups were refused
         // should be able to say so instead of appearing simply broken.
@@ -131,7 +183,7 @@ export function openExternalBrowser(rawUrl, opener, originId = null) {
         }
     });
 
-    const view = new BrowserView({
+    const view = new WebContentsView({
         webPreferences: {
             nodeIntegration: false,
             contextIsolation: true,
@@ -141,6 +193,9 @@ export function openExternalBrowser(rawUrl, opener, originId = null) {
             plugins: true
         }
     });
+    // WebContentsView paints opaque white by default, which flashes over the
+    // toolbar strip during layout. BrowserView did not.
+    view.setBackgroundColor('#00000000');
 
     const shell = {
         id: nextShellId++,
@@ -179,9 +234,9 @@ export function openExternalBrowser(rawUrl, opener, originId = null) {
     // redirects, so a public URL that 302s to http://localhost:312 would
     // otherwise commit unchecked.
     // All three take a `details` event object carrying `.url`; the positional
-    // url argument is deprecated in Electron 28, and 'will-frame-navigate'
-    // never had one. Subframes are checked too — an iframe pointed at Grid's
-    // backend is exactly the case worth refusing.
+    // url argument is long deprecated, and 'will-frame-navigate' never had one.
+    // Subframes are checked too — an iframe pointed at Grid's backend is
+    // exactly the case worth refusing.
     for (const event of ['will-navigate', 'will-redirect', 'will-frame-navigate']) {
         view.webContents.on(event, (details) => {
             if (!sanitizeGuestUrl(details?.url)) details.preventDefault();
@@ -191,21 +246,59 @@ export function openExternalBrowser(rawUrl, opener, originId = null) {
     // window for the same opener, subject to a per-origin cap and a token
     // bucket so a `for(;;) window.open()` cannot carpet the desktop.
     view.webContents.setWindowOpenHandler(({ url: targetUrl, disposition }) => {
-        const refuse = () => {
+        if (!isMaterialPopupDisposition(disposition)) {
             shell.blockedPopups++;
             sendState(shell);
             return { action: 'deny' };
-        };
-        if (!isMaterialPopupDisposition(disposition)) return refuse();
-        if (!sanitizeGuestUrl(targetUrl)) return refuse();
-        if (popupsForOrigin(shell.originId) >= MAX_WINDOWS_PER_ORIGIN) return refuse();
-        if (!takePopupToken(shell)) return refuse();
-        try {
-            if (!opener.isDestroyed()) openExternalBrowser(targetUrl, opener, shell.originId);
-        } catch {
-            return refuse(); // rejected URL or window cap
         }
+        openPopupWindow(shell, targetUrl);
         return { action: 'deny' };
+    });
+
+    // Electron provides no default context menu for a webContents, so a
+    // right-click in the pop-out did nothing either. Same menu as the panel, so
+    // the two surfaces stay consistent.
+    view.webContents.on('context-menu', (_event, params) => {
+        const contents = shell.view?.webContents;
+        if (!shell.win || shell.win.isDestroyed() || !contents || contents.isDestroyed()) return;
+        const alive = () => !shell.win.isDestroyed()
+            && !!shell.view?.webContents && !shell.view.webContents.isDestroyed();
+        const withState = (run) => () => {
+            if (!alive()) return;
+            run();
+            sendState(shell);
+        };
+        const history = () => shell.view.webContents.navigationHistory;
+        showGuestContextMenu({
+            params,
+            window: shell.win,
+            surface: {
+                kind: 'window',
+                // Unlike a panel, a pop-out's view is never re-parented, so the
+                // guest's own history is authoritative here.
+                canGoBack: history().canGoBack(),
+                canGoForward: history().canGoForward(),
+                canPopIn: true,
+                allowDownloads: true
+            },
+            actions: {
+                back: withState(() => { if (history().canGoBack()) history().goBack(); }),
+                forward: withState(() => { if (history().canGoForward()) history().goForward(); }),
+                reload: withState(() => { shell.lastError = null; shell.view.webContents.reload(); }),
+                undo: withState(() => shell.view.webContents.undo()),
+                redo: withState(() => shell.view.webContents.redo()),
+                cut: withState(() => shell.view.webContents.cut()),
+                copy: withState(() => shell.view.webContents.copy()),
+                paste: withState(() => shell.view.webContents.paste()),
+                'select-all': withState(() => shell.view.webContents.selectAll()),
+                'open-link': (item) => { if (alive()) openPopupWindow(shell, item.url); },
+                'open-image': (item) => { if (alive()) openPopupWindow(shell, item.url); },
+                'copy-link': (item) => copyGuestText(item.url),
+                'copy-image-address': (item) => copyGuestText(item.url),
+                'save-image': (item) => { if (alive()) shell.view.webContents.downloadURL(item.url); },
+                'pop-in': () => { if (alive()) popInShell(shell); }
+            }
+        });
     });
 
     for (const event of ['did-navigate', 'did-navigate-in-page', 'page-title-updated',
@@ -230,7 +323,7 @@ export function openExternalBrowser(rawUrl, opener, originId = null) {
         layoutShell(shell);
     });
 
-    win.setBrowserView(view);
+    win.contentView.addChildView(view);
     for (const event of ['resize', 'maximize', 'unmaximize', 'enter-full-screen', 'leave-full-screen']) {
         win.on(event, () => layoutShell(shell));
     }
@@ -240,7 +333,9 @@ export function openExternalBrowser(rawUrl, opener, originId = null) {
         shells.delete(shell.id);
         shellsByWebContentsId.delete(shellContentsId);
         shellsByOpener.get(opener)?.delete(shell);
-        try { shell.view.webContents.destroy?.(); } catch { /* already gone */ }
+        // A child view is not destroyed with its window; close its contents
+        // explicitly or the browsed page keeps running after the window goes.
+        try { shell.view.webContents.close(); } catch { /* already gone */ }
     });
 
     win.loadURL(resolveShellUrl()).catch((error) => {
@@ -321,10 +416,10 @@ export function setupExternalBrowserWindows({
                 break;
             }
             case 'back':
-                if (contents.canGoBack()) contents.goBack();
+                if (contents.navigationHistory.canGoBack()) contents.navigationHistory.goBack();
                 break;
             case 'forward':
-                if (contents.canGoForward()) contents.goForward();
+                if (contents.navigationHistory.canGoForward()) contents.navigationHistory.goForward();
                 break;
             case 'reload':
                 shell.lastError = null;
@@ -333,20 +428,9 @@ export function setupExternalBrowserWindows({
             case 'stop':
                 contents.stop();
                 break;
-            case 'pop-in': {
-                // Hand the page back to the Grid window that opened this one,
-                // which turns it into a panel that can be placed in the world.
-                // The URL is all that travels — the two partitions are never
-                // unified, so a signed-in page arrives signed out.
-                const target = sanitizeGuestUrl(contents.getURL() || shell.pendingUrl || '');
-                const opener = shell.opener;
-                if (!target || !opener || opener.isDestroyed()) break;
-                opener.webContents.send('grid:browser-pop-in', { url: target });
-                opener.focus();
-                // Close this whole popup tree; the panel is the page's home now.
-                closeExternalBrowser(shell.id, opener);
-                return shellState(shell);
-            }
+            case 'pop-in':
+                if (popInShell(shell)) return shellState(shell);
+                break;
             default:
                 break;
         }

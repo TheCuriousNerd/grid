@@ -4,7 +4,6 @@ import { createHash } from 'node:crypto';
 import syncFs from 'node:fs';
 import http from 'node:http';
 import fs from 'node:fs/promises';
-import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -14,8 +13,6 @@ import { WebSocket } from 'ws';
 import { P2PManager } from '../server/p2p.js';
 import { startServer } from '../server/server.js';
 
-const require = createRequire(import.meta.url);
-const { createDroppedFileReferenceQueue } = require('../electron/file-reference-queue.cjs');
 
 const sha256 = (value) => createHash('sha256').update(value).digest('hex');
 process.env.GRID_DISABLE_P2P = 'true';
@@ -216,77 +213,6 @@ async function closeStartedServer(started) {
     await new Promise((resolve) => started.server.close(resolve));
 }
 
-test('Electron 28 reference grants ignore caller paths, retry safely, and expire', () => {
-    let now = 1000;
-    const queue = createDroppedFileReferenceQueue({ now: () => now, ttlMs: 100, maxEntries: 4 });
-    const trustedFile = {
-        name: 'granted.iso',
-        size: 123,
-        lastModified: 456,
-        type: 'application/octet-stream'
-    };
-    assert.equal(queue.has({ path: '/etc/passwd' }), false);
-    assert.equal(queue.acquire({ path: '/etc/passwd' }), null);
-    assert.equal(queue.grant(trustedFile, '/user-selected/granted.iso'), true);
-
-    // Even a plain object that copies the public metadata cannot substitute
-    // its own path; resolving the grant yields only the path captured by the
-    // preload's trusted drop listener.
-    const forgedCaller = { ...trustedFile, path: '/etc/passwd' };
-    assert.equal(queue.has(forgedCaller), true);
-    const trustedGrant = queue.acquire(forgedCaller);
-    assert.match(trustedGrant.grantId, /^[0-9a-f-]{36}$/i);
-    assert.deepEqual({ ...trustedGrant, grantId: undefined }, {
-        grantId: undefined,
-        sourcePath: '/user-selected/granted.iso',
-        expectedSize: 123,
-        expectedLastModified: 456
-    });
-    // An aborted hashing job (including a core.files reload) can obtain a new
-    // one-time backend token from the same still-bounded user grant.
-    assert.deepEqual(queue.acquire(forgedCaller, null, trustedGrant.grantId), trustedGrant);
-    assert.equal(queue.release(forgedCaller, null, trustedGrant.grantId), true);
-    assert.equal(queue.acquire(forgedCaller, null, trustedGrant.grantId), null);
-
-    queue.grant(trustedFile, '/user-selected/granted.iso');
-    now += 101;
-    assert.equal(queue.has(trustedFile), false);
-
-    const bounded = createDroppedFileReferenceQueue({ maxEntries: 2 });
-    const twin = { ...trustedFile, name: 'same.bin' };
-    const firstCapture = bounded.beginCapture(twin, '/same.bin');
-    const secondCapture = bounded.beginCapture(twin, '/same.bin');
-    assert.match(firstCapture, /^[0-9a-f-]{36}$/i);
-    assert.match(secondCapture, /^[0-9a-f-]{36}$/i);
-    assert.equal(bounded.grant(twin, '/volume-a/same.bin', '/same.bin', firstCapture), true);
-    assert.equal(bounded.grant(twin, '/volume-b/same.bin', '/same.bin', secondCapture), true);
-    assert.equal(bounded.claim(twin, '/same.bin'), firstCapture);
-    assert.equal(bounded.claim(twin, '/same.bin'), secondCapture);
-    const firstTwin = bounded.acquire(twin, '/first/same.bin');
-    assert.equal(firstTwin, null);
-    const orderedFirst = bounded.acquire(twin, '/same.bin', firstCapture);
-    const orderedSecond = bounded.acquire(twin, '/same.bin', secondCapture);
-    assert.notEqual(orderedFirst.grantId, orderedSecond.grantId);
-    assert.equal(orderedFirst.sourcePath, '/volume-a/same.bin');
-    assert.equal(orderedSecond.sourcePath, '/volume-b/same.bin');
-    assert.equal(bounded.grant(twin, '/volume-c/same.bin', '/third.bin'), false);
-    assert.equal(bounded.release(twin, '/same.bin', orderedFirst.grantId), true);
-    assert.equal(bounded.grant(twin, '/volume-c/same.bin', '/third.bin'), true);
-
-    const waiting = createDroppedFileReferenceQueue({ maxEntries: 1 });
-    const occupyingId = waiting.beginCapture(twin, '/same.bin');
-    const cancelledId = waiting.beginCapture(twin, '/cancelled.bin');
-    assert.equal(cancelledId, null);
-    assert.equal(waiting.grant(twin, '/volume-a/same.bin', '/same.bin', occupyingId), true);
-    assert.equal(waiting.cancel(twin, '/same.bin', occupyingId), true);
-    assert.equal(waiting.isCapturePending(occupyingId), false);
-    // Cancellation removes the bounded capture. Its opaque id cannot be
-    // resurrected, while a new trusted capture can use the freed capacity.
-    assert.equal(waiting.grant(twin, '/volume-a/same.bin', '/same.bin', occupyingId), false);
-    const replacementId = waiting.beginCapture(twin, '/cancelled.bin');
-    assert.match(replacementId, /^[0-9a-f-]{36}$/i);
-});
-
 test('the sandboxed Electron preload is self-contained', async () => {
     const preload = await fs.readFile(
         path.join(process.cwd(), 'electron', 'preload.cjs'), 'utf8');
@@ -303,23 +229,33 @@ test('the sandboxed Electron preload is self-contained', async () => {
     assert.match(main, /cancelMissingFileSearch/);
 });
 
-test('the production preload grants only direct drops in item order and exposes cancellation', async () => {
+test('the production preload derives file authority only from the File brand check', async () => {
+    // Electron 32 removed the nonstandard `File.path`, and `webUtils
+    // .getPathForFile` replaced it. That is a stronger primitive than the
+    // TTL'd capture queue it retired: authority is bound to an object only the
+    // browser can mint, re-derived on every call, so there is nothing to
+    // capture at drop time, nothing to lease, and nothing to expire. Measured
+    // on Electron 43: a genuine File resolves to its real path, a forged plain
+    // object carrying its own `path` THROWS the brand check, and a synthetic
+    // `new File([...])` with no disk backing resolves to an empty string.
     const preload = await fs.readFile(
         path.join(process.cwd(), 'electron', 'preload.cjs'), 'utf8');
     const listeners = new Map();
     let exposed = null;
-    let uuid = 0;
     const calls = [];
+    // Stand in for webUtils: only the object minted here is a genuine File.
+    const realFile = { name: 'payload.bin', size: 4096, lastModified: 456 };
+    const paths = new WeakMap([[realFile, '/user/selected/payload.bin']]);
     const context = {
         require(specifier) {
             assert.equal(specifier, 'electron');
             return {
                 contextBridge: {
-                    exposeInMainWorld(_name, value) {
-                        exposed = value;
-                    }
+                    exposeInMainWorld(_name, value) { exposed = value; }
                 },
                 ipcRenderer: {
+                    on() {},
+                    removeListener() {},
                     async invoke(channel, payload) {
                         calls.push({ channel, payload });
                         if (channel === 'grid:start-missing-file-search') {
@@ -328,116 +264,80 @@ test('the production preload grants only direct drops in item order and exposes 
                         return { token: `token-${calls.length}` };
                     }
                 },
-                webUtils: null
+                webUtils: {
+                    getPathForFile(file) {
+                        if (paths.has(file)) return paths.get(file);
+                        if (file && file.__synthetic) return '';
+                        throw new Error(
+                            'getPathForFile expected to receive a File object but one was not provided');
+                    }
+                }
             };
         },
         window: {
-            addEventListener(type, listener) {
-                listeners.set(type, listener);
-            }
+            addEventListener(type, listener) { listeners.set(type, listener); }
         },
-        crypto: { randomUUID: () => `00000000-0000-4000-8000-${String(++uuid).padStart(12, '0')}` },
-        Date,
+        document: { addEventListener() {} },
+        WeakMap,
+        Map,
+        Set,
         Object,
         Array,
         JSON,
         Number,
         String,
         Promise,
+        Error,
         setTimeout,
         clearTimeout
     };
-    vm.runInNewContext(`${preload}\n;globalThis.__queueFactory = createDroppedFileReferenceQueue;`,
-        context, { filename: 'electron/preload.cjs' });
+    vm.runInNewContext(preload, context, { filename: 'electron/preload.cjs' });
 
-    assert.deepEqual([...listeners.keys()], ['drop']);
-    assert.equal(typeof exposed.cancelFileReference, 'function');
+    // The drop-time capture listener is gone with the queue it fed. Nothing in
+    // the preload should be listening on window any more.
+    assert.deepEqual([...listeners.keys()], []);
+
+    // A genuine File resolves; the absolute path never crosses back to the
+    // renderer, only the opaque token the main process mints for it.
+    assert.equal(exposed.canReferenceFile(realFile), true);
+    const prepared = await exposed.prepareFileReference(realFile);
+    assert.equal(calls[0].channel, 'grid:prepare-file-reference');
+    assert.equal(calls[0].payload.sourcePath, '/user/selected/payload.bin');
+    assert.equal(calls[0].payload.expectedSize, 4096);
+    assert.equal(calls[0].payload.expectedLastModified, 456);
+    assert.equal(prepared.token, 'token-1');
+    // No lease survives the call: authority is re-derived from the File.
+    assert.equal(prepared.referenceGrantId, null);
+
+    // A caller-supplied path is not authority. A plain object copying the
+    // public metadata — including its own `path` — fails the brand check.
+    const forged = { name: 'payload.bin', size: 4096, lastModified: 456, path: '/etc/passwd' };
+    assert.equal(exposed.canReferenceFile(forged), false);
+    await assert.rejects(() => exposed.prepareFileReference(forged),
+        /does not have a user-granted disk reference/);
+    // A File with no disk backing resolves to '' and is refused the same way.
+    assert.equal(exposed.canReferenceFile({ __synthetic: true, name: 'x', size: 1 }), false);
+    // Nothing above reached the main process.
+    assert.equal(calls.length, 1);
+
+    // Release/cancel are retained shape only; they hold no bounded resource.
+    assert.equal(exposed.releaseFileReference(realFile), true);
+    assert.equal(exposed.cancelFileReference(forged), true);
     assert.equal('releaseFileReferenceTree' in exposed, false);
 
-    const fileMetadata = {
-        name: 'same.bin',
-        size: 123,
-        lastModified: 456,
-        type: 'application/octet-stream'
-    };
-    const droppedA = { ...fileMetadata, path: '/volume-a/same.bin' };
-    const droppedB = { ...fileMetadata, path: '/volume-b/same.bin' };
-    listeners.get('drop')({
-        isTrusted: true,
-        timeStamp: 100.5,
-        dataTransfer: {
-            items: [
-                {
-                    kind: 'file',
-                    webkitGetAsEntry: () => ({ isDirectory: false, fullPath: '/same.bin' }),
-                    getAsFile: () => droppedA
-                },
-                {
-                    kind: 'file',
-                    webkitGetAsEntry: () => ({ isDirectory: true, fullPath: '/folder' }),
-                    getAsFile: () => { throw new Error('directory must not be captured'); }
-                }
-            ]
-        }
-    });
-    listeners.get('drop')({
-        isTrusted: true,
-        timeStamp: 200.75,
-        dataTransfer: {
-            items: [{
-                kind: 'file',
-                webkitGetAsEntry: () => ({ isDirectory: false, fullPath: '/same.bin' }),
-                getAsFile: () => droppedB
-            }]
-        }
-    });
-
-    const caller = { ...fileMetadata };
-    // contextBridge copies arguments, so use cloned metadata and reverse the
-    // prepare order. The shared event timestamp/item index still selects the
-    // correct opaque capture without exposing either source path.
-    const second = await exposed.prepareFileReference(
-        { ...caller }, '/same.bin', null, '200.75:0');
-    const first = await exposed.prepareFileReference(
-        { ...caller }, '/same.bin', null, '100.5:0');
-    assert.equal(first.referenceGrantId,
-        '00000000-0000-4000-8000-000000000001');
-    assert.equal(second.referenceGrantId,
-        '00000000-0000-4000-8000-000000000002');
-    assert.equal(calls[0].payload.sourcePath, '/volume-b/same.bin');
-    assert.equal(calls[1].payload.sourcePath, '/volume-a/same.bin');
-
-    const recovery = await exposed.startMissingFileSearch([{
-        hash: 'a'.repeat(64),
-        size: 123,
-        sourcePath: '/renderer/must/not/cross',
-        rootPath: '/renderer/must/not/cross'
-    }, {
-        hash: 'b'.repeat(64),
-        size: null,
-        sourcePath: '/renderer/also/must/not/cross'
-    }]);
+    // Missing-file recovery still refuses to carry renderer-supplied paths.
+    const recovery = await exposed.startMissingFileSearch([
+        { hash: 'a'.repeat(64), size: 123, sourcePath: '/must/not/cross', rootPath: '/must/not/cross' },
+        { hash: 'b'.repeat(64), size: null, sourcePath: '/also/must/not/cross' }
+    ]);
     assert.equal(recovery.cancelled, false);
     assert.equal(recovery.jobId, 'recovery-job-1');
-    assert.equal(calls[2].channel, 'grid:start-missing-file-search');
-    assert.equal(JSON.stringify(calls[2].payload).includes('sourcePath'), false);
-    assert.equal(JSON.stringify(calls[2].payload).includes('rootPath'), false);
-    assert.equal(calls[2].payload.targets[0].hash, 'a'.repeat(64));
-    assert.equal(calls[2].payload.targets[0].size, 123);
-    assert.equal(calls[2].payload.targets[1].hash, 'b'.repeat(64));
-    assert.equal(calls[2].payload.targets[1].size, null);
-
-    // Exercise the inline production factory's pending-capture cancellation,
-    // not only the CommonJS test helper's copy of this security boundary.
-    const queue = context.__queueFactory({ maxEntries: 1 });
-    const occupied = queue.beginCapture(caller, '/occupied.bin');
-    const pending = queue.beginCapture(caller, '/pending.bin');
-    assert.equal(pending, null);
-    assert.equal(queue.grant(caller, '/occupied.bin', '/occupied.bin', occupied), true);
-    assert.equal(queue.cancel(caller, '/occupied.bin', occupied), true);
-    assert.equal(queue.grant(caller, '/occupied.bin', '/occupied.bin', occupied), false);
-    assert.match(queue.beginCapture(caller, '/replacement.bin'),
-        /^00000000-0000-4000-8000-\d{12}$/);
+    assert.equal(calls[1].channel, 'grid:start-missing-file-search');
+    assert.equal(JSON.stringify(calls[1].payload).includes('sourcePath'), false);
+    assert.equal(JSON.stringify(calls[1].payload).includes('rootPath'), false);
+    assert.equal(calls[1].payload.targets[0].hash, 'a'.repeat(64));
+    assert.equal(calls[1].payload.targets[0].size, 123);
+    assert.equal(calls[1].payload.targets[1].size, null);
 });
 
 test('streaming blob store supports ranges, resumable chunks, sparse TiB metadata, and safe cleanup', async (t) => {

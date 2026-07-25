@@ -4,7 +4,19 @@
 
 Grid is a local-first spatial computing environment. The renderer is a Three.js world in which users place and manipulate entities, files, media, models, and managed DOM windows. It runs in a browser or Electron and synchronizes local spaces over WebSocket and a LAN server mesh.
 
-The repository is native ES modules (`"type": "module"`). The main runtime stack is Node.js 18+, npm 9+, Three.js 0.160, Electron 28 (Chromium 120), Vite 5, Express 5, `ws`, and `pdfjs-dist` 6.
+The repository is native ES modules (`"type": "module"`). The main runtime stack is Node.js 22.13+, npm 9+, Three.js 0.160, Electron 43 (Chromium 150, bundled Node 24), Vite 5, Express 5, `ws`, and `pdfjs-dist` 6. The Node floor comes from `pdfjs-dist` 6's own `engines` (`>=22.13.0 || >=24`), not from Grid's own code.
+
+Electron 43 is deliberate rather than incidental: Electron supports only its three
+newest majors, and 43 is the newest. It is also the last major that publishes
+Windows 32-bit binaries — Electron 44 removes `ia32`, so `build:win` must lose its
+32-bit target before that bump. Electron 43 requires macOS 12 or later.
+
+Two properties of the browser panel are empirical findings about Electron rather
+than documented contracts, and both must be re-measured on every Electron bump
+(they were re-verified on 43): the `webPreferences.partition` rewrite inside
+`will-attach-webview` binding a guest to the rewritten session, and Electron's
+own webview implementation calling `attachShadow` in the main world — which is
+the only reason `src/core/guestIsolation.js` exists.
 
 ## Sources of Truth
 
@@ -50,10 +62,12 @@ npm run test:templates  # Compatibility alias for existing automation
 npm run test:modules    # Source module loading, reload rollback, hash pins
 npm run test:addons     # Self-contained server add-on discovery and routing
 npm run test:inventory  # Inventory, module chips, Cyberdeck surfaces
+npm run test:browser    # Browsed-content policy: guest URLs, sessions, panels, menus
+npm run test:code-ide   # Code IDE add-on
 npm run build           # Browser bundle in dist/, including PDF runtime assets
 npm run preview         # Preview dist/; run the backend separately for full features
 npm run build:mac       # macOS package in dist-electron/
-npm run build:win       # 32-bit Windows portable build in dist-electron/
+npm run build:win       # Windows portable builds (x64 + 32-bit) in dist-electron/
 npm run build:all       # macOS, then Windows
 ```
 
@@ -114,6 +128,7 @@ src/
     ├── physics/                    Spatial queries, fixed-step bodies, controllers
     ├── navigation/                 Nav data/queries, agents, perception, behavior trees
     ├── inventory/                  Per-user file/folder stash window, world drag in/out
+    ├── browser/                    Placeable web panels, desktop browser windows
     ├── voice/                      WebRTC voice, VAD, spatial audio
     └── console/                    In-world console and module commands
 
@@ -143,7 +158,18 @@ Core load order is defined explicitly in `Engine.js`: foundation (`storage`,
 `crypto`, `console`, `users`, `input`), rendering (`scene`, `audio`, `assets`,
 `ui`), collaboration (`network`, `chat`, `permissions`, `entities`, `spaces`,
 `presence`), creator/content systems (`files`, `components`, `physics`,
-`navigation`, `inventory`), voice, then installed external modules. Do not reorder it casually.
+`navigation`, `inventory`, `browser`), voice, then installed external modules.
+Do not reorder it casually. `browser` sits last in the creator/content group
+because it registers a window kind and a console command, and its placed-panel
+owner gate reads `core.users`.
+
+`core.browser` was `ext.web-browser`, an installable external module, until the
+browser-panel follow-up work. Two compatibility obligations came with the move
+and must not be dropped: it also registers the old `ext.web-browser:browser`
+window kind, because placed panels record their kind and nothing rewrites those
+records; and at load it uninstalls a leftover `ext.web-browser` record, because
+both modules would otherwise claim the same window kind and the same `browse`
+command and the registries refuse the second owner rather than choosing.
 
 Supported lifecycle hooks are:
 
@@ -272,7 +298,30 @@ Text, JSON, and PDF files open in managed `file-viewer` windows through `WorldIn
 
 PDF/Electron constraints are deliberate:
 
-- Use `pdfjs-dist/legacy/build/*`; Electron 28's Chromium 120 lacks features required by the modern build.
+- Use `pdfjs-dist/legacy/build/*`, and keep using it after the Electron 43 bump.
+  Two separate floors are in play and it is worth being precise, because a
+  vaguer version of this rule was previously misread as describing a violation:
+  - `pdfjs-dist` 6's **modern** build ships untranspiled and unpolyfilled
+    (`SKIP_BABEL`), so its real floor is roughly Chrome 147 — `Math.sumPrecise`,
+    `Map.prototype.getOrInsertComputed`, `Uint8Array.fromBase64`, `Promise.try`.
+    Below that, `getDocument()` **hangs instead of rejecting**, which is why the
+    watchdog in `WorldInteractions._loadPdfDocument` is load-bearing.
+  - The **legacy** build's own declared floor is Chrome >= 125 (pdf.js
+    `ENV_TARGETS`); it adds core-js polyfills but does not transpile syntax.
+  Chromium 150 clears both, so the modern build would now technically run in
+  Electron — but Grid also runs in whatever browser the user has, and that
+  build has no polyfills at all. The legacy pin is what keeps the browser path
+  working, so it is not an Electron-version workaround and does not expire with
+  one. Gate any future switch on the *runtime's* Chrome version, never on
+  "we upgraded Electron".
+- One latent consequence of the old Chromium 120 pairing is now fixed by the
+  bump: `getTextContent()` needs `ReadableStream` async iteration (Chrome 124)
+  and threw below it. Grid never called it, so PDF text selection/search was
+  quietly unavailable; on Chromium 150 it works.
+- Importing the legacy build installs core-js polyfills onto the renderer's
+  globals (`Promise.try`, `URL.parse`, `Set.prototype.union`, …). Since pdf.js
+  is dynamically imported only when a PDF opens, nothing outside the PDF path
+  may rely on those globals — they appear only after a user opens a PDF.
 - Keep PDF.js dynamically imported so it does not enter the initial renderer bundle.
 - `vite.config.js` copies `cmaps`, `standard_fonts`, `wasm`, and `iccs` to `dist/pdfjs/`. Preserve those URLs or scanned/print PDF images may silently disappear.
 - The production app must stay on HTTP, not `file://`, so workers and runtime assets load.
@@ -308,7 +357,11 @@ Bindings are user-rebindable; register actions through `core.input` rather than 
 - Q/E: rotate; right-drag: look
 - Escape: main menu/cancel active interaction; profile switch, create, and lock live in the menu
 - M: Space Map; O: Objects; I: Inventory; C: Cyberdeck; F: Friends; P: Party; N: Network;
-  H: Help; backquote: console
+  H: Help; B: Browser; backquote: console
+- Inside a focused browser panel the page owns single keys, so those toggles are
+  reachable as Ctrl/Cmd+Shift plus the same key; Escape hands the keyboard back.
+  The forwarded set is fixed in the main process (`electron/browser-panel-policy.js`)
+  and deliberately excludes held movement and world editing.
 - Ctrl/Cmd+Z: undo; Ctrl/Cmd+Shift+Z or Ctrl+Y: redo; Ctrl/Cmd+D: duplicate
 - Shift during transforms: snap; 1/2/3 during free transform: move/rotate/scale
 
@@ -324,7 +377,8 @@ Choose tests based on the changed surface, and report what was not exercised.
 | Server/network/storage | `npm run smoke:test`; targeted WebSocket/API behavior |
 | Module lifecycle/registry | Reload self plus `core.network`, `core.ui`, `core.scene`, `core.entities`; unload and disable/enable |
 | Entity/world interaction | Spawn, persist/reload, select/raycast, transform, undo/redo, delete/restore |
-| Managed window | Desktop drag/resize/scroll, place in 3D, wheel, resize, retract, persistence reload |
+| Managed window | Desktop drag/resize/scroll/maximize, place in 3D, wheel, resize, retract, persistence reload; a resize must reach a second profile |
+| Browsed web content | `npm run test:browser`; the panel reload matrix below; right-click, full screen, zoom, and Ctrl/Cmd+Shift shortcuts in both a desktop and a placed panel |
 | Managed widget | `npm run test:widgets`; dock/free drag, movement lock, persistence, UI reload |
 | Help/manual page | `npm run test:help`; links/history/search, owner unload, UI reload, placed-window restore |
 | Files/models/media | Fresh local bytes, persisted blob restore, remote/transfer path, cleanup |
@@ -338,6 +392,32 @@ Choose tests based on the changed surface, and report what was not exercised.
 | Profiles/identity/chat signing | Create, wrong-password rejection, unlock, switch/lock, password change, backup/import, legacy migration, and signed-message reload |
 
 The automated smoke suite covers server boot, peer discovery, room broadcast, direct-message routing, and voice signaling. It is not a UI or Electron end-to-end suite.
+
+### The browser panel reload matrix
+
+Unit tests do not prove any of the panel's lifecycle works. Drive the real app:
+
+```bash
+DEV_LOCAL_DATA=true GRID_DISABLE_P2P=true node_modules/.bin/electron electron/main.js --remote-debugging-port=9222
+```
+
+The profile gate blocks engine boot until a profile is chosen, so click "Continue
+as Guest" (first run) or the guest `button.profile-card`. Guests are separate CDP
+targets (`type: "webview"`), so state inside them can be measured directly.
+
+Then, with a panel open: reload `core.browser` twice, then `core.ui`,
+`core.network`, `core.scene`, `core.entities`, then unload. After each step
+`gridDesktop.browserPanel.count()` must return to zero and no `webview` target
+may be left behind. Place and retract a panel at least twice as well — each cycle
+destroys and recreates the guest, which is the case the surface token exists to
+survive.
+
+Two things in this area are measurements rather than documented Electron
+behaviour, and both must be re-measured on every Electron bump: the
+`webPreferences.partition` rewrite in `will-attach-webview`, and Electron's
+webview calling `attachShadow` in the main world (which is the only reason
+`src/core/guestIsolation.js` exists — with the lock removed, main-world code can
+capture the element and read the guest's cookies).
 
 ## Recent PR Invariants to Preserve
 
@@ -356,3 +436,15 @@ The automated smoke suite covers server boot, peer discovery, room broadcast, di
   material-shader, and camera-effect systems. GC must consider every local
   profile and fail closed; custom shaders remain default-off, opt-in, bounded
   renderer inputs rather than general script execution.
+- PR #155 added the in-Grid browser panel: a real `<webview>` guest in a managed
+  window that composites and hit-tests through the CSS3D underlay. The follow-up
+  work moved it to `core.browser`, took Electron to 43, and added full screen
+  contained to the window, a Grid-owned guest context menu, a forwarded
+  Ctrl/Cmd+Shift shortcut layer, guest focus containment, per-site zoom, and a
+  per-session PAC that blackholes hostnames resolving to loopback. Preserve:
+  the two panel partitions and the pop-out's are never unified in any direction;
+  identity rides in the `partition` attribute because nothing else survives
+  re-attach; the embedder window's `fullscreenable` flag must stay STABLE across a
+  guest's whole full-screen cycle; no context-menu item may use a `role`; and the
+  forwarded-key allowlist stays in the main process so a module cannot ask it to
+  relay arbitrary keystrokes out of a page.
