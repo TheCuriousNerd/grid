@@ -9,6 +9,10 @@ import {
     resolveEntityTarget
 } from '../console/CommandUtils.js';
 
+// An entity whose update throws this many frames in a row is parked, matching
+// the threshold ModuleManager applies to a module's onUpdate.
+const MAX_CONSECUTIVE_ENTITY_UPDATE_ERRORS = 5;
+
 /**
  * Default upright rotation for a newly-authored object, with its local +Z
  * front aimed toward the user. Persisted, replicated, and deliberately
@@ -263,10 +267,21 @@ export default {
             // while the module's API keeps answering as if nothing is wrong.
             try {
                 entity.onUpdate(deltaTime);
+                // A throw while a dependency is briefly missing mid-reload is
+                // transient. Only a entity that cannot get through a frame
+                // repeatedly is parked, on the same consecutive-failure terms
+                // ModuleManager applies to modules — and unlike a module, an
+                // entity survives its module's reload, so parking one on a
+                // single bad frame would strand it until it is respawned.
+                if (entity._updateFailures) entity._updateFailures = 0;
             } catch (error) {
-                entity._updateFaulted = true;
+                const count = (entity._updateFailures || 0) + 1;
+                entity._updateFailures = count;
+                if (count >= MAX_CONSECUTIVE_ENTITY_UPDATE_ERRORS) entity._updateFaulted = true;
                 console.error(
-                    `[Entities] '${entity.id}' (${entity.type}) update faulted and was paused:`,
+                    `[Entities] Error in '${entity.id}' (${entity.type}) update ` +
+                    `(${count}/${MAX_CONSECUTIVE_ENTITY_UPDATE_ERRORS})` +
+                    `${entity._updateFaulted ? ' — paused' : ''}:`,
                     error
                 );
             }
