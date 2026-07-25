@@ -22,6 +22,10 @@
 
 import { ipcMain } from 'electron';
 
+import {
+    installGuestFullscreenShim,
+    requestGuestFullscreenExit
+} from './browser-fullscreen.js';
 import { copyGuestText, showGuestContextMenu } from './browser-menu.js';
 import { isMaterialPopupDisposition, takePopupToken } from './browser-popup-policy.js';
 import {
@@ -162,7 +166,19 @@ function releaseWindowFullscreenContainment(owner) {
     try { owner.setFullScreenable(true); } catch { /* mid-teardown */ }
 }
 
-function enterGuestFullscreen(record) {
+// Full screen has two possible sources and they overlap for a few milliseconds:
+// the shim's own emulated full screen ('emulated'), and a real one Chromium
+// granted before the shim's converter took it back ('real' — the native
+// <video controls> button is the path that cannot be intercepted in JavaScript).
+// Tracking them as reasons rather than a boolean keeps `record.fullscreen`
+// steady across that handover instead of flapping false and resizing the guest
+// twice in 2ms.
+function fullscreenReasons(record) {
+    if (!record.fullscreenReasons) record.fullscreenReasons = new Set();
+    return record.fullscreenReasons;
+}
+
+function enterGuestFullscreen(record, reason = 'emulated', { push = true } = {}) {
     const owner = record.ownerKey;
     if (!owner || owner.isDestroyed?.()) return;
     let guests = fullscreenGuests.get(owner);
@@ -171,11 +187,21 @@ function enterGuestFullscreen(record) {
         fullscreenGuests.set(owner, guests);
     }
     guests.add(record);
+    fullscreenReasons(record).add(reason);
     record.fullscreen = true;
-    pushState(record);
+    if (push) pushState(record);
 }
 
-function leaveGuestFullscreen(record, { push = true } = {}) {
+function leaveGuestFullscreen(record, { push = true, reason = null } = {}) {
+    const reasons = fullscreenReasons(record);
+    // No reason names the whole thing: the panel is being released, popped out
+    // or re-generated, and every source of full screen goes with it.
+    if (reason === null) reasons.clear();
+    else reasons.delete(reason);
+    if (reasons.size > 0) {
+        if (push) pushState(record);
+        return;
+    }
     record.fullscreen = false;
     const owner = record.ownerKey;
     const guests = owner ? fullscreenGuests.get(owner) : null;
@@ -194,12 +220,7 @@ function leaveGuestFullscreen(record, { push = true } = {}) {
 function exitGuestFullscreen(record) {
     const guest = record.guest;
     if (!record.fullscreen || !guest || guest.isDestroyed()) return false;
-    try {
-        guest.executeJavaScript('document.exitFullscreen?.()').catch(() => { /* gone */ });
-        return true;
-    } catch {
-        return false;
-    }
+    return requestGuestFullscreenExit(guest);
 }
 // Per-embedder FIFO of tokens resolved in will-attach-webview, drained in
 // did-attach-webview. Electron processes one embedder's attach IPCs in order,
@@ -242,9 +263,14 @@ function pushState(record, extra = {}) {
             attached: !!live,
             // Reported so a hidden panel can be seen to have gone quiet.
             muted: live ? guest.isAudioMuted() : false,
-            // While true the page covers the window, including this panel's own
-            // chrome, so the chrome can say how to get out of it.
+            // While true the page has taken over its panel, so the chrome gets
+            // out of the way and Grid draws the way back.
             fullscreen: live ? record.fullscreen === true : false,
+            // Whether that full screen is contained to the panel (the shim is
+            // installed) or is a real one filling the whole Grid window. The
+            // panel says something different in each case, because in the
+            // second the user is looking at a page over all of Grid.
+            fullscreenContained: record.fullscreenShim === true,
             // So the panel can show the current percentage and so the renderer
             // can tell an applied per-host zoom from one the user just set.
             zoom: live ? guest.getZoomLevel() : 0,
@@ -312,15 +338,33 @@ function stepGuestHistory(record, delta) {
 // Hand the page to a desktop browser window and give up the surface. Shared by
 // the panel's `pop-out` command and the context menu item, so the registry
 // release, the guest close and the window open stay in one place.
-function popOutGuest(record) {
-    const url = sanitizeBrowserUrl(record.currentUrl || '');
+//
+// Order matters and used to be the other way round, which is why this button
+// looked broken: the surface was released and the guest closed FIRST, and then
+// the open was skipped entirely whenever the address did not sanitize. A panel
+// that has not navigated sits on 'about:blank', so the overwhelmingly common
+// case — press B, click the pop-out button — destroyed the panel and opened
+// nothing. Any throw from the open (the 24-window cap) did the same, leaving a
+// live-looking panel whose every later command failed. So: resolve an address,
+// open the window, and only give up the surface once there is somewhere for the
+// page to have gone.
+function popOutGuest(record, { url: requestedUrl = null } = {}) {
     const owner = record.ownerKey;
+    if (owner.isDestroyed()) throw new Error('That Grid window is closing');
+    // The panel's own address wins; the renderer's suggestion covers a panel
+    // sitting on about:blank, where the user's intent is plainly "open a browser
+    // window", not "throw this panel away".
+    const url = sanitizeBrowserUrl(record.currentUrl || '') || sanitizeBrowserUrl(requestedUrl || '');
+    if (!url) throw new Error('There is no page here to open in a browser window');
+    const opened = openExternalBrowserRef(url, owner);
     leaveGuestFullscreen(record, { push: false });
     registry.release(record.surfaceId);
+    clearTimeout(record.realFullscreenTimer);
+    if (record.guest && !record.guest.isDestroyed()) {
+        try { record.guest.close(); } catch { /* already gone */ }
+    }
     releaseWindowFullscreenContainment(owner);
-    if (record.guest && !record.guest.isDestroyed()) record.guest.close();
-    if (!url || owner.isDestroyed()) return { poppedOut: true };
-    return { poppedOut: true, ...openExternalBrowserRef(url, owner) };
+    return { poppedOut: true, ...opened };
 }
 
 function wireGuest(record, guest) {
@@ -372,10 +416,45 @@ function wireGuest(record, guest) {
         pushState(record);
     });
 
-    // Fullscreen is allowed but contained to the embedder window; see
-    // enterGuestFullscreen for the measurements behind that.
-    guest.on('enter-html-full-screen', () => enterGuestFullscreen(record));
-    guest.on('leave-html-full-screen', () => leaveGuestFullscreen(record));
+    // A page's full screen fills the PANEL, not the window and not the display.
+    // browser-fullscreen.js has the measurements: Chromium cannot be made to do
+    // that, so the guest answers the Fullscreen API itself and the real one is
+    // only ever an intermediate state the shim's converter takes back.
+    void installGuestFullscreenShim(guest, {
+        onSignal: ({ active }) => {
+            if (record.guest !== guest || guest.isDestroyed()) return;
+            if (active) enterGuestFullscreen(record, 'emulated');
+            else leaveGuestFullscreen(record, { reason: 'emulated' });
+        }
+    }).then((result) => {
+        if (record.guest !== guest) return;
+        record.fullscreenShim = result.installed === true;
+        if (!result.installed) {
+            // Worth saying once: the panel falls back to a full screen contained
+            // to the Grid window, which is the pre-shim behaviour.
+            console.warn('[Browser] Panel full screen stays window-sized:', result.reason);
+        }
+        pushState(record);
+    });
+
+    // The real full screen. With the shim installed this is the 2ms window
+    // before its converter hands the page an emulated one, so it deliberately
+    // does not push state — the guest would resize twice for nothing. The timer
+    // is the safety net: if a real full screen somehow persists, the panel still
+    // learns about it and can say how to leave.
+    guest.on('enter-html-full-screen', () => {
+        enterGuestFullscreen(record, 'real', { push: !record.fullscreenShim });
+        if (!record.fullscreenShim) return;
+        clearTimeout(record.realFullscreenTimer);
+        record.realFullscreenTimer = setTimeout(() => {
+            if (fullscreenReasons(record).has('real')) pushState(record);
+        }, 500);
+        record.realFullscreenTimer.unref?.();
+    });
+    guest.on('leave-html-full-screen', () => {
+        clearTimeout(record.realFullscreenTimer);
+        leaveGuestFullscreen(record, { reason: 'real', push: !record.fullscreenShim });
+    });
 
     // Popups become pop-out browser windows, never new panels. A panel is
     // placeable, so letting window.open() mint one would let a page spawn
@@ -561,6 +640,11 @@ export function setupBrowserPanels({
         for (const record of registry.sweepExpired()) {
             const guest = record.guest;
             if (guest && !guest.isDestroyed()) guest.close();
+            clearTimeout(record.realFullscreenTimer);
+            // A swept record leaves the registry without going through any of the
+            // release paths, so without this its window kept `fullscreenable`
+            // cleared for the rest of the session.
+            leaveGuestFullscreen(record, { push: false });
         }
     }, 5000);
     sweep.unref?.();
@@ -672,7 +756,7 @@ export function registerBrowserPanelIpc({ authorizedGridWindow, gridWindowGenera
         // and that is the correct trade.
         if (payload.action === 'pop-out') {
             try {
-                return popOutGuest(record);
+                return popOutGuest(record, { url: payload.url || null });
             } catch (error) {
                 throw new Error(error?.message || 'Could not open a browser window');
             }
@@ -709,6 +793,10 @@ export function registerBrowserPanelIpc({ authorizedGridWindow, gridWindowGenera
                 break;
             }
             case 'stop-find': guest.stopFindInPage('clearSelection'); break;
+            // Grid's own way out of a page's full screen. The panel draws this
+            // over the page precisely because the page is covering the panel's
+            // chrome: the affordance for leaving must not be one the page owns.
+            case 'exit-fullscreen': exitGuestFullscreen(record); break;
             case 'set-zoom': {
                 const level = Number(payload.level);
                 if (Number.isFinite(level)) guest.setZoomLevel(clampZoomLevel(level));
@@ -724,9 +812,15 @@ export function registerBrowserPanelIpc({ authorizedGridWindow, gridWindowGenera
         const record = resolve(event, payload.surfaceId);
         leaveGuestFullscreen(record, { push: false });
         registry.release(record.surfaceId);
-        releaseWindowFullscreenContainment(record.ownerKey);
+        clearTimeout(record.realFullscreenTimer);
         const guest = record.guest;
-        if (guest && !guest.isDestroyed()) guest.close();
+        // Close the guest BEFORE restoring the flag. close() is asynchronous, so
+        // restoring first left a live page able to ask for full screen at a
+        // moment when nothing was containing it any more.
+        if (guest && !guest.isDestroyed()) {
+            try { guest.close(); } catch { /* already gone */ }
+        }
+        releaseWindowFullscreenContainment(record.ownerKey);
         return { destroyed: true };
     });
 
@@ -742,6 +836,7 @@ export function releaseBrowserPanelsForWindow(win) {
     if (!registry) return;
     for (const record of registry.releaseOwner(win)) {
         leaveGuestFullscreen(record, { push: false });
+        clearTimeout(record.realFullscreenTimer);
         if (record.guest && !record.guest.isDestroyed()) record.guest.close();
     }
     // The window is going away; drop its bookkeeping rather than leaving it as
@@ -756,6 +851,7 @@ export function releaseBrowserPanelGeneration(win, generation) {
     if (!registry) return;
     for (const record of registry.releaseGeneration(win, generation)) {
         leaveGuestFullscreen(record, { push: false });
+        clearTimeout(record.realFullscreenTimer);
         if (record.guest && !record.guest.isDestroyed()) record.guest.close();
     }
     // A reloading renderer keeps its window, so the flag must come back if it

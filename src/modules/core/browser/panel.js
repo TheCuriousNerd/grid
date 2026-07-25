@@ -1,0 +1,783 @@
+// The browser panel's chrome: tab strip, toolbar, home page, history and the
+// full-screen layout. One panel owns several tabs, and each tab is its own
+// main-process surface — its own guest, its own cookie-jar-shared session and
+// its own back/forward stack — so nothing here has authority over a page beyond
+// the opaque surface ids main handed it.
+//
+// Two measured facts shape the whole file:
+//
+//   * Hiding a tab with `display:none` on its host div keeps the guest alive.
+//     Measured on Electron 43: the guest was not destroyed, no re-attach
+//     happened, the document kept its identity and its timers kept running,
+//     while requestAnimationFrame paused — which is exactly what a background
+//     tab should cost. So tabs are N mounted guests, one shown.
+//   * A page's full screen cannot be contained by CSS (see
+//     electron/browser-fullscreen.js). The guest answers the Fullscreen API
+//     itself and fills its own viewport, so the panel makes that viewport the
+//     whole 2D window by taking its chrome out of the flow.
+
+import {
+    MAX_PANEL_TABS,
+    PANEL_MAX_ZOOM_LEVEL,
+    PANEL_MIN_ZOOM_LEVEL,
+    PANEL_ZOOM_STEP,
+    clampPanelZoom,
+    formatZoomPercent,
+    readBrowsingHistory,
+    readHomeUrl,
+    readHostZoom,
+    recordBrowsingHistory,
+    clearBrowsingHistory,
+    rememberHostZoom,
+    writeHomeUrl,
+    writePanelSession,
+    writePlacedTabs
+} from './store.js';
+import { DEFAULT_START_URL, hostOfPanelUrl, labelForUrl, normalizeWebUrl } from './urls.js';
+
+let nextHostId = 1;
+let nextTabId = 1;
+
+const BAR_BG = '#181d24';
+const BUTTON_CSS = 'flex:none;padding:5px 0;border:1px solid #2a3138;border-radius:6px;' +
+    'background:#1f252d;color:#cfd8e3;cursor:pointer;line-height:1;';
+
+export function navButton(doc, label, title, { width = 26 } = {}) {
+    const button = doc.createElement('button');
+    button.type = 'button';
+    button.textContent = label;
+    button.title = title;
+    button.setAttribute('aria-label', title);
+    button.style.cssText = `width:${width}px;${BUTTON_CSS}`;
+    return button;
+}
+
+function relativeTime(at) {
+    const seconds = Math.max(0, Math.round((Date.now() - at) / 1000));
+    if (seconds < 60) return 'just now';
+    const minutes = Math.round(seconds / 60);
+    if (minutes < 60) return `${minutes} min ago`;
+    const hours = Math.round(minutes / 60);
+    if (hours < 24) return `${hours} h ago`;
+    return `${Math.round(hours / 24)} d ago`;
+}
+
+/**
+ * Panel body backed by real browser guests. The guest elements themselves are
+ * built by the Electron preload inside closed shadow roots on the host divs
+ * below, so nothing here — and nothing else in the renderer — ever holds a
+ * reference to one. This function produces the boxes they live in, plus chrome
+ * driven entirely by main-process state.
+ */
+export function buildBrowserGuestContent(
+    params = {},
+    doc = globalThis.document,
+    bridge = globalThis.gridDesktop,
+    options = {}
+) {
+    const container = doc.createElement('div');
+    container.style.cssText = 'display:flex;flex-direction:column;width:100%;height:100%;min-height:0;';
+
+    // Everything the page must be able to cover when it goes full screen.
+    const chrome = doc.createElement('div');
+    // Positioned so the home-page menu below can sit under its own button.
+    chrome.style.cssText = 'display:flex;flex-direction:column;flex:none;min-width:0;position:relative;';
+
+    const tabStrip = doc.createElement('div');
+    tabStrip.style.cssText = 'display:flex;flex:none;gap:4px;padding:5px 6px 0;background:' +
+        BAR_BG + ';overflow-x:auto;scrollbar-width:none;';
+    tabStrip.setAttribute('role', 'tablist');
+
+    const bar = doc.createElement('div');
+    bar.style.cssText = `display:flex;flex:none;gap:6px;padding:6px;background:${BAR_BG};`;
+
+    const back = navButton(doc, '‹', 'Back');
+    const forward = navButton(doc, '›', 'Forward');
+    const reload = navButton(doc, '⟳', 'Reload');
+    const home = navButton(doc, '⌂', 'Home — right-click for home page options');
+    back.disabled = true;
+    forward.disabled = true;
+
+    const address = doc.createElement('input');
+    address.type = 'text';
+    address.spellcheck = false;
+    address.placeholder = 'Enter a web address';
+    address.style.cssText = 'flex:1;min-width:0;padding:5px 10px;border:1px solid #2a3138;' +
+        'border-radius:12px;background:#0d1116;color:#e8eef5;font-size:12px;outline:none;';
+
+    const go = doc.createElement('button');
+    go.type = 'button';
+    go.textContent = 'Go';
+    go.style.cssText = `padding:5px 12px;${BUTTON_CSS}`;
+
+    const historyButton = navButton(doc, '🕘', 'History');
+    const zoomOut = navButton(doc, '−', 'Zoom out');
+    const zoomLabel = doc.createElement('button');
+    zoomLabel.type = 'button';
+    zoomLabel.textContent = '100%';
+    zoomLabel.title = 'Reset zoom';
+    zoomLabel.setAttribute('aria-label', zoomLabel.title);
+    zoomLabel.style.cssText = 'min-width:42px;padding:5px 4px;font-size:11px;' +
+        `font-variant-numeric:tabular-nums;${BUTTON_CSS}`;
+    const zoomIn = navButton(doc, '+', 'Zoom in');
+    const staySignedIn = navButton(doc, '🔒', 'Stay signed in on this panel');
+    const popOut = navButton(doc, '⇱', 'Open in a desktop browser window');
+
+    bar.append(back, forward, reload, home, address, go, historyButton,
+        zoomOut, zoomLabel, zoomIn, staySignedIn, popOut);
+
+    const status = doc.createElement('div');
+    status.style.cssText = 'flex:none;padding:0 8px 6px;background:' + BAR_BG + ';color:#f88;' +
+        'font-size:11px;display:none;';
+
+    chrome.append(tabStrip, bar, status);
+
+    // The tab hosts stack here; exactly one is displayed.
+    const stack = doc.createElement('div');
+    stack.style.cssText = 'flex:1;min-height:0;position:relative;background:#fff;';
+
+    // Grid's own way out of a page's full screen. It has to be Grid's, drawn
+    // over the page: while the page covers the panel, an affordance the page
+    // owns is no affordance at all.
+    const leaveFullscreen = doc.createElement('button');
+    leaveFullscreen.type = 'button';
+    leaveFullscreen.textContent = '⤢ Leave full screen (Esc)';
+    leaveFullscreen.title = 'Leave full screen';
+    leaveFullscreen.style.cssText = 'position:absolute;top:10px;right:10px;z-index:8;display:none;' +
+        'padding:6px 10px;border:1px solid rgba(255,255,255,0.25);border-radius:8px;' +
+        'background:rgba(12,15,20,0.72);color:#e8eef5;font:12px system-ui,sans-serif;' +
+        'cursor:pointer;backdrop-filter:blur(4px);';
+
+    const historyOverlay = doc.createElement('div');
+    historyOverlay.style.cssText = 'position:absolute;inset:0;z-index:7;display:none;' +
+        'flex-direction:column;background:#11151b;color:#e8eef5;font:12px system-ui,sans-serif;';
+
+    stack.append(historyOverlay, leaveFullscreen);
+    container.append(chrome, stack);
+
+    const panel = {
+        tabs: [],
+        activeId: null,
+        persist: params.persist === true,
+        fullscreen: false,
+        contained: false
+    };
+
+    // ----------------------------------------------------------------- tabs
+    const activeTab = () => panel.tabs.find((tab) => tab.id === panel.activeId) || null;
+
+    const send = (tab, action, payload) => {
+        if (!tab?.surfaceId) return;
+        bridge.browserPanel.command(tab.surfaceId, action, payload).catch(() => {
+            // Main reports the failure through the state channel.
+        });
+    };
+
+    // Where this panel's open pages are remembered: against its anchor entity
+    // while placed in the world, otherwise as "the last desktop panel", which is
+    // what reopening with B restores.
+    let scope = options.entityId || null;
+    let persistTimer = null;
+    const writeSession = () => {
+        const session = {
+            tabs: panel.tabs.map((tab) => tab.url).filter(Boolean),
+            activeIndex: Math.max(0, panel.tabs.findIndex((tab) => tab.id === panel.activeId))
+        };
+        if (scope) writePlacedTabs(scope, session);
+        else writePanelSession(session);
+    };
+    const persistSession = () => {
+        clearTimeout(persistTimer);
+        // Debounced: state arrives on every in-page navigation and loading
+        // toggle, and this is a localStorage write.
+        persistTimer = setTimeout(writeSession, 400);
+    };
+    const flushSession = () => {
+        clearTimeout(persistTimer);
+        persistTimer = null;
+        writeSession();
+    };
+
+    // Main pushes state on every loading toggle and in-page navigation, and the
+    // strip is rebuilt from scratch, so it is only rebuilt when something it
+    // actually shows changed — otherwise a tab's hover and the pointer's grip on
+    // its close button would be dropped several times a second.
+    let stripSignature = null;
+    const renderTabs = () => {
+        const signature = panel.tabs.map((tab) => [tab.id, tab.title || labelForUrl(tab.url),
+            tab.loading ? 1 : 0, tab.id === panel.activeId ? 1 : 0].join(' ')).join('\n');
+        if (signature === stripSignature) return;
+        stripSignature = signature;
+        const nodes = panel.tabs.map((tab) => {
+            const chip = doc.createElement('div');
+            const active = tab.id === panel.activeId;
+            chip.setAttribute('role', 'tab');
+            chip.setAttribute('aria-selected', String(active));
+            chip.style.cssText = 'display:flex;align-items:center;gap:4px;flex:0 1 auto;' +
+                'min-width:0;max-width:180px;padding:4px 6px;border:1px solid #2a3138;' +
+                'border-bottom:none;border-radius:6px 6px 0 0;cursor:pointer;font-size:11px;' +
+                `background:${active ? '#0d1116' : '#151a21'};color:${active ? '#e8eef5' : '#9aa7b6'};`;
+
+            const label = doc.createElement('span');
+            label.textContent = tab.loading && !tab.title
+                ? 'Loading…'
+                : (tab.title || labelForUrl(tab.url));
+            label.title = tab.url || 'New tab';
+            label.style.cssText = 'flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;' +
+                'white-space:nowrap;';
+            chip.appendChild(label);
+
+            const close = doc.createElement('button');
+            close.type = 'button';
+            close.textContent = '×';
+            close.title = 'Close tab';
+            close.setAttribute('aria-label', `Close ${label.textContent}`);
+            close.style.cssText = 'flex:none;width:16px;height:16px;padding:0;border:none;' +
+                'border-radius:4px;background:transparent;color:inherit;cursor:pointer;' +
+                'font-size:13px;line-height:14px;';
+            close.addEventListener('click', (event) => {
+                event.stopPropagation();
+                void closeTab(tab.id);
+            });
+            chip.appendChild(close);
+
+            chip.addEventListener('click', () => activateTab(tab.id));
+            // Middle-click closes, as everywhere else tabs exist.
+            chip.addEventListener('auxclick', (event) => {
+                if (event.button !== 1) return;
+                event.preventDefault();
+                void closeTab(tab.id);
+            });
+            return chip;
+        });
+
+        const newTab = doc.createElement('button');
+        newTab.type = 'button';
+        newTab.textContent = '+';
+        newTab.title = panel.tabs.length >= MAX_PANEL_TABS
+            ? `A panel holds up to ${MAX_PANEL_TABS} tabs`
+            : 'New tab';
+        newTab.setAttribute('aria-label', 'New tab');
+        newTab.disabled = panel.tabs.length >= MAX_PANEL_TABS;
+        newTab.style.cssText = 'flex:none;width:24px;padding:4px 0;margin-left:2px;border:none;' +
+            'border-radius:6px;background:transparent;color:#9aa7b6;cursor:pointer;font-size:14px;' +
+            'line-height:1;';
+        newTab.addEventListener('click', () => { void openTab({ url: homeUrl(), activate: true }); });
+        nodes.push(newTab);
+        tabStrip.replaceChildren(...nodes);
+    };
+
+    const syncZoomChrome = (tab) => {
+        const level = tab?.zoom || 0;
+        zoomLabel.textContent = `${formatZoomPercent(level)}%`;
+        zoomOut.disabled = level <= PANEL_MIN_ZOOM_LEVEL;
+        zoomIn.disabled = level >= PANEL_MAX_ZOOM_LEVEL;
+    };
+
+    const syncToolbar = () => {
+        const tab = activeTab();
+        back.disabled = !tab?.canGoBack;
+        forward.disabled = !tab?.canGoForward;
+        reload.textContent = tab?.loading ? '✕' : '⟳';
+        reload.title = tab?.loading ? 'Stop' : 'Reload';
+        reload.setAttribute('aria-label', reload.title);
+        if (tab && doc.activeElement !== address) address.value = tab.url || '';
+        syncZoomChrome(tab);
+
+        const fullscreenNote = panel.fullscreen
+            ? (panel.contained
+                ? 'Full screen — press Escape to leave'
+                : 'Full screen fills the Grid window — press Escape to leave')
+            : '';
+        status.textContent = tab?.error || fullscreenNote;
+        status.style.color = tab?.error ? '#f88' : '#8b97a6';
+        status.style.display = (tab?.error || fullscreenNote) ? 'block' : 'none';
+    };
+
+    // A page in full screen fills its guest's viewport, and the guest's viewport
+    // is this panel — so the panel becomes the whole 2D window by lifting its
+    // content out of the window body and over the title bar. Deliberately not
+    // touching the window element itself: an inline transform on it is what
+    // WindowManager uses elsewhere to mean "this window is placed in the world".
+    const applyFullscreen = (on) => {
+        if (on) {
+            container.style.position = 'absolute';
+            container.style.inset = '0';
+            container.style.zIndex = '6';
+            chrome.style.display = 'none';
+            leaveFullscreen.style.display = 'block';
+        } else {
+            container.style.position = '';
+            container.style.inset = '';
+            container.style.zIndex = '';
+            chrome.style.display = 'flex';
+            leaveFullscreen.style.display = 'none';
+        }
+    };
+
+    const applyState = (tab, state) => {
+        // Every value here is computed in the main process from the live guest.
+        // The address in particular must never echo what was typed: a panel
+        // shares a window — and when placed, a compositing surface — with Grid's
+        // own chrome, so a stale address left on screen is a spoofing surface.
+        const previousUrl = tab.url;
+        const previousTitle = tab.title;
+        if (typeof state.url === 'string') tab.url = state.url;
+        tab.title = typeof state.title === 'string' ? state.title : '';
+        tab.loading = !!state.loading;
+        tab.canGoBack = !!state.canGoBack;
+        tab.canGoForward = !!state.canGoForward;
+        tab.error = state.error || null;
+        if (Number.isFinite(state.zoom)) tab.zoom = state.zoom;
+
+        // Apply a stored level only when the HOST changes, never on every push.
+        // State arrives often — each did-navigate-in-page, each loading toggle,
+        // each find result — and re-applying on all of them would fight a level
+        // the user is in the middle of adjusting.
+        const nextHost = hostOfPanelUrl(tab.url);
+        if (nextHost && nextHost !== tab.zoomHost) {
+            tab.zoomHost = nextHost;
+            const stored = readHostZoom(nextHost);
+            if (stored !== null && stored !== tab.zoom) {
+                tab.zoom = stored;
+                send(tab, 'set-zoom', { level: stored });
+            }
+        }
+
+        // State arrives on every loading toggle and in-page navigation, so only
+        // touch the stored records when something they hold actually changed.
+        const titleArrived = tab.title && tab.title !== previousTitle;
+        if (tab.url && (tab.url !== previousUrl || titleArrived)) {
+            recordBrowsingHistory({ url: tab.url, title: tab.title });
+        }
+        if (tab.url !== previousUrl) persistSession();
+
+        const isActive = tab.id === panel.activeId;
+        if (isActive) {
+            const fullscreen = !!state.fullscreen;
+            const contained = state.fullscreenContained !== false;
+            if (fullscreen !== panel.fullscreen || contained !== panel.contained) {
+                panel.fullscreen = fullscreen;
+                panel.contained = contained;
+                applyFullscreen(fullscreen);
+            }
+            syncToolbar();
+        } else if (state.fullscreen) {
+            // Only the tab the user is looking at may cover the panel.
+            send(tab, 'exit-fullscreen');
+        }
+        renderTabs();
+    };
+
+    async function openTab({ url = null, activate = true } = {}) {
+        if (panel.tabs.length >= MAX_PANEL_TABS) return null;
+        const host = doc.createElement('div');
+        const hostId = `grid-browser-${nextHostId++}`;
+        host.setAttribute('data-grid-browser-host', hostId);
+        // Wheel over a guest never reaches this document at all, so this opt-out
+        // only matters for the host's own non-guest area — but it belongs here,
+        // because with a closed shadow root elementFromPoint resolves to the host.
+        host.setAttribute('data-grid-window-wheel-control', 'true');
+        host.style.cssText = 'position:absolute;inset:0;display:none;background:#fff;';
+        stack.appendChild(host);
+
+        const tab = {
+            id: nextTabId++,
+            host,
+            hostId,
+            surfaceId: null,
+            url: normalizeWebUrl(url) || '',
+            title: '',
+            loading: false,
+            canGoBack: false,
+            canGoForward: false,
+            zoom: 0,
+            zoomHost: null,
+            error: null,
+            unsubscribe: null
+        };
+        panel.tabs.push(tab);
+        if (activate || panel.activeId === null) panel.activeId = tab.id;
+        renderTabs();
+        showActiveHost();
+
+        tab.ready = bridge.browserPanel.create({ url: tab.url || null, persist: panel.persist })
+            .then(async (surface) => {
+                tab.surfaceId = surface.surfaceId;
+                if (surface.url) tab.url = surface.url;
+                tab.unsubscribe = bridge.browserPanel.onState(surface.surfaceId, (state) => {
+                    if (state) applyState(tab, state);
+                });
+                await bridge.browserPanel.mount(surface.surfaceId, hostId);
+                syncToolbar();
+                return surface;
+            })
+            .catch((error) => {
+                tab.error = error?.message || 'This tab could not be opened';
+                syncToolbar();
+                renderTabs();
+                throw error;
+            });
+        // Marks the rejection handled without consuming it: callers that await
+        // this promise still see the failure, but a tab nobody awaited does not
+        // become an unhandled rejection.
+        void tab.ready.catch(() => {});
+        // The active tab's surface, for the module's teardown and for commands
+        // aimed at "the panel". The id is opaque and grants nothing without
+        // passing main's owner and generation checks.
+        if (tab.id === panel.activeId) container._gridBrowserSurface = tab.ready;
+        persistSession();
+        return tab;
+    }
+
+    const showActiveHost = () => {
+        for (const tab of panel.tabs) {
+            tab.host.style.display = tab.id === panel.activeId ? 'block' : 'none';
+        }
+    };
+
+    const activateTab = (id) => {
+        if (panel.activeId === id) return;
+        const leaving = activeTab();
+        // A tab the user is navigating away from must not stay full screen: its
+        // page would keep the panel's chrome hidden from behind a hidden host.
+        if (leaving && panel.fullscreen) {
+            send(leaving, 'exit-fullscreen');
+            panel.fullscreen = false;
+            applyFullscreen(false);
+        }
+        panel.activeId = id;
+        const tab = activeTab();
+        container._gridBrowserSurface = tab?.ready || null;
+        showActiveHost();
+        renderTabs();
+        syncToolbar();
+        persistSession();
+    };
+
+    async function closeTab(id) {
+        const index = panel.tabs.findIndex((tab) => tab.id === id);
+        if (index === -1) return false;
+        const [tab] = panel.tabs.splice(index, 1);
+        tab.unsubscribe?.();
+        tab.host.remove();
+        if (tab.surfaceId) {
+            try { await bridge.browserPanel.destroy(tab.surfaceId); } catch { /* already gone */ }
+        }
+        if (panel.activeId === id) {
+            panel.fullscreen = false;
+            applyFullscreen(false);
+            const next = panel.tabs[Math.min(index, panel.tabs.length - 1)];
+            panel.activeId = next?.id ?? null;
+            container._gridBrowserSurface = next?.ready || null;
+        }
+        showActiveHost();
+        renderTabs();
+        syncToolbar();
+        persistSession();
+        // Closing the last tab closes the panel, as it closes a browser window.
+        // An adopted panel has no handle of its own, so it opens a fresh tab
+        // instead of becoming an empty white box.
+        if (panel.tabs.length === 0) {
+            if (typeof container._gridWindowHandle?.close === 'function') {
+                container._gridWindowHandle.close();
+            } else {
+                await openTab({ url: homeUrl(), activate: true });
+            }
+        }
+        return true;
+    }
+
+    // ------------------------------------------------------------ home page
+    const homeUrl = () => readHomeUrl() || DEFAULT_START_URL;
+
+    const navigate = (value, tab = activeTab()) => {
+        const url = normalizeWebUrl(value);
+        if (url && tab) send(tab, 'navigate', { url });
+    };
+
+    let closeMenu = null;
+    const openHomeMenu = () => {
+        closeMenu?.();
+        const tab = activeTab();
+        const menu = doc.createElement('div');
+        menu.style.cssText = 'position:absolute;z-index:9;min-width:210px;padding:4px;' +
+            'border:1px solid #2a3138;border-radius:8px;background:#11151b;' +
+            'box-shadow:0 8px 24px rgba(0,0,0,0.5);font:12px system-ui,sans-serif;';
+        menu.style.left = `${Math.max(4, home.offsetLeft || 4)}px`;
+        menu.style.top = `${(bar.offsetTop || 0) + (bar.offsetHeight || 34)}px`;
+        const items = [
+            {
+                label: 'Set current page as home',
+                enabled: !!normalizeWebUrl(tab?.url),
+                run: () => writeHomeUrl(tab?.url)
+            },
+            {
+                label: 'Open home page in a new tab',
+                enabled: panel.tabs.length < MAX_PANEL_TABS,
+                run: () => { void openTab({ url: homeUrl(), activate: true }); }
+            },
+            {
+                label: 'Use the default home page',
+                enabled: !!readHomeUrl(),
+                run: () => writeHomeUrl(null)
+            }
+        ];
+        for (const item of items) {
+            const entry = doc.createElement('button');
+            entry.type = 'button';
+            entry.textContent = item.label;
+            entry.disabled = !item.enabled;
+            entry.style.cssText = 'display:block;width:100%;padding:6px 8px;border:none;' +
+                'border-radius:6px;background:transparent;text-align:left;cursor:pointer;' +
+                `color:${item.enabled ? '#e8eef5' : '#5d6875'};`;
+            entry.addEventListener('click', () => {
+                closeMenu?.();
+                if (!item.enabled) return;
+                item.run();
+                home.title = readHomeUrl()
+                    ? `Home — ${labelForUrl(readHomeUrl(), 'home page')} (right-click for options)`
+                    : 'Home — right-click for home page options';
+            });
+            menu.appendChild(entry);
+        }
+        const dismiss = (event) => {
+            if (event?.type === 'keydown' && event.key !== 'Escape') return;
+            if (event?.type === 'pointerdown' && menu.contains(event.target)) return;
+            closeMenu?.();
+        };
+        closeMenu = () => {
+            menu.remove();
+            doc.removeEventListener('pointerdown', dismiss, true);
+            doc.removeEventListener('keydown', dismiss, true);
+            closeMenu = null;
+        };
+        chrome.appendChild(menu);
+        doc.addEventListener('pointerdown', dismiss, true);
+        doc.addEventListener('keydown', dismiss, true);
+    };
+
+    // -------------------------------------------------------------- history
+    let historyOpen = false;
+    const renderHistory = () => {
+        const header = doc.createElement('div');
+        header.style.cssText = 'display:flex;flex:none;align-items:center;gap:8px;padding:8px 10px;' +
+            'border-bottom:1px solid #2a3138;';
+        const heading = doc.createElement('strong');
+        heading.textContent = 'History';
+        heading.style.cssText = 'flex:1;font-size:12px;';
+        const clear = doc.createElement('button');
+        clear.type = 'button';
+        clear.textContent = 'Clear';
+        clear.title = 'Clear browsing history';
+        clear.style.cssText = `padding:4px 10px;${BUTTON_CSS}`;
+        clear.addEventListener('click', () => { clearBrowsingHistory(); renderHistory(); });
+        const close = doc.createElement('button');
+        close.type = 'button';
+        close.textContent = '×';
+        close.title = 'Close history';
+        close.style.cssText = `width:24px;padding:4px 0;${BUTTON_CSS}`;
+        close.addEventListener('click', () => toggleHistory(false));
+        header.append(heading, clear, close);
+
+        const list = doc.createElement('div');
+        list.style.cssText = 'flex:1;min-height:0;overflow:auto;padding:4px;';
+        const entries = readBrowsingHistory();
+        if (entries.length === 0) {
+            const empty = doc.createElement('p');
+            empty.textContent = 'Nothing here yet. Pages you visit in a panel are listed here, ' +
+                'for this profile only.';
+            empty.style.cssText = 'margin:10px;color:#8b97a6;';
+            list.appendChild(empty);
+        }
+        for (const entry of entries) {
+            const row = doc.createElement('button');
+            row.type = 'button';
+            row.title = entry.url;
+            row.style.cssText = 'display:flex;width:100%;gap:8px;align-items:baseline;' +
+                'padding:6px 8px;border:none;border-radius:6px;background:transparent;' +
+                'color:#e8eef5;text-align:left;cursor:pointer;';
+            const title = doc.createElement('span');
+            // Page-controlled text, written as text and never as markup.
+            title.textContent = entry.title || labelForUrl(entry.url, entry.url);
+            title.style.cssText = 'flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;' +
+                'white-space:nowrap;';
+            const host = doc.createElement('span');
+            host.textContent = labelForUrl(entry.url, '');
+            host.style.cssText = 'flex:none;color:#8b97a6;font-size:11px;';
+            const when = doc.createElement('span');
+            when.textContent = entry.at ? relativeTime(entry.at) : '';
+            when.style.cssText = 'flex:none;color:#5d6875;font-size:11px;';
+            row.append(title, host, when);
+            row.addEventListener('click', () => {
+                toggleHistory(false);
+                navigate(entry.url);
+            });
+            list.appendChild(row);
+        }
+        historyOverlay.replaceChildren(header, list);
+    };
+
+    const toggleHistory = (open = !historyOpen) => {
+        historyOpen = open;
+        // Two overlays at once reads as a stuck menu, and the home menu only
+        // dismisses itself on a real pointer press.
+        if (open) { closeMenu?.(); renderHistory(); }
+        historyOverlay.style.display = open ? 'flex' : 'none';
+    };
+
+    // ---------------------------------------------------------------- wiring
+    go.addEventListener('click', () => navigate(address.value));
+    address.addEventListener('keydown', (event) => {
+        if (event.key === 'Enter') navigate(address.value);
+    });
+    back.addEventListener('click', () => send(activeTab(), 'back'));
+    forward.addEventListener('click', () => send(activeTab(), 'forward'));
+    reload.addEventListener('click', () => {
+        const tab = activeTab();
+        send(tab, tab?.loading ? 'stop' : 'reload');
+    });
+    home.addEventListener('click', () => navigate(homeUrl()));
+    home.addEventListener('contextmenu', (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        openHomeMenu();
+    });
+    historyButton.addEventListener('click', () => toggleHistory());
+    leaveFullscreen.addEventListener('click', () => send(activeTab(), 'exit-fullscreen'));
+
+    const setZoom = (level) => {
+        const tab = activeTab();
+        if (!tab) return;
+        const next = clampPanelZoom(level);
+        send(tab, 'set-zoom', { level: next });
+        // Optimistic, so repeated clicks compound instead of all stepping from
+        // the same stale level while the state push is in flight.
+        tab.zoom = next;
+        syncZoomChrome(tab);
+        if (tab.zoomHost) rememberHostZoom(tab.zoomHost, next);
+    };
+    zoomOut.addEventListener('click', () => setZoom((activeTab()?.zoom || 0) - PANEL_ZOOM_STEP));
+    zoomIn.addEventListener('click', () => setZoom((activeTab()?.zoom || 0) + PANEL_ZOOM_STEP));
+    zoomLabel.addEventListener('click', () => setZoom(0));
+
+    const syncPersistChrome = () => {
+        staySignedIn.style.color = panel.persist ? '#a78bfa' : '#cfd8e3';
+        staySignedIn.title = panel.persist
+            ? 'Staying signed in on this panel — click to forget on exit'
+            : 'Stay signed in on this panel';
+        staySignedIn.setAttribute('aria-label', staySignedIn.title);
+        staySignedIn.setAttribute('aria-pressed', String(panel.persist));
+    };
+    syncPersistChrome();
+
+    // A surface's session is fixed when its guest attaches, so changing this
+    // means new surfaces. Every tab reloads, which is the same cost placement
+    // already has, and the addresses are carried across.
+    staySignedIn.addEventListener('click', async () => {
+        staySignedIn.disabled = true;
+        const open = panel.tabs.map((tab) => tab.url);
+        const activeIndex = Math.max(0, panel.tabs.findIndex((tab) => tab.id === panel.activeId));
+        panel.persist = !panel.persist;
+        syncPersistChrome();
+        try {
+            for (const tab of [...panel.tabs]) {
+                tab.unsubscribe?.();
+                tab.host.remove();
+                if (tab.surfaceId) {
+                    await bridge.browserPanel.destroy(tab.surfaceId).catch(() => { /* gone */ });
+                }
+            }
+            panel.tabs = [];
+            panel.activeId = null;
+            for (const [index, url] of open.entries()) {
+                await openTab({ url, activate: index === activeIndex });
+            }
+        } catch {
+            panel.persist = !panel.persist;
+            syncPersistChrome();
+        }
+        staySignedIn.disabled = false;
+    });
+
+    popOut.addEventListener('click', async () => {
+        const tab = activeTab();
+        if (!tab?.surfaceId) return;
+        popOut.disabled = true;
+        try {
+            // The address is a suggestion for a panel sitting on about:blank;
+            // main prefers the page it actually has.
+            const result = await bridge.browserPanel.command(tab.surfaceId, 'pop-out', {
+                url: normalizeWebUrl(address.value) || homeUrl()
+            });
+            if (!result?.poppedOut) throw new Error('No browser window opened');
+            // Main released the surface as part of the pop-out, so tell the
+            // bridge to drop its side too; without this the detached guest
+            // element and its host stay retained for the life of the renderer.
+            bridge.browserPanel.forget?.(tab.surfaceId);
+            tab.surfaceId = null;
+            await closeTab(tab.id);
+        } catch (error) {
+            // The surface is intact — main opens the window before it gives it
+            // up — so say what happened and leave the tab alone.
+            tab.error = error?.message || 'Could not open a browser window';
+            syncToolbar();
+        }
+        popOut.disabled = false;
+    });
+
+    // ------------------------------------------------------------- controller
+    // What the module drives the panel through, so it never touches surface ids
+    // or tabs directly.
+    container._gridBrowserPanel = {
+        get tabCount() { return panel.tabs.length; },
+        setVisible(visible) {
+            for (const tab of panel.tabs) send(tab, 'set-visible', { visible });
+        },
+        // Placement decides where the open pages are remembered, so a panel put
+        // into the world keeps its tabs against its anchor and a retracted one
+        // goes back to being "the last desktop panel".
+        setScope(nextScope) {
+            const next = nextScope || null;
+            if (next === scope) return;
+            scope = next;
+            flushSession();
+        },
+        async release() {
+            // Flush before releasing: the debounced write is what remembers the
+            // open pages, and closing the panel is exactly when it matters.
+            flushSession();
+            closeMenu?.();
+            for (const tab of [...panel.tabs]) {
+                tab.unsubscribe?.();
+                if (!tab.surfaceId) continue;
+                try { await bridge.browserPanel.destroy(tab.surfaceId); } catch { /* gone */ }
+                tab.surfaceId = null;
+            }
+            panel.tabs = [];
+            panel.activeId = null;
+        },
+        openTab
+    };
+
+    syncToolbar();
+
+    // Opening tabs is the LAST thing this does, deliberately: a caller that
+    // cannot build this chrome at all (a plain browser without the panel bridge,
+    // or a DOM missing a method) falls back to the iframe panel and drops this
+    // container, so no surface may exist before the chrome is known to be built.
+    const restore = Array.isArray(options.restoreTabs) && options.restoreTabs.length > 0
+        ? options.restoreTabs.slice(0, MAX_PANEL_TABS)
+        : null;
+    if (restore) {
+        const activeIndex = Number.isInteger(options.restoreActiveIndex)
+            ? Math.min(Math.max(0, options.restoreActiveIndex), restore.length - 1)
+            : 0;
+        for (const [index, url] of restore.entries()) {
+            void openTab({ url, activate: index === activeIndex });
+        }
+    } else {
+        void openTab({ url: normalizeWebUrl(params.url) || null, activate: true });
+    }
+    return container;
+}

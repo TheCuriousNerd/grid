@@ -3,6 +3,21 @@ import test from 'node:test';
 
 import { sanitizeBrowserUrl } from '../electron/browser-urls.js';
 import webBrowser, {
+    MAX_PANEL_TABS,
+    PANEL_HISTORY_KEY,
+    PANEL_HOME_KEY,
+    PANEL_PLACED_TABS_KEY,
+    PANEL_SESSION_KEY,
+    clearBrowsingHistory,
+    readBrowsingHistory,
+    readHomeUrl,
+    readPanelSession,
+    readPlacedTabs,
+    recordBrowsingHistory,
+    writeHomeUrl,
+    writePanelSession,
+    writePlacedTabs,
+    buildBrowserGuestContent,
     PANEL_MAX_ZOOM_LEVEL,
     PANEL_MIN_ZOOM_LEVEL,
     PANEL_ZOOM_KEY,
@@ -598,4 +613,547 @@ test('B toggles the desktop browser panel and leaves placed ones alone', async (
         if (typeof dispose === 'function') dispose();
     }
     assert.equal(state.actions.has('toggleBrowser'), false);
+});
+
+// ---------------------------------------------------------------------------
+// What the browser remembers, and the tabbed panel chrome that drives it
+// ---------------------------------------------------------------------------
+
+// A localStorage-shaped core.storage, matching the zoom test's stub plus the
+// remove() the versioned records use.
+function createStorageGrid() {
+    const documents = new Map();
+    const grid = {
+        modules: {
+            get: (id) => (id === 'core.storage'
+                ? {
+                    api: {
+                        get: (key, fallback) => (documents.has(key) ? documents.get(key) : fallback),
+                        set: (key, value) => { documents.set(key, value); return true; },
+                        remove: (key) => { documents.delete(key); return true; }
+                    }
+                }
+                : null)
+        }
+    };
+    return { grid, documents };
+}
+
+test('the home page is stored per profile, validated, and resettable', () => {
+    const { grid, documents } = createStorageGrid();
+    // Nothing set: callers fall back to the default rather than reading a null.
+    assert.equal(readHomeUrl(grid), null);
+
+    assert.equal(writeHomeUrl('example.com/start', grid), true);
+    assert.equal(readHomeUrl(grid), 'https://example.com/start');
+    assert.equal(documents.get(PANEL_HOME_KEY).version, 1);
+
+    // Only addresses a panel could actually open.
+    for (const hostile of ['javascript:alert(1)', 'file:///etc/passwd', '', '   ', null]) {
+        writeHomeUrl(hostile, grid);
+        assert.equal(readHomeUrl(grid), null, String(hostile));
+        writeHomeUrl('https://example.com/start', grid);
+    }
+    // Clearing goes back to the default rather than storing an empty home.
+    writeHomeUrl(null, grid);
+    assert.equal(readHomeUrl(grid), null);
+    assert.equal(documents.has(PANEL_HOME_KEY), false);
+
+    // A record from another version is ignored rather than half-read.
+    documents.set(PANEL_HOME_KEY, { version: 99, url: 'https://evil.example/' });
+    assert.equal(readHomeUrl(grid), null);
+
+    const bare = { modules: { get: () => null } };
+    assert.equal(readHomeUrl(bare), null);
+    assert.equal(writeHomeUrl('https://example.com/', bare), false);
+});
+
+test('browsing history is capped, deduped, and kept out of everything replicated', () => {
+    const { grid, documents } = createStorageGrid();
+    assert.deepEqual(readBrowsingHistory(grid), []);
+
+    recordBrowsingHistory({ url: 'https://a.example/one', title: 'One' }, grid);
+    recordBrowsingHistory({ url: 'https://b.example/two', title: 'Two' }, grid);
+    // Newest first, which is the order the panel lists them in.
+    assert.deepEqual(readBrowsingHistory(grid).map((e) => e.url),
+        ['https://b.example/two', 'https://a.example/one']);
+
+    // A panel pushes state on every loading toggle and in-page navigation, so
+    // the same address twice in a row must not grow the record...
+    assert.equal(recordBrowsingHistory({ url: 'https://b.example/two', title: 'Two' }, grid), false);
+    assert.equal(readBrowsingHistory(grid).length, 2);
+    // ...but a title that arrives after the navigation still lands.
+    recordBrowsingHistory({ url: 'https://c.example/', title: '' }, grid);
+    recordBrowsingHistory({ url: 'https://c.example/', title: 'Titled later' }, grid);
+    assert.equal(readBrowsingHistory(grid)[0].title, 'Titled later');
+    assert.equal(readBrowsingHistory(grid).length, 3);
+
+    // One entry per address, ordered by when it was last seen. Two tabs push
+    // state at once, so a title can arrive after another tab has already
+    // reported something else — the entry it belongs to must still get it.
+    recordBrowsingHistory({ url: 'https://d.example/', title: '' }, grid);
+    recordBrowsingHistory({ url: 'https://other.example/', title: 'Other tab' }, grid);
+    recordBrowsingHistory({ url: 'https://d.example/', title: 'Arrived late' }, grid);
+    const withTitle = readBrowsingHistory(grid);
+    assert.equal(withTitle[0].url, 'https://d.example/');
+    assert.equal(withTitle[0].title, 'Arrived late');
+    assert.equal(withTitle.filter((e) => e.url === 'https://d.example/').length, 1);
+    // Revisiting moves an address to the front instead of duplicating it, and a
+    // visit with no title of its own keeps the one already learned.
+    recordBrowsingHistory({ url: 'https://a.example/one', title: '' }, grid);
+    const revisited = readBrowsingHistory(grid);
+    assert.equal(revisited[0].url, 'https://a.example/one');
+    assert.equal(revisited[0].title, 'One');
+    assert.equal(revisited.filter((e) => e.url === 'https://a.example/one').length, 1);
+
+    // Unusable addresses never enter the record.
+    for (const hostile of ['javascript:alert(1)', 'file:///etc/passwd', null, undefined]) {
+        assert.equal(recordBrowsingHistory({ url: hostile }, grid), false, String(hostile));
+    }
+    // Page-controlled titles are bounded.
+    recordBrowsingHistory({ url: 'https://long.example/', title: 'x'.repeat(5000) }, grid);
+    assert.equal(readBrowsingHistory(grid)[0].title.length, 300);
+
+    for (let i = 0; i < 400; i++) {
+        recordBrowsingHistory({ url: `https://n${i}.example/`, title: `n${i}` }, grid);
+    }
+    const entries = readBrowsingHistory(grid);
+    assert.equal(entries.length, 300);
+    assert.equal(entries[0].url, 'https://n399.example/');
+
+    clearBrowsingHistory(grid);
+    assert.deepEqual(readBrowsingHistory(grid), []);
+    assert.equal(documents.has(PANEL_HISTORY_KEY), false);
+});
+
+test('a panel remembers the pages it had open, per profile and per anchor', () => {
+    const { grid, documents } = createStorageGrid();
+    assert.equal(readPanelSession(grid), null);
+
+    writePanelSession({ tabs: ['https://a.example/', 'b.example'], activeIndex: 1 }, grid);
+    assert.deepEqual(readPanelSession(grid),
+        { tabs: ['https://a.example/', 'https://b.example/'], activeIndex: 1 });
+    assert.equal(documents.get(PANEL_SESSION_KEY).version, 1);
+
+    // A restored session can never exceed what a panel will hold.
+    writePanelSession({
+        tabs: Array.from({ length: 40 }, (_, i) => `https://n${i}.example/`),
+        activeIndex: 39
+    }, grid);
+    assert.equal(readPanelSession(grid).tabs.length, MAX_PANEL_TABS);
+    // An out-of-range active index degrades to the first tab.
+    assert.equal(readPanelSession(grid).activeIndex, 0);
+
+    // Closing every tab is a real state to remember: a stale session must not
+    // reappear after the user deliberately emptied the panel.
+    writePanelSession({ tabs: [], activeIndex: 0 }, grid);
+    assert.equal(readPanelSession(grid), null);
+    assert.equal(documents.has(PANEL_SESSION_KEY), false);
+
+    // Placed panels are keyed by their anchor, and the record is bounded.
+    writePlacedTabs('entity-1', { tabs: ['https://one.example/'], activeIndex: 0 }, grid);
+    writePlacedTabs('entity-2', { tabs: ['https://two.example/'], activeIndex: 0 }, grid);
+    assert.deepEqual(readPlacedTabs('entity-1', grid),
+        { tabs: ['https://one.example/'], activeIndex: 0 });
+    assert.equal(readPlacedTabs('nope', grid), null);
+    for (let i = 0; i < 40; i++) {
+        writePlacedTabs(`bulk-${i}`, { tabs: [`https://b${i}.example/`], activeIndex: 0 }, grid);
+    }
+    const panels = documents.get(PANEL_PLACED_TABS_KEY).panels;
+    assert.equal(Object.keys(panels).length, 32);
+    // Oldest-written anchors go first.
+    assert.equal(Object.hasOwn(panels, 'entity-1'), false);
+    assert.equal(Object.hasOwn(panels, 'bulk-39'), true);
+});
+
+// A DOM with the surface buildBrowserGuestContent actually uses. Deliberately
+// separate from createStubDocument above, which models the far smaller surface
+// the fallback iframe path needs.
+// cssText and the individual properties are one store in a real DOM, and the
+// panel sets its layout through cssText and then flips single properties — so a
+// style object that ignored cssText would report the wrong initial state.
+function createFakeStyle() {
+    const style = {};
+    let text = '';
+    Object.defineProperty(style, 'cssText', {
+        get: () => text,
+        set(value) {
+            text = String(value);
+            for (const part of text.split(';')) {
+                const [name, ...rest] = part.split(':');
+                if (!name.trim() || rest.length === 0) continue;
+                style[name.trim().replace(/-([a-z])/g, (_, c) => c.toUpperCase())] = rest.join(':').trim();
+            }
+        }
+    });
+    return style;
+}
+
+class PanelFakeElement {
+    constructor(tagName, ownerDocument) {
+        this.tagName = String(tagName).toUpperCase();
+        this.ownerDocument = ownerDocument;
+        this.parentNode = null;
+        this.children = [];
+        this.style = createFakeStyle();
+        this.attributes = new Map();
+        this.listeners = new Map();
+        this.textContent = '';
+        this.title = '';
+        this.value = '';
+        this.type = '';
+        this.disabled = false;
+        this.spellcheck = true;
+        this.offsetLeft = 0;
+        this.offsetTop = 0;
+        this.offsetHeight = 30;
+    }
+
+    append(...nodes) { for (const node of nodes) this.appendChild(node); }
+
+    appendChild(node) {
+        node.parentNode?.removeChild(node);
+        this.children.push(node);
+        node.parentNode = this;
+        return node;
+    }
+
+    removeChild(node) {
+        const index = this.children.indexOf(node);
+        if (index >= 0) this.children.splice(index, 1);
+        node.parentNode = null;
+        return node;
+    }
+
+    replaceChildren(...nodes) {
+        for (const child of this.children) child.parentNode = null;
+        this.children = [];
+        this.append(...nodes);
+    }
+
+    remove() { this.parentNode?.removeChild(this); }
+
+    prepend(...nodes) {
+        for (const [index, node] of nodes.entries()) {
+            node.parentNode?.removeChild(node);
+            this.children.splice(index, 0, node);
+            node.parentNode = this;
+        }
+    }
+
+    contains(node) {
+        return this === node || this.children.some((child) => child.contains(node));
+    }
+
+    setAttribute(name, value) { this.attributes.set(name, String(value)); }
+    getAttribute(name) { return this.attributes.has(name) ? this.attributes.get(name) : null; }
+    addEventListener(type, handler) {
+        const list = this.listeners.get(type) || [];
+        list.push(handler);
+        this.listeners.set(type, list);
+    }
+
+    /** Fire a listener the way a user would, and let handlers be async. */
+    fire(type, event = {}) {
+        const handlers = this.listeners.get(type) || [];
+        const results = handlers.map((handler) => handler({
+            stopPropagation() {}, preventDefault() {}, button: 0, ...event
+        }));
+        return Promise.all(results);
+    }
+
+    /** Depth-first search over the built chrome, since there is no CSS engine. */
+    find(predicate) {
+        for (const child of this.children) {
+            if (predicate(child)) return child;
+            const nested = child.find(predicate);
+            if (nested) return nested;
+        }
+        return null;
+    }
+
+    findAll(predicate, hits = []) {
+        for (const child of this.children) {
+            if (predicate(child)) hits.push(child);
+            child.findAll(predicate, hits);
+        }
+        return hits;
+    }
+
+    button(title) { return this.find((node) => node.title === title); }
+}
+
+function createPanelDocument() {
+    const doc = {
+        listeners: new Map(),
+        activeElement: null,
+        createElement(tag) { return new PanelFakeElement(tag, doc); },
+        addEventListener(type, handler) { doc.listeners.set(type, handler); },
+        removeEventListener(type) { doc.listeners.delete(type); }
+    };
+    return doc;
+}
+
+// A bridge that records everything and lets a test push main-process state.
+function createPanelBridge({ createFails = false } = {}) {
+    const calls = { created: [], mounted: [], commands: [], destroyed: [], forgotten: [] };
+    const listeners = new Map();
+    let counter = 0;
+    const bridge = {
+        browserPanel: {
+            async create(options) {
+                calls.created.push(options);
+                if (createFails) throw new Error('Too many browser panels are open');
+                const surfaceId = `surface-${++counter}`;
+                return { surfaceId, url: options.url || '', persist: options.persist === true };
+            },
+            async mount(surfaceId, hostId) { calls.mounted.push({ surfaceId, hostId }); return { mounted: true }; },
+            async command(surfaceId, action, payload) {
+                calls.commands.push({ surfaceId, action, payload });
+                if (action === 'pop-out') {
+                    if (bridge.popOutFails) throw new Error('Too many browser windows are open');
+                    return { poppedOut: true, id: 7, url: payload?.url || 'https://example.com/' };
+                }
+                return { attached: true };
+            },
+            async destroy(surfaceId) { calls.destroyed.push(surfaceId); return { destroyed: true }; },
+            forget(surfaceId) { calls.forgotten.push(surfaceId); return { forgotten: true }; },
+            onState(surfaceId, callback) {
+                listeners.set(surfaceId, callback);
+                return () => listeners.delete(surfaceId);
+            }
+        },
+        calls,
+        popOutFails: false,
+        /** Push a main-process state object at a surface. */
+        push(surfaceId, state) { listeners.get(surfaceId)?.(state); },
+        surfaces: () => [...listeners.keys()]
+    };
+    return bridge;
+}
+
+const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+test('a panel opens with tabs, and each tab is its own guest', async (t) => {
+    const { grid } = createStorageGrid();
+    globalThis.grid = grid;
+    t.after(() => { delete globalThis.grid; });
+    const doc = createPanelDocument();
+    const bridge = createPanelBridge();
+
+    const content = buildBrowserGuestContent({ url: 'https://example.com/' }, doc, bridge);
+    await settle();
+
+    // One surface, mounted into a host the preload can find by attribute.
+    assert.equal(bridge.calls.created.length, 1);
+    assert.deepEqual(bridge.calls.created[0], { url: 'https://example.com/', persist: false });
+    assert.equal(bridge.calls.mounted.length, 1);
+    const host = content.find((node) => node.getAttribute('data-grid-browser-host'));
+    assert.equal(bridge.calls.mounted[0].hostId, host.getAttribute('data-grid-browser-host'));
+    // The wheel opt-out is load-bearing for placed panels.
+    assert.equal(host.getAttribute('data-grid-window-wheel-control'), 'true');
+
+    // A second tab is a second surface with its own host, and only one is shown.
+    const newTab = content.find((node) => node.getAttribute('aria-label') === 'New tab');
+    await newTab.fire('click');
+    await settle();
+    assert.equal(bridge.calls.created.length, 2);
+    const hosts = content.findAll((node) => node.getAttribute('data-grid-browser-host'));
+    assert.equal(hosts.length, 2);
+    assert.deepEqual(hosts.map((node) => node.style.display), ['none', 'block']);
+
+    // Closing a tab releases its guest in main, not just its DOM.
+    const closers = content.findAll((node) => node.title === 'Close tab');
+    assert.equal(closers.length, 2);
+    await closers[1].fire('click');
+    await settle();
+    assert.deepEqual(bridge.calls.destroyed, ['surface-2']);
+    assert.equal(content.findAll((node) => node.getAttribute('data-grid-browser-host')).length, 1);
+
+    // The panel's open pages are remembered so reopening restores them.
+    bridge.push('surface-1', { url: 'https://example.com/page', title: 'Example' });
+    await new Promise((resolve) => setTimeout(resolve, 450));
+    assert.deepEqual(readPanelSession(grid).tabs, ['https://example.com/page']);
+    assert.equal(readBrowsingHistory(grid)[0].title, 'Example');
+
+    await content._gridBrowserPanel.release();
+});
+
+test('a panel restores the pages it had open instead of a blank address bar', async (t) => {
+    const { grid } = createStorageGrid();
+    globalThis.grid = grid;
+    t.after(() => { delete globalThis.grid; });
+    const bridge = createPanelBridge();
+
+    const content = buildBrowserGuestContent({}, createPanelDocument(), bridge, {
+        restoreTabs: ['https://one.example/', 'https://two.example/', 'https://three.example/'],
+        restoreActiveIndex: 2
+    });
+    await settle();
+
+    assert.deepEqual(bridge.calls.created.map((c) => c.url),
+        ['https://one.example/', 'https://two.example/', 'https://three.example/']);
+    const hosts = content.findAll((node) => node.getAttribute('data-grid-browser-host'));
+    // The tab the user was last looking at is the one shown.
+    assert.deepEqual(hosts.map((node) => node.style.display), ['none', 'none', 'block']);
+    await content._gridBrowserPanel.release();
+});
+
+test('a page in full screen fills the 2D window and Grid keeps the way out', async (t) => {
+    const { grid } = createStorageGrid();
+    globalThis.grid = grid;
+    t.after(() => { delete globalThis.grid; });
+    const doc = createPanelDocument();
+    const bridge = createPanelBridge();
+    const content = buildBrowserGuestContent({ url: 'https://example.com/' }, doc, bridge);
+    await settle();
+
+    const chrome = content.children[0];
+    assert.equal(chrome.style.display, 'flex');
+    const leave = content.button('Leave full screen');
+    assert.equal(leave.style.display, 'none');
+
+    bridge.push('surface-1', {
+        url: 'https://example.com/', fullscreen: true, fullscreenContained: true
+    });
+
+    // Out of the window body and over the title bar, so the page covers the
+    // whole 2D window — and no transform is written, which WindowManager reads
+    // elsewhere as "this window is placed in the world".
+    assert.equal(content.style.position, 'absolute');
+    assert.equal(content.style.inset, '0');
+    assert.equal(content.style.transform, undefined);
+    assert.equal(chrome.style.display, 'none');
+    // Grid's own affordance, because the page is covering the panel's chrome.
+    assert.equal(leave.style.display, 'block');
+
+    await leave.fire('click');
+    assert.deepEqual(bridge.calls.commands.at(-1),
+        { surfaceId: 'surface-1', action: 'exit-fullscreen', payload: undefined });
+
+    bridge.push('surface-1', { url: 'https://example.com/', fullscreen: false });
+    assert.equal(content.style.position, '');
+    assert.equal(chrome.style.display, 'flex');
+    assert.equal(leave.style.display, 'none');
+
+    // A page whose full screen was NOT contained says so, because the user is
+    // then looking at a page over all of Grid.
+    bridge.push('surface-1', {
+        url: 'https://example.com/', fullscreen: true, fullscreenContained: false
+    });
+    const status = chrome.children.at(-1);
+    assert.match(status.textContent, /fills the Grid window/);
+    await content._gridBrowserPanel.release();
+});
+
+test('the home button navigates home and its context menu sets it', async (t) => {
+    const { grid } = createStorageGrid();
+    globalThis.grid = grid;
+    t.after(() => { delete globalThis.grid; });
+    const doc = createPanelDocument();
+    const bridge = createPanelBridge();
+    const content = buildBrowserGuestContent({ url: 'https://example.com/' }, doc, bridge);
+    await settle();
+    bridge.push('surface-1', { url: 'https://example.com/page', title: 'Example' });
+
+    const home = content.find((node) => /^Home/.test(node.title || ''));
+    assert.ok(home, 'the panel has a home button');
+    await home.fire('click');
+    // No home set yet, so the default start page.
+    assert.deepEqual(bridge.calls.commands.at(-1).payload, { url: DEFAULT_START_URL });
+
+    // Right-click offers the home-page actions.
+    await home.fire('contextmenu');
+    const menu = content.findAll((node) => node.tagName === 'BUTTON'
+        && node.textContent === 'Set current page as home');
+    assert.equal(menu.length, 1);
+    await menu[0].fire('click');
+    assert.equal(readHomeUrl(grid), 'https://example.com/page');
+
+    await home.fire('click');
+    assert.deepEqual(bridge.calls.commands.at(-1).payload, { url: 'https://example.com/page' });
+
+    // And resetting goes back to the default.
+    await home.fire('contextmenu');
+    const reset = content.find((node) => node.textContent === 'Use the default home page');
+    await reset.fire('click');
+    assert.equal(readHomeUrl(grid), null);
+    await content._gridBrowserPanel.release();
+});
+
+test('history lists visited pages and opens them again', async (t) => {
+    const { grid } = createStorageGrid();
+    globalThis.grid = grid;
+    t.after(() => { delete globalThis.grid; });
+    recordBrowsingHistory({ url: 'https://visited.example/page', title: 'Visited' }, grid);
+    const bridge = createPanelBridge();
+    const content = buildBrowserGuestContent({ url: 'https://example.com/' }, createPanelDocument(), bridge);
+    await settle();
+
+    const historyButton = content.button('History');
+    await historyButton.fire('click');
+    const row = content.find((node) => node.title === 'https://visited.example/page');
+    assert.ok(row, 'the visited page is listed');
+    await row.fire('click');
+    assert.deepEqual(bridge.calls.commands.at(-1),
+        { surfaceId: 'surface-1', action: 'navigate', payload: { url: 'https://visited.example/page' } });
+
+    // Clearing empties the list rather than leaving stale rows on screen.
+    await historyButton.fire('click');
+    await historyButton.fire('click');
+    const clear = content.button('Clear browsing history');
+    await clear.fire('click');
+    assert.deepEqual(readBrowsingHistory(grid), []);
+    assert.equal(content.find((node) => node.title === 'https://visited.example/page'), null);
+    await content._gridBrowserPanel.release();
+});
+
+test('a pop-out that fails keeps the tab instead of emptying the panel', async (t) => {
+    const { grid } = createStorageGrid();
+    globalThis.grid = grid;
+    t.after(() => { delete globalThis.grid; });
+    const bridge = createPanelBridge();
+    const content = buildBrowserGuestContent({ url: 'https://example.com/' }, createPanelDocument(), bridge);
+    await settle();
+    bridge.push('surface-1', { url: 'https://example.com/' });
+
+    bridge.popOutFails = true;
+    const popOut = content.button('Open in a desktop browser window');
+    await popOut.fire('click');
+    await settle();
+    // The surface is intact — main opens the window before it gives it up — so
+    // the tab stays and the panel says what happened.
+    assert.deepEqual(bridge.calls.destroyed, []);
+    assert.deepEqual(bridge.calls.forgotten, []);
+    assert.equal(content.findAll((node) => node.getAttribute('data-grid-browser-host')).length, 1);
+    const status = content.children[0].children.at(-1);
+    assert.match(status.textContent, /Too many browser windows/);
+
+    // When it works, the tab is handed over: main released the surface, so the
+    // bridge is told to drop its side too.
+    bridge.popOutFails = false;
+    await popOut.fire('click');
+    await settle();
+    assert.deepEqual(bridge.calls.forgotten, ['surface-1']);
+    // An empty panel with a window handle closes; this one has none, so it opens
+    // a fresh tab rather than becoming a white box.
+    assert.equal(content.findAll((node) => node.getAttribute('data-grid-browser-host')).length, 1);
+    await content._gridBrowserPanel.release();
+});
+
+test('the pop-out asks for a page even when the panel never navigated', async (t) => {
+    const { grid } = createStorageGrid();
+    globalThis.grid = grid;
+    t.after(() => { delete globalThis.grid; });
+    const bridge = createPanelBridge();
+    const content = buildBrowserGuestContent({}, createPanelDocument(), bridge);
+    await settle();
+
+    // The case that used to destroy the panel and open nothing: press B, click
+    // the pop-out button, with the panel still on about:blank.
+    await content.button('Open in a desktop browser window').fire('click');
+    await settle();
+    const popOut = bridge.calls.commands.find((call) => call.action === 'pop-out');
+    assert.equal(popOut.payload.url, DEFAULT_START_URL);
+    await content._gridBrowserPanel.release();
 });

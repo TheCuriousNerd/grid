@@ -11,12 +11,34 @@ newest majors, and 43 is the newest. It is also the last major that publishes
 Windows 32-bit binaries — Electron 44 removes `ia32`, so `build:win` must lose its
 32-bit target before that bump. Electron 43 requires macOS 12 or later.
 
-Two properties of the browser panel are empirical findings about Electron rather
-than documented contracts, and both must be re-measured on every Electron bump
-(they were re-verified on 43): the `webPreferences.partition` rewrite inside
-`will-attach-webview` binding a guest to the rewritten session, and Electron's
-own webview implementation calling `attachShadow` in the main world — which is
-the only reason `src/core/guestIsolation.js` exists.
+Several properties of the browser panel are empirical findings about Electron
+rather than documented contracts, and every one must be re-measured on each
+Electron bump (all were verified on 43):
+
+- The `webPreferences.partition` rewrite inside `will-attach-webview` binds a
+  guest to the rewritten session.
+- Electron's own webview implementation calls `attachShadow` in the main world —
+  the only reason `src/core/guestIsolation.js` exists.
+- A guest's HTML full screen promotes Electron's internal `<iframe>` into the
+  embedder document's top layer at the viewport box, and **nothing contains it**:
+  transform, will-change, `contain:layout`, `contain:layout paint`,
+  `contain:strict`, filter, perspective and backdrop-filter on an ancestor were
+  all measured escaping to the viewport, and author `!important` loses to the UA
+  rule. `document.exitFullscreen()` in the embedder also ends the guest's full
+  screen, so the embedder cannot opt out while the guest stays in. This is why
+  `electron/browser-fullscreen.js` answers the Fullscreen API inside the guest
+  instead, and why the panel — not Chromium — decides what full screen fills.
+- `Page.addScriptToEvaluateOnNewDocument` over a guest's own debugger reaches
+  every frame (top document, same-origin subframe and `about:blank` subframe all
+  ran it once), while `session.registerPreloadScript({type:'frame'})` reached
+  only the top document without `nodeIntegrationInSubFrames`. Video players live
+  in subframes, so that difference chooses the injection mechanism.
+  `webContents.debugger.attach()` also works while `--remote-debugging-port` is
+  in use.
+- Hiding a tab's host div with `display:none` keeps its guest alive with no
+  re-attach: the document keeps its identity, timers keep running and
+  requestAnimationFrame pauses. That is what makes a panel's background tabs
+  cheap and is why they are mounted guests rather than saved URLs.
 
 ## Sources of Truth
 
