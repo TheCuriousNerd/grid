@@ -6845,12 +6845,23 @@ export class WorldInteractions {
         const activeCamera = interactionCamera(scene);
         if (!activeCamera || !entities?.api?.getAll) return;
 
+        // Components such as Parent / Attachment can own the rendered pose
+        // without rewriting the entity's authored position. Test the live
+        // visual root instead so a marquee neither catches the old anchor nor
+        // misses the object where it is currently drawn. Deliberately avoid
+        // setFromObject(): particle emitters and other component visuals may
+        // extend far beyond the object and should not enlarge its selection
+        // target.
+        const selectionPoint = new THREE.Vector3();
         for (const entity of entities.api.getAll()) {
             if (entity.type === 'core:avatar' || !entity.mesh?.visible) continue;
             if (!this._canLocally(
                 'entity:modify', entity.data?.owner, entity.data?.mutationAccess)) continue;
 
-            const v = entity.position.clone().project(activeCamera);
+            entity.mesh.updateWorldMatrix?.(true, false);
+            entity.mesh.getWorldPosition(selectionPoint);
+            const v = selectionPoint.project(activeCamera);
+            if (![v.x, v.y, v.z].every(Number.isFinite)) continue;
             if (v.z < -1 || v.z > 1) continue; // behind the camera / out of range
 
             const sx = (v.x + 1) / 2 * window.innerWidth;
