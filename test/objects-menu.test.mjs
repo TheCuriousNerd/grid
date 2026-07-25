@@ -5641,32 +5641,94 @@ test('transform fields preview while they are edited and commit once', (t) => {
         'a run of previews collapses into a single undo entry');
 });
 
-test('a transform field that loses focus without changing releases its edit', (t) => {
-    const object = makePropertyEditObject('reverted-cube', {
+// A child whose parent actually resolves, so editing it really does suspend
+// the attachment — a broken parent is deliberately left directly editable.
+function makeAttachedPair(t, childId) {
+    const parent = makePropertyEditObject(`${childId}-parent`);
+    const child = makePropertyEditObject(childId, {
         components: [{
-            id: 'attachment-reverted-cube',
+            id: `attachment-${childId}`,
             type: 'parent-attachment',
             enabled: true,
-            properties: { parentObjectId: 'missing-parent' }
+            properties: { parentObjectId: `${childId}-parent`, localX: 1 }
         }]
     });
-    const harness = createHarness(t, { entities: [object], activeIds: [object.id] });
-    harness.modulesById.get('core.entities').api.get = (id) =>
-        id === object.id ? object : null;
+    const harness = createHarness(t, {
+        entities: [parent, child],
+        activeIds: [parent.id, child.id]
+    });
+    const byId = new Map([[parent.id, parent], [child.id, child]]);
+    harness.modulesById.get('core.entities').api.get = (id) => byId.get(id) || null;
+    harness.modulesById.get('core.spaces').api.getActiveEntityIds = () => new Set(byId.keys());
+    return { parent, child, harness };
+}
+
+test('a transform field that loses focus without changing releases its edit', (t) => {
+    const { child, harness } = makeAttachedPair(t, 'reverted-cube');
 
     const interactions = new WorldInteractions(harness.grid, harness.windowManager);
-    const pane = interactions._buildPropertiesPane(object);
+    const pane = interactions._buildPropertiesPane(child);
     const posX = propertyRow(pane, 'Position').children[1];
 
     posX.value = '5';
     posX.dispatch('input');
-    posX.value = '0';
+    assert.equal(child._suspendParentAttachment, true,
+        'previewing a parented object suspends its attachment');
+    posX.value = String(child.position.x);
     posX.dispatch('input');
     // No change event: the value ended where it started.
     posX.dispatch('blur');
-    assert.equal(object._suspendParentAttachment, undefined,
+    assert.equal(child._suspendParentAttachment, undefined,
         'blur releases the attachment suspend the first preview opened');
-    assert.equal(object._parentAttachmentTransformEdit, undefined);
+    assert.equal(child._parentAttachmentTransformEdit, undefined);
+});
+
+test('disposing the pane settles a preview the removed field never blurred', (t) => {
+    // Removing a focused input emits no blur or change, so a Properties
+    // refresh, tab switch, window close or core.ui reload has to settle the
+    // edit itself — otherwise the attachment suspend it holds is stranded.
+    const { child, harness } = makeAttachedPair(t, 'disposed-edit-cube');
+    const commits = [];
+    harness.modulesById.get('core.spaces').api.commitEntityTransform = (id) => {
+        commits.push(id);
+        return true;
+    };
+
+    const interactions = new WorldInteractions(harness.grid, harness.windowManager);
+    const options = interactions._buildPropertiesOptions(
+        child.id,
+        'Properties',
+        { entityId: child.id, tab: 'Properties' }
+    );
+    const pane = options.content.querySelector('.entity-properties-display-label').parentNode.parentNode;
+    const posX = propertyRow(pane, 'Position').children[1];
+
+    posX.value = '6';
+    posX.dispatch('input');
+    assert.equal(child.position.x, 6, 'the edit is previewed and still open');
+    assert.equal(child._suspendParentAttachment, true);
+    assert.equal(commits.length, 0);
+
+    // The window closes with the field still focused and never blurred.
+    options.onDispose();
+    assert.equal(child._suspendParentAttachment, undefined,
+        'disposal releases the attachment suspend the preview opened');
+    assert.equal(child._parentAttachmentTransformEdit, undefined);
+    // Settling a parented object folds the edited world pose back into the
+    // attachment's local transform and restores its authored position.
+    assert.equal(
+        child.data.components[0].properties.localX, 6,
+        'the previewed value is kept, not reverted'
+    );
+    assert.ok(commits.length >= 1, 'the stranded edit is persisted');
+    assert.equal(interactions.history.undoStack.length, 1,
+        'and is undoable rather than being lost from history');
+    const committedCount = commits.length;
+
+    // A second disposal must not re-settle an already-settled edit.
+    options.onDispose();
+    assert.equal(commits.length, committedCount);
+    assert.equal(interactions.history.undoStack.length, 1);
 });
 
 test('the colour swatch previews a native pick that fires no input event', (t) => {
