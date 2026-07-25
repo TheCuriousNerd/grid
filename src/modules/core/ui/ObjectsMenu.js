@@ -2139,6 +2139,11 @@ export class ObjectsMenu {
 
     _restoreMeshToAuthoredTransform(entity) {
         if (!entity?.mesh) return;
+        // Reclaim automatic matrix composition from an attachment that was
+        // rendering shear through a manually written matrix.
+        if (typeof entity.mesh.matrixAutoUpdate === 'boolean') {
+            entity.mesh.matrixAutoUpdate = true;
+        }
         if (entity.mesh.position?.copy && entity.position) entity.mesh.position.copy(entity.position);
         if (entity.mesh.rotation?.copy && entity.rotation) entity.mesh.rotation.copy(entity.rotation);
         if (entity.mesh.scale?.copy && entity.scale) entity.mesh.scale.copy(entity.scale);

@@ -2548,8 +2548,10 @@ export class SpaceManager {
         if (Object.prototype.hasOwnProperty.call(entity?.data || {}, 'animate')) {
             patch.animate = entity.data.animate === true;
         }
-        if (Object.prototype.hasOwnProperty.call(entity?.data || {}, 'rotate')) {
-            patch.rotate = entity.data.rotate === true;
+        for (const flag of ['rotate', 'rotateX', 'rotateZ']) {
+            if (Object.prototype.hasOwnProperty.call(entity?.data || {}, flag)) {
+                patch[flag] = entity.data[flag] === true;
+            }
         }
         if (Object.prototype.hasOwnProperty.call(entity?.data || {}, 'rotationSpeed')) {
             patch.rotationSpeed = normalizeObjectRotationSpeed(entity.data.rotationSpeed);
@@ -2685,10 +2687,12 @@ export class SpaceManager {
             entity.data.animate = properties.animate;
             applied = true;
         }
-        if (Object.prototype.hasOwnProperty.call(properties, 'rotate')
-            && typeof properties.rotate === 'boolean') {
-            entity.data.rotate = properties.rotate;
-            applied = true;
+        for (const flag of ['rotate', 'rotateX', 'rotateZ']) {
+            if (Object.prototype.hasOwnProperty.call(properties, flag)
+                && typeof properties[flag] === 'boolean') {
+                entity.data[flag] = properties[flag];
+                applied = true;
+            }
         }
         if (Object.prototype.hasOwnProperty.call(properties, 'rotationSpeed')
             && Number.isFinite(Number(properties.rotationSpeed))) {
