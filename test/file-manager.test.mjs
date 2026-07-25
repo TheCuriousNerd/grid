@@ -9,6 +9,7 @@ import {
     isGridInternalDrag,
     normalizeFileDataPolicy
 } from '../src/modules/core/files/FileManager.js';
+import { DirectoryEntity } from '../src/modules/core/files/entities/DirectoryEntity.js';
 import { FileEntity } from '../src/modules/core/files/entities/FileEntity.js';
 import { Entity } from '../src/modules/core/entities/Entity.js';
 import CoreFiles, { refreshFileVisualBehavior } from '../src/modules/core/files/index.js';
@@ -3929,6 +3930,133 @@ test('folder import skips reference-sized children and copies smaller siblings',
     assert.match(notifications.at(-1)?.message || '', /drop individually/i);
 });
 
+// A folder whose spawn loop is still running owns entities that exist in the
+// scene but are not yet listed in childEntities. Collapsing or destroying the
+// folder has to account for them, or they stay in the world forever with
+// nothing left to despawn them.
+function makePendingFolder(children) {
+    const spawned = [];
+    const removed = [];
+    const pending = [];
+    const directory = Object.assign(Object.create(DirectoryEntity.prototype), {
+        id: 'pending-expand-folder',
+        data: { name: 'Pending', owner: 'local-key' },
+        position: new THREE.Vector3(),
+        children,
+        childEntities: [],
+        childContainer: new THREE.Group(),
+        platform: null,
+        platformGrid: null,
+        expanded: true,
+        _emit() {},
+        grid: {
+            modules: {
+                get: (id) => id === 'core.entities'
+                    ? {
+                        api: {
+                            remove: (entityId) => removed.push(entityId),
+                            spawn: (type, data) => new Promise((resolve) => {
+                                const entity = { id: `spawned-${spawned.length}` };
+                                spawned.push({ type, data, entity });
+                                pending.push(() => resolve(entity));
+                            })
+                        }
+                    }
+                    : null
+            }
+        }
+    });
+    // Settle the spawn the loop is currently waiting on.
+    const settle = async () => {
+        pending.shift()?.();
+        await new Promise((resolve) => setImmediate(resolve));
+    };
+    return { directory, spawned, removed, settle };
+}
+
+test('collapsing a folder mid-expand removes the child that spawns late', async () => {
+    const { directory, spawned, removed, settle } = makePendingFolder([
+        { cid: 'a', name: 'a.txt' },
+        { cid: 'b', name: 'b.txt' },
+        { cid: 'c', name: 'c.txt' }
+    ]);
+
+    const expansion = directory.expand();
+    await settle(); // first child lands while the folder is still open
+    assert.deepEqual(directory.childEntities, ['spawned-0']);
+    assert.equal(spawned.length, 2, 'the second child is already in flight');
+
+    directory.expanded = false;
+    directory.collapse();
+    assert.deepEqual(removed, ['spawned-0'],
+        'collapse despawns what the loop had already handed over');
+
+    await settle(); // the in-flight child resolves onto a collapsed folder
+    await expansion;
+
+    assert.equal(spawned.length, 2, 'the superseded loop stops spawning');
+    assert.deepEqual(removed, ['spawned-0', 'spawned-1'],
+        'the child that finished after the collapse is removed too');
+    assert.deepEqual(directory.childEntities, []);
+});
+
+test('destroying a folder mid-expand leaves no orphaned children', async () => {
+    const { directory, spawned, removed, settle } = makePendingFolder([
+        { cid: 'a', name: 'a.txt' },
+        { cid: 'b', name: 'b.txt' },
+        { cid: 'c', name: 'c.txt' }
+    ]);
+
+    const expansion = directory.expand();
+    await settle();
+    assert.deepEqual(directory.childEntities, ['spawned-0']);
+
+    directory.onDestroy();
+    await settle();
+    await expansion;
+
+    assert.equal(spawned.length, 2, 'no child spawns onto a destroyed folder');
+    assert.deepEqual(removed, ['spawned-0', 'spawned-1']);
+    assert.deepEqual(directory.childEntities, []);
+    assert.equal(directory.platform, null);
+
+    // A re-expand after destroy would rebuild the platform and repopulate the
+    // scene from a folder core.entities has already dropped.
+    await directory.expand();
+    assert.equal(spawned.length, 2);
+    assert.equal(directory.platform, null);
+});
+
+test('overlapping folder refreshes spawn each child exactly once', async () => {
+    const children = [{ cid: 'a', name: 'a.txt' }, { cid: 'b', name: 'b.txt' }];
+    const { directory, spawned, removed, settle } = makePendingFolder(children);
+    directory.updateCountLabel = () => {};
+
+    const expansion = directory.expand();
+    await settle();
+
+    // Two adds land back to back while the first expansion is still spawning:
+    // unserialized refreshes would interleave and duplicate the metadata.
+    children.push({ cid: 'c', name: 'c.txt' });
+    const first = directory._refreshExpanded();
+    children.push({ cid: 'd', name: 'd.txt' });
+    const second = directory._refreshExpanded();
+
+    for (let i = 0; i < 12; i++) await settle();
+    await Promise.all([expansion, first, second]);
+
+    const live = spawned
+        .filter(({ entity }) => !removed.includes(entity.id))
+        .map(({ data }) => data.childId);
+    assert.deepEqual(live, ['a', 'b', 'c', 'd'],
+        'the last refresh owns the platform, with no leftovers from earlier runs');
+    assert.deepEqual(
+        directory.childEntities,
+        spawned.filter(({ entity }) => !removed.includes(entity.id))
+            .map(({ entity }) => entity.id),
+        'every live child is tracked for despawn');
+});
+
 test('automatic downloads emit terminal events for unreachable and cached providers', async (t) => {
     const unreachable = {
         id: 'unreachable-auto-file',
@@ -4320,6 +4448,210 @@ test('large transfer pulls one bounded chunk at a time and resumes a durable par
 
     await new Promise((resolve) => setImmediate(resolve));
     assert.equal(provider.activeUploads.size, 0);
+});
+
+test('a chunk-zero partial session race observes the durable winner without sharing its token',
+    async (t) => {
+    const bytes = new Uint8Array(Buffer.from('session-race-content'));
+    const hash = createHash('sha256').update(bytes).digest('hex');
+    const fileId = 'session-race-file';
+    const providerKey = 'session-race-provider';
+    const requesterKey = 'session-race-requester';
+    const durableSession = '77777777-7777-4777-8777-777777777777';
+    const hub = new NetworkHub();
+    const requesterStorage = makeStorage();
+    const savePartialChunk =
+        requesterStorage.api.savePartialChunk.bind(requesterStorage.api);
+    let saveAttempts = 0;
+    let blobChecks = 0;
+    const savedSessions = [];
+    requesterStorage.api.hasBlob = async (savedHash) => {
+        blobChecks++;
+        if (blobChecks === 2) {
+            requesterStorage.blobs.set(savedHash, new Uint8Array(bytes));
+            requesterStorage.partials.delete(savedHash);
+        }
+        return requesterStorage.blobs.has(savedHash);
+    };
+    requesterStorage.api.savePartialChunk = async (savedHash, seq, chunk, meta) => {
+        saveAttempts++;
+        savedSessions.push(meta.session);
+        if (saveAttempts === 1) {
+            requesterStorage.partials.set(savedHash, {
+                total: meta.total,
+                size: meta.size,
+                chunkSize: meta.chunkSize,
+                session: durableSession,
+                chunks: new Map()
+            });
+            return {
+                success: false,
+                error: 'Partial belongs to a different session',
+                status: 409
+            };
+        }
+        return await savePartialChunk(savedHash, seq, chunk, meta);
+    };
+
+    const providerEntity = {
+        id: 'session-race-provider-file',
+        type: 'core:file',
+        data: {
+            id: 'session-race-provider-file',
+            name: 'race.bin',
+            size: bytes.byteLength,
+            hash,
+            owner: providerKey,
+            state: 'local'
+        }
+    };
+    const requesterEntity = {
+        id: fileId,
+        type: 'core:file',
+        data: {
+            id: fileId,
+            name: 'race.bin',
+            size: bytes.byteLength,
+            hash,
+            owner: providerKey,
+            state: 'remote'
+        },
+        updateVisualState(state) { this.data.state = state; },
+        setTransferProgress(progress) { this.progress = progress; }
+    };
+    const provider = new FileManager(makeGrid({
+        network: hub.add('session-race-provider-peer', providerKey),
+        storage: makeStorage(),
+        entity: providerEntity,
+        userKey: providerKey
+    }));
+    const requester = new FileManager(makeGrid({
+        network: hub.add('session-race-requester-peer', requesterKey),
+        storage: requesterStorage,
+        entity: requesterEntity,
+        userKey: requesterKey,
+        context: { type: 'visiting', owner: providerKey, targetLayer: 0 }
+    }));
+    t.after(() => {
+        provider.destroy();
+        requester.destroy();
+    });
+    provider.blobsByHash.set(hash, new Blob([bytes]));
+    provider._setupTransferHandlers();
+    requester._setupTransferHandlers();
+
+    const completed = waitFor(requester, 'transfer-complete');
+    assert.equal((await requester.requestTransfer(fileId, providerKey)).ok, true);
+    const finalSnapshot = await completed;
+
+    assert.equal(finalSnapshot.state, 'available');
+    assert.equal(requesterEntity.data.state, 'local');
+    assert.equal(saveAttempts, 1);
+    assert.equal(savedSessions.includes(durableSession), false);
+    assert.deepEqual(requesterStorage.blobs.get(hash), bytes);
+});
+
+test('a chunk-zero loser restarts with its own token when the durable owner cancels',
+    async (t) => {
+    const bytes = new Uint8Array(Buffer.from('session-owner-cancel-content'));
+    const hash = createHash('sha256').update(bytes).digest('hex');
+    const fileId = 'session-owner-cancel-file';
+    const providerKey = 'session-owner-cancel-provider';
+    const requesterKey = 'session-owner-cancel-requester';
+    const durableSession = '88888888-8888-4888-8888-888888888888';
+    const hub = new NetworkHub();
+    const requesterStorage = makeStorage();
+    const savePartialChunk =
+        requesterStorage.api.savePartialChunk.bind(requesterStorage.api);
+    const getPartial = requesterStorage.api.getPartial.bind(requesterStorage.api);
+    const savedSessions = [];
+    let saveAttempts = 0;
+    let competingReads = 0;
+    requesterStorage.api.savePartialChunk = async (savedHash, seq, chunk, meta) => {
+        saveAttempts++;
+        savedSessions.push(meta.session);
+        if (saveAttempts === 1) {
+            requesterStorage.partials.set(savedHash, {
+                total: meta.total,
+                size: meta.size,
+                chunkSize: meta.chunkSize,
+                session: durableSession,
+                chunks: new Map()
+            });
+            return {
+                success: false,
+                error: 'Partial belongs to a different session',
+                status: 409
+            };
+        }
+        assert.notEqual(meta.session, durableSession);
+        return await savePartialChunk(savedHash, seq, chunk, meta);
+    };
+    requesterStorage.api.getPartial = async (savedHash) => {
+        const partial = await getPartial(savedHash);
+        if (partial?.session === durableSession && competingReads++ === 0) {
+            queueMicrotask(() => requesterStorage.partials.delete(savedHash));
+        }
+        return partial;
+    };
+
+    const providerEntity = {
+        id: 'session-owner-cancel-provider-file',
+        type: 'core:file',
+        data: {
+            id: 'session-owner-cancel-provider-file',
+            name: 'race.bin',
+            size: bytes.byteLength,
+            hash,
+            owner: providerKey,
+            state: 'local'
+        }
+    };
+    const requesterEntity = {
+        id: fileId,
+        type: 'core:file',
+        data: {
+            id: fileId,
+            name: 'race.bin',
+            size: bytes.byteLength,
+            hash,
+            owner: providerKey,
+            state: 'remote'
+        },
+        updateVisualState(state) { this.data.state = state; },
+        setTransferProgress(progress) { this.progress = progress; }
+    };
+    const provider = new FileManager(makeGrid({
+        network: hub.add('session-owner-cancel-provider-peer', providerKey),
+        storage: makeStorage(),
+        entity: providerEntity,
+        userKey: providerKey
+    }));
+    const requester = new FileManager(makeGrid({
+        network: hub.add('session-owner-cancel-requester-peer', requesterKey),
+        storage: requesterStorage,
+        entity: requesterEntity,
+        userKey: requesterKey,
+        context: { type: 'visiting', owner: providerKey, targetLayer: 0 }
+    }));
+    t.after(() => {
+        provider.destroy();
+        requester.destroy();
+    });
+    provider.blobsByHash.set(hash, new Blob([bytes]));
+    provider._setupTransferHandlers();
+    requester._setupTransferHandlers();
+
+    const completed = waitFor(requester, 'transfer-complete');
+    assert.equal((await requester.requestTransfer(fileId, providerKey)).ok, true);
+    const finalSnapshot = await completed;
+
+    assert.equal(finalSnapshot.state, 'available');
+    assert.equal(requesterEntity.data.state, 'local');
+    assert.equal(saveAttempts, 2);
+    assert.equal(savedSessions.includes(durableSession), false);
+    assert.notEqual(savedSessions[0], savedSessions[1]);
+    assert.deepEqual(requesterStorage.blobs.get(hash), bytes);
 });
 
 test('provider requires signed identified unblocked requests for current-space manifests', async (t) => {

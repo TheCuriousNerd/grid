@@ -16,6 +16,12 @@ export const COMPONENT_PHASES = Object.freeze([
     'events'
 ]);
 
+// Core structural transforms must reach the renderer even when ordinary
+// component work has consumed the shared CPU budget. Keep this as a private
+// scheduler capability instead of a string option that installed component
+// definitions could request for themselves.
+export const REQUIRED_COMPONENT_CPU = Symbol('required-component-cpu');
+
 const PHASE_INDEX = new Map(COMPONENT_PHASES.map((phase, index) => [phase, index]));
 const UNLIMITED = Number.POSITIVE_INFINITY;
 
@@ -713,6 +719,10 @@ export class ComponentScheduler {
         this._deferredThisFrame = 0;
 
         const base = {
+            // One shared opaque identity follows every phase context for this
+            // frame. Structural runtimes use it for caches that must never
+            // leak across manager replacement or a scheduler frame-id reset.
+            frameToken: Object.freeze({}),
             frameId: this.frameId,
             realDelta: rawDelta,
             acceptedRealDelta,
@@ -1011,6 +1021,7 @@ export class ComponentScheduler {
                 gpu: nonNegative(options.cost?.gpu, 0)
             },
             budgetLimits: normalizeLimit(options.budgets || {}, this.budgets.instance),
+            requiredCpu: options[REQUIRED_COMPONENT_CPU] === true,
             disableAfter: positiveInteger(options.disableAfter, this.budgets.disableAfter),
             throttleFrames: positiveInteger(options.throttleFrames, this.budgets.throttleFrames),
             nextEligibleFrame: 0,
@@ -1651,6 +1662,10 @@ export class ComponentScheduler {
     }
 
     _cpuDenials(task, estimate = 0) {
+        // Core structural transforms must reach the renderer every frame:
+        // deferring one leaves everything attached to it rendering a stale
+        // pose, which is worse than the contention it would relieve.
+        if (task.requiredCpu) return [];
         const amount = nonNegative(estimate, 0);
         if (amount > 0) return this._deniedScopes(task, { cpuMs: amount });
         const denied = [];
@@ -1696,6 +1711,9 @@ export class ComponentScheduler {
     _exceedsOwnLimits(task, cost = {}) {
         for (const scope of this._scopeDescriptors(task)) {
             for (const metric of ['cpuMs', 'gpu', 'events']) {
+                // A task exempt from CPU budgeting cannot be struck for CPU
+                // either, or it would be disabled for doing what it must.
+                if (metric === 'cpuMs' && task.requiredCpu) continue;
                 if (nonNegative(cost[metric], 0) > scope.limits[metric] + Number.EPSILON) {
                     return true;
                 }

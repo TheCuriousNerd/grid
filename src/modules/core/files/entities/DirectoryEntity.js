@@ -47,6 +47,12 @@ export class DirectoryEntity extends Entity {
         this.expanded = false;
         this.children = this.data.children;
         this.childEntities = []; // Spawned entity IDs
+        this._destroyed = false;
+        // Bumped by every despawn (collapse, refresh, destroy). A spawn loop
+        // that was awaiting an entity when its generation was superseded
+        // cleans up instead of pushing into an array nobody owns any more.
+        this._expandGeneration = 0;
+        this._expandChain = Promise.resolve();
 
         // Create folder mesh
         this.mesh = this.createFolderMesh();
@@ -67,10 +73,13 @@ export class DirectoryEntity extends Entity {
         this.expandProgress = 0;
 
         // Folders persisted while expanded reopen expanded (fire and
-        // forget — children spawn as their own entities).
+        // forget — children spawn as their own entities; the expansion
+        // generation retires this run if the folder closes or is removed
+        // before it finishes).
         if (this.data.expanded) {
             this.expanded = true;
-            this.expand();
+            this.expand().catch(
+                (e) => console.warn('[DirectoryEntity] Re-expand failed:', e));
         }
     }
 
@@ -217,7 +226,8 @@ export class DirectoryEntity extends Entity {
         this.data.expanded = this.expanded;
 
         if (this.expanded) {
-            this.expand();
+            this.expand().catch(
+                (e) => console.warn('[DirectoryEntity] Expand failed:', e));
         } else {
             this.collapse();
         }
@@ -239,6 +249,8 @@ export class DirectoryEntity extends Entity {
     }
 
     async expand() {
+        if (this._destroyed) return;
+
         // Show child container
         this.childContainer.visible = true;
 
@@ -263,8 +275,12 @@ export class DirectoryEntity extends Entity {
             this.childContainer.add(this.platformGrid);
         }
 
-        // Spawn child entities
-        await this.spawnChildren();
+        // Spawn child entities. Starting an expansion supersedes any spawn
+        // loop still running (despawnChildren bumps the generation), so the
+        // same metadata can never be spawned twice.
+        this.despawnChildren();
+        const generation = this._expandGeneration;
+        if (!await this.spawnChildren(generation)) return;
 
         this._emit('expanded', { id: this.id, name: this.data.name });
     }
@@ -281,11 +297,31 @@ export class DirectoryEntity extends Entity {
     }
 
     // Re-derive the expanded view after the children changed (platform
-    // size and layout depend on the child count).
-    async _refreshExpanded() {
-        this.despawnChildren();
-        this._disposePlatform();
-        await this.expand();
+    // size and layout depend on the child count). Refreshes queue behind
+    // each other: overlapping runs would both walk the same metadata and
+    // leave duplicate children on the platform.
+    _refreshExpanded() {
+        this._expandChain = (this._expandChain || Promise.resolve())
+            .catch(() => {})
+            .then(() => {
+                // A collapse or a destroy while this refresh was queued
+                // retires it — the folder is not showing children any more.
+                if (this._destroyed || !this.expanded) return;
+                this.despawnChildren();
+                this._disposePlatform();
+                return this.expand();
+            });
+        return this._expandChain;
+    }
+
+    // Expansion generation: a spawn loop only owns the world while its
+    // generation is current and the folder is alive.
+    _cancelExpansion() {
+        this._expandGeneration = (this._expandGeneration || 0) + 1;
+    }
+
+    _isExpansionCurrent(generation) {
+        return this._destroyed !== true && this._expandGeneration === generation;
     }
 
     _disposePlatform() {
@@ -303,13 +339,17 @@ export class DirectoryEntity extends Entity {
         }
     }
 
-    async spawnChildren() {
+    // Returns true when the whole loop ran as the current expansion; false
+    // when it was superseded (collapse, refresh, destroy) part-way through.
+    async spawnChildren(generation = this._expandGeneration) {
         const entities = this.grid?.modules?.get('core.entities');
-        if (!entities) return;
+        if (!entities) return false;
 
         const cols = Math.ceil(Math.sqrt(Math.max(this.children.length, 1)));
 
         for (let i = 0; i < this.children.length; i++) {
+            if (!this._isExpansionCurrent(generation)) return false;
+
             const child = this.children[i];
             if (!child.cid) child.cid = crypto.randomUUID();
             const col = i % cols;
@@ -397,13 +437,25 @@ export class DirectoryEntity extends Entity {
                     });
                 }
 
+                // The folder may have collapsed, refreshed or been destroyed
+                // while this child was spawning. Its id never reached
+                // childEntities, so nothing else would ever despawn it —
+                // remove it here instead of leaving it in the scene.
+                if (!this._isExpansionCurrent(generation)) {
+                    if (entity) entities.api.remove(entity.id);
+                    return false;
+                }
+
                 if (entity) {
                     this.childEntities.push(entity.id);
                 }
             } catch (e) {
-                console.warn('[DirectoryEntity] Failed to spawn child:', e);
+                if (this._isExpansionCurrent(generation)) {
+                    console.warn('[DirectoryEntity] Failed to spawn child:', e);
+                }
             }
         }
+        return this._isExpansionCurrent(generation);
     }
 
     _childBooleanProperties(child, keys) {
@@ -431,11 +483,14 @@ export class DirectoryEntity extends Entity {
     }
 
     despawnChildren() {
-        const entities = this.grid?.modules?.get('core.entities');
-        if (!entities) return;
+        // Retire any spawn loop still running: it would otherwise push
+        // children onto the array this call replaces, stranding entities on
+        // a folder that no longer tracks (or even exists in) the world.
+        this._cancelExpansion();
 
+        const entities = this.grid?.modules?.get('core.entities');
         for (const entityId of this.childEntities) {
-            entities.api.remove(entityId);
+            entities?.api?.remove?.(entityId);
         }
         this.childEntities = [];
     }
@@ -471,6 +526,8 @@ export class DirectoryEntity extends Entity {
     }
 
     onDestroy() {
+        this._destroyed = true;
+
         // Preparing directory imports run in FileManager's bounded ingest
         // queue. Removing the placeholder must abort that background walk
         // instead of continuing to read and store the entire directory.

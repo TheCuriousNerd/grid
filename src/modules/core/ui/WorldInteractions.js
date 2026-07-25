@@ -19,6 +19,7 @@ import {
     selectionColorNumber,
     selectionColorRgba
 } from './SelectionAppearance.js';
+import { shouldConfirmObjectDelete } from './DeletionPreferences.js';
 import { keyboardEventTargetsInteractiveUI } from '../input/InputController.js';
 import { createModelGLTFLoader } from '../assets/ModelAssetLoader.js';
 import { hydrateMarkdownView, isMarkdownFile, renderMarkdown } from './MarkdownRenderer.js';
@@ -55,6 +56,7 @@ const SNAP_POSITION = 0.5;
 const SNAP_ROTATION = 15; // degrees
 const SNAP_SCALE = 0.1;
 const DISPLAY_LABEL_MAX_LENGTH = 128;
+const DELETE_SELECTION_ACTION = 'deleteSelection';
 
 const GO_TO_MIN_DISTANCE = 2.25;
 const GO_TO_FRAME_PADDING = 1.15;
@@ -356,6 +358,7 @@ export class WorldInteractions {
         this.selectionHighlightColor = DEFAULT_SELECTION_HIGHLIGHT_COLOR;
         this._selectionSettingsRevision = 0;
         this._destroyed = false;
+        this._deleteConfirmationPending = false;
         this.transformClipboard = null; // { position, rotation, scale } plain objects
         this.freeTransform = null; // { entity, controls, hud }
         this.entityPick = null; // { resolve, excludeIds }
@@ -365,6 +368,7 @@ export class WorldInteractions {
         this._onFreeTransformKeyDown = this._onFreeTransformKeyDown.bind(this);
         this._onFreeTransformKeyUp = this._onFreeTransformKeyUp.bind(this);
         this._onGlobalKeyDown = this._onGlobalKeyDown.bind(this);
+        this._onDeleteSelection = this._onDeleteSelection.bind(this);
         this._onEntityPickKeyDown = this._onEntityPickKeyDown.bind(this);
 
         this._onMoveMouseMove = this._onMoveMouseMove.bind(this);
@@ -448,6 +452,10 @@ export class WorldInteractions {
         this._applySelectionAppearance();
         void this._loadSelectionAppearance();
 
+        const input = this.grid.modules.get('core.input');
+        input?.api?.bind?.('Delete', DELETE_SELECTION_ACTION);
+        input?.api?.on?.(DELETE_SELECTION_ACTION, this._onDeleteSelection);
+
         // Global shortcuts: Ctrl/Cmd+Z undo, Ctrl/Cmd+Shift+Z / Ctrl+Y redo,
         // Ctrl/Cmd+D duplicate selection.
         window.addEventListener('keydown', this._onGlobalKeyDown);
@@ -489,6 +497,10 @@ export class WorldInteractions {
         }
 
         window.removeEventListener('keydown', this._onGlobalKeyDown);
+        this.grid.modules.get('core.input')?.api?.off?.(
+            DELETE_SELECTION_ACTION,
+            this._onDeleteSelection
+        );
         this._modeChip?.remove();
         this._modeChip = null;
         ComponentEditor.removeStyles();
@@ -773,6 +785,15 @@ export class WorldInteractions {
     }
 
     // --- Global shortcuts ---
+    _onDeleteSelection(event) {
+        if (this.moveState || this.dragState || this.rotateState || this.boxState) return;
+        const targets = [...this.selection.values()].map(({ entity }) => entity);
+        if (!targets.length) return;
+
+        event?.preventDefault?.();
+        void this._confirmAndDeleteEntities(targets);
+    }
+
     _onGlobalKeyDown(event) {
         if (keyboardEventTargetsInteractiveUI(event)) return;
         if (!(event.ctrlKey || event.metaKey)) return;
@@ -1173,6 +1194,42 @@ export class WorldInteractions {
     }
 
     // Delete entities (permission-checked) with an undo entry.
+    async _confirmAndDeleteEntities(list, label = 'delete') {
+        if (this._deleteConfirmationPending) return false;
+        const allowed = list.filter((entity) => entity && this._canLocally(
+            'entity:delete',
+            entity.data?.owner,
+            entity.data?.mutationAccess
+        ));
+        if (!allowed.length) return false;
+
+        try {
+            this._deleteConfirmationPending = true;
+            let settings = {};
+            try {
+                settings = await this.grid.modules.get('core.storage')?.api?.getUserSettings?.() || {};
+            } catch (error) {
+                console.warn('[UI] Could not load object deletion preferences:', error);
+            }
+
+            if (this._destroyed) return false;
+
+            if (shouldConfirmObjectDelete(settings, allowed.length)) {
+                const description = allowed.length === 1
+                    ? 'this object'
+                    : `these ${allowed.length} objects`;
+                const confirmed = globalThis.confirm?.(
+                    `Are you sure you want to delete ${description}? You can undo this action.`
+                ) === true;
+                if (!confirmed) return false;
+            }
+
+            return this._deleteEntities(allowed, label);
+        } finally {
+            this._deleteConfirmationPending = false;
+        }
+    }
+
     _deleteEntities(list, label = 'delete') {
         const allowed = list.filter((e) => this._canLocally(
             'entity:delete', e.data?.owner, e.data?.mutationAccess));
@@ -1909,7 +1966,7 @@ export class WorldInteractions {
                 label: 'Delete',
                 icon: '🗑',
                 disabled: !canDelete,
-                action: () => this._deleteEntities([entity])
+                action: () => this._confirmAndDeleteEntities([entity])
             }
         );
 
@@ -2427,7 +2484,7 @@ export class WorldInteractions {
             {
                 label: `Delete ${n} Objects`,
                 icon: '🗑',
-                action: () => this._deleteEntities(targets)
+                action: () => this._confirmAndDeleteEntities(targets)
             }
         ];
 
@@ -6788,12 +6845,23 @@ export class WorldInteractions {
         const activeCamera = interactionCamera(scene);
         if (!activeCamera || !entities?.api?.getAll) return;
 
+        // Components such as Parent / Attachment can own the rendered pose
+        // without rewriting the entity's authored position. Test the live
+        // visual root instead so a marquee neither catches the old anchor nor
+        // misses the object where it is currently drawn. Deliberately avoid
+        // setFromObject(): particle emitters and other component visuals may
+        // extend far beyond the object and should not enlarge its selection
+        // target.
+        const selectionPoint = new THREE.Vector3();
         for (const entity of entities.api.getAll()) {
             if (entity.type === 'core:avatar' || !entity.mesh?.visible) continue;
             if (!this._canLocally(
                 'entity:modify', entity.data?.owner, entity.data?.mutationAccess)) continue;
 
-            const v = entity.position.clone().project(activeCamera);
+            entity.mesh.updateWorldMatrix?.(true, false);
+            entity.mesh.getWorldPosition(selectionPoint);
+            const v = selectionPoint.project(activeCamera);
+            if (![v.x, v.y, v.z].every(Number.isFinite)) continue;
             if (v.z < -1 || v.z > 1) continue; // behind the camera / out of range
 
             const sx = (v.x + 1) / 2 * window.innerWidth;

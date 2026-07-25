@@ -61,12 +61,141 @@ import {
     selectionColorNumber,
     selectionColorRgba
 } from '../src/modules/core/ui/SelectionAppearance.js';
+import {
+    shouldConfirmObjectDelete
+} from '../src/modules/core/ui/DeletionPreferences.js';
 
 test('selection appearance colors normalize for storage, Three, and marquee CSS', () => {
     assert.equal(normalizeSelectionColor('#AbC'), '#aabbcc');
     assert.equal(normalizeSelectionColor('not-a-color', '#123456'), '#123456');
     assert.equal(selectionColorNumber('#12abef'), 0x12abef);
     assert.equal(selectionColorRgba('#12abef', 0.16), 'rgba(18,171,239,0.16)');
+});
+
+test('object deletion confirmation defaults protect groups but not single objects', () => {
+    assert.equal(shouldConfirmObjectDelete({}, 1), false);
+    assert.equal(shouldConfirmObjectDelete({}, 2), true);
+    assert.equal(shouldConfirmObjectDelete({ confirmSingleObjectDelete: true }, 1), true);
+    assert.equal(shouldConfirmObjectDelete({ confirmGroupObjectDelete: false }, 2), false);
+});
+
+test('Delete action targets the current selection and prevents the browser default', () => {
+    const interactions = Object.create(WorldInteractions.prototype);
+    const first = { id: 'first' };
+    const second = { id: 'second' };
+    interactions.selection = new Map([
+        [first.id, { entity: first }],
+        [second.id, { entity: second }]
+    ]);
+    interactions.moveState = null;
+    interactions.dragState = null;
+    interactions.rotateState = null;
+    interactions.boxState = null;
+    let requested = null;
+    interactions._confirmAndDeleteEntities = (targets) => {
+        requested = targets;
+        return Promise.resolve(true);
+    };
+    let prevented = false;
+
+    interactions._onDeleteSelection({
+        preventDefault() { prevented = true; }
+    });
+
+    assert.equal(prevented, true);
+    assert.deepEqual(requested, [first, second]);
+});
+
+test('object delete warnings cancel or allow deletion according to single and group settings', async (t) => {
+    const previousConfirm = globalThis.confirm;
+    t.after(() => {
+        if (previousConfirm === undefined) delete globalThis.confirm;
+        else globalThis.confirm = previousConfirm;
+    });
+
+    const settings = {};
+    const interactions = Object.create(WorldInteractions.prototype);
+    interactions._deleteConfirmationPending = false;
+    interactions.grid = {
+        modules: {
+            get(id) {
+                if (id === 'core.storage') return {
+                    api: { getUserSettings: async () => ({ ...settings }) }
+                };
+                return null;
+            }
+        }
+    };
+    interactions._canLocally = () => true;
+    const deleted = [];
+    interactions._deleteEntities = (targets) => {
+        deleted.push(targets.map(({ id }) => id));
+        return true;
+    };
+    const first = { id: 'first', data: {} };
+    const second = { id: 'second', data: {} };
+    const prompts = [];
+    globalThis.confirm = (message) => {
+        prompts.push(message);
+        return false;
+    };
+
+    assert.equal(await interactions._confirmAndDeleteEntities([first]), true);
+    assert.deepEqual(deleted, [['first']]);
+    assert.deepEqual(prompts, []);
+
+    assert.equal(await interactions._confirmAndDeleteEntities([first, second]), false);
+    assert.deepEqual(deleted, [['first']]);
+    assert.match(prompts.at(-1), /delete these 2 objects/i);
+
+    settings.confirmGroupObjectDelete = false;
+    assert.equal(await interactions._confirmAndDeleteEntities([first, second]), true);
+    assert.deepEqual(deleted.at(-1), ['first', 'second']);
+
+    settings.confirmSingleObjectDelete = true;
+    globalThis.confirm = (message) => {
+        prompts.push(message);
+        return true;
+    };
+    assert.equal(await interactions._confirmAndDeleteEntities([second]), true);
+    assert.match(prompts.at(-1), /delete this object/i);
+});
+
+test('pending object deletion is cancelled after UI teardown', async (t) => {
+    const previousConfirm = globalThis.confirm;
+    t.after(() => {
+        if (previousConfirm === undefined) delete globalThis.confirm;
+        else globalThis.confirm = previousConfirm;
+    });
+
+    const harness = createHarness(t);
+    let resolveSettings;
+    harness.modulesById.get('core.storage').api.getUserSettings = () =>
+        new Promise((resolve) => { resolveSettings = resolve; });
+
+    const interactions = new WorldInteractions(harness.grid);
+    interactions._canLocally = () => true;
+    let prompts = 0;
+    let deletions = 0;
+    globalThis.confirm = () => {
+        prompts++;
+        return true;
+    };
+    interactions._deleteEntities = () => {
+        deletions++;
+        return true;
+    };
+
+    const deletion = interactions._confirmAndDeleteEntities([
+        { id: 'first', data: {} }
+    ]);
+    interactions.destroy();
+    resolveSettings({ confirmSingleObjectDelete: true });
+
+    assert.equal(await deletion, false);
+    assert.equal(prompts, 0);
+    assert.equal(deletions, 0);
+    assert.equal(interactions._deleteConfirmationPending, false);
 });
 
 test('selection appearance ignores a settings load that finishes after UI teardown', async (t) => {
@@ -2930,9 +3059,14 @@ test('object rows synchronize click, modifier, shift-range, marquee, and drag se
     });
     harness.modulesById.set('core.scene', { scene: new THREE.Scene() });
     const selection = new Map();
+    const deleteRequests = [];
     const interactions = {
         selection,
         _canLocally: () => true,
+        _onDeleteSelection(event) {
+            deleteRequests.push([...selection.keys()]);
+            event.preventDefault?.();
+        },
         _deselect(id) {
             const entry = selection.get(id);
             entry?.helper?.removeFromParent?.();
@@ -2989,6 +3123,14 @@ test('object rows synchronize click, modifier, shift-range, marquee, and drag se
     assert.equal(root._objectsMenuState.selectionAnchorId, 'a');
     assert.match(root.querySelector('.objects-menu-summary-count').textContent,
         /3 selected$/);
+
+    root.dispatch('keydown', {
+        key: 'Delete', code: 'Delete', target: rows[0], preventDefault() { prevented++; }
+    });
+    assert.deepEqual(deleteRequests, [['a', 'b', 'c']],
+        'the Objects window routes Delete before stopping world shortcuts');
+    assert.equal(prevented, 3,
+        'the list and the shared delete handler both consume the destructive key');
 
     root.dispatch('keydown', { key: 'a', ctrlKey: true, shiftKey: true, target: list });
     assert.deepEqual([...selection.keys()], []);
@@ -3931,7 +4073,7 @@ test('Objects menu XYZ readouts update in place every frame', (t) => {
     assert.equal(position.title, 'Position: -4.3, 8.8, 0.0');
 });
 
-test('object and player hierarchy menus expose Go To', () => {
+test('object hierarchy and player context menus expose Go To', () => {
     const entity = {
         id: 'cube-1',
         type: 'core:cube',
@@ -3973,8 +4115,7 @@ test('object and player hierarchy menus expose Go To', () => {
     presence._showAvatarContextMenu(10, 20, {
         publicKey: 'alex-key',
         presence: { name: 'Alex' },
-        entity: { id: 'avatar-alex' },
-        source: 'objects-menu'
+        entity: { id: 'avatar-alex' }
     });
     const playerGoTo = shown.at(-1).find((item) => item.label === 'Go To');
     assert.ok(playerGoTo);
@@ -4119,6 +4260,59 @@ test('shift box selection toggles selected objects while adding unselected objec
 
     interactions._clearSelection();
     for (const entity of [left, middle, locked, right]) entity.mesh.geometry.dispose();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+});
+
+test('world box selection follows the rendered object pose without using component bounds', async (t) => {
+    const harness = createHarness(t);
+    globalThis.window.innerWidth = 100;
+    globalThis.window.innerHeight = 100;
+    const camera = new THREE.PerspectiveCamera(75, 1, 0.1, 1000);
+    camera.position.set(0, 0, 10);
+    camera.lookAt(0, 0, 0);
+    camera.updateMatrixWorld(true);
+    camera.updateProjectionMatrix();
+
+    const scene = new THREE.Scene();
+    const renderedOutside = {
+        id: 'rendered-outside',
+        type: 'core:cube',
+        data: {},
+        position: new THREE.Vector3(0, 0, 0),
+        mesh: new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1))
+    };
+    renderedOutside.mesh.position.set(5, 0, 0);
+    const componentVisualInsideMarquee = new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1));
+    componentVisualInsideMarquee.position.set(-5, 0, 0);
+    renderedOutside.mesh.add(componentVisualInsideMarquee);
+    scene.add(renderedOutside.mesh);
+
+    const renderedInside = {
+        id: 'rendered-inside',
+        type: 'core:cube',
+        data: {},
+        position: new THREE.Vector3(5, 0, 0),
+        mesh: new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1))
+    };
+    const distantComponentVisual = new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1));
+    distantComponentVisual.position.set(-8, 0, 0);
+    renderedInside.mesh.add(distantComponentVisual);
+    scene.add(renderedInside.mesh);
+
+    harness.state.entities.push(renderedOutside, renderedInside);
+    harness.modulesById.set('core.scene', { camera, scene });
+    const interactions = new WorldInteractions(harness.grid);
+
+    interactions._selectInRect(45, 45, 55, 55);
+
+    assert.deepEqual([...interactions.selection.keys()], ['rendered-inside'],
+        'the live visual root decides selection, not a stale authored position or child effect bounds');
+
+    interactions._clearSelection();
+    renderedOutside.mesh.geometry.dispose();
+    componentVisualInsideMarquee.geometry.dispose();
+    renderedInside.mesh.geometry.dispose();
+    distantComponentVisual.geometry.dispose();
     await new Promise((resolve) => setTimeout(resolve, 0));
 });
 

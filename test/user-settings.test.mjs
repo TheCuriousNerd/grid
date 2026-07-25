@@ -59,6 +59,8 @@ test('getUserSettings upgrades missing defaults without replacing saved or unkno
     assert.deepEqual(settings.thirdPersonRotationOffset, { x: 0, y: 0, z: 0 });
     assert.equal(settings.walkMode, false);
     assert.equal(settings.spawnImagesAndPdfsFlat, false);
+    assert.equal(settings.confirmSingleObjectDelete, false);
+    assert.equal(settings.confirmGroupObjectDelete, true);
     assert.equal(settings.allowAuthoredCameras, false);
     assert.equal(settings.allowCustomShaders, false);
     assert.equal(settings.selectionDragColor, '#44aaff');
