@@ -450,3 +450,129 @@ test('a parented object keeps spinning and animating inside its attachment frame
         'a behavior offset applies inside the attachment frame');
     clearEntityPersistenceTransform(child, runtime);
 });
+
+/**
+ * Build a chain of `depth` entities, each attached to the one above it at
+ * localX 1, and drive every attachment runtime the way core.entities and the
+ * component phase do each frame.
+ */
+function makeAmbientChain(depth, dataForIndex = () => ({})) {
+    const grid = { modules: { get: () => null } };
+    const entities = new Map();
+    const chain = [];
+    for (let index = 0; index < depth; index++) {
+        const id = `chain-${index}`;
+        const entity = new Entity(id, 'core:cube', {
+            // Only the root's authored transform is meaningful: every other
+            // node's world pose comes from its attachment.
+            position: index === 0 ? { x: 0, y: 0, z: 0 } : { x: 90, y: 90, z: 90 },
+            ...dataForIndex(index),
+            ...(index === 0 ? {} : {
+                components: [{
+                    id: `attachment-${id}`,
+                    type: 'parent-attachment',
+                    enabled: true,
+                    properties: { parentObjectId: `chain-${index - 1}`, localX: 1 }
+                }]
+            })
+        }, grid);
+        entity.mesh = new THREE.Object3D();
+        entities.set(id, entity);
+        chain.push(entity);
+    }
+    const scene = new THREE.Scene();
+    scene.add(...chain.map((entity) => entity.mesh));
+    const runtimes = chain.slice(1).map((object) => new ParentAttachmentComponentRuntime({
+        object,
+        setStatus: () => {},
+        grid: {
+            modules: {
+                get: (id) => id === 'core.entities'
+                    ? { api: { get: (key) => entities.get(key) || null } }
+                    : id === 'core.spaces'
+                        ? { api: { getActiveEntityIds: () => new Set(entities.keys()) } }
+                        : null
+            }
+        }
+    }));
+    for (const runtime of runtimes) runtime.start();
+    const frame = (deltaTime) => {
+        for (const entity of chain) entity.onUpdate(deltaTime);
+        for (const runtime of runtimes) runtime.updateFrame();
+        scene.updateMatrixWorld(true);
+    };
+    return { chain, frame };
+}
+
+test('ambient spin turns a parented object at every nesting depth', () => {
+    const depth = 6;
+    const { chain, frame } = makeAmbientChain(depth, (index) => (index === 0 ? {} : {
+        rotate: true,
+        rotationSpeed: 90
+    }));
+    frame(0.5);
+
+    // Each level below the root adds its own quarter turn, so the rendered
+    // world rotation accumulates all the way down instead of stopping at the
+    // first attachment.
+    for (let index = 1; index < depth; index++) {
+        const expected = new THREE.Quaternion().setFromEuler(
+            new THREE.Euler(0, (Math.PI / 4) * index, 0));
+        const rendered = new THREE.Quaternion().setFromRotationMatrix(
+            chain[index].mesh.matrixWorld);
+        assert.ok(rendered.angleTo(expected) < 1e-6,
+            `depth ${index} renders the accumulated ambient spin`);
+        assert.equal(chain[index].rotation.y, 0,
+            `depth ${index} never drifts its authored rotation`);
+    }
+});
+
+test('the legacy Spinner tumbles a deeply nested child around its own axes', () => {
+    const depth = 4;
+    const { chain, frame } = makeAmbientChain(depth, (index) => (
+        index === depth - 1 ? { animate: true } : {}));
+    frame(0.5);
+
+    const leaf = chain[depth - 1];
+    // Spinner is a fixed one-radian-per-second tumble on X and Y.
+    const expected = new THREE.Quaternion().setFromEuler(new THREE.Euler(0.5, 0.5, 0));
+    const rendered = new THREE.Quaternion().setFromRotationMatrix(leaf.mesh.matrixWorld);
+    assert.ok(rendered.angleTo(expected) < 1e-6,
+        'the deepest child tumbles inside its attachment frame');
+    const position = new THREE.Vector3().setFromMatrixPosition(leaf.mesh.matrixWorld);
+    assert.ok(position.distanceTo(new THREE.Vector3(depth - 1, 0, 0)) < 1e-9,
+        'tumbling never moves the child off its attachment offset');
+});
+
+test('bobbing hovers a parented object and carries its own descendants', () => {
+    const depth = 3;
+    const { chain, frame } = makeAmbientChain(depth, (index) => (
+        index === 1 ? { bob: true } : {}));
+    const [root, middle, leaf] = chain;
+    frame(1 / 1.5); // one radian of bob phase
+
+    const offset = Math.sin(1) * 0.02;
+    const worldY = (entity) =>
+        new THREE.Vector3().setFromMatrixPosition(entity.mesh.matrixWorld).y;
+    assert.ok(Math.abs(worldY(root)) < 1e-9,
+        'an object without the toggle stays put');
+    assert.ok(Math.abs(worldY(middle) - offset) < 1e-9,
+        'a parented object hovers instead of being pinned to its attachment');
+    assert.ok(Math.abs(worldY(leaf) - offset) < 1e-9,
+        'a bobbing parent carries its children instead of drifting away from them');
+    assert.equal(middle.position.y, 90,
+        'bobbing stays presentation state and never drifts the saved position');
+});
+
+test('a gizmo gesture pauses bobbing on a parented object', () => {
+    const { chain, frame } = makeAmbientChain(2, (index) => (
+        index === 1 ? { bob: true } : {}));
+    const child = chain[1];
+    frame(1 / 1.5);
+    assert.ok(Math.abs(child.mesh.position.y - Math.sin(1) * 0.02) < 1e-9);
+
+    child._suspendAmbientMotion = true;
+    frame(1 / 1.5);
+    assert.equal(child.mesh.position.y, 0,
+        'the gizmo write-back cannot absorb a bob offset');
+});

@@ -5,6 +5,11 @@ export const DEFAULT_OBJECT_ROTATION_SPEED = 60;
 export const MAX_OBJECT_ROTATION_SPEED = 1440;
 const PERSISTENCE_TRANSFORM_OVERRIDE = Symbol.for('grid.entity.persistenceTransformOverride');
 
+// Bobbing: a subtle vertical hover. Phase advances in radians per second and
+// the amplitude is in world units.
+const BOB_SPEED = 1.5;
+const BOB_AMPLITUDE = 0.02;
+
 // Per-axis continuous rotation. `rotate` predates the X and Z toggles and keeps
 // its original meaning (the Y axis) so existing spaces, prefabs and property
 // patches load unchanged.
@@ -113,6 +118,18 @@ export function getEntityPresentationSpin(entity) {
     const spin = entity._ambientSpin;
     if (!spin || (!spin.x && !spin.y && !spin.z)) return null;
     return spin;
+}
+
+/**
+ * The live vertical hover produced by the Bob toggle, in world units, or 0
+ * when the object is not bobbing. Presentation state on the same terms as
+ * getEntityPresentationSpin: it never reaches the serialized position, and
+ * whichever runtime owns the mesh this frame is responsible for applying it.
+ */
+export function getEntityPresentationBob(entity) {
+    if (!entity || entity._suspendAmbientMotion === true) return 0;
+    const offset = Number(entity._ambientBob);
+    return Number.isFinite(offset) ? offset : 0;
 }
 
 function parentAttachmentOwnsMeshTransform(entity) {
@@ -280,13 +297,31 @@ export class Entity {
         return spin;
     }
 
+    /**
+     * Advance the bob phase for the Bob toggle. Like the ambient spin this is
+     * visual-only, so a parented object can hover inside its attachment frame
+     * without drifting its saved position.
+     */
+    _advanceAmbientBob(deltaTime) {
+        if (this.data?.bob !== true) {
+            this._ambientBob = 0;
+            return 0;
+        }
+        const elapsed = Math.max(0, finiteTransformNumber(deltaTime, 0));
+        // A full cycle is the identity, so wrapping keeps a long session from
+        // losing precision to an ever-growing phase.
+        this._bobPhase = ((this._bobPhase || 0) + elapsed * BOB_SPEED) % (Math.PI * 2);
+        this._ambientBob = Math.sin(this._bobPhase) * BOB_AMPLITUDE;
+        return this._ambientBob;
+    }
+
     onUpdate(deltaTime) {
         // Ambient motion is suspended while a transform gizmo is attached so the
         // gizmo's mesh write-back can't absorb a spin or bob offset into the
         // real transform.
-        const spin = this._suspendAmbientMotion === true
-            ? null
-            : this._advanceAmbientSpin(deltaTime);
+        const suspended = this._suspendAmbientMotion === true;
+        const spin = suspended ? null : this._advanceAmbientSpin(deltaTime);
+        const bob = suspended ? 0 : this._advanceAmbientBob(deltaTime);
 
         // Sync the serialized fallback transform unless Parent / Attachment
         // owns the visual pose. Module reloads can change update order, so the
@@ -309,15 +344,11 @@ export class Entity {
                     this.mesh.quaternion.multiply(
                         new THREE.Quaternion().setFromEuler(spin));
                 }
-            }
-
-            // Bobbing: subtle vertical hover, toggleable per object in the
-            // Properties panel (data.bob). Visual-only — the entity's real
-            // position is untouched.
-            if (!attachmentOwnsTransform && this.data.bob
-                && this._suspendAmbientMotion !== true) {
-                this._bobPhase = (this._bobPhase || 0) + deltaTime * 1.5;
-                this.mesh.position.y += Math.sin(this._bobPhase) * 0.02;
+                // Bobbing is toggleable per object in the Properties panel
+                // (data.bob). Visual-only — the entity's real position is
+                // untouched. Parent / Attachment applies it in the chain
+                // instead whenever it owns the pose.
+                if (bob) this.mesh.position.y += bob;
             }
 
             // Keep the name tag pinned below the object regardless of the
