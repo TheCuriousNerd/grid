@@ -2954,6 +2954,72 @@ test('rename property overrides are sanitized and applied through authoritative 
     assert.equal(nameTagValue, '');
 });
 
+test('a placed window resize reaches peers, persists, and is clamped on arrival', async () => {
+    const harness = createHarness();
+    const anchor = makeEntity('window-anchor', 'core:window', {
+        title: 'Notes', width: 260, height: 180
+    });
+    let resizes = 0;
+    anchor.applyPanelSize = () => { resizes++; return true; };
+    harness.addEntity(anchor);
+
+    let outgoing = null;
+    harness.manager._broadcastEntityDelta = (action, payload) => {
+        outgoing = { action, payload: clone(payload) };
+    };
+
+    // The owner writes the settled size locally (that is what persistence
+    // serializes) and commits it as an override (that is what peers receive).
+    anchor.data.width = 520;
+    anchor.data.height = 400;
+    harness.manager.commitEntityTransform(anchor.id, {
+        propertyOverrides: { width: 520, height: 400 }
+    });
+    assert.equal(outgoing.action, 'move');
+    assert.equal(outgoing.payload.properties.width, 520);
+    assert.equal(outgoing.payload.properties.height, 400);
+
+    // Size rides on EVERY commit for this type, not only the resize itself, so a
+    // peer that missed one debounced delta reconverges on the next move.
+    outgoing = null;
+    harness.manager.commitEntityTransform(anchor.id);
+    assert.equal(outgoing.payload.properties.width, 520);
+    assert.equal(outgoing.payload.properties.height, 400);
+
+    // Receiving end: the placeholder follows, once per real change.
+    await harness.manager._applyDeltaLive({
+        action: 'move', entityId: anchor.id, properties: { width: 640, height: 480 }
+    }, PERSONAL_LAYER);
+    assert.equal(anchor.data.width, 640);
+    assert.equal(anchor.data.height, 480);
+    assert.equal(resizes, 1);
+
+    await harness.manager._applyDeltaLive({
+        action: 'move', entityId: anchor.id, properties: { width: 640, height: 480 }
+    }, PERSONAL_LAYER);
+    assert.equal(resizes, 1, 'a repeated size does not rebuild the placeholder');
+
+    // Hostile or nonsense values from the wire become a THREE geometry and a
+    // canvas allocation, so they are clamped rather than trusted.
+    for (const [width, expected] of [[0, 640], [-5, 640], [Number.NaN, 640], ['nope', 640]]) {
+        await harness.manager._applyDeltaLive({
+            action: 'move', entityId: anchor.id, properties: { width }
+        }, PERSONAL_LAYER);
+        assert.equal(anchor.data.width, expected, `width ${String(width)} is refused`);
+    }
+    await harness.manager._applyDeltaLive({
+        action: 'move', entityId: anchor.id, properties: { width: 1e9, height: 1 }
+    }, PERSONAL_LAYER);
+    assert.equal(anchor.data.width, 8192, 'an absurd width is clamped, not applied');
+    assert.equal(anchor.data.height, 40, 'a sub-minimum height is clamped, not applied');
+
+    // Persistence carries it with no extra plumbing: _serializeEntity deep-clones
+    // the whole data object.
+    const serialized = harness.manager._serializeEntity(anchor);
+    assert.equal(serialized.data.width, 8192);
+    assert.equal(serialized.data.height, 40);
+});
+
 test('video autoplay property patches persist and only reapply on transitions', async () => {
     const harness = createHarness();
     const video = makeEntity('autoplay-video', 'core:file', {
