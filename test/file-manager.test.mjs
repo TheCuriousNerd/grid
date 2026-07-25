@@ -4450,6 +4450,113 @@ test('large transfer pulls one bounded chunk at a time and resumes a durable par
     assert.equal(provider.activeUploads.size, 0);
 });
 
+test('unverified declared size reserves one seeder until the manifest establishes one chunk',
+    async (t) => {
+        const bytes = new Uint8Array(Buffer.from('one authoritative chunk'));
+        const hash = createHash('sha256').update(bytes).digest('hex');
+        const hostKey = 'manifest-width-host-key';
+        const requesterKey = 'manifest-width-requester-key';
+        const firstExtraKey = 'manifest-width-extra-a';
+        const secondExtraKey = 'manifest-width-extra-b';
+        const fileId = 'manifest-width-file';
+        const visiting = { type: 'visiting', owner: hostKey, targetLayer: 0 };
+        const hub = new NetworkHub();
+        hub.add('manifest-width-extra-a-peer', firstExtraKey);
+        hub.add('manifest-width-extra-b-peer', secondExtraKey);
+
+        let releaseManifest;
+        let noteManifestAttempt;
+        let manifestReleased = false;
+        const manifestGate = new Promise((resolve) => {
+            releaseManifest = () => {
+                manifestReleased = true;
+                resolve();
+            };
+        });
+        const manifestAttempted = new Promise((resolve) => {
+            noteManifestAttempt = resolve;
+        });
+        const hostNetwork = hub.add('manifest-width-host-peer', hostKey);
+        const hostSend = hostNetwork.sendSignedToPeer;
+        hostNetwork.sendSignedToPeer = async (peerId, type, payload) => {
+            if (type === 'file-fetch-response' && payload?.ok) {
+                noteManifestAttempt();
+                await manifestGate;
+            }
+            return await hostSend(peerId, type, payload);
+        };
+
+        const host = new FileManager(makeGrid({
+            network: hostNetwork,
+            storage: makeStorage(),
+            entity: {
+                id: 'manifest-width-host-file',
+                type: 'core:file',
+                data: {
+                    id: 'manifest-width-host-file',
+                    name: 'manifest-width.bin',
+                    size: bytes.byteLength,
+                    hash,
+                    owner: hostKey,
+                    state: 'local'
+                }
+            },
+            userKey: hostKey
+        }));
+        const requesterStorage = makeStorage();
+        const requesterEntity = {
+            id: fileId,
+            type: 'core:file',
+            data: {
+                id: fileId,
+                name: 'manifest-width.bin',
+                size: CHUNK_BYTES * 3 + 1,
+                hash,
+                owner: hostKey,
+                state: 'remote'
+            },
+            updateVisualState(state) { this.data.state = state; },
+            setTransferProgress(progress) { this.progress = progress; }
+        };
+        const requester = new FileManager(makeGrid({
+            network: hub.add('manifest-width-requester-peer', requesterKey),
+            storage: requesterStorage,
+            entity: requesterEntity,
+            userKey: requesterKey,
+            context: visiting,
+            colocated: [firstExtraKey, secondExtraKey]
+        }));
+        t.after(() => {
+            if (!manifestReleased) releaseManifest();
+            host.destroy();
+            requester.destroy();
+        });
+
+        host.blobsByHash.set(hash, new Blob([bytes]));
+        host._setupTransferHandlers();
+        requester._setupTransferHandlers();
+
+        const completed = waitFor(requester, 'transfer-complete');
+        assert.equal((await requester.requestTransfer(fileId, hostKey)).ok, true);
+        await manifestAttempted;
+
+        const initialRequests = hub.messages.filter((message) =>
+            message.from === 'manifest-width-requester-peer' &&
+            message.type === 'file-fetch-request');
+        assert.deepEqual(initialRequests.map((message) => message.to),
+            ['manifest-width-host-peer']);
+        assert.equal(host.activeUploads.size, 1);
+
+        releaseManifest();
+        const snapshot = await completed;
+        assert.equal(snapshot.totalChunks, 1);
+        assert.equal(snapshot.totalBytes, bytes.byteLength);
+        assert.deepEqual(requesterStorage.blobs.get(hash), bytes);
+        assert.equal(hub.messages.filter((message) =>
+            message.from === 'manifest-width-requester-peer' &&
+            message.type === 'file-fetch-request').length, 1);
+    });
+
 test('one file pulls disjoint chunks from multiple complete seeders', async (t) => {
     const bytes = new Uint8Array(CHUNK_BYTES + 97);
     for (let i = 0; i < bytes.length; i++) bytes[i] = (i * 19 + 11) & 0xff;
@@ -4549,6 +4656,119 @@ test('one file pulls disjoint chunks from multiple complete seeders', async (t) 
     await hub.flush();
     assert.equal(host.activeUploads.size, 0);
     assert.equal(seeder.activeUploads.size, 0);
+});
+
+test('a failed swarm send remains retryable after another peer declines', async (t) => {
+    const hash = createHash('sha256').update('mixed provider failures').digest('hex');
+    const liveKey = 'mixed-failure-live-key';
+    const offlineKey = 'mixed-failure-offline-key';
+    const fileId = 'mixed-failure-file';
+    const network = {
+        on() {},
+        off() {},
+        getPeerById() { return null; },
+        getPeerByPublicKey() { return null; },
+        async sendSignedToPeer(peerId) {
+            return peerId !== 'mixed-failure-offline-peer';
+        }
+    };
+    const requester = new FileManager(makeGrid({
+        network,
+        storage: makeStorage(),
+        entity: {
+            id: fileId,
+            type: 'core:file',
+            data: {
+                id: fileId,
+                name: 'mixed-failure.bin',
+                size: CHUNK_BYTES * 2,
+                hash,
+                owner: liveKey,
+                state: 'remote'
+            },
+            updateVisualState(state) { this.data.state = state; },
+            setTransferProgress(progress) { this.progress = progress; }
+        },
+        userKey: 'mixed-failure-requester-key'
+    }));
+    t.after(() => requester.destroy());
+
+    const requestId = 'mixed-failure-aggregate';
+    const liveSession = {
+        requestId: 'mixed-failure-live-session',
+        provider: liveKey,
+        providerPeerId: 'mixed-failure-live-peer',
+        state: 'ready',
+        requestedSeq: null,
+        contributedBytes: 0,
+        startedAt: Date.now(),
+        updatedAt: Date.now(),
+        timer: null
+    };
+    const transfer = {
+        requestId,
+        fileId,
+        fileIds: [fileId],
+        hash,
+        provider: liveKey,
+        recordedProvider: liveKey,
+        providerPeerId: liveSession.providerPeerId,
+        candidateProviders: [liveKey, offlineKey],
+        remainingProviders: [],
+        failedProviders: new Set(),
+        providerSessions: new Map([[liveSession.requestId, liveSession]]),
+        contributorProviders: new Set(),
+        inFlightSeqs: new Map(),
+        receivedSet: new Set(),
+        completedRanges: [],
+        receivedBytes: 0,
+        total: 2,
+        size: CHUNK_BYTES * 2,
+        chunkSize: CHUNK_BYTES,
+        sourceSpace: {
+            type: 'personal',
+            ownerPublicKey: liveKey,
+            layerId: 0
+        },
+        automatic: true,
+        state: 'downloading',
+        error: null,
+        lastProviderError: null,
+        retryableProviderError: null,
+        hasUnreachableProviders: false,
+        startedAt: Date.now(),
+        updatedAt: Date.now(),
+        controller: new AbortController(),
+        partialSession: crypto.randomUUID()
+    };
+    liveSession.transfer = transfer;
+    requester.transfers.set(requestId, transfer);
+    requester.transfersByHash.set(hash, transfer);
+    requester.transferSessions.set(liveSession.requestId, liveSession);
+
+    const sent = await requester._startProviderSession(
+        transfer,
+        offlineKey,
+        {
+            id: 'mixed-failure-offline-peer',
+            publicKey: offlineKey
+        },
+        { deferTerminal: true }
+    );
+    assert.equal(sent, false);
+    assert.equal(transfer.retryableProviderError, 'provider is offline');
+    assert.equal(requester._activeProviderSessions(transfer).length, 1);
+
+    await requester._retireProviderSession(
+        transfer,
+        liveSession,
+        'content not available on any peer'
+    );
+
+    assert.equal(transfer.state, 'failed');
+    assert.equal(transfer.error, 'provider is offline');
+    assert.ok(requester._providerWaits.has(hash));
+    assert.ok(requester._providerWaits.get(hash).providers.includes(offlineKey));
 });
 
 test('a failed swarm peer only requeues its chunk onto a surviving peer', async (t) => {

@@ -2664,6 +2664,9 @@ export class FileManager {
             automatic,
             state: 'queued',
             error: null,
+            lastProviderError: null,
+            retryableProviderError: null,
+            hasUnreachableProviders: false,
             receivedSet,
             completedRanges,
             receivedBytes: finiteNonNegative(partial?.receivedBytes, 0),
@@ -3592,9 +3595,13 @@ export class FileManager {
     }
 
     _swarmWidthForSize(size, total = null) {
-        const chunkCount = Number.isSafeInteger(total) && total > 0
-            ? total
-            : Math.max(1, Math.ceil(finiteNonNegative(size, 0) / TRANSFER_CHUNK_BYTES));
+        // Synchronized entity metadata is only a hint: it may overstate the
+        // blob that a provider actually has. Until either a durable partial or
+        // the first authenticated provider manifest supplies `total`, reserve
+        // only one upload slot. The accepted manifest re-enters
+        // _fillProviderSlots() and widens the swarm against its authoritative
+        // chunk count.
+        const chunkCount = Number.isSafeInteger(total) && total > 0 ? total : 1;
         return Math.max(1, Math.min(MAX_ACTIVE_SWARM_PROVIDERS, chunkCount));
     }
 
@@ -3692,6 +3699,11 @@ export class FileManager {
             this.transferSessions.delete(requestId);
             transfer.failedProviders?.add(provider);
             transfer.lastProviderError = 'provider is offline';
+            // Do not let a later, authoritative decline from another seeder
+            // erase this reconnect path. Exhaustion prefers the remembered
+            // retryable condition and parks the aggregate for a roster-driven
+            // retry.
+            transfer.retryableProviderError = 'provider is offline';
             if (!deferTerminal) await this._handleProviderExhaustion(transfer);
             return false;
         }
