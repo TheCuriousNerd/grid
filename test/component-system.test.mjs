@@ -767,11 +767,33 @@ test('core components registers space environment types and rebuilds dependency-
     module.runtime.syncActiveObjects = () => overlaySync.push('objects');
     module.runtime.syncActiveSpace = () => overlaySync.push('space');
     module.runtime.refreshReplicationRegistrations = () => overlaySync.push('replication');
+    // Loading a space emits these per layer, so they only mark the sync dirty.
+    for (const event of ['space:components-changed', 'world:replaced', 'layer:runtime-loaded']) {
+        for (const handler of listeners.get(event) || []) handler({ layerId: 2 });
+    }
+    assert.deepEqual(overlaySync, [],
+        'space load events coalesce instead of re-running the whole sync per event');
+
+    // A visibility transition may not be deferred: SpaceManager reasserts
+    // layer-owned mesh visibility as soon as it returns, and a renderer
+    // teardown that lands after that reassert leaves a hidden layer visible.
     for (const handler of listeners.get('layer:overlay-changed') || []) {
         handler({ layerId: 2, overlay: true });
     }
     assert.deepEqual(overlaySync, ['objects', 'space', 'replication'],
-        'showing an overlay reconciles presentation runtimes and replication interest');
+        'showing an overlay reconciles presentation runtimes inside the emitting tick');
+    assert.equal(module._flushTargetSync(), false,
+        'a visibility transition also drains the coalesced sync');
+
+    overlaySync.length = 0;
+    for (const handler of listeners.get('space:components-changed') || []) {
+        handler({ layerId: 2 });
+    }
+    assert.deepEqual(overlaySync, []);
+    assert.equal(module._flushTargetSync(), true, 'the next frame drains a coalesced sync');
+    assert.deepEqual(overlaySync, ['objects', 'space', 'replication']);
+    assert.equal(module._flushTargetSync(), false, 'a drained sync does not run again');
+    overlaySync.length = 0;
 
     grid.modules.get = (id) => id === 'core.spaces'
         ? { api: {

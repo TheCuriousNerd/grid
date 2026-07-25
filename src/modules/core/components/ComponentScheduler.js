@@ -221,6 +221,11 @@ export class ComponentScheduler {
         this._sharedLimitScale = 1;
         this._probationsThisFrame = 0;
         this._deferredThisFrame = 0;
+        // Reverse index from a dependency reference to the tasks that declare
+        // it. Registration uses it to decide whether a new task can change any
+        // edge at all; a task nothing refers to only changes its own phase's
+        // ordering, which is recompiled lazily at the next frame.
+        this.refSources = new Map();
         this.frameId = 0;
         this.fixedTick = 0;
         this.accumulator = 0;
@@ -379,19 +384,21 @@ export class ComponentScheduler {
             }
         }
 
-        const previousTasks = this.tasks;
-        const previousInstanceTasks = this.instanceTasks;
-        const previousMetrics = this.instanceMetrics;
-        const previousCompiled = this.compiled;
-        const previousCompiledEdges = this.compiledEdges;
+        const { phases, mayChangeEdges } = this._registrationImpact(registrations);
+        // A space load registers thousands of independent runtimes. Copying the
+        // whole task graph per registration is what made that quadratic, so the
+        // mutation is journalled and undone entry by entry instead.
+        const journal = [];
+        const createdMetrics = new Set();
+        const previousCompiled = new Map();
         const replaced = new Map();
-
-        this.tasks = new Map(previousTasks);
-        this.instanceTasks = new Map([...previousInstanceTasks]
-            .map(([instanceId, taskIds]) => [instanceId, new Set(taskIds)]));
-        this.instanceMetrics = new Map(previousMetrics);
-        this.compiled = new Map();
-        this.compiledEdges = new Map();
+        for (const phase of phases) {
+            if (this.compiled.has(phase)) {
+                previousCompiled.set(phase, [this.compiled.get(phase), this.compiledEdges.get(phase)]);
+            }
+            this.compiled.delete(phase);
+            this.compiledEdges.delete(phase);
+        }
 
         try {
             for (const { task } of registrations) {
@@ -399,20 +406,43 @@ export class ComponentScheduler {
                 if (previous) {
                     replaced.set(task.id, previous);
                     this._removeInstanceTask(previous);
+                    this._unindexTaskRefs(previous);
                 }
+                const hadMetrics = this.instanceMetrics.has(task.instanceId);
                 this.tasks.set(task.id, task);
                 this._addInstanceTask(task);
+                this._indexTaskRefs(task);
+                if (!hadMetrics) createdMetrics.add(task.instanceId);
+                journal.push({ task, previous });
             }
-            // Compile every phase: an exact dependency can cross phase
-            // boundaries, and contradictory edges need to fail atomically.
-            for (const phase of COMPONENT_PHASES) this._compilePhase(phase);
+            // Compile the affected phases only when this batch can actually
+            // create an edge: an exact dependency can cross phase boundaries,
+            // and contradictory edges need to fail atomically. A batch that
+            // neither declares nor attracts a dependency cannot introduce a
+            // cycle, so its phases recompile lazily at the next frame.
+            if (mayChangeEdges) for (const phase of phases) this._compilePhase(phase);
         } catch (error) {
+            for (const { task, previous } of journal.reverse()) {
+                this._removeInstanceTask(task);
+                this._unindexTaskRefs(task);
+                this.tasks.delete(task.id);
+                if (!previous) continue;
+                this.tasks.set(previous.id, previous);
+                this._addInstanceTask(previous);
+                this._indexTaskRefs(previous);
+            }
+            for (const instanceId of createdMetrics) this.instanceMetrics.delete(instanceId);
+            for (const phase of phases) {
+                const restored = previousCompiled.get(phase);
+                if (restored) {
+                    this.compiled.set(phase, restored[0]);
+                    this.compiledEdges.set(phase, restored[1]);
+                } else {
+                    this.compiled.delete(phase);
+                    this.compiledEdges.delete(phase);
+                }
+            }
             for (const { task } of registrations) task.controller.abort('registration-rejected');
-            this.tasks = previousTasks;
-            this.instanceTasks = previousInstanceTasks;
-            this.instanceMetrics = previousMetrics;
-            this.compiled = previousCompiled;
-            this.compiledEdges = previousCompiledEdges;
             throw error;
         }
 
@@ -420,8 +450,13 @@ export class ComponentScheduler {
             previous.controller.abort('replaced');
             previous.events.length = 0;
         }
-        for (const instanceId of [...this.instanceMetrics.keys()]) {
-            if (!this.instanceTasks.has(instanceId)) this.instanceMetrics.delete(instanceId);
+        // Only an instance touched by this batch can have lost its last task,
+        // and a replacement is required to keep its instance, so this is a
+        // guard rather than a sweep over every registered instance.
+        for (const { task } of registrations) {
+            if (!this.instanceTasks.has(task.instanceId)) {
+                this.instanceMetrics.delete(task.instanceId);
+            }
         }
         return registrations.map(({ task }) => {
             const token = task.token;
@@ -434,9 +469,14 @@ export class ComponentScheduler {
         if (!task || token !== undefined && token !== task.token) return false;
         this.tasks.delete(taskId);
         this._removeInstanceTask(task);
+        this._unindexTaskRefs(task);
         task.controller.abort('unregistered');
         task.events.length = 0;
-        this._invalidate();
+        // Edges never cross phases, so removing a task can only reorder its own
+        // phase. Removal also cannot complete a cycle or invalidate a
+        // cross-phase reference, so no phase needs recompiling here.
+        this.compiled.delete(task.phase);
+        this.compiledEdges.delete(task.phase);
         if (!this.instanceTasks.has(task.instanceId)) this.instanceMetrics.delete(task.instanceId);
         return true;
     }
@@ -955,6 +995,7 @@ export class ComponentScheduler {
         this.compiled.clear();
         this.compiledEdges.clear();
         this.phaseCursors.clear();
+        this.refSources.clear();
         this.pendingFrame = null;
         this.activeExecution = null;
         return true;
@@ -1077,9 +1118,53 @@ export class ComponentScheduler {
         if (ids && !ids.size) this.instanceTasks.delete(task.instanceId);
     }
 
-    _invalidate() {
-        this.compiled.clear();
-        this.compiledEdges.clear();
+    _indexTaskRefs(task) {
+        for (const ref of task.after) this._addRefSource(ref, task.id);
+        for (const ref of task.before) this._addRefSource(ref, task.id);
+    }
+
+    _addRefSource(ref, taskId) {
+        let sources = this.refSources.get(ref);
+        if (!sources) {
+            sources = new Set();
+            this.refSources.set(ref, sources);
+        }
+        sources.add(taskId);
+    }
+
+    _unindexTaskRefs(task) {
+        for (const ref of [...task.after, ...task.before]) {
+            const sources = this.refSources.get(ref);
+            if (!sources) continue;
+            sources.delete(task.id);
+            if (!sources.size) this.refSources.delete(ref);
+        }
+    }
+
+    /**
+     * Which phases a registration batch can reorder, and whether it can change
+     * any dependency edge. A task changes edges when it declares a reference of
+     * its own or when an already-registered task refers to its id, type, or
+     * instance; anything else is an isolated node.
+     */
+    _registrationImpact(registrations) {
+        const phases = new Set();
+        let mayChangeEdges = false;
+        for (const { task } of registrations) {
+            phases.add(task.phase);
+            const previous = this.tasks.get(task.id);
+            if (previous) phases.add(previous.phase);
+            if (task.before.length || task.after.length) mayChangeEdges = true;
+            for (const ref of [task.id, `type:${task.type}`, `instance:${task.instanceId}`]) {
+                for (const sourceId of this.refSources.get(ref) || []) {
+                    const source = this.tasks.get(sourceId);
+                    if (!source) continue;
+                    mayChangeEdges = true;
+                    phases.add(source.phase);
+                }
+            }
+        }
+        return { phases, mayChangeEdges };
     }
 
     _compilePhase(phase) {
@@ -1110,17 +1195,29 @@ export class ComponentScheduler {
                 }
             }
         }
+        // `ready` is a stable-key priority queue consumed through a head index.
+        // Shifting it and re-sorting after every freed node made compilation
+        // super-linear in the number of tasks in the phase; a head pointer plus
+        // one binary-search insertion produces the identical order.
         const ready = nodes.filter((task) => indegree.get(task.id) === 0).sort(stableCompare);
+        let head = 0;
+        const insertReady = (task) => {
+            let low = head;
+            let high = ready.length;
+            while (low < high) {
+                const middle = (low + high) >> 1;
+                if (stableCompare(ready[middle], task) <= 0) low = middle + 1;
+                else high = middle;
+            }
+            ready.splice(low, 0, task);
+        };
         const ordered = [];
-        while (ready.length) {
-            const task = ready.shift();
+        while (head < ready.length) {
+            const task = ready[head++];
             ordered.push(task);
             for (const nextId of outgoing.get(task.id) || []) {
                 indegree.set(nextId, indegree.get(nextId) - 1);
-                if (indegree.get(nextId) === 0) {
-                    ready.push(byId.get(nextId));
-                    ready.sort(stableCompare);
-                }
+                if (indegree.get(nextId) === 0) insertReady(byId.get(nextId));
             }
         }
         if (ordered.length !== nodes.length) {
