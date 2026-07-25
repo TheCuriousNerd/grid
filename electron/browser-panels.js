@@ -24,7 +24,8 @@ import { ipcMain } from 'electron';
 
 import {
     installGuestFullscreenShim,
-    requestGuestFullscreenExit
+    requestGuestFullscreenExit,
+    restoreGuestScroll
 } from './browser-fullscreen.js';
 import { copyGuestText, showGuestContextMenu } from './browser-menu.js';
 import { isMaterialPopupDisposition, takePopupToken } from './browser-popup-policy.js';
@@ -408,6 +409,12 @@ function wireGuest(record, guest) {
         if (fullscreenReasons(record).has('emulated')) {
             leaveGuestFullscreen(record, { reason: 'emulated', push: false });
         }
+        // Going somewhere else clears the offset kept for the page being left, and
+        // re-arms the one-shot restore for the page being loaded.
+        if (record.scroll && record.scroll.url !== (guest.isDestroyed() ? '' : guest.getURL())) {
+            record.scroll = null;
+        }
+        record.scrollRestoredFor = null;
     });
 
     for (const event of ['did-navigate', 'did-navigate-in-page', 'page-title-updated',
@@ -421,6 +428,19 @@ function wireGuest(record, guest) {
             pushState(record);
         });
     }
+
+    // A re-parent destroys the guest and its replacement reloads the address, so
+    // this is where the page comes back to where it was. Only for a reload of the
+    // SAME address, and only once, so it never fights the user's own scrolling or
+    // a page that restores its own position.
+    guest.on('did-finish-load', () => {
+        const saved = record.scroll;
+        if (!saved || guest.isDestroyed()) return;
+        if (saved.url !== (record.currentUrl || '')) return;
+        if (record.scrollRestoredFor === saved.url) return;
+        record.scrollRestoredFor = saved.url;
+        restoreGuestScroll(guest, saved);
+    });
 
     guest.on('did-fail-load', (_event, code, description, failedUrl, isMainFrame) => {
         // -3 is Chromium's benign ERR_ABORTED.
@@ -440,6 +460,13 @@ function wireGuest(record, guest) {
     // that, so the guest answers the Fullscreen API itself and the real one is
     // only ever an intermediate state the shim's converter takes back.
     void installGuestFullscreenShim(guest, {
+        onScroll: ({ x, y }) => {
+            if (record.guest !== guest || guest.isDestroyed()) return;
+            // Kept against the address it belongs to: a re-parent reloads the page
+            // it was read from, and putting one page's offset onto another would be
+            // worse than not restoring at all.
+            record.scroll = { url: record.currentUrl || '', x, y };
+        },
         onSignal: ({ active, gesture }) => {
             if (record.guest !== guest || guest.isDestroyed()) return;
             if (!active) {

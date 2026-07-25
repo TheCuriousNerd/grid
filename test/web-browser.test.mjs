@@ -558,23 +558,29 @@ test('B toggles the desktop browser panel and leaves placed ones alone', async (
         el: { style: { zIndex: '10' } },
         closed: 0,
         activated: 0,
+        minimizedCount: 0,
+        restored: 0,
         close() { this.closed++; },
         activate() { this.activated++; },
+        minimize() { this.minimizedCount++; this.minimized = true; },
+        restore() { this.restored++; this.minimized = false; },
         ...over
     });
 
-    // An open desktop panel is closed rather than duplicated.
+    // An open desktop panel is HIDDEN rather than closed: a guest belongs to its
+    // DOM element, so closing the window would reload every tab on the way back.
     const desktop = makeWindow();
     state.managedWindows.add(desktop);
     fire();
-    assert.equal(desktop.closed, 1);
+    assert.equal(desktop.minimizedCount, 1);
+    assert.equal(desktop.closed, 0, 'the pages are kept, not discarded');
     assert.equal(state.windows.length, 1, 'no second panel was opened');
 
-    // A minimized one is brought back instead — it is not on screen to close.
-    desktop.minimized = true;
+    // And the next press brings the same panel back, still loaded.
     fire();
-    assert.equal(desktop.activated, 1);
-    assert.equal(desktop.closed, 1);
+    assert.equal(desktop.restored, 1);
+    assert.equal(desktop.closed, 0);
+    assert.equal(state.windows.length, 1);
     state.managedWindows.delete(desktop);
 
     // A panel PLACED in the world is not the desktop copy, so B opens a fresh
@@ -595,8 +601,8 @@ test('B toggles the desktop browser panel and leaves placed ones alone', async (
     state.managedWindows.add(lower);
     state.managedWindows.add(upper);
     fire();
-    assert.equal(upper.closed, 1);
-    assert.equal(lower.closed, 0);
+    assert.equal(upper.minimizedCount, 1);
+    assert.equal(lower.minimizedCount, 0);
     state.managedWindows.clear();
 
     // A panel placed by the OLD external module carries the legacy kind and must
@@ -604,7 +610,7 @@ test('B toggles the desktop browser panel and leaves placed ones alone', async (
     const legacy = makeWindow({ kind: LEGACY_WEB_BROWSER_WINDOW_KIND });
     state.managedWindows.add(legacy);
     fire();
-    assert.equal(legacy.closed, 1);
+    assert.equal(legacy.minimizedCount, 1);
 
     // The handler is removed on unload, so a reload cannot leave two listeners
     // opening two panels for one keypress.

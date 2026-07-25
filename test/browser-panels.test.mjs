@@ -37,7 +37,8 @@ import {
     FULLSCREEN_MARKER_ATTRIBUTE,
     PANEL_FULLSCREEN_SHIM_SOURCE,
     PANEL_FULLSCREEN_WATCHER_SOURCE,
-    parseFullscreenSignal
+    parseFullscreenSignal,
+    parseGuestSignal
 } from '../electron/browser-fullscreen.js';
 import { isMaterialPopupDisposition, takePopupToken } from '../electron/browser-popup-policy.js';
 import { createBrowsedSessionHardener } from '../electron/browser-session.js';
@@ -919,6 +920,24 @@ test('the built bundle is behind the same rebound-Host guard as the API', async 
 // so it is exercised here as source, in a sandbox, rather than trusted.
 // ---------------------------------------------------------------------------
 
+test('a scroll signal from a guest is parsed and bounded', () => {
+    assert.deepEqual(parseGuestSignal('{"kind":"scroll","x":0,"y":1200}'),
+        { kind: 'scroll', x: 0, y: 1200 });
+    // Fractions round; a hostile magnitude is clamped rather than stored and later
+    // handed back to a page.
+    assert.deepEqual(parseGuestSignal('{"kind":"scroll","x":1.6,"y":9e99}'),
+        { kind: 'scroll', x: 2, y: 2_000_000 });
+    assert.deepEqual(parseGuestSignal('{"kind":"scroll","x":-40,"y":-1}'),
+        { kind: 'scroll', x: 0, y: 0 });
+    for (const hostile of ['{"kind":"scroll"}', '{"kind":"scroll","x":"a","y":0}',
+        '{"kind":"scroll","x":null,"y":null}']) {
+        assert.equal(parseGuestSignal(hostile), null, hostile);
+    }
+    // The two kinds do not answer for each other.
+    assert.equal(parseFullscreenSignal('{"kind":"scroll","x":0,"y":10}'), null);
+    assert.equal(parseGuestSignal('{"active":true}').kind, 'fullscreen');
+});
+
 test('a full-screen signal from a page is parsed as hostile input', () => {
     assert.deepEqual(parseFullscreenSignal('{"active":true}'), { active: true, gesture: false });
     assert.deepEqual(parseFullscreenSignal('{"active":false}'), { active: false, gesture: false });
@@ -1124,7 +1143,8 @@ test('only the isolated watcher reports full screen, and it reports the real ges
     assert.ok(PANEL_FULLSCREEN_WATCHER_SOURCE.includes(FULLSCREEN_BINDING_NAME));
 
     await sandbox.Element.prototype.requestFullscreen.call(element('div'));
-    assert.deepEqual(JSON.parse(signals.at(-1)), { active: true, gesture: true });
+    assert.deepEqual(JSON.parse(signals.at(-1)),
+        { kind: 'fullscreen', active: true, gesture: true });
 
     // A page can still write the marker and ring the bell itself — it owns the
     // DOM. What it cannot fake is the gesture, read in the isolated world, so a
@@ -1134,7 +1154,8 @@ test('only the isolated watcher reports full screen, and it reports the real ges
     forged.setAttribute(FULLSCREEN_MARKER_ATTRIBUTE, '');
     sandbox.navigator.userActivation.isActive = false;
     document.dispatchEvent(new sandbox.Event(FULLSCREEN_CHANGE_EVENT));
-    assert.deepEqual(JSON.parse(signals.at(-1)), { active: true, gesture: false });
+    assert.deepEqual(JSON.parse(signals.at(-1)),
+        { kind: 'fullscreen', active: true, gesture: false });
 });
 
 test('the shim answers every prefixed spelling of the Fullscreen API', () => {

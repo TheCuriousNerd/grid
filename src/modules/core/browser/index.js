@@ -290,9 +290,16 @@ export default {
     // B, matching every other Grid window toggle. Toggles the DESKTOP panel only;
     // copies placed into the world stay, exactly as I does for the Inventory.
     //
-    // A second press closes the panel. The pages it had open are remembered, so
-    // pressing B again brings them back — which is what closing and reopening a
-    // browser is expected to do.
+    // A second press HIDES the panel rather than closing it, and that difference
+    // is the whole point: a guest belongs to its DOM element, so closing the
+    // window destroys every tab's page and the way back is a reload from its
+    // address — losing the scroll position, anything half-typed and all of the
+    // page's own state. Hiding the element keeps them mounted and running.
+    // Measured: a hidden host keeps its guest, its document and its timers, and
+    // only stops drawing.
+    //
+    // Closing the panel for real — which does discard the sessions — is still one
+    // click away on the window's own ✕ or on the hidden panel's entry.
     toggle() {
         const windowManager = this.grid?.modules?.get?.('core.ui')?.windowManager;
         if (!windowManager) return false;
@@ -304,10 +311,8 @@ export default {
             return !best || depth >= bestDepth ? win : best;
         }, null);
         if (topmost) {
-            // Minimized counts as "not on screen", so bring it back rather than
-            // closing something the user cannot currently see.
-            if (topmost.minimized) topmost.activate();
-            else topmost.close();
+            if (topmost.minimized) topmost.restore();
+            else topmost.minimize();
             return true;
         }
         this.api?.open?.(null, { mode: 'panel' }).catch(() => {
@@ -453,10 +458,18 @@ export default {
                 Clear to forget them. History, your home page and per-site zoom are
                 kept for your profile on this machine only — they are never placed
                 in the world, saved into a space or sent to a peer.</p>
-                <p>The pages a panel has open come back when you reopen it, and a
-                panel placed in the world keeps its tabs across a restart. Placing a
-                panel in the world or bringing it back reloads its pages; each tab
-                keeps its own back/forward history across that.</p>
+                <p><strong>B hides the panel rather than closing it</strong>, so its
+                pages stay loaded exactly as you left them — scroll position,
+                half-typed text and all. Press B again to bring it back. Closing it
+                for real, which does end its browsing sessions, is the ✕ on the
+                window or on its entry at the bottom of the screen. Either way the
+                addresses are remembered, and a panel placed in the world keeps its
+                tabs across a restart.</p>
+                <p>Placing a panel into the world, or bringing it back, does reload
+                its pages: the window's element moves in the process and a browsing
+                session cannot survive that — Chromium destroys it and hands back a
+                fresh one. Each tab keeps its own back/forward history and returns
+                to where you had scrolled to.</p>
                 <p>A panel's sessions are forgotten when Grid exits. Click the
                 padlock to stay signed in instead; that switches the panel to
                 persistent sessions, which reloads its tabs.</p>

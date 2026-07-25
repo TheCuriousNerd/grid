@@ -95,6 +95,22 @@ export const FULLSCREEN_EXIT_HOOK = '__gridPanelExitFullscreen';
  * honoured always, because getting out is never a capability worth gating.
  */
 export function parseFullscreenSignal(payload) {
+    const signal = parseGuestSignal(payload);
+    return signal?.kind === 'fullscreen' ? { active: signal.active, gesture: signal.gesture } : null;
+}
+
+/**
+ * Parse anything the watcher reports. Two kinds today: whether the page has taken
+ * over its panel, and where it is scrolled to.
+ *
+ * The scroll reading exists because a browsing session cannot survive its element
+ * moving in the DOM — measured on Chromium 150 with both `appendChild` and the
+ * state-preserving `moveBefore`: a fresh guest attaches and the document is new,
+ * so placing a panel in the world or bringing it back reloads the page. Nothing
+ * can prevent that, but coming back to where you were reading is most of what is
+ * actually lost, and this is the only reading available before the guest dies.
+ */
+export function parseGuestSignal(payload) {
     if (typeof payload !== 'string' || payload.length > 512) return null;
     let parsed;
     try {
@@ -103,8 +119,19 @@ export function parseFullscreenSignal(payload) {
         return null;
     }
     if (!parsed || typeof parsed !== 'object') return null;
+    if (parsed.kind === 'scroll') {
+        // Numbers only. Coercing would take null and '' for zero, which is not a
+        // reading at all.
+        if (typeof parsed.x !== 'number' || typeof parsed.y !== 'number') return null;
+        const { x, y } = parsed;
+        if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
+        // Clamped rather than rejected: a hostile value must not become a huge
+        // number Grid stores and later feeds back to a page.
+        const clamp = (value) => Math.min(2_000_000, Math.max(0, Math.round(value)));
+        return { kind: 'scroll', x: clamp(x), y: clamp(y) };
+    }
     if (typeof parsed.active !== 'boolean') return null;
-    return { active: parsed.active, gesture: parsed.gesture === true };
+    return { kind: 'fullscreen', active: parsed.active, gesture: parsed.gesture === true };
 }
 
 // Runs in the isolated world, so nothing here is reachable from the page. It
@@ -113,6 +140,9 @@ export function parseFullscreenSignal(payload) {
 export const PANEL_FULLSCREEN_WATCHER_SOURCE = `(() => {
   if (window.__gridPanelWatcher) return;
   window.__gridPanelWatcher = true;
+  var send = function (payload) {
+    try { window.${FULLSCREEN_BINDING_NAME}(JSON.stringify(payload)); } catch (e) {}
+  };
   var report = function () {
     var active = false;
     try { active = !!document.querySelector('[${FULLSCREEN_MARKER_ATTRIBUTE}]'); } catch (e) {}
@@ -120,12 +150,40 @@ export const PANEL_FULLSCREEN_WATCHER_SOURCE = `(() => {
     try {
       gesture = !!(navigator.userActivation && navigator.userActivation.isActive);
     } catch (e) {}
-    try {
-      window.${FULLSCREEN_BINDING_NAME}(JSON.stringify({ active: active, gesture: gesture }));
-    } catch (e) {}
+    send({ kind: 'fullscreen', active: active, gesture: gesture });
   };
   document.addEventListener('${FULLSCREEN_CHANGE_EVENT}', report, true);
+
+  // Where the page is scrolled to, so it can come back there after the reload a
+  // re-parent forces. Throttled, passive and capturing, so it costs a scrolling
+  // page almost nothing and catches scrolling inside a subframe too.
+  var pending = null;
+  var reportScroll = function () {
+    pending = null;
+    var x = 0;
+    var y = 0;
+    try { x = window.scrollX || 0; y = window.scrollY || 0; } catch (e) {}
+    send({ kind: 'scroll', x: x, y: y });
+  };
+  document.addEventListener('scroll', function () {
+    if (pending) return;
+    pending = setTimeout(reportScroll, 250);
+  }, { capture: true, passive: true });
 })();`;
+
+// Put a reloaded page back where it was. Called after a re-attach, in the guest's
+// own world — a page that shadows scrollTo only spoils its own restoration.
+export function restoreGuestScroll(guest, { x = 0, y = 0 } = {}) {
+    if (!guest || guest.isDestroyed?.() || (x === 0 && y === 0)) return false;
+    try {
+        guest.executeJavaScript(
+            `window.scrollTo(${Number(x) || 0}, ${Number(y) || 0})`
+        ).catch(() => { /* the page or the guest went away */ });
+        return true;
+    } catch {
+        return false;
+    }
+}
 
 // The injected script. Kept in one string so it can be asserted in tests and
 // read as a unit; it runs before any page script, in every frame.
@@ -406,7 +464,7 @@ export const PANEL_FULLSCREEN_SHIM_SOURCE = `(() => {
  *
  * @returns {Promise<{installed: boolean, reason?: string}>}
  */
-export async function installGuestFullscreenShim(guest, { onSignal } = {}) {
+export async function installGuestFullscreenShim(guest, { onSignal, onScroll } = {}) {
     if (!guest || guest.isDestroyed?.()) return { installed: false, reason: 'guest is gone' };
     const debug = guest.debugger;
     if (!debug) return { installed: false, reason: 'no debugger on this webContents' };
@@ -416,14 +474,14 @@ export async function installGuestFullscreenShim(guest, { onSignal } = {}) {
         return { installed: false, reason: error?.message || 'attach failed' };
     }
     try {
-        if (typeof onSignal === 'function') {
-            debug.on('message', (_event, method, params) => {
-                if (method !== 'Runtime.bindingCalled') return;
-                if (params?.name !== FULLSCREEN_BINDING_NAME) return;
-                const signal = parseFullscreenSignal(params?.payload);
-                if (signal) onSignal(signal);
-            });
-        }
+        debug.on('message', (_event, method, params) => {
+            if (method !== 'Runtime.bindingCalled') return;
+            if (params?.name !== FULLSCREEN_BINDING_NAME) return;
+            const signal = parseGuestSignal(params?.payload);
+            if (!signal) return;
+            if (signal.kind === 'scroll') onScroll?.(signal);
+            else onSignal?.(signal);
+        });
         await debug.sendCommand('Page.enable');
         await debug.sendCommand('Runtime.enable');
         // Scoped to the isolated world, so the page cannot call it.
