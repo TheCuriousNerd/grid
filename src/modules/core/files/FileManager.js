@@ -523,6 +523,20 @@ export class FileManager {
         for (const requestId of [...this.transfers.keys()]) {
             this._failTransfer(requestId, 'files module unloaded', null, { quiet: true });
         }
+        // A request that is still awaiting storage or admission exists only as
+        // a `starting` reservation, so the loop above cannot see it — but its
+        // entities are already showing progress, and updateVisualState writes
+        // that into entity.data, which survives this module. Put them back.
+        for (const [hash, starting] of this.transfersByHash) {
+            if (starting?.state !== 'starting') continue;
+            starting.state = 'cancelled';
+            starting.updatedAt = Date.now();
+            this.transfersByHash.delete(hash);
+            for (const id of starting.fileIds || [starting.fileId]) {
+                this.grid.modules.get('core.entities')?.api?.get?.(id)
+                    ?.updateVisualState?.('remote');
+            }
+        }
         for (const upload of this.activeUploads.values()) {
             upload.cancelled = true;
             clearTimeout(upload.timer);
@@ -2326,6 +2340,13 @@ export class FileManager {
 
             if (this.transfers.get(payload.requestId) !== transfer ||
                 transfer.state !== 'downloading') return;
+            // The durable write is the one long await in this path, and on the
+            // final chunk the next step publishes the file. A block applied
+            // during that gap has to land before the bytes become readable.
+            if (this._transferIsBlocked(transfer, message)) {
+                this._failTransfer(transfer.requestId, 'provider is blocked');
+                return;
+            }
 
             transfer.receivedSet.add(seq);
             transfer.completedRanges = this._addSeqToRanges(transfer.completedRanges, seq);
@@ -2902,9 +2923,10 @@ export class FileManager {
         this._autoDownloadDraining = true;
         try {
             while (!this._destroyed && this.autoDownloadQueue.size > 0) {
-                const active = [...this.transfers.values()].filter((transfer) =>
-                    transfer.automatic && ['queued', 'downloading', 'verifying'].includes(transfer.state)).length;
-                if (active >= MAX_CONCURRENT_AUTO_DOWNLOADS) break;
+                // Shared with the parked-wait sweep. The provider's per-peer
+                // upload limit does not care which queue a download came from,
+                // so both must read one count or they overshoot it together.
+                if (this._activeTransferCount() >= MAX_CONCURRENT_AUTO_DOWNLOADS) break;
                 const [fileId, queued] = this.autoDownloadQueue.entries().next().value;
                 this.autoDownloadQueue.delete(fileId);
                 await this.requestTransfer(fileId, queued.provider, { automatic: true });
@@ -2925,6 +2947,11 @@ export class FileManager {
             type: 'file-fetch-cancel', requestId: transfer.requestId
         });
         if (this.transfers.get(requestId) !== transfer || transfer.state !== 'verifying') return;
+        // Last gate before the bytes are committed and readable.
+        if (this._transferIsBlocked(transfer)) {
+            this._failTransfer(requestId, 'provider is blocked');
+            return;
+        }
         this._emitTransferProgress(transfer, true);
 
         const storage = this.grid.modules.get('core.storage');
@@ -3460,10 +3487,17 @@ export class FileManager {
         });
     }
 
+    // Every download that is holding, or about to hold, one of the provider's
+    // upload slots. `transfersByHash` is the right map to scan rather than
+    // `transfers`: a request reserves its hash there as `starting` and then
+    // awaits storage and admission before it registers, and two drains running
+    // back to back would each read a stale count and admit one more.
     _activeTransferCount() {
         let active = 0;
-        for (const transfer of this.transfers.values()) {
-            if (['queued', 'downloading', 'verifying'].includes(transfer.state)) active++;
+        for (const transfer of this.transfersByHash.values()) {
+            if (['starting', 'queued', 'downloading', 'verifying'].includes(transfer.state)) {
+                active++;
+            }
         }
         return active;
     }
