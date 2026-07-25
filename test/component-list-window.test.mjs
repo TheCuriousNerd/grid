@@ -43,6 +43,17 @@ class FakeElement {
         this.value = '';
         this.disabled = false;
         this.hidden = false;
+        // Emptying a node drops the offset of every scroll container it sits
+        // in, which is what sends a rebuilt list back to the top.
+        this.scrollTop = 0;
+        this.scrollLeft = 0;
+    }
+
+    _dropAncestorScroll() {
+        for (let node = this; node; node = node.parentNode) {
+            node.scrollTop = 0;
+            node.scrollLeft = 0;
+        }
     }
 
     append(...nodes) {
@@ -57,6 +68,7 @@ class FakeElement {
 
     replaceChildren(...nodes) {
         this.children = [];
+        this._dropAncestorScroll();
         this.append(...nodes);
     }
 
@@ -116,7 +128,10 @@ class FakeElement {
 function installMinimalDOM(t) {
     const previous = globalThis.document;
     globalThis.document = {
-        createElement: (tagName) => new FakeElement(tagName)
+        createElement: (tagName) => new FakeElement(tagName),
+        createDocumentFragment: () => new FakeElement('#document-fragment'),
+        getElementById: () => null,
+        head: new FakeElement('head')
     };
     t.after(() => {
         if (previous === undefined) delete globalThis.document;
@@ -253,6 +268,30 @@ test('component-list separates built-ins from external modules and nests externa
     assert.equal(list.captureState().activeTab, 'external');
 });
 
+test('expanding a card leaves the component list where the user scrolled it', (t) => {
+    installMinimalDOM(t);
+    const registry = new ComponentRegistry();
+    registry.register(definition({ type: 'core:motion' }), { owner: 'core.components' });
+    registry.register(definition({ type: 'core:spin', displayName: 'Spin' }), {
+        owner: 'core.components'
+    });
+    const { grid } = gridWithComponents({ validateComponent: () => [] });
+    const list = new ComponentListWindow(grid, () => registry);
+    const root = list._buildContent();
+    // The list itself does not scroll; the window body around it does.
+    const windowBody = document.createElement('div');
+    windowBody.appendChild(root);
+    windowBody.scrollTop = 260;
+
+    root.querySelectorAll('.cl-expand')[1].click();
+
+    assert.equal(list.roots.size, 1);
+    assert.equal(root.querySelectorAll('.component-draft-editor').length, 1,
+        'the card expanded into a draft editor');
+    assert.equal(windowBody.scrollTop, 260,
+        'rebuilding every card must not drop the reader at the top of the list');
+});
+
 test('locked drafts are discarded when a different owner replaces the definition', () => {
     const registry = new ComponentRegistry();
     const motion = definition();
@@ -309,6 +348,30 @@ test('draft editor changes local configuration without invoking live component m
         enabled: false,
         properties: { speed: 8, axis: 'z' }
     });
+});
+
+test('editing a property leaves the component editor where the user scrolled it', (t) => {
+    installMinimalDOM(t);
+    const motion = definition();
+    const component = {
+        id: 'draft-1',
+        type: motion.type,
+        version: 1,
+        enabled: true,
+        properties: { speed: 2, axis: 'x' }
+    };
+    const { grid } = gridWithComponents({ validateComponent: () => [] });
+    const editor = new ComponentDraftEditor(grid, { definition: motion, component });
+    const windowBody = document.createElement('div');
+    windowBody.appendChild(editor.build());
+    windowBody.scrollTop = 320;
+
+    // Every property edit replaces the editor's whole DOM.
+    editor._setProperty(component, 'speed', 5);
+
+    assert.equal(editor.getComponent().properties.speed, 5);
+    assert.equal(windowBody.scrollTop, 320,
+        'a rebuild must not scroll the panel back while the user is mid-edit');
 });
 
 test('component editors expose an immediate search-and-add field', async (t) => {
