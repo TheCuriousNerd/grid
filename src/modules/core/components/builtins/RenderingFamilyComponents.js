@@ -875,15 +875,32 @@ export class VFXGraphComponentRuntime {
             resources.materials.add(material);
         }
         this._tagOutput(root, emitter);
-        return { type, root, capacity, emitter, resources, visibleByBudget: true };
+        return {
+            type,
+            root,
+            capacity,
+            particleCapacity: allocation.capacity,
+            emitter,
+            resources,
+            visibleByBudget: true
+        };
     }
 
+    /**
+     * Reserves what the outputs can actually hold, not the authored ceiling.
+     * `budgets.particles` is a per-effect cap the runtime applies on top of each
+     * emitter's own `maxParticles`, so charging it would reserve the ceiling for
+     * every effect and exhaust the scene-wide particle limit after a handful of
+     * concurrent effects.
+     */
     _maximumRendererCost(asset) {
         let drawCalls = 0;
         let lights = 0;
         let decals = 0;
         let ribbons = 0;
+        let particles = 0;
         for (const output of this.rendererOutputs.values()) {
+            particles += output.particleCapacity;
             if (output.type === 'light') lights += output.capacity;
             else if (output.type === 'decal') decals += output.capacity, drawCalls += output.capacity;
             else if (output.type === 'ribbon') ribbons++, drawCalls++;
@@ -891,7 +908,7 @@ export class VFXGraphComponentRuntime {
         }
         return {
             vfxEmitters: asset.emitters.length,
-            particles: asset.budgets.particles,
+            particles: Math.min(particles, asset.budgets.particles),
             drawCalls,
             lights,
             decals,
