@@ -12,6 +12,7 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import vm from 'node:vm';
 import { WebSocket } from 'ws';
 
 import {
@@ -29,6 +30,12 @@ import {
     buildGuestMenuTemplate,
     menuLabelText
 } from '../electron/browser-menu-policy.js';
+import {
+    FULLSCREEN_BINDING_NAME,
+    FULLSCREEN_EXIT_HOOK,
+    PANEL_FULLSCREEN_SHIM_SOURCE,
+    parseFullscreenSignal
+} from '../electron/browser-fullscreen.js';
 import { isMaterialPopupDisposition, takePopupToken } from '../electron/browser-popup-policy.js';
 import { createBrowsedSessionHardener } from '../electron/browser-session.js';
 import { isLoopbackHostname, sanitizeBrowserUrl, sanitizeGuestUrl } from '../electron/browser-urls.js';
@@ -899,4 +906,261 @@ test('the built bundle is behind the same rebound-Host guard as the API', async 
         assert.equal(
             (await request(port, { Host: host }, '/api/storage/list')).status, 403, host);
     }
+});
+
+// ---------------------------------------------------------------------------
+// Page full screen contained to the panel (electron/browser-fullscreen.js)
+//
+// The shim is the only reason a page's full screen fills the 2D window instead
+// of the whole Grid window or the display, and it runs inside arbitrary pages —
+// so it is exercised here as source, in a sandbox, rather than trusted.
+// ---------------------------------------------------------------------------
+
+test('a full-screen signal from a page is parsed as hostile input', () => {
+    assert.deepEqual(parseFullscreenSignal('{"active":true}'), { active: true });
+    assert.deepEqual(parseFullscreenSignal('{"active":false}'), { active: false });
+    // Extra keys are dropped rather than carried into Grid's state.
+    assert.deepEqual(parseFullscreenSignal('{"active":true,"owner":"evil"}'), { active: true });
+    for (const hostile of [
+        null, undefined, 42, {}, '', 'true', '{"active":"yes"}', '{"active":1}',
+        '{}', '[]', '[{"active":true}]', 'not json', `{"active":true,"pad":"${'x'.repeat(600)}"}`
+    ]) {
+        assert.equal(parseFullscreenSignal(hostile), null, String(hostile).slice(0, 40));
+    }
+});
+
+// A DOM small enough to read and large enough to run the shim: prototypes for
+// the properties it redefines, elements with the style/attribute surface it
+// touches, and the globals it feels for.
+function runShimSandbox({ activation = true } = {}) {
+    // Inline style and the style ATTRIBUTE are the same storage in a real DOM,
+    // which is what the shim's restore path relies on: it saves the attribute
+    // before touching anything and writes it back to undo every property at
+    // once. A fake that kept them apart would pass a broken restore.
+    class FakeStyle {
+        constructor() { this.props = new Map(); }
+        setProperty(name, value, priority) { this.props.set(name, { value, priority }); }
+        get(name) { return this.props.get(name)?.value; }
+        priority(name) { return this.props.get(name)?.priority; }
+        get cssText() {
+            return [...this.props].map(([name, { value, priority }]) =>
+                `${name}:${value}${priority ? ' !important' : ''}`).join(';');
+        }
+        set cssText(text) {
+            this.props.clear();
+            for (const part of String(text).split(';')) {
+                const [name, ...rest] = part.split(':');
+                if (!name.trim() || rest.length === 0) continue;
+                const raw = rest.join(':').trim();
+                const important = /!important$/.test(raw);
+                this.props.set(name.trim(), {
+                    value: raw.replace(/\s*!important$/, ''),
+                    priority: important ? 'important' : ''
+                });
+            }
+        }
+    }
+    class FakeElement {
+        constructor(tagName) {
+            this.tagName = String(tagName).toUpperCase();
+            this.nodeType = 1;
+            this.isConnected = true;
+            this.style = new FakeStyle();
+            this.attributes = new Map();
+            this.events = [];
+            this.id = '';
+        }
+        setAttribute(name, value) {
+            if (name === 'style') { this.style.cssText = value; return; }
+            this.attributes.set(name, String(value));
+        }
+        getAttribute(name) {
+            if (name === 'style') return this.style.props.size ? this.style.cssText : null;
+            return this.attributes.has(name) ? this.attributes.get(name) : null;
+        }
+        removeAttribute(name) {
+            if (name === 'style') { this.style.props.clear(); return; }
+            this.attributes.delete(name);
+        }
+        matches(selector) {
+            return String(selector).split(',').some((part) => part.trim().toUpperCase() === this.tagName);
+        }
+        dispatchEvent(event) { this.events.push(event.type); return true; }
+        addEventListener() {}
+    }
+    class FakeDocument extends FakeElement {
+        constructor() {
+            super('#document');
+            this.listeners = new Map();
+            this.documentElement = new FakeElement('html');
+            this.body = new FakeElement('body');
+            this.iframes = [];
+            this.realFullscreenElement = null;
+        }
+        addEventListener(type, handler) { this.listeners.set(type, handler); }
+        getElementsByTagName() { return this.iframes; }
+    }
+
+    const document = new FakeDocument();
+    const sandbox = {
+        Element: FakeElement,
+        Document: FakeDocument,
+        MutationObserver: class { observe() {} disconnect() {} },
+        Event: class { constructor(type, options = {}) { this.type = type; Object.assign(this, options); } },
+        TypeError,
+        Promise,
+        JSON,
+        navigator: { userActivation: { isActive: activation } },
+        document,
+        console
+    };
+    // The real API the shim keeps a handle on, so the converter can take a real
+    // full screen back.
+    let nativeExitCalls = 0;
+    FakeDocument.prototype.exitFullscreen = function exitFullscreen() {
+        nativeExitCalls++;
+        this.realFullscreenElement = null;
+        return Promise.resolve();
+    };
+    Object.defineProperty(FakeDocument.prototype, 'fullscreenElement', {
+        configurable: true,
+        get() { return this.realFullscreenElement; }
+    });
+
+    const signals = [];
+    sandbox.window = sandbox;
+    sandbox.top = sandbox;
+    sandbox.parent = sandbox;
+    sandbox[FULLSCREEN_BINDING_NAME] = (payload) => signals.push(payload);
+    sandbox.addEventListener = () => {};
+    vm.createContext(sandbox);
+    vm.runInContext(PANEL_FULLSCREEN_SHIM_SOURCE, sandbox);
+    return {
+        sandbox,
+        document,
+        signals,
+        element: (tag = 'div') => new FakeElement(tag),
+        nativeExitCalls: () => nativeExitCalls
+    };
+}
+
+test('the panel full-screen shim fills the guest viewport instead of the display', async () => {
+    const { sandbox, document, signals, element } = runShimSandbox();
+    const target = element('div');
+    target.id = 'player';
+    // The page's own inline styles, which must come back exactly as they were.
+    target.setAttribute('style', 'color:red;width:320px');
+
+    const result = await sandbox.Element.prototype.requestFullscreen.call(target);
+    assert.equal(result, undefined, 'resolves like the real API');
+
+    // Viewport-filling within the guest — which IS the panel — and never a real
+    // full screen, so nothing can reach the Grid window or the display.
+    assert.equal(target.style.get('position'), 'fixed');
+    assert.equal(target.style.priority('position'), 'important');
+    for (const [name, value] of [['left', '0'], ['top', '0'], ['right', '0'], ['bottom', '0'],
+        ['width', '100%'], ['height', '100%'], ['transform', 'none']]) {
+        assert.equal(target.style.get(name), value, name);
+        assert.equal(target.style.priority(name), 'important', name);
+    }
+    assert.equal(target.getAttribute('data-grid-panel-fullscreen'), '');
+    assert.equal(document.realFullscreenElement, null);
+
+    // Reported to the page exactly as the real API would.
+    assert.equal(document.fullscreenElement, target);
+    assert.equal(document.fullscreenEnabled, true);
+    assert.ok(target.events.includes('fullscreenchange'));
+    assert.ok(target.events.includes('webkitfullscreenchange'));
+    // And reported to Grid, so the panel can take its chrome out of the way.
+    assert.deepEqual(signals.map((s) => JSON.parse(s).active), [true]);
+
+    await sandbox.Document.prototype.exitFullscreen.call(document);
+    assert.equal(document.fullscreenElement, null);
+    assert.equal(target.getAttribute('data-grid-panel-fullscreen'), null);
+    // The page's own inline styles come back untouched, not merely cleared.
+    assert.equal(target.style.get('position'), undefined);
+    assert.equal(target.style.get('color'), 'red');
+    assert.equal(target.style.get('width'), '320px');
+    assert.deepEqual(signals.map((s) => JSON.parse(s).active), [true, false]);
+});
+
+test('the shim answers every prefixed spelling of the Fullscreen API', () => {
+    const { sandbox } = runShimSandbox();
+    for (const name of ['requestFullscreen', 'webkitRequestFullscreen', 'webkitRequestFullScreen',
+        'mozRequestFullScreen', 'msRequestFullscreen']) {
+        assert.equal(typeof sandbox.Element.prototype[name], 'function', name);
+    }
+    for (const name of ['exitFullscreen', 'webkitExitFullscreen', 'webkitCancelFullScreen',
+        'mozCancelFullScreen', 'msExitFullscreen']) {
+        assert.equal(typeof sandbox.Document.prototype[name], 'function', name);
+    }
+    for (const name of ['fullscreenElement', 'webkitFullscreenElement',
+        'webkitCurrentFullScreenElement', 'mozFullScreenElement', 'msFullscreenElement',
+        'fullscreenEnabled', 'webkitFullscreenEnabled', 'mozFullScreenEnabled']) {
+        assert.ok(Object.getOwnPropertyDescriptor(sandbox.Document.prototype, name)?.get, name);
+    }
+});
+
+test('the shim needs a user gesture, so a page cannot cover its own panel unprompted', async () => {
+    const { sandbox, document, signals, element } = runShimSandbox({ activation: false });
+    const target = element('div');
+    await assert.rejects(
+        () => sandbox.Element.prototype.requestFullscreen.call(target),
+        (error) => error instanceof sandbox.TypeError || error instanceof TypeError);
+    assert.equal(document.fullscreenElement, null);
+    assert.equal(target.style.get('position'), undefined);
+    assert.deepEqual(signals, [], 'the panel chrome is never asked to get out of the way');
+    assert.ok(target.events.includes('fullscreenerror'));
+});
+
+test("Grid's way out of full screen cannot be shadowed by the page", async () => {
+    const { sandbox, document, element } = runShimSandbox();
+    const hook = Object.getOwnPropertyDescriptor(sandbox, FULLSCREEN_EXIT_HOOK);
+    assert.equal(typeof hook.value, 'function');
+    assert.equal(hook.writable, false);
+    assert.equal(hook.configurable, false);
+
+    const target = element('div');
+    await sandbox.Element.prototype.requestFullscreen.call(target);
+    // A page that replaces document.exitFullscreen used to be able to make
+    // Escape a no-op while covering the panel.
+    sandbox.Document.prototype.exitFullscreen = () => Promise.resolve();
+    assert.equal(sandbox[FULLSCREEN_EXIT_HOOK](), true);
+    assert.equal(document.fullscreenElement, null);
+    assert.equal(sandbox[FULLSCREEN_EXIT_HOOK](), false, 'idempotent when nothing is full screen');
+});
+
+test('a real full screen the shim cannot intercept is converted, not left alone', async () => {
+    // Blink's own media controls enter full screen from C++, so a bare
+    // <video controls> button never reaches the JavaScript API.
+    const { sandbox, document, signals, element, nativeExitCalls } = runShimSandbox();
+    const video = element('video');
+    video.id = 'vid';
+    document.realFullscreenElement = video;
+
+    const onChange = document.listeners.get('fullscreenchange');
+    assert.equal(typeof onChange, 'function', 'the converter is registered');
+    onChange();
+    await new Promise((resolve) => setImmediate(resolve));
+
+    assert.equal(nativeExitCalls(), 1, 'the real full screen is given back');
+    assert.equal(document.realFullscreenElement, null);
+    // ...and re-applied as the contained one, on the element that asked.
+    assert.equal(document.fullscreenElement, video);
+    assert.equal(video.style.get('height'), '100%');
+    // A video keeps its own backdrop; only a plain element gets one painted.
+    assert.equal(video.style.get('background-color'), undefined);
+    assert.deepEqual(signals.map((s) => JSON.parse(s).active), [true]);
+});
+
+test('the surface registry has room for tabbed panels', () => {
+    // Every tab is its own guest, so the caps bound tabs across a window rather
+    // than panels. A panel offers 8 tabs; two full panels must fit.
+    const { registry } = makeRegistry();
+    const owner = { id: 'grid-window' };
+    for (let i = 0; i < 16; i++) {
+        assert.ok(registry.mint(owner, 1, 'https://example.com/'), `surface ${i + 1}`);
+    }
+    assert.equal(registry.mint(owner, 1), null, 'the per-window cap still bites');
+    assert.equal(registry.countForOwner(owner), 16);
 });

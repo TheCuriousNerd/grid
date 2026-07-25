@@ -1,0 +1,74 @@
+// Address handling shared by the module, its persistence and its panel chrome.
+// Split out so those three can import it without a cycle; the module re-exports
+// every name here, which is the surface other code and the tests use.
+
+export const DEFAULT_START_URL = 'https://duckduckgo.com/';
+
+// Mirrors electron/browser-urls.js sanitizeBrowserUrl. The Electron main
+// process re-validates authoritatively either way; this copy exists because the
+// renderer must decide which surface to offer before it asks main for anything,
+// and main's copy is not importable from renderer code.
+export function normalizeWebUrl(input) {
+    if (typeof input !== 'string') return null;
+    const trimmed = input.trim();
+    if (!trimmed || trimmed.length > 2048) return null;
+    let candidate = trimmed;
+    if (!/^https?:\/\//i.test(candidate)) {
+        if (/^[a-z][a-z0-9+.-]*:/i.test(candidate) && !/^[^:/?#\s]+:\d/.test(candidate)) {
+            return null;
+        }
+        if (/\s/.test(candidate)) return null;
+        candidate = `https://${candidate}`;
+    }
+    try {
+        const url = new URL(candidate);
+        if (url.protocol !== 'http:' && url.protocol !== 'https:') return null;
+        if (!url.hostname) return null;
+        return url.toString();
+    } catch {
+        return null;
+    }
+}
+
+// Does this address name the local machine? A browser panel refuses those —
+// its session cancels every loopback request — while a desktop browser window
+// opens them, which is how `browse window localhost:5173` reaches a dev
+// server. Like normalizeWebUrl above this mirrors logic the Electron main
+// process owns authoritatively (isLoopbackHostname in electron/browser-urls.js);
+// here it only decides which surface to offer, never whether to allow.
+export function isLoopbackWebUrl(input) {
+    const url = normalizeWebUrl(input);
+    if (!url) return false;
+    let hostname;
+    try {
+        hostname = new URL(url).hostname.toLowerCase();
+    } catch {
+        return false;
+    }
+    if (hostname === 'localhost' || hostname.endsWith('.localhost')) return true;
+    if (hostname === '[::1]' || hostname === '[::]') return true;
+    const octets = hostname.split('.');
+    if (octets.length === 4 && octets.every((part) => /^\d{1,3}$/.test(part))) {
+        const first = Number(octets[0]);
+        return first === 127 || hostname === '0.0.0.0';
+    }
+    return false;
+}
+
+// The panel's state carries origin + pathname only, and '' for anything that is
+// not http(s) — so this is deliberately tolerant of both.
+export function hostOfPanelUrl(url) {
+    if (typeof url !== 'string' || url === '') return null;
+    try {
+        const { hostname } = new URL(url);
+        return hostname || null;
+    } catch {
+        return null;
+    }
+}
+
+// What a tab shows when the page has no title yet: the host, or a plain label
+// for a panel that has not gone anywhere.
+export function labelForUrl(url, fallback = 'New tab') {
+    return hostOfPanelUrl(url)?.replace(/^www\./, '') || fallback;
+}
