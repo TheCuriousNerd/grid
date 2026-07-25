@@ -5,7 +5,8 @@ import {
     COMPONENT_PHASES,
     ComponentScheduleCycleError,
     ComponentScheduleDependencyError,
-    ComponentScheduler
+    ComponentScheduler,
+    REQUIRED_COMPONENT_CPU
 } from '../src/modules/core/components/ComponentScheduler.js';
 
 const generousBudgets = {
@@ -427,6 +428,45 @@ test('hierarchical GPU budgets select stable winners and gracefully throttle exc
     const snapshot = scheduler.getProfilerSnapshot();
     assert.equal(snapshot.budgets.usage.global.gpu, 2);
     assert.equal(snapshot.instances.find((entry) => entry.id === 'same-type-z').status, 'throttled');
+    scheduler.destroy();
+});
+
+test('required structural CPU work runs after the shared CPU budget is exhausted', () => {
+    const calls = [];
+    let now = 0;
+    const scheduler = new ComponentScheduler({
+        now: () => now,
+        budgets: {
+            instance: { cpuMs: 1, gpu: 100, events: 100, queue: 100 },
+            type: { cpuMs: 1, gpu: 100, events: 100, queue: 100 },
+            space: { cpuMs: 1, gpu: 100, events: 100, queue: 100 },
+            global: { cpuMs: 1, gpu: 100, events: 100, queue: 100 },
+            disableAfter: 2
+        }
+    });
+    scheduler.registerTask({
+        ...task('ordinary', 'update', calls),
+        run() {
+            calls.push('ordinary');
+            now += 2;
+        }
+    });
+    scheduler.registerTask({
+        ...task('attachment', 'late-transform', calls),
+        continuous: true,
+        [REQUIRED_COMPONENT_CPU]: true
+    });
+
+    for (let frame = 0; frame < 3; frame++) scheduler.runFrame(1 / 60);
+
+    assert.deepEqual(calls, [
+        'ordinary', 'attachment',
+        'attachment',
+        'attachment'
+    ], 'structural transforms keep running even when ordinary work consumes the frame budget');
+    const status = scheduler.getTaskStatus('attachment')[0];
+    assert.equal(status.disabled, false);
+    assert.equal(status.status, 'ready');
     scheduler.destroy();
 });
 

@@ -7,6 +7,7 @@ import {
 
 const MAX_OFFSET = 1000000;
 const MAX_SCALE = 10000;
+const runtimeFrameStates = new WeakMap();
 
 function finiteNumber(value, fallback, min = -Infinity, max = Infinity) {
     const numeric = Number(value);
@@ -225,6 +226,9 @@ export function resolveAttachmentWorldMatrix(object, entitiesApi, options = {}, 
     }
     const fallback = objectBaseMatrix(object, baseOptions);
     const seen = new Set([...visited].map(String));
+    const worldMatrixCache = options.worldMatrixCache instanceof Map
+        ? options.worldMatrixCache
+        : null;
     const localMatrices = [];
     let cursor = object;
     let worldMatrix = null;
@@ -245,16 +249,24 @@ export function resolveAttachmentWorldMatrix(object, entitiesApi, options = {}, 
             : null;
         if (override?.isMatrix4) {
             worldMatrix = override.clone();
+            worldMatrixCache?.set(cursorId, worldMatrix.clone());
+            break;
+        }
+        const cached = worldMatrixCache?.get(cursorId);
+        if (cached?.isMatrix4) {
+            worldMatrix = cached.clone();
             break;
         }
         if (cursor._suspendParentAttachment === true) {
             worldMatrix = objectBaseMatrix(cursor, baseOptions);
+            worldMatrixCache?.set(cursorId, worldMatrix.clone());
             break;
         }
 
         const component = getParentAttachmentComponent(cursor);
         if (!component) {
             worldMatrix = objectBaseMatrix(cursor, baseOptions);
+            worldMatrixCache?.set(cursorId, worldMatrix.clone());
             break;
         }
         const parentId = String(component.properties?.parentObjectId || '').trim();
@@ -264,15 +276,20 @@ export function resolveAttachmentWorldMatrix(object, entitiesApi, options = {}, 
         }
         const parent = entitiesApi?.get?.(parentId);
         if (!parent) return { matrix: fallback, error: `Parent '${parentId}' is unavailable` };
-        localMatrices.push(attachmentLocalMatrix(
-            component.properties,
-            options.presentation === true ? cursor : null
-        ));
+        localMatrices.push({
+            id: cursorId,
+            matrix: attachmentLocalMatrix(
+                component.properties,
+                options.presentation === true ? cursor : null
+            )
+        });
         cursor = parent;
     }
 
     for (let index = localMatrices.length - 1; index >= 0; index--) {
-        worldMatrix.multiply(localMatrices[index]);
+        const local = localMatrices[index];
+        worldMatrix.multiply(local.matrix);
+        worldMatrixCache?.set(local.id, worldMatrix.clone());
     }
     return { matrix: worldMatrix, error: null };
 }
@@ -349,7 +366,34 @@ function restoreObjectMeshTransform(object) {
     object.mesh.updateMatrixWorld?.(true);
 }
 
-function getRuntimeLayerEntityIds(context) {
+function getRuntimeFrameState(frame) {
+    const frameToken = frame?.frameToken;
+    if (!frameToken || typeof frameToken !== 'object') {
+        return {
+            activeIdsByLayer: new Map(),
+            worldMatricesByLayer: new Map()
+        };
+    }
+    const existing = runtimeFrameStates.get(frameToken);
+    if (existing) return existing;
+    const state = {
+        activeIdsByLayer: new Map(),
+        worldMatricesByLayer: new Map()
+    };
+    runtimeFrameStates.set(frameToken, state);
+    return state;
+}
+
+function runtimeLayerKey(context) {
+    const layerId = Number(context?.host?.layerId);
+    return Number.isSafeInteger(layerId) ? `layer:${layerId}` : 'active';
+}
+
+function getRuntimeLayerEntityIds(context, frameState) {
+    const layerKey = runtimeLayerKey(context);
+    if (frameState.activeIdsByLayer.has(layerKey)) {
+        return frameState.activeIdsByLayer.get(layerKey);
+    }
     const spaces = context.grid.modules.get('core.spaces')?.api;
     const visibleIds = spaces?.getVisibleEntityIds?.()
         || spaces?.getLoadedEntityIds?.()
@@ -358,10 +402,21 @@ function getRuntimeLayerEntityIds(context) {
     if (!(visibleIds instanceof Set)
         || !Number.isSafeInteger(layerId)
         || typeof spaces?.getEntityLayerId !== 'function') {
+        frameState.activeIdsByLayer.set(layerKey, visibleIds);
         return visibleIds;
     }
-    return new Set([...visibleIds].filter((entityId) =>
+    const layerIds = new Set([...visibleIds].filter((entityId) =>
         Number(spaces.getEntityLayerId(entityId)) === layerId));
+    frameState.activeIdsByLayer.set(layerKey, layerIds);
+    return layerIds;
+}
+
+function getRuntimeWorldMatrixCache(context, frameState) {
+    const layerKey = runtimeLayerKey(context);
+    if (!frameState.worldMatricesByLayer.has(layerKey)) {
+        frameState.worldMatricesByLayer.set(layerKey, new Map());
+    }
+    return frameState.worldMatricesByLayer.get(layerKey);
 }
 
 export class ParentAttachmentComponentRuntime {
@@ -382,7 +437,7 @@ export class ParentAttachmentComponentRuntime {
         this.updateFrame();
     }
 
-    updateFrame() {
+    updateFrame(_deltaTime, frame = null) {
         if (this.destroyed || !this.object?.mesh) return;
         // WorldInteractions materializes an attached object's visible world
         // pose into its entity transform while a user gesture is active. The
@@ -390,11 +445,13 @@ export class ParentAttachmentComponentRuntime {
         // with the last committed local transform before the gesture ends.
         if (this.object._suspendParentAttachment === true) return;
         const entitiesApi = this.context.grid.modules.get('core.entities')?.api;
-        const activeIds = getRuntimeLayerEntityIds(this.context);
+        const frameState = getRuntimeFrameState(frame);
+        const activeIds = getRuntimeLayerEntityIds(this.context, frameState);
+        const worldMatrixCache = getRuntimeWorldMatrixCache(this.context, frameState);
         const result = resolveAttachmentWorldMatrix(
             this.object,
             entitiesApi,
-            { activeIds, presentation: true }
+            { activeIds, presentation: true, worldMatrixCache }
         );
         if (result.error) {
             restoreObjectMeshTransform(this.object);
