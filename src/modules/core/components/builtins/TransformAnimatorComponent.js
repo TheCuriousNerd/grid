@@ -177,10 +177,20 @@ export class TransformAnimatorComponentRuntime {
     }
 
     _mayRunCompletionActions() {
-        return mayRunSharedPlaybackSideEffects(
-            this.context,
-            this.context.getComponent()?.properties?.syncPlayback !== false
-        );
+        return this.context.isHostActive?.() !== false
+            && mayRunSharedPlaybackSideEffects(
+                this.context,
+                this.context.getComponent()?.properties?.syncPlayback !== false
+            );
+    }
+
+    setHostActive(active) {
+        if (active !== false) return false;
+        const hadPendingActions = !!this.completionController;
+        this.completionGeneration++;
+        this.completionController?.abort('transform-animation-host-inactive');
+        this.completionController = null;
+        return hadPendingActions;
     }
 
     async onReplicationRegistered({ restored = false } = {}) {
@@ -500,6 +510,7 @@ export class TransformAnimatorComponentRuntime {
     }
 
     async _emitCompletion(reason = 'endpoint') {
+        if (!this._mayRunCompletionActions()) return false;
         const generation = ++this.completionGeneration;
         this.completionController?.abort();
         const controller = new AbortController();
@@ -510,25 +521,36 @@ export class TransformAnimatorComponentRuntime {
             direction: this.direction < 0 ? 'reverse' : 'forward',
             componentId: component?.id || null
         };
-        this.context.grid.modules.emit('component:transform-animation-complete', {
-            target: { ...this.context.target },
-            ...payload
-        });
-        for (const action of component?.properties?.onComplete || []) {
-            if (this.destroyed || generation !== this.completionGeneration) return;
-            await this.context.manager.executeTriggerAction(this.context.host, action, {
-                type: 'transform-animation-complete',
-                transformAnimatorComponentId: component.id,
-                _actionSignal: controller.signal,
+        try {
+            this.context.grid.modules.emit('component:transform-animation-complete', {
+                target: { ...this.context.target },
                 ...payload
             });
+            for (const action of component?.properties?.onComplete || []) {
+                if (this.destroyed || generation !== this.completionGeneration
+                    || !this._mayRunCompletionActions()) return false;
+                await this.context.manager.executeTriggerAction(this.context.host, action, {
+                    type: 'transform-animation-complete',
+                    transformAnimatorComponentId: component.id,
+                    _actionSignal: controller.signal,
+                    ...payload
+                });
+            }
+            if (this.destroyed || generation !== this.completionGeneration
+                || !this._mayRunCompletionActions()) return false;
+            this.context.manager.emitMessage(
+                this.context.target,
+                'transform-animation-complete',
+                payload,
+                {
+                    objectId: this.context.target.id,
+                    componentId: component?.id || null
+                }
+            );
+            return true;
+        } finally {
+            if (this.completionController === controller) this.completionController = null;
         }
-        if (this.destroyed || generation !== this.completionGeneration) return;
-        this.context.manager.emitMessage(this.context.target, 'transform-animation-complete', payload, {
-            objectId: this.context.target.id,
-            componentId: component?.id || null
-        });
-        if (this.completionController === controller) this.completionController = null;
     }
 
     _completeEndpoint() {
@@ -670,6 +692,7 @@ export function createTransformAnimatorComponentDefinition() {
         description: 'Animates an object between its authored base transform and a target transform.',
         category: 'Animation',
         targets: ['object'],
+        runtimeScope: 'visible',
         // Multiple instances would each overwrite the entire transform every
         // frame. Keep semantics deterministic until channel/blend support
         // exists.

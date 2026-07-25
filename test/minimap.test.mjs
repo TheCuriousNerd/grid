@@ -414,6 +414,13 @@ test('Space Map and Settings controls synchronize the same minimap widget id', (
         'an open Map tab refreshes when its Spawn Point component changes');
     assert.deepEqual(spaceMapRefreshOptions.at(-1), { skipComponentsTab: true },
         'the Components tab keeps its live editor DOM during component previews');
+
+    grid.modules.emit('layer:runtime-retention-changed', {
+        layerId: 0,
+        retained: true
+    });
+    assert.equal(spaceMapRefreshes, 4,
+        'layer retention changes refresh every open Space Map');
 });
 
 test('Space Map preserves a live Components editor during component refreshes', (t) => {
@@ -568,11 +575,34 @@ test('Space Map separates loaded composition from layer loading controls', async
     const layerRoot = document.createElement('div');
     spaceMap._renderLayersTab(layerRoot, spaces);
     const layerButtons = findAllByTag(layerRoot, 'button');
+    const keepLoadedButton = layerButtons.find(
+        ({ textContent }) => textContent === 'Keep Loaded'
+    );
+    assert.ok(keepLoadedButton);
+    assert.equal(keepLoadedButton.title, 'Keep this layer runtime loaded after you leave');
+    assert.equal(keepLoadedButton.getAttribute('aria-pressed'), 'false');
     assert.ok(layerButtons.some(({ textContent }) => textContent === 'Unload'));
     assert.ok(layerButtons.some(({ textContent }) => textContent === 'Load'));
     assert.equal(layerButtons.some(({ textContent }) => textContent === 'Clear'), false);
+    await keepLoadedButton.onclick();
+    assert.deepEqual(runtimeChanges, [{ layerId: 0, loaded: true }]);
     await layerButtons.find(({ textContent }) => textContent === 'Unload').onclick();
-    assert.deepEqual(runtimeChanges, [{ layerId: 2, loaded: false }]);
+    assert.deepEqual(runtimeChanges, [
+        { layerId: 0, loaded: true },
+        { layerId: 2, loaded: false }
+    ]);
+
+    layers[0].retained = true;
+    const retainedLayerRoot = document.createElement('div');
+    spaceMap._renderLayersTab(retainedLayerRoot, spaces);
+    const unloadOnLeaveButton = findAllByTag(retainedLayerRoot, 'button').find(
+        ({ textContent }) => textContent === 'Unload on Leave'
+    );
+    assert.ok(unloadOnLeaveButton);
+    assert.equal(unloadOnLeaveButton.title, 'Let this layer runtime unload after you leave');
+    assert.equal(unloadOnLeaveButton.getAttribute('aria-pressed'), 'true');
+    await unloadOnLeaveButton.onclick();
+    assert.deepEqual(runtimeChanges.at(-1), { layerId: 0, loaded: false });
 
     const viewTitles = layerButtons
         .map(({ title }) => title)

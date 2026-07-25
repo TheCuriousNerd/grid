@@ -210,6 +210,7 @@ export function createRenderLightComponentDefinition() {
         category: 'Rendering',
         description: 'Adds a budgeted point, spot, directional, hemisphere, or rectangular-area light with bounded shadow ownership.',
         targets: ['object'],
+        runtimeScope: 'visible',
         allowMultiple: true,
         replication: REPLICATION,
         defaultProperties: {

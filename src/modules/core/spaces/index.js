@@ -279,6 +279,7 @@ export default {
         this.api.getActiveLayer = this.api.getActiveLayer.bind(this);
         this.api.getActiveEntityIds = this.api.getActiveEntityIds.bind(this);
         this.api.getVisibleEntityIds = this.api.getVisibleEntityIds.bind(this);
+        this.api.getVisibleLayerIds = this.api.getVisibleLayerIds.bind(this);
         this.api.getLoadedEntityIds = this.api.getLoadedEntityIds.bind(this);
         this.api.getLoadedLayerIds = this.api.getLoadedLayerIds.bind(this);
         this.api.getEntityLayerId = this.api.getEntityLayerId.bind(this);
@@ -396,6 +397,10 @@ export default {
 
         getVisibleEntityIds() {
             return this.manager.getVisibleEntityIds();
+        },
+
+        getVisibleLayerIds() {
+            return this.manager.getVisibleLayerIds();
         },
 
         getLoadedEntityIds() {

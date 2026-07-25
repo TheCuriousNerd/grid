@@ -262,6 +262,7 @@ export function createLightComponentDefinition() {
         description: 'Adds a point, spot, or directional light anchored to this object.',
         category: 'Appearance',
         targets: ['object'],
+        runtimeScope: 'visible',
         allowMultiple: true,
         defaultProperties: {
             lightType: 'point',

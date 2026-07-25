@@ -40,6 +40,12 @@ function createHarness(registry, behaviorRegistry = { get: () => null }) {
     const emitted = [];
     const commits = [];
     const pose = { position: { x: 20, y: 0, z: 0 }, rotation: { y: 0 } };
+    const layers = {
+        active: null,
+        visible: new Set(),
+        entities: new Map(),
+        loadedEntities: null
+    };
     let walkMode = true;
     let runtime;
     const grid = {
@@ -55,7 +61,13 @@ function createHarness(registry, behaviorRegistry = { get: () => null }) {
                     };
                 }
                 if (id === 'core.spaces') {
-                    return { api: { commitEntityTransform: (id) => commits.push(id) } };
+                    return { api: {
+                        commitEntityTransform: (id) => commits.push(id),
+                        getActiveLayer: () => layers.active,
+                        getVisibleLayerIds: () => layers.visible,
+                        getEntityLayerId: (id) => layers.entities.get(id),
+                        getLoadedEntityIds: () => layers.loadedEntities
+                    } };
                 }
                 return null;
             },
@@ -86,7 +98,7 @@ function createHarness(registry, behaviorRegistry = { get: () => null }) {
     };
     runtime = new ComponentRuntimeManager(grid, registry, behaviorRegistry, module);
     return {
-        runtime, entities, emitted, commits, pose,
+        runtime, entities, emitted, commits, pose, layers,
         setWalkMode(value) { walkMode = value; }
     };
 }
@@ -1154,6 +1166,124 @@ test('Transform Animator follows ordered waypoints and emits completion actions 
     assert.equal(harness.emitted.some((entry) =>
         entry.name === 'component:message'
         && entry.payload.name === 'transform-animation-complete'), true);
+    harness.runtime.destroy();
+});
+
+test('overlaid Transform Animator renders without inactive-layer completion effects', async () => {
+    const registry = new ComponentRegistry();
+    const operations = [];
+    registerReceiver(registry, operations);
+    registry.register(createTransformAnimatorComponentDefinition());
+    const harness = createHarness(registry);
+    const mesh = new THREE.Object3D();
+    const object = {
+        id: 'overlay-waypoint-object',
+        position: mesh.position.clone(),
+        rotation: mesh.rotation.clone(),
+        scale: mesh.scale.clone(),
+        mesh,
+        data: { components: [
+            registry.create('logic-receiver', {}, {
+                id: 'overlay-waypoint-receiver',
+                targetKind: 'object'
+            }),
+            registry.create('transform-animator', {
+                autoplay: true,
+                transformMode: 'relative',
+                positionX: 4,
+                duration: 1,
+                easing: 'linear',
+                onComplete: [action(
+                    'overlay-waypoint-receiver',
+                    'record',
+                    { completed: true }
+                )]
+            }, { id: 'overlay-waypoint-animator', targetKind: 'object' })
+        ] }
+    };
+    harness.layers.active = 2;
+    harness.layers.visible.add(1);
+    harness.layers.entities.set(object.id, 1);
+    harness.layers.loadedEntities = new Set([object.id]);
+    harness.entities.set(object.id, object);
+    harness.runtime.attachObject(object);
+    await waitForAsyncWork();
+
+    const record = harness.runtime.getRecord('overlay-waypoint-animator');
+    assert.ok(record?.runtime, 'visible-scoped animator is live for an overlaid layer');
+    assert.equal(record.runtime._mayRunCompletionActions(), false);
+    record.runtime.updateFrame(1);
+    await waitForAsyncWork();
+    assert.deepEqual(object.position.toArray(), [4, 0, 0]);
+    assert.deepEqual(operations, []);
+    assert.equal(harness.emitted.some((entry) =>
+        entry.name === 'component:transform-animation-complete'), false);
+    assert.equal(harness.emitted.some((entry) =>
+        entry.name === 'component:message'
+        && entry.payload.name === 'transform-animation-complete'), false);
+
+    harness.layers.active = 1;
+    harness.runtime.syncLoadedObjects();
+    await waitForAsyncWork();
+    assert.equal(record.runtime._mayRunCompletionActions(), true);
+    record.runtime.play();
+    record.runtime.updateFrame(1);
+    await waitForAsyncWork();
+    assert.deepEqual(operations, [{ completed: true }]);
+    assert.equal(harness.emitted.some((entry) =>
+        entry.name === 'component:transform-animation-complete'), true);
+    assert.equal(harness.emitted.some((entry) =>
+        entry.name === 'component:message'
+        && entry.payload.name === 'transform-animation-complete'), true);
+    harness.runtime.destroy();
+});
+
+test('Transform Animator aborts an in-flight completion wait when its host becomes overlaid', async () => {
+    const registry = new ComponentRegistry();
+    registry.register(createTransformAnimatorComponentDefinition());
+    const harness = createHarness(registry);
+    const mesh = new THREE.Object3D();
+    const object = {
+        id: 'delayed-transform-overlay',
+        position: mesh.position.clone(),
+        rotation: mesh.rotation.clone(),
+        scale: mesh.scale.clone(),
+        mesh,
+        data: { components: [
+            registry.create('transform-animator', {
+                onComplete: [
+                    { id: 'wait', type: 'wait', seconds: 60 },
+                    {
+                        id: 'tail',
+                        type: 'emit-message',
+                        target: { kind: 'object', objectId: 'self' },
+                        message: 'must-not-run'
+                    }
+                ]
+            }, { id: 'delayed-transform-animator', targetKind: 'object' })
+        ] }
+    };
+    harness.layers.active = 1;
+    harness.layers.entities.set(object.id, 1);
+    harness.layers.loadedEntities = new Set([object.id]);
+    harness.entities.set(object.id, object);
+    harness.runtime.attachObject(object);
+    await waitForAsyncWork();
+
+    const runtime = harness.runtime.getRecord('delayed-transform-animator').runtime;
+    const pending = runtime._emitCompletion('endpoint');
+    assert.ok(runtime.completionController,
+        'the authored wait is owned by the completion lifecycle');
+
+    harness.layers.active = 2;
+    harness.layers.visible.add(1);
+    harness.runtime.syncLoadedObjects();
+    await pending;
+    assert.equal(runtime.completionController, null);
+    assert.equal(harness.emitted.some((entry) =>
+        entry.name === 'component:message'
+        && entry.payload.name === 'must-not-run'), false,
+        'the aborted wait cannot resume its action tail from an overlay');
     harness.runtime.destroy();
 });
 

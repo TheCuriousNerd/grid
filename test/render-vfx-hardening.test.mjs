@@ -335,3 +335,49 @@ test('authored VFX renderer modes create and update distinct bounded Three.js ou
     assert.equal(root.children.length, 0);
     manager.destroy();
 });
+
+test('overlaid VFX stays live without emitting inactive-layer component messages', () => {
+    const manager = new RenderFeatureManager();
+    const camera = new THREE.PerspectiveCamera(60, 1, 0.1, 1000);
+    const root = new THREE.Group();
+    const component = {
+        id: 'overlay-vfx',
+        properties: {
+            asset: {
+                emitters: [{
+                    id: 'sprite',
+                    enabled: false,
+                    rate: 0,
+                    maxParticles: 1,
+                    renderer: { type: 'sprite' }
+                }]
+            },
+            pointSize: 0.1,
+            collision: false
+        }
+    };
+    let hostActive = false;
+    const messages = [];
+    const context = componentContext(root, manager, component, camera);
+    context.isHostActive = () => hostActive;
+    context.manager = {
+        emitMessage(target, name, payload, source) {
+            messages.push({ target, name, payload, source });
+            return true;
+        }
+    };
+    const runtime = new VFXGraphComponentRuntime(context);
+    runtime.start();
+
+    runtime.runtime.onEvent({ type: 'death', emitterId: 'sprite' });
+    assert.deepEqual(messages, []);
+    assert.ok(runtime.rendererOutputs.get('sprite'),
+        'the overlaid presentation runtime remains mounted');
+
+    hostActive = true;
+    runtime.runtime.onEvent({ type: 'death', emitterId: 'sprite' });
+    assert.deepEqual(messages.map(({ name }) => name), ['vfx-death']);
+
+    runtime.destroy();
+    manager.destroy();
+});

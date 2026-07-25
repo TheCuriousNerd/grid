@@ -270,6 +270,7 @@ export function createComponentReplicationAdapter(grid, options = {}) {
     const usersApi = () => grid.modules.get('core.users')?.api || null;
     const spacesApi = () => grid.modules.get('core.spaces')?.api || null;
     const presenceApi = () => grid.modules.get('core.presence')?.api || null;
+    const permissionsApi = () => grid.modules.get('core.permissions')?.api || null;
     const authorityProviders = () => typeof options.authorityProviders === 'function'
         ? options.authorityProviders()
         : options.authorityProviders || null;
@@ -367,8 +368,8 @@ export function createComponentReplicationAdapter(grid, options = {}) {
         listInterestedPeers(identity = {}) {
             const context = spacesApi()?.getContext?.();
             if (!context || context.type === 'plaza' || Number(identity.layerId) < 0) return [];
-            const layerId = Number(context.targetLayer ?? spacesApi()?.getActiveLayer?.());
-            if (!Number.isSafeInteger(layerId) || layerId !== Number(identity.layerId)) return [];
+            const identityLayerId = Number(identity.layerId);
+            if (!Number.isSafeInteger(identityLayerId)) return [];
             const localKey = usersApi()?.getPublicKey?.()
                 || usersApi()?.getCurrentUser?.()?.publicKey
                 || null;
@@ -376,13 +377,24 @@ export function createComponentReplicationAdapter(grid, options = {}) {
 
             if (context.type === 'personal') {
                 if (!localKey || identity.layerOwner !== localKey || context.owner !== localKey) return [];
+                const visibleLayerIds = spacesApi()?.getVisibleLayerIds?.();
+                const layerIsVisible = visibleLayerIds
+                    ? Array.from(visibleLayerIds)
+                        .some((layerId) => Number(layerId) === identityLayerId)
+                    : Number(context.targetLayer ?? spacesApi()?.getActiveLayer?.())
+                        === identityLayerId;
+                if (!layerIsVisible) return [];
                 const peers = new Map();
                 for (const presence of Array.isArray(presences) ? presences : []) {
                     const activity = presence?.activity;
                     if (!presence?.publicKey
                         || activity?.context !== 'visiting'
                         || activity.owner !== localKey
-                        || Number(activity.layerId ?? 0) !== layerId) continue;
+                        || Number(activity.layerId ?? 0) !== identityLayerId) continue;
+                    if (permissionsApi()?.canUserVisitLayer?.(
+                        presence.publicKey,
+                        identityLayerId
+                    ) !== true) continue;
                     const peer = verifiedPeer(presence.publicKey);
                     if (peer) peers.set(peer.peerId, peer);
                 }
@@ -392,13 +404,15 @@ export function createComponentReplicationAdapter(grid, options = {}) {
 
             if (context.type === 'visiting') {
                 const ownerKey = String(context.owner || '');
-                if (!ownerKey || identity.layerOwner !== ownerKey) return [];
-                const ownerPresence = (Array.isArray(presences) ? presences : [])
-                    .find((presence) => presence?.publicKey === ownerKey);
-                const activity = ownerPresence?.activity;
-                if (activity?.context !== 'personal'
-                    || activity.owner !== ownerKey
-                    || Number(activity.layerId ?? 0) !== layerId) return [];
+                const layerId = Number(context.targetLayer ?? spacesApi()?.getActiveLayer?.());
+                if (!ownerKey
+                    || identity.layerOwner !== ownerKey
+                    || identityLayerId !== layerId) return [];
+                // The owner may be actively standing in another personal layer
+                // while keeping this one visible as an overlay. The visiting
+                // context already proves which owner/layer runtime is relevant;
+                // signed transport and verified peer identity remain the trust
+                // boundary, rather than the owner's single active-layer status.
                 const peer = verifiedPeer(ownerKey);
                 return peer ? [peer] : [];
             }
@@ -552,7 +566,8 @@ export default {
         };
         for (const event of [
             'context:changed', 'space:components-changed', 'world:replaced',
-            'layer:runtime-loaded', 'layer:runtime-released', 'layer:runtime-backgrounded'
+            'layer:runtime-loaded', 'layer:runtime-released', 'layer:runtime-backgrounded',
+            'layer:overlay-changed'
         ]) {
             grid.modules.on(event, syncTargets);
         }
