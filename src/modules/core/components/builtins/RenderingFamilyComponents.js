@@ -732,12 +732,14 @@ export class VFXGraphComponentRuntime {
                 const hit = Array.isArray(hits) ? hits[0] : hits?.hits?.[0];
                 return hit ? { hit: true, normal: hit.normal, objectId: hit.owner?.id } : null;
             },
-            onEvent: (event) => this.context.manager?.emitMessage?.(
-                this.context.target,
-                `vfx-${event.type}`,
-                event,
-                { componentId: this.context.component.id, type: 'vfx-graph' }
-            )
+            onEvent: (event) => this.context.isHostActive?.() === false
+                ? false
+                : this.context.manager?.emitMessage?.(
+                    this.context.target,
+                    `vfx-${event.type}`,
+                    event,
+                    { componentId: this.context.component.id, type: 'vfx-graph' }
+                )
         });
         let remainingRibbonSegments = asset.budgets.ribbonSegments;
         let remainingLights = 8;

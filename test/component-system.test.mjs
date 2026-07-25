@@ -1833,6 +1833,7 @@ test('visible-scoped runtimes follow active and overlaid layers without widening
         visible: { starts: 0, frames: 0, destroys: 0 },
         background: { starts: 0, frames: 0, destroys: 0 }
     };
+    const visibleHostActivity = [];
     let activeLayer = 2;
 
     const registerProbe = (scope, runtimeScope = undefined) => registry.register({
@@ -1848,6 +1849,9 @@ test('visible-scoped runtimes follow active and overlaid layers without widening
                 needsUpdate: true,
                 start() { lifecycle[scope].starts++; },
                 updateFrame() { lifecycle[scope].frames++; },
+                ...(scope === 'visible' ? {
+                    setHostActive(active) { visibleHostActivity.push(active); }
+                } : {}),
                 destroy() { lifecycle[scope].destroys++; }
             };
         }
@@ -1921,6 +1925,8 @@ test('visible-scoped runtimes follow active and overlaid layers without widening
     assert.equal(runtime.getRecord('visible-visibility-instance').runtime, visibleRuntime,
         'an overlaid visible runtime survives when another layer becomes active');
     assert.equal(runtime.getRecord('background-visibility-instance').runtime, backgroundRuntime);
+    assert.deepEqual(visibleHostActivity, [false],
+        'retained visible runtimes are notified when their host becomes an overlay');
 
     visibleLayerIds.clear();
     object.mesh.visible = false;
@@ -1960,6 +1966,8 @@ test('visible-scoped runtimes follow active and overlaid layers without widening
     await waitForAsyncWork();
     assert.equal(runtime.getRecord('visible-visibility-instance').runtime, restartedVisibleRuntime,
         'visible scope also remains live while its layer is active');
+    assert.deepEqual(visibleHostActivity, [false, true],
+        'overlay runtimes are notified when their host becomes active again');
 
     loadedEntityIds.clear();
     loadedLayerIds.delete(2);
