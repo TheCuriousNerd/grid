@@ -93,6 +93,16 @@ export function resolveModelPreviewLimit(configured) {
         : DEFAULT_INLINE_MODEL_PREVIEW_MAX_BYTES;
 }
 
+// Both guards are user-configurable in Cyberdeck → Data → Previews. An
+// unconfigured or malformed value falls back to the built-in budget rather
+// than to "no limit".
+export function resolveModelVertexLimit(configured) {
+    const value = Number(configured);
+    return Number.isFinite(value) && value >= 0
+        ? Math.floor(value)
+        : INLINE_MODEL_PREVIEW_MAX_VERTICES;
+}
+
 export function countModelVertices(model) {
     let count = 0;
     model?.traverse?.((object) => {

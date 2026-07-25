@@ -28,7 +28,13 @@ const MIB = 1024 * 1024;
 const GIB = 1024 * MIB;
 const MISSING_FILE_SEARCH_POLL_MS = 750;
 const MAX_CLEANUP_DAYS = 36500;
-const MAX_MODEL_PREVIEW_BYTES = 512 * MIB;
+// Preview byte ceilings are deliberately generous — the machine that has to
+// parse the file is the one choosing the number — while still bounding what a
+// restored or synced policy can ask this renderer to load.
+const MAX_PREVIEW_BYTES = 5 * GIB;
+const MAX_PREVIEW_VERTICES = 64_000_000;
+const MIN_PREVIEW_DIMENSION = 64;
+const MAX_PREVIEW_DIMENSION = 16384;
 const DIRECT_LOCAL_OPEN_URL_MIN_BYTES = 256 * MIB;
 const ASSET_REFERENCE_PRIVATE_KEYS = new Set([
     'blob', 'entry', 'file', 'controller', 'preparedStorage', 'spawnPromise',
@@ -62,6 +68,16 @@ export const DEFAULT_FILE_DATA_POLICY = Object.freeze({
     // parsers can expand files several-fold in renderer and GPU memory, so
     // keep the default conservative while allowing a local user override.
     modelPreviewMaxBytes: 16 * MIB,
+    // Geometry budget for the same automatic previews. A small source file can
+    // still decompress into tens of millions of vertices, so bytes alone do
+    // not bound what a preview costs to draw.
+    modelPreviewMaxVertices: 2_000_000,
+    // Source-byte ceiling for in-world image/texture previews, plus the pixel
+    // ceilings the decoded image is resampled to before upload. Animated
+    // formats re-upload their texture every frame, so they get a lower one.
+    imagePreviewMaxBytes: 64 * MIB,
+    imagePreviewMaxDimension: 2048,
+    animatedImagePreviewMaxDimension: 1024,
     // Referencing avoids a second managed copy, but the original path must
     // remain readable and unchanged. Keep the durable-copy behavior as the
     // default. Folder imports cannot safely carry native path authority across
@@ -81,6 +97,12 @@ function safeNonNegativeInteger(value, fallback, max = Number.MAX_SAFE_INTEGER) 
     return Number.isFinite(number) && number >= 0
         ? Math.min(max, Math.floor(number))
         : fallback;
+}
+
+function boundedDimension(value, fallback) {
+    const number = Number(value);
+    if (!Number.isFinite(number) || number <= 0) return fallback;
+    return Math.min(MAX_PREVIEW_DIMENSION, Math.max(MIN_PREVIEW_DIMENSION, Math.floor(number)));
 }
 
 function optionalFileSize(value) {
@@ -117,7 +139,21 @@ export function normalizeFileDataPolicy(value = {}) {
         modelPreviewMaxBytes: safeNonNegativeInteger(
             value?.modelPreviewMaxBytes,
             DEFAULT_FILE_DATA_POLICY.modelPreviewMaxBytes,
-            MAX_MODEL_PREVIEW_BYTES),
+            MAX_PREVIEW_BYTES),
+        modelPreviewMaxVertices: safeNonNegativeInteger(
+            value?.modelPreviewMaxVertices,
+            DEFAULT_FILE_DATA_POLICY.modelPreviewMaxVertices,
+            MAX_PREVIEW_VERTICES),
+        imagePreviewMaxBytes: safeNonNegativeInteger(
+            value?.imagePreviewMaxBytes,
+            DEFAULT_FILE_DATA_POLICY.imagePreviewMaxBytes,
+            MAX_PREVIEW_BYTES),
+        imagePreviewMaxDimension: boundedDimension(
+            value?.imagePreviewMaxDimension,
+            DEFAULT_FILE_DATA_POLICY.imagePreviewMaxDimension),
+        animatedImagePreviewMaxDimension: boundedDimension(
+            value?.animatedImagePreviewMaxDimension,
+            DEFAULT_FILE_DATA_POLICY.animatedImagePreviewMaxDimension),
         referenceLargeLocalFiles: value?.referenceLargeLocalFiles === true,
         localReferenceThresholdBytes: safeNonNegativeInteger(
             value?.localReferenceThresholdBytes,
@@ -3827,6 +3863,21 @@ export class FileManager {
         return this.policy.modelPreviewMaxBytes;
     }
 
+    /**
+     * Every automatic-preview budget in one snapshot. Preview loaders read
+     * this instead of the raw policy so a stored value that predates a knob
+     * still resolves to that knob's default.
+     */
+    getPreviewLimits() {
+        return {
+            modelMaxBytes: this.policy.modelPreviewMaxBytes,
+            modelMaxVertices: this.policy.modelPreviewMaxVertices,
+            imageMaxBytes: this.policy.imagePreviewMaxBytes,
+            imageMaxDimension: this.policy.imagePreviewMaxDimension,
+            animatedImageMaxDimension: this.policy.animatedImagePreviewMaxDimension
+        };
+    }
+
     async setDownloadCachePolicy(policy, { enforceCap = true } = {}) {
         const previous = this.policy;
         this.policy = normalizeFileDataPolicy({ ...previous, ...policy });
@@ -3856,16 +3907,39 @@ export class FileManager {
         }
         this.grid.modules.get('core.storage')?.api?.set?.(FILE_DATA_POLICY_KEY, this.policy);
         this._emit('policy-changed', { ...this.policy });
-        if (this.policy.modelPreviewMaxBytes !== previous.modelPreviewMaxBytes) {
-            for (const entity of this.grid.modules.get('core.entities')?.api?.getAll?.() || []) {
-                if (entity?.type !== 'core:file' || !entity.modelGroup ||
-                    typeof entity.applyModelPreviewLimit !== 'function') continue;
-                Promise.resolve(entity.applyModelPreviewLimit(this.policy.modelPreviewMaxBytes))
+        this._refreshPreviewsForPolicyChange(previous);
+        return { ...this.policy };
+    }
+
+    /**
+     * Re-apply preview budgets to already-spawned file objects. Model and
+     * image previews are refreshed independently so raising one budget does
+     * not tear down and reload the other kind's textures.
+     */
+    _refreshPreviewsForPolicyChange(previous = {}) {
+        const limits = this.getPreviewLimits();
+        const modelChanged = this.policy.modelPreviewMaxBytes !== previous.modelPreviewMaxBytes
+            || this.policy.modelPreviewMaxVertices !== previous.modelPreviewMaxVertices;
+        const imageChanged = this.policy.imagePreviewMaxBytes !== previous.imagePreviewMaxBytes
+            || this.policy.imagePreviewMaxDimension !== previous.imagePreviewMaxDimension
+            || this.policy.animatedImagePreviewMaxDimension
+                !== previous.animatedImagePreviewMaxDimension;
+        if (!modelChanged && !imageChanged) return;
+        for (const entity of this.grid.modules.get('core.entities')?.api?.getAll?.() || []) {
+            if (entity?.type !== 'core:file') continue;
+            if (modelChanged && entity.modelGroup
+                && typeof entity.applyModelPreviewLimit === 'function') {
+                Promise.resolve(entity.applyModelPreviewLimit(limits.modelMaxBytes))
                     .catch((error) => console.warn(
                         `[Files] Could not refresh model preview for ${entity.id}:`, error));
             }
+            if (imageChanged && entity.imagePlane
+                && typeof entity.applyImagePreviewLimit === 'function') {
+                Promise.resolve(entity.applyImagePreviewLimit(limits))
+                    .catch((error) => console.warn(
+                        `[Files] Could not refresh image preview for ${entity.id}:`, error));
+            }
         }
-        return { ...this.policy };
     }
 
     async getDataUsageSnapshot() {

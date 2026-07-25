@@ -57,7 +57,8 @@ const FILE_VISUAL_METHODS = [
     '_mountAnimatedImageSource',
     '_updateAnimatedImageTexture',
     '_decodeAnimatedImageFrame',
-    '_disposeImagePreview'
+    '_disposeImagePreview',
+    'applyImagePreviewLimit'
 ];
 
 const MODEL_PREVIEW_METHODS = [
@@ -288,6 +289,7 @@ export default {
         this.api.clearOldRemoteData = this.api.clearOldRemoteData.bind(this);
         this.api.getDownloadCachePolicy = this.api.getDownloadCachePolicy.bind(this);
         this.api.getModelPreviewLimitBytes = this.api.getModelPreviewLimitBytes.bind(this);
+        this.api.getPreviewLimits = this.api.getPreviewLimits.bind(this);
         this.api.setDownloadCachePolicy = this.api.setDownloadCachePolicy.bind(this);
         this.api.applyAnimationLoop = this.api.applyAnimationLoop.bind(this);
         this.api.applyAutoplay = this.api.applyAutoplay.bind(this);
@@ -475,6 +477,10 @@ export default {
 
         getModelPreviewLimitBytes() {
             return this.manager.getModelPreviewLimitBytes();
+        },
+
+        getPreviewLimits() {
+            return this.manager.getPreviewLimits();
         },
 
         async setDownloadCachePolicy(policy, options = {}) {
