@@ -4121,6 +4121,59 @@ test('shift box selection toggles selected objects while adding unselected objec
     await new Promise((resolve) => setTimeout(resolve, 0));
 });
 
+test('world box selection follows the rendered object pose without using component bounds', async (t) => {
+    const harness = createHarness(t);
+    globalThis.window.innerWidth = 100;
+    globalThis.window.innerHeight = 100;
+    const camera = new THREE.PerspectiveCamera(75, 1, 0.1, 1000);
+    camera.position.set(0, 0, 10);
+    camera.lookAt(0, 0, 0);
+    camera.updateMatrixWorld(true);
+    camera.updateProjectionMatrix();
+
+    const scene = new THREE.Scene();
+    const renderedOutside = {
+        id: 'rendered-outside',
+        type: 'core:cube',
+        data: {},
+        position: new THREE.Vector3(0, 0, 0),
+        mesh: new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1))
+    };
+    renderedOutside.mesh.position.set(5, 0, 0);
+    const componentVisualInsideMarquee = new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1));
+    componentVisualInsideMarquee.position.set(-5, 0, 0);
+    renderedOutside.mesh.add(componentVisualInsideMarquee);
+    scene.add(renderedOutside.mesh);
+
+    const renderedInside = {
+        id: 'rendered-inside',
+        type: 'core:cube',
+        data: {},
+        position: new THREE.Vector3(5, 0, 0),
+        mesh: new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1))
+    };
+    const distantComponentVisual = new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1));
+    distantComponentVisual.position.set(-8, 0, 0);
+    renderedInside.mesh.add(distantComponentVisual);
+    scene.add(renderedInside.mesh);
+
+    harness.state.entities.push(renderedOutside, renderedInside);
+    harness.modulesById.set('core.scene', { camera, scene });
+    const interactions = new WorldInteractions(harness.grid);
+
+    interactions._selectInRect(45, 45, 55, 55);
+
+    assert.deepEqual([...interactions.selection.keys()], ['rendered-inside'],
+        'the live visual root decides selection, not a stale authored position or child effect bounds');
+
+    interactions._clearSelection();
+    renderedOutside.mesh.geometry.dispose();
+    componentVisualInsideMarquee.geometry.dispose();
+    renderedInside.mesh.geometry.dispose();
+    distantComponentVisual.geometry.dispose();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+});
+
 test('model double-click policy exposes deliberate actions and bypasses stale methods', () => {
     const calls = { stale: 0, visibility: 0, commits: 0, viewer: 0, open: 0 };
     const model = {
