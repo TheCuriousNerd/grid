@@ -26,6 +26,9 @@ const MAX_FILE_FETCH_REQUESTS_PER_WINDOW = 12;
 // dead end, and retried when that identity appears in the roster. Bounded so a
 // long session in a heavily populated space cannot grow it without limit.
 const MAX_PROVIDER_WAITS = 256;
+// Retries a parked download makes on its own before it waits for a roster
+// change instead. Stops a peer that always declines from becoming a loop.
+const MAX_PROVIDER_WAIT_ATTEMPTS = 4;
 // One missing file may be chased across this many peers before it is reported
 // unavailable, so a crowded space cannot turn a single download into a storm.
 const MAX_PROVIDER_CANDIDATES = 6;
@@ -519,6 +522,20 @@ export class FileManager {
         // stay stuck showing transfer progress.
         for (const requestId of [...this.transfers.keys()]) {
             this._failTransfer(requestId, 'files module unloaded', null, { quiet: true });
+        }
+        // A request that is still awaiting storage or admission exists only as
+        // a `starting` reservation, so the loop above cannot see it — but its
+        // entities are already showing progress, and updateVisualState writes
+        // that into entity.data, which survives this module. Put them back.
+        for (const [hash, starting] of this.transfersByHash) {
+            if (starting?.state !== 'starting') continue;
+            starting.state = 'cancelled';
+            starting.updatedAt = Date.now();
+            this.transfersByHash.delete(hash);
+            for (const id of starting.fileIds || [starting.fileId]) {
+                this.grid.modules.get('core.entities')?.api?.get?.(id)
+                    ?.updateVisualState?.('remote');
+            }
         }
         for (const upload of this.activeUploads.values()) {
             upload.cancelled = true;
@@ -2172,6 +2189,10 @@ export class FileManager {
             if (!transfer) return;
             if (!this._isAuthenticatedTransferPeer(
                 message, transfer.provider, transfer.providerPeerId)) return;
+            if (this._transferIsBlocked(transfer, message)) {
+                this._failTransfer(transfer.requestId, 'provider is blocked');
+                return;
+            }
             if (!payload.ok) {
                 const reason = payload.reason || 'provider declined';
                 // This peer cannot serve it; someone else in the space may.
@@ -2262,7 +2283,7 @@ export class FileManager {
             if (!transfer || transfer.state !== 'downloading') return;
             if (!this._isAuthenticatedTransferPeer(
                 message, transfer.provider, transfer.providerPeerId)) return;
-            if (this._isBlockedTransferPeer(message.fromPeerId, message.signer)) {
+            if (this._transferIsBlocked(transfer, message)) {
                 this._failTransfer(transfer.requestId, 'provider is blocked');
                 return;
             }
@@ -2319,6 +2340,13 @@ export class FileManager {
 
             if (this.transfers.get(payload.requestId) !== transfer ||
                 transfer.state !== 'downloading') return;
+            // The durable write is the one long await in this path, and on the
+            // final chunk the next step publishes the file. A block applied
+            // during that gap has to land before the bytes become readable.
+            if (this._transferIsBlocked(transfer, message)) {
+                this._failTransfer(transfer.requestId, 'provider is blocked');
+                return;
+            }
 
             transfer.receivedSet.add(seq);
             transfer.completedRanges = this._addSeqToRanges(transfer.completedRanges, seq);
@@ -2369,6 +2397,10 @@ export class FileManager {
     }
 
     async requestTransfer(fileId, providerPublicKey = null, options = {}) {
+        // A retry sweep or auto-download drain can still be mid-await when the
+        // module unloads. Starting a transfer here would arm timers and network
+        // handlers on a manager that is already gone.
+        if (this._destroyed) return { ok: false, reason: 'unloaded' };
         const ui = this.grid.modules.get('core.ui');
         const network = this.grid.modules.get('core.network');
         const entity = this.grid.modules.get('core.entities')?.api?.get?.(fileId);
@@ -2418,7 +2450,10 @@ export class FileManager {
         };
         this.transfersByHash.set(hash, starting);
         entity?.updateVisualState?.('transferring');
-        const startIsActive = () => this.transfersByHash.get(hash) === starting &&
+        // An unload during any of the awaits below retires this start: the
+        // manager is gone, so nothing may register handlers or arm timers on it.
+        const startIsActive = () => !this._destroyed &&
+            this.transfersByHash.get(hash) === starting &&
             starting.state === 'starting';
         const updateStartingVisualState = (state) => {
             for (const id of starting.fileIds) {
@@ -2440,6 +2475,7 @@ export class FileManager {
             starting.state = 'available';
             starting.receivedBytes = starting.size;
             starting.updatedAt = Date.now();
+            this._providerWaits.delete(hash);
             updateStartingVisualState('local');
             this._emit('transfer-complete', this._snapshotTransfer(starting));
             return { ok: true, requestId: starting.requestId, cached: true };
@@ -2561,7 +2597,10 @@ export class FileManager {
             });
             return { ok: false, reason: starting.error };
         }
-        this._providerWaits.delete(hash);
+        // The wait deliberately stays until the bytes actually arrive.
+        // `sendSignedToPeer` resolves as soon as the payload is signed, even
+        // when the socket underneath has already closed, so clearing it here
+        // would strand a download whose request was never delivered.
 
         const completedRanges = this._normalizeRanges(
             partial?.completedRanges,
@@ -2619,7 +2658,8 @@ export class FileManager {
         } catch (error) {
             console.warn('[Files] Failed to sign file request:', error);
         }
-        const requestIsActive = this.transfers.get(requestId) === transfer &&
+        const requestIsActive = !this._destroyed &&
+            this.transfers.get(requestId) === transfer &&
             this.transfersByHash.get(hash) === transfer &&
             transfer.recoveredByLocalSearch !== true;
         if (!requestIsActive) {
@@ -2883,9 +2923,10 @@ export class FileManager {
         this._autoDownloadDraining = true;
         try {
             while (!this._destroyed && this.autoDownloadQueue.size > 0) {
-                const active = [...this.transfers.values()].filter((transfer) =>
-                    transfer.automatic && ['queued', 'downloading', 'verifying'].includes(transfer.state)).length;
-                if (active >= MAX_CONCURRENT_AUTO_DOWNLOADS) break;
+                // Shared with the parked-wait sweep. The provider's per-peer
+                // upload limit does not care which queue a download came from,
+                // so both must read one count or they overshoot it together.
+                if (this._activeTransferCount() >= MAX_CONCURRENT_AUTO_DOWNLOADS) break;
                 const [fileId, queued] = this.autoDownloadQueue.entries().next().value;
                 this.autoDownloadQueue.delete(fileId);
                 await this.requestTransfer(fileId, queued.provider, { automatic: true });
@@ -2906,6 +2947,11 @@ export class FileManager {
             type: 'file-fetch-cancel', requestId: transfer.requestId
         });
         if (this.transfers.get(requestId) !== transfer || transfer.state !== 'verifying') return;
+        // Last gate before the bytes are committed and readable.
+        if (this._transferIsBlocked(transfer)) {
+            this._failTransfer(requestId, 'provider is blocked');
+            return;
+        }
         this._emitTransferProgress(transfer, true);
 
         const storage = this.grid.modules.get('core.storage');
@@ -3000,6 +3046,8 @@ export class FileManager {
         this._emit('transfer-complete', snapshot);
         this._trimTransferHistory();
         void this._drainAutoDownloadQueue();
+        // A slot just freed: let the next parked download take it.
+        void this._retryProviderWaits();
     }
 
     _failTransfer(requestId, reason, transferOverride = null, options = {}) {
@@ -3025,9 +3073,37 @@ export class FileManager {
             this.grid.modules.get('core.ui')?.api?.showNotification?.(
                 `File download failed: ${reason}`, 3000);
         }
+        // "Try again shortly" is what a provider says when its upload slots are
+        // full, which is exactly what a room full of parked downloads provokes
+        // when a host reconnects. Park those again so they drain as the
+        // provider frees capacity instead of turning into permanent
+        // placeholders.
+        if (!this._destroyed && this._isRetryableTransferFailure(reason)) {
+            this._recordProviderWait(
+                transfer.hash,
+                transfer.fileIds || [transfer.fileId],
+                transfer.recordedProvider || transfer.provider,
+                [transfer.provider, ...(transfer.remainingProviders || [])],
+                transfer.automatic);
+        }
         this._emit('transfer-failed', this._snapshotTransfer(transfer));
         this._trimTransferHistory();
         void this._drainAutoDownloadQueue();
+        void this._retryProviderWaits();
+    }
+
+    // Failures that say "this peer cannot serve you right now" rather than
+    // "this content is not coming".
+    _isRetryableTransferFailure(reason) {
+        const text = String(reason || '').toLowerCase();
+        return [
+            'upload limit reached',
+            'too many file requests',
+            'provider is offline',
+            'requester is offline',
+            'transfer timed out',
+            'provider did not respond'
+        ].some((phrase) => text.includes(phrase));
     }
 
     _trimTransferHistory(limit = 256) {
@@ -3116,6 +3192,19 @@ export class FileManager {
         const peer = this.grid.modules.get('core.network')?.api?.getPeerById?.(message.fromPeerId);
         return !!peer?.id && peer.id === message.fromPeerId &&
             !!peer.publicKey && peer.publicKey === message.signer;
+    }
+
+    // Blocking is checked against the peer actually sending as well as the
+    // uploader whose file this is. A stand-in serving on behalf of an offline
+    // uploader must stop the moment either identity is blocked, otherwise
+    // blocking someone mid-transfer would still deliver their file.
+    _transferIsBlocked(transfer, message = null) {
+        if (message &&
+            this._isBlockedTransferPeer(message.fromPeerId, message.signer)) return true;
+        if (this._isBlockedTransferPeer(transfer?.providerPeerId, transfer?.provider)) return true;
+        const recorded = transfer?.recordedProvider;
+        return !!recorded && recorded !== transfer?.provider &&
+            this._isBlockedTransferPeer(null, recorded);
     }
 
     _isBlockedTransferPeer(peerId, publicKey) {
@@ -3390,43 +3479,87 @@ export class FileManager {
             // deliberate Download makes the retry user-initiated so its outcome
             // is reported the way the user expects.
             automatic: automatic === true && (existing ? existing.automatic : true),
+            // A wait that keeps being turned away stops retrying itself and
+            // waits for a fresh roster event, so a peer that always declines
+            // cannot become a retry loop.
+            attempts: existing?.attempts || 0,
             updatedAt: Date.now()
         });
     }
 
+    // Every download that is holding, or about to hold, one of the provider's
+    // upload slots. `transfersByHash` is the right map to scan rather than
+    // `transfers`: a request reserves its hash there as `starting` and then
+    // awaits storage and admission before it registers, and two drains running
+    // back to back would each read a stale count and admit one more.
+    _activeTransferCount() {
+        let active = 0;
+        for (const transfer of this.transfersByHash.values()) {
+            if (['starting', 'queued', 'downloading', 'verifying'].includes(transfer.state)) {
+                active++;
+            }
+        }
+        return active;
+    }
+
     // Retry parked downloads once a provider identity appears in the roster.
-    // `publicKey` is null for a fresh connection, where the whole roster is new.
+    // `publicKey` is null for a fresh connection or a freed transfer slot,
+    // where every parked wait is worth re-examining.
     async _retryProviderWaits(publicKey = null) {
         if (this._destroyed || this._providerWaits.size === 0) return;
+        if (this._retryingProviderWaits) return;
         const network = this.grid.modules.get('core.network');
         if (!network?.api?.getPeerByPublicKey) return;
-        for (const [hash, wait] of [...this._providerWaits]) {
-            if (this._destroyed) return;
-            if (this._providerWaits.get(hash) !== wait) continue;
-            const providers = this._transferProviderCandidates(wait.recordedProvider);
-            for (const key of wait.providers) {
-                if (!providers.includes(key)) providers.push(key);
-            }
-            const reachable = publicKey
-                ? providers.includes(publicKey)
-                : providers.some((key) => {
-                    const peer = network.api.getPeerByPublicKey(key);
-                    return !!peer?.id && peer.publicKey === key;
+        this._retryingProviderWaits = true;
+        try {
+            for (const [hash, wait] of [...this._providerWaits]) {
+                if (this._destroyed) return;
+                if (this._providerWaits.get(hash) !== wait) continue;
+                const providers = this._transferProviderCandidates(wait.recordedProvider);
+                for (const key of wait.providers) {
+                    if (!providers.includes(key)) providers.push(key);
+                }
+                const named = !!publicKey && providers.includes(publicKey);
+                const reachable = publicKey
+                    ? named
+                    : providers.some((key) => {
+                        const peer = network.api.getPeerByPublicKey(key);
+                        return !!peer?.id && peer.publicKey === key;
+                    });
+                if (!reachable) continue;
+                // A provider that has just appeared is new information, so it
+                // earns this wait a fresh set of attempts.
+                if (named) wait.attempts = 0;
+                if (wait.attempts >= MAX_PROVIDER_WAIT_ATTEMPTS) continue;
+                const active = this.transfersByHash.get(hash);
+                if (active && ['starting', 'queued', 'downloading', 'verifying'].includes(active.state)) {
+                    continue;
+                }
+                // A provider serves only MAX_ACTIVE_UPLOADS_PER_PEER transfers
+                // at once, so starting every parked download the moment a host
+                // reconnects turns most of a room into 'upload limit reached'.
+                // Leave the rest parked; each finished transfer re-runs this
+                // sweep, which drains them at the rate the provider accepts.
+                if (this._activeTransferCount() >= MAX_CONCURRENT_AUTO_DOWNLOADS) return;
+                const fileId = wait.fileIds.find((id) =>
+                    this.grid.modules.get('core.entities')?.api?.get?.(id) || this.files.has(id))
+                    || wait.fileIds[0];
+                if (!fileId) {
+                    this._providerWaits.delete(hash);
+                    continue;
+                }
+                if (await this.hasBlobFor(hash)) {
+                    this._providerWaits.delete(hash);
+                    continue;
+                }
+                if (this._destroyed) return;
+                wait.attempts++;
+                await this.requestTransfer(fileId, wait.recordedProvider || null, {
+                    automatic: wait.automatic
                 });
-            if (!reachable) continue;
-            this._providerWaits.delete(hash);
-            const fileId = wait.fileIds.find((id) =>
-                this.grid.modules.get('core.entities')?.api?.get?.(id) || this.files.has(id))
-                || wait.fileIds[0];
-            if (!fileId) continue;
-            const active = this.transfersByHash.get(hash);
-            if (active && ['starting', 'queued', 'downloading', 'verifying'].includes(active.state)) {
-                continue;
             }
-            if (await this.hasBlobFor(hash)) continue;
-            await this.requestTransfer(fileId, wait.recordedProvider || null, {
-                automatic: wait.automatic
-            });
+        } finally {
+            this._retryingProviderWaits = false;
         }
     }
 
