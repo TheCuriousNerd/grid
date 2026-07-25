@@ -3716,10 +3716,11 @@ export class WorldInteractions {
         // the current transform.
         const commit = () => this.grid.modules.get('core.spaces')?.api?.commitEntityTransform?.(entity.id);
 
-        // Expanded-folder children are transient views. Persist file-specific
-        // options in the durable child metadata and commit the outer folder;
-        // standalone files use the normal entity commit boundary.
-        const commitFileProperty = (key, value, defaultValue) => {
+        // Expanded-folder children are transient views, so committing the entity
+        // would drop the edit. Persist the authored value in the durable child
+        // metadata and commit the outer folder; standalone objects use the normal
+        // entity commit boundary.
+        const commitChildAwareProperty = (key, value, defaultValue) => {
             entity.data[key] = value;
             const entities = this.grid.modules.get('core.entities');
             const parent = entity.data.parentDir
@@ -4062,7 +4063,7 @@ export class WorldInteractions {
 
             speed.addEventListener('input', () => applySpeed(parseFloat(speed.value)));
             speed.addEventListener('change', () => {
-                commitFileProperty('animationSpeed', entity.data.animationSpeed, 1);
+                commitChildAwareProperty('animationSpeed', entity.data.animationSpeed, 1);
             });
             readout.addEventListener('change', () => {
                 const pct = parseFloat(readout.value);
@@ -4071,7 +4072,7 @@ export class WorldInteractions {
                     return;
                 }
                 applySpeed(pct);
-                commitFileProperty('animationSpeed', entity.data.animationSpeed, 1);
+                commitChildAwareProperty('animationSpeed', entity.data.animationSpeed, 1);
             });
             readout.addEventListener('keydown', (e) => {
                 if (e.key === 'Enter') readout.blur();
@@ -4098,7 +4099,7 @@ export class WorldInteractions {
                 const applied = this.grid.modules.get('core.files')
                     ?.api?.applyAnimationLoop?.(entity.id);
                 if (!applied) entity.applyAnimationLoop?.();
-                commitFileProperty('loopAnimation', loopBox.checked, false);
+                commitChildAwareProperty('loopAnimation', loopBox.checked, false);
             });
             addRow('Loop', loopBox);
         }
@@ -4133,7 +4134,7 @@ export class WorldInteractions {
                 entity.data.autoplay = autoplayBox.checked;
                 const applied = this.grid.modules.get('core.files')?.api?.applyAutoplay?.(entity.id);
                 if (!applied) entity.applyAutoplay?.();
-                commitFileProperty('autoplay', autoplayBox.checked, false);
+                commitChildAwareProperty('autoplay', autoplayBox.checked, false);
             });
             addRow('Autoplay', autoplayBox, state);
         }
@@ -4152,7 +4153,7 @@ export class WorldInteractions {
                 const applied = this.grid.modules.get('core.files')
                     ?.api?.applyBezelVisibility?.(entity.id);
                 if (!applied) entity.applyBezelVisibility?.();
-                commitFileProperty('showBezel', bezelBox.checked, false);
+                commitChildAwareProperty('showBezel', bezelBox.checked, false);
             });
             addRow('Bezel', bezelBox);
         }
@@ -4274,8 +4275,7 @@ export class WorldInteractions {
         spinnerBox.style.cursor = 'pointer';
         spinnerBox.title = 'Original fixed-speed X and Y tumble';
         spinnerBox.addEventListener('change', () => {
-            entity.data.animate = spinnerBox.checked;
-            commit();
+            commitChildAwareProperty('animate', spinnerBox.checked, false);
         });
         addRow('Spinner', spinnerBox);
 
@@ -4291,8 +4291,7 @@ export class WorldInteractions {
             rotateBox.style.cursor = 'pointer';
             rotateBox.title = `Continuously rotate this object around its ${label} axis`;
             rotateBox.addEventListener('change', () => {
-                entity.data[flag] = rotateBox.checked;
-                commit();
+                commitChildAwareProperty(flag, rotateBox.checked, false);
             });
             addRow(`Rotate ${label}`, rotateBox);
         }
@@ -4327,11 +4326,16 @@ export class WorldInteractions {
             entity.data.rotationSpeed = normalizeObjectRotationSpeed(value);
             syncRotateSpeed();
         };
+        const commitRotateSpeed = () => commitChildAwareProperty(
+            'rotationSpeed',
+            normalizeObjectRotationSpeed(entity.data.rotationSpeed),
+            DEFAULT_OBJECT_ROTATION_SPEED
+        );
         rotateSpeed.addEventListener('input', () => applyRotateSpeed(rotateSpeed.value));
-        rotateSpeed.addEventListener('change', commit);
+        rotateSpeed.addEventListener('change', commitRotateSpeed);
         rotateSpeedNumber.addEventListener('change', () => {
             applyRotateSpeed(rotateSpeedNumber.value || DEFAULT_OBJECT_ROTATION_SPEED);
-            commit();
+            commitRotateSpeed();
         });
         rotateSpeedNumber.addEventListener('keydown', (event) => {
             if (event.key === 'Enter') rotateSpeedNumber.blur();
@@ -4354,6 +4358,8 @@ export class WorldInteractions {
             entity.data.bob = bobBox.checked;
             // Settle back onto the exact position when turned off.
             if (!bobBox.checked && entity.mesh) entity.mesh.position.copy(entity.position);
+            // Not routed through the child-aware commit: directories default bob
+            // on, so an explicit false is not the same as an absent value.
             commit();
         });
         const bobRow = addRow('Bobbing', bobBox);
@@ -6218,6 +6224,14 @@ export class WorldInteractions {
         };
         if (data.visible === false) meta.visible = false;
         if (data.movementLocked === true) meta.movementLocked = true;
+        // Ambient motion is an authored object property, so dropping a spinning
+        // object into a folder must not quietly stop it.
+        for (const flag of ['animate', 'rotate', 'rotateX', 'rotateZ']) {
+            if (data[flag] === true) meta[flag] = true;
+        }
+        if (normalizeObjectRotationSpeed(data.rotationSpeed) !== DEFAULT_OBJECT_ROTATION_SPEED) {
+            meta.rotationSpeed = normalizeObjectRotationSpeed(data.rotationSpeed);
+        }
         if (meta.isDirectory) {
             meta.origin = data.origin || 'imported';
             meta.children = JSON.parse(JSON.stringify(data.children || []));
