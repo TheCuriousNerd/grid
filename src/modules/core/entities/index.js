@@ -254,8 +254,21 @@ export default {
 
     onUpdate(deltaTime) {
         for (const entity of this.entities.values()) {
-            if (entity.onUpdate) {
+            if (!entity.onUpdate || entity._updateFaulted) continue;
+            // Contain each object at its own boundary. Entity subclasses come
+            // from installed modules as well as core, and an unguarded loop
+            // lets one bad object cost every object after it in this Map its
+            // frame — and after five such frames ModuleManager disables
+            // core.entities outright, stopping every spinner in the world
+            // while the module's API keeps answering as if nothing is wrong.
+            try {
                 entity.onUpdate(deltaTime);
+            } catch (error) {
+                entity._updateFaulted = true;
+                console.error(
+                    `[Entities] '${entity.id}' (${entity.type}) update faulted and was paused:`,
+                    error
+                );
             }
         }
     },

@@ -25,7 +25,20 @@ export const DEFAULT_COMPONENT_BUDGETS = Object.freeze({
     space: Object.freeze({ cpuMs: 12, gpu: 100_000, events: 512, queue: 1_024 }),
     global: Object.freeze({ cpuMs: 16, gpu: 200_000, events: 1_024, queue: 2_048 }),
     disableAfter: 3,
-    throttleFrames: 1
+    throttleFrames: 1,
+    // A strike means "this task overran its own budget again", so it has to
+    // expire. Without a decay the counter only ever climbs and a component
+    // that misbehaved twice an hour ago dies on its next bad frame.
+    strikeDecayFrames: 600,
+    // A task disabled for its own overspend is on probation, not executed:
+    // re-admit it later so a scene that gets lighter brings it back by itself.
+    probationFrames: 300,
+    maxProbations: 4,
+    maxProbationsPerFrame: 4,
+    // Share of the shared pools the fixed catch-up steps may claim. A load
+    // hitch runs several fixed steps in one frame; without this they can spend
+    // the whole frame's allowance before `update` is ever offered any.
+    fixedPhaseShare: 0.5
 });
 
 function finite(value, fallback, minimum = -UNLIMITED) {
@@ -90,6 +103,11 @@ function normalizeLimit(source = {}, fallback = {}) {
     return result;
 }
 
+function share(value, fallback) {
+    const number = Number(value);
+    return Number.isFinite(number) && number > 0 && number <= 1 ? number : fallback;
+}
+
 function normalizeBudgets(options = {}) {
     const source = options.budgets || options;
     return {
@@ -101,8 +119,37 @@ function normalizeBudgets(options = {}) {
         throttleFrames: positiveInteger(
             source.throttleFrames,
             DEFAULT_COMPONENT_BUDGETS.throttleFrames
+        ),
+        strikeDecayFrames: positiveInteger(
+            source.strikeDecayFrames,
+            DEFAULT_COMPONENT_BUDGETS.strikeDecayFrames
+        ),
+        probationFrames: positiveInteger(
+            source.probationFrames,
+            DEFAULT_COMPONENT_BUDGETS.probationFrames
+        ),
+        maxProbations: positiveInteger(
+            source.maxProbations,
+            DEFAULT_COMPONENT_BUDGETS.maxProbations
+        ),
+        maxProbationsPerFrame: positiveInteger(
+            source.maxProbationsPerFrame,
+            DEFAULT_COMPONENT_BUDGETS.maxProbationsPerFrame
+        ),
+        fixedPhaseShare: share(
+            source.fixedPhaseShare,
+            DEFAULT_COMPONENT_BUDGETS.fixedPhaseShare
         )
     };
+}
+
+/** Stable per-task jitter so a whole layer does not leave probation together. */
+function taskJitter(id, span) {
+    let hash = 0;
+    for (let index = 0; index < id.length; index++) {
+        hash = (hash * 31 + id.charCodeAt(index)) | 0;
+    }
+    return Math.abs(hash) % Math.max(1, span);
 }
 
 function defaultNow() {
@@ -160,6 +207,14 @@ export class ComponentScheduler {
         this.instanceTasks = new Map();
         this.instanceMetrics = new Map();
         this.compiled = new Map();
+        // Phases whose compiled order carries dependency edges may not rotate.
+        this.compiledEdges = new Map();
+        // Where each unconstrained phase starts serving next frame, so a
+        // saturated phase takes turns instead of always feeding the same prefix.
+        this.phaseCursors = new Map();
+        this._sharedLimitScale = 1;
+        this._probationsThisFrame = 0;
+        this._deferredThisFrame = 0;
         this.frameId = 0;
         this.fixedTick = 0;
         this.accumulator = 0;
@@ -322,6 +377,7 @@ export class ComponentScheduler {
         const previousInstanceTasks = this.instanceTasks;
         const previousMetrics = this.instanceMetrics;
         const previousCompiled = this.compiled;
+        const previousCompiledEdges = this.compiledEdges;
         const replaced = new Map();
 
         this.tasks = new Map(previousTasks);
@@ -329,6 +385,7 @@ export class ComponentScheduler {
             .map(([instanceId, taskIds]) => [instanceId, new Set(taskIds)]));
         this.instanceMetrics = new Map(previousMetrics);
         this.compiled = new Map();
+        this.compiledEdges = new Map();
 
         try {
             for (const { task } of registrations) {
@@ -349,6 +406,7 @@ export class ComponentScheduler {
             this.instanceTasks = previousInstanceTasks;
             this.instanceMetrics = previousMetrics;
             this.compiled = previousCompiled;
+            this.compiledEdges = previousCompiledEdges;
             throw error;
         }
 
@@ -422,7 +480,9 @@ export class ComponentScheduler {
                     sleeping: task.explicitSleep,
                     sleepReason: task.sleepReason,
                     wakeReason: task.lastWakeReason,
-                    disabled: task.disabled,
+                    // A reload is a fresh start for a scene that was merely
+                    // oversubscribed; only a deliberate disable survives it.
+                    disabled: task.disabled && task.disabledReason === 'manual',
                     sleepWhenHidden: task.policy.sleepWhenHidden,
                     maxDistance: task.policy.maxDistance,
                     updateRateHz: task.policy.updateRateHz,
@@ -511,14 +571,19 @@ export class ComponentScheduler {
             const next = enabled === true;
             if (next === !task.disabled) continue;
             if (!next) {
-                this._disableTask(task, reason || 'disabled');
+                this._disableTask(task, reason || 'disabled', 'manual');
             } else {
                 task.controller = new AbortController();
                 task.executionToken = Symbol(task.id);
                 task.disabled = false;
+                task.disabledReason = null;
+                task.probationCount = 0;
+                task.probationFrame = 0;
                 task.status = 'ready';
                 task.budgetStrikes = 0;
+                task.lastStrikeFrame = -UNLIMITED;
                 task.faultStrikes = 0;
+                task.pendingDelta = 0;
                 task.nextEligibleFrame = 0;
                 task.ignoreEstimateOnce = true;
                 task.pending = 0;
@@ -644,6 +709,8 @@ export class ComponentScheduler {
         this.totalDroppedTime += droppedTime;
         this._beginFrameProfiles();
         this._resetFrameUsage();
+        this._probationsThisFrame = 0;
+        this._deferredThisFrame = 0;
 
         const base = {
             frameId: this.frameId,
@@ -658,6 +725,11 @@ export class ComponentScheduler {
             droppedTime,
             totalDroppedTime: this.totalDroppedTime
         };
+        // A load hitch runs several catch-up steps in one frame. They charge
+        // into the same per-frame pools as everything else, so without a
+        // ceiling the fixed phase can spend the entire allowance and leave
+        // `update` nothing on exactly the frames that are already struggling.
+        this._sharedLimitScale = fixedSteps > 1 ? this.budgets.fixedPhaseShare : 1;
         for (let index = 0; index < fixedSteps; index++) {
             this.fixedTick++;
             this._runPhase('fixed', {
@@ -672,6 +744,7 @@ export class ComponentScheduler {
             }, options);
             this.accumulator = Math.max(0, this.accumulator - this.fixedStep);
         }
+        this._sharedLimitScale = 1;
         const interpolationAlpha = Math.min(1, Math.max(0, this.accumulator / this.fixedStep));
         if (!this.paused) {
             for (const phase of ['update', 'late-transform']) {
@@ -745,6 +818,26 @@ export class ComponentScheduler {
         }));
     }
 
+    /**
+     * Per-instance status without the aggregation or the deep clone that
+     * getProfilerSnapshot() pays for. The manager reads this every rendered
+     * frame, so its cost has to be proportional to the answer rather than to
+     * the whole profiler view.
+     */
+    getInstanceStatuses(into = new Map()) {
+        into.clear();
+        for (const [instanceId, taskIds] of this.instanceTasks) {
+            const tasks = [...taskIds].map((id) => this.tasks.get(id)).filter(Boolean);
+            if (!tasks.length) continue;
+            const metrics = this.instanceMetrics.get(instanceId);
+            into.set(instanceId, {
+                status: this._instanceStatus(tasks, metrics),
+                runtimeMessage: metrics?.runtimeMessage || ''
+            });
+        }
+        return into;
+    }
+
     getProfilerSnapshot() {
         const instances = [];
         for (const [instanceId, taskIds] of [...this.instanceTasks]
@@ -774,6 +867,8 @@ export class ComponentScheduler {
                 skippedCount: tasks.reduce((sum, task) => sum + task.profile.skippedCount, 0),
                 errorCount: tasks.reduce((sum, task) => sum + task.profile.errorCount, 0),
                 budgetStrikes: Math.max(0, ...tasks.map((task) => task.budgetStrikes)),
+                deferrals: tasks.reduce((sum, task) => sum + task.deferrals, 0),
+                probationCount: Math.max(0, ...tasks.map((task) => task.probationCount)),
                 budgets: {
                     limits: this._limitsSnapshot(tasks[0]),
                     usage: this._usageSnapshot(tasks[0])
@@ -827,7 +922,11 @@ export class ComponentScheduler {
             instances,
             budgets: {
                 limits: clone(this.budgets, {}),
-                usage: this._allUsageSnapshot()
+                usage: this._allUsageSnapshot(),
+                // Work that was postponed rather than run. A layer that is
+                // merely oversubscribed should read as "everything is running
+                // slower", not as silence.
+                deferredLastFrame: this._deferredThisFrame
             },
             eventQueues: {
                 queued: [...this.tasks.values()].reduce((sum, task) => sum + task.events.length, 0),
@@ -844,6 +943,8 @@ export class ComponentScheduler {
         this.instanceTasks.clear();
         this.instanceMetrics.clear();
         this.compiled.clear();
+        this.compiledEdges.clear();
+        this.phaseCursors.clear();
         this.pendingFrame = null;
         this.activeExecution = null;
         return true;
@@ -891,6 +992,11 @@ export class ComponentScheduler {
             sleepReason: options.sleeping === true ? String(options.sleepReason || 'initial') : null,
             lastWakeReason: options.dirty === false ? null : String(options.wakeReason || 'registered'),
             disabled: options.disabled === true,
+            // Why a task is disabled decides whether it can come back:
+            // 'manual' and 'fault' are verdicts, 'budget' is a cooldown.
+            disabledReason: options.disabled === true ? 'manual' : null,
+            probationCount: 0,
+            probationFrame: 0,
             status: options.disabled === true ? 'disabled' : options.sleeping === true ? 'sleeping' : 'ready',
             policy: {
                 sleepWhenHidden: options.sleepWhenHidden === true,
@@ -911,7 +1017,14 @@ export class ComponentScheduler {
             ignoreEstimateOnce: false,
             lastRunScaledTime: -UNLIMITED,
             budgetStrikes: 0,
+            lastStrikeFrame: -UNLIMITED,
             faultStrikes: 0,
+            deferrals: 0,
+            lastDeferredFrame: -1,
+            // Time this task was skipped for reasons outside its control, paid
+            // back on its next run so deferred motion runs at the right speed
+            // rather than in slow motion.
+            pendingDelta: 0,
             events: [],
             pending: 0,
             profile: {
@@ -954,6 +1067,7 @@ export class ComponentScheduler {
 
     _invalidate() {
         this.compiled.clear();
+        this.compiledEdges.clear();
     }
 
     _compilePhase(phase) {
@@ -962,11 +1076,13 @@ export class ComponentScheduler {
         const byId = new Map(nodes.map((task) => [task.id, task]));
         const outgoing = new Map(nodes.map((task) => [task.id, new Set()]));
         const indegree = new Map(nodes.map((task) => [task.id, 0]));
+        let edges = 0;
         const addEdge = (from, to) => {
             if (!outgoing.has(from) || !outgoing.has(to)) return;
             if (outgoing.get(from).has(to)) return;
             outgoing.get(from).add(to);
             indegree.set(to, indegree.get(to) + 1);
+            edges++;
         };
         for (const task of nodes) {
             for (const ref of task.after) {
@@ -999,6 +1115,7 @@ export class ComponentScheduler {
             throw new ComponentScheduleCycleError(phase, this._findCycle(nodes, outgoing));
         }
         this.compiled.set(phase, ordered);
+        this.compiledEdges.set(phase, edges > 0);
         return ordered;
     }
 
@@ -1063,17 +1180,52 @@ export class ComponentScheduler {
 
     _runPhase(phase, frameContext, options) {
         options.beforePhase?.(phase, Object.freeze({ ...frameContext }));
-        const tasks = this._compilePhase(phase);
+        const tasks = this._serviceOrder(phase);
         if (phase === 'events') this._drainEventTasks(tasks, frameContext);
         else for (const task of tasks) this._runTask(task, frameContext);
+        this._advancePhaseCursor(phase, tasks);
         options.afterPhase?.(phase, Object.freeze({ ...frameContext }));
+    }
+
+    /**
+     * The compiled order is deterministic, which is what makes a saturated
+     * phase feed the same prefix and starve the same tail on every single
+     * frame. Rotate the start point so everyone is served in turn. Only a
+     * phase with no dependency edges may rotate — where edges exist the
+     * compiled order is a correctness constraint, not a preference.
+     */
+    _serviceOrder(phase) {
+        const ordered = this._compilePhase(phase);
+        if (ordered.length < 2 || this.compiledEdges.get(phase)) return ordered;
+        const start = (this.phaseCursors.get(phase) || 0) % ordered.length;
+        if (!start) return ordered;
+        return [...ordered.slice(start), ...ordered.slice(0, start)];
+    }
+
+    _advancePhaseCursor(phase, tasks) {
+        if (tasks.length < 2 || this.compiledEdges.get(phase)) return;
+        // Resume next frame at the first task this frame could not afford.
+        const served = tasks.findIndex((task) => task.lastDeferredFrame === this.frameId);
+        if (served < 0) {
+            this.phaseCursors.set(phase, 0);
+            return;
+        }
+        const start = (this.phaseCursors.get(phase) || 0) % tasks.length;
+        this.phaseCursors.set(phase, (start + served) % tasks.length);
     }
 
     _drainEventTasks(tasks, frameContext) {
         for (const task of tasks) {
             while (task.events.length) {
-                if (!this._canSpend(task, { events: 1 })) {
-                    this._throttle(task, 'event budget exhausted');
+                const denials = this._deniedScopes(task, { events: 1 });
+                if (denials.length) {
+                    // The event stays queued either way; only an instance-scope
+                    // denial says this task is the one flooding.
+                    if (denials.includes('instance')) {
+                        this._throttle(task, 'event budget exhausted');
+                    } else {
+                        this._defer(task, 'event budget deferred', frameContext);
+                    }
                     break;
                 }
                 const event = task.events[0];
@@ -1099,7 +1251,9 @@ export class ComponentScheduler {
     }
 
     _runTask(task, frameContext, { ignoreDirty = false, event = false } = {}) {
-        if (task.disabled || task.controller.signal.aborted) return false;
+        if (task.disabled) {
+            if (!this._tryProbation(task)) return false;
+        } else if (task.controller.signal.aborted) return false;
         if (task.pending > 0 && !task.allowOverlap) {
             this._skip(task, 'pending');
             return false;
@@ -1124,6 +1278,9 @@ export class ComponentScheduler {
             task.sleeping = true;
             task.sleepReason = sleepReason;
             task.status = 'sleeping';
+            // A nap is not lost time to repay: a hidden object should resume,
+            // not teleport forward by however long it was out of view.
+            task.pendingDelta = 0;
             this._skip(task, 'sleeping', false);
             return false;
         }
@@ -1137,6 +1294,9 @@ export class ComponentScheduler {
         if (!event && Number.isFinite(task.policy.updateRateHz)) {
             const interval = 1 / task.policy.updateRateHz;
             if (frameContext.scaledTime - task.lastRunScaledTime + Number.EPSILON < interval) {
+                // A task asked to run at 10Hz still has to advance by a tenth
+                // of a second when it runs, not by one frame.
+                this._accrueDelta(task, frameContext);
                 this._skip(task, 'rate-limited', false);
                 return false;
             }
@@ -1145,15 +1305,24 @@ export class ComponentScheduler {
             ? 0
             : Math.max(task.cost.cpuMs, task.profile.averageMs || 0);
         task.ignoreEstimateOnce = false;
-        if (!this._hasCpuCapacity(task, estimate)) {
-            this._throttle(task, 'CPU budget exhausted');
+        // Being refused a share of a pool the whole scene competes for is
+        // contention, and the answer to contention is "later", not "never".
+        // Only a task that cannot fit inside its own limit is misbehaving.
+        const cpuDenials = this._cpuDenials(task, estimate);
+        if (cpuDenials.length) {
+            if (cpuDenials.includes('instance')) this._throttle(task, 'CPU budget exhausted');
+            else this._defer(task, 'CPU budget deferred', frameContext);
             return false;
         }
-        if (task.cost.gpu > 0 && !this._canSpend(task, { gpu: task.cost.gpu })) {
-            this._throttle(task, 'GPU budget exhausted');
-            return false;
+        if (task.cost.gpu > 0) {
+            const gpuDenials = this._deniedScopes(task, { gpu: task.cost.gpu });
+            if (gpuDenials.length) {
+                if (gpuDenials.includes('instance')) this._throttle(task, 'GPU budget exhausted');
+                else this._defer(task, 'GPU budget deferred', frameContext);
+                return false;
+            }
+            this._spend(task, { gpu: task.cost.gpu });
         }
-        if (task.cost.gpu > 0) this._spend(task, { gpu: task.cost.gpu });
 
         const startedAt = this.now();
         let result;
@@ -1162,10 +1331,13 @@ export class ComponentScheduler {
         const execution = {
             task,
             declaredGpu: task.cost.gpu,
-            reportedGpu: 0
+            reportedGpu: 0,
+            extraGpu: 0,
+            extraEvents: 0
         };
         const context = Object.freeze({
             ...frameContext,
+            delta: this._taskDelta(task, frameContext),
             taskId: task.id,
             instanceId: task.instanceId,
             type: task.type,
@@ -1183,6 +1355,10 @@ export class ComponentScheduler {
                 };
                 if (!this._canSpend(task, normalized)) return false;
                 this._spend(task, normalized);
+                if (this.activeExecution === execution) {
+                    execution.extraGpu += normalized.gpu;
+                    execution.extraEvents += normalized.events;
+                }
                 return true;
             },
             reportUsage: (metrics) => this.reportMetrics(task.id, metrics)
@@ -1208,12 +1384,18 @@ export class ComponentScheduler {
         this._spend(task, { cpuMs: elapsed });
         this._recordRun(task, elapsed, failed);
         task.lastRunScaledTime = frameContext.scaledTime;
+        task.pendingDelta = 0;
         if (failed) {
             this._fault(task, failed);
             return true;
         }
-        const withinBudgets = this._withinBudgets(task);
-        if (!withinBudgets) this._budgetViolation(task, 'Runtime budget exceeded');
+        const overran = this._exceedsOwnLimits(task, {
+            cpuMs: elapsed,
+            gpu: Math.max(execution.declaredGpu, execution.reportedGpu) + execution.extraGpu,
+            events: execution.extraEvents
+        });
+        const withinBudgets = !overran;
+        if (overran) this._budgetViolation(task, 'Runtime budget exceeded');
         if (asyncResult) {
             const executionToken = task.executionToken;
             task.pending++;
@@ -1300,23 +1482,64 @@ export class ComponentScheduler {
         }
     }
 
+    /** Time this task was skipped through no fault of its own. */
+    _accrueDelta(task, frameContext) {
+        if (!frameContext || frameContext.phase === 'fixed') return;
+        task.pendingDelta += nonNegative(frameContext.delta, 0);
+    }
+
+    _taskDelta(task, frameContext) {
+        const frameDelta = nonNegative(frameContext.delta, 0);
+        if (frameContext.phase === 'fixed' || task.pendingDelta <= 0) return frameDelta;
+        const cap = this.maxFrameDelta * this.timeScale;
+        const total = frameDelta + task.pendingDelta;
+        return cap > 0 ? Math.min(total, cap) : total;
+    }
+
+    /**
+     * Refused a shared pool. The task did nothing wrong, so it keeps its
+     * strike count, its queued events and the time it is owed; it simply
+     * goes to the back of the queue for this frame.
+     */
+    _defer(task, reason, frameContext = null) {
+        task.status = 'throttled';
+        task.lastBudgetReason = reason;
+        task.nextEligibleFrame = this.frameId + task.throttleFrames;
+        task.deferrals++;
+        task.lastDeferredFrame = this.frameId;
+        this._deferredThisFrame++;
+        this._accrueDelta(task, frameContext);
+        this._metricsFor(task).status = 'throttled';
+        this._skip(task, 'throttled');
+    }
+
+    /** Strikes mean "again", so a long clean stretch clears the record. */
+    _ageStrikes(task) {
+        if (this.frameId - task.lastStrikeFrame > this.budgets.strikeDecayFrames) {
+            task.budgetStrikes = 0;
+        }
+        task.lastStrikeFrame = this.frameId;
+    }
+
     _throttle(task, reason) {
+        this._ageStrikes(task);
         task.budgetStrikes++;
         task.status = 'throttled';
         task.lastBudgetReason = reason;
         task.nextEligibleFrame = this.frameId + task.throttleFrames;
         this._metricsFor(task).status = 'throttled';
         this._skip(task, 'throttled');
-        if (task.budgetStrikes >= task.disableAfter) this._disableTask(task, reason);
+        if (task.budgetStrikes >= task.disableAfter) this._disableTask(task, reason, 'budget');
     }
 
     _budgetViolation(task, reason) {
+        this._ageStrikes(task);
         task.budgetStrikes++;
         task.status = 'throttled';
         task.lastBudgetReason = reason;
         task.nextEligibleFrame = this.frameId + task.throttleFrames;
         this._metricsFor(task).status = 'throttled';
-        if (task.budgetStrikes >= task.disableAfter) this._disableTask(task, reason);
+        if (task.budgetStrikes >= task.disableAfter) this._disableTask(task, reason, 'budget');
     }
 
     _fault(task, error) {
@@ -1326,18 +1549,57 @@ export class ComponentScheduler {
         const metrics = this._metricsFor(task);
         metrics.status = 'error';
         metrics.runtimeMessage = task.lastError;
-        if (task.faultStrikes >= task.disableAfter) this._disableTask(task, task.lastError);
+        if (task.faultStrikes >= task.disableAfter) {
+            this._disableTask(task, task.lastError, 'fault');
+        }
     }
 
-    _disableTask(task, reason) {
+    _disableTask(task, reason, kind = 'fault') {
         task.disabled = true;
         task.status = 'disabled';
-        task.dirty = false;
-        task.events.length = 0;
-        task.controller.abort(reason || 'disabled');
+        task.disabledReason = kind;
+        task.pendingDelta = 0;
         const metrics = this._metricsFor(task);
         metrics.status = 'disabled';
         metrics.runtimeMessage = String(reason || 'Budget exhausted');
+        if (kind === 'budget') {
+            // Overspending is a condition, not a crime: keep the task's
+            // subscriptions and queued work and re-admit it later, so a scene
+            // that gets lighter brings the component back on its own.
+            task.probationFrame = this.frameId
+                + this.budgets.probationFrames * (2 ** Math.min(task.probationCount, 8))
+                + taskJitter(task.id, this.budgets.probationFrames);
+            task.dirty = true;
+            return;
+        }
+        task.dirty = false;
+        task.events.length = 0;
+        task.controller.abort(reason || 'disabled');
+    }
+
+    /** Give a budget-disabled task a metered second chance. */
+    _tryProbation(task) {
+        if (task.disabledReason !== 'budget') return false;
+        if (this.frameId < task.probationFrame) return false;
+        if (task.probationCount >= this.budgets.maxProbations) return false;
+        if (this._probationsThisFrame >= this.budgets.maxProbationsPerFrame) return false;
+        this._probationsThisFrame++;
+        task.probationCount++;
+        task.disabled = false;
+        task.disabledReason = null;
+        task.budgetStrikes = 0;
+        task.lastStrikeFrame = -UNLIMITED;
+        task.faultStrikes = 0;
+        task.nextEligibleFrame = 0;
+        // Its recorded average is what locked it out; let it re-measure.
+        task.ignoreEstimateOnce = true;
+        task.status = 'ready';
+        task.dirty = true;
+        task.lastWakeReason = 'probation';
+        const metrics = this._metricsFor(task);
+        metrics.status = 'ready';
+        metrics.runtimeMessage = '';
+        return true;
     }
 
     _scopeDescriptors(task) {
@@ -1356,25 +1618,54 @@ export class ComponentScheduler {
         return map.get(key);
     }
 
-    _canSpend(task, cost = {}) {
+    /**
+     * The instance scope is the only one that measures a task's own appetite.
+     * Type, space and global are pools shared with every other component in
+     * the scene, so they shrink under the fixed phase's share and a denial
+     * from them says nothing about the task that was refused.
+     */
+    _effectiveLimit(scope, metric) {
+        const limit = scope.limits[metric];
+        if (scope.kind === 'instance' || !Number.isFinite(limit)) return limit;
+        return limit * this._sharedLimitScale;
+    }
+
+    /** Which scopes refuse this cost, so callers can tell contention from overrun. */
+    _deniedScopes(task, cost = {}) {
+        const denied = [];
         for (const scope of this._scopeDescriptors(task)) {
             const usage = this._usage(scope.kind, scope.key);
             for (const metric of ['cpuMs', 'gpu', 'events']) {
                 const amount = nonNegative(cost[metric], 0);
-                if (usage[metric] + amount > scope.limits[metric] + Number.EPSILON) return false;
+                if (usage[metric] + amount > this._effectiveLimit(scope, metric) + Number.EPSILON) {
+                    denied.push(scope.kind);
+                    break;
+                }
             }
         }
-        return true;
+        return denied;
+    }
+
+    _canSpend(task, cost = {}) {
+        return this._deniedScopes(task, cost).length === 0;
+    }
+
+    _cpuDenials(task, estimate = 0) {
+        const amount = nonNegative(estimate, 0);
+        if (amount > 0) return this._deniedScopes(task, { cpuMs: amount });
+        const denied = [];
+        for (const scope of this._scopeDescriptors(task)) {
+            const limit = this._effectiveLimit(scope, 'cpuMs');
+            if (limit === UNLIMITED) continue;
+            if (this._usage(scope.kind, scope.key).cpuMs + Number.EPSILON >= limit) {
+                denied.push(scope.kind);
+            }
+        }
+        return denied;
     }
 
     _hasCpuCapacity(task, estimate = 0) {
-        const amount = nonNegative(estimate, 0);
-        if (amount > 0) return this._canSpend(task, { cpuMs: amount });
-        return this._scopeDescriptors(task).every((scope) => {
-            if (scope.limits.cpuMs === UNLIMITED) return true;
-            return this._usage(scope.kind, scope.key).cpuMs + Number.EPSILON
-                < scope.limits.cpuMs;
-        });
+        return this._cpuDenials(task, estimate).length === 0;
     }
 
     _spend(task, cost = {}) {
@@ -1395,12 +1686,22 @@ export class ComponentScheduler {
         }
     }
 
-    _withinBudgets(task) {
-        return this._scopeDescriptors(task).every((scope) => {
-            const usage = this._usage(scope.kind, scope.key);
-            return ['cpuMs', 'gpu', 'events'].every((metric) =>
-                usage[metric] <= scope.limits[metric] + Number.EPSILON);
-        });
+    /**
+     * Did this single run exceed a limit BY ITSELF? Charging the task that
+     * happened to cross a shared line would punish whoever ran last rather
+     * than whoever was expensive, and under many objects that is a lottery
+     * every frame. Unscaled limits: the fixed phase's share manages
+     * contention and must not redefine what counts as a runaway.
+     */
+    _exceedsOwnLimits(task, cost = {}) {
+        for (const scope of this._scopeDescriptors(task)) {
+            for (const metric of ['cpuMs', 'gpu', 'events']) {
+                if (nonNegative(cost[metric], 0) > scope.limits[metric] + Number.EPSILON) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     _queuesHaveCapacity(tasks) {

@@ -383,8 +383,32 @@ unload and carries still-live foreign registrations across a core.components
 reload.
 Legacy `handleEvent` delivery remains immediate for compatibility and does not
 silently change semantics. Per-instance, per-type, per-space, and global CPU,
-declared or runtime-reported GPU-unit, scheduled-event, and queue budgets
-throttle scheduled work and eventually disable a repeatedly offending task.
+declared or runtime-reported GPU-unit, scheduled-event, and queue budgets bound
+scheduled work.
+
+Only the **per-instance** budget measures a task's own appetite. Type, space and
+global are pools shared with every other component in the scene, and being
+refused a share of one says nothing about the task that was refused, so the two
+outcomes are deliberately different:
+
+- **Refused by a shared pool: deferred.** No strike, no disable. The task keeps
+  its queued events and is paid the time it missed on its next run, so a
+  postponed animation advances at the right speed instead of running slowly.
+  Every phase without dependency edges rotates where it starts serving each
+  frame, so an oversubscribed layer runs *everything* at a reduced rate rather
+  than running part of it at full rate and starving a fixed tail forever. Watch
+  `budgets.deferredLastFrame` in the profiler snapshot for this.
+- **Over its own instance budget: struck.** Strikes must be consecutive within
+  `strikeDecayFrames` and still disable a task at `disableAfter`, which is what
+  contains a genuine runaway. That disable is probation rather than a verdict:
+  the task keeps its subscriptions and is re-admitted after `probationFrames`
+  with an exponential backoff and per-task jitter, up to `maxProbations`, and
+  gets one un-estimated run so a single expensive first frame cannot lock a
+  component out permanently. A task that keeps overrunning converges to off.
+
+A disable from a **fault** (a throwing runtime) or an explicit `setEnabled`
+still aborts the task's signal and clears its queue, and only an explicit
+disable survives a hot reload.
 
 `components.api.getComponentProfile(id)` and
 `getComponentProfilerSnapshot()` expose phase/type/space/instance timings,

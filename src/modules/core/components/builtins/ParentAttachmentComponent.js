@@ -1,8 +1,10 @@
 import * as THREE from 'three';
 import {
+    claimParentAttachmentPose,
     getEntityPersistenceTransform,
     getEntityPresentationBob,
-    getEntityPresentationSpin
+    getEntityPresentationSpin,
+    releaseParentAttachmentPose
 } from '../../entities/Entity.js';
 
 const MAX_OFFSET = 1000000;
@@ -389,6 +391,9 @@ export class ParentAttachmentComponentRuntime {
         // normal Entity update then provides the preview; do not overwrite it
         // with the last committed local transform before the gesture ends.
         if (this.object._suspendParentAttachment === true) return;
+        // Both branches below write the mesh, so from here this frame's pose
+        // is ours and the base entity update must not also write it.
+        claimParentAttachmentPose(this.object);
         const entitiesApi = this.context.grid.modules.get('core.entities')?.api;
         const activeIds = getRuntimeLayerEntityIds(this.context);
         const result = resolveAttachmentWorldMatrix(
@@ -409,6 +414,9 @@ export class ParentAttachmentComponentRuntime {
     destroy() {
         if (this.destroyed) return;
         this.destroyed = true;
+        // Hand the pose back immediately rather than making the entity wait
+        // out the claim window.
+        releaseParentAttachmentPose(this.object);
         restoreObjectMeshTransform(this.object);
     }
 }

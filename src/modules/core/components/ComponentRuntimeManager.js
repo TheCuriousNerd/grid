@@ -1623,8 +1623,14 @@ export class ComponentRuntimeManager {
     }
 
     _syncSchedulerProfiles() {
-        const profiles = new Map((this.scheduler.getProfilerSnapshot()?.instances || [])
-            .map((entry) => [entry.id, entry]));
+        // Runs on every rendered frame, so it reads the cheap status map
+        // rather than the full profiler snapshot, which deep-clones an entry
+        // per component and made this cost grow with the object count.
+        this._schedulerStatuses = this.scheduler.getInstanceStatuses
+            ? this.scheduler.getInstanceStatuses(this._schedulerStatuses || new Map())
+            : new Map((this.scheduler.getProfilerSnapshot()?.instances || [])
+                .map((entry) => [entry.id, entry]));
+        const profiles = this._schedulerStatuses;
         for (const record of this.componentIndex.values()) {
             if (!record.scheduleHandle) continue;
             const profile = profiles.get(record.component?.id);
@@ -1637,7 +1643,8 @@ export class ComponentRuntimeManager {
                 };
                 record.scheduledFailure = { ...status, generation: record.generation };
                 record.status = status;
-            } else if (profile?.status === 'ready' && record.scheduledFailure) {
+            } else if (profile && profile.status !== 'error' && profile.status !== 'disabled'
+                && record.scheduledFailure) {
                 const scheduledFailure = record.scheduledFailure;
                 record.scheduledFailure = null;
                 if (scheduledFailure.generation === record.generation
