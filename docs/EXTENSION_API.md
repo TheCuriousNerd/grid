@@ -4,13 +4,16 @@ This document contains two different layers:
 
 1. **Current runtime API** — the module loader and scoped surface implemented in
    the source today.
-2. **Historical planned API** — the larger `grid.entities`, `grid.storage`,
+2. **Historical planned API** — the larger `grid.entities`, multi-backend `grid.storage`,
    `.gridext`, sandbox, and registry design retained below for product planning.
 
 Do not copy code from the historical section into a current module without first
 checking the implementation. In particular, runtime modules do not currently
-receive top-level `grid.entities`, `grid.ui`, `grid.storage`, or `grid.network`
-facades, and manifest permissions are not an enforced security sandbox.
+receive top-level `grid.entities`, `grid.ui`, the planned
+`grid.storage.local/sync/space` backends, or `grid.network` facades, and
+manifest permissions are not an enforced security sandbox. The current
+top-level `grid.storage` is the smaller profile-local module-data namespace
+documented below.
 
 ## Current runtime API
 
@@ -119,6 +122,7 @@ Modules currently receive:
 | `grid.moduleId` | The owner id assigned to the loaded module |
 | `grid.modules` | Live module lookup, tracked event bus, lifecycle/install operations |
 | `grid.hooks` | Owner-scoped hook registration |
+| `grid.storage` | Profile-local data namespace owned by this module id |
 | `grid.ctx` / `ctx` | Tracked DOM listeners, timers, RAF, disposers, abort signal, previous state |
 | `grid.engine` | Raw engine reference; use narrowly |
 | `grid.profileManager` | Current local profile manager |
@@ -126,6 +130,26 @@ Modules currently receive:
 Use `grid.modules.get('core.<name>')` at the moment an API is needed. Do not
 cache another module instance in a long-lived closure because dependencies can
 hot-swap.
+
+### Module-owned profile data
+
+`grid.storage` is a synchronous, JSON-backed namespace scoped to
+`grid.moduleId`:
+
+```javascript
+grid.storage.set('preferences', { compact: true });
+const preferences = grid.storage.get('preferences', { compact: false });
+grid.storage.remove('preferences');
+```
+
+Reload, disable, unload, uninstall, and reinstall leave this data intact. The
+Cyberdeck Modules tab exposes **Clear related data** from an external module
+row's context menu; that explicit reset removes the namespace. A module with
+additional server-side or custom state declares `dataLifecycle: true` in its
+manifest and implements `async onClearData(grid)`. Grid calls that hook first
+and removes the local namespace only after it succeeds. A persist-disabled
+module with a custom lifecycle must be loaded before the reset can run, so Grid
+never claims that server-side data was cleared without executing its owner.
 
 ### Managed windows and active-world actions
 

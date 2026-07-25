@@ -4036,7 +4036,7 @@ test('Objects menu XYZ readouts update in place every frame', (t) => {
     assert.equal(position.title, 'Position: -4.3, 8.8, 0.0');
 });
 
-test('object and player hierarchy menus expose Go To', () => {
+test('object hierarchy and player context menus expose Go To', () => {
     const entity = {
         id: 'cube-1',
         type: 'core:cube',
@@ -4078,8 +4078,7 @@ test('object and player hierarchy menus expose Go To', () => {
     presence._showAvatarContextMenu(10, 20, {
         publicKey: 'alex-key',
         presence: { name: 'Alex' },
-        entity: { id: 'avatar-alex' },
-        source: 'objects-menu'
+        entity: { id: 'avatar-alex' }
     });
     const playerGoTo = shown.at(-1).find((item) => item.label === 'Go To');
     assert.ok(playerGoTo);
