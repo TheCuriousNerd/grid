@@ -1,5 +1,8 @@
 import { cloneJSON, createStableId } from './ComponentRegistry.js';
-import { ComponentScheduler } from './ComponentScheduler.js';
+import {
+    ComponentScheduler,
+    REQUIRED_COMPONENT_CPU
+} from './ComponentScheduler.js';
 import { AnimationBindingManager } from './AnimationBindingManager.js';
 import { RuntimeAuthorityPolicy } from './ComponentReplicationContract.js';
 import {
@@ -874,6 +877,8 @@ export class ComponentRuntimeManager {
                 id: localId,
                 taskId: entry.taskId || localIds.get(localId),
                 phase,
+                [REQUIRED_COMPONENT_CPU]:
+                    record.component?.type === 'parent-attachment',
                 before: mapDependency(entry.before),
                 after: mapDependency(entry.after),
                 continuous: entry.continuous === true,
