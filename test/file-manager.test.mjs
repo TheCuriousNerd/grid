@@ -793,7 +793,7 @@ function makeGrid({ network, storage, entity = null, entities: entityList = null
     persistedLayers = {}, canUserVisitLayer = () => true, plazaEntities = [],
     plazaComponents = null, componentReferences = [], layerComponents = {},
     cryptoApi = null, notifications = [], installedEntries = [],
-    liveModuleManifests = [] }) {
+    liveModuleManifests = [], colocated = null }) {
     const initialEntities = entityList || (entity ? [entity] : []);
     const entities = new Map(initialEntities.map((item) => [item.id, item]));
     const activeIds = activeEntityIds || [...entities.keys()];
@@ -848,6 +848,10 @@ function makeGrid({ network, storage, entity = null, entities: entityList = null
         } }],
         ['core.spaces', spacesModule],
         ['core.permissions', { api: { canUserVisitLayer } }],
+        ...(colocated ? [['core.presence', { api: {
+            isColocated: (publicKey) => colocated.includes(publicKey),
+            getColocatedPublicKeys: () => [...colocated]
+        } }]] : []),
         ['core.components', { api: {
             collectAssetReferences: () => structuredClone(componentReferences)
         } }],
@@ -4625,6 +4629,8 @@ test('a download parked on an offline provider resumes when that peer connects',
     assert.equal((await unavailable).reason, 'provider-unreachable');
     assert.equal(requester._providerWaits.has(hash), true,
         'an offline provider parks the download instead of ending it');
+    assert.equal(requester._providerWaits.get(hash).recordedProvider, hostKey,
+        'a parked wait still starts from the manifest owner when it retries');
 
     const hostEntity = {
         id: 'host-file',
@@ -4850,4 +4856,157 @@ test('blocking the uploader is not routed around by a reachable host', async (t)
     assert.equal(manager._providerWaits.has(hash), false,
         'a blocked provider is a decision, not something to retry later');
     assert.equal(notifications.at(-1)?.message, 'File provider is blocked');
+});
+
+test('a declining provider hands the download to another peer holding the file', async (t) => {
+    const bytes = new Uint8Array(Buffer.from('bytes a fellow visitor already downloaded'));
+    const hash = createHash('sha256').update(bytes).digest('hex');
+    const hostKey = 'host-key';
+    const seederKey = 'seeder-key';
+    const requesterKey = 'requester-key';
+    const uploaderKey = 'departed-uploader-key';
+    const fileId = 'reseeded-file';
+    const visiting = { type: 'visiting', owner: hostKey, targetLayer: 0 };
+    const fileData = {
+        id: fileId,
+        name: 'reseeded.bin',
+        size: bytes.byteLength,
+        hash,
+        owner: uploaderKey
+    };
+
+    const hub = new NetworkHub();
+    // The host is reachable but has never held these bytes.
+    const host = new FileManager(makeGrid({
+        network: hub.add('host-peer', hostKey),
+        storage: makeStorage(),
+        entity: { id: fileId, type: 'core:file', data: { ...fileData, state: 'remote' } },
+        userKey: hostKey
+    }));
+    // Another visitor downloaded it earlier and can re-seed it.
+    const seeder = new FileManager(makeGrid({
+        network: hub.add('seeder-peer', seederKey),
+        storage: makeStorage(),
+        entity: { id: fileId, type: 'core:file', data: { ...fileData, state: 'local' } },
+        userKey: seederKey,
+        context: visiting,
+        colocated: [requesterKey, hostKey]
+    }));
+    const requesterStorage = makeStorage();
+    const entity = {
+        id: fileId,
+        type: 'core:file',
+        data: { ...fileData, state: 'remote' },
+        updateVisualState(state) { this.data.state = state; },
+        setTransferProgress(progress) { this.progress = progress; }
+    };
+    const requester = new FileManager(makeGrid({
+        network: hub.add('requester-peer', requesterKey),
+        storage: requesterStorage,
+        entity,
+        userKey: requesterKey,
+        context: visiting,
+        colocated: [seederKey, hostKey]
+    }));
+    t.after(() => {
+        host.destroy();
+        seeder.destroy();
+        requester.destroy();
+    });
+    seeder.blobsByHash.set(hash, new Blob([bytes]));
+    host._setupTransferHandlers();
+    seeder._setupTransferHandlers();
+    requester._setupTransferHandlers();
+
+    const completed = waitFor(requester, 'transfer-complete');
+    assert.equal((await requester.requestTransfer(fileId, uploaderKey)).ok, true);
+    const finalSnapshot = await completed;
+
+    assert.equal(finalSnapshot.state, 'available');
+    assert.equal(finalSnapshot.provider, seederKey,
+        'the walk moves past the host that declined to the peer that has it');
+    assert.deepEqual(requesterStorage.blobs.get(hash), bytes);
+    assert.ok(hub.messages.some((message) =>
+        message.to === 'host-peer' && message.type === 'file-fetch-request'),
+        'the more likely holders are still asked first');
+});
+
+test('re-seeding needs the peer and requester to be standing in the same space', async (t) => {
+    const hash = 'a'.repeat(64);
+    const hostKey = 'host-key';
+    const seederKey = 'seeder-key';
+    const binding = { type: 'personal', ownerPublicKey: hostKey, layerId: 0 };
+    const storage = makeStorage();
+    storage.blobs.set(hash, new Uint8Array([1, 2, 3]));
+    const build = ({ context, colocated }) => {
+        const manager = new FileManager(makeGrid({
+            network: new NetworkHub().add('seeder-peer', seederKey),
+            storage,
+            entity: {
+                id: 'reseed-candidate',
+                type: 'core:file',
+                data: {
+                    id: 'reseed-candidate',
+                    name: 'shared.bin',
+                    hash,
+                    size: 3,
+                    owner: 'departed-uploader-key',
+                    state: 'local'
+                }
+            },
+            userKey: seederKey,
+            context,
+            colocated
+        }));
+        t.after(() => manager.destroy());
+        return manager;
+    };
+
+    const inSpace = build({
+        context: { type: 'visiting', owner: hostKey, targetLayer: 0 },
+        colocated: ['requester-key']
+    });
+    assert.equal(await inSpace._authorizeUploadHash(hash, 'requester-key', binding), true);
+    assert.equal(await inSpace._authorizeUploadHash(hash, 'elsewhere-key', binding), false,
+        'a requester who is not in this space gets nothing');
+    assert.equal(await inSpace._authorizeUploadHash(hash, 'requester-key', {
+        type: 'personal', ownerPublicKey: hostKey, layerId: 3
+    }), false, 'the binding must name the layer we are actually in');
+
+    const goneHome = build({
+        context: { type: 'personal', owner: seederKey, targetLayer: 0 },
+        colocated: ['requester-key']
+    });
+    assert.equal(await goneHome._authorizeUploadHash(hash, 'requester-key', binding), false,
+        'leaving the room stops re-seeding its content');
+});
+
+test('re-seeding never releases a component asset without its owner capability', async (t) => {
+    const hash = 'b'.repeat(64);
+    const hostKey = 'host-key';
+    const seederKey = 'seeder-key';
+    const binding = { type: 'personal', ownerPublicKey: hostKey, layerId: 0 };
+    const storage = makeStorage();
+    storage.blobs.set(hash, new Uint8Array([4, 5, 6]));
+    const manager = new FileManager(makeGrid({
+        network: new NetworkHub().add('seeder-peer', seederKey),
+        storage,
+        userKey: seederKey,
+        context: { type: 'visiting', owner: hostKey, targetLayer: 0 },
+        colocated: ['requester-key'],
+        componentReferences: [{
+            id: 'component:object:remote:model:asset',
+            referenceId: 'component:object:remote:model:asset',
+            assetReference: true,
+            name: 'remote.glb',
+            hash,
+            size: 3,
+            mimeType: 'model/gltf-binary',
+            owner: 'departed-uploader-key'
+        }],
+        cryptoApi: { async verify() { return true; } }
+    }));
+    t.after(() => manager.destroy());
+
+    assert.equal(await manager._authorizeUploadHash(hash, 'requester-key', binding), false);
 });
