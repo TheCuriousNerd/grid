@@ -1,0 +1,337 @@
+// Touch driving for Grid: a thumb joystick for movement, a drag area for
+// camera look, and the screen edges for altitude.
+//
+// Everything here feeds the existing InputController surface rather than
+// growing a parallel one — the joystick writes moveAxis and the movement
+// booleans, look accumulates into the same mouseDelta a mouse would, and the
+// edges hold the same up/down actions Space and Z hold. The scene therefore
+// needs to know almost nothing about touch: only that a throttle can arrive
+// with the direction.
+//
+// Gestures are classified once, at touchstart, from where the finger landed,
+// and a touch keeps that role until it lifts. Re-classifying mid-drag would
+// turn a joystick push that wanders into the look zone into a camera spin.
+
+// Distance in px from a screen edge that counts as the altitude strip. Narrow
+// enough that the joystick still has the whole lower-left corner to live in.
+const EDGE_STRIP_PX = 32;
+// Full joystick deflection. Roughly a thumb's comfortable reach from where it
+// first lands, not a fixed widget size — the stick is placed under the thumb.
+const STICK_RADIUS_PX = 64;
+// Deflection past which movement counts as a sprint, as a fraction of radius.
+const SPRINT_AT = 0.85;
+// Vertical travel before an edge drag starts changing altitude, so resting a
+// hand on the bezel does not launch the player.
+const LIFT_DEADZONE_PX = 16;
+
+// Which control a touch drives, decided from its starting point.
+export function classifyTouchZone(x, y, width, height, edgeStrip = EDGE_STRIP_PX) {
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
+    if (y < 0 || y > height) return null;
+    // Edges win over the halves below: the left strip overlaps the joystick
+    // half, and a deliberate bezel touch should mean altitude, not movement.
+    if (x <= edgeStrip || x >= width - edgeStrip) return 'lift';
+    return x < width / 2 ? 'move' : 'look';
+}
+
+// Joystick vector from its origin to the current thumb position. Screen y grows
+// downward and forward is up, so y is inverted here rather than at every use.
+export function computeStickAxis(originX, originY, x, y, radius = STICK_RADIUS_PX) {
+    const dx = x - originX;
+    const dy = y - originY;
+    const distance = Math.hypot(dx, dy);
+    if (distance === 0) return { x: 0, y: 0, deflection: 0 };
+    const clamped = Math.min(distance, radius);
+    const scale = clamped / radius / distance;
+    return { x: dx * scale, y: -dy * scale, deflection: clamped / radius };
+}
+
+// Whether touch controls belong on this device. 'auto' asks the browser rather
+// than sniffing the user agent: a coarse primary pointer plus real touch points
+// is the combination that means "fingers", and it correctly excludes a laptop
+// with a touchscreen it is not being driven by.
+export function shouldEnableTouchControls(setting = 'auto', view = globalThis) {
+    if (setting === 'on') return true;
+    if (setting === 'off') return false;
+    const points = Number(view?.navigator?.maxTouchPoints) || 0;
+    if (points <= 0) return false;
+    return view?.matchMedia?.('(pointer: coarse)')?.matches === true;
+}
+
+export class TouchControls {
+    constructor(controller, {
+        documentRef = globalThis.document,
+        view = globalThis,
+        lookSensitivity = 1
+    } = {}) {
+        this.controller = controller;
+        this.document = documentRef;
+        this.view = view;
+        this.lookSensitivity = lookSensitivity;
+        this.enabled = false;
+
+        // touch identifier -> gesture. Tracking by identifier is what lets the
+        // joystick and a look drag coexist; indexing into event.touches would
+        // swap their roles the moment either finger lifts.
+        this.gestures = new Map();
+
+        this.overlay = null;
+        this.stickBase = null;
+        this.stickKnob = null;
+        this.liftBadge = null;
+        this.styleTag = null;
+
+        this._onTouchStart = this._handleTouchStart.bind(this);
+        this._onTouchMove = this._handleTouchMove.bind(this);
+        this._onTouchEnd = this._handleTouchEnd.bind(this);
+    }
+
+    enable() {
+        if (this.enabled || !this.document) return;
+        this.enabled = true;
+        this._injectStyles();
+        this._buildOverlay();
+
+        // Listening on the document rather than the canvas: core.input loads
+        // before core.scene, so there is no canvas yet, and the ownership test
+        // below is about the event target anyway.
+        const options = { passive: false, capture: true };
+        this.document.addEventListener('touchstart', this._onTouchStart, options);
+        this.document.addEventListener('touchmove', this._onTouchMove, options);
+        this.document.addEventListener('touchend', this._onTouchEnd, options);
+        this.document.addEventListener('touchcancel', this._onTouchEnd, options);
+    }
+
+    disable() {
+        if (!this.enabled) return;
+        this.enabled = false;
+        const options = { capture: true };
+        this.document?.removeEventListener('touchstart', this._onTouchStart, options);
+        this.document?.removeEventListener('touchmove', this._onTouchMove, options);
+        this.document?.removeEventListener('touchend', this._onTouchEnd, options);
+        this.document?.removeEventListener('touchcancel', this._onTouchEnd, options);
+        this._releaseAll();
+        this.overlay?.remove();
+        this.styleTag?.remove();
+        this.overlay = null;
+        this.stickBase = null;
+        this.stickKnob = null;
+        this.liftBadge = null;
+        this.styleTag = null;
+    }
+
+    dispose() {
+        this.disable();
+        this.controller = null;
+    }
+
+    // A touch belongs to the world only if it landed on the world. Anything
+    // over a Grid window, menu, or console is that widget's to handle, and
+    // those already work through pointer events.
+    _ownsTarget(target) {
+        return target?.tagName === 'CANVAS';
+    }
+
+    _handleTouchStart(event) {
+        if (!this._ownsTarget(event.target)) return;
+        const width = this.view?.innerWidth || 0;
+        const height = this.view?.innerHeight || 0;
+
+        for (const touch of event.changedTouches) {
+            const kind = classifyTouchZone(touch.clientX, touch.clientY, width, height);
+            if (!kind) continue;
+            // One gesture of each kind at a time. A second finger in the look
+            // zone is a pinch we do not implement; ignoring it is better than
+            // letting it fight the first for the camera.
+            if ([...this.gestures.values()].some((g) => g.kind === kind)) continue;
+
+            this.gestures.set(touch.identifier, {
+                kind,
+                originX: touch.clientX,
+                originY: touch.clientY,
+                lastX: touch.clientX,
+                lastY: touch.clientY
+            });
+
+            if (kind === 'move') this._showStick(touch.clientX, touch.clientY);
+        }
+
+        if (this.gestures.size > 0) event.preventDefault();
+    }
+
+    _handleTouchMove(event) {
+        let claimed = false;
+
+        for (const touch of event.changedTouches) {
+            const gesture = this.gestures.get(touch.identifier);
+            if (!gesture) continue;
+            claimed = true;
+
+            if (gesture.kind === 'move') this._updateStick(gesture, touch);
+            else if (gesture.kind === 'look') this._updateLook(gesture, touch);
+            else this._updateLift(gesture, touch);
+
+            gesture.lastX = touch.clientX;
+            gesture.lastY = touch.clientY;
+        }
+
+        // Only swallow scroll/zoom for touches we are actually driving, so a
+        // drag inside a Grid window still scrolls it.
+        if (claimed) event.preventDefault();
+    }
+
+    _handleTouchEnd(event) {
+        for (const touch of event.changedTouches) {
+            const gesture = this.gestures.get(touch.identifier);
+            if (!gesture) continue;
+            this.gestures.delete(touch.identifier);
+
+            if (gesture.kind === 'move') {
+                this.controller?.setMoveAxis(0, 0);
+                this.controller?.setActionState('sprint', false);
+                this._hideStick();
+            } else if (gesture.kind === 'lift') {
+                this.controller?.setActionState('up', false);
+                this.controller?.setActionState('down', false);
+                this._hideLift();
+            }
+        }
+    }
+
+    _updateStick(gesture, touch) {
+        // Follow the thumb once it passes full deflection. Without this the
+        // stick runs out of travel exactly when the player is trying hardest
+        // to keep moving, and holding a direction becomes a wrist exercise.
+        const dx = touch.clientX - gesture.originX;
+        const dy = touch.clientY - gesture.originY;
+        const distance = Math.hypot(dx, dy);
+        if (distance > STICK_RADIUS_PX) {
+            const pull = (distance - STICK_RADIUS_PX) / distance;
+            gesture.originX += dx * pull;
+            gesture.originY += dy * pull;
+        }
+
+        const axis = computeStickAxis(
+            gesture.originX, gesture.originY, touch.clientX, touch.clientY
+        );
+        this.controller?.setMoveAxis(axis.x, axis.y);
+        this.controller?.setActionState('sprint', axis.deflection >= SPRINT_AT);
+        this._drawStick(gesture, axis);
+    }
+
+    _updateLook(gesture, touch) {
+        this.controller?.addLookDelta(
+            (touch.clientX - gesture.lastX) * this.lookSensitivity,
+            (touch.clientY - gesture.lastY) * this.lookSensitivity
+        );
+    }
+
+    _updateLift(gesture, touch) {
+        const travel = touch.clientY - gesture.originY;
+        const rising = travel <= -LIFT_DEADZONE_PX;
+        const falling = travel >= LIFT_DEADZONE_PX;
+        this.controller?.setActionState('up', rising);
+        this.controller?.setActionState('down', falling);
+        if (rising || falling) this._showLift(touch.clientX, touch.clientY, rising);
+        else this._hideLift();
+    }
+
+    _releaseAll() {
+        this.gestures.clear();
+        this.controller?.setMoveAxis(0, 0);
+        this.controller?.setActionState('sprint', false);
+        this.controller?.setActionState('up', false);
+        this.controller?.setActionState('down', false);
+        this._hideStick();
+        this._hideLift();
+    }
+
+    _injectStyles() {
+        if (!this.document || this.styleTag) return;
+        const style = this.document.createElement('style');
+        style.id = 'grid-touch-controls-styles';
+        // touch-action on the canvas is what stops the browser claiming a drag
+        // as a scroll or a pinch-zoom before preventDefault is ever consulted.
+        style.textContent = `
+            canvas { touch-action: none; }
+            .grid-touch-overlay {
+                position: fixed; inset: 0; pointer-events: none; z-index: 40;
+            }
+            .grid-touch-stick, .grid-touch-knob, .grid-touch-lift {
+                position: absolute; display: none; transform: translate(-50%, -50%);
+                border-radius: 50%; box-sizing: border-box;
+            }
+            .grid-touch-stick {
+                width: ${STICK_RADIUS_PX * 2}px; height: ${STICK_RADIUS_PX * 2}px;
+                border: 2px solid rgba(255,255,255,0.28);
+                background: rgba(0,0,0,0.18);
+            }
+            .grid-touch-knob {
+                width: 52px; height: 52px;
+                border: 2px solid rgba(255,255,255,0.55);
+                background: rgba(255,255,255,0.22);
+            }
+            .grid-touch-lift {
+                width: 44px; height: 44px; border-radius: 22px;
+                border: 2px solid rgba(255,255,255,0.45);
+                background: rgba(0,0,0,0.35); color: rgba(255,255,255,0.9);
+                font: 600 20px/40px system-ui, sans-serif; text-align: center;
+            }
+        `;
+        this.document.head?.appendChild(style);
+        this.styleTag = style;
+    }
+
+    _buildOverlay() {
+        if (!this.document || this.overlay) return;
+        const make = (className) => {
+            const el = this.document.createElement('div');
+            el.className = className;
+            return el;
+        };
+        this.overlay = make('grid-touch-overlay');
+        this.stickBase = make('grid-touch-stick');
+        this.stickKnob = make('grid-touch-knob');
+        this.liftBadge = make('grid-touch-lift');
+        this.overlay.append(this.stickBase, this.stickKnob, this.liftBadge);
+        this.document.body?.appendChild(this.overlay);
+    }
+
+    _showStick(x, y) {
+        if (!this.stickBase) return;
+        for (const el of [this.stickBase, this.stickKnob]) {
+            el.style.display = 'block';
+            el.style.left = `${x}px`;
+            el.style.top = `${y}px`;
+        }
+    }
+
+    _drawStick(gesture, axis) {
+        if (!this.stickBase) return;
+        this.stickBase.style.left = `${gesture.originX}px`;
+        this.stickBase.style.top = `${gesture.originY}px`;
+        this.stickKnob.style.left = `${gesture.originX + axis.x * STICK_RADIUS_PX}px`;
+        this.stickKnob.style.top = `${gesture.originY - axis.y * STICK_RADIUS_PX}px`;
+        this.stickKnob.style.background = axis.deflection >= SPRINT_AT
+            ? 'rgba(120,220,255,0.40)'
+            : 'rgba(255,255,255,0.22)';
+    }
+
+    _hideStick() {
+        if (!this.stickBase) return;
+        this.stickBase.style.display = 'none';
+        this.stickKnob.style.display = 'none';
+    }
+
+    _showLift(x, y, rising) {
+        if (!this.liftBadge) return;
+        this.liftBadge.style.display = 'block';
+        this.liftBadge.style.left = `${x}px`;
+        this.liftBadge.style.top = `${y}px`;
+        this.liftBadge.textContent = rising ? '↑' : '↓';
+    }
+
+    _hideLift() {
+        if (this.liftBadge) this.liftBadge.style.display = 'none';
+    }
+}

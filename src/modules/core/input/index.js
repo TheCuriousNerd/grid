@@ -1,4 +1,5 @@
 import { InputController } from './InputController.js';
+import { TouchControls, shouldEnableTouchControls } from './TouchControls.js';
 
 // Saved layouts used to be a bare { code: action } map. They now also carry the
 // actions the user emptied, which a bare map cannot express — an absent action
@@ -35,9 +36,22 @@ export default {
             this.controller.restoreState(previous);
         }
 
+        // 'auto' | 'on' | 'off'. Stored rather than detected-only so a phone
+        // can be driven with a paired keyboard, and so a desktop can be tested
+        // against the touch layer without a device.
+        this.touchMode = grid.modules.get('core.storage')?.api?.get?.('touchControls', 'auto') || 'auto';
+        this.touch = new TouchControls(this.controller);
+        if (shouldEnableTouchControls(this.touchMode)) {
+            this.touch.enable();
+            console.log('[Input] Touch controls enabled');
+        }
+
         // Bind API methods to maintain correct 'this' context
         this.api.getKeys = this.api.getKeys.bind(this);
         this.api.getMouseDelta = this.api.getMouseDelta.bind(this);
+        this.api.getMoveAxis = this.api.getMoveAxis.bind(this);
+        this.api.setTouchControls = this.api.setTouchControls.bind(this);
+        this.api.getTouchControls = this.api.getTouchControls.bind(this);
         this.api.bind = this.api.bind.bind(this);
         this.api.unbind = this.api.unbind.bind(this);
         this.api.rebindKey = this.api.rebindKey.bind(this);
@@ -58,6 +72,10 @@ export default {
 
     onUnload(grid, { reloading } = {}) {
         const state = reloading ? this.controller?.captureState() : null;
+        // Before the controller goes: dispose() releases any held touch state
+        // through it, so a reload mid-drag cannot leave the player moving.
+        this.touch?.dispose();
+        this.touch = null;
         this.controller?.dispose();
         this.controller = null;
         if (state) return state;
@@ -75,9 +93,15 @@ export default {
         });
     },
 
-    // Keep direct methods for backward compatibility
+    // Keep direct methods for backward compatibility. core.scene reads input
+    // through these, not through `api`, so anything the movement loop consumes
+    // has to exist here as well or it silently reads undefined.
     getKeys() {
         return this.controller.keys;
+    },
+
+    getMoveAxis() {
+        return this.controller.getMoveAxis();
     },
 
     getMouseDelta() {
@@ -92,6 +116,25 @@ export default {
 
         getMouseDelta() {
             return this.controller.getMouseDelta();
+        },
+
+        // Analog movement, zero unless a stick-like device is driving.
+        getMoveAxis() {
+            return this.controller.getMoveAxis();
+        },
+
+        getTouchControls() {
+            return { mode: this.touchMode, active: this.touch?.enabled === true };
+        },
+
+        // 'auto' | 'on' | 'off'.
+        setTouchControls(mode) {
+            const next = ['auto', 'on', 'off'].includes(mode) ? mode : 'auto';
+            this.touchMode = next;
+            this.grid.modules.get('core.storage')?.api?.set?.('touchControls', next);
+            if (shouldEnableTouchControls(next)) this.touch?.enable();
+            else this.touch?.disable();
+            return this.api.getTouchControls();
         },
 
         bind(code, action) {

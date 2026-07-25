@@ -1,6 +1,7 @@
 import { argon2id } from 'hash-wasm';
 
 import { normalizeAvatarDisc } from '../core/avatarDisc.js';
+import { resolveStorageApiBase } from '../core/serverEndpoint.js';
 import { ProfileGate } from './ProfileGate.js';
 
 const INDEX_FILE = 'profiles_index.json';
@@ -120,9 +121,7 @@ function validateVault(raw) {
 
 export class HttpProfileTransport {
     constructor(location = window.location) {
-        const params = new URLSearchParams(location.search || '');
-        const port = params.get('serverPort') || 312;
-        this.apiBase = `http://localhost:${port}/api/storage`;
+        this.apiBase = resolveStorageApiBase(location);
     }
 
     async load(filename) {

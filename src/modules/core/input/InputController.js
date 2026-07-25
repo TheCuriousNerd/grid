@@ -109,6 +109,13 @@ export class InputController {
         this.isRightMouseDown = false;
         this.mouseDelta = { x: 0, y: 0 };
 
+        // Analog movement from a pointing device that has one — today the
+        // touch joystick. x strafes right, y drives forward, and the vector's
+        // length is the throttle, so this is a level rather than a delta and
+        // reading it must not clear it. Keyboard input leaves it at zero and
+        // every consumer keeps the four-way boolean behavior.
+        this.moveAxis = { x: 0, y: 0 };
+
         // Default bindings (Movement)
         this.bind('KeyW', 'forward');
         this.bind('KeyS', 'backward');
@@ -393,11 +400,53 @@ export class InputController {
         return delta;
     }
 
+    // Look input from a device with no mouse. Camera look already flows
+    // through mouseDelta, so touch drags join it there rather than growing a
+    // second path the scene would have to consume separately.
+    addLookDelta(x = 0, y = 0) {
+        if (Number.isFinite(x)) this.mouseDelta.x += x;
+        if (Number.isFinite(y)) this.mouseDelta.y += y;
+    }
+
+    // Drive an analog stick. Also mirrors the vector onto the four directional
+    // booleans: getKeys() is the documented way to read movement, and a module
+    // that reads it should not see a motionless player while the stick is held.
+    setMoveAxis(x = 0, y = 0) {
+        const safeX = Number.isFinite(x) ? x : 0;
+        const safeY = Number.isFinite(y) ? y : 0;
+        const length = Math.hypot(safeX, safeY);
+        // Past full deflection the direction is still meaningful but the
+        // throttle is not, so clamp to the unit disc instead of the unit square
+        // — a diagonal push must not outrun a straight one.
+        const scale = length > 1 ? 1 / length : 1;
+        this.moveAxis.x = safeX * scale;
+        this.moveAxis.y = safeY * scale;
+
+        // A thumb resting on glass is never exactly centered; below the
+        // deadzone the booleans stay clear so the player does not creep.
+        const deadzone = 0.15;
+        this.keys.right = this.moveAxis.x > deadzone;
+        this.keys.left = this.moveAxis.x < -deadzone;
+        this.keys.forward = this.moveAxis.y > deadzone;
+        this.keys.backward = this.moveAxis.y < -deadzone;
+    }
+
+    getMoveAxis() {
+        return { ...this.moveAxis };
+    }
+
+    // Hold or release a movement action from a source that is not a key.
+    setActionState(action, pressed) {
+        if (action in this.keys) this.keys[action] = !!pressed;
+    }
+
     _releaseAllInputState() {
         for (const key of Object.keys(this.keys)) this.keys[key] = false;
         this.isRightMouseDown = false;
         this.mouseDelta.x = 0;
         this.mouseDelta.y = 0;
+        this.moveAxis.x = 0;
+        this.moveAxis.y = 0;
     }
 
     onKeyDown(event) {

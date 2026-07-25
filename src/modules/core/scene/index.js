@@ -3053,17 +3053,37 @@ export default {
         rightVec.crossVectors(direction, this.camera.up).normalize();
 
         // Desired direction from input (normalized so diagonals aren't faster)
+        //
+        // A stick reports a full 360° vector, which four booleans cannot: they
+        // quantize to eight directions, and on a touch joystick that reads as
+        // the player snapping rather than steering. When an axis is present it
+        // replaces the booleans outright — they are derived from it and would
+        // otherwise re-quantize the same input.
+        const moveAxis = input.getMoveAxis?.() || null;
+        const analog = !!moveAxis && (moveAxis.x !== 0 || moveAxis.y !== 0);
+
         const wish = new THREE.Vector3();
-        if (forward) wish.add(direction);
-        if (backward) wish.sub(direction);
-        if (right) wish.add(rightVec);
-        if (left) wish.sub(rightVec);
+        if (analog) {
+            wish.addScaledVector(direction, moveAxis.y);
+            wish.addScaledVector(rightVec, moveAxis.x);
+        } else {
+            if (forward) wish.add(direction);
+            if (backward) wish.sub(direction);
+            if (right) wish.add(rightVec);
+            if (left) wish.sub(rightVec);
+        }
         if (!this.walkMode && up) wish.y += 1;
         const now = globalThis.performance?.now?.() ?? Date.now();
         const verticalWheelOwnsControl = this.cameraMode === 'third'
             && now < this._thirdPersonVerticalWheelUntil;
         if (!this.walkMode && down && !verticalWheelOwnsControl) wish.y -= 1;
-        if (wish.lengthSq() > 0) wish.normalize();
+
+        // Normalizing is what keeps diagonals from outrunning straight lines,
+        // but it also discards how far the stick is pushed. Re-apply that as a
+        // throttle so a small push walks; the keyboard reports no axis and
+        // stays at full speed exactly as before.
+        const throttle = analog ? Math.min(1, Math.hypot(moveAxis.x, moveAxis.y)) : 1;
+        if (wish.lengthSq() > 0) wish.normalize().multiplyScalar(throttle);
 
         const targetSpeed = this.moveSpeed * (sprint ? this.sprintMultiplier : 1);
         wish.multiplyScalar(targetSpeed);
