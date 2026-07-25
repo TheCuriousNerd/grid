@@ -69,6 +69,18 @@ export class MockAgentAdapter extends EventEmitter {
         return { threadId, model, effort: 'medium', mode };
     }
 
+    async resumeThread({
+        threadId,
+        model = 'mock-codex',
+        mode = 'module'
+    } = {}) {
+        if (!threadId) throw new Error('Mock thread id is required');
+        if (!this.threads.has(threadId)) {
+            this.threads.set(threadId, { model, mode, activeTurn: null });
+        }
+        return { threadId, model, effort: 'medium', mode };
+    }
+
     async startTurn({ threadId, prompt } = {}) {
         const thread = this.threads.get(threadId);
         if (!thread) throw new Error('Mock thread not found');
@@ -216,6 +228,16 @@ export class MockAgentAdapter extends EventEmitter {
             if (request.threadId === threadId) this.requests.delete(id);
         }
         return { closed: true };
+    }
+
+    async releaseThread(threadId) {
+        await this.closeThread(threadId);
+        return { released: true };
+    }
+
+    async deleteThread(threadId) {
+        await this.closeThread(threadId);
+        return { deleted: true };
     }
 
     async stop() {
