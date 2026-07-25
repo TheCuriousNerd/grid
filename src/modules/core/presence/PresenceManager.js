@@ -758,7 +758,9 @@ export class PresenceManager {
         const peer = { publicKey, name };
         const result = network.api.buildPeerContextMenu(peer);
 
-        if (source === 'objects-menu') {
+        // Surfaces that point at someone from a distance (Objects menu list,
+        // minimap) offer travel; a world right-click already faces them.
+        if (source === 'objects-menu' || source === 'minimap') {
             result.menuItems.splice(1, 0, {
                 label: 'Go To',
                 icon: '➜',
