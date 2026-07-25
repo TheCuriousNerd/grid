@@ -1026,6 +1026,7 @@ export class ComponentScheduler {
             throttleFrames: positiveInteger(options.throttleFrames, this.budgets.throttleFrames),
             nextEligibleFrame: 0,
             ignoreEstimateOnce: false,
+            reseedProfile: false,
             lastRunScaledTime: -UNLIMITED,
             budgetStrikes: 0,
             lastStrikeFrame: -UNLIMITED,
@@ -1453,7 +1454,19 @@ export class ComponentScheduler {
         profile.maxMs = Math.max(profile.maxMs, elapsed);
         profile.totalMs += elapsed;
         profile.updateCount++;
-        profile.averageMs += (elapsed - profile.averageMs) / Math.min(profile.updateCount, 60);
+        if (task.reseedProfile) {
+            // A probation run is the whole evidence base for whether this
+            // component still misbehaves. Blending it into the average that
+            // got the task disabled leaves the estimate above the limit, and
+            // `ignoreEstimateOnce` only buys one run — so the next frame
+            // rejects it on the stale figure without ever executing it, and
+            // it burns its remaining probations without being re-measured.
+            task.reseedProfile = false;
+            profile.averageMs = elapsed;
+        } else {
+            profile.averageMs += (elapsed - profile.averageMs)
+                / Math.min(profile.updateCount, 60);
+        }
         if (failed) profile.errorCount++;
         const phase = this.phaseProfiles.get(task.phase);
         phase.cpuMs += elapsed;
@@ -1602,8 +1615,11 @@ export class ComponentScheduler {
         task.lastStrikeFrame = -UNLIMITED;
         task.faultStrikes = 0;
         task.nextEligibleFrame = 0;
-        // Its recorded average is what locked it out; let it re-measure.
+        // Its recorded average is what locked it out; let it re-measure, and
+        // let that measurement REPLACE the average rather than be diluted by
+        // it — otherwise one run is not enough to get back under the limit.
         task.ignoreEstimateOnce = true;
+        task.reseedProfile = true;
         task.status = 'ready';
         task.dirty = true;
         task.lastWakeReason = 'probation';

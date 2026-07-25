@@ -624,9 +624,13 @@ test('one faulting object cannot stop every object after it', async () => {
     module.entities = new Map();
 
     const updated = [];
+    let failing = true;
     const make = (id, onUpdate) => ({ id, type: 'core:cube', onUpdate });
     module.entities.set('before', make('before', () => updated.push('before')));
-    module.entities.set('bad', make('bad', () => { throw new Error('boom'); }));
+    module.entities.set('bad', make('bad', () => {
+        if (failing) throw new Error('boom');
+        updated.push('bad');
+    }));
     module.entities.set('after', make('after', () => updated.push('after')));
 
     const errors = [];
@@ -637,13 +641,29 @@ test('one faulting object cannot stop every object after it', async () => {
         // 'after' silently loses its frame — and five such frames make
         // ModuleManager disable core.entities, stopping every spinner in the
         // world while the module's API keeps answering normally.
+        for (let frame = 0; frame < 3; frame++) module.onUpdate(1 / 60);
+        assert.equal(updated.filter((id) => id === 'after').length, 3,
+            'objects after the faulting one keep updating');
+        assert.equal(updated.filter((id) => id === 'before').length, 3,
+            'and so do the ones before it');
+
+        // A throw while a dependency is briefly unavailable mid-reload must
+        // not strand the object for the rest of the session: an entity
+        // outlives its module's reload, so nothing else would clear it.
+        failing = false;
         module.onUpdate(1 / 60);
-        module.onUpdate(1 / 60);
+        assert.ok(updated.includes('bad'), 'a transient fault recovers on the next good frame');
+
+        failing = true;
+        for (let frame = 0; frame < 10; frame++) module.onUpdate(1 / 60);
     } finally {
         console.error = realError;
     }
 
-    assert.deepEqual(updated, ['before', 'after', 'before', 'after'],
-        'objects on both sides of the faulting one keep updating');
-    assert.equal(errors.length, 1, 'and the offender is reported once, not every frame');
+    assert.equal(module.entities.get('bad')._updateFaulted, true,
+        'but an object that never gets through a frame is eventually parked');
+    assert.equal(errors.length, 8,
+        'and the log is bounded rather than one line per frame forever');
+    assert.equal(updated.filter((id) => id === 'after').length, 14,
+        'its neighbours never miss a frame throughout');
 });

@@ -1003,3 +1003,51 @@ test('fixed catch-up steps cannot spend the whole frame before update is offered
         'and takes no strike for the fixed phase having been busy');
     scheduler.destroy();
 });
+
+test('probation re-measures a component instead of judging it on the average that disabled it', () => {
+    // The trap: profile.averageMs blends 1/60th of each run, so after a long
+    // expensive spell one cheap probation run barely moves it. The stale
+    // estimate then rejects the task WITHOUT running it, those rejections
+    // spend the remaining probations, and a component that is now cheap dies
+    // anyway.
+    let now = 0;
+    let cost = 3;
+    const scheduler = new ComponentScheduler({
+        now: () => now,
+        budgets: {
+            instance: { cpuMs: 1, gpu: 100, events: 10, queue: 10 },
+            type: { cpuMs: 100, gpu: 100, events: 10, queue: 10 },
+            space: { cpuMs: 100, gpu: 100, events: 10, queue: 10 },
+            global: { cpuMs: 100, gpu: 100, events: 10, queue: 10 },
+            disableAfter: 2,
+            probationFrames: 2,
+            maxProbations: 4
+        }
+    });
+    let runs = 0;
+    scheduler.registerTask({
+        id: 'lazy', instanceId: 'lazy', type: 'expensive', phase: 'update',
+        continuous: true, run() { runs++; now += cost; }
+    });
+
+    // Settle a high average over many runs, the way a component that is
+    // expensive for a while genuinely would.
+    for (let frame = 0; frame < 200; frame++) {
+        scheduler.runFrame(1 / 60);
+        if (scheduler.getTaskStatus('lazy')[0].disabled) scheduler.setEnabled('lazy', true);
+    }
+    assert.ok(scheduler.getProfilerSnapshot().instances[0].timing.averageMs > 1,
+        'the recorded average is above the instance limit');
+
+    // The expensive phase ends — a lazily built mesh is now cached, say.
+    cost = 0.01;
+    for (let frame = 0; frame < 200; frame++) scheduler.runFrame(1 / 60);
+
+    const instance = scheduler.getProfilerSnapshot().instances[0];
+    assert.notEqual(instance.status, 'disabled',
+        'a component that became cheap is not left permanently disabled');
+    const settled = runs;
+    for (let frame = 0; frame < 30; frame++) scheduler.runFrame(1 / 60);
+    assert.equal(runs - settled, 30, 'and is running every frame again');
+    scheduler.destroy();
+});

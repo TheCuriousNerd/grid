@@ -402,9 +402,12 @@ outcomes are deliberately different:
   `strikeDecayFrames` and still disable a task at `disableAfter`, which is what
   contains a genuine runaway. That disable is probation rather than a verdict:
   the task keeps its subscriptions and is re-admitted after `probationFrames`
-  with an exponential backoff and per-task jitter, up to `maxProbations`, and
-  gets one un-estimated run so a single expensive first frame cannot lock a
-  component out permanently. A task that keeps overrunning converges to off.
+  with an exponential backoff and per-task jitter, up to `maxProbations`. That
+  run is un-estimated and its measurement *replaces* `profile.averageMs`
+  rather than blending into it — a blended run barely moves an average built
+  over many frames, so the stale figure would reject the task again without
+  executing it and burn the remaining probations on evidence it never
+  gathered. A task that keeps overrunning still converges to off.
 
 A disable from a **fault** (a throwing runtime) or an explicit `setEnabled`
 still aborts the task's signal and clears its queue, and only an explicit
