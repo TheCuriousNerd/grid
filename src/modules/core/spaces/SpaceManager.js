@@ -1,4 +1,5 @@
 import { normalizeAnimationSpeed } from '../files/FileTypeSupport.js';
+import { clampWindowPanelPixels } from '../entities/default/WindowEntity.js';
 import {
     getEntityPersistenceTransform,
     normalizeObjectRotationSpeed,
@@ -2588,6 +2589,21 @@ export class SpaceManager {
             ));
         }
 
+        // A placed window's pixel size travels on EVERY commit, not only the one
+        // that changed it. The owner resizes with the native resize handle, which
+        // has no discrete gesture end, so a size commit is debounced and can be
+        // missed — by a peer that was offline, or one whose delta was dropped.
+        // Carrying the current size on every ordinary move/rotate/scale commit
+        // is what lets such a peer reconverge instead of showing the original
+        // size forever.
+        if (entity?.type === 'core:window') {
+            for (const key of ['width', 'height']) {
+                if (Object.prototype.hasOwnProperty.call(entity.data || {}, key)) {
+                    patch[key] = clampWindowPanelPixels(entity.data[key], undefined);
+                }
+            }
+        }
+
         if (entity?.type === 'core:file') {
             patch.modelUpAxis = Object.prototype.hasOwnProperty.call(entity.data || {}, 'modelUpAxis')
                 ? entity.data.modelUpAxis
@@ -2728,6 +2744,29 @@ export class SpaceManager {
             entity.data.wireframe = properties.wireframe;
             entity.applyWireframe?.();
             applied = true;
+        }
+
+        // A placed window's size, so a peer's placeholder plane follows the
+        // owner's resize instead of keeping the size it was placed at. Comes
+        // before the per-type sections below, which return early.
+        if (entity.type === 'core:window') {
+            let resized = false;
+            for (const key of ['width', 'height']) {
+                if (!Object.prototype.hasOwnProperty.call(properties, key)) continue;
+                // Clamped, not trusted: this is peer-supplied and becomes a
+                // THREE geometry plus a canvas allocation.
+                const value = clampWindowPanelPixels(properties[key], null);
+                if (value === null || entity.data[key] === value) continue;
+                entity.data[key] = value;
+                resized = true;
+            }
+            if (resized) {
+                // Absent on a persisted-snapshot object, which is a plain
+                // {id, type, data} — the same reason applyWireframe and friends
+                // are optional-called above.
+                entity.applyPanelSize?.();
+                applied = true;
+            }
         }
 
         if (entity.type === 'core:directory') {

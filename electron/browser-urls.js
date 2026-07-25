@@ -15,10 +15,19 @@
 // isLoopbackHostname is a *name* filter against an *address* reachability
 // problem. It cannot see through `*.nip.io`, `localtest.me`, or classic DNS
 // rebinding, because those resolve to a loopback address at connect time
-// while carrying an ordinary public hostname. The backend's own guards
-// (loopback-`Host` requirement on /api/storage, origin-checked WebSocket
-// upgrade in server/server.js) are the primary defense; this is defence in
-// depth for the cases a name can actually catch.
+// while carrying an ordinary public hostname.
+//
+// Three things cover that gap, and none of them subsumes another:
+//   * the backend's own guards — the loopback-`Host` requirement on
+//     /api/storage and the static bundle, and the origin-checked WebSocket
+//     upgrade in server/server.js. These are the PRIMARY defense for Grid's own
+//     API, and the only one that survives true rebinding (a record that flips
+//     to loopback after any pre-connect check).
+//   * a per-session PAC on the panel partitions (browser-session.js) that asks
+//     DNS instead of matching strings, which is what catches a rebinding NAME.
+//   * this filter, which is what catches LITERAL loopback — Chromium's implicit
+//     proxy bypass sends those DIRECT without ever consulting a PAC, so the PAC
+//     cannot replace this and this cannot replace the PAC.
 
 const MAX_URL_LENGTH = 2048;
 

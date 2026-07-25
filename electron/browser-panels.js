@@ -22,8 +22,10 @@
 
 import { ipcMain } from 'electron';
 
+import { copyGuestText, showGuestContextMenu } from './browser-menu.js';
 import { isMaterialPopupDisposition, takePopupToken } from './browser-popup-policy.js';
 import {
+    classifyPanelKey,
     createSurfaceRegistry,
     guestWebPreferences,
     parseSurfaceToken,
@@ -48,8 +50,157 @@ const partitionFor = (record) => (
     record?.persist ? PERSISTENT_PANEL_PARTITION : PANEL_PARTITION
 );
 
+// ERR_PROXY_CONNECTION_FAILED and ERR_MANDATORY_PROXY_CONFIGURATION_FAILED. The
+// panel partitions route anything resolving to loopback at a proxy that does not
+// exist, so these mean "refused", not "broken".
+const PROXY_REFUSAL_CODES = new Set([-130, -131]);
+
+// Chromium's own zoom range, as levels of 1.2^level: 25% at the bottom and 500%
+// at the top, matching the presets its UI offers, and derived so the ends land
+// exactly on those percentages. The previous [-3, 4] was roughly 58%-207% and a
+// comment described it as Chromium's range, which it is not. The renderer's copy
+// of these bounds lives in src/modules/core/browser/index.js; this one is
+// authoritative, because a level can also arrive from ctrl+wheel.
+const ZOOM_BASE = 1.2;
+const MIN_ZOOM_LEVEL = Math.log(0.25) / Math.log(ZOOM_BASE);
+const MAX_ZOOM_LEVEL = Math.log(5) / Math.log(ZOOM_BASE);
+const ZOOM_STEP = 0.5;
+
+const clampZoomLevel = (level) => Math.min(MAX_ZOOM_LEVEL, Math.max(MIN_ZOOM_LEVEL, level));
+
 let registry = null;
 let deps = null;
+// Grid windows whose `fullscreenable` flag this module has cleared, and the
+// surfaces currently in HTML fullscreen on each. See containWindowFullscreen.
+const containedWindows = new Set(); // owner BrowserWindow
+const fullscreenGuests = new Map(); // owner BrowserWindow -> Set<record>
+
+// A page's fullscreen must fill the BROWSER SURFACE, never the display.
+//
+// Measured on Electron 43, every state:
+//   * Deny the `fullscreen` permission (what a panel did before): the page's
+//     requestFullscreen() promise never settles at all — it neither resolves
+//     nor rejects — so a video's fullscreen button is simply dead, forever,
+//     with no error the page could react to.
+//   * Allow it and do nothing else: Chromium promotes the guest's surface AND
+//     Electron fullscreens the embedder BrowserWindow, so the page covers the
+//     entire display. That is the case the old refusal existed to prevent.
+//   * Allow it with the embedder window's `fullscreenable` flag already clear:
+//     the guest is promoted to the window's CONTENT size, `enter-full-screen`
+//     never fires on the window, its bounds are preserved exactly, and the page
+//     can leave again — exitFullscreen() resolves and the guest returns to its
+//     panel box.
+//
+// The flag must be STABLE across a whole enter/exit cycle. Clearing it when a
+// guest enters and restoring it when it leaves — the obvious shape — is a trap:
+// measured, the guest enters fine but can never leave. exitFullscreen()'s
+// promise never settles, `document.fullscreenElement` stays set, and the main
+// process sees leave events the page never acts on, so the page is stuck
+// covering the window. So the flag is cleared once, when a window first gets a
+// panel, and restored only when that window has no panels left and none of them
+// is mid-fullscreen.
+//
+// The cost is explicit: while a Grid window hosts a browser panel, that window
+// cannot enter OS fullscreen. `maximize()` is a separate capability and still
+// works, which is what the window chrome's maximize control uses.
+function containWindowFullscreen(owner) {
+    if (!owner || owner.isDestroyed?.() || containedWindows.has(owner)) return;
+    try {
+        // If Grid is ALREADY OS-fullscreen, the flag cannot be cleared now:
+        // changing it mid-state is the unstable case above. "Fill the Grid
+        // window" also already means "fill the display" while it is, so nothing
+        // is lost yet — but the moment the user leaves OS fullscreen the window
+        // would be left uncontained, and the next requestFullscreen() would
+        // escalate. So arm a one-shot for that transition instead of returning.
+        if (owner.isFullScreen()) {
+            armFullscreenContainmentOnLeave(owner);
+            return;
+        }
+        owner.setFullScreenable(false);
+        containedWindows.add(owner);
+    } catch { /* window mid-teardown */ }
+}
+
+// Grid windows waiting to leave OS fullscreen before they can be contained. The
+// listener is registered once per window and removed when it fires or when the
+// window's surfaces are all gone.
+const pendingContainment = new Map(); // owner BrowserWindow -> listener
+
+function armFullscreenContainmentOnLeave(owner) {
+    if (pendingContainment.has(owner)) return;
+    const onLeave = () => {
+        disarmFullscreenContainment(owner);
+        // Only if the window still has a panel to contain — the user may have
+        // closed it while Grid was fullscreen.
+        if (registry && registry.countForOwner(owner) > 0) containWindowFullscreen(owner);
+    };
+    pendingContainment.set(owner, onLeave);
+    owner.on('leave-full-screen', onLeave);
+}
+
+function disarmFullscreenContainment(owner) {
+    const onLeave = pendingContainment.get(owner);
+    if (!onLeave) return;
+    pendingContainment.delete(owner);
+    if (!owner.isDestroyed?.()) {
+        try { owner.removeListener('leave-full-screen', onLeave); } catch { /* gone */ }
+    }
+}
+
+function releaseWindowFullscreenContainment(owner) {
+    if (!owner) return;
+    // Never restore while a guest is still fullscreen — that is exactly the
+    // mid-cycle change that strands the page.
+    if (fullscreenGuests.get(owner)?.size) return;
+    if (registry && registry.countForOwner(owner) > 0) return;
+    // A window with no panels left has nothing to contain, so stop waiting for a
+    // fullscreen exit it no longer needs.
+    disarmFullscreenContainment(owner);
+    if (!containedWindows.has(owner)) return;
+    containedWindows.delete(owner);
+    if (owner.isDestroyed?.()) return;
+    try { owner.setFullScreenable(true); } catch { /* mid-teardown */ }
+}
+
+function enterGuestFullscreen(record) {
+    const owner = record.ownerKey;
+    if (!owner || owner.isDestroyed?.()) return;
+    let guests = fullscreenGuests.get(owner);
+    if (!guests) {
+        guests = new Set();
+        fullscreenGuests.set(owner, guests);
+    }
+    guests.add(record);
+    record.fullscreen = true;
+    pushState(record);
+}
+
+function leaveGuestFullscreen(record, { push = true } = {}) {
+    record.fullscreen = false;
+    const owner = record.ownerKey;
+    const guests = owner ? fullscreenGuests.get(owner) : null;
+    if (guests) {
+        guests.delete(record);
+        if (guests.size === 0) fullscreenGuests.delete(owner);
+    }
+    if (push) pushState(record);
+    if (owner) releaseWindowFullscreenContainment(owner);
+}
+
+// Ask the page to drop out of fullscreen. Used whenever Grid — not the page —
+// decides the fullscreen must end: the panel was hidden, placed, retracted, or
+// released. A guest left fullscreen while its panel is off-screen would keep a
+// promoted, window-sized surface alive with nothing on screen to dismiss it.
+function exitGuestFullscreen(record) {
+    const guest = record.guest;
+    if (!record.fullscreen || !guest || guest.isDestroyed()) return false;
+    try {
+        guest.executeJavaScript('document.exitFullscreen?.()').catch(() => { /* gone */ });
+        return true;
+    } catch {
+        return false;
+    }
+}
 // Per-embedder FIFO of tokens resolved in will-attach-webview, drained in
 // did-attach-webview. Electron processes one embedder's attach IPCs in order,
 // so a queue keyed by embedder cannot mis-pair two panels attaching in the
@@ -68,7 +219,13 @@ function pushState(record, extra = {}) {
     try {
         if (url) {
             const parsed = new URL(url);
-            url = `${parsed.origin}${parsed.pathname}`;
+            // Only http(s) has a meaningful origin+pathname. `about:blank` — which
+            // this file loads on the refusal path — has a null origin, so the
+            // join produced the literal string "nullblank" and the panel wrote
+            // that into its address bar.
+            url = parsed.protocol === 'http:' || parsed.protocol === 'https:'
+                ? `${parsed.origin}${parsed.pathname}`
+                : '';
         }
     } catch { url = ''; }
     owner.webContents.send('grid:browser-surface-state', {
@@ -85,6 +242,12 @@ function pushState(record, extra = {}) {
             attached: !!live,
             // Reported so a hidden panel can be seen to have gone quiet.
             muted: live ? guest.isAudioMuted() : false,
+            // While true the page covers the window, including this panel's own
+            // chrome, so the chrome can say how to get out of it.
+            fullscreen: live ? record.fullscreen === true : false,
+            // So the panel can show the current percentage and so the renderer
+            // can tell an applied per-host zoom from one the user just set.
+            zoom: live ? guest.getZoomLevel() : 0,
             findMatches: record.findMatches || 0,
             findActive: record.findActive || 0,
             // Surfaced rather than swallowed, so a page whose popups were
@@ -111,6 +274,53 @@ function refuseNavigation(record, details) {
     record.lastError = 'That address cannot be opened in a browser panel';
     details.preventDefault();
     pushState(record);
+}
+
+// Hand a URL from a guest to a real desktop browser window. The single path for
+// it, shared by window.open/target=_blank and the context menu's "open link"
+// items, so the rate limit and the URL policy cannot be routed around by
+// whichever one someone adds next. A human cannot outrun the token bucket, so
+// applying it to the menu costs nothing and keeps one thing to reason about.
+function openGuestLink(record, rawUrl) {
+    const refuse = () => {
+        record.blockedPopups = (record.blockedPopups || 0) + 1;
+        pushState(record);
+        return false;
+    };
+    const target = sanitizeGuestUrl(rawUrl);
+    if (!target) return refuse();
+    if (typeof deps.openExternalBrowser !== 'function') return refuse();
+    if (!takePopupToken(record)) return refuse();
+    try {
+        if (record.ownerKey.isDestroyed()) return refuse();
+        deps.openExternalBrowser(target, record.ownerKey);
+    } catch {
+        return refuse(); // URL rejected or window cap reached
+    }
+    return true;
+}
+
+// Walk Grid's own history, which is what a panel's back/forward means. The
+// guest's history cannot be used: a re-parent destroys the guest and its
+// replacement starts empty.
+function stepGuestHistory(record, delta) {
+    const next = record.historyIndex + delta;
+    if (next < 0 || next > record.history.length - 1) return false;
+    return replayHistory(record, next);
+}
+
+// Hand the page to a desktop browser window and give up the surface. Shared by
+// the panel's `pop-out` command and the context menu item, so the registry
+// release, the guest close and the window open stay in one place.
+function popOutGuest(record) {
+    const url = sanitizeBrowserUrl(record.currentUrl || '');
+    const owner = record.ownerKey;
+    leaveGuestFullscreen(record, { push: false });
+    registry.release(record.surfaceId);
+    releaseWindowFullscreenContainment(owner);
+    if (record.guest && !record.guest.isDestroyed()) record.guest.close();
+    if (!url || owner.isDestroyed()) return { poppedOut: true };
+    return { poppedOut: true, ...openExternalBrowserRef(url, owner) };
 }
 
 function wireGuest(record, guest) {
@@ -152,39 +362,31 @@ function wireGuest(record, guest) {
     guest.on('did-fail-load', (_event, code, description, failedUrl, isMainFrame) => {
         // -3 is Chromium's benign ERR_ABORTED.
         if (!isMainFrame || code === -3) return;
-        record.lastError = `Could not load ${failedUrl} (${description || code})`;
+        // A hostname that RESOLVES to loopback is refused by the partition's PAC
+        // (see browser-session.js), which surfaces as a proxy failure. Reporting
+        // that verbatim would tell the user Grid is misconfigured; it is not, so
+        // say the same thing the name filter says.
+        record.lastError = PROXY_REFUSAL_CODES.has(code)
+            ? 'That address cannot be opened in a browser panel'
+            : `Could not load ${failedUrl} (${description || code})`;
         pushState(record);
     });
 
-    // A page must never go fullscreen over a window that also hosts Grid's own
-    // chrome. The permission allowlist denies the request first; this is the
-    // backstop for anything that slips past it.
-    guest.on('enter-html-full-screen', () => {
-        try { guest.executeJavaScript('document.exitFullscreen?.()').catch(() => {}); } catch { /* gone */ }
-    });
+    // Fullscreen is allowed but contained to the embedder window; see
+    // enterGuestFullscreen for the measurements behind that.
+    guest.on('enter-html-full-screen', () => enterGuestFullscreen(record));
+    guest.on('leave-html-full-screen', () => leaveGuestFullscreen(record));
 
     // Popups become pop-out browser windows, never new panels. A panel is
     // placeable, so letting window.open() mint one would let a page spawn
     // geometry in the user's world.
     guest.setWindowOpenHandler(({ url, disposition }) => {
-        const refuse = () => {
+        if (!isMaterialPopupDisposition(disposition)) {
             record.blockedPopups = (record.blockedPopups || 0) + 1;
             pushState(record);
             return { action: 'deny' };
-        };
-        const target = sanitizeGuestUrl(url);
-        if (!target) return refuse();
-        if (!isMaterialPopupDisposition(disposition)) return refuse();
-        if (typeof deps.openExternalBrowser !== 'function') return refuse();
-        // Same brake as the pop-out: a concurrent cap alone cannot stop a
-        // window.open() loop from refilling slots as fast as they are freed.
-        if (!takePopupToken(record)) return refuse();
-        try {
-            if (record.ownerKey.isDestroyed()) return refuse();
-            deps.openExternalBrowser(target, record.ownerKey);
-        } catch {
-            return refuse(); // URL rejected or window cap reached
         }
+        openGuestLink(record, url);
         return { action: 'deny' };
     });
 
@@ -196,13 +398,107 @@ function wireGuest(record, guest) {
     // Deliberately not preventDefault: the page still gets its Escape and can
     // close its own menu or dialog. Focus returns to Grid either way, which
     // means one Escape both dismisses in-page UI and gives the keyboard back.
-    guest.on('before-input-event', (_event, input) => {
-        if (input.type !== 'keyDown' || input.key !== 'Escape') return;
+    guest.on('before-input-event', (event, input) => {
+        const decision = classifyPanelKey(input);
+        if (!decision) return;
+        if (decision === 'release' && record.fullscreen === true) {
+            // While the page is fullscreen, Escape means "leave fullscreen", and
+            // Grid has to do that itself: measured on Electron 43, Chromium does
+            // NOT exit a <webview> guest's fullscreen on Escape the way it does
+            // for an ordinary tab. Handing focus back to Grid instead would blur
+            // the guest and leave a window-sized page on screen with its own
+            // chrome covered and no way out at all.
+            exitGuestFullscreen(record);
+            return;
+        }
         const owner = record.ownerKey;
         if (!owner || owner.isDestroyed?.() || owner.webContents?.isDestroyed?.()) return;
+        // A Grid chord is Grid's, so the page must not also act on it. Escape is
+        // deliberately NOT prevented: the page still gets to close its own menu
+        // or dialog, and focus returns to Grid either way — so one Escape both
+        // dismisses in-page UI and gives the keyboard back.
+        if (decision === 'forward') event.preventDefault();
         owner.webContents.send('grid:browser-surface-release-focus', {
-            surfaceId: record.surfaceId
+            surfaceId: record.surfaceId,
+            // The allowlist lives here, in the main process, on purpose. If the
+            // renderer could name the keys to relay, a module could ask main to
+            // stream keystrokes out of a page the user is typing a password
+            // into. Escape already leaks one bit; this set is the whole budget.
+            replay: decision === 'forward'
+                ? {
+                    code: input.code,
+                    key: input.key,
+                    control: !!input.control,
+                    meta: !!input.meta
+                }
+                : null
         });
+    });
+
+    // Electron provides no default context menu for a webContents, so before
+    // this a right-click inside a panel did nothing at all.
+    guest.on('context-menu', (_event, params) => {
+        const owner = record.ownerKey;
+        if (!owner || owner.isDestroyed?.()) return;
+        if (record.guest !== guest || guest.isDestroyed()) return;
+        // The menu is asynchronous and a place/retract destroys and recreates the
+        // guest within milliseconds, so every action re-checks that the surface
+        // it was raised for is still the live one.
+        const alive = () => !!registry.get(record.surfaceId)
+            && record.guest === guest && !guest.isDestroyed();
+        const withState = (run) => () => {
+            if (!alive()) return;
+            run();
+            pushState(record);
+        };
+        showGuestContextMenu({
+            params,
+            window: owner,
+            surface: {
+                kind: 'panel',
+                // Grid's own history, not the guest's — see stepGuestHistory.
+                canGoBack: record.historyIndex > 0,
+                canGoForward: record.historyIndex < record.history.length - 1,
+                canPopOut: true,
+                allowDownloads: true
+            },
+            actions: {
+                back: withState(() => stepGuestHistory(record, -1)),
+                forward: withState(() => stepGuestHistory(record, 1)),
+                reload: withState(() => { record.lastError = null; guest.reload(); }),
+                undo: withState(() => guest.undo()),
+                redo: withState(() => guest.redo()),
+                cut: withState(() => guest.cut()),
+                copy: withState(() => guest.copy()),
+                paste: withState(() => guest.paste()),
+                'select-all': withState(() => guest.selectAll()),
+                'open-link': (item) => { if (alive()) openGuestLink(record, item.url); },
+                'open-image': (item) => { if (alive()) openGuestLink(record, item.url); },
+                // item.url is already the sanitizeGuestUrl output. Never the raw
+                // params value: Grid's world paste turns clipboard text into a
+                // persisted, replicated file entity.
+                'copy-link': (item) => copyGuestText(item.url),
+                'copy-image-address': (item) => copyGuestText(item.url),
+                // Lands on the existing download policy, which only sets the save
+                // dialog's default location — nothing is written without the user
+                // choosing a destination.
+                'save-image': (item) => { if (alive()) guest.downloadURL(item.url); },
+                'pop-out': () => {
+                    if (!alive()) return;
+                    try { popOutGuest(record); } catch { /* window cap or dead owner */ }
+                }
+            }
+        });
+    });
+
+    // Ctrl/Cmd+wheel over a guest. Electron reports the intent and applies
+    // nothing, and Chromium's visual (pinch) zoom is off by default, so without
+    // this the gesture does nothing at all in a panel.
+    guest.on('zoom-changed', (_event, direction) => {
+        if (guest.isDestroyed()) return;
+        const step = direction === 'in' ? ZOOM_STEP : -ZOOM_STEP;
+        guest.setZoomLevel(clampZoomLevel(guest.getZoomLevel() + step));
+        pushState(record);
     });
 
     guest.on('found-in-page', (_event, result) => {
@@ -220,6 +516,12 @@ function wireGuest(record, guest) {
         // A re-parent detaches and re-attaches within milliseconds, so this is
         // not necessarily a close. Start the grace window and let the sweep
         // decide.
+        //
+        // A destroyed guest never fires leave-html-full-screen, so release the
+        // window's fullscreenable flag here or placing a fullscreen panel would
+        // leave Grid's own window unable to go fullscreen for the rest of the
+        // session.
+        leaveGuestFullscreen(record, { push: false });
         if (record.guest === guest) registry.markDetached(record);
         pushState(record);
     });
@@ -237,8 +539,19 @@ export function setupBrowserPanels({
 
     for (const partition of [PANEL_PARTITION, PERSISTENT_PANEL_PARTITION]) {
         hardenBrowsedSession(partition, {
-            allowFullscreen: false,
+            // Granted, because refusing it does not degrade gracefully: the
+            // page's requestFullscreen() promise never settles, so a video's
+            // fullscreen button is dead rather than declined. The escalation
+            // this used to prevent is stopped in enterGuestFullscreen instead,
+            // which contains the page to the embedder window's content area.
+            allowFullscreen: true,
             blockLoopback: true,
+            // The name filter catches literal loopback, which a PAC never sees
+            // (Chromium bypasses proxies for it); the PAC catches hostnames that
+            // RESOLVE to loopback, which no name filter can see. Disjoint, so
+            // both. Panel partitions only — the pop-out is allowed local
+            // addresses by design.
+            blackholeResolvedLoopback: true,
             onDownload,
             restrictSchemes: true
         });
@@ -271,7 +584,8 @@ export function setupBrowserPanels({
             delete webPreferences.preload;
             scrubAttachParams(params);
             // The attribute is identity only; the line above is what decides
-            // the actual session. Verified in Electron 28 that the rewrite wins.
+            // the actual session. Verified on Electron 28 and re-verified on
+            // Electron 43 that the rewrite wins.
             params.partition = partition;
 
             const queue = pendingAttach.get(contents.id) || [];
@@ -332,6 +646,9 @@ export function registerBrowserPanelIpc({ authorizedGridWindow, gridWindowGenera
         const record = registry.mint(owner, gridWindowGeneration(owner), url);
         if (!record) throw new Error('Too many browser panels are open');
         record.persist = payload.persist === true;
+        // Done at mint, before any guest exists, so the flag is already stable
+        // by the time a page can ask for fullscreen.
+        containWindowFullscreen(owner);
         return {
             surfaceId: record.surfaceId,
             partition: surfacePartitionAttribute(record.token),
@@ -354,18 +671,11 @@ export function registerBrowserPanelIpc({ authorizedGridWindow, gridWindowGenera
         // to the panel's weaker posture. The user may have to sign in again,
         // and that is the correct trade.
         if (payload.action === 'pop-out') {
-            const url = sanitizeBrowserUrl(record.currentUrl || '');
-            const owner = record.ownerKey;
-            registry.release(record.surfaceId);
-            if (record.guest && !record.guest.isDestroyed()) record.guest.close();
-            if (url && !owner.isDestroyed()) {
-                try {
-                    return { poppedOut: true, ...openExternalBrowserRef(url, owner) };
-                } catch (error) {
-                    throw new Error(error?.message || 'Could not open a browser window');
-                }
+            try {
+                return popOutGuest(record);
+            } catch (error) {
+                throw new Error(error?.message || 'Could not open a browser window');
             }
-            return { poppedOut: true };
         }
         const guest = record.guest;
         if (!guest || guest.isDestroyed()) return { attached: false };
@@ -381,17 +691,17 @@ export function registerBrowserPanelIpc({ authorizedGridWindow, gridWindowGenera
                 guest.loadURL(url).catch(() => { /* did-fail-load reports it */ });
                 break;
             }
-            case 'back':
-                if (record.historyIndex > 0) replayHistory(record, record.historyIndex - 1);
-                break;
-            case 'forward':
-                if (record.historyIndex < record.history.length - 1) {
-                    replayHistory(record, record.historyIndex + 1);
-                }
-                break;
+            case 'back': stepGuestHistory(record, -1); break;
+            case 'forward': stepGuestHistory(record, 1); break;
             case 'reload': record.lastError = null; guest.reload(); break;
             case 'stop': guest.stop(); break;
-            case 'set-visible': guest.setAudioMuted(payload.visible === false); break;
+            case 'set-visible':
+                guest.setAudioMuted(payload.visible === false);
+                // A panel that stops being drawn must not stay fullscreen: the
+                // promoted surface is window-sized and its own chrome is hidden,
+                // so there would be nothing on screen to dismiss it with.
+                if (payload.visible === false) exitGuestFullscreen(record);
+                break;
             case 'find': {
                 const query = typeof payload.query === 'string' ? payload.query.slice(0, 200) : '';
                 if (!query) { guest.stopFindInPage('clearSelection'); break; }
@@ -400,10 +710,8 @@ export function registerBrowserPanelIpc({ authorizedGridWindow, gridWindowGenera
             }
             case 'stop-find': guest.stopFindInPage('clearSelection'); break;
             case 'set-zoom': {
-                // Chromium's own range; anything wider makes a placed panel
-                // unreadable or unusable rather than merely zoomed.
                 const level = Number(payload.level);
-                if (Number.isFinite(level)) guest.setZoomLevel(Math.max(-3, Math.min(4, level)));
+                if (Number.isFinite(level)) guest.setZoomLevel(clampZoomLevel(level));
                 break;
             }
             default: break;
@@ -414,7 +722,9 @@ export function registerBrowserPanelIpc({ authorizedGridWindow, gridWindowGenera
 
     ipcMain.handle('grid:browser-surface-destroy', (event, payload = {}) => {
         const record = resolve(event, payload.surfaceId);
+        leaveGuestFullscreen(record, { push: false });
         registry.release(record.surfaceId);
+        releaseWindowFullscreenContainment(record.ownerKey);
         const guest = record.guest;
         if (guest && !guest.isDestroyed()) guest.close();
         return { destroyed: true };
@@ -431,13 +741,25 @@ export function registerBrowserPanelIpc({ authorizedGridWindow, gridWindowGenera
 export function releaseBrowserPanelsForWindow(win) {
     if (!registry) return;
     for (const record of registry.releaseOwner(win)) {
+        leaveGuestFullscreen(record, { push: false });
         if (record.guest && !record.guest.isDestroyed()) record.guest.close();
     }
+    // The window is going away; drop its bookkeeping rather than leaving it as
+    // a Map/Set key. No flag to restore — the window is closing — but the
+    // fullscreen listener must come off before the window is destroyed.
+    disarmFullscreenContainment(win);
+    fullscreenGuests.delete(win);
+    containedWindows.delete(win);
 }
 
 export function releaseBrowserPanelGeneration(win, generation) {
     if (!registry) return;
     for (const record of registry.releaseGeneration(win, generation)) {
+        leaveGuestFullscreen(record, { push: false });
         if (record.guest && !record.guest.isDestroyed()) record.guest.close();
     }
+    // A reloading renderer keeps its window, so the flag must come back if it
+    // has no panels left — otherwise reloading Grid once would cost the window
+    // its OS fullscreen for the rest of the session.
+    releaseWindowFullscreenContainment(win);
 }
