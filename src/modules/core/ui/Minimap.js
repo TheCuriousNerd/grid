@@ -1,12 +1,16 @@
 import * as THREE from 'three';
 
+import { getEntityLabel } from './ObjectsMenu.js';
+
 export const MINIMAP_WIDGET_KIND = 'core.ui:minimap';
 export const MINIMAP_WIDGET_ID = 'core.ui:minimap';
 export const MINIMAP_RANGE = 30;
+export const MINIMAP_HIT_RADIUS = 9;
 
 const DEFAULT_CANVAS_SIZE = 216;
 const GRID_STEP = 10;
 const UPDATE_INTERVAL = 1 / 12;
+const TOOLTIP_OFFSET = 14;
 
 const MARKER_COLORS = Object.freeze({
     object: '#a78bfa',
@@ -62,6 +66,50 @@ export function getMinimapMarkerKind(entity) {
     return 'object';
 }
 
+export function formatMinimapDistance(distance) {
+    const value = Number(distance);
+    if (!Number.isFinite(value) || value < 0) return '';
+    const rounded = value < 10 ? Math.round(value * 10) / 10 : Math.round(value);
+    return `${rounded} unit${rounded === 1 ? '' : 's'} away`;
+}
+
+/**
+ * Describe a marker the way the Objects menu names the same entity, so the
+ * two surfaces never disagree about what an object is called.
+ */
+export function describeMinimapMarker(entity, distance) {
+    const label = getEntityLabel(entity);
+    const typeName = String(entity?.type || 'entity').split(':').pop() || 'entity';
+    // The legend calls avatars people; the tooltip should not call them avatars.
+    const typeLabel = entity?.type === 'core:avatar'
+        ? 'Person'
+        : typeName.charAt(0).toUpperCase() + typeName.slice(1);
+    const distanceText = formatMinimapDistance(distance);
+    // An unnamed object already reads as its type, so don't repeat it.
+    const meta = typeLabel && typeLabel !== label
+        ? [typeLabel, distanceText].filter(Boolean).join(' · ')
+        : distanceText;
+    return { label, meta };
+}
+
+/**
+ * Find the marker under a canvas-space point. Later markers win ties because
+ * they are painted last, which matches what the pointer appears to be over.
+ */
+export function findMinimapMarkerAt(markers, x, y, radius = MINIMAP_HIT_RADIUS) {
+    if (!Array.isArray(markers) || !Number.isFinite(x) || !Number.isFinite(y)) return null;
+    let best = null;
+    let bestDistance = Infinity;
+    for (const marker of markers) {
+        if (!Number.isFinite(marker?.x) || !Number.isFinite(marker?.y)) continue;
+        const distance = Math.hypot(marker.x - x, marker.y - y);
+        if (distance > radius || distance > bestDistance) continue;
+        best = marker;
+        bestDistance = distance;
+    }
+    return best;
+}
+
 /**
  * Keep only entities that belong to the visible world. Persistent entities
  * follow the active layer set; transient folder children and remote avatars
@@ -85,10 +133,15 @@ export class Minimap {
         this.widgetManager = widgetManager;
         this.canvas = null;
         this.context = null;
+        this.tooltip = null;
+        this._tooltipParts = null;
         this._unregisterKind = null;
         this._elapsed = UPDATE_INTERVAL;
         this._destroyed = false;
         this._forward = new THREE.Vector3(0, 0, -1);
+        this._markers = [];
+        this._pointer = null;
+        this._hoveredId = null;
     }
 
     init() {
@@ -115,13 +168,20 @@ export class Minimap {
         });
 
         this.grid.modules.on('widget:visibility-changed', ({ id, visible }) => {
-            if (id !== MINIMAP_WIDGET_ID || !visible) return;
+            if (id !== MINIMAP_WIDGET_ID) return;
+            if (!visible) {
+                this._clearHover();
+                return;
+            }
             this._elapsed = UPDATE_INTERVAL;
             this.update(0);
         });
 
         this._visibilityHandler = () => {
-            if (document.visibilityState === 'hidden') return;
+            if (document.visibilityState === 'hidden') {
+                this._clearHover();
+                return;
+            }
             this._elapsed = UPDATE_INTERVAL;
             this.update(0);
         };
@@ -134,15 +194,24 @@ export class Minimap {
         this._visibilityHandler = null;
         this._unregisterKind?.();
         this._unregisterKind = null;
+        this._clearHover();
+        this.tooltip?.remove();
+        this.tooltip = null;
+        this._tooltipParts = null;
         this.canvas = null;
         this.context = null;
+        this._markers = [];
         document.getElementById('grid-minimap-styles')?.remove();
     }
 
     update(deltaTime = 0) {
         if (this._destroyed || document.visibilityState === 'hidden') return;
         const widget = this.widgetManager?.get?.(MINIMAP_WIDGET_ID);
-        if (!widget?.visible || widget.collapsed || !this.canvas || !this.context) return;
+        if (!widget?.visible || widget.collapsed || !this.canvas || !this.context) {
+            // A widget that disappears mid-hover never fires mouseleave.
+            if (this._pointer || this._hoveredId) this._clearHover();
+            return;
+        }
 
         this._elapsed += Math.max(0, Number(deltaTime) || 0);
         if (this._elapsed < UPDATE_INTERVAL) return;
@@ -161,8 +230,12 @@ export class Minimap {
         canvas.setAttribute('role', 'img');
         canvas.setAttribute(
             'aria-label',
-            'North-up minimap centered on you. Purple markers are objects, gold markers are files, and cyan markers are people.'
+            'North-up minimap centered on you. Purple markers are objects, gold markers are files, and cyan markers are people. '
+            + 'Point at a marker for its name, or right-click it for that object’s actions.'
         );
+        canvas.addEventListener?.('mousemove', (event) => this._onPointerMove(event));
+        canvas.addEventListener?.('mouseleave', () => this._clearHover());
+        canvas.addEventListener?.('contextmenu', (event) => this._onContextMenu(event));
         content.appendChild(canvas);
 
         const legend = document.createElement('div');
@@ -194,8 +267,10 @@ export class Minimap {
             },
             onDestroy: () => {
                 if (this.canvas === canvas) {
+                    this._clearHover();
                     this.canvas = null;
                     this.context = null;
+                    this._markers = [];
                 }
             }
         };
@@ -205,10 +280,16 @@ export class Minimap {
         const scene = this.grid.modules.get('core.scene');
         const camera = scene?.camera;
         const center = resolveMinimapCenter(scene);
-        if (!camera?.position || !center) return;
+        if (!camera?.position || !center) {
+            this._setMarkers([]);
+            return;
+        }
 
         const size = this._resizeCanvas();
-        if (!(size > 0)) return;
+        if (!(size > 0)) {
+            this._setMarkers([]);
+            return;
+        }
 
         const ctx = this.context;
         const midpoint = size / 2;
@@ -235,6 +316,14 @@ export class Minimap {
             .filter(({ point }) => point?.visible)
             .sort((a, b) => (a.kind === 'player' ? 1 : 0) - (b.kind === 'player' ? 1 : 0));
 
+        this._setMarkers(markers.map(({ entity, kind, point }) => ({
+            entityId: entity.id,
+            kind,
+            x: point.x,
+            y: point.y,
+            ...describeMinimapMarker(entity, point.distance)
+        })));
+
         for (const marker of markers) this._drawMarker(ctx, marker);
 
         camera.getWorldDirection?.(this._forward);
@@ -242,6 +331,121 @@ export class Minimap {
         ctx.restore();
 
         this._drawFrame(ctx, midpoint, size);
+    }
+
+    _setMarkers(markers) {
+        this._markers = markers;
+        this._refreshHover();
+    }
+
+    _canvasPoint(event) {
+        const rect = this.canvas?.getBoundingClientRect?.();
+        if (!rect || !Number.isFinite(event?.clientX) || !Number.isFinite(event?.clientY)) return null;
+        return {
+            x: event.clientX - (Number(rect.left) || 0),
+            y: event.clientY - (Number(rect.top) || 0),
+            clientX: event.clientX,
+            clientY: event.clientY
+        };
+    }
+
+    _onPointerMove(event) {
+        const pointer = this._canvasPoint(event);
+        if (!pointer) return;
+        this._pointer = pointer;
+        this._refreshHover();
+    }
+
+    /**
+     * Resolve what the pointer is over from the markers of the last frame, so
+     * the label keeps up with objects (and people) that move underneath it.
+     */
+    _refreshHover() {
+        const marker = this._pointer
+            ? findMinimapMarkerAt(this._markers, this._pointer.x, this._pointer.y)
+            : null;
+        this._hoveredId = marker?.entityId || null;
+        if (this.canvas?.style) this.canvas.style.cursor = marker ? 'pointer' : '';
+        if (!marker) {
+            this._hideTooltip();
+            return;
+        }
+        this._showTooltip(marker, this._pointer.clientX, this._pointer.clientY);
+    }
+
+    _clearHover() {
+        this._pointer = null;
+        this._hoveredId = null;
+        if (this.canvas?.style) this.canvas.style.cursor = '';
+        this._hideTooltip();
+    }
+
+    _onContextMenu(event) {
+        const pointer = this._canvasPoint(event);
+        const marker = pointer
+            ? findMinimapMarkerAt(this._markers, pointer.x, pointer.y)
+            : null;
+        // Empty map space keeps the widget's own placement menu.
+        if (!marker) return;
+
+        event.preventDefault?.();
+        event.stopPropagation?.();
+        this._hideTooltip();
+        // The same event every other surface raises, so objects, files, and
+        // people get their usual menus instead of a minimap-only subset.
+        this.grid.modules.emit?.('entity:rightclicked', {
+            entityId: marker.entityId,
+            screenX: pointer.clientX,
+            screenY: pointer.clientY,
+            source: 'minimap'
+        });
+    }
+
+    _ensureTooltip() {
+        if (this.tooltip?.parentNode) return this.tooltip;
+        const tooltip = document.createElement('div');
+        tooltip.className = 'grid-minimap__tooltip';
+        tooltip.setAttribute('role', 'status');
+        tooltip.hidden = true;
+
+        const swatch = document.createElement('span');
+        swatch.className = 'grid-minimap__tooltip-swatch';
+        const name = document.createElement('span');
+        name.className = 'grid-minimap__tooltip-name';
+        const meta = document.createElement('span');
+        meta.className = 'grid-minimap__tooltip-meta';
+        tooltip.append(swatch, name, meta);
+
+        document.body.appendChild(tooltip);
+        this.tooltip = tooltip;
+        this._tooltipParts = { swatch, name, meta };
+        return tooltip;
+    }
+
+    _showTooltip(marker, clientX, clientY) {
+        const tooltip = this._ensureTooltip();
+        const { swatch, name, meta } = this._tooltipParts;
+        swatch.style.background = MARKER_COLORS[marker.kind] || MARKER_COLORS.object;
+        name.textContent = marker.label;
+        meta.textContent = marker.meta || '';
+        meta.hidden = !marker.meta;
+        tooltip.hidden = false;
+
+        const rect = tooltip.getBoundingClientRect?.() || { width: 0, height: 0 };
+        const viewWidth = Number(globalThis.window?.innerWidth) || 0;
+        const viewHeight = Number(globalThis.window?.innerHeight) || 0;
+        let x = clientX + TOOLTIP_OFFSET;
+        let y = clientY + TOOLTIP_OFFSET;
+        // Bottom-right is the minimap's default home, so flip rather than clamp.
+        if (viewWidth && x + rect.width > viewWidth - 8) x = clientX - TOOLTIP_OFFSET - rect.width;
+        if (viewHeight && y + rect.height > viewHeight - 8) y = clientY - TOOLTIP_OFFSET - rect.height;
+        tooltip.style.left = `${Math.max(8, x)}px`;
+        tooltip.style.top = `${Math.max(8, y)}px`;
+    }
+
+    _hideTooltip() {
+        if (!this.tooltip) return;
+        this.tooltip.hidden = true;
     }
 
     _resizeCanvas() {
@@ -300,9 +504,18 @@ export class Minimap {
         }
     }
 
-    _drawMarker(ctx, { kind, point }) {
+    _drawMarker(ctx, { entity, kind, point }) {
         ctx.save();
         ctx.translate(point.x, point.y);
+
+        if (this._hoveredId && entity?.id === this._hoveredId) {
+            ctx.beginPath();
+            ctx.arc(0, 0, MINIMAP_HIT_RADIUS, 0, Math.PI * 2);
+            ctx.strokeStyle = 'rgba(255, 255, 255, 0.85)';
+            ctx.lineWidth = 1.5;
+            ctx.stroke();
+        }
+
         ctx.fillStyle = MARKER_COLORS[kind] || MARKER_COLORS.object;
         ctx.strokeStyle = 'rgba(8, 11, 20, 0.9)';
         ctx.lineWidth = 1.5;
@@ -388,8 +601,47 @@ export class Minimap {
                 border-radius: 50%;
                 background: #080b14;
                 box-shadow: inset 0 0 24px rgba(0, 0, 0, 0.45);
-                pointer-events: none;
             }
+            .grid-minimap__tooltip {
+                position: fixed;
+                z-index: 99990;
+                display: flex;
+                align-items: baseline;
+                gap: 7px;
+                max-width: 260px;
+                padding: 6px 10px;
+                box-sizing: border-box;
+                color: #f4f4f5;
+                font: 12px/1.35 Inter, system-ui, sans-serif;
+                background: rgba(13, 15, 23, 0.94);
+                border: 1px solid rgba(255, 255, 255, 0.12);
+                border-radius: 8px;
+                box-shadow: 0 8px 24px rgba(0, 0, 0, 0.42);
+                pointer-events: none;
+                white-space: nowrap;
+                overflow: hidden;
+            }
+            .grid-minimap__tooltip[hidden] { display: none; }
+            .grid-minimap__tooltip-swatch {
+                flex: 0 0 auto;
+                align-self: center;
+                width: 7px;
+                height: 7px;
+                border-radius: 2px;
+                box-shadow: 0 0 6px currentColor;
+            }
+            .grid-minimap__tooltip-name {
+                min-width: 0;
+                overflow: hidden;
+                text-overflow: ellipsis;
+                font-weight: 600;
+            }
+            .grid-minimap__tooltip-meta {
+                flex: 0 0 auto;
+                color: rgba(255, 255, 255, 0.55);
+                font-size: 10px;
+            }
+            .grid-minimap__tooltip-meta[hidden] { display: none; }
             .grid-minimap__legend {
                 display: flex;
                 flex-wrap: wrap;
