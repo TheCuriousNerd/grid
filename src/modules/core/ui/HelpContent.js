@@ -190,6 +190,8 @@ const BUILT_IN_HELP_PAGES = [
                 <li><strong>Right-drag</strong> — hold the right mouse button and move the mouse to look</li>
                 <li><strong>Double-click empty space</strong> — enter free-look (pointer lock): the mouse
                     steers the camera directly. Press <kbd>ESC</kbd> to release the pointer.</li>
+                <li>Looking up or down stops just short of straight vertical in both first and third
+                    person, so the view never rolls over and reverses your mouse.</li>
             </ul>
             <h3>Camera view</h3>
             <p>Press <kbd>C</kbd> and open <strong>Avatar</strong> to switch between first- and third-person
