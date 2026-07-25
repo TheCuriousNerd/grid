@@ -252,10 +252,14 @@ export class ComponentRuntimeManager {
         return String(host?.target?.id ?? 'active');
     }
 
-    attachObject(object) {
+    /**
+     * `loadedIds` lets a caller that already resolved the loaded entity set
+     * reuse it. SpaceManager rebuilds that Set on every call, so resolving it
+     * per object made a space load quadratic in its entity count.
+     */
+    attachObject(object, { loadedIds = this._loadedEntityIds() } = {}) {
         if (!object?.id || this._destroyed) return null;
         const spaces = this.grid.modules.get('core.spaces')?.api;
-        const loadedIds = this._loadedEntityIds();
         if (loadedIds instanceof Set && !loadedIds.has(object.id)) {
             this.detachObject(object.id);
             return null;
@@ -2608,7 +2612,7 @@ export class ComponentRuntimeManager {
         const entities = this.grid.modules.get('core.entities');
         for (const id of loadedIds) {
             const object = entities?.api?.get?.(id);
-            if (object) this.attachObject(object);
+            if (object) this.attachObject(object, { loadedIds });
         }
     }
 
