@@ -73,7 +73,9 @@ Electron bump (all were verified on 43):
 - `docs/MODULE_SYSTEM.md` is the larger module specification and contains aspirational behavior as well as implemented behavior.
 - `docs/PERMISSIONS.md` and `docs/EXTENSION_API.md` now separate current runtime
   behavior from the larger historical design. Do not treat their planned
-  capability catalog or top-level `grid.*` facades as implemented APIs.
+  capability catalog or historical multi-backend `grid.*` facades as
+  implemented APIs. The current scoped `grid.storage` module-data namespace is
+  the documented exception.
 - Do not commit `grid_data/`; it contains per-install identities, spaces, permissions, and blobs.
 
 ## Commands
@@ -229,6 +231,9 @@ Supported lifecycle hooks are:
 - `onSpaceEnter(space)` / `onSpaceLeave(space)`
 
 The `grid` supplied to a module is scoped. `grid.modules.on()` registrations are owned by that module; `grid.hooks` is owner-scoped; `grid.moduleId` identifies the owner. `window.grid` remains the raw engine.
+`grid.storage` is a profile-local namespace owned by `grid.moduleId`; reload,
+disable, unload, uninstall, and reinstall preserve it until the user explicitly
+clears the module's related data.
 
 ### Hot-reload rules
 
@@ -245,6 +250,10 @@ Every new or changed module must survive its own reload and reloads of its depen
    component/behavior definitions, commands, keybindings, network listeners,
    window kinds, widget kinds, and Help pages already use this pattern.
 8. Never make an irreversible global patch. Store and restore the original value on unload.
+9. Put module-owned profile data in `grid.storage`, not an unscoped
+   `core.storage` key. Uninstall must not erase it. Modules with additional
+   server-side state declare `dataLifecycle: true` and implement
+   `onClearData(grid)` for the explicit Cyberdeck factory-reset path.
 
 The manager serializes lifecycle work at frame boundaries, rolls back failed reloads, validates manifest dependencies, and disables a module after five consecutive `onUpdate` failures. Lifecycle events include `module:loaded`, `module:before-unload`, `module:unloaded`, `module:reloaded`, `module:enabled`, `module:disabled`, `module:error`, and `modules:ready`.
 
