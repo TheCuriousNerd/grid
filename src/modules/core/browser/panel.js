@@ -110,6 +110,7 @@ export function buildBrowserGuestContent(
     go.textContent = 'Go';
     go.style.cssText = `padding:5px 12px;${BUTTON_CSS}`;
 
+    const findButton = navButton(doc, '⌕', 'Find on page');
     const historyButton = navButton(doc, '🕘', 'History');
     const zoomOut = navButton(doc, '−', 'Zoom out');
     const zoomLabel = doc.createElement('button');
@@ -123,14 +124,32 @@ export function buildBrowserGuestContent(
     const staySignedIn = navButton(doc, '🔒', 'Stay signed in on this panel');
     const popOut = navButton(doc, '⇱', 'Open in a desktop browser window');
 
-    bar.append(back, forward, reload, home, address, go, historyButton,
+    bar.append(back, forward, reload, home, address, go, findButton, historyButton,
         zoomOut, zoomLabel, zoomIn, staySignedIn, popOut);
+
+    // Find on page. The main process has had findInPage and its match counts all
+    // along with nothing in the renderer to reach them.
+    const findRow = doc.createElement('div');
+    findRow.style.cssText = `display:none;flex:none;gap:6px;padding:0 6px 6px;background:${BAR_BG};`;
+    const findInput = doc.createElement('input');
+    findInput.type = 'text';
+    findInput.spellcheck = false;
+    findInput.placeholder = 'Find on page';
+    findInput.style.cssText = 'flex:1;min-width:0;padding:4px 10px;border:1px solid #2a3138;' +
+        'border-radius:12px;background:#0d1116;color:#e8eef5;font-size:12px;outline:none;';
+    const findCount = doc.createElement('span');
+    findCount.style.cssText = 'flex:none;align-self:center;min-width:56px;text-align:right;' +
+        'color:#8b97a6;font:11px system-ui,sans-serif;font-variant-numeric:tabular-nums;';
+    const findPrev = navButton(doc, '‹', 'Previous match');
+    const findNext = navButton(doc, '›', 'Next match');
+    const findClose = navButton(doc, '×', 'Close find');
+    findRow.append(findInput, findCount, findPrev, findNext, findClose);
 
     const status = doc.createElement('div');
     status.style.cssText = 'flex:none;padding:0 8px 6px;background:' + BAR_BG + ';color:#f88;' +
         'font-size:11px;display:none;';
 
-    chrome.append(tabStrip, bar, status);
+    chrome.append(tabStrip, bar, findRow, status);
 
     // The tab hosts stack here; exactly one is displayed.
     const stack = doc.createElement('div');
@@ -328,6 +347,8 @@ export function buildBrowserGuestContent(
         tab.canGoBack = !!state.canGoBack;
         tab.canGoForward = !!state.canGoForward;
         tab.error = state.error || null;
+        tab.findMatches = state.findMatches || 0;
+        tab.findActive = state.findActive || 0;
         if (Number.isFinite(state.zoom)) tab.zoom = state.zoom;
 
         // Apply a stored level only when the HOST changes, never on every push.
@@ -362,6 +383,7 @@ export function buildBrowserGuestContent(
                 applyFullscreen(fullscreen);
             }
             syncToolbar();
+            syncFindChrome();
         } else if (state.fullscreen) {
             // Only the tab the user is looking at may cover the panel.
             send(tab, 'exit-fullscreen');
@@ -397,7 +419,10 @@ export function buildBrowserGuestContent(
             unsubscribe: null
         };
         panel.tabs.push(tab);
-        if (activate || panel.activeId === null) panel.activeId = tab.id;
+        if (activate || panel.activeId === null) {
+            leaveActiveTab();
+            panel.activeId = tab.id;
+        }
         renderTabs();
         showActiveHost();
 
@@ -438,14 +463,7 @@ export function buildBrowserGuestContent(
 
     const activateTab = (id) => {
         if (panel.activeId === id) return;
-        const leaving = activeTab();
-        // A tab the user is navigating away from must not stay full screen: its
-        // page would keep the panel's chrome hidden from behind a hidden host.
-        if (leaving && panel.fullscreen) {
-            send(leaving, 'exit-fullscreen');
-            panel.fullscreen = false;
-            applyFullscreen(false);
-        }
+        leaveActiveTab();
         panel.activeId = id;
         const tab = activeTab();
         container._gridBrowserSurface = tab?.ready || null;
@@ -626,6 +644,63 @@ export function buildBrowserGuestContent(
         historyOverlay.style.display = open ? 'flex' : 'none';
     };
 
+    // ------------------------------------------------------------------- find
+    let findOpen = false;
+    const syncFindChrome = () => {
+        const tab = activeTab();
+        const query = findInput.value.trim();
+        if (!query) {
+            findCount.textContent = '';
+        } else if (!tab?.findMatches) {
+            findCount.textContent = 'No results';
+        } else {
+            findCount.textContent = `${tab.findActive || 0}/${tab.findMatches}`;
+        }
+        findPrev.disabled = !query || !tab?.findMatches;
+        findNext.disabled = findPrev.disabled;
+    };
+    // `step` distinguishes a fresh search from walking the matches of the one
+    // already running; main turns that into Electron's inverted `findNext`.
+    const runFind = ({ forward = true, step = false } = {}) => {
+        const tab = activeTab();
+        const query = findInput.value.trim();
+        if (!query) {
+            send(tab, 'stop-find');
+            if (tab) { tab.findMatches = 0; tab.findActive = 0; }
+            syncFindChrome();
+            return;
+        }
+        send(tab, 'find', { query, forward, step });
+    };
+    const toggleFind = (open = !findOpen) => {
+        findOpen = open;
+        findRow.style.display = open ? 'flex' : 'none';
+        if (open) {
+            closeMenu?.();
+            findInput.focus?.();
+            if (findInput.value.trim()) runFind();
+        } else {
+            send(activeTab(), 'stop-find');
+        }
+        syncFindChrome();
+    };
+
+    // Whatever belonged to the page the user is walking away from. Shared by
+    // switching tab and by opening a new one, which also changes which page the
+    // chrome is describing.
+    const leaveActiveTab = () => {
+        const leaving = activeTab();
+        // A tab left full screen would keep the panel's chrome hidden from behind
+        // a host that is no longer shown.
+        if (leaving && panel.fullscreen) {
+            send(leaving, 'exit-fullscreen');
+            panel.fullscreen = false;
+            applyFullscreen(false);
+        }
+        // A find, and its match counts, belong to the page it ran against.
+        if (findOpen) toggleFind(false);
+    };
+
     // ---------------------------------------------------------------- wiring
     go.addEventListener('click', () => navigate(address.value));
     address.addEventListener('keydown', (event) => {
@@ -643,6 +718,16 @@ export function buildBrowserGuestContent(
         event.stopPropagation();
         openHomeMenu();
     });
+    findButton.addEventListener('click', () => toggleFind());
+    findInput.addEventListener('input', () => runFind());
+    findInput.addEventListener('keydown', (event) => {
+        if (event.key === 'Escape') { toggleFind(false); return; }
+        if (event.key !== 'Enter') return;
+        runFind({ forward: !event.shiftKey, step: true });
+    });
+    findPrev.addEventListener('click', () => runFind({ forward: false, step: true }));
+    findNext.addEventListener('click', () => runFind({ forward: true, step: true }));
+    findClose.addEventListener('click', () => toggleFind(false));
     historyButton.addEventListener('click', () => toggleHistory());
     leaveFullscreen.addEventListener('click', () => send(activeTab(), 'exit-fullscreen'));
 

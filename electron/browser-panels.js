@@ -789,7 +789,17 @@ export function registerBrowserPanelIpc({ authorizedGridWindow, gridWindowGenera
             case 'find': {
                 const query = typeof payload.query === 'string' ? payload.query.slice(0, 200) : '';
                 if (!query) { guest.stopFindInPage('clearSelection'); break; }
-                guest.findInPage(query, { forward: payload.forward !== false, findNext: !!payload.findNext });
+                // Electron's `findNext` reads like "go to the next match" and means
+                // the opposite: it is "begin a NEW finding session", true for the
+                // first request and false to walk the matches of an existing one.
+                // Taken literally — as this did, unexercised, before the panel grew
+                // a find bar — the first search reports no matches at all, because
+                // it continues a session that was never started. So the panel says
+                // which it means and the translation lives here, once.
+                guest.findInPage(query, {
+                    forward: payload.forward !== false,
+                    findNext: !payload.step
+                });
                 break;
             }
             case 'stop-find': guest.stopFindInPage('clearSelection'); break;
