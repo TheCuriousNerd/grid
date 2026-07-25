@@ -447,6 +447,11 @@ export default {
                 closes the panel. A panel holds up to ${MAX_PANEL_TABS} tabs, each
                 with its own page, history and sign-in. Background tabs keep
                 running but stop drawing.</p>
+                <p><strong>Sound.</strong> A tab that is making noise shows a
+                speaker; click it to mute just that tab, and click again to bring it
+                back. Audio and video keep playing while a panel is hidden or on a
+                layer you have switched away from — the speaker is how you find
+                what is making the noise, and how you stop it.</p>
                 <p><strong>Home.</strong> <strong>⌂</strong> goes to your home page.
                 Right-click it to set the current page as home, open home in a new
                 tab, or go back to the default.</p>
@@ -475,9 +480,13 @@ export default {
                 persistent sessions, which reloads its tabs.</p>
                 <p>Full screen fills the 2D window the panel is in — including when
                 the panel is placed in the world — rather than taking over Grid or
-                the whole display. Press <strong>Escape</strong> or click
-                <strong>Leave full screen</strong> to come back. While a window has
-                a browser panel in it, that window cannot itself be put into full
+                the whole display. Press <strong>Escape</strong> to come back, or
+                move the pointer to the top-right corner for the
+                <strong>Leave full screen</strong> button, which fades out of the way
+                once it has been seen. It stays put in one case: when Grid cannot
+                tie the full screen to something you did, so a page that hid the
+                toolbar on its own always shows the way back. While a window has a
+                browser panel in it, that window cannot itself be put into full
                 screen — maximizing still works.</p>
                 <p>Zoom with the −/+ controls or Ctrl/Cmd and the scroll wheel,
                 and click the percentage to go back to 100%. A site's zoom is

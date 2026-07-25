@@ -163,16 +163,27 @@ export function buildBrowserGuestContent(
     leaveFullscreen.type = 'button';
     leaveFullscreen.textContent = '⤢ Leave full screen (Esc)';
     leaveFullscreen.title = 'Leave full screen';
-    leaveFullscreen.style.cssText = 'position:absolute;top:10px;right:10px;z-index:8;display:none;' +
+    leaveFullscreen.style.cssText = 'position:absolute;top:10px;right:10px;z-index:9;display:none;' +
         'padding:6px 10px;border:1px solid rgba(255,255,255,0.25);border-radius:8px;' +
         'background:rgba(12,15,20,0.72);color:#e8eef5;font:12px system-ui,sans-serif;' +
-        'cursor:pointer;backdrop-filter:blur(4px);';
+        'cursor:pointer;backdrop-filter:blur(4px);opacity:1;' +
+        'transition:opacity 220ms ease;';
+
+    // The corner the button lives in, kept as a target after the button itself has
+    // faded. Pointer events over a page never reach this document — the guest
+    // consumes them — so a plain mouseover on the page cannot bring the button
+    // back; something of Grid's has to be sitting above the guest to be entered.
+    // Transparent and only as big as the button's reach, so it costs the page
+    // nothing anywhere else.
+    const fullscreenHotspot = doc.createElement('div');
+    fullscreenHotspot.style.cssText = 'position:absolute;top:0;right:0;width:220px;height:64px;' +
+        'z-index:8;display:none;background:transparent;';
 
     const historyOverlay = doc.createElement('div');
     historyOverlay.style.cssText = 'position:absolute;inset:0;z-index:7;display:none;' +
         'flex-direction:column;background:#11151b;color:#e8eef5;font:12px system-ui,sans-serif;';
 
-    stack.append(historyOverlay, leaveFullscreen);
+    stack.append(historyOverlay, fullscreenHotspot, leaveFullscreen);
     container.append(chrome, stack);
 
     const panel = {
@@ -180,7 +191,8 @@ export function buildBrowserGuestContent(
         activeId: null,
         persist: params.persist === true,
         fullscreen: false,
-        contained: false
+        contained: false,
+        trusted: false
     };
 
     // ----------------------------------------------------------------- tabs
@@ -271,9 +283,52 @@ export function buildBrowserGuestContent(
     // actually shows changed — otherwise a tab's hover and the pointer's grip on
     // its close button would be dropped several times a second.
     let stripSignature = null;
+    // The live chip element per tab, and the trailing + button, so a drag can move
+    // a node without rebuilding the strip — a rebuild would destroy the element the
+    // pointer is captured on and end the gesture.
+    const chipsByTab = new Map();
+    let newTabButton = null;
+    let drag = null;
+
+    const endDrag = () => {
+        if (!drag) return;
+        const { chip, moved } = drag;
+        chip.style.opacity = '';
+        chip.style.cursor = '';
+        drag = null;
+        if (!moved) return;
+        // Rebuild once, so aria-selected and the rest are consistent again, and
+        // remember the new order.
+        stripSignature = null;
+        renderTabs();
+        persistSession();
+    };
+
+    // Which slot is the pointer over? Compared against the midpoints of the other
+    // chips, which is what makes a drag feel like it swaps as you cross a tab.
+    const dragTo = (clientX) => {
+        const from = panel.tabs.findIndex((tab) => tab.id === drag.id);
+        if (from === -1) return;
+        let to = from;
+        for (const [index, tab] of panel.tabs.entries()) {
+            if (tab.id === drag.id) continue;
+            const rect = chipsByTab.get(tab.id)?.getBoundingClientRect?.();
+            if (!rect?.width) continue;
+            const middle = rect.left + rect.width / 2;
+            if (index < from && clientX < middle) to = Math.min(to, index);
+            else if (index > from && clientX > middle) to = Math.max(to, index);
+        }
+        if (to === from) return;
+        const [moving] = panel.tabs.splice(from, 1);
+        panel.tabs.splice(to, 0, moving);
+        const after = panel.tabs[to + 1];
+        tabStrip.insertBefore(drag.chip, (after && chipsByTab.get(after.id)) || newTabButton);
+    };
+
     const renderTabs = () => {
         const signature = panel.tabs.map((tab) => [tab.id, tab.title || labelForUrl(tab.url),
-            tab.loading ? 1 : 0, tab.id === panel.activeId ? 1 : 0].join(' ')).join('\n');
+            tab.loading ? 1 : 0, tab.id === panel.activeId ? 1 : 0,
+            tab.audible ? 1 : 0, tab.muted ? 1 : 0].join(' ')).join('\n');
         if (signature === stripSignature) return;
         stripSignature = signature;
         const nodes = panel.tabs.map((tab) => {
@@ -295,6 +350,28 @@ export function buildBrowserGuestContent(
                 'white-space:nowrap;';
             chip.appendChild(label);
 
+            // Which tab is making noise, and the way to stop it without hunting
+            // through the page for a pause button. Shown while a tab is audible or
+            // for as long as it stays muted, so unmuting is always possible.
+            if (tab.audible || tab.muted) {
+                const sound = doc.createElement('button');
+                sound.type = 'button';
+                sound.textContent = tab.muted ? '🔇' : '🔊';
+                sound.title = tab.muted ? 'Unmute this tab' : 'Mute this tab';
+                sound.setAttribute('aria-label', sound.title);
+                sound.setAttribute('aria-pressed', String(tab.muted));
+                sound.style.cssText = 'flex:none;width:16px;height:16px;padding:0;border:none;' +
+                    'border-radius:4px;background:transparent;color:inherit;cursor:pointer;' +
+                    'font-size:10px;line-height:14px;';
+                sound.addEventListener('click', (event) => {
+                    event.stopPropagation();
+                    tab.muted = !tab.muted;
+                    send(tab, 'set-muted', { muted: tab.muted });
+                    renderTabs();
+                });
+                chip.appendChild(sound);
+            }
+
             const close = doc.createElement('button');
             close.type = 'button';
             close.textContent = '×';
@@ -310,14 +387,41 @@ export function buildBrowserGuestContent(
             chip.appendChild(close);
 
             chip.addEventListener('click', () => activateTab(tab.id));
+
+            // Reordering. Pointer events rather than HTML drag-and-drop: a placed
+            // panel lives under a CSS 3D transform, where native drag is unreliable
+            // and its drag image is drawn in the wrong place, while pointer
+            // coordinates stay correct.
+            chip.addEventListener('pointerdown', (event) => {
+                if (event.button !== 0) return;
+                drag = { id: tab.id, chip, startX: event.clientX ?? 0, moved: false };
+                try { chip.setPointerCapture?.(event.pointerId); } catch { /* synthetic event */ }
+            });
+            chip.addEventListener('pointermove', (event) => {
+                if (drag?.id !== tab.id) return;
+                // A few pixels of slack, so a click on a tab stays a click.
+                if (!drag.moved && Math.abs((event.clientX ?? 0) - drag.startX) < 5) return;
+                if (!drag.moved) {
+                    drag.moved = true;
+                    chip.style.opacity = '0.6';
+                    chip.style.cursor = 'grabbing';
+                }
+                dragTo(event.clientX ?? 0);
+            });
+            chip.addEventListener('pointerup', endDrag);
+            chip.addEventListener('pointercancel', endDrag);
             // Middle-click closes, as everywhere else tabs exist.
             chip.addEventListener('auxclick', (event) => {
                 if (event.button !== 1) return;
                 event.preventDefault();
                 void closeTab(tab.id);
             });
+            chipsByTab.set(tab.id, chip);
             return chip;
         });
+        for (const id of [...chipsByTab.keys()]) {
+            if (!panel.tabs.some((tab) => tab.id === id)) chipsByTab.delete(id);
+        }
 
         const newTab = doc.createElement('button');
         newTab.type = 'button';
@@ -331,6 +435,7 @@ export function buildBrowserGuestContent(
             'border-radius:6px;background:transparent;color:#9aa7b6;cursor:pointer;font-size:14px;' +
             'line-height:1;';
         newTab.addEventListener('click', () => { void openTab({ url: homeUrl(), activate: true }); });
+        newTabButton = newTab;
         nodes.push(newTab);
         tabStrip.replaceChildren(...nodes);
     };
@@ -367,18 +472,40 @@ export function buildBrowserGuestContent(
     // content out of the window body and over the title bar. Deliberately not
     // touching the window element itself: an inline transform on it is what
     // WindowManager uses elsewhere to mean "this window is placed in the world".
+    // The button announces itself, then gets out of the way — it sits over the
+    // page, and a permanent one is just clutter. It stays put in one case: when
+    // Grid could not tie this full screen to a gesture, because then it is the only
+    // sign that a page hid the panel's toolbar on its own.
+    let fadeTimer = null;
+    const showLeaveButton = ({ fade = true } = {}) => {
+        clearTimeout(fadeTimer);
+        leaveFullscreen.style.display = 'block';
+        leaveFullscreen.style.opacity = '1';
+        leaveFullscreen.style.pointerEvents = 'auto';
+        if (!fade) return;
+        fadeTimer = setTimeout(() => {
+            leaveFullscreen.style.opacity = '0';
+            // Not display:none — the fade should be visible, and a button that
+            // cannot be clicked while invisible is what the hotspot is for.
+            leaveFullscreen.style.pointerEvents = 'none';
+        }, 2600);
+    };
+
     const applyFullscreen = (on) => {
         if (on) {
             container.style.position = 'absolute';
             container.style.inset = '0';
             container.style.zIndex = '6';
             chrome.style.display = 'none';
-            leaveFullscreen.style.display = 'block';
+            fullscreenHotspot.style.display = 'block';
+            showLeaveButton({ fade: panel.trusted });
         } else {
+            clearTimeout(fadeTimer);
             container.style.position = '';
             container.style.inset = '';
             container.style.zIndex = '';
             chrome.style.display = 'flex';
+            fullscreenHotspot.style.display = 'none';
             leaveFullscreen.style.display = 'none';
         }
     };
@@ -398,6 +525,8 @@ export function buildBrowserGuestContent(
         tab.error = state.error || null;
         tab.findMatches = state.findMatches || 0;
         tab.findActive = state.findActive || 0;
+        tab.audible = state.audible === true;
+        tab.muted = state.muted === true;
         if (Number.isFinite(state.zoom)) tab.zoom = state.zoom;
 
         // Apply a stored level only when the HOST changes, never on every push.
@@ -426,6 +555,7 @@ export function buildBrowserGuestContent(
         if (isActive) {
             const fullscreen = !!state.fullscreen;
             const contained = state.fullscreenContained !== false;
+            panel.trusted = state.fullscreenTrusted === true;
             if (fullscreen !== panel.fullscreen || contained !== panel.contained) {
                 panel.fullscreen = fullscreen;
                 panel.contained = contained;
@@ -781,6 +911,14 @@ export function buildBrowserGuestContent(
     findNext.addEventListener('click', () => runFind({ forward: true, step: true }));
     findClose.addEventListener('click', () => toggleFind(false));
     historyButton.addEventListener('click', () => toggleHistory());
+    for (const target of [fullscreenHotspot, leaveFullscreen]) {
+        // Reaching for the corner brings it back; leaving starts the fade again.
+        target.addEventListener('pointerenter', () => showLeaveButton({ fade: false }));
+        target.addEventListener('pointermove', () => showLeaveButton({ fade: false }));
+        target.addEventListener('pointerleave', () => {
+            if (panel.fullscreen) showLeaveButton({ fade: panel.trusted });
+        });
+    }
     leaveFullscreen.addEventListener('click', () => {
         send(activeTab(), 'exit-fullscreen');
         // Optimistic, like the zoom controls: the chrome comes back on the click
@@ -893,6 +1031,8 @@ export function buildBrowserGuestContent(
         },
         async release() {
             released = true;
+            drag = null;
+            clearTimeout(fadeTimer);
             // Flush before releasing: the debounced write is what remembers the
             // open pages, and closing the panel is exactly when it matters.
             flushSession();

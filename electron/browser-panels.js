@@ -280,6 +280,12 @@ function pushState(record, extra = {}) {
             // second the user is looking at a page over all of Grid.
             fullscreenContained: record.fullscreenShim === true
                 && !(record.fullscreenReasons?.has('real') === true),
+            // Whether a gesture — or Chromium's own grant — stands behind it. The
+            // panel keeps its way out permanently on screen when nothing does.
+            fullscreenTrusted: record.fullscreenTrusted === true,
+            // So a tab can show that it is the one making noise, and be silenced
+            // without being found and paused first.
+            audible: live ? guest.isCurrentlyAudible() : false,
             // So the panel can show the current percentage and so the renderer
             // can tell an applied per-host zoom from one the user just set.
             zoom: live ? guest.getZoomLevel() : 0,
@@ -473,24 +479,27 @@ function wireGuest(record, guest) {
                 leaveGuestFullscreen(record, { reason: 'emulated' });
                 return;
             }
-            // Hiding the panel's chrome is the one thing this signal buys, and an
-            // address bar that a page can hide unprompted is a spoofing surface.
-            // The gesture reading comes from the isolated world, where the page
-            // cannot fake it, so this is the same bar the real Fullscreen API
-            // sets. Without it the page still gets its full screen — it just
-            // fills the page area under a toolbar that stays put.
+            // The panel always follows the page here. Refusing used to be the
+            // anti-spoofing measure — an address bar a page can hide unprompted is
+            // a spoofing surface — but the page had already gone full screen inside
+            // its own viewport by then, so refusing produced the worst of both: a
+            // page filling the panel with the toolbar still sitting over it.
             //
-            // Chromium's own grant counts for more than the reading, though, and
-            // has to: entering a real full screen CONSUMES the transient
-            // activation, so by the time the converter has taken that full screen
-            // back and re-applied a contained one there is no gesture left to
-            // read. Measured — the native <video controls> button, the one path
-            // that cannot be intercepted in JavaScript, arrives here with
-            // `gesture` false every time. A real full screen Chromium granted
-            // moments ago is better evidence of a deliberate act than any reading
-            // this side could take.
+            // What the gesture buys instead is how insistent the way out is. A
+            // deliberate full screen gets the affordance that fades; one Grid
+            // cannot tie to a gesture keeps it on screen for as long as it lasts,
+            // so a page that hid the chrome unprompted always wears a badge saying
+            // so. The reading comes from the isolated world, in whichever frame was
+            // clicked, and cannot be faked.
+            //
+            // Chromium's own grant counts too, and has to: entering a real full
+            // screen CONSUMES the transient activation, so by the time the
+            // converter has taken it back and re-applied a contained one there is
+            // no gesture left to read. Measured — the native <video controls>
+            // button, the one path that cannot be intercepted in JavaScript,
+            // arrives here with `gesture` false every time.
             const granted = Date.now() - (record.realFullscreenAt || 0) < 3000;
-            if (!gesture && !granted) return;
+            record.fullscreenTrusted = gesture || granted;
             enterGuestFullscreen(record, 'emulated');
         }
     }).then((result) => {
@@ -654,6 +663,9 @@ function wireGuest(record, guest) {
         guest.setZoomLevel(clampZoomLevel(guest.getZoomLevel() + step));
         pushState(record);
     });
+
+    // So the tab strip can show which tab is making noise, and stop showing it.
+    guest.on('audio-state-changed', () => pushState(record));
 
     guest.on('found-in-page', (_event, result) => {
         record.findMatches = result?.matches ?? 0;
@@ -855,11 +867,24 @@ export function registerBrowserPanelIpc({ authorizedGridWindow, gridWindowGenera
             case 'reload': record.lastError = null; guest.reload(); break;
             case 'stop': guest.stop(); break;
             case 'set-visible':
-                guest.setAudioMuted(payload.visible === false);
-                // A panel that stops being drawn must not stay fullscreen: the
-                // promoted surface is window-sized and its own chrome is hidden,
-                // so there would be nothing on screen to dismiss it with.
-                if (payload.visible === false) exitGuestFullscreen(record);
+                // Deliberately does NOT mute any more. A hidden panel used to go
+                // silent, on the reasoning that noise from nowhere is worse than
+                // stopping the page — but B now hides the panel instead of closing
+                // it, so that reasoning would silence a video every time it is put
+                // away and back. A tab that is making noise says so and can be
+                // muted from the tab strip, which is where every other browser
+                // puts that control.
+                //
+                // A full screen only has to end if it is a REAL one: that covers
+                // the whole Grid window, so a hidden panel would leave a page on
+                // screen with nothing to dismiss it. A contained one is inside the
+                // panel that just went away, and survives being put back.
+                if (payload.visible === false && !record.fullscreenShim) {
+                    exitGuestFullscreen(record);
+                }
+                break;
+            case 'set-muted':
+                guest.setAudioMuted(payload.muted === true);
                 break;
             case 'find': {
                 const query = typeof payload.query === 'string' ? payload.query.slice(0, 200) : '';
