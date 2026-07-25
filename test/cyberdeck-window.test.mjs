@@ -991,6 +991,54 @@ test('Cyberdeck reloads pinned source through the integrity-aware code path', as
     });
 });
 
+test('right-clicking an external module exposes a confirmed related-data reset', async (t) => {
+    const { cyberdeck, grid } = createHarness(t);
+    const previousConfirm = globalThis.confirm;
+    t.after(() => {
+        if (previousConfirm === undefined) delete globalThis.confirm;
+        else globalThis.confirm = previousConfirm;
+    });
+    globalThis.confirm = () => true;
+
+    let menu = null;
+    let clearedId = null;
+    const notifications = [];
+    const originalGet = grid.modules.get.bind(grid.modules);
+    grid.modules.get = (id) => {
+        if (id === 'core.ui') {
+            return {
+                api: {
+                    showContextMenu(_x, _y, items) { menu = items; },
+                    showNotification(text) { notifications.push(text); }
+                }
+            };
+        }
+        return originalGet(id);
+    };
+    grid.modules.clearRelatedData = async (id) => {
+        clearedId = id;
+        return { id, localDataCleared: true, custom: { cleared: true } };
+    };
+
+    const row = cyberdeck._buildModuleRow({
+        id: 'ext.durable',
+        state: 'active',
+        manifest: { type: 'user', dataLifecycle: true },
+        isCore: false,
+        installKind: 'url',
+        source: '/modules/durable.js',
+        installed: true
+    });
+    const event = row.dispatch('contextmenu', { clientX: 12, clientY: 34 });
+    assert.equal(event.defaultPrevented, true);
+    assert.match(menu?.[0]?.label || '', /Clear related data for ext\.durable/);
+
+    menu[0].action();
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(clearedId, 'ext.durable');
+    assert.ok(notifications.some((text) => /related data cleared/.test(text)));
+});
+
 function makeTextFile(name, source, webkitRelativePath = '') {
     return {
         name,

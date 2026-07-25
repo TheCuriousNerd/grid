@@ -12,8 +12,9 @@
 export const manifest = {
     id: 'ext.ai-dev',
     name: 'AI Dev',
-    version: '0.2.0',
+    version: '0.3.0',
     description: 'Private Codex presence, workspace review, and development inside Grid',
+    dataLifecycle: true,
     dependencies: [
         'core.console', 'core.ui', 'core.entities', 'core.scene',
         'core.spaces', 'core.files', 'core.storage', 'core.users', 'core.crypto',
@@ -25,8 +26,10 @@ const WINDOW_KIND = 'ai-dev-agent';
 export const AI_DEV_LAUNCHER_COMPONENT_TYPE = 'ext.ai-dev:launcher';
 const AI_DEV_LAUNCHER_ACTION = 'open-window';
 const AI_DEV_LAUNCHER_PROMPT = 'Open DEV window';
-const SESSION_STORAGE_KEY = 'aiDevCapabilitySession:v1';
-const LIMITS_STORAGE_KEY = 'aiDevLimits:v1';
+const SESSION_DATA_KEY = 'capabilitySession';
+const LIMITS_DATA_KEY = 'limits';
+const LEGACY_SESSION_STORAGE_KEY = 'aiDevCapabilitySession:v1';
+const LEGACY_LIMITS_STORAGE_KEY = 'aiDevLimits:v1';
 const MAX_RENDERED_EVENTS = 250;
 export const MAX_WORKSPACE_FILE_BYTES = 10 * 1024 * 1024;
 export const MAX_REVIEW_SOURCE_BYTES = 1024 * 1024;
@@ -1037,6 +1040,7 @@ const aiDev = {
         grid.modules.on('module-artifact:review-requested', ({ entityId }) => {
             void this.reviewSharedModule(entityId);
         });
+        this._migrateLegacyData();
 
         if (typeof document !== 'undefined' && typeof ctx.addDOMListener === 'function') {
             ctx.addDOMListener(document, 'dragover', (event) => {
@@ -1098,6 +1102,80 @@ const aiDev = {
             return null;
         }
         return { embodimentId: this.embodimentId };
+    },
+
+    async onClearData() {
+        const result = await this._request('data/clear');
+        this._clearClientData();
+
+        this.threads.clear();
+        this.events.clear();
+        this.currentThreadId = null;
+        this.workspaceFiles = [];
+        this.workspaceFilesTruncated = false;
+        this.workspaceSelectedPath = null;
+        this.workspacePreview = null;
+        this.workspaceFileCache.clear();
+        this.workspaceFileCacheBytes = 0;
+        this.review = null;
+        this.limits = { ...DEFAULT_LIMITS };
+        this.limitsRevision += 1;
+        this.busy = false;
+        this._setEmbodimentBusy(false);
+        this._renderAll();
+
+        // The capability session was part of the cleared data. Reconnect with
+        // a fresh signed profile proof so a factory reset cannot silently keep
+        // using the old bearer or authorization.
+        try { this.socket?.close?.(1000, 'AI Dev data cleared'); } catch { /* reconnect handles it */ }
+        return result;
+    },
+
+    _migrateLegacyData() {
+        if (!this.grid.storage?.get || !this.grid.storage?.set) return;
+        const legacy = this.grid.modules.get('core.storage')?.api;
+        if (!legacy?.get || !legacy?.remove) return;
+        for (const [legacyKey, nextKey] of [
+            [LEGACY_SESSION_STORAGE_KEY, SESSION_DATA_KEY],
+            [LEGACY_LIMITS_STORAGE_KEY, LIMITS_DATA_KEY]
+        ]) {
+            if (this.grid.storage.get(nextKey, null) !== null) continue;
+            const value = legacy.get(legacyKey, null);
+            if (value === null) continue;
+            this.grid.storage.set(nextKey, value);
+            legacy.remove(legacyKey);
+        }
+    },
+
+    _dataGet(key, fallback = null) {
+        if (this.grid.storage?.get) return this.grid.storage.get(key, fallback);
+        const legacyKey = key === SESSION_DATA_KEY
+            ? LEGACY_SESSION_STORAGE_KEY
+            : LEGACY_LIMITS_STORAGE_KEY;
+        return this.grid.modules.get('core.storage')?.api?.get?.(legacyKey, fallback) ?? fallback;
+    },
+
+    _dataSet(key, value) {
+        if (this.grid.storage?.set) return this.grid.storage.set(key, value);
+        const legacyKey = key === SESSION_DATA_KEY
+            ? LEGACY_SESSION_STORAGE_KEY
+            : LEGACY_LIMITS_STORAGE_KEY;
+        return this.grid.modules.get('core.storage')?.api?.set?.(legacyKey, value);
+    },
+
+    _dataRemove(key) {
+        if (this.grid.storage?.remove) return this.grid.storage.remove(key);
+        const legacyKey = key === SESSION_DATA_KEY
+            ? LEGACY_SESSION_STORAGE_KEY
+            : LEGACY_LIMITS_STORAGE_KEY;
+        return this.grid.modules.get('core.storage')?.api?.remove?.(legacyKey);
+    },
+
+    _clearClientData() {
+        this.grid.storage?.clear?.();
+        const legacyStorage = this.grid.modules.get('core.storage')?.api;
+        legacyStorage?.remove?.(LEGACY_SESSION_STORAGE_KEY);
+        legacyStorage?.remove?.(LEGACY_LIMITS_STORAGE_KEY);
     },
 
     open({ mode = null } = {}) {
@@ -1176,7 +1254,7 @@ const aiDev = {
         const effort = makeElement('select', '', 'width:100%;background:#202436;color:#eef;border:1px solid #3b4054;border-radius:6px;padding:6px;');
         for (const value of ALLOWED_EFFORTS) effort.append(new Option(value, value));
         effort.value = 'high';
-        const closeThread = button('Close current thread', 'Archive the selected Codex thread');
+        const closeThread = button('Close current thread', 'Delete the selected saved Codex thread');
         const stop = button('Stop', 'Interrupt the active Codex turn');
         const optionRow = (labelText, control) => {
             const label = makeElement('label', '', 'display:flex;flex-direction:column;gap:3px;color:#9fa8bf;font-size:11px;');
@@ -1636,9 +1714,7 @@ const aiDev = {
         const socket = new WebSocket(resolveAgentWebSocketURL());
         this.socket = socket;
         socket.onopen = () => {
-            const credentials = this.grid.modules.get('core.storage')?.api?.get?.(
-                SESSION_STORAGE_KEY, null
-            ) || {};
+            const credentials = this._dataGet(SESSION_DATA_KEY, null) || {};
             this.connectCredentialsSent = !!(credentials.sessionId && credentials.sessionSecret);
             if (this.connectCredentialsSent) {
                 socket.send(JSON.stringify({ type: 'session/connect', payload: credentials }));
@@ -1675,7 +1751,7 @@ const aiDev = {
             }
             this.pending.clear();
             if (event.code === 1008) {
-                this.grid.modules.get('core.storage')?.api?.remove?.(SESSION_STORAGE_KEY);
+                this._dataRemove(SESSION_DATA_KEY);
             }
             this.status = { ...this.status, connected: false, message: rejection.message };
             this._renderAll();
@@ -1821,7 +1897,7 @@ const aiDev = {
             this.limits = normalizeLimits(message.payload?.limits, this.limits);
             this.limitsRevision += 1;
             if (message.payload?.sessionSecret) {
-                this.grid.modules.get('core.storage')?.api?.set?.(SESSION_STORAGE_KEY, {
+                this._dataSet(SESSION_DATA_KEY, {
                     sessionId: message.payload.sessionId,
                     sessionSecret: message.payload.sessionSecret
                 });
@@ -1837,9 +1913,7 @@ const aiDev = {
             this.connectResolve = this.connectReject = null;
             this._setEmbodimentBusy(this.busy);
             this._renderAll();
-            const savedLimits = this.grid.modules.get('core.storage')?.api?.get?.(
-                LIMITS_STORAGE_KEY, null
-            );
+            const savedLimits = this._dataGet(LIMITS_DATA_KEY, null);
             if (savedLimits) void this._updateLimits(savedLimits, { quiet: true });
             return;
         }
@@ -2070,7 +2144,7 @@ const aiDev = {
             const result = await this._request('limits/update', { limits: requested });
             this.limits = normalizeLimits(result?.limits, requested);
             this.limitsRevision += 1;
-            this.grid.modules.get('core.storage')?.api?.set?.(LIMITS_STORAGE_KEY, this.limits);
+            this._dataSet(LIMITS_DATA_KEY, this.limits);
             this._renderAll();
             if (!quiet) this._notify('AI Dev limits updated');
             return this.limits;
