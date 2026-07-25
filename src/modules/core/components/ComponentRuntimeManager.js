@@ -177,9 +177,30 @@ export class ComponentRuntimeManager {
         return Number(host?.layerId) === Number(activeLayer);
     }
 
+    _hostIsVisible(host) {
+        if (this._hostIsActive(host)) return true;
+        if (host?.layerId === undefined || host?.layerId === null) return true;
+        const visibleLayers = this.grid.modules.get('core.spaces')?.api?.getVisibleLayerIds?.();
+        if (!visibleLayers || typeof visibleLayers[Symbol.iterator] !== 'function') return false;
+        return Array.from(visibleLayers).some((layerId) =>
+            Number(layerId) === Number(host.layerId));
+    }
+
+    _definitionShouldRun(host, definition) {
+        const scope = definition?.runtimeScope || 'active';
+        if (scope === 'background') return true;
+        if (scope === 'visible') return this._hostIsVisible(host);
+        return this._hostIsActive(host);
+    }
+
     _recordShouldRun(record) {
-        return this._hostIsActive(record?.host)
-            || record?.definition?.runtimeScope === 'background';
+        return this._definitionShouldRun(record?.host, record?.definition);
+    }
+
+    _pausedRuntimeMessage(record) {
+        return record?.definition?.runtimeScope === 'visible'
+            ? 'Runs only while this layer is active or visible as an overlay'
+            : 'Runs only while this layer is active';
     }
 
     _scheduledRecordDistance(componentId) {
@@ -533,11 +554,10 @@ export class ComponentRuntimeManager {
                 const component = candidateComponents.find((entry) => entry?.id === raw.id);
                 if (!component || component.enabled === false) continue;
                 // Configuration edits on a retained hidden layer must not
-                // momentarily start visual/physics/audio runtimes that are
-                // intentionally active-layer-only. The post-commit reconcile
-                // keeps those records paused until their layer is entered.
-                if (!this._hostIsActive(host)
-                    && prepared.definition.runtimeScope !== 'background') continue;
+                // momentarily start active- or visible-scoped runtimes. The
+                // post-commit reconcile keeps those records paused until their
+                // layer is entered or shown as an overlay, as appropriate.
+                if (!this._definitionShouldRun(host, prepared.definition)) continue;
                 const liveRecord = liveHost?.records?.get?.(component.id) || null;
                 if (liveRecord) {
                     const hadRuntime = !!liveRecord.runtime;
@@ -1066,9 +1086,20 @@ export class ComponentRuntimeManager {
             record.snapshot = snapshot;
             record.status = {
                 state: 'paused',
-                message: 'Runs only while this layer is active'
+                message: this._pausedRuntimeMessage(record)
             };
             return;
+        }
+
+        if (record.runtime && typeof record.runtime.setHostActive === 'function') {
+            try {
+                record.runtime.setHostActive(this._hostIsActive(host));
+            } catch (error) {
+                record.status = {
+                    state: 'error',
+                    message: `Host activity update failed: ${error?.message || String(error)}`
+                };
+            }
         }
 
         if (record.runtime && record.snapshot !== snapshot) {
@@ -1350,6 +1381,9 @@ export class ComponentRuntimeManager {
                 return trusted?.componentId === String(record.component.id)
                     && trusted?.targetKey === record.host.key
                     && trusted?.actionName === String(actionName || '');
+            },
+            isHostActive() {
+                return isCurrent() && manager._hostIsActive(record.host);
             },
             getComponent() {
                 return isCurrent() ? record.component : originalComponent;

@@ -277,6 +277,7 @@ export function createTextSignComponentDefinition() {
         description: 'Adds readable text signage to an object, optionally facing the local user.',
         category: 'Appearance',
         targets: ['object'],
+        runtimeScope: 'visible',
         allowMultiple: true,
         defaultProperties: {
             text: 'Text',

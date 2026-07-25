@@ -98,6 +98,7 @@ export function createBillboardComponentDefinition() {
         description: 'Keeps an object upright and turns it toward the local user.',
         category: 'Appearance',
         targets: ['object'],
+        runtimeScope: 'visible',
         allowMultiple: false,
         defaultProperties: {
             sourceOrientation: 'auto',

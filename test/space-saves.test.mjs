@@ -1,11 +1,16 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import * as THREE from 'three';
 
 import { Engine } from '../src/core/Engine.js';
+import {
+    createMeshRendererComponentDefinition
+} from '../src/modules/core/components/builtins/RenderingFamilyComponents.js';
 import entitiesModuleDefinition from '../src/modules/core/entities/index.js';
 import { setEntityPersistenceTransform } from '../src/modules/core/entities/Entity.js';
 import { DirectoryEntity } from '../src/modules/core/files/entities/DirectoryEntity.js';
 import { NetworkManager } from '../src/modules/core/network/NetworkManager.js';
+import { RenderFeatureManager } from '../src/modules/core/scene/RenderFeatureManager.js';
 import spacesModuleDefinition from '../src/modules/core/spaces/index.js';
 import { SpaceManager } from '../src/modules/core/spaces/SpaceManager.js';
 import { createWorldSavePreview } from '../src/modules/core/ui/WorldSavePreview.js';
@@ -97,6 +102,22 @@ function makeEntity(id, type = 'core:cube', data = {}) {
         rotation: vector(data.rotation),
         scale: vector(data.scale, 1),
         mesh: { visible: true }
+    };
+}
+
+function makeRenderableEntity(id, data = {}) {
+    const mesh = new THREE.Mesh(
+        new THREE.BoxGeometry(1, 1, 1),
+        new THREE.MeshBasicMaterial()
+    );
+    return {
+        id,
+        type: 'core:cube',
+        data: clone(data),
+        position: mesh.position,
+        rotation: mesh.rotation,
+        scale: mesh.scale,
+        mesh
     };
 }
 
@@ -1685,6 +1706,182 @@ test('loading a space into an inactive personal layer stages objects without ins
     ]);
 });
 
+test('the active personal layer can be kept loaded before leaving and unpinned in place', async () => {
+    const harness = createHarness();
+    const destinationLayer = PERSONAL_LAYER + 1;
+    const activeEntity = harness.addEntity(makeEntity('active-retained-cube'));
+    const destinationInfo = {
+        id: destinationLayer,
+        name: 'Destination',
+        owner: OWNER_KEY,
+        spaceId: 'home',
+        created: 12346
+    };
+    harness.manager.layerInfo.set(destinationLayer, clone(destinationInfo));
+    harness.manager.persistedState = {
+        version: 1,
+        savedAt: 1,
+        activeLayer: PERSONAL_LAYER,
+        backgroundLoadedLayers: [],
+        layers: {
+            [destinationLayer]: {
+                spaceId: 'home',
+                layerInfo: clone(destinationInfo),
+                components: [],
+                entities: [makeSavedEntity('destination-cube')]
+            }
+        }
+    };
+
+    assert.equal(
+        await harness.manager.setLayerRuntimeLoaded(PERSONAL_LAYER, true),
+        true
+    );
+    let activeLayer = harness.manager.listLayers().find(
+        ({ id }) => id === PERSONAL_LAYER
+    );
+    assert.equal(activeLayer.selected, true);
+    assert.equal(activeLayer.retained, true);
+    assert.equal(harness.manager._sessionBackgroundLayers.has(PERSONAL_LAYER), true,
+        'an explicit choice also overrides safe-boot suppression for this session');
+
+    await harness.manager._persistState();
+    assert.deepEqual(
+        harness.storageWrites.at(-1).content.backgroundLoadedLayers,
+        [PERSONAL_LAYER]
+    );
+
+    await harness.manager.switchLayer(destinationLayer);
+    assert.equal(harness.entities.get(activeEntity.id)?.mesh?.visible, false);
+    assert.equal(harness.entities.has(activeEntity.id), true,
+        'the layer selected while active remains instantiated after leaving');
+
+    await harness.manager.switchLayer(PERSONAL_LAYER);
+    assert.equal(harness.entities.get(activeEntity.id)?.mesh?.visible, true);
+    assert.equal(
+        await harness.manager.setLayerRuntimeLoaded(PERSONAL_LAYER, false),
+        true
+    );
+    activeLayer = harness.manager.listLayers().find(
+        ({ id }) => id === PERSONAL_LAYER
+    );
+    assert.equal(activeLayer.selected, false);
+    assert.equal(activeLayer.retained, false);
+    assert.equal(harness.entities.has(activeEntity.id), true,
+        'clearing retention does not unload the layer while it is active');
+
+    await harness.manager.switchLayer(destinationLayer);
+    assert.equal(harness.entities.has(activeEntity.id), false,
+        'the unpinned layer releases normally when the user leaves');
+    await harness.manager._persistState();
+    assert.deepEqual(
+        harness.storageWrites.at(-1).content.backgroundLoadedLayers,
+        []
+    );
+    assert.ok(harness.events.some(({ event, payload }) =>
+        event === 'layer:runtime-retention-changed'
+        && payload.layerId === PERSONAL_LAYER
+        && payload.retained === true));
+    assert.ok(harness.events.some(({ event, payload }) =>
+        event === 'layer:runtime-retention-changed'
+        && payload.layerId === PERSONAL_LAYER
+        && payload.retained === false));
+});
+
+test('layer visibility wins after visible renderer runtimes tear down', async () => {
+    const harness = createHarness();
+    const overlayLayer = PERSONAL_LAYER + 1;
+    const destinationLayer = PERSONAL_LAYER + 2;
+    const renderFeatures = new RenderFeatureManager();
+    harness.modulesById.set('core.scene', {
+        api: { getRenderFeatureManager: () => renderFeatures }
+    });
+
+    const definition = createMeshRendererComponentDefinition();
+    assert.equal(definition.runtimeScope, 'visible');
+    const runtimes = new Map();
+    const createRuntime = (entity, layerId) => {
+        const component = {
+            id: `mesh-renderer-${entity.id}`,
+            type: definition.type,
+            enabled: true,
+            properties: clone(definition.defaultProperties)
+        };
+        entity.data.components = [component];
+        const runtime = definition.createRuntime({
+            grid: harness.grid,
+            host: { layerId },
+            object: entity,
+            component,
+            getComponent: () => component,
+            setStatus() {}
+        });
+        runtime.start();
+        runtimes.set(layerId, runtime);
+        return runtime;
+    };
+    const reconcileVisibleRuntimes = () => {
+        const visibleLayers = new Set(harness.manager.getVisibleLayerIds());
+        for (const [layerId, runtime] of runtimes) {
+            if (!visibleLayers.has(layerId)) runtime.destroy();
+        }
+    };
+    harness.grid.modules.on('layer:overlay-changed', reconcileVisibleRuntimes);
+    harness.grid.modules.on('context:changed', reconcileVisibleRuntimes);
+
+    const overlayInfo = {
+        id: overlayLayer,
+        name: 'Overlay',
+        owner: OWNER_KEY,
+        spaceId: 'overlay',
+        created: 12346
+    };
+    harness.manager.layerInfo.set(overlayLayer, overlayInfo);
+    harness.manager.layers.set(overlayLayer, overlayInfo.spaceId);
+    harness.manager.layerEntities.set(overlayLayer, new Set());
+    harness.manager.backgroundLoadedLayers.add(overlayLayer);
+    harness.manager._sessionBackgroundLayers.add(overlayLayer);
+    harness.manager.overlayLayers.add(overlayLayer);
+    const overlayEntity = makeRenderableEntity('overlay-renderer');
+    harness.entities.set(overlayEntity.id, overlayEntity);
+    harness.manager.layerEntities.get(overlayLayer).add(overlayEntity.id);
+    createRuntime(overlayEntity, overlayLayer);
+
+    assert.equal(overlayEntity.mesh.visible, true);
+    assert.equal(await harness.manager.setLayerOverlay(overlayLayer, false), true);
+    assert.equal(overlayEntity.mesh.visible, false,
+        'renderer cleanup cannot reveal an overlay after it is hidden');
+
+    const activeEntity = makeRenderableEntity('retained-renderer');
+    harness.entities.set(activeEntity.id, activeEntity);
+    harness.manager.layerEntities.get(PERSONAL_LAYER).add(activeEntity.id);
+    createRuntime(activeEntity, PERSONAL_LAYER);
+    harness.manager.backgroundLoadedLayers.add(PERSONAL_LAYER);
+    harness.manager._sessionBackgroundLayers.add(PERSONAL_LAYER);
+
+    const destinationInfo = {
+        id: destinationLayer,
+        name: 'Destination',
+        owner: OWNER_KEY,
+        spaceId: 'destination',
+        created: 12347
+    };
+    harness.manager.layerInfo.set(destinationLayer, destinationInfo);
+    harness.manager.layers.set(destinationLayer, destinationInfo.spaceId);
+    harness.manager.layerEntities.set(destinationLayer, new Set());
+
+    await harness.manager.switchLayer(destinationLayer);
+    assert.equal(harness.entities.has(activeEntity.id), true);
+    assert.equal(activeEntity.mesh.visible, false,
+        'renderer cleanup cannot reveal a retained layer after leaving it');
+
+    renderFeatures.destroy();
+    for (const entity of [overlayEntity, activeEntity]) {
+        entity.mesh.geometry.dispose();
+        entity.mesh.material.dispose();
+    }
+});
+
 test('retained personal layers stay instantiated in the background and stop non-destructively', async () => {
     const harness = createHarness();
     const backgroundLayer = PERSONAL_LAYER + 1;
@@ -1903,6 +2100,44 @@ test('loaded layer overlays stay visually ordered without joining the active edi
         'overlay objects stay outside active-layer picking and editing');
     assert.equal(harness.manager.getVisibleEntityIds().has('overlay-cube'), true,
         'separate renderers can include overlay objects without widening edit scope');
+    assert.deepEqual(
+        new Set(harness.manager.getVisibleLayerIds()),
+        new Set([PERSONAL_LAYER, overlayLayer])
+    );
+
+    await harness.manager._processLayerEntityRequest({
+        action: 'spawn',
+        fromPeerId: 'visitor-peer',
+        ownerPublicKey: OWNER_KEY,
+        layerId: overlayLayer,
+        entity: makeSavedEntity('overlay-visitor-spawn')
+    });
+    const visitorSpawn = harness.entities.get('overlay-visitor-spawn');
+    assert.ok(visitorSpawn, 'an allowed remote spawn materializes in the loaded overlay');
+    assert.equal(visitorSpawn.mesh.visible, true);
+    assert.equal(harness.manager.getActiveEntityIds().has(visitorSpawn.id), false);
+    assert.equal(harness.manager.getVisibleEntityIds().has(visitorSpawn.id), true);
+    assert.equal(harness.manager.getEntityLayerId(visitorSpawn.id), overlayLayer);
+    assert.equal(harness.signedBroadcasts.at(-1)?.payload?.layerId, overlayLayer,
+        'the authoritative echo stays scoped to the overlaid layer');
+
+    await harness.manager._processLayerEntityRequest({
+        action: 'move',
+        fromPeerId: 'visitor-peer',
+        ownerPublicKey: OWNER_KEY,
+        layerId: overlayLayer,
+        entityId: visitorSpawn.id,
+        position: { x: 9, y: 8, z: 7 }
+    });
+    assert.deepEqual(
+        {
+            x: visitorSpawn.position.x,
+            y: visitorSpawn.position.y,
+            z: visitorSpawn.position.z
+        },
+        { x: 9, y: 8, z: 7 },
+        'remote overlay changes update the live presentation immediately'
+    );
 
     harness.manager.activeLayer = PLAZA_LAYER;
     harness.manager.context = { type: 'plaza', owner: null, targetLayer: PLAZA_LAYER };

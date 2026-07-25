@@ -80,6 +80,7 @@ export class ModelAnimationComponentRuntime {
         // same mid-sequence cancellation contract Trigger/Timer/StateMachine
         // follow.
         this._finishedGeneration = 0;
+        this._finishedController = null;
         this._onMixerFinished = (event) => {
             if (this.destroyed || event?.action !== this.action) return;
             this.playbackState = 'finished';
@@ -112,10 +113,24 @@ export class ModelAnimationComponentRuntime {
     }
 
     _mayRunFinishedActions() {
-        return mayRunSharedPlaybackSideEffects(
-            this.context,
-            this.context.getComponent()?.properties?.syncPlayback !== false
-        );
+        return this.context.isHostActive?.() !== false
+            && mayRunSharedPlaybackSideEffects(
+                this.context,
+                this.context.getComponent()?.properties?.syncPlayback !== false
+            );
+    }
+
+    _cancelFinishedActions(reason = 'animation-completion-cancelled') {
+        this._finishedGeneration += 1;
+        this._finishedController?.abort(reason);
+        this._finishedController = null;
+    }
+
+    setHostActive(active) {
+        if (active !== false) return false;
+        const hadPendingActions = !!this._finishedController;
+        this._cancelFinishedActions('animation-host-inactive');
+        return hadPendingActions;
     }
 
     async onReplicationRegistered({ restored = false } = {}) {
@@ -329,7 +344,7 @@ export class ModelAnimationComponentRuntime {
         try { previous = JSON.parse(previousSnapshot || 'null'); } catch { /* current source is still valid */ }
         const before = previous?.properties || {};
         const properties = component?.properties || {};
-        this._finishedGeneration += 1;
+        this._cancelFinishedActions('animation-component-updated');
         // Editing a property supersedes the matching transient play override.
         if (before.clip !== properties.clip) this.transientClip = null;
         if (before.speed !== properties.speed) this.transientSpeed = null;
@@ -661,26 +676,39 @@ export class ModelAnimationComponentRuntime {
     }
 
     async _handleFinished(event) {
+        if (!this._mayRunFinishedActions()) return;
+        this._cancelFinishedActions('animation-completion-replaced');
+        const controller = new AbortController();
+        this._finishedController = controller;
         const component = this.context.getComponent();
         const clip = event?.action?.getClip?.()?.name || '';
         const generation = this._finishedGeneration;
-        for (const action of component?.properties?.onFinished || []) {
-            if (this.destroyed || generation !== this._finishedGeneration) return;
-            await this.context.manager?.executeTriggerAction?.(this.context.host, action, {
-                type: 'animation-finished',
-                animationComponentId: component.id,
-                clip
+        try {
+            for (const action of component?.properties?.onFinished || []) {
+                if (this.destroyed || generation !== this._finishedGeneration
+                    || !this._mayRunFinishedActions()) return;
+                await this.context.manager?.executeTriggerAction?.(this.context.host, action, {
+                    type: 'animation-finished',
+                    animationComponentId: component.id,
+                    clip,
+                    _actionSignal: controller.signal
+                });
+            }
+            if (this.destroyed || generation !== this._finishedGeneration
+                || !this._mayRunFinishedActions()) return;
+            // Message triggers on this object can chain from the completion too.
+            this.context.manager?.emitMessage?.(this.context.target, 'animation-finished', {
+                clip,
+                componentId: component?.id || null
+            }, {
+                objectId: this.context.target?.id || null,
+                componentId: component?.id || null
             });
+        } finally {
+            if (this._finishedController === controller) {
+                this._finishedController = null;
+            }
         }
-        if (this.destroyed || generation !== this._finishedGeneration) return;
-        // Message triggers on this object can chain from the completion too.
-        this.context.manager?.emitMessage?.(this.context.target, 'animation-finished', {
-            clip,
-            componentId: component?.id || null
-        }, {
-            objectId: this.context.target?.id || null,
-            componentId: component?.id || null
-        });
     }
 
     getEditorState() {
@@ -719,6 +747,7 @@ export class ModelAnimationComponentRuntime {
     destroy() {
         if (this.destroyed) return;
         this.destroyed = true;
+        this._cancelFinishedActions('animation-runtime-destroyed');
         this.needsUpdate = false;
         this._disposeMixer();
     }
@@ -748,6 +777,7 @@ export function createModelAnimationComponentDefinition() {
         description: 'Plays animation clips from an attached Model component or model file object.',
         category: 'Animation',
         targets: ['object'],
+        runtimeScope: 'visible',
         allowMultiple: false,
         defaultProperties: {
             clip: '',
