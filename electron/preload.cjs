@@ -101,7 +101,7 @@ function findPanelHost(hostId) {
 }
 
 contextBridge.exposeInMainWorld('gridDesktop', Object.freeze({
-    // Spawn a real desktop browser window (ext.web-browser module). The URL
+    // Spawn a real desktop browser window (core.browser). The URL
     // is validated in the main process; only http(s) pages can be opened and
     // the content runs in an isolated session with no bridge of its own.
     async openBrowserWindow(url) {

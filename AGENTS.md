@@ -126,6 +126,7 @@ src/
     ├── physics/                    Spatial queries, fixed-step bodies, controllers
     ├── navigation/                 Nav data/queries, agents, perception, behavior trees
     ├── inventory/                  Per-user file/folder stash window, world drag in/out
+    ├── browser/                    Placeable web panels, desktop browser windows
     ├── voice/                      WebRTC voice, VAD, spatial audio
     └── console/                    In-world console and module commands
 
@@ -155,7 +156,18 @@ Core load order is defined explicitly in `Engine.js`: foundation (`storage`,
 `crypto`, `console`, `users`, `input`), rendering (`scene`, `audio`, `assets`,
 `ui`), collaboration (`network`, `chat`, `permissions`, `entities`, `spaces`,
 `presence`), creator/content systems (`files`, `components`, `physics`,
-`navigation`, `inventory`), voice, then installed external modules. Do not reorder it casually.
+`navigation`, `inventory`, `browser`), voice, then installed external modules.
+Do not reorder it casually. `browser` sits last in the creator/content group
+because it registers a window kind and a console command, and its placed-panel
+owner gate reads `core.users`.
+
+`core.browser` was `ext.web-browser`, an installable external module, until the
+browser-panel follow-up work. Two compatibility obligations came with the move
+and must not be dropped: it also registers the old `ext.web-browser:browser`
+window kind, because placed panels record their kind and nothing rewrites those
+records; and at load it uninstalls a leftover `ext.web-browser` record, because
+both modules would otherwise claim the same window kind and the same `browse`
+command and the registries refuse the second owner rather than choosing.
 
 Supported lifecycle hooks are:
 

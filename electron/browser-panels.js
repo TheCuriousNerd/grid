@@ -50,14 +50,14 @@ const partitionFor = (record) => (
 
 let registry = null;
 let deps = null;
-// Grid windows that currently have at least one panel guest in HTML fullscreen,
-// and the surfaces responsible. See enterGuestFullscreen below for why the
-// window's own fullscreenable flag is what contains it.
+// Grid windows whose `fullscreenable` flag this module has cleared, and the
+// surfaces currently in HTML fullscreen on each. See containWindowFullscreen.
+const containedWindows = new Set(); // owner BrowserWindow
 const fullscreenGuests = new Map(); // owner BrowserWindow -> Set<record>
 
 // A page's fullscreen must fill the BROWSER SURFACE, never the display.
 //
-// Measured on Electron 43, all three states:
+// Measured on Electron 43, every state:
 //   * Deny the `fullscreen` permission (what a panel did before): the page's
 //     requestFullscreen() promise never settles at all — it neither resolves
 //     nor rejects — so a video's fullscreen button is simply dead, forever,
@@ -65,18 +65,47 @@ const fullscreenGuests = new Map(); // owner BrowserWindow -> Set<record>
 //   * Allow it and do nothing else: Chromium promotes the guest's surface AND
 //     Electron fullscreens the embedder BrowserWindow, so the page covers the
 //     entire display. That is the case the old refusal existed to prevent.
-//   * Allow it and clear the embedder window's `fullscreenable` flag first:
-//     the guest is promoted to the window's content size, `enter-full-screen`
-//     never fires on the window, and its bounds are preserved exactly.
-// The third is what a panel wants, so that is what this does. The flag is
-// cleared only for as long as some guest is actually fullscreen and restored
-// afterwards, because a spatial app's own window must stay user-fullscreenable.
+//   * Allow it with the embedder window's `fullscreenable` flag already clear:
+//     the guest is promoted to the window's CONTENT size, `enter-full-screen`
+//     never fires on the window, its bounds are preserved exactly, and the page
+//     can leave again — exitFullscreen() resolves and the guest returns to its
+//     panel box.
 //
-// Ordering matters: the embedder's `enter-html-full-screen` fires BEFORE the
-// guest's, and the window escalation after both, so clearing the flag from
-// either hook lands in time. Clearing it from the window's own
-// `enter-full-screen` does NOT — measured: the window goes fullscreen anyway
-// and then flaps.
+// The flag must be STABLE across a whole enter/exit cycle. Clearing it when a
+// guest enters and restoring it when it leaves — the obvious shape — is a trap:
+// measured, the guest enters fine but can never leave. exitFullscreen()'s
+// promise never settles, `document.fullscreenElement` stays set, and the main
+// process sees leave events the page never acts on, so the page is stuck
+// covering the window. So the flag is cleared once, when a window first gets a
+// panel, and restored only when that window has no panels left and none of them
+// is mid-fullscreen.
+//
+// The cost is explicit: while a Grid window hosts a browser panel, that window
+// cannot enter OS fullscreen. `maximize()` is a separate capability and still
+// works, which is what the window chrome's maximize control uses.
+function containWindowFullscreen(owner) {
+    if (!owner || owner.isDestroyed?.() || containedWindows.has(owner)) return;
+    // If Grid is ALREADY fullscreen, leave the flag alone: clearing it mid-state
+    // is the unstable case, and "fill the Grid window" already means "fill the
+    // display" here, so the escalation is not a downgrade.
+    try {
+        if (owner.isFullScreen()) return;
+        owner.setFullScreenable(false);
+        containedWindows.add(owner);
+    } catch { /* window mid-teardown */ }
+}
+
+function releaseWindowFullscreenContainment(owner) {
+    if (!owner || !containedWindows.has(owner)) return;
+    // Never restore while a guest is still fullscreen — that is exactly the
+    // mid-cycle change that strands the page.
+    if (fullscreenGuests.get(owner)?.size) return;
+    if (registry && registry.countForOwner(owner) > 0) return;
+    containedWindows.delete(owner);
+    if (owner.isDestroyed?.()) return;
+    try { owner.setFullScreenable(true); } catch { /* mid-teardown */ }
+}
+
 function enterGuestFullscreen(record) {
     const owner = record.ownerKey;
     if (!owner || owner.isDestroyed?.()) return;
@@ -86,7 +115,6 @@ function enterGuestFullscreen(record) {
         fullscreenGuests.set(owner, guests);
     }
     guests.add(record);
-    try { owner.setFullScreenable(false); } catch { /* window mid-teardown */ }
     record.fullscreen = true;
     pushState(record);
 }
@@ -97,14 +125,10 @@ function leaveGuestFullscreen(record, { push = true } = {}) {
     const guests = owner ? fullscreenGuests.get(owner) : null;
     if (guests) {
         guests.delete(record);
-        if (guests.size === 0) {
-            fullscreenGuests.delete(owner);
-            if (!owner.isDestroyed?.()) {
-                try { owner.setFullScreenable(true); } catch { /* mid-teardown */ }
-            }
-        }
+        if (guests.size === 0) fullscreenGuests.delete(owner);
     }
     if (push) pushState(record);
+    if (owner) releaseWindowFullscreenContainment(owner);
 }
 
 // Ask the page to drop out of fullscreen. Used whenever Grid — not the page —
@@ -270,11 +294,16 @@ function wireGuest(record, guest) {
     // means one Escape both dismisses in-page UI and gives the keyboard back.
     guest.on('before-input-event', (_event, input) => {
         if (input.type !== 'keyDown' || input.key !== 'Escape') return;
-        // While the page is fullscreen, Escape means "leave fullscreen" —
-        // Chromium does that itself. Handing focus back to Grid here instead
-        // would blur the guest and leave a window-sized page on screen with
-        // its own chrome hidden and no obvious way out.
-        if (record.fullscreen === true) return;
+        // While the page is fullscreen, Escape means "leave fullscreen", and
+        // Grid has to do that itself: measured on Electron 43, Chromium does
+        // NOT exit a <webview> guest's fullscreen on Escape the way it does for
+        // an ordinary tab. Handing focus back to Grid instead would blur the
+        // guest and leave a window-sized page on screen with its own chrome
+        // covered and no way out at all.
+        if (record.fullscreen === true) {
+            exitGuestFullscreen(record);
+            return;
+        }
         const owner = record.ownerKey;
         if (!owner || owner.isDestroyed?.() || owner.webContents?.isDestroyed?.()) return;
         owner.webContents.send('grid:browser-surface-release-focus', {
@@ -421,6 +450,9 @@ export function registerBrowserPanelIpc({ authorizedGridWindow, gridWindowGenera
         const record = registry.mint(owner, gridWindowGeneration(owner), url);
         if (!record) throw new Error('Too many browser panels are open');
         record.persist = payload.persist === true;
+        // Done at mint, before any guest exists, so the flag is already stable
+        // by the time a page can ask for fullscreen.
+        containWindowFullscreen(owner);
         return {
             surfaceId: record.surfaceId,
             partition: surfacePartitionAttribute(record.token),
@@ -447,6 +479,8 @@ export function registerBrowserPanelIpc({ authorizedGridWindow, gridWindowGenera
             const owner = record.ownerKey;
             leaveGuestFullscreen(record, { push: false });
             registry.release(record.surfaceId);
+            // After the release, so the surface no longer counts against it.
+            releaseWindowFullscreenContainment(owner);
             if (record.guest && !record.guest.isDestroyed()) record.guest.close();
             if (url && !owner.isDestroyed()) {
                 try {
@@ -512,6 +546,7 @@ export function registerBrowserPanelIpc({ authorizedGridWindow, gridWindowGenera
         const record = resolve(event, payload.surfaceId);
         leaveGuestFullscreen(record, { push: false });
         registry.release(record.surfaceId);
+        releaseWindowFullscreenContainment(record.ownerKey);
         const guest = record.guest;
         if (guest && !guest.isDestroyed()) guest.close();
         return { destroyed: true };
@@ -531,9 +566,10 @@ export function releaseBrowserPanelsForWindow(win) {
         leaveGuestFullscreen(record, { push: false });
         if (record.guest && !record.guest.isDestroyed()) record.guest.close();
     }
-    // The window is going away; drop any residual bookkeeping for it rather
-    // than leaving it as a Map key.
+    // The window is going away; drop its bookkeeping rather than leaving it as
+    // a Map/Set key. No flag to restore — the window is closing.
     fullscreenGuests.delete(win);
+    containedWindows.delete(win);
 }
 
 export function releaseBrowserPanelGeneration(win, generation) {
@@ -542,4 +578,8 @@ export function releaseBrowserPanelGeneration(win, generation) {
         leaveGuestFullscreen(record, { push: false });
         if (record.guest && !record.guest.isDestroyed()) record.guest.close();
     }
+    // A reloading renderer keeps its window, so the flag must come back if it
+    // has no panels left — otherwise reloading Grid once would cost the window
+    // its OS fullscreen for the rest of the session.
+    releaseWindowFullscreenContainment(win);
 }

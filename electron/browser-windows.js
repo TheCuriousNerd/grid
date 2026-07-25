@@ -1,4 +1,4 @@
-// External browser windows for the ext.web-browser module.
+// External browser windows for core.browser.
 //
 // Each browser is a real desktop BrowserWindow: a small "shell" page (served
 // from the same trusted HTTP origin as the Grid renderer) draws the toolbar,

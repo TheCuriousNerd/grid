@@ -213,7 +213,7 @@ app.whenReady().then(async () => {
         console.error('Failed to start background server:', e);
     }
 
-    // External browser windows (ext.web-browser module). The toolbar shell
+    // External browser windows (core.browser). The toolbar shell
     // page is served from the same trusted HTTP origin as the Grid renderer.
     setupExternalBrowserWindows({
         resolveShellUrl: () => isViteRendererDev
