@@ -9,6 +9,7 @@ import {
     isGridInternalDrag,
     normalizeFileDataPolicy
 } from '../src/modules/core/files/FileManager.js';
+import { DirectoryEntity } from '../src/modules/core/files/entities/DirectoryEntity.js';
 import { FileEntity } from '../src/modules/core/files/entities/FileEntity.js';
 import { Entity } from '../src/modules/core/entities/Entity.js';
 import CoreFiles, { refreshFileVisualBehavior } from '../src/modules/core/files/index.js';
@@ -3927,6 +3928,133 @@ test('folder import skips reference-sized children and copies smaller siblings',
     assert.deepEqual(entity.data.children.map((child) => child.name), ['small.bin']);
     assert.match(notifications.at(-1)?.message || '', /skipped 1 large file/i);
     assert.match(notifications.at(-1)?.message || '', /drop individually/i);
+});
+
+// A folder whose spawn loop is still running owns entities that exist in the
+// scene but are not yet listed in childEntities. Collapsing or destroying the
+// folder has to account for them, or they stay in the world forever with
+// nothing left to despawn them.
+function makePendingFolder(children) {
+    const spawned = [];
+    const removed = [];
+    const pending = [];
+    const directory = Object.assign(Object.create(DirectoryEntity.prototype), {
+        id: 'pending-expand-folder',
+        data: { name: 'Pending', owner: 'local-key' },
+        position: new THREE.Vector3(),
+        children,
+        childEntities: [],
+        childContainer: new THREE.Group(),
+        platform: null,
+        platformGrid: null,
+        expanded: true,
+        _emit() {},
+        grid: {
+            modules: {
+                get: (id) => id === 'core.entities'
+                    ? {
+                        api: {
+                            remove: (entityId) => removed.push(entityId),
+                            spawn: (type, data) => new Promise((resolve) => {
+                                const entity = { id: `spawned-${spawned.length}` };
+                                spawned.push({ type, data, entity });
+                                pending.push(() => resolve(entity));
+                            })
+                        }
+                    }
+                    : null
+            }
+        }
+    });
+    // Settle the spawn the loop is currently waiting on.
+    const settle = async () => {
+        pending.shift()?.();
+        await new Promise((resolve) => setImmediate(resolve));
+    };
+    return { directory, spawned, removed, settle };
+}
+
+test('collapsing a folder mid-expand removes the child that spawns late', async () => {
+    const { directory, spawned, removed, settle } = makePendingFolder([
+        { cid: 'a', name: 'a.txt' },
+        { cid: 'b', name: 'b.txt' },
+        { cid: 'c', name: 'c.txt' }
+    ]);
+
+    const expansion = directory.expand();
+    await settle(); // first child lands while the folder is still open
+    assert.deepEqual(directory.childEntities, ['spawned-0']);
+    assert.equal(spawned.length, 2, 'the second child is already in flight');
+
+    directory.expanded = false;
+    directory.collapse();
+    assert.deepEqual(removed, ['spawned-0'],
+        'collapse despawns what the loop had already handed over');
+
+    await settle(); // the in-flight child resolves onto a collapsed folder
+    await expansion;
+
+    assert.equal(spawned.length, 2, 'the superseded loop stops spawning');
+    assert.deepEqual(removed, ['spawned-0', 'spawned-1'],
+        'the child that finished after the collapse is removed too');
+    assert.deepEqual(directory.childEntities, []);
+});
+
+test('destroying a folder mid-expand leaves no orphaned children', async () => {
+    const { directory, spawned, removed, settle } = makePendingFolder([
+        { cid: 'a', name: 'a.txt' },
+        { cid: 'b', name: 'b.txt' },
+        { cid: 'c', name: 'c.txt' }
+    ]);
+
+    const expansion = directory.expand();
+    await settle();
+    assert.deepEqual(directory.childEntities, ['spawned-0']);
+
+    directory.onDestroy();
+    await settle();
+    await expansion;
+
+    assert.equal(spawned.length, 2, 'no child spawns onto a destroyed folder');
+    assert.deepEqual(removed, ['spawned-0', 'spawned-1']);
+    assert.deepEqual(directory.childEntities, []);
+    assert.equal(directory.platform, null);
+
+    // A re-expand after destroy would rebuild the platform and repopulate the
+    // scene from a folder core.entities has already dropped.
+    await directory.expand();
+    assert.equal(spawned.length, 2);
+    assert.equal(directory.platform, null);
+});
+
+test('overlapping folder refreshes spawn each child exactly once', async () => {
+    const children = [{ cid: 'a', name: 'a.txt' }, { cid: 'b', name: 'b.txt' }];
+    const { directory, spawned, removed, settle } = makePendingFolder(children);
+    directory.updateCountLabel = () => {};
+
+    const expansion = directory.expand();
+    await settle();
+
+    // Two adds land back to back while the first expansion is still spawning:
+    // unserialized refreshes would interleave and duplicate the metadata.
+    children.push({ cid: 'c', name: 'c.txt' });
+    const first = directory._refreshExpanded();
+    children.push({ cid: 'd', name: 'd.txt' });
+    const second = directory._refreshExpanded();
+
+    for (let i = 0; i < 12; i++) await settle();
+    await Promise.all([expansion, first, second]);
+
+    const live = spawned
+        .filter(({ entity }) => !removed.includes(entity.id))
+        .map(({ data }) => data.childId);
+    assert.deepEqual(live, ['a', 'b', 'c', 'd'],
+        'the last refresh owns the platform, with no leftovers from earlier runs');
+    assert.deepEqual(
+        directory.childEntities,
+        spawned.filter(({ entity }) => !removed.includes(entity.id))
+            .map(({ entity }) => entity.id),
+        'every live child is tracked for despawn');
 });
 
 test('automatic downloads emit terminal events for unreachable and cached providers', async (t) => {
