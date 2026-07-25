@@ -64,7 +64,8 @@ const FORWARDED_PANEL_KEY_CODES = new Set([
     'KeyF',      // friends
     'KeyP',      // party
     'KeyN',      // network
-    'KeyH'       // help
+    'KeyH',      // help
+    'KeyB'       // browser
 ]);
 
 export function isForwardedPanelKeyCode(code) {
