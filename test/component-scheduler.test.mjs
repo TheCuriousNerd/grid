@@ -94,12 +94,52 @@ test('executable ordering uses deterministic UTF-16 code-unit comparison', () =>
     scheduler.destroy();
 });
 
+test('independent registrations defer compilation without disturbing executable order', () => {
+    const calls = [];
+    const scheduler = new ComponentScheduler({ budgets: generousBudgets });
+    scheduler.registerTask(task('fixed-a', 'fixed', calls, { continuous: true }));
+    scheduler.registerTask(task('update-b', 'update', calls, { continuous: true }));
+    scheduler.runFrame(1 / 60);
+    assert.deepEqual(calls, ['fixed-a', 'update-b']);
+    assert.equal(scheduler.compiled.has('update'), true);
+    assert.equal(scheduler.compiled.has('fixed'), true);
+
+    // A space load registers thousands of runtimes that declare no dependency
+    // and that nothing depends on. Those cannot introduce a cycle, so they may
+    // not recompile the graph: only their own phase is invalidated, and the
+    // order is rebuilt once at the next frame.
+    scheduler.registerTask(task('update-a', 'update', calls, { continuous: true }));
+    assert.equal(scheduler.compiled.has('update'), false,
+        'the registered task\'s phase is invalidated');
+    assert.equal(scheduler.compiled.has('fixed'), true,
+        'an unrelated phase keeps its compiled order');
+
+    calls.length = 0;
+    scheduler.runFrame(1 / 60);
+    assert.deepEqual(calls, ['fixed-a', 'update-a', 'update-b'],
+        'a deferred compile still orders by stable key, not registration order');
+
+    // A task that something already refers to does change edges, so its
+    // registration compiles eagerly and can still be rejected.
+    scheduler.registerTask(task('update-c', 'update', calls, {
+        continuous: true, after: ['update-late']
+    }));
+    assert.equal(scheduler.compiled.has('update'), true, 'a declared dependency compiles eagerly');
+    assert.throws(() => scheduler.registerTask(task('update-late', 'update', calls, {
+        after: ['update-c']
+    })), ComponentScheduleCycleError);
+    assert.equal(scheduler.getTaskStatus('update-late'), null);
+    scheduler.destroy();
+});
+
 test('cycles and contradictory cross-phase edges fail atomically with actionable paths', () => {
     const scheduler = new ComponentScheduler({ budgets: generousBudgets });
     scheduler.registerTask({
         id: 'alpha', instanceId: 'alpha', type: 'probe', phase: 'update',
         after: ['beta'], run() {}
     });
+    const compiledUpdate = scheduler.compiled.get('update');
+    assert.ok(compiledUpdate, 'a declared dependency compiles its phase eagerly');
     assert.throws(() => scheduler.registerTask({
         id: 'beta', instanceId: 'beta', type: 'probe', phase: 'update',
         after: ['alpha'], run() {}
@@ -110,6 +150,10 @@ test('cycles and contradictory cross-phase edges fail atomically with actionable
         return true;
     });
     assert.equal(scheduler.getTaskStatus('beta'), null, 'rejected graph mutation leaves no task');
+    assert.equal(scheduler.compiled.get('update'), compiledUpdate,
+        'a rolled-back registration restores the compiled order it invalidated');
+    assert.equal(scheduler.instanceMetrics.has('beta'), false,
+        'a rolled-back registration leaves no instance metrics behind');
 
     scheduler.registerTask({
         id: 'pre', instanceId: 'pre', type: 'probe', phase: 'pre-render', run() {}

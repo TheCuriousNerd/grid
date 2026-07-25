@@ -563,7 +563,9 @@ export default {
             if (object?._deferComponentRuntime) return;
             this.runtime?.reconcileObject(object || id);
         });
-        const syncTargets = () => {
+        this._pendingTargetSync = false;
+        this._syncTargets = () => {
+            this._pendingTargetSync = false;
             this.runtime?.syncActiveObjects();
             this.runtime?.syncActiveSpace();
             // Remote snapshots construct component runtimes before the visiting
@@ -572,18 +574,36 @@ export default {
             // replication identity without needing an authored edit.
             this.runtime?.refreshReplicationRegistrations?.();
         };
+        // Loading a space emits these repeatedly, one or more per layer, and
+        // each full sync walks every loaded entity. Coalesce them into one
+        // dirty flag drained at the next frame instead of re-running the whole
+        // reconcile once per event.
+        const requestTargetSync = () => { this._pendingTargetSync = true; };
         for (const event of [
-            'context:changed', 'space:components-changed', 'world:replaced',
-            'layer:runtime-loaded', 'layer:runtime-released', 'layer:runtime-backgrounded',
-            'layer:overlay-changed'
+            'space:components-changed', 'world:replaced', 'layer:runtime-loaded'
         ]) {
-            grid.modules.on(event, syncTargets);
+            grid.modules.on(event, requestTargetSync);
+        }
+        // Visibility transitions cannot be deferred. SpaceManager reasserts
+        // layer-owned mesh visibility immediately after emitting these, because
+        // tearing down a visible-scoped renderer runtime restores the mesh
+        // state it captured while the layer was shown. Reconciling a frame
+        // later would put that teardown after the reassert and leave a hidden
+        // layer visible. Syncing here also drains anything already coalesced,
+        // so no deferred work can outlive the reassert either.
+        for (const event of [
+            'context:changed', 'layer:overlay-changed',
+            'layer:runtime-released', 'layer:runtime-backgrounded'
+        ]) {
+            grid.modules.on(event, () => this._syncTargets());
         }
         grid.modules.on('component:editor-focus', ({ target, componentId } = {}) => {
             this.runtime?.setEditorFocus(target, componentId);
         });
         const enterActiveSpace = (reason, payload = {}) => {
-            syncTargets();
+            // Entering a space dispatches space-enter immediately afterwards,
+            // so this one path needs its hosts reconciled in the same tick.
+            this._syncTargets();
             const spaces = this.grid.modules.get('core.spaces');
             const layerId = spaces?.api?.getActiveLayer?.();
             if (layerId === undefined || layerId === null) return;
@@ -595,8 +615,7 @@ export default {
         grid.modules.on('space:loaded', (payload = {}) => {
             const activeLayer = this.grid.modules.get('core.spaces')?.api?.getActiveLayer?.();
             if (Number(payload.layer) !== Number(activeLayer)) {
-                this.runtime?.syncActiveObjects();
-                this.runtime?.syncActiveSpace();
+                requestTargetSync();
                 return;
             }
             enterActiveSpace('space-loaded', payload);
@@ -739,6 +758,7 @@ export default {
     },
 
     onUpdate(deltaTime) {
+        this._flushTargetSync();
         this.runtime?.update(deltaTime);
         if (!this._replicationUpdate && this.replication?.update) {
             const update = Promise.resolve(this.replication.update())
@@ -1298,6 +1318,17 @@ export default {
     _reconcileAll() {
         this.runtime?.syncActiveObjects();
         this.runtime?.syncActiveSpace();
+    },
+
+    /**
+     * Drain a target sync requested by a space/layer/context event. Callers
+     * that need reconciled hosts inside the emitting tick call this directly;
+     * everything else rides the next frame.
+     */
+    _flushTargetSync() {
+        if (!this._pendingTargetSync) return false;
+        this._syncTargets?.();
+        return true;
     },
 
     api: {
