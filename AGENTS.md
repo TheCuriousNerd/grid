@@ -292,6 +292,26 @@ Help tab history as an unavailable page until their module returns.
 
 File entities synchronize metadata manifests; bytes are keyed by SHA-256, stored locally, transferred in chunks, verified, and re-seeded by downloaders. Never embed large file bytes in entity snapshots.
 
+Joining a space is expected to bring its content with it, so three transfer
+rules hold together and should not be relaxed one at a time:
+
+- The default data policy auto-downloads remote files (`autoDownload: 'always'`),
+  bounded by `remoteCacheCapBytes` and `cleanupAfterDays`. Remote placeholders
+  stay visible either way; Cyberdeck → Data still offers Never/Small.
+- A download asks the recorded uploader first and then the host of the space
+  being visited, because a file placed by a visitor who has since left still
+  lives in the host's layer. A provider the user has **blocked** ends the
+  request; a stand-in must never route around a block. An offline provider is
+  parked in `_providerWaits` and retried on `peer-joined`/`connected` rather
+  than failing permanently, and those waits survive a `core.files` reload.
+- On the provider side, the owner of a personal layer may serve any
+  non-`assetReference` hash present in that layer to a requester who already
+  passed `canUserVisitLayer` — that requester receives the whole layer snapshot
+  on entry, so this widens the route rather than the audience. Component and
+  module assets still require the manifest owner's signed, space-bound
+  capability, because that JSON is collaborator editable. Plaza sharing is
+  unchanged and stays strictly owner-signed.
+
 `FileEntity` supports images, video, audio, documents, code/text, archives, and GLB/GLTF/OBJ/STL/PLY/FBX models. Model parsing is asynchronous, so keep the placeholder and failure fallback valid. Media elements are lazy, and spatial audio uses the listener exposed by `core.audio`.
 
 Text, JSON, and PDF files open in managed `file-viewer` windows through `WorldInteractions`. Images have an in-space visibility toggle; audio/video normally play on their entity with `MediaControls`.
