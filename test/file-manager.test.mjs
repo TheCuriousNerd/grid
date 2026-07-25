@@ -879,13 +879,11 @@ test('file data policy normalization is bounded and preserves explicit zero caps
         remoteCacheCapBytes: 0,
         cleanupAfterDays: 0
     }), {
+        ...DEFAULT_FILE_DATA_POLICY,
         autoDownload: 'small',
         autoDownloadMaxBytes: 0,
         remoteCacheCapBytes: 0,
-        cleanupAfterDays: 0,
-        modelPreviewMaxBytes: 16 * MIB,
-        referenceLargeLocalFiles: false,
-        localReferenceThresholdBytes: 1024 * 1024 * 1024
+        cleanupAfterDays: 0
     });
     assert.deepEqual(
         normalizeFileDataPolicy({ autoDownload: 'surprise', remoteCacheCapBytes: -1 }),
@@ -897,13 +895,12 @@ test('file data policy normalization is bounded and preserves explicit zero caps
         cleanupAfterDays: 2.7,
         modelPreviewMaxBytes: Number.MAX_SAFE_INTEGER
     }), {
+        ...DEFAULT_FILE_DATA_POLICY,
         autoDownload: 'always',
         autoDownloadMaxBytes: 12,
         remoteCacheCapBytes: 34,
         cleanupAfterDays: 2,
-        modelPreviewMaxBytes: 512 * MIB,
-        referenceLargeLocalFiles: false,
-        localReferenceThresholdBytes: 1024 * 1024 * 1024
+        modelPreviewMaxBytes: 5 * 1024 * MIB
     });
     assert.deepEqual(normalizeFileDataPolicy({
         referenceLargeLocalFiles: true,
@@ -913,6 +910,52 @@ test('file data policy normalization is bounded and preserves explicit zero caps
         referenceLargeLocalFiles: true,
         localReferenceThresholdBytes: 12
     });
+});
+
+test('preview budgets clamp bytes, vertices, and texture dimensions', () => {
+    const raised = normalizeFileDataPolicy({
+        modelPreviewMaxBytes: 2048 * MIB,
+        modelPreviewMaxVertices: 8_000_000,
+        imagePreviewMaxBytes: 1024 * MIB,
+        imagePreviewMaxDimension: 8192,
+        animatedImagePreviewMaxDimension: 4096
+    });
+    assert.equal(raised.modelPreviewMaxBytes, 2048 * MIB, '2 GiB model previews are allowed');
+    assert.equal(raised.modelPreviewMaxVertices, 8_000_000);
+    assert.equal(raised.imagePreviewMaxBytes, 1024 * MIB);
+    assert.equal(raised.imagePreviewMaxDimension, 8192);
+    assert.equal(raised.animatedImagePreviewMaxDimension, 4096);
+
+    const clamped = normalizeFileDataPolicy({
+        modelPreviewMaxBytes: Number.MAX_SAFE_INTEGER,
+        modelPreviewMaxVertices: Number.MAX_SAFE_INTEGER,
+        imagePreviewMaxBytes: Number.MAX_SAFE_INTEGER,
+        imagePreviewMaxDimension: 99999,
+        animatedImagePreviewMaxDimension: 8
+    });
+    assert.equal(clamped.modelPreviewMaxBytes, 5 * 1024 * MIB);
+    assert.equal(clamped.imagePreviewMaxBytes, 5 * 1024 * MIB);
+    assert.equal(clamped.modelPreviewMaxVertices, 64_000_000);
+    assert.equal(clamped.imagePreviewMaxDimension, 16384);
+    assert.equal(clamped.animatedImagePreviewMaxDimension, 64,
+        'a degenerate texture ceiling is raised to the usable minimum');
+
+    // Zero disables a preview kind; a zero or malformed dimension has no such
+    // meaning, so it falls back to the default rather than to an empty texture.
+    const zeroed = normalizeFileDataPolicy({
+        modelPreviewMaxBytes: 0,
+        imagePreviewMaxBytes: 0,
+        modelPreviewMaxVertices: 0,
+        imagePreviewMaxDimension: 0,
+        animatedImagePreviewMaxDimension: -5
+    });
+    assert.equal(zeroed.modelPreviewMaxBytes, 0);
+    assert.equal(zeroed.imagePreviewMaxBytes, 0);
+    assert.equal(zeroed.modelPreviewMaxVertices, 0);
+    assert.equal(zeroed.imagePreviewMaxDimension,
+        DEFAULT_FILE_DATA_POLICY.imagePreviewMaxDimension);
+    assert.equal(zeroed.animatedImagePreviewMaxDimension,
+        DEFAULT_FILE_DATA_POLICY.animatedImagePreviewMaxDimension);
 });
 
 test('local storage catalog includes managed copies, references, and broken references with manifest names', async () => {
@@ -1772,12 +1815,18 @@ test('local file opening preserves MIME types and streams very large files', asy
 
 test('file data policy persists model preview limits and refreshes live file entities', async () => {
     const applied = [];
+    const images = [];
     const entity = {
         id: 'model-id',
         type: 'core:file',
         modelGroup: {},
+        imagePlane: {},
         applyModelPreviewLimit(limit) {
             applied.push(limit);
+            return true;
+        },
+        applyImagePreviewLimit(limits) {
+            images.push(limits);
             return true;
         }
     };
@@ -1795,11 +1844,136 @@ test('file data policy persists model preview limits and refreshes live file ent
     assert.equal(updated.modelPreviewMaxBytes, 32 * MIB);
     assert.equal(manager.getModelPreviewLimitBytes(), 32 * MIB);
     assert.deepEqual(applied, [32 * MIB]);
+    assert.deepEqual(images, [], 'a model-only change leaves image textures alone');
 
     await manager.setDownloadCachePolicy(
         { modelPreviewMaxBytes: 32 * MIB },
         { enforceCap: false });
     assert.deepEqual(applied, [32 * MIB]);
+
+    // The geometry budget gates the same previews, so it refreshes them too.
+    await manager.setDownloadCachePolicy(
+        { modelPreviewMaxVertices: 500_000 },
+        { enforceCap: false });
+    assert.deepEqual(applied, [32 * MIB, 32 * MIB]);
+    assert.deepEqual(images, []);
+
+    await manager.setDownloadCachePolicy(
+        { imagePreviewMaxDimension: 4096 },
+        { enforceCap: false });
+    assert.deepEqual(applied, [32 * MIB, 32 * MIB], 'an image change leaves models alone');
+    assert.equal(images.length, 1);
+    assert.deepEqual(images[0], {
+        modelMaxBytes: 32 * MIB,
+        modelMaxVertices: 500_000,
+        imageMaxBytes: 64 * MIB,
+        imageMaxDimension: 4096,
+        animatedImageMaxDimension: 1024
+    });
+    assert.deepEqual(manager.getPreviewLimits(), images[0]);
+});
+
+test('image preview budget unloads oversized pictures and reloads when raised', async () => {
+    const sourceSize = 80 * MIB;
+    let limits = {
+        modelMaxBytes: 16 * MIB,
+        modelMaxVertices: 2_000_000,
+        imageMaxBytes: 64 * MIB,
+        imageMaxDimension: 2048,
+        animatedImageMaxDimension: 1024
+    };
+    const files = {
+        api: {
+            async getAuthoritativeFileSize() { return sourceSize; },
+            getPreviewLimits() { return limits; }
+        }
+    };
+    let loads = 0;
+    let disposals = 0;
+    const entity = Object.assign(Object.create(FileEntity.prototype), {
+        id: 'big-image',
+        type: 'core:file',
+        data: { name: 'huge.png', mimeType: 'image/png', size: sourceSize },
+        grid: { modules: { get: (id) => (id === 'core.files' ? files : null) } },
+        imagePlane: { material: { needsUpdate: false } },
+        _loadImagePreview() {
+            loads++;
+            this._previewLoaded = true;
+        },
+        _disposeImagePreview() {
+            disposals++;
+            this._previewLoaded = false;
+        }
+    });
+
+    assert.equal(await entity.applyImagePreviewLimit(), false);
+    assert.equal(loads, 0, 'an oversized image is never decoded');
+    assert.equal(disposals, 1);
+
+    limits = { ...limits, imageMaxBytes: 128 * MIB };
+    assert.equal(await entity.applyImagePreviewLimit(), true);
+    assert.equal(loads, 1);
+    assert.equal(entity._imagePreviewLimits.imageMaxBytes, 128 * MIB);
+
+    // A resolution change re-decodes an in-budget picture at the new ceiling.
+    limits = { ...limits, imageMaxDimension: 4096 };
+    assert.equal(await entity.applyImagePreviewLimit(), true);
+    assert.equal(loads, 2);
+    assert.equal(entity._imagePreviewLimits.imageMaxDimension, 4096);
+});
+
+test('geometry budget gates model previews independently of source size', async () => {
+    const sourceSize = 4 * MIB;
+    let limits = {
+        modelMaxBytes: 16 * MIB,
+        modelMaxVertices: 8,
+        imageMaxBytes: 64 * MIB,
+        imageMaxDimension: 2048,
+        animatedImageMaxDimension: 1024
+    };
+    const files = {
+        api: {
+            async getAuthoritativeFileSize() { return sourceSize; },
+            getModelPreviewLimitBytes() { return limits.modelMaxBytes; },
+            getPreviewLimits() { return limits; },
+            async ensureBlob() { return new Blob([new Uint8Array([1, 2, 3])], { type: 'model/stl' }); }
+        }
+    };
+    const entity = Object.assign(Object.create(FileEntity.prototype), {
+        id: 'dense-model',
+        type: 'core:file',
+        data: {
+            name: 'dense.stl',
+            mimeType: 'model/stl',
+            size: sourceSize,
+            showModel: true
+        },
+        grid: { modules: { get: (id) => (id === 'core.files' ? files : null) } },
+        mesh: new THREE.Group(),
+        modelGroup: new THREE.Group(),
+        placeholderGroup: new THREE.Group(),
+        async _parseModelBlob() {
+            // A box carries 24 vertices — over the 8-vertex budget below.
+            return new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), new THREE.MeshBasicMaterial());
+        }
+    });
+    entity.mesh.add(entity.placeholderGroup, entity.modelGroup);
+
+    await entity._load3DModelPreview();
+    assert.notEqual(entity._modelLoaded, true, 'a model over the vertex budget stays a placeholder');
+    assert.equal(entity.modelGroup.children.length, 0);
+
+    limits = { ...limits, modelMaxVertices: 1000 };
+    assert.equal(await entity.applyModelPreviewLimit(), true);
+    assert.equal(entity._modelLoaded, true);
+    assert.equal(entity._modelVertexCount, 24);
+
+    limits = { ...limits, modelMaxVertices: 8 };
+    assert.equal(await entity.applyModelPreviewLimit(), false,
+        'lowering the budget unloads a model that already parsed');
+    assert.equal(entity._modelLoaded, false);
+    assert.equal(entity.modelGroup.children.length, 0);
+    assert.equal(entity.placeholderGroup.visible, true);
 });
 
 test('model preview limit skips, retries, and unloads an existing preview', async () => {

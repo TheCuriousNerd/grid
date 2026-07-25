@@ -15,7 +15,10 @@ import {
     CATALOG_RETRY_DELAYS_MS,
     LocalFileProperties
 } from '../src/modules/core/inventory/LocalFileProperties.js';
-import { createFileDataView } from '../src/modules/core/ui/FileDataView.js';
+import {
+    createDataManagerView,
+    createFileDataView
+} from '../src/modules/core/ui/FileDataView.js';
 import { PrefabPane } from '../src/modules/core/inventory/ObjectTemplatePane.js';
 import { StoredItemProperties } from '../src/modules/core/inventory/StoredItemProperties.js';
 import { HelpMenu } from '../src/modules/core/ui/HelpMenu.js';
@@ -2420,6 +2423,86 @@ test('local file lookups distrust a stale Inventory pane before reporting a file
     await assert.rejects(() => inventory._findLocalFile('d'.repeat(64)));
     assert.equal(await inventory._findLocalFile(wanted), fresh,
         'a pane that has the row still answers without the catalog');
+});
+
+test('Previews settings edit every preview budget and save them in one policy write', async (t) => {
+    const { document, grid } = createHarness(t);
+    grid.ctx = { setTimeout: () => 0 };
+    let policy = {
+        modelPreviewMaxBytes: 16 * 1024 * 1024,
+        modelPreviewMaxVertices: 2_000_000,
+        imagePreviewMaxBytes: 64 * 1024 * 1024,
+        imagePreviewMaxDimension: 2048,
+        animatedImagePreviewMaxDimension: 1024
+    };
+    const saved = [];
+    grid.modules.get = (id) => id === 'core.files' ? {
+        api: {
+            getDownloadCachePolicy: () => ({ ...policy }),
+            setDownloadCachePolicy: (next) => {
+                saved.push(next);
+                policy = { ...policy, ...next };
+                return { ...policy };
+            }
+        }
+    } : null;
+
+    const view = createDataManagerView(grid, { initialTab: 'previews' });
+    document.body.appendChild(view);
+    await new Promise((resolve) => setImmediate(resolve));
+
+    const inputs = [];
+    const collect = (node) => {
+        if (node.className.includes('file-data-input')) inputs.push(node);
+        for (const child of node.children) collect(child);
+    };
+    collect(view);
+    const [modelLimit, modelVertices, imageLimit, imageDimension, animatedDimension] = inputs;
+    assert.equal(inputs.length, 5, 'models and images each carry their own budgets');
+    assert.deepEqual(inputs.map((input) => input.value),
+        ['16', '2000000', '64', '2048', '1024'],
+        'the saved policy is shown in MiB, vertices, and pixels');
+    assert.equal(modelLimit.max, '5120', 'model previews go up to 5 GiB, still entered in MiB');
+    assert.equal(imageLimit.max, '5120');
+
+    modelLimit.value = '2048';
+    modelVertices.value = '6000000';
+    imageLimit.value = '512';
+    imageDimension.value = '4096';
+    animatedDimension.value = '2048';
+    modelLimit.dispatch('input');
+
+    const buttons = [];
+    const collectButtons = (node) => {
+        if (node.className.includes('file-data-btn')) buttons.push(node);
+        for (const child of node.children) collectButtons(child);
+    };
+    collectButtons(view);
+    buttons.find((button) => button.textContent === 'Save preview settings').dispatch('click');
+    await new Promise((resolve) => setImmediate(resolve));
+
+    assert.equal(saved.length, 1, 'one policy write carries every budget');
+    assert.equal(saved[0].modelPreviewMaxBytes, 2048 * 1024 * 1024);
+    assert.equal(saved[0].modelPreviewMaxVertices, 6_000_000);
+    assert.equal(saved[0].imagePreviewMaxBytes, 512 * 1024 * 1024);
+    assert.equal(saved[0].imagePreviewMaxDimension, 4096);
+    assert.equal(saved[0].animatedImagePreviewMaxDimension, 2048);
+
+    // Over-max entries are clamped rather than rejected on save.
+    modelLimit.value = '999999';
+    animatedDimension.value = '1';
+    modelLimit.dispatch('input');
+    buttons.find((button) => button.textContent === 'Save preview settings').dispatch('click');
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(saved[1].modelPreviewMaxBytes, 5 * 1024 * 1024 * 1024);
+    assert.equal(saved[1].animatedImagePreviewMaxDimension, 64);
+
+    buttons.find((button) => button.textContent === 'Restore defaults').dispatch('click');
+    assert.deepEqual(inputs.map((input) => input.value),
+        ['16', '2000000', '64', '2048', '1024']);
+    assert.equal(saved.length, 2, 'restoring defaults fills the fields without writing them');
+
+    view._disposeFileDataView?.();
 });
 
 test('local file Data reports transfer state without offering an unservable transfer', async (t) => {
