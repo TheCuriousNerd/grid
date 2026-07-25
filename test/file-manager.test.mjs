@@ -4450,6 +4450,211 @@ test('large transfer pulls one bounded chunk at a time and resumes a durable par
     assert.equal(provider.activeUploads.size, 0);
 });
 
+test('one file pulls disjoint chunks from multiple complete seeders', async (t) => {
+    const bytes = new Uint8Array(CHUNK_BYTES + 97);
+    for (let i = 0; i < bytes.length; i++) bytes[i] = (i * 19 + 11) & 0xff;
+    const hash = createHash('sha256').update(bytes).digest('hex');
+    const hostKey = 'swarm-host-key';
+    const seederKey = 'swarm-seeder-key';
+    const requesterKey = 'swarm-requester-key';
+    const fileId = 'swarm-file';
+    const visiting = { type: 'visiting', owner: hostKey, targetLayer: 0 };
+    const manifest = {
+        id: fileId,
+        name: 'swarm.bin',
+        size: bytes.byteLength,
+        hash,
+        owner: hostKey
+    };
+    const localEntity = (id) => ({
+        id,
+        type: 'core:file',
+        data: { ...manifest, id, state: 'local' }
+    });
+
+    const hub = new NetworkHub();
+    const hostNetwork = hub.add('swarm-host-peer', hostKey);
+    const sendFromHost = hostNetwork.sendSignedToPeer;
+    hostNetwork.sendSignedToPeer = async (peerId, type, payload) => {
+        // Let the fellow seeder finish its handshake before the host's first
+        // chunk arrives, making the two in-flight assignments deterministic.
+        if (type === 'file-fetch-chunk') {
+            await new Promise((resolve) => setImmediate(resolve));
+        }
+        return await sendFromHost(peerId, type, payload);
+    };
+    const host = new FileManager(makeGrid({
+        network: hostNetwork,
+        storage: makeStorage(),
+        entity: localEntity('swarm-host-file'),
+        userKey: hostKey
+    }));
+    const seeder = new FileManager(makeGrid({
+        network: hub.add('swarm-seeder-peer', seederKey),
+        storage: makeStorage(),
+        entity: localEntity('swarm-seeder-file'),
+        userKey: seederKey,
+        context: visiting,
+        colocated: [requesterKey]
+    }));
+    const requesterStorage = makeStorage();
+    const requesterEntity = {
+        id: fileId,
+        type: 'core:file',
+        data: { ...manifest, state: 'remote' },
+        updateVisualState(state) { this.data.state = state; },
+        setTransferProgress(progress) { this.progress = progress; }
+    };
+    const requester = new FileManager(makeGrid({
+        network: hub.add('swarm-requester-peer', requesterKey),
+        storage: requesterStorage,
+        entity: requesterEntity,
+        userKey: requesterKey,
+        context: visiting,
+        colocated: [seederKey]
+    }));
+    t.after(() => {
+        host.destroy();
+        seeder.destroy();
+        requester.destroy();
+    });
+
+    host.blobsByHash.set(hash, new Blob([bytes]));
+    seeder.blobsByHash.set(hash, new Blob([bytes]));
+    host._setupTransferHandlers();
+    seeder._setupTransferHandlers();
+    requester._setupTransferHandlers();
+
+    const completed = waitFor(requester, 'transfer-complete');
+    assert.equal((await requester.requestTransfer(fileId, hostKey)).ok, true);
+    const snapshot = await completed;
+
+    assert.equal(snapshot.state, 'available');
+    assert.equal(snapshot.contributorCount, 2);
+    assert.deepEqual(new Set(snapshot.providers), new Set([hostKey, seederKey]));
+    assert.deepEqual(requesterStorage.blobs.get(hash), bytes);
+    assert.ok(hub.maxOutstandingChunkRequests >= 2,
+        'two peers hold different chunks in flight at the same time');
+    assert.deepEqual(
+        hub.messages
+            .filter((message) =>
+                message.from === 'swarm-requester-peer' &&
+                message.type === 'file-fetch-chunk-request')
+            .map((message) => [message.to, message.seq])
+            .sort((a, b) => a[1] - b[1]),
+        [
+            ['swarm-host-peer', 0],
+            ['swarm-seeder-peer', 1]
+        ]);
+    await hub.flush();
+    assert.equal(host.activeUploads.size, 0);
+    assert.equal(seeder.activeUploads.size, 0);
+});
+
+test('a failed swarm peer only requeues its chunk onto a surviving peer', async (t) => {
+    const bytes = new Uint8Array(CHUNK_BYTES + 41);
+    for (let i = 0; i < bytes.length; i++) bytes[i] = (i * 13 + 5) & 0xff;
+    const hash = createHash('sha256').update(bytes).digest('hex');
+    const hostKey = 'swarm-failover-host-key';
+    const seederKey = 'swarm-failover-seeder-key';
+    const requesterKey = 'swarm-failover-requester-key';
+    const fileId = 'swarm-failover-file';
+    const visiting = { type: 'visiting', owner: hostKey, targetLayer: 0 };
+    const manifest = {
+        id: fileId,
+        name: 'swarm-failover.bin',
+        size: bytes.byteLength,
+        hash,
+        owner: hostKey
+    };
+    const providerEntity = (id) => ({
+        id,
+        type: 'core:file',
+        data: { ...manifest, id, state: 'local' }
+    });
+
+    const hub = new NetworkHub();
+    const hostNetwork = hub.add('swarm-failover-host-peer', hostKey);
+    const hostSend = hostNetwork.sendSignedToPeer;
+    hostNetwork.sendSignedToPeer = async (peerId, type, payload) => {
+        if (type === 'file-fetch-chunk') {
+            await new Promise((resolve) => setImmediate(resolve));
+        }
+        return await hostSend(peerId, type, payload);
+    };
+    const seederNetwork = hub.add('swarm-failover-seeder-peer', seederKey);
+    const seederSend = seederNetwork.sendSignedToPeer;
+    seederNetwork.sendSignedToPeer = async (peerId, type, payload) => {
+        if (type === 'file-fetch-chunk') return false;
+        return await seederSend(peerId, type, payload);
+    };
+    const host = new FileManager(makeGrid({
+        network: hostNetwork,
+        storage: makeStorage(),
+        entity: providerEntity('swarm-failover-host-file'),
+        userKey: hostKey
+    }));
+    const seeder = new FileManager(makeGrid({
+        network: seederNetwork,
+        storage: makeStorage(),
+        entity: providerEntity('swarm-failover-seeder-file'),
+        userKey: seederKey,
+        context: visiting,
+        colocated: [requesterKey]
+    }));
+    const requesterStorage = makeStorage();
+    const requester = new FileManager(makeGrid({
+        network: hub.add('swarm-failover-requester-peer', requesterKey),
+        storage: requesterStorage,
+        entity: {
+            id: fileId,
+            type: 'core:file',
+            data: { ...manifest, state: 'remote' },
+            updateVisualState(state) { this.data.state = state; },
+            setTransferProgress(progress) { this.progress = progress; }
+        },
+        userKey: requesterKey,
+        context: visiting,
+        colocated: [seederKey]
+    }));
+    t.after(() => {
+        host.destroy();
+        seeder.destroy();
+        requester.destroy();
+    });
+    host.blobsByHash.set(hash, new Blob([bytes]));
+    seeder.blobsByHash.set(hash, new Blob([bytes]));
+    host._setupTransferHandlers();
+    seeder._setupTransferHandlers();
+    requester._setupTransferHandlers();
+
+    const failures = [];
+    requester.on('transfer-failed', (snapshot) => failures.push(snapshot));
+    const completed = waitFor(requester, 'transfer-complete');
+    assert.equal((await requester.requestTransfer(fileId, hostKey)).ok, true);
+    const snapshot = await completed;
+
+    assert.equal(snapshot.state, 'available');
+    assert.equal(snapshot.contributorCount, 1);
+    assert.deepEqual(snapshot.providers, [hostKey]);
+    assert.equal(failures.length, 0);
+    assert.deepEqual(requesterStorage.blobs.get(hash), bytes);
+    assert.deepEqual(
+        hub.messages
+            .filter((message) =>
+                message.from === 'swarm-failover-requester-peer' &&
+                message.type === 'file-fetch-chunk-request')
+            .map((message) => [message.to, message.seq]),
+        [
+            ['swarm-failover-host-peer', 0],
+            ['swarm-failover-seeder-peer', 1],
+            ['swarm-failover-host-peer', 1]
+        ]);
+    await hub.flush();
+    assert.equal(host.activeUploads.size, 0);
+    assert.equal(seeder.activeUploads.size, 0);
+});
+
 test('a chunk-zero partial session race observes the durable winner without sharing its token',
     async (t) => {
     const bytes = new Uint8Array(Buffer.from('session-race-content'));
@@ -4937,7 +5142,7 @@ test('provider serves each missing chunk once within byte and lifetime budgets',
     });
     await hub.flush();
     const upload = provider.activeUploads.get(requestId);
-    assert.equal(upload.nextSeq, 1);
+    assert.deepEqual([...upload.servedSet], []);
     assert.equal(upload.remainingByteBudget, 5);
 
     requester.sendMessage('provider-peer', {
@@ -4958,7 +5163,6 @@ test('provider serves each missing chunk once within byte and lifetime budgets',
     assert.equal(chunks[0].payload.data.length, 8);
     assert.deepEqual([...upload.servedSet], [1]);
     assert.equal(upload.remainingByteBudget, 0);
-    assert.equal(upload.nextSeq, null);
 
     provider._cancelUpload(upload);
     assert.equal(provider.activeUploads.has(requestId), false);
