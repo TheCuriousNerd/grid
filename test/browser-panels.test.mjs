@@ -407,7 +407,7 @@ test('only Grid chords are taken from a focused guest, and only as a whole key',
     assert.equal(classifyPanelKey({}), null);
 
     // The forwarded set is exactly Grid's window toggles.
-    for (const code of ['Backquote', 'KeyM', 'KeyO', 'KeyI', 'KeyC', 'KeyF', 'KeyP', 'KeyN', 'KeyH']) {
+    for (const code of ['Backquote', 'KeyM', 'KeyO', 'KeyI', 'KeyC', 'KeyF', 'KeyP', 'KeyN', 'KeyH', 'KeyB']) {
         assert.equal(isForwardedPanelKeyCode(code), true, code);
         assert.equal(classifyPanelKey(key({ code, control: true, shift: true })), 'forward', code);
     }

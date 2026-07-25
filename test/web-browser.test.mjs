@@ -45,7 +45,15 @@ function createFakeGrid() {
         logs: [],
         installed: [],
         uninstalled: [],
-        notifications: []
+        notifications: [],
+        bindings: new Map(),
+        actions: new Map(),
+        managedWindows: new Set()
+    };
+    const inputApi = {
+        bind(code, action) { state.bindings.set(code, action); },
+        on(action, handler) { state.actions.set(action, handler); },
+        off(action) { state.actions.delete(action); }
     };
     const ui = {
         registerWindowKind(kind, builder) {
@@ -82,8 +90,11 @@ function createFakeGrid() {
         hooks: ctx.hooks,
         modules: {
             get(id) {
-                if (id === 'core.ui') return { api: ui };
+                if (id === 'core.ui') {
+                    return { api: ui, windowManager: { windows: state.managedWindows } };
+                }
                 if (id === 'core.console') return { api: consoleApi };
+                if (id === 'core.input') return { api: inputApi };
                 return null;
             },
             on() {},
@@ -505,4 +516,86 @@ test('panel zoom is stored per host, profile-scoped, and bounded', () => {
     const bare = { modules: { get: () => null } };
     assert.equal(readHostZoom('example.com', bare), null);
     assert.equal(rememberHostZoom('example.com', 2, bare), false);
+});
+
+test('B toggles the desktop browser panel and leaves placed ones alone', async (t) => {
+    globalThis.document = createStubDocument();
+    t.after(() => { delete globalThis.document; });
+    const { grid, state, ctx } = createFakeGrid();
+    await webBrowser.onLoad(grid, ctx);
+    t.after(() => webBrowser.onUnload(grid, { reloading: false }));
+
+    // Registered as a default binding, so a user who rebound B keeps their choice.
+    assert.equal(state.bindings.get('KeyB'), 'toggleBrowser');
+    const fire = state.actions.get('toggleBrowser');
+    assert.equal(typeof fire, 'function');
+
+    // Nothing open: the key opens a panel.
+    fire();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(state.windows.length, 1);
+    assert.equal(state.windows[0].kind, CORE_BROWSER_WINDOW_KIND);
+
+    const makeWindow = (over = {}) => ({
+        kind: CORE_BROWSER_WINDOW_KIND,
+        entityId: null,
+        minimized: false,
+        el: { style: { zIndex: '10' } },
+        closed: 0,
+        activated: 0,
+        close() { this.closed++; },
+        activate() { this.activated++; },
+        ...over
+    });
+
+    // An open desktop panel is closed rather than duplicated.
+    const desktop = makeWindow();
+    state.managedWindows.add(desktop);
+    fire();
+    assert.equal(desktop.closed, 1);
+    assert.equal(state.windows.length, 1, 'no second panel was opened');
+
+    // A minimized one is brought back instead — it is not on screen to close.
+    desktop.minimized = true;
+    fire();
+    assert.equal(desktop.activated, 1);
+    assert.equal(desktop.closed, 1);
+    state.managedWindows.delete(desktop);
+
+    // A panel PLACED in the world is not the desktop copy, so B opens a fresh
+    // desktop panel and leaves the placed one where the user put it.
+    const placed = makeWindow({ entityId: 'anchor-1' });
+    state.managedWindows.add(placed);
+    fire();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(placed.closed, 0);
+    assert.equal(placed.activated, 0);
+    assert.equal(state.windows.length, 2);
+    state.managedWindows.delete(placed);
+
+    // With several desktop panels the key acts on the topmost, so it operates on
+    // the one the user is actually looking at.
+    const lower = makeWindow({ el: { style: { zIndex: '5' } } });
+    const upper = makeWindow({ el: { style: { zIndex: '42' } } });
+    state.managedWindows.add(lower);
+    state.managedWindows.add(upper);
+    fire();
+    assert.equal(upper.closed, 1);
+    assert.equal(lower.closed, 0);
+    state.managedWindows.clear();
+
+    // A panel placed by the OLD external module carries the legacy kind and must
+    // still be recognised.
+    const legacy = makeWindow({ kind: LEGACY_WEB_BROWSER_WINDOW_KIND });
+    state.managedWindows.add(legacy);
+    fire();
+    assert.equal(legacy.closed, 1);
+
+    // The handler is removed on unload, so a reload cannot leave two listeners
+    // opening two panels for one keypress.
+    webBrowser.onUnload(grid, { reloading: false });
+    for (const dispose of ctx.used) {
+        if (typeof dispose === 'function') dispose();
+    }
+    assert.equal(state.actions.has('toggleBrowser'), false);
 });

@@ -68,7 +68,7 @@ const panelShadowRoots = new WeakMap(); // host element -> ShadowRoot
 // which keys may be relayed, and this side refuses anything else so a bug or a
 // hostile message on the channel cannot turn the panel into a keylogger.
 const REPLAYABLE_PANEL_KEY_CODES = new Set([
-    'Backquote', 'KeyM', 'KeyO', 'KeyI', 'KeyC', 'KeyF', 'KeyP', 'KeyN', 'KeyH'
+    'Backquote', 'KeyM', 'KeyO', 'KeyI', 'KeyC', 'KeyF', 'KeyP', 'KeyN', 'KeyH', 'KeyB'
 ]);
 
 function replayPanelKey(replay) {

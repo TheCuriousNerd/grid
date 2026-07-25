@@ -357,7 +357,11 @@ Bindings are user-rebindable; register actions through `core.input` rather than 
 - Q/E: rotate; right-drag: look
 - Escape: main menu/cancel active interaction; profile switch, create, and lock live in the menu
 - M: Space Map; O: Objects; I: Inventory; C: Cyberdeck; F: Friends; P: Party; N: Network;
-  H: Help; backquote: console
+  H: Help; B: Browser; backquote: console
+- Inside a focused browser panel the page owns single keys, so those toggles are
+  reachable as Ctrl/Cmd+Shift plus the same key; Escape hands the keyboard back.
+  The forwarded set is fixed in the main process (`electron/browser-panel-policy.js`)
+  and deliberately excludes held movement and world editing.
 - Ctrl/Cmd+Z: undo; Ctrl/Cmd+Shift+Z or Ctrl+Y: redo; Ctrl/Cmd+D: duplicate
 - Shift during transforms: snap; 1/2/3 during free transform: move/rotate/scale
 

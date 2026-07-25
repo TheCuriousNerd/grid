@@ -26,6 +26,12 @@ export const LEGACY_WEB_BROWSER_WINDOW_KIND = 'ext.web-browser:browser';
 // Retained as the historical export name so existing imports keep working.
 export const WEB_BROWSER_WINDOW_KIND = CORE_BROWSER_WINDOW_KIND;
 export const LEGACY_MODULE_ID = 'ext.web-browser';
+// Both ids, because a panel placed by the old module still carries the legacy one
+// and the B key should act on it like any other.
+export const BROWSER_WINDOW_KINDS = new Set([
+    CORE_BROWSER_WINDOW_KIND,
+    LEGACY_WEB_BROWSER_WINDOW_KIND
+]);
 export const DEFAULT_START_URL = 'https://duckduckgo.com/';
 
 // Mirrors electron/browser-urls.js sanitizeBrowserUrl. The Electron main
@@ -539,6 +545,37 @@ export default {
         };
     },
 
+    // B, matching every other Grid window toggle. Toggles the DESKTOP panel only;
+    // copies placed into the world stay, exactly as I does for the Inventory.
+    //
+    // A second press closes the panel, which discards that browsing session — the
+    // uniform behaviour of Grid's toggles is worth more than special-casing this
+    // one, and `browse <url>` still opens additional panels for anyone who wants
+    // several. The topmost panel is chosen rather than an arbitrary match, so with
+    // more than one open the key acts on the one the user is looking at.
+    toggle() {
+        const windowManager = this.grid?.modules?.get?.('core.ui')?.windowManager;
+        if (!windowManager) return false;
+        const desktopPanels = [...windowManager.windows].filter(
+            (win) => BROWSER_WINDOW_KINDS.has(win.kind) && !win.entityId);
+        const topmost = desktopPanels.reduce((best, win) => {
+            const depth = Number.parseInt(win.el?.style?.zIndex || '0', 10) || 0;
+            const bestDepth = Number.parseInt(best?.el?.style?.zIndex || '0', 10) || 0;
+            return !best || depth >= bestDepth ? win : best;
+        }, null);
+        if (topmost) {
+            // Minimized counts as "not on screen", so bring it back rather than
+            // closing something the user cannot currently see.
+            if (topmost.minimized) topmost.activate();
+            else topmost.close();
+            return true;
+        }
+        this.api?.open?.(null, { mode: 'panel' }).catch(() => {
+            // Over the panel cap, or core.ui is mid-reload.
+        });
+        return true;
+    },
+
     // One-time migration off the installable `ext.web-browser`. Uses the public
     // uninstall path so the disable flag is pruned too, and stays quiet when
     // there is nothing to migrate (the overwhelmingly common case).
@@ -600,6 +637,23 @@ export default {
             ctx.use(ui?.registerWindowKind?.(kind, buildPanel));
         }
 
+        // B opens the browser, alongside M/O/I/C/F/P/N/H. `bind` records a default
+        // that defers to a saved custom layout, so a user who rebound B keeps
+        // their choice. core.input's emitter is not context tracked (hot-reload
+        // rule 2), so the handler reference is kept and removed with off().
+        const input = grid.modules.get('core.input')?.api;
+        if (input?.bind && input?.on) {
+            input.bind('KeyB', 'toggleBrowser');
+            this._toggleHandler = () => this.toggle();
+            input.on('toggleBrowser', this._toggleHandler);
+            ctx.use(() => {
+                // Resolved live: core.input may have hot-swapped since load.
+                const live = this.grid?.modules?.get?.('core.input')?.api;
+                if (this._toggleHandler) live?.off?.('toggleBrowser', this._toggleHandler);
+                this._toggleHandler = null;
+            });
+        }
+
         // Retire the external module this one replaces. Both would register the
         // same window kind and the same `browse` command, and the registries
         // refuse a second owner rather than silently letting one win — so this
@@ -619,9 +673,12 @@ export default {
             keywords: ['browser', 'web', 'internet', 'url', 'browse', 'full screen'],
             related: ['console', 'windows'],
             html: `
-                <p>Run <code>browse &lt;url&gt;</code> in the Console to open a web page.
-                Only <code>http(s)</code> addresses are accepted; a bare host like
-                <code>example.com</code> is opened over https.</p>
+                <p>Press <strong>B</strong> to open a browser panel, or run
+                <code>browse &lt;url&gt;</code> in the Console to go straight to a
+                page. Only <code>http(s)</code> addresses are accepted; a bare host
+                like <code>example.com</code> is opened over https. B toggles the
+                panel on your desktop — panels you have placed into the world stay
+                where they are.</p>
                 <p>The page opens inside Grid: a managed window that can be placed
                 into the 3D world like any other Grid window. Running
                 <code>browse</code> with no address opens the panel on its empty
