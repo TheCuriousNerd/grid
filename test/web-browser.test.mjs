@@ -1314,7 +1314,9 @@ test('the way out of full screen gets out of the way, unless nothing vouched for
     });
     assert.equal(leave.style.display, 'block');
     assert.equal(leave.style.opacity, '1');
-    t.mock.timers.tick(3000);
+    t.mock.timers.tick(900);
+    assert.equal(leave.style.opacity, '1', 'still readable a moment in');
+    t.mock.timers.tick(600);
     assert.equal(leave.style.opacity, '0');
     assert.equal(leave.style.pointerEvents, 'none', 'a faded button must not swallow clicks');
 
@@ -1425,5 +1427,41 @@ test('tabs can be dragged into a different order, and the order is remembered', 
     await middle.fire('pointermove', { clientX: 152, pointerId: 2 });
     await middle.fire('pointerup', { pointerId: 2 });
     assert.deepEqual(labels(), before, 'two pixels of slop is not a drag');
+    await content._gridBrowserPanel.release();
+});
+
+test('a full-screen page leaves the title bar alone, so the window still moves', async (t) => {
+    const { grid } = createStorageGrid();
+    globalThis.grid = grid;
+    t.after(() => { delete globalThis.grid; });
+    const doc = createPanelDocument();
+    const bridge = createPanelBridge();
+    const content = buildBrowserGuestContent({ url: 'https://example.com/' }, doc, bridge);
+    await settle();
+    // Stand in for the window body the panel is mounted in: its offset inside the
+    // window is the title bar's height.
+    const body = new PanelFakeElement('div', doc);
+    body.offsetTop = 33;
+    body.appendChild(content);
+
+    bridge.push('surface-1', {
+        url: 'https://example.com/', fullscreen: true, fullscreenContained: true,
+        fullscreenTrusted: true
+    });
+    // Everything below the title bar, and not a pixel of the bar itself: a drag
+    // begun inside the panel is taken over by the page, so the bar has to stay
+    // reachable for the window to remain movable.
+    assert.equal(content.style.position, 'absolute');
+    assert.equal(content.style.inset, '0');
+    assert.equal(content.style.top, '33px');
+    // The insets size it; its own 100% height would otherwise push the page past
+    // the bottom of the window by the height of the title bar.
+    assert.equal(content.style.height, 'auto');
+    assert.equal(content.style.width, 'auto');
+
+    bridge.push('surface-1', { url: 'https://example.com/', fullscreen: false });
+    assert.equal(content.style.top, '');
+    assert.equal(content.style.position, '');
+    assert.equal(content.style.height, '100%', 'and it fills the body again');
     await content._gridBrowserPanel.release();
 });

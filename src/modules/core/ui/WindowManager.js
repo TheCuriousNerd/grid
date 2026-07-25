@@ -2158,12 +2158,16 @@ export class WindowManager {
             return true;
         };
 
-        header.addEventListener('mousedown', (e) => {
-            const chromeButtons = [
-                closeBtn, minimizeBtn, maximizeBtn, toggle3dBtn, privacyBtn, move3dBtn
-            ];
-            if (e.button !== 0 || chromeButtons.some((btn) => btn.contains(e.target))) return;
-            if (beginPlacedDrag(e)) return;
+        // Dragging by the title bar. Kept as its own function because the
+        // condition it encodes is subtle: a drag can only be started from
+        // something OUTSIDE the window's body. Measured with a browser panel — a
+        // press inside the body is delivered, and then every move goes to the
+        // page's own process, so the window never follows. That is why content
+        // which wants the whole window (a page in full screen) is inset below this
+        // bar rather than covering it.
+        const beginWindowDrag = (e) => {
+            if (!this.windows.has(win) || e.button !== 0) return false;
+            if (beginPlacedDrag(e)) return true;
             e.preventDefault();
 
             const offsetX = e.clientX - el.offsetLeft;
@@ -2179,6 +2183,15 @@ export class WindowManager {
             };
             window.addEventListener('mousemove', move);
             window.addEventListener('mouseup', up);
+            return true;
+        };
+
+        header.addEventListener('mousedown', (e) => {
+            const chromeButtons = [
+                closeBtn, minimizeBtn, maximizeBtn, toggle3dBtn, privacyBtn, move3dBtn
+            ];
+            if (e.button !== 0 || chromeButtons.some((btn) => btn.contains(e.target))) return;
+            beginWindowDrag(e);
         });
 
         // The dedicated grip makes the 3D move path visible instead of
@@ -2222,6 +2235,13 @@ export class WindowManager {
             win.resizeObserver = new ResizeObserver(() => this._onWindowElementResize(win));
             win.resizeObserver.observe(el);
         }
+        // A back-reference from the content node to its own window, so content can
+        // close itself or start a drag without the code that BUILT it having to
+        // hand the handle over. That distinction matters for adopted windows: a
+        // kind builder returns options before the window exists, so it has no
+        // handle to pass on, and a panel rebuilt from an anchor would otherwise be
+        // the one case unable to act on its own window.
+        if (content && typeof content === 'object') content._gridWindowHandle = win;
         return win;
     }
 

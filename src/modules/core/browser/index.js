@@ -615,16 +615,14 @@ export default {
                     restoreTabs: session?.tabs,
                     restoreActiveIndex: session?.activeIndex
                 });
-                const handle = uiApi.createWindow({
+                // core.ui attaches the handle to the content node itself, for every
+                // window including the adopted ones a kind builder rebuilds — so
+                // the panel can close its own window whichever way it was made.
+                uiApi.createWindow({
                     kind: WEB_BROWSER_WINDOW_KIND,
                     params,
                     ...self._windowOptions(content)
                 });
-                // Lets the panel close its own window when its last tab closes,
-                // or after handing a page to a desktop browser window. Adopted
-                // panels are rebuilt by the kind builder and have no handle;
-                // they open a fresh tab instead.
-                content._gridWindowHandle = handle;
                 return { desktop: false, url };
             }
         };
