@@ -62,10 +62,12 @@ npm run test:templates  # Compatibility alias for existing automation
 npm run test:modules    # Source module loading, reload rollback, hash pins
 npm run test:addons     # Self-contained server add-on discovery and routing
 npm run test:inventory  # Inventory, module chips, Cyberdeck surfaces
+npm run test:browser    # Browsed-content policy: guest URLs, sessions, panels, menus
+npm run test:code-ide   # Code IDE add-on
 npm run build           # Browser bundle in dist/, including PDF runtime assets
 npm run preview         # Preview dist/; run the backend separately for full features
 npm run build:mac       # macOS package in dist-electron/
-npm run build:win       # 32-bit Windows portable build in dist-electron/
+npm run build:win       # Windows portable builds (x64 + 32-bit) in dist-electron/
 npm run build:all       # macOS, then Windows
 ```
 
@@ -371,7 +373,8 @@ Choose tests based on the changed surface, and report what was not exercised.
 | Server/network/storage | `npm run smoke:test`; targeted WebSocket/API behavior |
 | Module lifecycle/registry | Reload self plus `core.network`, `core.ui`, `core.scene`, `core.entities`; unload and disable/enable |
 | Entity/world interaction | Spawn, persist/reload, select/raycast, transform, undo/redo, delete/restore |
-| Managed window | Desktop drag/resize/scroll, place in 3D, wheel, resize, retract, persistence reload |
+| Managed window | Desktop drag/resize/scroll/maximize, place in 3D, wheel, resize, retract, persistence reload; a resize must reach a second profile |
+| Browsed web content | `npm run test:browser`; the panel reload matrix below; right-click, full screen, zoom, and Ctrl/Cmd+Shift shortcuts in both a desktop and a placed panel |
 | Managed widget | `npm run test:widgets`; dock/free drag, movement lock, persistence, UI reload |
 | Help/manual page | `npm run test:help`; links/history/search, owner unload, UI reload, placed-window restore |
 | Files/models/media | Fresh local bytes, persisted blob restore, remote/transfer path, cleanup |
@@ -385,6 +388,32 @@ Choose tests based on the changed surface, and report what was not exercised.
 | Profiles/identity/chat signing | Create, wrong-password rejection, unlock, switch/lock, password change, backup/import, legacy migration, and signed-message reload |
 
 The automated smoke suite covers server boot, peer discovery, room broadcast, direct-message routing, and voice signaling. It is not a UI or Electron end-to-end suite.
+
+### The browser panel reload matrix
+
+Unit tests do not prove any of the panel's lifecycle works. Drive the real app:
+
+```bash
+DEV_LOCAL_DATA=true GRID_DISABLE_P2P=true node_modules/.bin/electron electron/main.js --remote-debugging-port=9222
+```
+
+The profile gate blocks engine boot until a profile is chosen, so click "Continue
+as Guest" (first run) or the guest `button.profile-card`. Guests are separate CDP
+targets (`type: "webview"`), so state inside them can be measured directly.
+
+Then, with a panel open: reload `core.browser` twice, then `core.ui`,
+`core.network`, `core.scene`, `core.entities`, then unload. After each step
+`gridDesktop.browserPanel.count()` must return to zero and no `webview` target
+may be left behind. Place and retract a panel at least twice as well — each cycle
+destroys and recreates the guest, which is the case the surface token exists to
+survive.
+
+Two things in this area are measurements rather than documented Electron
+behaviour, and both must be re-measured on every Electron bump: the
+`webPreferences.partition` rewrite in `will-attach-webview`, and Electron's
+webview calling `attachShadow` in the main world (which is the only reason
+`src/core/guestIsolation.js` exists — with the lock removed, main-world code can
+capture the element and read the guest's cookies).
 
 ## Recent PR Invariants to Preserve
 
@@ -403,3 +432,15 @@ The automated smoke suite covers server boot, peer discovery, room broadcast, di
   material-shader, and camera-effect systems. GC must consider every local
   profile and fail closed; custom shaders remain default-off, opt-in, bounded
   renderer inputs rather than general script execution.
+- PR #155 added the in-Grid browser panel: a real `<webview>` guest in a managed
+  window that composites and hit-tests through the CSS3D underlay. The follow-up
+  work moved it to `core.browser`, took Electron to 43, and added full screen
+  contained to the window, a Grid-owned guest context menu, a forwarded
+  Ctrl/Cmd+Shift shortcut layer, guest focus containment, per-site zoom, and a
+  per-session PAC that blackholes hostnames resolving to loopback. Preserve:
+  the two panel partitions and the pop-out's are never unified in any direction;
+  identity rides in the `partition` attribute because nothing else survives
+  re-attach; the embedder window's `fullscreenable` flag must stay STABLE across a
+  guest's whole full-screen cycle; no context-menu item may use a `role`; and the
+  forwarded-key allowlist stays in the main process so a module cannot ask it to
+  relay arbitrary keystrokes out of a page.
