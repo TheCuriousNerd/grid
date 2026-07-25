@@ -54,13 +54,13 @@ async function createSignedProof(data, identity = null) {
 }
 
 class AgentClient {
-    constructor(url, origin = 'http://localhost:5173') {
+    constructor(url, origin = 'http://localhost:5173', identity = null) {
         this.url = url;
         this.origin = origin;
         this.socket = null;
         this.messages = [];
         this.counter = 1;
-        this.identity = createIdentity();
+        this.identity = identity || createIdentity();
     }
 
     async open() {
@@ -92,7 +92,12 @@ class AgentClient {
         }
         const challengeMessage = await this.waitFor((message) => message.type === 'session/challenge');
         await this.sendSignedConnect(challengeMessage.payload);
-        const pairing = await this.waitFor((message) => message.type === 'session/pairing-required');
+        const response = await this.waitFor((message) =>
+            message.type === 'session/ready' ||
+            message.type === 'session/pairing-required'
+        );
+        if (response.type === 'session/ready') return response;
+        const pairing = response;
         const nextChallenge = await this.waitFor((message) =>
             message.type === 'session/challenge' &&
             message.payload?.challengeId !== challengeMessage.payload?.challengeId);
@@ -859,6 +864,75 @@ test('AI Dev resumes profile threads after host restart and clears them only on 
         await firstHost?.close();
         await secondHost?.close();
         await fs.rm(dataDir, { recursive: true, force: true });
+    }
+});
+
+test('AI Dev shares one durable capability session across same-profile connections', async () => {
+    const previousAdapter = process.env.GRID_AI_DEV_ADAPTER;
+    process.env.GRID_AI_DEV_ADAPTER = 'mock';
+    const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'grid-ai-dev-same-profile-'));
+    const identity = createIdentity();
+    let started = await startServer(44720, dataDir);
+    const first = new AgentClient(
+        `ws://127.0.0.1:${started.port}/api/addons/ai-dev`,
+        'http://localhost:5173',
+        identity
+    );
+    const second = new AgentClient(
+        `ws://127.0.0.1:${started.port}/api/addons/ai-dev`,
+        'http://127.0.0.1:5173',
+        identity
+    );
+    let restarted = null;
+    let third = null;
+    try {
+        await first.open();
+        const firstReady = await first.connect();
+        const firstThread = await first.request('thread/start', { mode: 'module' });
+        assert.equal(firstThread.ok, true);
+
+        await second.open();
+        const secondReady = await second.connect();
+        assert.equal(secondReady.payload.sessionId, firstReady.payload.sessionId);
+        assert.equal(secondReady.payload.sessionSecret, firstReady.payload.sessionSecret);
+        assert.deepEqual(secondReady.payload.threads.map((thread) => thread.threadId), [
+            firstThread.value.threadId
+        ]);
+
+        const secondThread = await second.request('thread/start', { mode: 'module' });
+        assert.equal(secondThread.ok, true);
+        await Promise.all([first.close(), second.close()]);
+        await closeStarted(started);
+        started = null;
+
+        restarted = await startServer(44720, dataDir);
+        third = new AgentClient(
+            `ws://127.0.0.1:${restarted.port}/api/addons/ai-dev`,
+            'http://localhost:5173',
+            identity
+        );
+        await third.open();
+        const restored = await third.connect();
+        assert.deepEqual(
+            restored.payload.threads.map((thread) => thread.threadId).sort(),
+            [firstThread.value.threadId, secondThread.value.threadId].sort()
+        );
+
+        const cleared = await third.request('data/clear');
+        assert.equal(cleared.ok, true);
+        assert.equal(cleared.value.deletedThreads, 2);
+        const saved = JSON.parse(await fs.readFile(
+            path.join(dataDir, '.addons', 'ai-dev', 'threads.json'),
+            'utf8'
+        ));
+        assert.deepEqual(saved.profiles, []);
+    } finally {
+        await Promise.allSettled([first.close(), second.close(), third?.close()]);
+        if (started) await closeStarted(started);
+        if (restarted) await closeStarted(restarted);
+        await fs.rm(dataDir, { recursive: true, force: true });
+        if (previousAdapter === undefined) delete process.env.GRID_AI_DEV_ADAPTER;
+        else process.env.GRID_AI_DEV_ADAPTER = previousAdapter;
     }
 });
 
