@@ -7,8 +7,8 @@ import SceneModule, {
     CAMERA_MODE_TRANSITION_DURATION,
     DEFAULT_THIRD_PERSON_POSITION_OFFSET,
     DEFAULT_THIRD_PERSON_ROTATION_OFFSET,
+    MAX_LOOK_PITCH,
     MAX_THIRD_PERSON_DISTANCE,
-    MAX_THIRD_PERSON_ORBIT_PITCH,
     MAX_THIRD_PERSON_POSITION_OFFSET,
     MAX_THIRD_PERSON_ROTATION_OFFSET,
     MIN_THIRD_PERSON_DISTANCE,
@@ -31,6 +31,8 @@ const MODULE_METHODS = [
     '_captureThirdPersonViewRotation',
     '_rotateThirdPersonOrbitOnWorldY',
     '_rotateThirdPersonOrbitOnLocalX',
+    '_rotateFirstPersonPitch',
+    '_levelFlippedFirstPersonPose',
     '_reconcileExternalThirdPersonCameraChange',
     '_getMovementPosition',
     '_emitThirdPersonOffsetsChanged',
@@ -38,6 +40,39 @@ const MODULE_METHODS = [
     'handleInput',
     'onCanvasWheel'
 ];
+
+const IDLE_KEYS = Object.freeze({
+    forward: false,
+    backward: false,
+    left: false,
+    right: false,
+    up: false,
+    down: false,
+    sprint: false,
+    rotateLeft: false,
+    rotateRight: false
+});
+
+// Mouse deltas are consumed once, so each handleInput() call applies only the
+// movement staged for it.
+function createLookInput() {
+    let pending = { x: 0, y: 0 };
+    return {
+        getKeys: () => ({ ...IDLE_KEYS }),
+        getMouseDelta: () => {
+            const delta = pending;
+            pending = { x: 0, y: 0 };
+            return delta;
+        },
+        look: (x, y) => {
+            pending = { x, y };
+        }
+    };
+}
+
+function cameraOrientation(camera) {
+    return new THREE.Euler().setFromQuaternion(camera.quaternion, 'YXZ');
+}
 
 function createHarness({ walkMode = false, input = null } = {}) {
     const camera = new THREE.PerspectiveCamera();
@@ -592,9 +627,9 @@ test('third-person vertical look orbits the camera around the stable disc center
 
     scene.handleInput(0);
 
-    const expectedHeight = Math.sin(MAX_THIRD_PERSON_ORBIT_PITCH)
+    const expectedHeight = Math.sin(MAX_LOOK_PITCH)
         * DEFAULT_THIRD_PERSON_POSITION_OFFSET.z;
-    const expectedDepth = Math.cos(MAX_THIRD_PERSON_ORBIT_PITCH)
+    const expectedDepth = Math.cos(MAX_LOOK_PITCH)
         * DEFAULT_THIRD_PERSON_POSITION_OFFSET.z;
     assert.ok(Math.abs(scene.camera.position.x - anchor.x) < 1e-9);
     assert.ok(Math.abs(
@@ -660,6 +695,143 @@ test('third-person vertical look stops at the poles without flipping input', () 
         'reverse input immediately leaves the opposite pole too');
 });
 
+test('first-person vertical look stops at the poles without flipping input', () => {
+    const input = createLookInput();
+    const { scene } = createHarness({ input });
+    scene.camera.quaternion.setFromEuler(new THREE.Euler(0, 0.7, 0, 'YXZ'));
+    const startingYaw = 0.7;
+
+    input.look(0, -Math.PI / scene.lookSpeed);
+    scene.handleInput(0);
+
+    const atNorthPole = cameraOrientation(scene.camera);
+    assert.ok(Math.abs(atNorthPole.x - MAX_LOOK_PITCH) < 1e-9,
+        'overshoot stops just shy of straight up');
+    assert.ok(Math.abs(atNorthPole.y - startingYaw) < 1e-9,
+        'the pole lock leaves the heading alone');
+    assert.ok(Math.abs(atNorthPole.z) < 1e-9,
+        'the view never rolls over at the pole');
+
+    input.look(0, -Math.PI / scene.lookSpeed);
+    scene.handleInput(0);
+    assert.ok(Math.abs(cameraOrientation(scene.camera).x - MAX_LOOK_PITCH) < 1e-12,
+        'continued input into the pole holds the view at the limit');
+
+    input.look(0, 0.25 / scene.lookSpeed);
+    scene.handleInput(0);
+    assert.ok(Math.abs(
+        cameraOrientation(scene.camera).x - (MAX_LOOK_PITCH - 0.25)
+    ) < 1e-9, 'reversing the mouse immediately looks back down');
+
+    input.look(0, Math.PI / scene.lookSpeed);
+    scene.handleInput(0);
+    const atSouthPole = cameraOrientation(scene.camera);
+    assert.ok(Math.abs(atSouthPole.x + MAX_LOOK_PITCH) < 1e-9,
+        'the opposite pole stops just shy of straight down');
+    assert.ok(Math.abs(atSouthPole.y - startingYaw) < 1e-9);
+    assert.ok(Math.abs(atSouthPole.z) < 1e-9);
+
+    input.look(0, -0.25 / scene.lookSpeed);
+    scene.handleInput(0);
+    assert.ok(Math.abs(
+        cameraOrientation(scene.camera).x + (MAX_LOOK_PITCH - 0.25)
+    ) < 1e-9, 'reverse input immediately leaves the opposite pole too');
+});
+
+test('first-person yaw keeps its direction while the view sits at a pole', () => {
+    const input = createLookInput();
+    const { scene } = createHarness({ input });
+
+    input.look(0, -Math.PI / scene.lookSpeed);
+    scene.handleInput(0);
+    input.look(-1 / scene.lookSpeed, 0);
+    scene.handleInput(0);
+
+    const orientation = cameraOrientation(scene.camera);
+    assert.ok(Math.abs(orientation.y - 1) < 1e-9,
+        'turning at the pole yaws in the direction the mouse moved');
+    assert.ok(Math.abs(orientation.x - MAX_LOOK_PITCH) < 1e-9,
+        'yawing at the limit leaves the pitch where the pole lock put it');
+    assert.ok(Math.abs(orientation.z) < 1e-9);
+});
+
+test('first-person free look obeys the same pitch limit as mouse look', () => {
+    const input = createLookInput();
+    const { scene } = createHarness({ input });
+
+    scene.freeLookDelta.x = 0;
+    scene.freeLookDelta.y = -Math.PI / scene.lookSpeed;
+    scene.handleInput(0);
+
+    const orientation = cameraOrientation(scene.camera);
+    assert.ok(Math.abs(orientation.x - MAX_LOOK_PITCH) < 1e-9,
+        'free look stops at the pole instead of flipping the view');
+    assert.ok(Math.abs(orientation.z) < 1e-9);
+    assert.equal(scene.freeLookDelta.y, 0);
+});
+
+test('a rotation offset past vertical hands first person an upright camera', () => {
+    const input = createLookInput();
+    const { scene } = createHarness({ input });
+    scene.api.setCameraMode('third', { persist: false });
+    // The Cyberdeck allows ±180°, so an authored orbit can sit past vertical.
+    scene.api.setThirdPersonRotationOffset({ x: 120 }, { persist: false });
+    const flipped = cameraOrientation(scene.camera);
+    assert.ok(Math.abs(flipped.z) > Math.PI / 2,
+        'the authored third-person camera really is rolled over');
+    const facing = new THREE.Vector3();
+    scene.camera.getWorldDirection(facing);
+
+    scene.api.setCameraMode('first', { persist: false });
+
+    const handedOver = cameraOrientation(scene.camera);
+    assert.ok(Math.abs(handedOver.z) < 1e-9, 'first person arrives upright');
+    const firstPersonFacing = new THREE.Vector3();
+    scene.camera.getWorldDirection(firstPersonFacing);
+    assert.ok(firstPersonFacing.dot(facing) > 1 - 1e-9,
+        'levelling the flip keeps the direction the camera faced');
+
+    input.look(0, 600 / scene.lookSpeed);
+    scene.handleInput(0);
+    assert.ok(cameraOrientation(scene.camera).x < handedOver.x - 1e-6,
+        'vertical look still moves the view instead of being trapped');
+});
+
+test('a flipped first-person pose recovers on the next look input', () => {
+    const input = createLookInput();
+    const { scene } = createHarness({ input });
+    // Whatever left the view upside down, look input has to be a way out.
+    scene.camera.quaternion.setFromEuler(new THREE.Euler(0.4, 0.9, Math.PI, 'YXZ'));
+    const facing = new THREE.Vector3();
+    scene.camera.getWorldDirection(facing);
+
+    input.look(0, -0.2 / scene.lookSpeed);
+    scene.handleInput(0);
+
+    const orientation = cameraOrientation(scene.camera);
+    assert.ok(Math.abs(orientation.z) < 1e-9, 'the view levels out');
+    assert.ok(Math.abs(orientation.x - 0.6) < 1e-9,
+        'the same input then pitches from where the view was pointing');
+    assert.ok(Math.abs(orientation.y - 0.9) < 1e-9, 'the heading is untouched');
+    assert.ok(facing.length() > 0);
+});
+
+test('an authored first-person roll survives the pitch limit', () => {
+    const input = createLookInput();
+    const { scene } = createHarness({ input });
+    // Third-person rotation offsets can hand a tilted camera back to first
+    // person. The pole lock bounds pitch; it must not level the authored tilt.
+    scene.camera.quaternion.setFromEuler(new THREE.Euler(0, 0, 0.3, 'YXZ'));
+
+    input.look(0, -Math.PI / scene.lookSpeed);
+    scene.handleInput(0);
+
+    const orientation = cameraOrientation(scene.camera);
+    assert.ok(Math.abs(orientation.x - MAX_LOOK_PITCH) < 1e-9);
+    assert.ok(Math.abs(orientation.z - 0.3) < 1e-9,
+        'the authored roll is left alone');
+});
+
 test('third-person vertical look orbits around the authored Y center', () => {
     const input = {
         getKeys: () => ({
@@ -687,8 +859,8 @@ test('third-person vertical look orbits around the authored Y center', () => {
 
     const shiftedOrbitCenter = anchor.clone();
     shiftedOrbitCenter.y += AVATAR_DISC_CENTER_HEIGHT + 2;
-    const expectedHeight = Math.sin(MAX_THIRD_PERSON_ORBIT_PITCH) * 4;
-    const expectedDepth = Math.cos(MAX_THIRD_PERSON_ORBIT_PITCH) * 4;
+    const expectedHeight = Math.sin(MAX_LOOK_PITCH) * 4;
+    const expectedDepth = Math.cos(MAX_LOOK_PITCH) * 4;
     assert.ok(scene.camera.position.distanceTo(
         shiftedOrbitCenter.clone().add(new THREE.Vector3(
             0,

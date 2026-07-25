@@ -51,7 +51,10 @@ export const THIRD_PERSON_WHEEL_OFFSET_SCALE = 0.0025;
 export const MAX_THIRD_PERSON_DISTANCE = 50;
 export const MAX_THIRD_PERSON_POSITION_OFFSET = 50;
 export const MAX_THIRD_PERSON_ROTATION_OFFSET = 180;
-export const MAX_THIRD_PERSON_ORBIT_PITCH = THREE.MathUtils.degToRad(89.5);
+// Both camera modes stop look input just shy of straight up/down. Crossing a
+// pole rolls the view over and inverts every later look input, so first person
+// and the third-person orbit share one limit.
+export const MAX_LOOK_PITCH = THREE.MathUtils.degToRad(89.5);
 
 export function getFirstPersonCameraHeight(_walkMode = false) {
     // Camera-mode handoffs share the avatar disc center in both locomotion
@@ -1300,8 +1303,10 @@ export default {
         this._thirdPersonLookAtMatrix = new THREE.Matrix4();
         this._thirdPersonCenteredQuaternion = new THREE.Quaternion();
         this._thirdPersonInputQuaternion = new THREE.Quaternion();
+        this._thirdPersonViewDirection = new THREE.Vector3();
         this._thirdPersonWorldUp = new THREE.Vector3(0, 1, 0);
         this._thirdPersonLocalX = new THREE.Vector3(1, 0, 0);
+        this._firstPersonOrientation = new THREE.Euler(0, 0, 0, 'YXZ');
         this._thirdPersonHandoffQuaternion = previousState?.thirdPersonHandoffQuaternion
             ? new THREE.Quaternion().copy(previousState.thirdPersonHandoffQuaternion)
             : null;
@@ -2315,6 +2320,9 @@ export default {
                 .normalize();
         }
         this.cameraMode = 'first';
+        // An orbit authored past vertical would otherwise arrive upside down,
+        // where the first-person pitch limit has no way back out.
+        this._levelFlippedFirstPersonPose?.();
         this.thirdPersonPlayerPosition = null;
         this.thirdPersonPlayerQuaternion = null;
         this._thirdPersonSyncedCameraPosition = null;
@@ -2499,8 +2507,8 @@ export default {
         ));
         const nextPitch = THREE.MathUtils.clamp(
             currentPitch + angle,
-            -MAX_THIRD_PERSON_ORBIT_PITCH,
-            MAX_THIRD_PERSON_ORBIT_PITCH
+            -MAX_LOOK_PITCH,
+            MAX_LOOK_PITCH
         );
         const clampedAngle = nextPitch - currentPitch;
         if (Math.abs(clampedAngle) <= Number.EPSILON) return true;
@@ -2510,6 +2518,43 @@ export default {
             clampedAngle
         );
         this.thirdPersonPlayerQuaternion.multiply(inputRotation).normalize();
+        return true;
+    },
+
+    _levelFlippedFirstPersonPose() {
+        if (!this.camera) return false;
+        // A rotation offset beyond 90° hands first person a camera that is
+        // already past vertical, which 'YXZ' reports as an ordinary pitch
+        // carrying a rolled-over frame. The pitch clamp would then hold that
+        // frame forever, so level it: roll does not steer the view, and
+        // dropping it recovers an upright camera facing the same direction.
+        // A mild authored tilt stays exactly as authored.
+        const orientation = (this._firstPersonOrientation || new THREE.Euler())
+            .setFromQuaternion(this.camera.quaternion, 'YXZ');
+        if (Math.abs(orientation.z) <= Math.PI / 2) return false;
+        orientation.z = 0;
+        this.camera.quaternion.setFromEuler(orientation);
+        return true;
+    },
+
+    _rotateFirstPersonPitch(angle) {
+        if (!this.camera) return false;
+        this._levelFlippedFirstPersonPose();
+        // Same pole lock the third-person orbit applies, from the mode that
+        // pitches in place: read yaw/pitch/roll in look order, clamp only the
+        // pitch, and rebuild. Rotating on the camera's local X instead would
+        // sail past vertical, flip the view upside down, and invert every
+        // later look input. Yaw and any authored tilt are preserved exactly.
+        const orientation = (this._firstPersonOrientation || new THREE.Euler())
+            .setFromQuaternion(this.camera.quaternion, 'YXZ');
+        const pitch = THREE.MathUtils.clamp(
+            orientation.x + angle,
+            -MAX_LOOK_PITCH,
+            MAX_LOOK_PITCH
+        );
+        if (Math.abs(pitch - orientation.x) <= Number.EPSILON) return true;
+        orientation.x = pitch;
+        this.camera.quaternion.setFromEuler(orientation);
         return true;
     },
 
@@ -3080,7 +3125,7 @@ export default {
                 this.camera.rotateOnWorldAxis(new THREE.Vector3(0, 1, 0), yaw);
             }
             if (!this._rotateThirdPersonOrbitOnLocalX?.(pitch)) {
-                this.camera.rotateX(pitch);
+                this._rotateFirstPersonPitch(pitch);
             }
         }
 
@@ -3092,7 +3137,7 @@ export default {
                 this.camera.rotateOnWorldAxis(new THREE.Vector3(0, 1, 0), yaw);
             }
             if (!this._rotateThirdPersonOrbitOnLocalX?.(pitch)) {
-                this.camera.rotateX(pitch);
+                this._rotateFirstPersonPitch(pitch);
             }
             this.freeLookDelta.x = 0;
             this.freeLookDelta.y = 0;
