@@ -2161,6 +2161,13 @@ export class SpaceMap {
                 font-size: 12px;
                 padding: 7px 9px;
             }
+            .sm-access-select, .sm-access-role {
+                color-scheme: dark;
+            }
+            .sm-access-select option, .sm-access-role option {
+                background-color: #202230;
+                color: #fff;
+            }
             .sm-access-select:focus, .sm-access-input:focus, .sm-access-role:focus {
                 outline: none;
                 border-color: rgba(99,102,241,0.75);

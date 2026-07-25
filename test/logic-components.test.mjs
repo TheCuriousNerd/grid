@@ -35,6 +35,14 @@ function action(componentId, actionName, args = {}) {
     };
 }
 
+// Budgets high enough that no real component in these tests can reach them.
+const UNMETERED_TEST_BUDGETS = Object.freeze({
+    instance: { cpuMs: Infinity, gpu: Infinity, events: Infinity, queue: Infinity },
+    type: { cpuMs: Infinity, gpu: Infinity, events: Infinity, queue: Infinity },
+    space: { cpuMs: Infinity, gpu: Infinity, events: Infinity, queue: Infinity },
+    global: { cpuMs: Infinity, gpu: Infinity, events: Infinity, queue: Infinity }
+});
+
 function createHarness(registry, behaviorRegistry = { get: () => null }) {
     const entities = new Map();
     const emitted = [];
@@ -96,7 +104,13 @@ function createHarness(registry, behaviorRegistry = { get: () => null }) {
             }
         }
     };
-    runtime = new ComponentRuntimeManager(grid, registry, behaviorRegistry, module);
+    // These tests are about component semantics, not scheduler budgets, which
+    // have their own deterministic suite. The default budgets are wall-clock
+    // measured, so on a loaded machine a descheduled frame is charged to the
+    // component and throttles it — dropping updates these assertions depend on.
+    runtime = new ComponentRuntimeManager(grid, registry, behaviorRegistry, module, {
+        scheduler: { budgets: UNMETERED_TEST_BUDGETS }
+    });
     return {
         runtime, entities, emitted, commits, pose, layers,
         setWalkMode(value) { walkMode = value; }

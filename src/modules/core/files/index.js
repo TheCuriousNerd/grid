@@ -321,11 +321,19 @@ export default {
                     .map((queued) => ({ ...queued })),
                 providerWaits: [...this.manager._providerWaits.values()]
                     .map((wait) => ({ ...wait })),
-                resumeTransfers: [...this.manager.transfers.values()]
-                    .filter((transfer) => ['queued', 'downloading', 'verifying'].includes(transfer.state))
+                // `starting` records live only in transfersByHash: the request
+                // reserved its hash and is still awaiting storage or admission.
+                // They resume like any other in-flight transfer.
+                resumeTransfers: [
+                    ...this.manager.transfers.values(),
+                    ...[...this.manager.transfersByHash.values()]
+                        .filter((transfer) => transfer.state === 'starting')
+                ]
+                    .filter((transfer) => ['starting', 'queued', 'downloading', 'verifying']
+                        .includes(transfer.state))
                     .map((transfer) => ({
                         fileId: transfer.fileId,
-                        provider: transfer.provider,
+                        provider: transfer.recordedProvider || transfer.provider,
                         automatic: transfer.automatic === true
                     }))
             }

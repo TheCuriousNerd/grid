@@ -4183,7 +4183,11 @@ test('automatic downloads queue after two active transfers', async (t) => {
     assert.equal(manager.autoDownloadQueue.size, 1);
     assert.equal(manager.getTransferSnapshot('remote-2')?.state, 'queued');
 
+    // A slot frees when a transfer reaches a terminal state, which is what
+    // _completeTransfer/_failTransfer do — the record stays in transfersByHash
+    // as history, and that is the map the shared concurrency count reads.
     manager.transfers.delete('request-remote-0');
+    manager.transfersByHash.get(entities[0].data.hash).state = 'available';
     await manager._drainAutoDownloadQueue();
     assert.deepEqual(started, ['remote-0', 'remote-1', 'remote-2']);
     assert.equal(manager.autoDownloadQueue.size, 0);
@@ -5287,4 +5291,361 @@ test('re-seeding never releases a component asset without its owner capability',
     t.after(() => manager.destroy());
 
     assert.equal(await manager._authorizeUploadHash(hash, 'requester-key', binding), false);
+});
+
+test('a reconnecting host drains parked downloads instead of tripping its upload limit', async (t) => {
+    const hostKey = 'host-key';
+    const requesterKey = 'requester-key';
+    const files = Array.from({ length: 5 }, (_, index) => {
+        const bytes = new Uint8Array(Buffer.from(`parked file number ${index}`));
+        return {
+            id: `parked-${index}`,
+            hash: createHash('sha256').update(bytes).digest('hex'),
+            bytes
+        };
+    });
+
+    const hub = new NetworkHub();
+    const requesterNetwork = hub.add('requester-peer', requesterKey);
+    const entities = files.map((file) => ({
+        id: file.id,
+        type: 'core:file',
+        data: {
+            id: file.id,
+            name: `${file.id}.bin`,
+            size: file.bytes.byteLength,
+            hash: file.hash,
+            owner: hostKey,
+            state: 'remote'
+        },
+        updateVisualState(state) { this.data.state = state; },
+        setTransferProgress(progress) { this.progress = progress; }
+    }));
+    const requesterStorage = makeStorage();
+    const requester = new FileManager(makeGrid({
+        network: requesterNetwork,
+        storage: requesterStorage,
+        entities,
+        userKey: requesterKey,
+        context: { type: 'visiting', owner: hostKey, targetLayer: 0 }
+    }));
+    t.after(() => requester.destroy());
+    requester._setupTransferHandlers();
+
+    for (const file of files) {
+        assert.deepEqual(await requester.requestTransfer(file.id, hostKey),
+            { ok: false, reason: 'provider-unreachable' });
+    }
+    assert.equal(requester._providerWaits.size, files.length);
+
+    const host = new FileManager(makeGrid({
+        network: hub.add('host-peer', hostKey),
+        storage: makeStorage(),
+        entities: entities.map((entity) => ({
+            ...entity,
+            data: { ...entity.data, state: 'local' },
+            updateVisualState() {}
+        })),
+        userKey: hostKey
+    }));
+    t.after(() => host.destroy());
+    for (const file of files) host.blobsByHash.set(file.hash, new Blob([file.bytes]));
+    host._setupTransferHandlers();
+
+    let peakConcurrent = 0;
+    requester.on('transfer-started', () => {
+        peakConcurrent = Math.max(peakConcurrent, requester._activeTransferCount());
+    });
+    const done = new Promise((resolve) => {
+        const seen = new Set();
+        requester.on('transfer-complete', (snapshot) => {
+            seen.add(snapshot.hash);
+            if (seen.size === files.length) resolve();
+        });
+    });
+
+    hub.emit('requester-peer', 'peer-joined', { id: 'host-peer', publicKey: hostKey });
+    await done;
+
+    for (const file of files) {
+        assert.deepEqual(requesterStorage.blobs.get(file.hash), file.bytes,
+            `${file.id} arrived`);
+    }
+    assert.ok(peakConcurrent <= 2,
+        `parked downloads stay within the provider's per-peer upload limit (saw ${peakConcurrent})`);
+    assert.equal(requester._providerWaits.size, 0);
+});
+
+test('blocking the uploader mid-transfer stops a stand-in from finishing it', async (t) => {
+    const bytes = new Uint8Array(Buffer.from('a file whose uploader gets blocked partway'));
+    const hash = createHash('sha256').update(bytes).digest('hex');
+    const hostKey = 'host-key';
+    const uploaderKey = 'departed-uploader-key';
+    const requesterKey = 'requester-key';
+    const fileId = 'blocked-midway-file';
+    const fileData = {
+        id: fileId,
+        name: 'midway.bin',
+        size: bytes.byteLength,
+        hash,
+        owner: uploaderKey
+    };
+
+    const hub = new NetworkHub();
+    const host = new FileManager(makeGrid({
+        network: hub.add('host-peer', hostKey),
+        storage: makeStorage(),
+        entity: { id: fileId, type: 'core:file', data: { ...fileData, state: 'local' } },
+        userKey: hostKey
+    }));
+    const blockedUsers = [];
+    const entity = {
+        id: fileId,
+        type: 'core:file',
+        data: { ...fileData, state: 'remote' },
+        updateVisualState(state) { this.data.state = state; },
+        setTransferProgress(progress) { this.progress = progress; }
+    };
+    const requesterStorage = makeStorage();
+    const requester = new FileManager(makeGrid({
+        network: hub.add('requester-peer', requesterKey),
+        storage: requesterStorage,
+        entity,
+        userKey: requesterKey,
+        blockedUsers,
+        context: { type: 'visiting', owner: hostKey, targetLayer: 0 }
+    }));
+    t.after(() => {
+        host.destroy();
+        requester.destroy();
+    });
+    host.blobsByHash.set(hash, new Blob([bytes]));
+    host._setupTransferHandlers();
+    requester._setupTransferHandlers();
+
+    const failed = waitFor(requester, 'transfer-failed');
+    assert.equal((await requester.requestTransfer(fileId, uploaderKey)).ok, true);
+    const transfer = requester.transfersByHash.get(hash);
+    assert.equal(transfer.provider, hostKey, 'the host is standing in for the uploader');
+    // The user blocks the uploader while the stand-in transfer is in flight.
+    blockedUsers.push(uploaderKey);
+
+    assert.equal((await failed).error, 'provider is blocked');
+    assert.equal(requesterStorage.blobs.has(hash), false);
+});
+
+test('a request that is never delivered ends up parked again, not dead', async (t) => {
+    const hash = 'f'.repeat(64);
+    const hostKey = 'host-key';
+    const hub = new NetworkHub();
+    const requesterNetwork = hub.add('requester-peer', 'requester-key');
+    hub.add('host-peer', hostKey);
+    // A socket that closed after the roster lookup still signs the payload.
+    requesterNetwork.sendSignedToPeer = async () => ({ signature: 'signed-but-undelivered' });
+    const entity = {
+        id: 'undelivered-file',
+        type: 'core:file',
+        data: {
+            name: 'undelivered.bin',
+            size: 12,
+            hash,
+            owner: hostKey,
+            state: 'remote'
+        },
+        updateVisualState(state) { this.data.state = state; },
+        setTransferProgress(progress) { this.progress = progress; }
+    };
+    const requester = new FileManager(makeGrid({
+        network: requesterNetwork,
+        storage: makeStorage(),
+        entity,
+        userKey: 'requester-key',
+        context: { type: 'visiting', owner: hostKey, targetLayer: 0 }
+    }));
+    t.after(() => requester.destroy());
+
+    const started = await requester.requestTransfer(entity.id, hostKey);
+    assert.equal(started.ok, true, 'a signed payload looks sent even with no open socket');
+    assert.equal(requester._providerWaits.has(hash), false);
+
+    // Nothing ever answers, so the inactivity deadline fires. That must leave
+    // something for the next roster event to retry rather than a dead end.
+    requester._failTransfer(started.requestId, 'transfer timed out');
+    const wait = requester._providerWaits.get(hash);
+    assert.ok(wait, 'an undelivered request is parked again once it times out');
+    assert.equal(wait.recordedProvider, hostKey);
+    assert.equal(requester.transfersByHash.get(hash)?.state, 'failed');
+});
+
+test('a block during the final chunk write stops the file from being published', async (t) => {
+    const bytes = new Uint8Array(Buffer.from('bytes blocked while the last chunk lands'));
+    const hash = createHash('sha256').update(bytes).digest('hex');
+    const hostKey = 'host-key';
+    const uploaderKey = 'departed-uploader-key';
+    const requesterKey = 'requester-key';
+    const fileId = 'blocked-at-finalize';
+    const fileData = {
+        id: fileId,
+        name: 'finalize.bin',
+        size: bytes.byteLength,
+        hash,
+        owner: uploaderKey
+    };
+
+    const hub = new NetworkHub();
+    const host = new FileManager(makeGrid({
+        network: hub.add('host-peer', hostKey),
+        storage: makeStorage(),
+        entity: { id: fileId, type: 'core:file', data: { ...fileData, state: 'local' } },
+        userKey: hostKey
+    }));
+    const blockedUsers = [];
+    const requesterStorage = makeStorage();
+    // Block the uploader while the durable write of the last chunk is pending.
+    const savePartialChunk = requesterStorage.api.savePartialChunk;
+    requesterStorage.api.savePartialChunk = async (...args) => {
+        const result = await savePartialChunk(...args);
+        blockedUsers.push(uploaderKey);
+        return result;
+    };
+    const entity = {
+        id: fileId,
+        type: 'core:file',
+        data: { ...fileData, state: 'remote' },
+        updateVisualState(state) { this.data.state = state; },
+        setTransferProgress(progress) { this.progress = progress; }
+    };
+    const requester = new FileManager(makeGrid({
+        network: hub.add('requester-peer', requesterKey),
+        storage: requesterStorage,
+        entity,
+        userKey: requesterKey,
+        blockedUsers,
+        context: { type: 'visiting', owner: hostKey, targetLayer: 0 }
+    }));
+    t.after(() => {
+        host.destroy();
+        requester.destroy();
+    });
+    host.blobsByHash.set(hash, new Blob([bytes]));
+    host._setupTransferHandlers();
+    requester._setupTransferHandlers();
+
+    const failed = waitFor(requester, 'transfer-failed');
+    assert.equal((await requester.requestTransfer(fileId, uploaderKey)).ok, true);
+    assert.equal((await failed).error, 'provider is blocked');
+    assert.equal(await requester.hasBlobFor(hash), false,
+        'a file blocked mid-write never becomes readable');
+    assert.equal(entity.data.state, 'unavailable');
+});
+
+test('unloading during admission leaves no entity stuck showing progress', async (t) => {
+    const hash = 'c'.repeat(64);
+    const hostKey = 'host-key';
+    const storage = makeStorage();
+    let releaseAdmission;
+    const blocked = new Promise((resolve) => { releaseAdmission = resolve; });
+    const getBlobStatus = storage.api.getBlobStatus;
+    storage.api.getBlobStatus = async (...args) => {
+        await blocked;
+        return getBlobStatus ? getBlobStatus(...args) : null;
+    };
+    const entity = {
+        id: 'unloaded-mid-admission',
+        type: 'core:file',
+        data: {
+            id: 'unloaded-mid-admission',
+            name: 'midair.bin',
+            size: 64,
+            hash,
+            owner: hostKey,
+            state: 'remote'
+        },
+        updateVisualState(state) { this.data.state = state; },
+        setTransferProgress(progress) { this.progress = progress; }
+    };
+    const hub = new NetworkHub();
+    hub.add('host-peer', hostKey);
+    const manager = new FileManager(makeGrid({
+        network: hub.add('local-peer', 'local-key'),
+        storage,
+        entity,
+        userKey: 'local-key',
+        context: { type: 'visiting', owner: hostKey, targetLayer: 0 }
+    }));
+
+    const pending = manager.requestTransfer(entity.id, hostKey);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(entity.data.state, 'transferring');
+    assert.equal(manager.transfersByHash.get(hash)?.state, 'starting');
+
+    const carried = [...manager.transfersByHash.values()]
+        .filter((transfer) => transfer.state === 'starting')
+        .map((transfer) => transfer.fileId);
+    manager.destroy({ reloading: true });
+    releaseAdmission();
+    assert.deepEqual(await pending, { ok: false, reason: 'cancelled' });
+
+    assert.deepEqual(carried, [entity.id],
+        'a starting reservation is visible to onUnload so a reload can resume it');
+    assert.equal(entity.data.state, 'remote',
+        'entity.data.state outlives this module, so it must not keep saying transferring');
+});
+
+test('two drains share one concurrency count across queued and parked downloads', async (t) => {
+    const hashes = Array.from({ length: 4 }, (_, index) => String(index + 1).repeat(64));
+    const entities = hashes.map((hash, index) => ({
+        id: `shared-${index}`,
+        type: 'core:file',
+        data: {
+            id: `shared-${index}`,
+            name: `shared-${index}.bin`,
+            size: 10,
+            hash,
+            owner: 'provider-key',
+            state: 'remote'
+        },
+        updateVisualState(state) { this.data.state = state; }
+    }));
+    const hub = new NetworkHub();
+    hub.add('provider-peer', 'provider-key');
+    const manager = new FileManager(makeGrid({
+        network: hub.add('local-peer', 'local-key'),
+        storage: makeStorage(),
+        entities,
+        userKey: 'local-key',
+        context: { type: 'visiting', owner: 'provider-key', targetLayer: 0 }
+    }));
+    t.after(() => manager.destroy());
+    manager.policy.autoDownload = 'always';
+
+    // Two downloads are already holding the provider's upload slots, one of
+    // them still in the synchronous `starting` reservation the old counter
+    // could not see.
+    manager.transfersByHash.set(hashes[0], {
+        hash: hashes[0], fileId: entities[0].id, state: 'downloading', automatic: true
+    });
+    manager.transfers.set('request-0', manager.transfersByHash.get(hashes[0]));
+    manager.transfersByHash.set(hashes[1], {
+        hash: hashes[1], fileId: entities[1].id, state: 'starting', automatic: true
+    });
+    assert.equal(manager._activeTransferCount(), 2);
+
+    const started = [];
+    const realRequestTransfer = manager.requestTransfer.bind(manager);
+    manager.requestTransfer = async (fileId, provider, options) => {
+        started.push(fileId);
+        return await realRequestTransfer(fileId, provider, options);
+    };
+    manager._recordProviderWait(hashes[3], [entities[3].id], 'provider-key',
+        ['provider-key'], true);
+
+    await manager.maybeAutoDownload(entities[2].id);
+    await manager._drainAutoDownloadQueue();
+    await manager._retryProviderWaits();
+
+    assert.deepEqual(started, [],
+        'neither drain admits work while the provider already has two');
+    assert.equal(manager.autoDownloadQueue.size, 1);
+    assert.equal(manager._providerWaits.size, 1);
 });
