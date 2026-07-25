@@ -10,6 +10,7 @@ const TRANSFER_CHUNK_BYTES = 4 * 1024 * 1024;
 // silent peer to hold renderer/provider state forever.
 const TRANSFER_TIMEOUT_MS = 5 * 60 * 1000;
 const TRANSFER_PROGRESS_EVENT_MS = 100;
+const COMPETING_PARTIAL_POLL_MS = 250;
 // Match the provider's per-peer upload bound so a normal queue from one owner
 // does not turn the third item into a busy/rate-limit failure.
 const MAX_CONCURRENT_AUTO_DOWNLOADS = 2;
@@ -2337,9 +2338,9 @@ export class FileManager {
                     transfer.state === 'downloading') {
                     // Two renderers sharing one local backend can both observe
                     // "no partial" before either writes chunk zero. The first
-                    // write establishes the durable session; the loser adopts
-                    // it and retries the same idempotent chunk instead of
-                    // failing the whole peer transfer.
+                    // write establishes the durable session. The loser must not
+                    // adopt that cancellable token: it observes the winner until
+                    // the blob is published or the partial is released.
                     const partial = await storage.api.getPartial?.(transfer.hash);
                     const compatible = partial &&
                         partial.total === total &&
@@ -2350,8 +2351,29 @@ export class FileManager {
                     if (compatible &&
                         this.transfers.get(payload.requestId) === transfer &&
                         transfer.state === 'downloading') {
-                        transfer.partialSession = partial.session;
-                        saved = await save();
+                        const outcome = await this._observeCompetingPartial(
+                            transfer,
+                            { total, size: transfer.size, chunkSize },
+                            partial
+                        );
+                        if (outcome === 'available') {
+                            try {
+                                await this._completeTransfer(payload.requestId, {
+                                    alreadyStored: true
+                                });
+                            } catch (error) {
+                                this._failTransfer(
+                                    payload.requestId,
+                                    error?.message || 'failed to use completed local file'
+                                );
+                            }
+                            return;
+                        }
+                        if (outcome === 'released') {
+                            await this._restartTransferAfterCompetingPartial(transfer);
+                            return;
+                        }
+                        if (outcome === 'retired') return;
                     }
                 }
                 if (!saved || saved.error) {
@@ -2966,7 +2988,98 @@ export class FileManager {
         }
     }
 
-    async _completeTransfer(requestId) {
+    async _observeCompetingPartial(transfer, expected, initialPartial) {
+        const storage = this.grid.modules.get('core.storage');
+        let partial = initialPartial;
+        let progressMarker = null;
+        const active = () => !this._destroyed &&
+            this.transfers.get(transfer.requestId) === transfer &&
+            transfer.state === 'downloading' &&
+            !transfer.controller?.signal?.aborted;
+        const compatible = (candidate) => candidate &&
+            candidate.total === expected.total &&
+            candidate.size === expected.size &&
+            candidate.chunkSize === expected.chunkSize &&
+            typeof candidate.session === 'string';
+
+        while (active()) {
+            if (await this.hasBlobFor(transfer.hash)) {
+                return active() ? 'available' : 'retired';
+            }
+            if (!active()) return 'retired';
+
+            partial = await storage?.api?.getPartial?.(transfer.hash);
+            if (!active()) return 'retired';
+            if (!partial) {
+                // Finalize renames the partial before the blob probe can observe
+                // it. Close that narrow gap before deciding the owner cancelled.
+                if (await this.hasBlobFor(transfer.hash)) {
+                    return active() ? 'available' : 'retired';
+                }
+                return active() ? 'released' : 'retired';
+            }
+            if (!compatible(partial)) return 'conflict';
+            if (partial.session === transfer.partialSession) return 'released';
+
+            const nextMarker = `${partial.session}:${partial.updatedAt || 0}:` +
+                `${partial.receivedBytes || 0}`;
+            if (nextMarker !== progressMarker) {
+                progressMarker = nextMarker;
+                transfer.updatedAt = Date.now();
+                this._armTransferTimeout(transfer);
+            }
+
+            await new Promise((resolve) => {
+                const signal = transfer.controller?.signal;
+                let timer = null;
+                const finish = () => {
+                    clearTimeout(timer);
+                    signal?.removeEventListener?.('abort', finish);
+                    resolve();
+                };
+                timer = setTimeout(finish, COMPETING_PARTIAL_POLL_MS);
+                signal?.addEventListener?.('abort', finish, { once: true });
+            });
+        }
+        return 'retired';
+    }
+
+    async _restartTransferAfterCompetingPartial(transfer) {
+        if (this.transfers.get(transfer.requestId) !== transfer ||
+            transfer.state !== 'downloading') return false;
+
+        clearTimeout(transfer.timer);
+        transfer.timer = null;
+        await this._sendSignedTransferMessage(transfer, {
+            type: 'file-fetch-cancel', requestId: transfer.requestId
+        });
+        if (this.transfers.get(transfer.requestId) !== transfer ||
+            transfer.state !== 'downloading') return false;
+
+        transfer.controller?.abort?.();
+        transfer.state = 'superseded';
+        transfer.updatedAt = Date.now();
+        this.transfers.delete(transfer.requestId);
+        if (this.transfersByHash.get(transfer.hash) === transfer) {
+            this.transfersByHash.delete(transfer.hash);
+        }
+        await this._releaseDownloadReservation(transfer.hash);
+        this._compactTransferState(transfer);
+        if (this._destroyed) return false;
+
+        const providers = [
+            transfer.provider,
+            ...(Array.isArray(transfer.remainingProviders) ? transfer.remainingProviders : [])
+        ].filter((value, index, values) =>
+            typeof value === 'string' && value && values.indexOf(value) === index);
+        return await this.requestTransfer(
+            transfer.fileId,
+            transfer.recordedProvider || transfer.provider,
+            { automatic: transfer.automatic, providers }
+        );
+    }
+
+    async _completeTransfer(requestId, { alreadyStored = false } = {}) {
         const transfer = this.transfers.get(requestId);
         if (!transfer || transfer.state === 'verifying' || transfer.state === 'available') return;
         clearTimeout(transfer.timer);
@@ -2985,15 +3098,17 @@ export class FileManager {
         this._emitTransferProgress(transfer, true);
 
         const storage = this.grid.modules.get('core.storage');
-        let stored = false;
-        if (storage?.api?.finalizePartial) {
+        let stored = alreadyStored && await this.hasBlobFor(transfer.hash);
+        if (alreadyStored && !stored) {
+            throw new Error('completed local file is no longer available');
+        } else if (!alreadyStored && storage?.api?.finalizePartial) {
             const result = await storage.api.finalizePartial(transfer.hash, {
                 origin: 'remote', spaceKey: transfer.spaceKey,
                 session: transfer.partialSession
             }, transfer.controller?.signal);
             stored = result === true || result?.success === true || result?.ok === true;
             if (!stored) throw new Error(result?.error || 'hash verification failed');
-        } else {
+        } else if (!alreadyStored) {
             const buffer = new Uint8Array(transfer.size || 0);
             let offset = 0;
             for (let seq = 0; seq < transfer.total; seq++) {
