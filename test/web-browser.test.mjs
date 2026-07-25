@@ -3,14 +3,16 @@ import test from 'node:test';
 
 import { sanitizeBrowserUrl } from '../electron/browser-urls.js';
 import webBrowser, {
+    CORE_BROWSER_WINDOW_KIND,
     DEFAULT_START_URL,
+    LEGACY_MODULE_ID,
+    LEGACY_WEB_BROWSER_WINDOW_KIND,
     WEB_BROWSER_WINDOW_KIND,
     buildBrowserPanelContent,
     hasDesktopBrowserBridge,
     isLoopbackWebUrl,
-    manifest,
     normalizeWebUrl
-} from '../public/modules/web-browser.js';
+} from '../src/modules/core/browser/index.js';
 
 function createStubDocument() {
     const createElement = (tag) => ({
@@ -32,7 +34,10 @@ function createFakeGrid() {
         windows: [],
         helpPages: [],
         kinds: new Map(),
-        logs: []
+        logs: [],
+        installed: [],
+        uninstalled: [],
+        notifications: []
     };
     const ui = {
         registerWindowKind(kind, builder) {
@@ -46,6 +51,9 @@ function createFakeGrid() {
         createWindow(options) {
             state.windows.push(options);
             return { close() {} };
+        },
+        showNotification(message, duration) {
+            state.notifications.push({ message, duration });
         }
     };
     const consoleApi = {
@@ -61,7 +69,7 @@ function createFakeGrid() {
         hooks: { register() {} }
     };
     const grid = {
-        moduleId: 'ext.web-browser',
+        moduleId: 'core.browser',
         ctx,
         hooks: ctx.hooks,
         modules: {
@@ -70,7 +78,12 @@ function createFakeGrid() {
                 if (id === 'core.console') return { api: consoleApi };
                 return null;
             },
-            on() {}
+            on() {},
+            getInstalled() { return state.installed.map((entry) => ({ ...entry })); },
+            async uninstall(id) {
+                state.uninstalled.push(id);
+                state.installed = state.installed.filter((entry) => entry.id !== id);
+            }
         }
     };
     return { grid, ctx, state };
@@ -103,10 +116,62 @@ test('module URL normalization matches the Electron sanitizer', () => {
     }
 });
 
-test('manifest declares a valid external module', () => {
-    assert.equal(manifest.id, 'ext.web-browser');
-    assert.deepEqual(manifest.dependencies, ['core.ui', 'core.console']);
-    assert.equal(WEB_BROWSER_WINDOW_KIND, 'ext.web-browser:browser');
+test('the core browser keeps the external module window kind as an alias', async (t) => {
+    // New windows are stamped with the core kind...
+    assert.equal(CORE_BROWSER_WINDOW_KIND, 'core.browser:browser');
+    assert.equal(WEB_BROWSER_WINDOW_KIND, CORE_BROWSER_WINDOW_KIND);
+    // ...but the id the installable module used must still RESOLVE, or every
+    // browser panel a user already placed becomes a dead placeholder. Placed
+    // windows record their kind (on the anchor, or in owner-local storage for a
+    // private placement), and nothing rewrites those records.
+    assert.equal(LEGACY_WEB_BROWSER_WINDOW_KIND, 'ext.web-browser:browser');
+    assert.notEqual(LEGACY_WEB_BROWSER_WINDOW_KIND, CORE_BROWSER_WINDOW_KIND);
+
+    globalThis.document = createStubDocument();
+    t.after(() => { delete globalThis.document; });
+    const { grid, state, ctx } = createFakeGrid();
+    await webBrowser.onLoad(grid, ctx);
+    t.after(() => webBrowser.onUnload(grid, { reloading: false }));
+
+    for (const kind of [CORE_BROWSER_WINDOW_KIND, LEGACY_WEB_BROWSER_WINDOW_KIND]) {
+        assert.equal(state.kinds.has(kind), true, kind);
+        // Both resolve to a real panel, not a placeholder.
+        const built = state.kinds.get(kind)({ url: 'https://example.com/' }, {});
+        assert.equal(typeof built?.content, 'object');
+        assert.equal(built.title, 'Web Browser');
+    }
+});
+
+test('loading the core browser retires the installable module it replaces', async (t) => {
+    // Both would register the same window kind and the same `browse` command,
+    // and the registries refuse a second owner rather than picking a winner —
+    // so leaving the record in place is a correctness problem, not untidiness.
+    const { grid, state, ctx } = createFakeGrid();
+    state.installed.push({ id: LEGACY_MODULE_ID, url: '/modules/web-browser.js' });
+    await webBrowser.onLoad(grid, ctx);
+    t.after(() => webBrowser.onUnload(grid, { reloading: false }));
+    // The retirement is deliberately not awaited into the load path.
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.deepEqual(state.uninstalled, [LEGACY_MODULE_ID]);
+
+    // Nothing to migrate is the common case and must stay silent.
+    const fresh = createFakeGrid();
+    await webBrowser.onLoad(fresh.grid, fresh.ctx);
+    t.after(() => webBrowser.onUnload(fresh.grid, { reloading: false }));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.deepEqual(fresh.state.uninstalled, []);
+});
+
+test('a storage failure while retiring the old module still leaves browsing usable', async (t) => {
+    const { grid, state, ctx } = createFakeGrid();
+    state.installed.push({ id: LEGACY_MODULE_ID, url: '/modules/web-browser.js' });
+    grid.modules.uninstall = async () => { throw new Error('storage is read-only'); };
+    await webBrowser.onLoad(grid, ctx);
+    t.after(() => webBrowser.onUnload(grid, { reloading: false }));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    // The command and the window kind are still registered.
+    assert.equal(state.commands.has('browse'), true);
+    assert.equal(state.kinds.has(CORE_BROWSER_WINDOW_KIND), true);
 });
 
 test('panel content embeds a hardened iframe at the requested URL', () => {

@@ -1,31 +1,37 @@
-// Web Browser external module.
+// core.browser — web browsing as a first-class Grid capability.
 //
-// Install it at runtime from the in-game console (` key):
-//   mod install /modules/web-browser.js
-// Remove it again with:
-//   mod uninstall ext.web-browser
+// `browse <url>` opens a managed 2D Grid window that can be placed into the 3D
+// world. In the desktop app that window hosts a real browsing session (a
+// <webview> guest governed entirely by the Electron main process); everywhere
+// else it falls back to a sandboxed iframe. `browse window <url>` instead spawns
+// a real desktop browser window with its own toolbar and its own cookie jar.
 //
-// `browse <url>` opens a managed 2D Grid window embedding a sandboxed
-// iframe, which can be placed into the 3D world. In the Electron desktop
-// app `browse window <url>` instead spawns a real browser window: a formal
-// window with back/forward/reload chrome, its own isolated cookie session,
-// and full web content, managed by the Electron main process via the
-// narrow window.gridDesktop bridge.
+// This began life as an installable external module (`ext.web-browser`, served
+// from public/modules/web-browser.js). It is core now because browsing is not an
+// optional add-on: the panel's whole security model lives in the Electron main
+// process — the attach veto, the surface registry, the URL policy, the session
+// hardening — and shipping the renderer half as third-party-installable code
+// implied a choice users never actually had. Two consequences are load-bearing
+// and preserved below: the legacy window kind is still registered so panels
+// placed by the old module keep rebuilding, and a leftover `ext.web-browser`
+// install record is retired at load so the two cannot both claim the same
+// window kind and console command.
 
-export const manifest = {
-    id: 'ext.web-browser',
-    name: 'Web Browser',
-    version: '1.0.0',
-    description: 'Browse the web in embedded Grid windows or real desktop browser windows (Electron)',
-    dependencies: ['core.ui', 'core.console'],
-};
-
-export const WEB_BROWSER_WINDOW_KIND = 'ext.web-browser:browser';
+export const CORE_BROWSER_WINDOW_KIND = 'core.browser:browser';
+// The kind the external module registered. Placed panels store their kind — for
+// a private placement in owner-local storage, otherwise on the replicated
+// anchor — so dropping this would turn every already-placed browser panel into
+// a dead placeholder. Registered as an alias, never produced for new windows.
+export const LEGACY_WEB_BROWSER_WINDOW_KIND = 'ext.web-browser:browser';
+// Retained as the historical export name so existing imports keep working.
+export const WEB_BROWSER_WINDOW_KIND = CORE_BROWSER_WINDOW_KIND;
+export const LEGACY_MODULE_ID = 'ext.web-browser';
 export const DEFAULT_START_URL = 'https://duckduckgo.com/';
 
-// Mirrors electron/browser-urls.js sanitizeBrowserUrl. External modules are
-// standalone ES modules loaded over HTTP, so the logic is duplicated here;
-// the Electron main process re-validates authoritatively either way.
+// Mirrors electron/browser-urls.js sanitizeBrowserUrl. The Electron main
+// process re-validates authoritatively either way; this copy exists because the
+// renderer must decide which surface to offer before it asks main for anything,
+// and main's copy is not importable from renderer code.
 export function normalizeWebUrl(input) {
     if (typeof input !== 'string') return null;
     const trimmed = input.trim();
@@ -407,6 +413,30 @@ export default {
         };
     },
 
+    // One-time migration off the installable `ext.web-browser`. Uses the public
+    // uninstall path so the disable flag is pruned too, and stays quiet when
+    // there is nothing to migrate (the overwhelmingly common case).
+    async _retireLegacyModule(grid) {
+        try {
+            const installed = grid.modules.getInstalled?.() || [];
+            if (!installed.some((entry) => entry?.id === LEGACY_MODULE_ID)) return false;
+            await grid.modules.uninstall(LEGACY_MODULE_ID);
+            console.log(
+                `[Browser] Removed the installed '${LEGACY_MODULE_ID}' module; ` +
+                'web browsing is built in now. Panels it placed keep working.'
+            );
+            grid.modules.get('core.ui')?.api?.showNotification?.(
+                'Web browsing is built in now — the installed Web Browser module was removed', 6000
+            );
+            return true;
+        } catch (error) {
+            // A stale record left behind only costs one skipped load and a
+            // console error at the next boot; browsing still works.
+            console.warn(`[Browser] Could not retire '${LEGACY_MODULE_ID}':`, error);
+            return false;
+        }
+    },
+
     async onLoad(grid, ctx) {
         this.grid = grid;
         // Electron browser window ids we spawned. Carried across a module
@@ -431,31 +461,56 @@ export default {
         // client that has this module installed build a browser panel at an
         // address of the sender's choosing. Resolve core.users live; it may
         // hot-swap underneath us.
-        ctx.use(ui?.registerWindowKind?.(WEB_BROWSER_WINDOW_KIND, (params = {}, context) => {
+        const buildPanel = (params = {}, context) => {
             const me = grid.modules.get('core.users')?.api?.getCurrentUser?.()?.publicKey;
             // Fail closed: no identity means no adoption of a foreign anchor.
             if (context?.entity && (!me || context.entity.data?.owner !== me)) return null;
             return this._windowOptions(buildBrowserPanelContent(params));
-        }));
+        };
+        // Both kinds resolve to the same builder. The legacy id is what panels
+        // placed by the external module recorded, and a kind that no longer
+        // resolves leaves a dead placeholder rather than failing loudly.
+        for (const kind of [CORE_BROWSER_WINDOW_KIND, LEGACY_WEB_BROWSER_WINDOW_KIND]) {
+            ctx.use(ui?.registerWindowKind?.(kind, buildPanel));
+        }
+
+        // Retire the external module this one replaces. Both would register the
+        // same window kind and the same `browse` command, and the registries
+        // refuse a second owner rather than silently letting one win — so this
+        // is required for correctness, not tidiness. Core modules load before
+        // loadInstalled() reads the install list, so pruning the record here
+        // keeps it from ever being evaluated. Deliberately not awaited into the
+        // load path: a storage failure must not stop browsing from working.
+        void this._retireLegacyModule(grid);
 
         ctx.use(ui?.registerHelpPage?.({
             id: `${grid.moduleId}:manual`,
             icon: '🌐',
             title: 'Web Browser',
-            blurb: 'Open web pages in desktop browser windows or an embedded panel.',
-            section: 'Extensions',
-            order: 1010,
-            keywords: ['browser', 'web', 'internet', 'url', 'browse'],
-            related: ['extensions', 'console'],
+            blurb: 'Browse the web in a placeable Grid panel or a desktop browser window.',
+            section: 'Create & Organize',
+            order: 170,
+            keywords: ['browser', 'web', 'internet', 'url', 'browse', 'full screen'],
+            related: ['console', 'windows'],
             html: `
                 <p>Run <code>browse &lt;url&gt;</code> in the Console to open a web page.
                 Only <code>http(s)</code> addresses are accepted; a bare host like
                 <code>example.com</code> is opened over https.</p>
-                <p>The page opens inside Grid: a managed 2D window with a
-                sandboxed frame that can be placed into the 3D world like any
-                other Grid window. Running <code>browse</code> with no address
-                opens the panel on its empty address bar. Some sites refuse to
-                be embedded in frames and will stay blank there.</p>
+                <p>The page opens inside Grid: a managed window that can be placed
+                into the 3D world like any other Grid window. Running
+                <code>browse</code> with no address opens the panel on its empty
+                address bar.</p>
+                <p>In the desktop app the panel hosts a real browsing session, so
+                sites that refuse to be embedded in a frame still render, and you
+                can sign in. Placing the panel in the world or bringing it back
+                reloads the page — the panel keeps its own back/forward history
+                across that. In a plain browser the panel falls back to a
+                sandboxed frame, and frame-refusing sites stay blank there.</p>
+                <p>A panel's session is forgotten when Grid exits. Click the
+                padlock to keep it signed in instead; that switches the panel to a
+                persistent session, which reloads the page.</p>
+                <p>Full screen works inside the panel: it fills the Grid window
+                rather than taking over the whole display, and Escape leaves it.</p>
                 <p>Addresses on this machine — <code>localhost</code>,
                 <code>127.0.0.1</code> and the like — open in a desktop browser
                 window instead of a panel. A panel browses in a session that is
@@ -463,9 +518,11 @@ export default {
                 would not load in one.</p>
                 <p>In the desktop app, <code>browse window &lt;url&gt;</code>
                 instead spawns a real browser window with back/forward/reload
-                controls and an isolated cookie session, separate from Grid
-                itself. It renders frame-refusing sites too, and links that open
-                new tabs spawn additional browser windows.</p>
+                controls and an isolated cookie session, separate both from Grid
+                and from the panel's. It renders frame-refusing sites too, and
+                links that open new tabs spawn additional browser windows. A page
+                can be handed either way between the two surfaces, but the cookie
+                jars are deliberately never shared, so it arrives signed out.</p>
             `
         }, { owner: grid.moduleId }));
 
