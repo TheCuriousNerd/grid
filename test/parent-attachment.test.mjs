@@ -8,7 +8,11 @@ import {
     createParentAttachmentComponentDefinition,
     resolveAttachmentWorldMatrix
 } from '../src/modules/core/components/builtins/ParentAttachmentComponent.js';
-import { Entity } from '../src/modules/core/entities/Entity.js';
+import {
+    Entity,
+    clearEntityPersistenceTransform,
+    setEntityPersistenceTransform
+} from '../src/modules/core/entities/Entity.js';
 
 function makeObject(id, {
     position = [0, 0, 0],
@@ -316,4 +320,133 @@ test('base entity updates never overwrite an active attachment after module reor
     entity.onUpdate(1 / 60);
     assert.ok(entity.mesh.position.equals(new THREE.Vector3(9, 8, 7)),
         'an editor preview can temporarily materialize a world pose');
+});
+
+test('nested attachments render exact shear instead of a wobbling decomposition', () => {
+    const scene = new THREE.Scene();
+    // A rotated ancestor with non-uniform scale makes the resolved child world
+    // matrix contain shear. Decomposing it into position/quaternion/scale used
+    // to change the rendered pose every frame the ancestor turned.
+    const root = makeObject('root', { rotation: [0, 0.6, 0], scale: [2, 1, 0.5] });
+    const middle = makeObject('middle', {
+        attachment: { parentObjectId: 'root', localX: 2, localRotationY: 30 }
+    });
+    const leaf = makeObject('leaf', {
+        attachment: { parentObjectId: 'middle', localY: 2, localRotationZ: 30 }
+    });
+    scene.add(root.mesh, middle.mesh, leaf.mesh);
+    const entities = new Map([
+        [root.id, root], [middle.id, middle], [leaf.id, leaf]
+    ]);
+    const entitiesApi = { get: (id) => entities.get(id) || null };
+    const context = (object) => ({
+        object,
+        setStatus: () => {},
+        grid: {
+            modules: {
+                get: (id) => id === 'core.entities'
+                    ? { api: entitiesApi }
+                    : id === 'core.spaces'
+                        ? { api: { getActiveEntityIds: () => new Set(entities.keys()) } }
+                        : null
+            }
+        }
+    });
+    const runtimes = [middle, leaf].map((object) =>
+        new ParentAttachmentComponentRuntime(context(object)));
+    for (const runtime of runtimes) runtime.start();
+
+    const renderedMatchesResolved = () => {
+        scene.updateMatrixWorld(true);
+        for (const object of [middle, leaf]) {
+            const resolved = resolveAttachmentWorldMatrix(
+                object, entitiesApi, { presentation: true }).matrix;
+            assert.ok(
+                object.mesh.matrixWorld.elements.every((value, index) =>
+                    Math.abs(value - resolved.elements[index]) < 1e-9),
+                `${object.id} renders its exact resolved world matrix`
+            );
+        }
+        return new THREE.Vector3().setFromMatrixScale(leaf.mesh.matrixWorld);
+    };
+
+    const before = renderedMatchesResolved();
+    root.rotation.y += 0.9;
+    for (const runtime of runtimes) runtime.updateFrame();
+    const after = renderedMatchesResolved();
+    assert.ok(before.distanceTo(after) < 1e-9,
+        'a rotating ancestor no longer makes a nested child breathe');
+
+    runtimes.at(-1).destroy();
+    assert.equal(leaf.mesh.matrixAutoUpdate, true,
+        'removing the component hands automatic matrix composition back');
+});
+
+test('a parented object keeps spinning and animating inside its attachment frame', () => {
+    const scene = new THREE.Scene();
+    const parent = new Entity('spin-parent', 'core:cube', {
+        position: { x: 4, y: 0, z: 0 }
+    }, { modules: { get: () => null } });
+    parent.mesh = new THREE.Object3D();
+    const child = new Entity('spin-child', 'core:cube', {
+        position: { x: 90, y: 90, z: 90 },
+        rotate: true,
+        rotationSpeed: 90,
+        components: [{
+            id: 'attachment-spin-child',
+            type: 'parent-attachment',
+            enabled: true,
+            properties: { parentObjectId: 'spin-parent', localX: 1 }
+        }]
+    }, { modules: { get: () => null } });
+    child.mesh = new THREE.Object3D();
+    scene.add(parent.mesh, child.mesh);
+    const entities = new Map([[parent.id, parent], [child.id, child]]);
+    const runtime = new ParentAttachmentComponentRuntime({
+        object: child,
+        setStatus: () => {},
+        grid: {
+            modules: {
+                get: (id) => id === 'core.entities'
+                    ? { api: { get: (key) => entities.get(key) || null } }
+                    : id === 'core.spaces'
+                        ? { api: { getActiveEntityIds: () => new Set(entities.keys()) } }
+                        : null
+            }
+        }
+    });
+    runtime.start();
+    assert.equal(child.mesh.rotation.y, 0);
+
+    // core.entities advances ambient motion before the component phase runs.
+    child.onUpdate(0.5);
+    runtime.updateFrame();
+    assert.ok(Math.abs(child.mesh.rotation.y - Math.PI / 4) < 1e-9,
+        'the Rotate toggle turns a parented object inside its attachment frame');
+    assert.ok(child.mesh.position.distanceTo(new THREE.Vector3(5, 0, 0)) < 1e-9,
+        'spinning never moves the object off its attachment offset');
+    assert.equal(child.rotation.y, 0,
+        'ambient spin stays presentation state and never drifts the saved rotation');
+
+    // A gizmo gesture pauses ambient motion so its write-back cannot absorb it.
+    child._suspendAmbientMotion = true;
+    child.onUpdate(0.5);
+    runtime.updateFrame();
+    assert.equal(child.mesh.rotation.y, 0);
+    child._suspendAmbientMotion = false;
+
+    // Behaviors and the Transform Animator move an object by writing its live
+    // entity transform over a serializable base. Only that delta belongs in the
+    // attachment chain.
+    setEntityPersistenceTransform(child, runtime, {
+        position: { x: 90, y: 90, z: 90 },
+        rotation: { x: 0, y: 0, z: 0 },
+        scale: { x: 1, y: 1, z: 1 }
+    });
+    child.position.set(90, 92, 90);
+    child.onUpdate(0);
+    runtime.updateFrame();
+    assert.ok(child.mesh.position.distanceTo(new THREE.Vector3(5, 2, 0)) < 1e-9,
+        'a behavior offset applies inside the attachment frame');
+    clearEntityPersistenceTransform(child, runtime);
 });

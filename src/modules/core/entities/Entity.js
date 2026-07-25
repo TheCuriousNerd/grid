@@ -5,6 +5,15 @@ export const DEFAULT_OBJECT_ROTATION_SPEED = 60;
 export const MAX_OBJECT_ROTATION_SPEED = 1440;
 const PERSISTENCE_TRANSFORM_OVERRIDE = Symbol.for('grid.entity.persistenceTransformOverride');
 
+// Per-axis continuous rotation. `rotate` predates the X and Z toggles and keeps
+// its original meaning (the Y axis) so existing spaces, prefabs and property
+// patches load unchanged.
+export const OBJECT_ROTATION_AXIS_FLAGS = Object.freeze({
+    x: 'rotateX',
+    y: 'rotate',
+    z: 'rotateZ'
+});
+
 export function normalizeObjectRotationSpeed(value) {
     const numeric = Number(value);
     if (!Number.isFinite(numeric)) return DEFAULT_OBJECT_ROTATION_SPEED;
@@ -90,6 +99,20 @@ export function reconcileEntityPersistenceTransform(entity) {
         reconciled = owner.reconcilePersistenceTransform() === true || reconciled;
     }
     return reconciled;
+}
+
+/**
+ * The live ambient spin produced by the Spinner and per-axis Rotate toggles,
+ * in radians, or null when the object is not spinning. It is presentation
+ * state: it never reaches the serialized rotation, so saves, gizmo edits and
+ * Parent / Attachment all keep working against the authored pose. Whichever
+ * runtime owns the mesh this frame is responsible for applying it.
+ */
+export function getEntityPresentationSpin(entity) {
+    if (!entity || entity._suspendAmbientMotion === true) return null;
+    const spin = entity._ambientSpin;
+    if (!spin || (!spin.x && !spin.y && !spin.z)) return null;
+    return spin;
 }
 
 function parentAttachmentOwnsMeshTransform(entity) {
@@ -219,22 +242,51 @@ export class Entity {
         this.nameTag?.setHovered(false);
     }
 
-    onUpdate(deltaTime) {
+    /**
+     * Advance the ambient spin phase for the Spinner and per-axis Rotate
+     * toggles. The phase is visual-only, exactly like bobbing: the serialized
+     * rotation stays authored, so a spinning object no longer drifts its saved
+     * transform and a parented one can spin inside its attachment frame.
+     */
+    _advanceAmbientSpin(deltaTime) {
+        const tumble = this.data?.animate === true;
+        const axes = ['x', 'y', 'z'].filter((axis) =>
+            this.data?.[OBJECT_ROTATION_AXIS_FLAGS[axis]] === true);
+        if (!tumble && !axes.length) {
+            this._ambientSpin = null;
+            return null;
+        }
+        const spin = this._ambientSpin instanceof THREE.Euler
+            ? this._ambientSpin
+            : (this._ambientSpin = new THREE.Euler(0, 0, 0));
+        const elapsed = Math.max(0, finiteTransformNumber(deltaTime, 0));
         // Preserve the original Spinner behavior: tumble around X and Y at a
         // fixed one radian per second. Existing saved `animate` flags keep
         // exactly the behavior they had before authored rotation speed existed.
-        if (this.data.animate) {
-            this.rotation.x += deltaTime;
-            this.rotation.y += deltaTime;
+        if (tumble) {
+            spin.x += elapsed;
+            spin.y += elapsed;
         }
+        // The general Rotate controls are separate authored spins that share one
+        // speed. Store it in degrees/second so the Properties value is readable.
+        const step = THREE.MathUtils.degToRad(
+            normalizeObjectRotationSpeed(this.data.rotationSpeed)
+        ) * elapsed;
+        for (const axis of axes) spin[axis] += step;
+        // A full turn is the identity, so wrapping keeps a long session from
+        // losing angular precision to an ever-growing phase.
+        const turn = Math.PI * 2;
+        for (const axis of ['x', 'y', 'z']) spin[axis] %= turn;
+        return spin;
+    }
 
-        // The new general Rotate control is a separate, authored Y-axis spin.
-        // Store speed in degrees/second so the Properties value is readable.
-        if (this.data.rotate) {
-            this.rotation.y += THREE.MathUtils.degToRad(
-                normalizeObjectRotationSpeed(this.data.rotationSpeed)
-            ) * deltaTime;
-        }
+    onUpdate(deltaTime) {
+        // Ambient motion is suspended while a transform gizmo is attached so the
+        // gizmo's mesh write-back can't absorb a spin or bob offset into the
+        // real transform.
+        const spin = this._suspendAmbientMotion === true
+            ? null
+            : this._advanceAmbientSpin(deltaTime);
 
         // Sync the serialized fallback transform unless Parent / Attachment
         // owns the visual pose. Module reloads can change update order, so the
@@ -244,17 +296,26 @@ export class Entity {
         if (this.mesh) {
             const attachmentOwnsTransform = parentAttachmentOwnsMeshTransform(this);
             if (!attachmentOwnsTransform) {
+                // The attachment runtime may have taken the mesh off automatic
+                // matrix composition to render shear. Reclaiming the pose means
+                // reclaiming that too.
+                this.mesh.matrixAutoUpdate = true;
                 this.mesh.position.copy(this.position);
                 this.mesh.rotation.copy(this.rotation);
                 this.mesh.scale.copy(this.scale);
+                // Post-multiplying turns the object around its own axes, so a
+                // non-uniformly scaled object spins rigidly instead of shearing.
+                if (spin) {
+                    this.mesh.quaternion.multiply(
+                        new THREE.Quaternion().setFromEuler(spin));
+                }
             }
 
             // Bobbing: subtle vertical hover, toggleable per object in the
             // Properties panel (data.bob). Visual-only — the entity's real
-            // position is untouched. Suspended while a transform gizmo is
-            // attached, so the gizmo's mesh write-back can't absorb the
-            // bob offset into the real position.
-            if (!attachmentOwnsTransform && this.data.bob && !this._suspendBob) {
+            // position is untouched.
+            if (!attachmentOwnsTransform && this.data.bob
+                && this._suspendAmbientMotion !== true) {
                 this._bobPhase = (this._bobPhase || 0) + deltaTime * 1.5;
                 this.mesh.position.y += Math.sin(this._bobPhase) * 0.02;
             }

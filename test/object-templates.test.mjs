@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import * as THREE from 'three';
 
 import { cloneComponentInstances } from '../src/modules/core/components/ComponentRegistry.js';
 import {
@@ -1255,22 +1256,43 @@ test('Prefab pane coalesces concurrent placement requests for one card', async (
     await third;
 });
 
-test('Spinner keeps its legacy tumble while Rotate uses authored Y-axis speed', () => {
-    const spinner = new Entity('spinner', 'core:cube', {
-        animate: true,
-        rotationSpeed: 90
-    }, { modules: { get: () => null } });
-    spinner.onUpdate(1);
-    assert.equal(spinner.rotation.x, 1);
-    assert.equal(spinner.rotation.y, 1);
+test('Spinner keeps its legacy tumble while Rotate spins the authored axes', () => {
+    // Ambient rotation is presentation state: it turns the rendered mesh and
+    // leaves the serialized rotation authored, so a spinning object cannot drift
+    // its saved transform and can spin inside a Parent / Attachment frame.
+    const withMesh = (id, data) => {
+        const entity = new Entity(id, 'core:cube', data, { modules: { get: () => null } });
+        entity.mesh = new THREE.Object3D();
+        return entity;
+    };
 
-    const rotator = new Entity('rotator', 'core:cube', {
-        rotate: true,
-        rotationSpeed: 90
-    }, { modules: { get: () => null } });
+    const spinner = withMesh('spinner', { animate: true, rotationSpeed: 90 });
+    spinner.onUpdate(1);
+    assert.ok(Math.abs(spinner.mesh.rotation.x - 1) < 1e-8);
+    assert.ok(Math.abs(spinner.mesh.rotation.y - 1) < 1e-8);
+    assert.deepEqual(spinner.rotation.toArray().slice(0, 3), [0, 0, 0]);
+
+    const rotator = withMesh('rotator', { rotate: true, rotationSpeed: 90 });
     rotator.onUpdate(1);
-    assert.equal(rotator.rotation.x, 0);
-    assert.ok(Math.abs(rotator.rotation.y - Math.PI / 2) < 1e-8);
+    assert.equal(rotator.mesh.rotation.x, 0);
+    assert.ok(Math.abs(rotator.mesh.rotation.y - Math.PI / 2) < 1e-8);
+    assert.deepEqual(rotator.rotation.toArray().slice(0, 3), [0, 0, 0]);
+
+    // `rotate` stays the legacy Y flag; X and Z are opt-in and share the speed.
+    const tumbler = withMesh('tumbler', {
+        rotateX: true, rotateZ: true, rotationSpeed: 90
+    });
+    tumbler.onUpdate(1);
+    assert.ok(Math.abs(tumbler.mesh.rotation.x - Math.PI / 2) < 1e-8);
+    assert.ok(Math.abs(tumbler.mesh.rotation.z - Math.PI / 2) < 1e-8);
+    assert.equal(tumbler.mesh.rotation.y, 0);
+
+    // Suspended while a transform gizmo owns the mesh, exactly like bobbing.
+    const held = withMesh('held', { rotate: true, rotationSpeed: 90 });
+    held._suspendAmbientMotion = true;
+    held.onUpdate(1);
+    assert.equal(held.mesh.rotation.y, 0);
+
     assert.equal(normalizeObjectRotationSpeed(-10), 0);
     assert.equal(normalizeObjectRotationSpeed(5000), 1440);
     assert.equal(normalizeObjectRotationSpeed('bad'), 60);
@@ -1286,12 +1308,22 @@ test('generic rotation settings participate in multiplayer property patches', ()
     const manager = new SpaceManager({ modules: { get: () => null } });
     const source = {
         type: 'core:cube',
-        data: { animate: true, rotate: true, rotationSpeed: 135, movementLocked: true, wireframe: true }
+        data: {
+            animate: true,
+            rotate: true,
+            rotateX: true,
+            rotateZ: false,
+            rotationSpeed: 135,
+            movementLocked: true,
+            wireframe: true
+        }
     };
     const patch = manager._entityPropertyPatch(source, { includeComponents: false });
     assert.deepEqual(patch, {
         animate: true,
         rotate: true,
+        rotateX: true,
+        rotateZ: false,
         rotationSpeed: 135,
         movementLocked: true,
         wireframe: true
@@ -1306,6 +1338,8 @@ test('generic rotation settings participate in multiplayer property patches', ()
     assert.equal(manager._applyEntityPropertyPatch(target, patch), true);
     assert.equal(target.data.animate, true);
     assert.equal(target.data.rotate, true);
+    assert.equal(target.data.rotateX, true);
+    assert.equal(target.data.rotateZ, false);
     assert.equal(target.data.rotationSpeed, 135);
     assert.equal(target.data.movementLocked, true);
     assert.equal(target.data.wireframe, true);

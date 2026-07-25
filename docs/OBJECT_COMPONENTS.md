@@ -496,12 +496,21 @@ remain unchanged.
 ### General Object Rotation
 
 Every object's ordinary **Properties** tab keeps the original **Spinner**
-toggle, which tumbles around X and Y at its legacy fixed speed. A separate
-**Rotate Y** toggle adds a simple upright spin with a degrees-per-second speed
-control containing both a slider and editable number input. These remain
-first-class object properties rather than components so ambient motion is
-available without attaching behavior. Both settings persist and duplicate;
-Rotate Y and its speed follow the normal multiplayer property-patch path.
+toggle, which tumbles around X and Y at its legacy fixed speed. Separate
+**Rotate X**, **Rotate Y**, and **Rotate Z** toggles add continuous spin around
+any combination of the object's own axes, sharing one **Rotate speed** control
+that has both a slider and an editable number input. These remain first-class
+object properties rather than components so ambient motion is available without
+attaching behavior. All of them persist and duplicate, and follow the normal
+multiplayer property-patch path. The serialized flag for the Y axis is `rotate`,
+which predates the X and Z toggles (`rotateX`, `rotateZ`), so existing spaces,
+prefabs, and patches load unchanged.
+
+Ambient rotation is presentation state, like bobbing: it turns the rendered mesh
+without touching the serialized rotation, so a spinning object never drifts its
+saved transform, and Parent / Attachment can spin a parented object inside its
+attachment frame. Both are suspended while a transform gizmo owns the mesh so the
+gizmo's write-back cannot absorb the offset into the real transform.
 
 ### Object Movement Lock
 
@@ -875,6 +884,28 @@ removal, or parent loss restores it without rewriting persistence each frame.
 When rotated non-uniform scaling makes a deeper world-preserving local transform
 contain shear, Grid stores an internal exact local matrix alongside the editable
 TRS fields. Editing those fields returns the attachment to the ordinary TRS path.
+
+A resolved world transform can also contain shear that no position/rotation/scale
+triple can express — a rotating ancestor with non-uniform scale is the common
+case. The runtime writes that exact matrix straight onto the child's visual root
+instead of a lossy decomposition, so a nested child no longer wobbles or breathes
+as the ancestor turns. Ordinary poses keep using automatic matrix composition,
+and reclaiming the pose (component removal, an editor gesture, an unparent)
+restores it.
+
+An attached object still animates itself. Ambient Spinner and Rotate spin,
+behaviors, the Transform Animator, and the scripting transform API all move an
+object by writing a live transform over a serializable base; the runtime applies
+only that delta, inside the attachment frame, at every level of the chain. So a
+parented object spins around its own axes while still following its parent, and
+authoring paths continue to resolve the authored pose so a transient animation
+frame can never be baked into a saved local transform.
+
+That split is deliberate: transform gestures edit the authored pose, so grabbing
+an object whose ancestor has ambient rotation enabled shows the hierarchy at its
+authored rotation for the duration of the gesture and resumes the ambient spin on
+release. A grab-and-release that moves nothing leaves the stored local transform
+byte-identical, which is what keeps a spinning assembly reload-stable.
 
 The Objects window presents this relationship as an indented hierarchy. Drag
 one row onto another to parent it, drag onto empty list space to unparent it,
