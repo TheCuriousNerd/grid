@@ -424,6 +424,9 @@ const BUILT_IN_HELP_PAGES = [
                     members of the group.</li>
                 <li><strong>Duplicate</strong> — press <kbd>Ctrl</kbd>/<kbd>Cmd</kbd>+<kbd>D</kbd>, choose
                     <strong>Edit → Clone</strong>, or hold <kbd>ALT</kbd> while dragging to pull off a copy.</li>
+                <li><strong>Delete</strong> — press <kbd>DELETE</kbd> to remove the selected object or group.
+                    Single- and multi-object confirmation warnings are configured separately under
+                    <strong>ESC → Settings → Object Deletion</strong>; group confirmation is on by default.</li>
                 <li><strong>Lock drag movement</strong> — use <strong>Edit → Lock Drag Movement</strong>
                     or the <strong>Lock movement</strong> toggle beside <strong>Hide object</strong> at the top
                     of an object’s Properties window to prevent accidental dragging.

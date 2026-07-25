@@ -27,7 +27,8 @@ function managerWithStorage(installed = [], disabled = []) {
                 writes.push({ key, value });
                 if (failWrites.has(key)) return false;
                 store.set(key, value);
-            }
+            },
+            remove: (key) => store.delete(key)
         }
     });
     return {
@@ -769,6 +770,54 @@ test('uninstall removes the record and prunes the persisted disable flag', async
 
     assert.deepEqual(getStored().map((entry) => entry.id), ['ext.keep']);
     assert.deepEqual(getStored('disabledModules'), ['ext.other']);
+});
+
+test('module-owned data survives uninstall and clears only through the explicit reset', async () => {
+    const installed = [{
+        id: 'ext.durable',
+        url: '/modules/durable.js',
+        dataLifecycle: true
+    }];
+    const { manager, getStored } = managerWithStorage(installed);
+    let customClears = 0;
+    await manager.loadModule('ext.durable', {
+        onLoad(grid) {
+            grid.storage.set('threads', [{ id: 'thread-1' }]);
+            grid.storage.set('settings', { compact: true });
+        },
+        async onClearData(grid) {
+            customClears += 1;
+            assert.deepEqual(grid.storage.get('threads'), [{ id: 'thread-1' }]);
+            return { serverCleared: true };
+        }
+    }, { id: 'ext.durable', type: 'user', dataLifecycle: true });
+
+    assert.equal(manager.hasRelatedData('ext.durable'), true);
+    const result = await manager.clearRelatedData('ext.durable');
+    assert.equal(customClears, 1);
+    assert.equal(result.localDataCleared, true);
+    assert.deepEqual(result.custom, { serverCleared: true });
+    assert.equal(getStored('moduleData:v1:ext.durable'), undefined);
+
+    manager.contexts.get('ext.durable').storage.set('threads', [{ id: 'thread-2' }]);
+    await manager.uninstall('ext.durable');
+    assert.deepEqual(getStored(), []);
+    assert.deepEqual(getStored('moduleData:v1:ext.durable'), {
+        threads: [{ id: 'thread-2' }]
+    }, 'uninstall does not erase independently owned module data');
+});
+
+test('custom data reset requires a disabled external module to be loaded', async () => {
+    const { manager } = managerWithStorage([{
+        id: 'ext.dormant',
+        url: '/modules/dormant.js',
+        dataLifecycle: true
+    }], ['ext.dormant']);
+
+    await assert.rejects(
+        manager.clearRelatedData('ext.dormant'),
+        /Load 'ext\.dormant' before clearing its custom data/
+    );
 });
 
 test('auto-disable after repeated update errors never persists', async () => {

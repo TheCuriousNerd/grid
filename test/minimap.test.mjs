@@ -1097,6 +1097,22 @@ test('Space Map Access tab changes visibility and creates explicit grants', (t) 
     assert.equal(role.value, '1');
 });
 
+test('Space Map Access dropdowns give native option popups a dark palette', (t) => {
+    const { document } = installFakeDOM(t);
+    const spaceMap = new SpaceMap({ modules: { get: () => null } }, { registerKind() {} });
+    spaceMap._injectStyles();
+
+    const styles = document.getElementById('space-map-styles')?.textContent || '';
+    assert.match(
+        styles,
+        /\.sm-access-select,\s*\.sm-access-role\s*\{\s*color-scheme:\s*dark;/
+    );
+    assert.match(
+        styles,
+        /\.sm-access-select option,\s*\.sm-access-role option\s*\{[^}]*background-color:\s*#202230;[^}]*color:\s*#fff;/s
+    );
+});
+
 test('Space Map Access identity listeners detach from a replaced users module', () => {
     const calls = [];
     const makeUsers = (name) => ({
@@ -1159,7 +1175,9 @@ test('Settings persists custom shader consent and flat image/PDF placement', asy
         allowAuthoredCameras: false,
         allowCustomShaders: false,
         inventoryCopyOnDragOut: false,
-        spawnImagesAndPdfsFlat: false
+        spawnImagesAndPdfsFlat: false,
+        confirmSingleObjectDelete: false,
+        confirmGroupObjectDelete: true
     };
     const grid = {
         modules: {
@@ -1186,7 +1204,7 @@ test('Settings persists custom shader consent and flat image/PDF placement', asy
     const toggles = inputs.filter((input) => input.type === 'checkbox');
     const settingText = findAllByTag(menu.contentArea, 'div')
         .map((element) => element.textContent);
-    assert.equal(toggles.length, 6);
+    assert.equal(toggles.length, 8);
     assert.equal(inputs.filter((input) => input.type === 'color').length, 2);
     assert.ok(settingText.includes('Authored cameras'));
     assert.ok(settingText.includes('Custom shaders'));
@@ -1195,6 +1213,10 @@ test('Settings persists custom shader consent and flat image/PDF placement', asy
     assert.equal(toggles[2].checked, false, 'authored cameras require explicit consent');
     assert.equal(toggles[3].checked, false, 'custom shaders require explicit consent');
     assert.equal(toggles[4].checked, false);
+    assert.equal(toggles[6].checked, false, 'single-object delete confirmation defaults off');
+    assert.equal(toggles[7].checked, true, 'group delete confirmation defaults on');
+    assert.ok(settingText.includes('Confirm deleting one object'));
+    assert.ok(settingText.includes('Confirm deleting multiple objects'));
 
     toggles[2].checked = true;
     toggles[2].dispatch('change');
