@@ -772,22 +772,18 @@ export class PresenceManager {
 
         if (!ui?.api?.showContextMenu || !network?.api?.buildPeerContextMenu) return;
 
-        const { publicKey, presence, entity, source } = hit;
+        const { publicKey, presence, entity } = hit;
         const name = presence?.name || 'Unknown User';
 
         // Use the centralized peer context menu builder (includes layer permissions)
         const peer = { publicKey, name };
         const result = network.api.buildPeerContextMenu(peer);
 
-        // Surfaces that point at someone from a distance (Objects menu list,
-        // minimap) offer travel; a world right-click already faces them.
-        if (source === 'objects-menu' || source === 'minimap') {
-            result.menuItems.splice(1, 0, {
-                label: 'Go To',
-                icon: '➜',
-                action: () => ui.api.goToEntity?.(entity.id)
-            });
-        }
+        result.menuItems.splice(2, 0, {
+            label: 'Go To',
+            icon: '➜',
+            action: () => this.grid.modules.get('core.ui')?.api?.goToEntity?.(entity.id)
+        });
 
         ui.api.showContextMenu(x, y, result.menuItems, { publicKey, presence });
     }
