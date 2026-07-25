@@ -1866,7 +1866,7 @@ test('file data policy persists model preview limits and refreshes live file ent
     assert.deepEqual(images[0], {
         modelMaxBytes: 32 * MIB,
         modelMaxVertices: 500_000,
-        imageMaxBytes: 64 * MIB,
+        imageMaxBytes: 128 * MIB,
         imageMaxDimension: 4096,
         animatedImageMaxDimension: 1024
     });

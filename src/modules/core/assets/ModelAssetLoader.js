@@ -83,7 +83,7 @@ export function createModelGLTFLoader() {
 // Model parsers can expand a compact source file into substantially larger CPU
 // and GPU allocations. File objects and Model components share these guards so
 // attaching an asset through either authoring path has the same safety policy.
-export const DEFAULT_INLINE_MODEL_PREVIEW_MAX_BYTES = 16 * 1024 * 1024;
+export const DEFAULT_INLINE_MODEL_PREVIEW_MAX_BYTES = 50 * 1024 * 1024;
 export const INLINE_MODEL_PREVIEW_MAX_VERTICES = 2_000_000;
 
 export function resolveModelPreviewLimit(configured) {
