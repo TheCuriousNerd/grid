@@ -15,8 +15,10 @@ import test from 'node:test';
 import { WebSocket } from 'ws';
 
 import {
+    classifyPanelKey,
     createSurfaceRegistry,
     guestWebPreferences,
+    isForwardedPanelKeyCode,
     parseSurfaceToken,
     recordHistory,
     scrubAttachParams,
@@ -360,6 +362,59 @@ test('panel history is kept by Grid, because the guest loses its own on placemen
     assert.equal(record.history.length, 50);
     assert.equal(record.historyIndex, 49);
     assert.equal(record.history.at(-1), 'https://n59.example/');
+});
+
+test('only Grid chords are taken from a focused guest, and only as a whole key', () => {
+    const key = (over = {}) => ({
+        type: 'keyDown', key: 'm', code: 'KeyM',
+        control: false, meta: false, shift: false, alt: false, isAutoRepeat: false,
+        ...over
+    });
+
+    // Escape is the way out, and it is not conditional on any modifier.
+    assert.equal(classifyPanelKey(key({ key: 'Escape', code: 'Escape' })), 'release');
+
+    // A bare binding is the PAGE's key. Forwarding it would open the Space Map
+    // while someone types "m" into a search box.
+    assert.equal(classifyPanelKey(key()), null);
+    assert.equal(classifyPanelKey(key({ control: true })), null, 'ctrl alone is not the chord');
+    assert.equal(classifyPanelKey(key({ shift: true })), null, 'shift alone is not the chord');
+
+    // The chord, on either platform's modifier.
+    assert.equal(classifyPanelKey(key({ control: true, shift: true })), 'forward');
+    assert.equal(classifyPanelKey(key({ meta: true, shift: true })), 'forward');
+    // Alt is somebody else's chord.
+    assert.equal(classifyPanelKey(key({ control: true, shift: true, alt: true })), null);
+
+    // Auto-repeat is dropped for chords: nine of the ten toggle handlers do not
+    // guard against key repeat, so a held chord would flap a window open/closed.
+    assert.equal(classifyPanelKey(key({ control: true, shift: true, isAutoRepeat: true })), null);
+    // ...but Escape keeps its behaviour, being idempotent.
+    assert.equal(
+        classifyPanelKey(key({ key: 'Escape', code: 'Escape', isAutoRepeat: true })), 'release');
+
+    // Only keyDown, and only a real input object.
+    assert.equal(classifyPanelKey(key({ type: 'keyUp', control: true, shift: true })), null);
+    assert.equal(classifyPanelKey(null), null);
+    assert.equal(classifyPanelKey({}), null);
+
+    // The forwarded set is exactly Grid's window toggles.
+    for (const code of ['Backquote', 'KeyM', 'KeyO', 'KeyI', 'KeyC', 'KeyF', 'KeyP', 'KeyN', 'KeyH']) {
+        assert.equal(isForwardedPanelKeyCode(code), true, code);
+        assert.equal(classifyPanelKey(key({ code, control: true, shift: true })), 'forward', code);
+    }
+    // Held movement is excluded: a forwarded keydown for a movement code with no
+    // matching keyup would leave the avatar walking forever, and there is no
+    // meaningful discrete "press" of a held action.
+    for (const code of ['KeyW', 'KeyA', 'KeyS', 'KeyD', 'Space', 'KeyZ', 'ShiftLeft', 'KeyQ', 'KeyE']) {
+        assert.equal(isForwardedPanelKeyCode(code), false, code);
+        assert.equal(classifyPanelKey(key({ code, control: true, shift: true })), null, code);
+    }
+    // World editing is excluded: every one is a live in-page shortcut, and they
+    // edit a world the panel user is not looking at.
+    for (const code of ['KeyZ', 'KeyY', 'KeyD']) {
+        assert.equal(classifyPanelKey(key({ code, control: true, shift: true })), null, code);
+    }
 });
 
 test('guest preferences and attach params are forced, not merely defaulted', () => {

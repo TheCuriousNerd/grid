@@ -36,6 +36,60 @@
 
 const SURFACE_PARTITION_PREFIX = 'grid-surface-';
 
+// While a guest holds focus, Chromium routes keys straight to its process and
+// the host window receives literally nothing, so every Grid shortcut is dead
+// until the user clicks back out with the mouse. `before-input-event` on the
+// guest is the only hook that sees them, and this decides which are Grid's.
+//
+// The chord is `Ctrl|Cmd + Shift + <code>` and the codes are exactly Grid's
+// window toggles. Two reasons that vocabulary and not another:
+//
+//   * A panel user is typing into a web page. Forwarding the bare bindings
+//     would open the Space Map when someone types "m" into a search box. Held
+//     movement keys (W/A/S/D/Space/Z/Shift/Q/E) are excluded for the same
+//     reason, and because a forwarded keydown with no matching keyup would
+//     leave the avatar walking forever.
+//   * core.input resolves an action from `event.code` alone and never inspects
+//     modifiers, so this chord ALREADY triggers the same action everywhere else
+//     in Grid. A panel gets a subset of the existing keymap, not a private one.
+//
+// Undo/redo/duplicate (Ctrl+Z/Y/D) are deliberately absent: each is a live
+// in-page shortcut, and they edit a world the panel user is not looking at.
+const FORWARDED_PANEL_KEY_CODES = new Set([
+    'Backquote', // console
+    'KeyM',      // space map
+    'KeyO',      // objects
+    'KeyI',      // inventory
+    'KeyC',      // cyberdeck
+    'KeyF',      // friends
+    'KeyP',      // party
+    'KeyN',      // network
+    'KeyH'       // help
+]);
+
+export function isForwardedPanelKeyCode(code) {
+    return FORWARDED_PANEL_KEY_CODES.has(code);
+}
+
+/**
+ * Classify a guest key press from `before-input-event`.
+ *   'release' — Escape: hand the keyboard back to Grid, page keeps its Escape.
+ *   'forward' — a Grid chord: release focus AND replay it into the renderer.
+ *   null      — the guest's own key; Grid does not look at it.
+ */
+export function classifyPanelKey(input) {
+    if (!input || input.type !== 'keyDown') return null;
+    if (input.key === 'Escape') return 'release';
+    // Auto-repeat only for the chord branch: nine of Grid's ten toggle handlers
+    // do not guard against key repeat, so a held chord would flap a window open
+    // and closed. Escape is idempotent and keeps its existing behaviour.
+    if (input.isAutoRepeat) return null;
+    if (input.alt) return null;
+    if (!input.shift) return null;
+    if (!input.control && !input.meta) return null;
+    return isForwardedPanelKeyCode(input.code) ? 'forward' : null;
+}
+
 export function surfacePartitionAttribute(token) {
     return `${SURFACE_PARTITION_PREFIX}${token}`;
 }

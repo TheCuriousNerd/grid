@@ -167,6 +167,59 @@ test('a focused browser panel suppresses world actions on its own', () => {
     assert.equal(isEditableKeyboardTarget(plain), false);
 });
 
+test('a chord replayed out of a panel reaches Grid only once focus has left it', (t) => {
+    // The panel forwarding path: the guest swallowed the real key, so main sends
+    // it back and the preload blurs the guest and re-dispatches it. That only
+    // works if the blur happens FIRST — a focused panel host counts as editable
+    // and suppresses every shortcut.
+    const previousWindow = globalThis.window;
+    const previousDocument = globalThis.document;
+    const fakeWindow = new FakeWindow();
+    const body = target('BODY');
+    const panelHost = target('DIV', { attributes: { 'data-grid-browser-host': 'grid-browser-1' } });
+    const fakeDocument = { activeElement: panelHost, body };
+    globalThis.window = fakeWindow;
+    globalThis.document = fakeDocument;
+    const controller = new InputController();
+    // Disposal has to happen while the fake window is still installed, so it is
+    // registered first — after-hooks run in registration order.
+    t.after(() => {
+        controller.dispose();
+        globalThis.window = previousWindow;
+        globalThis.document = previousDocument;
+    });
+
+    // core.ui and core.console register these; bind them the same way here.
+    controller.bind('KeyM', 'toggleSpaceMap');
+    controller.bind('Backquote', 'toggleConsole');
+    const fired = [];
+    controller.on('toggleSpaceMap', () => fired.push('toggleSpaceMap'));
+    controller.on('toggleConsole', () => fired.push('toggleConsole'));
+
+    // Exactly what the preload dispatches, while the guest still holds focus.
+    const chord = { code: 'KeyM', key: 'm', ctrlKey: true, shiftKey: true, target: body };
+    fakeWindow.dispatch('keydown', chord);
+    assert.deepEqual(fired, [], 'a focused panel suppresses the replay');
+
+    // After the blur, focus is on the document and the same event lands.
+    fakeDocument.activeElement = body;
+    fakeWindow.dispatch('keydown', chord);
+    assert.deepEqual(fired, ['toggleSpaceMap']);
+
+    // Bindings resolve from `event.code` alone and never inspect modifiers,
+    // which is exactly why this chord is a subset of the existing keymap rather
+    // than a second one that could drift from it.
+    fakeWindow.dispatch('keydown', { code: 'Backquote', key: '~', ctrlKey: true, shiftKey: true, target: body });
+    assert.deepEqual(fired, ['toggleSpaceMap', 'toggleConsole']);
+
+    // The paired keyup is what keeps held movement state clean: a forwarded
+    // keydown alone on a movement code would leave the avatar walking.
+    fakeWindow.dispatch('keydown', { code: 'KeyW', key: 'w', ctrlKey: true, shiftKey: true, target: body });
+    assert.equal(controller.keys.forward, true);
+    fakeWindow.dispatch('keyup', { code: 'KeyW', key: 'w', ctrlKey: true, shiftKey: true, target: body });
+    assert.equal(controller.keys.forward, false);
+});
+
 test('InputController suppresses world actions in interactive UI and always releases held state', (t) => {
     const previousWindow = globalThis.window;
     const previousDocument = globalThis.document;

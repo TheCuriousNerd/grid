@@ -24,6 +24,7 @@ import { ipcMain } from 'electron';
 
 import { isMaterialPopupDisposition, takePopupToken } from './browser-popup-policy.js';
 import {
+    classifyPanelKey,
     createSurfaceRegistry,
     guestWebPreferences,
     parseSurfaceToken,
@@ -292,22 +293,40 @@ function wireGuest(record, guest) {
     // Deliberately not preventDefault: the page still gets its Escape and can
     // close its own menu or dialog. Focus returns to Grid either way, which
     // means one Escape both dismisses in-page UI and gives the keyboard back.
-    guest.on('before-input-event', (_event, input) => {
-        if (input.type !== 'keyDown' || input.key !== 'Escape') return;
-        // While the page is fullscreen, Escape means "leave fullscreen", and
-        // Grid has to do that itself: measured on Electron 43, Chromium does
-        // NOT exit a <webview> guest's fullscreen on Escape the way it does for
-        // an ordinary tab. Handing focus back to Grid instead would blur the
-        // guest and leave a window-sized page on screen with its own chrome
-        // covered and no way out at all.
-        if (record.fullscreen === true) {
+    guest.on('before-input-event', (event, input) => {
+        const decision = classifyPanelKey(input);
+        if (!decision) return;
+        if (decision === 'release' && record.fullscreen === true) {
+            // While the page is fullscreen, Escape means "leave fullscreen", and
+            // Grid has to do that itself: measured on Electron 43, Chromium does
+            // NOT exit a <webview> guest's fullscreen on Escape the way it does
+            // for an ordinary tab. Handing focus back to Grid instead would blur
+            // the guest and leave a window-sized page on screen with its own
+            // chrome covered and no way out at all.
             exitGuestFullscreen(record);
             return;
         }
         const owner = record.ownerKey;
         if (!owner || owner.isDestroyed?.() || owner.webContents?.isDestroyed?.()) return;
+        // A Grid chord is Grid's, so the page must not also act on it. Escape is
+        // deliberately NOT prevented: the page still gets to close its own menu
+        // or dialog, and focus returns to Grid either way — so one Escape both
+        // dismisses in-page UI and gives the keyboard back.
+        if (decision === 'forward') event.preventDefault();
         owner.webContents.send('grid:browser-surface-release-focus', {
-            surfaceId: record.surfaceId
+            surfaceId: record.surfaceId,
+            // The allowlist lives here, in the main process, on purpose. If the
+            // renderer could name the keys to relay, a module could ask main to
+            // stream keystrokes out of a page the user is typing a password
+            // into. Escape already leaks one bit; this set is the whole budget.
+            replay: decision === 'forward'
+                ? {
+                    code: input.code,
+                    key: input.key,
+                    control: !!input.control,
+                    meta: !!input.meta
+                }
+                : null
         });
     });
 
