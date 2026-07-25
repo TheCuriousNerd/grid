@@ -358,12 +358,18 @@ time:
   stay visible either way; Cyberdeck → Data still offers Never/Small.
 - A download asks candidates in likelihood order — the recorded uploader, the
   host of the space being visited, then peers `core.presence` reports as
-  colocated — capped at `MAX_PROVIDER_CANDIDATES`. A peer that declines or goes
-  quiet before the manifest hands the download to the next candidate
-  (`_advanceToNextProvider`); durable partials are hash-keyed, so switching
-  peers mid-file is safe. A provider the user has **blocked** ends the request
-  outright: a stand-in must never route around a block, so every in-flight check
-  tests the recorded uploader as well as the peer actually sending
+  colocated — capped at `MAX_PROVIDER_CANDIDATES`. One aggregate download opens
+  up to `MAX_ACTIVE_SWARM_PROVIDERS` authenticated provider sessions (and never
+  more sessions than chunks), assigns a different missing chunk to every ready
+  peer, and keeps only one chunk in flight per peer. A decline, timeout, or send
+  failure retires that session and reassigns its chunk without failing healthy
+  sessions. Every session writes through the aggregate's one durable partial
+  token, so pause/cancel/finalize still owns exactly one hash-level lifecycle.
+  Only peers with a **complete verified blob** seed today; uploading a partial
+  download would require independently verifiable piece hashes and a partial
+  read API. A provider the user has **blocked** ends the request outright: a
+  stand-in must never route around a block, so every in-flight check tests the
+  recorded uploader, the peer actually sending, and completed contributors
   (`_transferIsBlocked`). Recheck it after each await that precedes publishing
   bytes — the durable chunk write and the finalize step both have one.
 - An offline provider — or one that answers "try again shortly" — is parked in
