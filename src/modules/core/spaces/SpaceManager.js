@@ -2733,8 +2733,12 @@ export class SpaceManager {
         }
         if (Object.prototype.hasOwnProperty.call(properties, 'bob')
             && typeof properties.bob === 'boolean') {
+            // Clearing the flag is enough: the entity update drops the hover
+            // offset on its next frame, and Parent / Attachment re-places a
+            // parented mesh from the chain. Snapping the mesh to the entity
+            // position here would instead teleport a parented object to its
+            // authored local coordinates for a frame.
             entity.data.bob = properties.bob;
-            if (!properties.bob) entity.mesh?.position?.copy?.(entity.position);
             applied = true;
         }
         if (Object.prototype.hasOwnProperty.call(properties, 'showNameTag')
