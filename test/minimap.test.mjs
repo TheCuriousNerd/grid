@@ -946,6 +946,22 @@ test('Space Map Access tab changes visibility and creates explicit grants', (t) 
     assert.equal(role.value, '1');
 });
 
+test('Space Map Access dropdowns give native option popups a dark palette', (t) => {
+    const { document } = installFakeDOM(t);
+    const spaceMap = new SpaceMap({ modules: { get: () => null } }, { registerKind() {} });
+    spaceMap._injectStyles();
+
+    const styles = document.getElementById('space-map-styles')?.textContent || '';
+    assert.match(
+        styles,
+        /\.sm-access-select,\s*\.sm-access-role\s*\{\s*color-scheme:\s*dark;/
+    );
+    assert.match(
+        styles,
+        /\.sm-access-select option,\s*\.sm-access-role option\s*\{[^}]*background-color:\s*#202230;[^}]*color:\s*#fff;/s
+    );
+});
+
 test('Space Map Access identity listeners detach from a replaced users module', () => {
     const calls = [];
     const makeUsers = (name) => ({
