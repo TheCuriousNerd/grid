@@ -17,6 +17,19 @@ const AI_DEV_PERMISSION_CONFIG =
     'filesystem={":minimal"="read",":workspace_roots"={"."="write"}},' +
     'network={enabled=false}' +
     '}';
+// Codex requires an explicit default whenever process-local permission
+// profiles are defined, even though each AI Dev thread also names this profile.
+const AI_DEV_DEFAULT_PERMISSION_CONFIG =
+    `default_permissions="${AI_DEV_PERMISSION_PROFILE}"`;
+
+function codexAppServerArgs() {
+    return [
+        '-c', AI_DEV_PERMISSION_CONFIG,
+        '-c', AI_DEV_DEFAULT_PERMISSION_CONFIG,
+        'app-server', '--stdio'
+    ];
+}
+
 const MODULE_HANDOFF_INSTRUCTIONS =
     ' Work only in this dedicated Grid coding sandbox. Keep code self-contained and hot-reload safe.' +
     ' When handing off generated module code, direct the user to Workspace -> Review -> Syntax test' +
@@ -241,10 +254,7 @@ export class CodexAppServerAdapter extends EventEmitter {
         this.stdoutBuffer = '';
         this.stderrBuffer = '';
 
-        const child = spawn(binary, [
-            '-c', AI_DEV_PERMISSION_CONFIG,
-            'app-server', '--stdio'
-        ], {
+        const child = spawn(binary, codexAppServerArgs(), {
             shell: false,
             stdio: ['pipe', 'pipe', 'pipe'],
             env: minimalChildEnvironment()
@@ -626,9 +636,11 @@ export class CodexAppServerAdapter extends EventEmitter {
 }
 
 export {
+    AI_DEV_DEFAULT_PERMISSION_CONFIG,
     AI_DEV_PERMISSION_CONFIG,
     AI_DEV_PERMISSION_PROFILE,
     GRID_SPACE_DYNAMIC_TOOLS,
     boundedText,
+    codexAppServerArgs,
     minimalChildEnvironment
 };
