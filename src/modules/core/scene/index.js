@@ -3291,6 +3291,13 @@ export default {
         // Left button only; other modules use this to start drag-moves.
         if (event.button !== 0) return;
 
+        // World presses can grow into an entity carry or an empty-space
+        // marquee. Cancel the browser's native drag-selection gesture at
+        // its source so crossing a managed window does not highlight that
+        // window's text. This listener only runs for the WebGL canvas, so
+        // text and form controls inside windows keep their normal selection.
+        event.preventDefault();
+
         // Free look: aim through the center crosshair, not the frozen cursor.
         if (this.freeLookActive) {
             this.mouse.set(0, 0);

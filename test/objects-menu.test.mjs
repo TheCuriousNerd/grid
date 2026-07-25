@@ -32,7 +32,9 @@ import {
     renderMarkdown
 } from '../src/modules/core/ui/MarkdownRenderer.js';
 import CoreUI from '../src/modules/core/ui/index.js';
-import { intersectEntityPickupTarget } from '../src/modules/core/scene/index.js';
+import CoreScene, {
+    intersectEntityPickupTarget
+} from '../src/modules/core/scene/index.js';
 import { PresenceManager } from '../src/modules/core/presence/PresenceManager.js';
 import { SpaceManager } from '../src/modules/core/spaces/SpaceManager.js';
 import { FileEntity } from '../src/modules/core/files/entities/FileEntity.js';
@@ -70,6 +72,58 @@ test('selection appearance colors normalize for storage, Three, and marquee CSS'
     assert.equal(normalizeSelectionColor('not-a-color', '#123456'), '#123456');
     assert.equal(selectionColorNumber('#12abef'), 0x12abef);
     assert.equal(selectionColorRgba('#12abef', 0.16), 'rgba(18,171,239,0.16)');
+});
+
+test('world left presses prevent native text selection before starting a marquee', (t) => {
+    const previousWindow = globalThis.window;
+    globalThis.window = { innerWidth: 100, innerHeight: 100 };
+    t.after(() => {
+        if (previousWindow === undefined) delete globalThis.window;
+        else globalThis.window = previousWindow;
+    });
+
+    const canvas = {};
+    const emitted = [];
+    const sceneModule = Object.create(CoreScene);
+    sceneModule.renderer = { domElement: canvas };
+    sceneModule.scene = new THREE.Scene();
+    sceneModule.camera = new THREE.PerspectiveCamera(75, 1, 0.1, 1000);
+    sceneModule.navigationCamera = sceneModule.camera;
+    sceneModule.renderCamera = sceneModule.camera;
+    sceneModule.raycaster = new THREE.Raycaster();
+    sceneModule.mouse = new THREE.Vector2();
+    sceneModule.freeLookActive = false;
+    sceneModule.grid = {
+        modules: {
+            emit(type, detail) {
+                emitted.push([type, detail]);
+            }
+        }
+    };
+
+    let prevented = 0;
+    sceneModule.onCanvasMouseDown({
+        target: canvas,
+        button: 0,
+        clientX: 25,
+        clientY: 40,
+        shiftKey: false,
+        preventDefault() {
+            prevented += 1;
+        }
+    });
+
+    assert.equal(prevented, 1);
+    assert.equal(emitted[0]?.[0], 'world:mousedown');
+
+    sceneModule.onCanvasMouseDown({
+        target: {},
+        button: 0,
+        preventDefault() {
+            prevented += 1;
+        }
+    });
+    assert.equal(prevented, 1, 'presses outside the world canvas keep browser defaults');
 });
 
 test('object deletion confirmation defaults protect groups but not single objects', () => {
