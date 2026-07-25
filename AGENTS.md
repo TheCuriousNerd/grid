@@ -292,6 +292,43 @@ Help tab history as an unavailable page until their module returns.
 
 File entities synchronize metadata manifests; bytes are keyed by SHA-256, stored locally, transferred in chunks, verified, and re-seeded by downloaders. Never embed large file bytes in entity snapshots.
 
+Joining a space is expected to bring its content with it, and every downloader
+is also a seed. These rules hold together and should not be relaxed one at a
+time:
+
+- The default data policy auto-downloads remote files (`autoDownload: 'always'`),
+  bounded by `remoteCacheCapBytes` and `cleanupAfterDays`. Remote placeholders
+  stay visible either way; Cyberdeck → Data still offers Never/Small.
+- A download asks candidates in likelihood order — the recorded uploader, the
+  host of the space being visited, then peers `core.presence` reports as
+  colocated — capped at `MAX_PROVIDER_CANDIDATES`. A peer that declines or goes
+  quiet before the manifest hands the download to the next candidate
+  (`_advanceToNextProvider`); durable partials are hash-keyed, so switching
+  peers mid-file is safe. A provider the user has **blocked** ends the request
+  outright: a stand-in must never route around a block.
+- An offline provider is parked in `_providerWaits` and retried on
+  `peer-joined`/`connected` rather than failing permanently. Waits remember the
+  recorded uploader separately from the peers left to try, and survive a
+  `core.files` reload.
+- On the provider side there are two ways to be allowed to serve a hash, and
+  both exclude `assetReference` manifests — component and module JSON is
+  collaborator editable, so those still need the manifest owner's signed,
+  space-bound capability:
+  - **Owner of the layer.** Any non-`assetReference` hash present in a personal
+    layer you own goes to a requester who passed `canUserVisitLayer`. They
+    already receive that layer's whole snapshot on entry, so this widens the
+    route, not the audience.
+  - **Re-seeding (`_mayReseedInSpace`).** A peer holding the bytes may serve
+    them when the requested binding is the space it is *currently* in, the
+    requester is colocated per `core.presence`
+    (`isColocated(key, { requireActivity: true })` — an unplaceable peer counts
+    as absent), and the hash is live content of that space. Deliberate
+    consequence: an owner can no longer withdraw bytes from a peer still in the
+    room, which is inherent to re-seeding.
+
+  Plaza content re-seeds under the same rule; forging a *manifest* to claim
+  ownership of someone's hash remains strictly owner-signed.
+
 `FileEntity` supports images, video, audio, documents, code/text, archives, and GLB/GLTF/OBJ/STL/PLY/FBX models. Model parsing is asynchronous, so keep the placeholder and failure fallback valid. Media elements are lazy, and spatial audio uses the listener exposed by `core.audio`.
 
 Text, JSON, and PDF files open in managed `file-viewer` windows through `WorldInteractions`. Images have an in-space visibility toggle; audio/video normally play on their entity with `MediaControls`.

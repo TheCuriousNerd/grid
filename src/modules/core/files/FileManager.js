@@ -22,6 +22,13 @@ const MAX_ACTIVE_UPLOADS_PER_PEER = 2;
 const UPLOAD_REAUTHORIZE_MS = 5000;
 const FILE_FETCH_RATE_WINDOW_MS = 10000;
 const MAX_FILE_FETCH_REQUESTS_PER_WINDOW = 12;
+// A download whose provider is not connected is parked here instead of being a
+// dead end, and retried when that identity appears in the roster. Bounded so a
+// long session in a heavily populated space cannot grow it without limit.
+const MAX_PROVIDER_WAITS = 256;
+// One missing file may be chased across this many peers before it is reported
+// unavailable, so a crowded space cannot turn a single download into a storm.
+const MAX_PROVIDER_CANDIDATES = 6;
 const FILE_DATA_POLICY_KEY = 'fileDataPolicy:v1';
 const FILE_TRANSFER_METRICS_KEY = 'fileTransferMetrics:v1';
 const MIB = 1024 * 1024;
@@ -60,7 +67,11 @@ export function isGridInternalDrag(event) {
 }
 
 export const DEFAULT_FILE_DATA_POLICY = Object.freeze({
-    autoDownload: 'never', // never | small | always
+    // Joining a space is expected to bring its content with it: a visitor who
+    // sees a room full of placeholders has no way to know anything is missing.
+    // 'always' is bounded by remoteCacheCapBytes and cleaned up by
+    // cleanupAfterDays, and remains switchable in Cyberdeck → Data.
+    autoDownload: 'always', // never | small | always
     autoDownloadMaxBytes: 25 * MIB,
     remoteCacheCapBytes: 5 * GIB,
     cleanupAfterDays: 30,
@@ -176,6 +187,7 @@ export class FileManager {
         this._localIngestDraining = false;
         this.autoDownloadQueue = new Map(); // fileId -> compact queued transfer state
         this._autoDownloadDraining = false;
+        this._providerWaits = new Map(); // hash -> download parked until a provider connects
         this.eventListeners = new Map();
         this.policy = { ...DEFAULT_FILE_DATA_POLICY };
         this.metrics = {
@@ -480,6 +492,7 @@ export class FileManager {
             this._disposePendingDirectorySpawns();
         }
         this.autoDownloadQueue.clear();
+        this._providerWaits.clear();
         if (this._dropHandlers) {
             for (const [event, handler] of Object.entries(this._dropHandlers)) {
                 document.removeEventListener(event, handler);
@@ -493,7 +506,13 @@ export class FileManager {
                 network.api.off(event, handler);
             }
         }
+        if (network?.api?.off && this._rosterHandlers) {
+            for (const [event, handler] of Object.entries(this._rosterHandlers)) {
+                network.api.off(event, handler);
+            }
+        }
         this._transferHandlers = null;
+        this._rosterHandlers = null;
 
         clearTimeout(this.gcTimer);
         // Fail in-flight downloads properly so their file entities don't
@@ -2154,7 +2173,10 @@ export class FileManager {
             if (!this._isAuthenticatedTransferPeer(
                 message, transfer.provider, transfer.providerPeerId)) return;
             if (!payload.ok) {
-                this._failTransfer(payload.requestId, payload.reason || 'provider declined', null, {
+                const reason = payload.reason || 'provider declined';
+                // This peer cannot serve it; someone else in the space may.
+                if (await this._advanceToNextProvider(transfer, reason)) return;
+                this._failTransfer(payload.requestId, reason, null, {
                     quiet: transfer.automatic
                 });
                 return;
@@ -2324,7 +2346,24 @@ export class FileManager {
             }
         };
 
+        // A download parked on an offline provider resumes by itself as soon as
+        // that identity joins the roster, so entering a room before the host's
+        // client is visible is a delay rather than a permanent failure. These
+        // are foreign-emitter registrations and are removed explicitly in
+        // destroy(); the module context does not track them.
+        this._rosterHandlers = {
+            'peer-joined': (peer) => {
+                void this._retryProviderWaits(peer?.publicKey || null);
+            },
+            connected: () => {
+                void this._retryProviderWaits(null);
+            }
+        };
+
         for (const [event, handler] of Object.entries(this._transferHandlers)) {
+            network.api.on(event, handler);
+        }
+        for (const [event, handler] of Object.entries(this._rosterHandlers)) {
             network.api.on(event, handler);
         }
     }
@@ -2468,31 +2507,61 @@ export class FileManager {
             return { ok: false, reason: policyResult.reason };
         }
 
-        const providerPeer = provider
-            ? network?.api?.getPeerByPublicKey?.(provider)
+        // The recorded uploader is the preferred source, but it is only one of
+        // the peers holding this content: a file placed by a visitor who has
+        // since left, or a space restored from a save another identity authored,
+        // still lives in the host's layer. Walk the candidates in preference
+        // order rather than dead-ending on the first one that is offline.
+        // Blocking that uploader still blocks the file — a stand-in must never
+        // become a way around the block.
+        const isBlocked = (key) => this._isBlockedTransferPeer(
+            network?.api?.getPeerByPublicKey?.(key)?.id || null, key);
+        const blocked = !!provider && isBlocked(provider);
+        // `options.providers` carries the peers a previous attempt has not tried
+        // yet, so walking the list never restarts from a peer that just declined.
+        const candidates = blocked
+            ? []
+            : (Array.isArray(options?.providers)
+                ? options.providers
+                : this._transferProviderCandidates(provider)
+            ).filter((key) => typeof key === 'string' && key && !isBlocked(key));
+        const selectedIndex = candidates.findIndex((key) => {
+            const peer = network?.api?.getPeerByPublicKey?.(key);
+            return !!peer?.id && peer.publicKey === key;
+        });
+        const selected = selectedIndex >= 0
+            ? {
+                key: candidates[selectedIndex],
+                peer: network.api.getPeerByPublicKey(candidates[selectedIndex])
+            }
             : null;
+        const providerPeer = selected?.peer || null;
+        const sourceProvider = selected?.key || provider;
         const sourceSpace = this._getTransferSpaceBinding();
-        if (!sourceSpace || !network?.api?.sendSignedToPeer || !providerPeer?.id ||
-            providerPeer.publicKey !== provider ||
-            this._isBlockedTransferPeer(providerPeer.id, provider)) {
+        if (!sourceSpace || !network?.api?.sendSignedToPeer || !providerPeer) {
             await this._releaseDownloadReservation(hash);
             if (!startIsActive()) return { ok: false, reason: 'cancelled' };
             starting.state = 'unavailable';
-            starting.error = this._isBlockedTransferPeer(providerPeer?.id, provider)
-                ? 'provider-blocked'
-                : 'provider-unreachable';
+            starting.error = blocked ? 'provider-blocked' : 'provider-unreachable';
             starting.updatedAt = Date.now();
             updateStartingVisualState('unavailable');
+            // A provider that is merely offline is a wait, not a failure: park
+            // the request so it resumes by itself once that identity connects.
+            if (!blocked && sourceSpace) {
+                this._recordProviderWait(
+                    hash, starting.fileIds, provider, candidates, automatic);
+            }
             if (!automatic) ui?.api?.showNotification?.(
-                starting.error === 'provider-blocked'
+                blocked
                     ? 'File provider is blocked'
-                    : 'File provider is not reachable', 3000);
+                    : 'File provider is offline — Grid will retry when they reconnect', 3000);
             this._emit('transfer-unavailable', {
                 ...this._snapshotTransfer(starting),
                 reason: starting.error
             });
             return { ok: false, reason: starting.error };
         }
+        this._providerWaits.delete(hash);
 
         const completedRanges = this._normalizeRanges(
             partial?.completedRanges,
@@ -2504,7 +2573,12 @@ export class FileManager {
             fileId,
             fileIds: [...starting.fileIds],
             hash,
-            provider,
+            provider: sourceProvider,
+            // Every later retry starts from the manifest owner again, so a peer
+            // that only stood in for an offline uploader is never remembered as
+            // this file's owner.
+            recordedProvider: provider,
+            remainingProviders: candidates.slice(selectedIndex + 1),
             providerPeerId: providerPeer.id,
             sourceSpace,
             automatic,
@@ -2660,10 +2734,16 @@ export class FileManager {
             return await this.requestTransfer(fileId);
         }
         if (!['paused', 'failed', 'blocked'].includes(transfer.state)) return false;
-        return await this.requestTransfer(fileId, transfer.provider, { userInitiated: true });
+        return await this.requestTransfer(
+            fileId,
+            transfer.recordedProvider || transfer.provider,
+            { userInitiated: true });
     }
 
     async cancelTransfer(fileId) {
+        const cancelledHash = this.grid.modules.get('core.entities')?.api?.get?.(fileId)?.data?.hash
+            || this.files.get(fileId)?.hash;
+        if (cancelledHash) this._providerWaits.delete(cancelledHash);
         const ingest = this.localIngests.get(fileId);
         if (ingest) {
             const fileData = this.files.get(fileId);
@@ -2875,6 +2955,7 @@ export class FileManager {
         transfer.receivedSet = null;
         transfer.chunks = null;
         this.persistedPartialsByHash.delete(transfer.hash);
+        this._providerWaits.delete(transfer.hash);
         await this._releaseDownloadReservation(transfer.hash);
 
         // A directory child has a stable manifest cid in the Data window but
@@ -2903,7 +2984,8 @@ export class FileManager {
                 size: transfer.size,
                 mimeType,
                 hash: transfer.hash,
-                owner: entity?.data?.owner || existing.owner || transfer.provider || null
+                owner: entity?.data?.owner || existing.owner ||
+                    transfer.recordedProvider || transfer.provider || null
             });
             if (entity?.data) entity.data.size = transfer.size;
             entity?.updateVisualState?.('local');
@@ -2961,8 +3043,15 @@ export class FileManager {
 
     _armTransferTimeout(transfer) {
         clearTimeout(transfer.timer);
-        transfer.timer = setTimeout(() =>
-            this._failTransfer(transfer.requestId, 'transfer timed out'), TRANSFER_TIMEOUT_MS);
+        transfer.timer = setTimeout(async () => {
+            // A peer that went quiet before sending anything is indistinguishable
+            // from one that cannot serve the file. Try the next holder before
+            // giving up; a stalled mid-download stays a failure so its durable
+            // partial is reported rather than silently re-raced.
+            if (transfer.state === 'queued' &&
+                await this._advanceToNextProvider(transfer, 'provider did not respond')) return;
+            this._failTransfer(transfer.requestId, 'transfer timed out');
+        }, TRANSFER_TIMEOUT_MS);
     }
 
     _armUploadTimeout(upload) {
@@ -3065,13 +3154,19 @@ export class FileManager {
         return true;
     }
 
-    async _isHashSharedInCurrentSpace(hash, providerPublicKey = null, spaceBinding = null) {
+    async _isHashSharedInCurrentSpace(
+        hash,
+        providerPublicKey = null,
+        spaceBinding = null,
+        { authoritative = false } = {}
+    ) {
         if (!this._isValidHash(hash)) return false;
         const activeIds = this.grid.modules.get('core.spaces')?.api?.getActiveEntityIds?.();
         if (!(activeIds instanceof Set)) return false;
         for (const manifest of this._collectCurrentSpaceFileManifests()) {
             if (manifest?.hash !== hash || manifest?.preparing === true ||
-                (providerPublicKey && manifest.owner !== providerPublicKey)) continue;
+                (providerPublicKey && !authoritative &&
+                    manifest.owner !== providerPublicKey)) continue;
             // Object/space component JSON is editable by collaborators. Never
             // treat its serialized owner field as proof that the provider
             // intentionally shared a private hash; require the existing signed,
@@ -3184,11 +3279,20 @@ export class FileManager {
         manifests,
         hash,
         providerPublicKey,
-        spaceBinding
+        spaceBinding,
+        { authoritative = false } = {}
     ) {
         for (const manifest of manifests || []) {
-            if (manifest?.owner !== providerPublicKey) continue;
+            // `authoritative` means this is our own personal layer and the
+            // caller has already confirmed the requester may visit it. Such a
+            // requester receives the whole layer snapshot on entry — names,
+            // sizes, and hashes included — so re-seeding a file another user
+            // placed there widens the route, not the audience. Component and
+            // module assets stay owner-signed: that JSON is collaborator
+            // editable, which is exactly what the capability defends against.
+            if (!authoritative && manifest?.owner !== providerPublicKey) continue;
             if (manifest.assetReference !== true) return true;
+            if (manifest?.owner !== providerPublicKey) continue;
             if (await this._verifyShareCapability(
                 manifest, hash, providerPublicKey, spaceBinding)) return true;
         }
@@ -3206,6 +3310,126 @@ export class FileManager {
         return { type: 'personal', ownerPublicKey, layerId };
     }
 
+    // Peers worth asking for a hash, most likely to hold it first: the manifest
+    // owner uploaded it; the host of the space we are standing in serves that
+    // space's content; anyone else in this space may have downloaded it already
+    // and can re-seed it. Bounded so one missing file cannot fan out into a
+    // request storm across a crowded space.
+    _transferProviderCandidates(recordedProvider) {
+        const candidates = [];
+        const self = this.grid.modules.get('core.users')?.api?.getCurrentUser?.()?.publicKey;
+        const push = (key) => {
+            if (typeof key !== 'string' || !key || key === self) return;
+            if (!candidates.includes(key)) candidates.push(key);
+        };
+        push(recordedProvider);
+        const context = this.grid.modules.get('core.spaces')?.api?.getContext?.();
+        if (context?.type === 'visiting') push(context.owner);
+        const colocated = this.grid.modules.get('core.presence')
+            ?.api?.getColocatedPublicKeys?.({ requireActivity: true }) || [];
+        for (const key of colocated) {
+            if (candidates.length >= MAX_PROVIDER_CANDIDATES) break;
+            push(key);
+        }
+        return candidates.slice(0, MAX_PROVIDER_CANDIDATES);
+    }
+
+    // A provider that cannot serve the hash is not the end of the download:
+    // retire this attempt and ask the next peer that might hold it.
+    async _advanceToNextProvider(transfer, reason) {
+        const remaining = (transfer?.remainingProviders || [])
+            .filter((key) => typeof key === 'string' && key);
+        if (!remaining.length || this._destroyed) return false;
+        if (this.transfers.get(transfer.requestId) !== transfer) return false;
+        clearTimeout(transfer.timer);
+        transfer.timer = null;
+        transfer.controller?.abort?.();
+        void this._sendSignedTransferMessage(transfer, {
+            type: 'file-fetch-cancel', requestId: transfer.requestId
+        });
+        this.transfers.delete(transfer.requestId);
+        if (this.transfersByHash.get(transfer.hash) === transfer) {
+            this.transfersByHash.delete(transfer.hash);
+        }
+        await this._releaseDownloadReservation(transfer.hash);
+        if (this._destroyed) return false;
+        console.warn(`[Files] ${reason}; trying the next peer holding ${transfer.hash.slice(0, 8)}`);
+        // Durable partial bytes are hash-keyed, so a resumed range set stays
+        // valid no matter which peer serves the rest.
+        await this.requestTransfer(transfer.fileId, transfer.recordedProvider, {
+            automatic: transfer.automatic,
+            providers: remaining
+        });
+        return true;
+    }
+
+    _recordProviderWait(hash, fileIds, recordedProvider, providers, automatic) {
+        if (!this._isValidHash(hash)) return;
+        const existing = this._providerWaits.get(hash);
+        const ids = new Set([...(existing?.fileIds || []), ...(fileIds || [])]);
+        if (!existing && this._providerWaits.size >= MAX_PROVIDER_WAITS) {
+            // Oldest first: a wait nobody has looked at for the longest is the
+            // least likely to still matter to the user.
+            const oldest = [...this._providerWaits.entries()]
+                .sort((a, b) => (a[1].updatedAt || 0) - (b[1].updatedAt || 0))[0];
+            if (oldest) this._providerWaits.delete(oldest[0]);
+        }
+        this._providerWaits.set(hash, {
+            hash,
+            fileIds: [...ids],
+            // The manifest owner is remembered separately: a walk can park with
+            // only the peers it had left to try, and the retry must still start
+            // from the uploader rather than from whoever was next in that list.
+            recordedProvider: recordedProvider || existing?.recordedProvider || null,
+            providers: [...new Set([
+                recordedProvider,
+                ...(providers || []),
+                ...(existing?.providers || [])
+            ])].filter((key) => typeof key === 'string' && key),
+            // Only a wait whose every attempt was automatic retries quietly; a
+            // deliberate Download makes the retry user-initiated so its outcome
+            // is reported the way the user expects.
+            automatic: automatic === true && (existing ? existing.automatic : true),
+            updatedAt: Date.now()
+        });
+    }
+
+    // Retry parked downloads once a provider identity appears in the roster.
+    // `publicKey` is null for a fresh connection, where the whole roster is new.
+    async _retryProviderWaits(publicKey = null) {
+        if (this._destroyed || this._providerWaits.size === 0) return;
+        const network = this.grid.modules.get('core.network');
+        if (!network?.api?.getPeerByPublicKey) return;
+        for (const [hash, wait] of [...this._providerWaits]) {
+            if (this._destroyed) return;
+            if (this._providerWaits.get(hash) !== wait) continue;
+            const providers = this._transferProviderCandidates(wait.recordedProvider);
+            for (const key of wait.providers) {
+                if (!providers.includes(key)) providers.push(key);
+            }
+            const reachable = publicKey
+                ? providers.includes(publicKey)
+                : providers.some((key) => {
+                    const peer = network.api.getPeerByPublicKey(key);
+                    return !!peer?.id && peer.publicKey === key;
+                });
+            if (!reachable) continue;
+            this._providerWaits.delete(hash);
+            const fileId = wait.fileIds.find((id) =>
+                this.grid.modules.get('core.entities')?.api?.get?.(id) || this.files.has(id))
+                || wait.fileIds[0];
+            if (!fileId) continue;
+            const active = this.transfersByHash.get(hash);
+            if (active && ['starting', 'queued', 'downloading', 'verifying'].includes(active.state)) {
+                continue;
+            }
+            if (await this.hasBlobFor(hash)) continue;
+            await this.requestTransfer(fileId, wait.recordedProvider || null, {
+                automatic: wait.automatic
+            });
+        }
+    }
+
     _getTransferSpaceBinding() {
         const spaces = this.grid.modules.get('core.spaces')?.api;
         const context = spaces?.getContext?.();
@@ -3218,6 +3442,44 @@ export class FileManager {
         return this._normalizeTransferSpaceBinding({
             type: 'personal', ownerPublicKey, layerId
         });
+    }
+
+    // Content-addressed storage means every downloader is also a seed. A peer
+    // that is standing in the same space as the requester may serve a plain
+    // file hash that space contains, so a room's content survives its uploader
+    // going offline instead of becoming unreachable.
+    //
+    // Three conditions, each closing a different hole:
+    //   * the requested space binding must be the space we are actually in, so
+    //     a hash cannot be pulled out of a room we merely visited once;
+    //   * the requester must report standing in it too, checked strictly so an
+    //     unplaceable peer counts as absent rather than present;
+    //   * the hash must appear in that space's live content as a plain file.
+    //     Component and module assets are excluded here exactly as they are
+    //     everywhere else — that JSON is collaborator editable, so only the
+    //     manifest owner's signed capability may release those.
+    //
+    // Deliberate consequence: once a peer has the bytes, the layer owner can no
+    // longer withdraw them from someone still in the room. That is inherent to
+    // re-seeding — the peer already holds the file — and matches how the rest
+    // of the space content behaves.
+    async _mayReseedInSpace(hash, requesterPublicKey, spaceBinding) {
+        if (!this._isValidHash(hash) || !requesterPublicKey || !spaceBinding) return false;
+        const context = this.grid.modules.get('core.spaces')?.api?.getContext?.();
+        if (!context) return false;
+        const here = spaceBinding.type === 'plaza'
+            ? context.type === 'plaza'
+            : context.type === 'visiting' &&
+                context.owner === spaceBinding.ownerPublicKey &&
+                (context.targetLayer ?? 0) === spaceBinding.layerId;
+        if (!here) return false;
+        const colocated = this.grid.modules.get('core.presence')
+            ?.api?.isColocated?.(requesterPublicKey, { requireActivity: true });
+        if (colocated !== true) return false;
+        if (!(await this.hasBlobFor(hash))) return false;
+        return this._collectCurrentSpaceFileManifests().some((manifest) =>
+            manifest?.hash === hash && manifest?.preparing !== true &&
+            manifest?.assetReference !== true);
     }
 
     async _authorizeUploadHash(hash, requesterPublicKey, spaceBinding) {
@@ -3241,12 +3503,15 @@ export class FileManager {
                         spacesModule?.manager?.plazaState?.components, hash)
                 ];
             return await this._manifestsAuthorizeShare(
-                manifests, hash, providerPublicKey, spaceBinding);
+                manifests, hash, providerPublicKey, spaceBinding)
+                || await this._mayReseedInSpace(hash, requesterPublicKey, spaceBinding);
         }
 
         // A provider may intentionally put its own file into another user's
         // layer. In that case it is not authoritative for the layer, so only
-        // its own signed, space-bound capability can authorize serving bytes.
+        // its own signed, space-bound capability can authorize serving bytes —
+        // or the re-seeding rule below, which requires standing in that space
+        // rather than owning the content.
         if (spaceBinding.ownerPublicKey !== providerPublicKey) {
             const manifests = [
                 ...this._collectCurrentSpaceFileManifests()
@@ -3255,7 +3520,8 @@ export class FileManager {
                     .filter((manifest) => manifest?.hash === hash)
             ];
             return await this._manifestsAuthorizeShare(
-                manifests, hash, providerPublicKey, spaceBinding);
+                manifests, hash, providerPublicKey, spaceBinding)
+                || await this._mayReseedInSpace(hash, requesterPublicKey, spaceBinding);
         }
 
         // We are authoritative only for our own personal layers. Apply the
@@ -3273,11 +3539,15 @@ export class FileManager {
         }
         if (!allowed) return false;
 
+        // We own this layer and the requester is allowed into it, so we are the
+        // authority for what it contains — including a file some other visitor
+        // placed here and whose uploader may now be offline.
+        const authoritative = true;
         const layerId = spaceBinding.layerId;
         if (context?.type === 'personal' &&
             (context.targetLayer ?? spaces?.getActiveLayer?.()) === layerId &&
             await this._isHashSharedInCurrentSpace(
-                hash, providerPublicKey, spaceBinding)) {
+                hash, providerPublicKey, spaceBinding, { authoritative })) {
             return true;
         }
 
@@ -3296,7 +3566,7 @@ export class FileManager {
             manifests.push(...this._findComponentDefinitionManifests(
                 manager.layerComponents?.get?.(layerId), hash));
             return await this._personalLayerManifestsAuthorizeShare(
-                manifests, hash, providerPublicKey, spaceBinding);
+                manifests, hash, providerPublicKey, spaceBinding, { authoritative });
         }
 
         let snapshot = manager?.persistedState?.layers?.[layerId] ||
@@ -3317,7 +3587,7 @@ export class FileManager {
             ...this._findComponentDefinitionManifests(snapshot.components, hash)
         ];
         return await this._personalLayerManifestsAuthorizeShare(
-            manifests, hash, providerPublicKey, spaceBinding);
+            manifests, hash, providerPublicKey, spaceBinding, { authoritative });
     }
 
     _chunkByteLength(seq, total, chunkSize, size) {
@@ -3898,6 +4168,9 @@ export class FileManager {
                 queued.state = 'cancelled';
             }
             this.autoDownloadQueue.clear();
+            for (const [hash, wait] of [...this._providerWaits]) {
+                if (wait.automatic) this._providerWaits.delete(hash);
+            }
             const automaticStarts = [...this.transfersByHash.values()]
                 .filter((transfer) => transfer.automatic &&
                     ['starting', 'queued', 'downloading', 'verifying'].includes(transfer.state));
