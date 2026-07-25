@@ -2320,6 +2320,9 @@ export default {
                 .normalize();
         }
         this.cameraMode = 'first';
+        // An orbit authored past vertical would otherwise arrive upside down,
+        // where the first-person pitch limit has no way back out.
+        this._levelFlippedFirstPersonPose?.();
         this.thirdPersonPlayerPosition = null;
         this.thirdPersonPlayerQuaternion = null;
         this._thirdPersonSyncedCameraPosition = null;
@@ -2518,14 +2521,30 @@ export default {
         return true;
     },
 
+    _levelFlippedFirstPersonPose() {
+        if (!this.camera) return false;
+        // A rotation offset beyond 90° hands first person a camera that is
+        // already past vertical, which 'YXZ' reports as an ordinary pitch
+        // carrying a rolled-over frame. The pitch clamp would then hold that
+        // frame forever, so level it: roll does not steer the view, and
+        // dropping it recovers an upright camera facing the same direction.
+        // A mild authored tilt stays exactly as authored.
+        const orientation = (this._firstPersonOrientation || new THREE.Euler())
+            .setFromQuaternion(this.camera.quaternion, 'YXZ');
+        if (Math.abs(orientation.z) <= Math.PI / 2) return false;
+        orientation.z = 0;
+        this.camera.quaternion.setFromEuler(orientation);
+        return true;
+    },
+
     _rotateFirstPersonPitch(angle) {
         if (!this.camera) return false;
+        this._levelFlippedFirstPersonPose();
         // Same pole lock the third-person orbit applies, from the mode that
         // pitches in place: read yaw/pitch/roll in look order, clamp only the
         // pitch, and rebuild. Rotating on the camera's local X instead would
         // sail past vertical, flip the view upside down, and invert every
-        // later look input. Yaw and any authored roll (a third-person rotation
-        // offset can hand one back) are preserved exactly.
+        // later look input. Yaw and any authored tilt are preserved exactly.
         const orientation = (this._firstPersonOrientation || new THREE.Euler())
             .setFromQuaternion(this.camera.quaternion, 'YXZ');
         const pitch = THREE.MathUtils.clamp(
