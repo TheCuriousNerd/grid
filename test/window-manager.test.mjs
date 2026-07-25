@@ -1636,9 +1636,9 @@ test('inventory local files drag into the world with copy-only semantics', async
         dropPosition(x, y) {
             return { x: x / 10, y: 1, z: y / 10 };
         },
-        async placeLocalFileInWorld(file, position) {
-            placements.push({ file, position });
-            return { id: 'local-copy' };
+        async placeLocalFilesInWorld(files, position) {
+            placements.push({ files, position });
+            return files.map((_, index) => ({ id: `local-copy-${index}` }));
         }
     };
     const inventory = new InventoryWindow(grid, manager);
@@ -1661,13 +1661,16 @@ test('inventory local files drag into the world with copy-only semantics', async
 
     assert.equal(row.draggable, true);
     assert.equal(dataTransfer.effectAllowed, 'copy');
+    const dragged = {
+        hash: file.hash,
+        name: file.name,
+        size: file.size,
+        mimeType: file.mimeType
+    };
+    // `files` carries a multi-row drag; `file` remains the single-row form.
     assert.deepEqual(JSON.parse(dragData.get(LOCAL_FILE_MIME)), {
-        file: {
-            hash: file.hash,
-            name: file.name,
-            size: file.size,
-            mimeType: file.mimeType
-        }
+        file: dragged,
+        files: [dragged]
     });
 
     await inventory._dropLocalFileIntoWorld({
@@ -1677,15 +1680,15 @@ test('inventory local files drag into the world with copy-only semantics', async
     });
 
     assert.deepEqual(placements, [{
-        file: {
-            hash: file.hash,
-            name: file.name,
-            size: file.size,
-            mimeType: file.mimeType
-        },
+        files: [dragged],
         position: { x: 3, y: 1, z: 5 }
     }]);
     assert.match(notifications[0], /Placed a copy of photo\.png/);
+
+    // A payload written before the catalog had a selection still resolves.
+    dragData.set(LOCAL_FILE_MIME, JSON.stringify({ file: dragged }));
+    await inventory._dropLocalFileIntoWorld({ clientX: 30, clientY: 50, dataTransfer });
+    assert.deepEqual(placements.at(-1).files, [dragged]);
 });
 
 test('generated files enter inventory storage and can be read back for import targets', async () => {

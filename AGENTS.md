@@ -311,6 +311,12 @@ Bindings are user-rebindable; register actions through `core.input` rather than 
   H: Help; backquote: console
 - Ctrl/Cmd+Z: undo; Ctrl/Cmd+Shift+Z or Ctrl+Y: redo; Ctrl/Cmd+D: duplicate
 - Shift during transforms: snap; 1/2/3 during free transform: move/rotate/scale
+- Inside an item list (Objects, Inventory, Local Files, Prefabs): click selects,
+  Ctrl/Cmd+click toggles, Shift+click extends a range, dragging empty list space
+  box-selects, and Ctrl/Cmd+A / Ctrl/Cmd+Shift+A select or clear everything the
+  list currently shows. These are window-scoped DOM shortcuts rather than
+  `core.input` actions; `src/modules/core/ui/ListSelection.js` owns the rules and
+  each window maps the resulting ids into its own selection store.
 
 Input ignores shortcuts while typing in form controls. Keep new actions compatible with saved custom key layouts and surface key conflicts instead of silently overwriting them.
 

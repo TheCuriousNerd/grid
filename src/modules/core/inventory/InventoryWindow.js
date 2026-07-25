@@ -1,5 +1,13 @@
 import { is3DModelType, resolveMimeType } from '../files/FileTypeSupport.js';
 import {
+    LIST_MARQUEE_CSS,
+    ListMarquee,
+    isDeselectAllShortcut,
+    isSelectAllShortcut,
+    isTextEntryTarget,
+    resolveListClickSelection
+} from '../ui/ListSelection.js';
+import {
     WORLD_SAVE_DRAG_MIME,
     worldSaveDescriptorToFile
 } from '../spaces/WorldSaveFile.js';
@@ -38,6 +46,24 @@ export function localStorageTags(file) {
         });
     }
     return tags;
+}
+
+// The subset of a catalog row that survives a drag. Everything here is either
+// needed to find the bytes again or is a per-file playback/display default the
+// spawned entity should inherit.
+export function localFileDragPayload(file) {
+    return {
+        hash: file.hash,
+        name: file.name,
+        size: file.size,
+        mimeType: file.mimeType,
+        lastModified: file.lastModified,
+        modelUpAxis: file.modelUpAxis,
+        loopAnimation: file.loopAnimation,
+        animationSpeed: file.animationSpeed,
+        volume: file.volume,
+        showBezel: file.showBezel
+    };
 }
 
 export function canOpenLocalFileInSpace(file) {
@@ -156,6 +182,9 @@ export class InventoryWindow {
 
     destroy() {
         this._destroyed = true;
+        this._marquee?.destroy();
+        this._marquee = null;
+        this.templatePane?.destroy?.();
         const input = this.grid.modules.get('core.input');
         if (input?.api && this._toggleHandler) {
             input.api.off('toggleInventory', this._toggleHandler);
@@ -421,7 +450,13 @@ export class InventoryWindow {
             .ginv-crumb:hover, .ginv-crumb.ginv-drop-hover { background:rgba(99,102,241,0.3); color:#fff; }
             .ginv-count { margin-left:auto; color:#666; font-size:11px; white-space:nowrap; }
             .ginv-list { flex:1 1 auto; min-height:0; overflow-y:auto; padding:8px;
-                scrollbar-width:thin; scrollbar-color:#555 transparent; align-content:start; }
+                scrollbar-width:thin; scrollbar-color:#555 transparent; align-content:start;
+                outline:0; user-select:none; }
+            /* The list is a tab stop only so Select All has a home; a ring
+               around the whole pane would read as a focused control. */
+            .ginv-list:focus-visible { outline:1px solid rgba(99,102,241,0.5);
+                outline-offset:-3px; }
+            .ginv-marquee { ${LIST_MARQUEE_CSS} }
             .ginv-list::-webkit-scrollbar { width:8px; }
             .ginv-list::-webkit-scrollbar-thumb { background:#4a4a58; border-radius:4px; }
             .ginv-list.ginv-grid { display:grid; grid-template-columns:repeat(auto-fill, minmax(74px, 1fr));
@@ -446,12 +481,19 @@ export class InventoryWindow {
             .ginv-sub { color:#777; font-size:10px; }
             .ginv-rows .ginv-sub { flex:0 0 auto; font-size:11px; }
             .ginv-empty { grid-column:1/-1; color:#777; text-align:center; padding:30px 12px; }
+            /* The lists suppress text selection so a drag box never smears a
+               highlight across labels; an inline rename still needs it. */
             .ginv-rename { background:#1c1c28; color:#fff; border:1px solid #6366f1; border-radius:3px;
-                font:inherit; width:100%; padding:1px 3px; text-align:inherit; }
+                font:inherit; width:100%; padding:1px 3px; text-align:inherit; user-select:text; }
             .ginv-local-summary { color:#777; font-size:11px; padding:5px 10px;
                 border-bottom:1px solid #2e2e3c; flex:0 0 auto; }
             .ginv-local-list { flex:1 1 auto; min-height:0; overflow-y:auto; padding:6px 8px;
-                scrollbar-width:thin; scrollbar-color:#555 transparent; }
+                scrollbar-width:thin; scrollbar-color:#555 transparent; outline:0;
+                user-select:none; }
+            .ginv-local-list:focus-visible { outline:1px solid rgba(99,102,241,0.5);
+                outline-offset:-3px; }
+            .ginv-local-file.ginv-selected { background:rgba(99,102,241,0.28);
+                border-color:#6366f1; }
             .ginv-local-file { display:grid; grid-template-columns:24px minmax(0, 1fr) auto;
                 align-items:center; gap:7px; min-height:38px; padding:4px 6px; border-radius:6px;
                 border:1px solid transparent; cursor:grab; }
@@ -483,6 +525,9 @@ export class InventoryWindow {
         root._invState = {
             path: [],
             selection: new Set(),
+            // Where a Shift click measures its run from. Cleared whenever the
+            // listed set changes underneath it (folder, search, tab).
+            anchorCid: null,
             query: '',
             records: new Map(),
             activeTab: 'inventory'
@@ -514,19 +559,25 @@ export class InventoryWindow {
 
         const list = document.createElement('div');
         list.className = 'ginv-list';
+        list.tabIndex = 0;
+        list.setAttribute('role', 'listbox');
+        list.setAttribute('aria-multiselectable', 'true');
+        list.setAttribute('aria-label', 'Inventory items');
+        list.title = 'Click to select, Shift or Ctrl/Cmd click to extend, Ctrl/Cmd+A for all. '
+            + 'Drag across empty space to box-select.';
         root._invList = list;
         // WorldInteractions dispatches 'grid:entity-drop' here when a
         // carried world entity is released over the element.
         list.dataset.gridEntityDrop = 'core:file core:directory core:module';
         list.addEventListener('grid:entity-drop', (e) => this._onEntityDrop(e, root));
 
-        // Background interactions: click clears selection, right-click
+        // Background interactions: press-and-drag box-selects (a press that
+        // never moves is a click that clears the selection), right-click
         // opens the organize menu, drops move items into this folder.
-        list.addEventListener('mousedown', (e) => {
-            if (e.target === list && e.button === 0) {
-                root._invState.selection.clear();
-                this._renderInto(root);
-            }
+        list.addEventListener('pointerdown', (e) => {
+            if (e.button !== 0 || e.target?.closest?.('.ginv-tile')) return;
+            list.focus?.();
+            this._startTileMarquee(e, root);
         });
         list.addEventListener('contextmenu', (e) => {
             e.preventDefault();
@@ -545,9 +596,142 @@ export class InventoryWindow {
         }
         root._invTabs = { inventory: inventoryTab, local: localTab };
         if (templateTab) root._invTabs.templates = templateTab;
+        // Select All belongs to whichever pane is showing. preventDefault also
+        // keeps KeyA from reaching InputController and strafing the avatar.
+        root.addEventListener('keydown', (e) => this._handleSelectionShortcut(e, root));
         this._setTab(root, initialTab || 'inventory');
         this._renderInto(root);
         return root;
+    }
+
+    // --- Selection ---
+
+    // Only one drag box can be in flight at a time, so the panes share the
+    // controller and hand it the container and item shape they need.
+    _beginMarquee(event, options) {
+        this._marquee?.destroy();
+        this._marquee = new ListMarquee({ className: 'ginv-marquee', ...options });
+        this._marquee.start(event, options.container, { baseIds: options.baseIds || [] });
+        return this._marquee;
+    }
+
+    _startTileMarquee(event, root) {
+        const state = root._invState;
+        if (!state) return;
+        this._beginMarquee(event, {
+            // Grid view puts several tiles on one line, so the box has to be
+            // a real rectangle rather than the band a row list can use.
+            axis: 'xy',
+            container: root._invList,
+            itemSelector: '.ginv-tile',
+            idOf: (tile) => tile.dataset?.cid ?? null,
+            baseIds: [...state.selection],
+            onSelect: (ids) => this._applyTileSelection(root, ids, { keepAnchor: true }),
+            onEmptyClick: () => this._applyTileSelection(root, [])
+        });
+    }
+
+    // Ids currently listed, in display order — the run a Shift click or
+    // Select All can reach.
+    _listedCids(root) {
+        return [...(root?._invList?.querySelectorAll?.('.ginv-tile') || [])]
+            .map((tile) => tile.dataset?.cid)
+            .filter(Boolean)
+            .map(String);
+    }
+
+    // Selection changes never rebuild the list. A marquee revises it on every
+    // pointer move, and re-rendering would drop the tiles mid-drag and cancel
+    // an inline rename that happens to be open.
+    _applyTileSelection(root, ids, { keepAnchor = false, anchor = undefined } = {}) {
+        const state = root?._invState;
+        if (!state) return;
+        state.selection.clear();
+        for (const cid of ids) state.selection.add(String(cid));
+        if (anchor !== undefined) state.anchorCid = anchor;
+        else if (!keepAnchor) state.anchorCid = ids.length ? String(ids[ids.length - 1]) : null;
+        this._syncTileSelection(root);
+    }
+
+    _syncTileSelection(root) {
+        const state = root?._invState;
+        if (!state) return;
+        for (const tile of root._invList?.querySelectorAll?.('.ginv-tile') || []) {
+            const selected = state.selection.has(String(tile.dataset?.cid));
+            tile.classList.toggle('ginv-selected', selected);
+            tile.setAttribute('aria-selected', String(selected));
+        }
+        this._renderSelectionCount(root);
+    }
+
+    _selectTile(root, cid, event = {}) {
+        const state = root?._invState;
+        if (!state) return;
+        const { ids, anchorId } = resolveListClickSelection({
+            selectedIds: [...state.selection],
+            orderedIds: this._listedCids(root),
+            anchorId: state.anchorCid,
+            targetId: cid,
+            toggle: !!(event.ctrlKey || event.metaKey),
+            range: !!event.shiftKey
+        });
+        this._applyTileSelection(root, ids, { anchor: anchorId });
+    }
+
+    _selectAllTiles(root) {
+        const ids = this._listedCids(root);
+        this._applyTileSelection(root, ids, { anchor: ids[0] ?? null });
+        return ids.length;
+    }
+
+    // Ctrl/Cmd+A selects everything the active pane lists; Ctrl/Cmd+Shift+A
+    // clears it. A focused search field keeps its own text select-all.
+    _handleSelectionShortcut(event, root) {
+        if (isTextEntryTarget(event?.target)) return false;
+        const selectAll = isSelectAllShortcut(event);
+        const deselectAll = isDeselectAllShortcut(event);
+        if (!selectAll && !deselectAll) return false;
+        const tab = root?._invState?.activeTab;
+        const pane = {
+            inventory: {
+                selectAll: () => this._selectAllTiles(root),
+                clear: () => this._applyTileSelection(root, []),
+                empty: 'This folder is empty',
+                noun: 'item'
+            },
+            local: {
+                selectAll: () => this._selectAllLocalRows(root),
+                clear: () => this._applyLocalSelection(root, []),
+                empty: 'No local files are listed',
+                noun: 'local file'
+            },
+            templates: {
+                selectAll: () => this.templatePane?.selectAll(root._templatePane) || 0,
+                clear: () => this.templatePane?.clearSelection(root._templatePane),
+                empty: 'No Prefabs are listed',
+                noun: 'Prefab'
+            }
+        }[tab];
+        if (!pane) return false;
+        event.preventDefault?.();
+        event.stopPropagation?.();
+        if (deselectAll) {
+            pane.clear();
+            return true;
+        }
+        const count = pane.selectAll();
+        this.grid.modules.get('core.ui')?.api?.showNotification?.(
+            count ? `Selected ${count} ${pane.noun}${count === 1 ? '' : 's'}` : pane.empty,
+            2000);
+        return true;
+    }
+
+    _renderSelectionCount(root) {
+        const count = root?._invCount;
+        if (!count) return;
+        const selected = root._invState?.selection?.size || 0;
+        const base = count.dataset?.listSummary ?? count.textContent ?? '';
+        count.textContent = selected ? `${base} · ${selected} selected` : base;
     }
 
     _makeTabButton(label, tab, root) {
@@ -590,6 +774,10 @@ export class InventoryWindow {
             query: '',
             sortBy: 'name',
             rows: [],
+            // Selected content hashes plus the Shift-range anchor. Hashes
+            // survive a catalog refresh, so a re-read keeps the selection.
+            selection: new Set(),
+            anchorHash: null,
             loaded: false,
             loading: false,
             error: null,
@@ -644,11 +832,135 @@ export class InventoryWindow {
 
         const list = document.createElement('div');
         list.className = 'ginv-local-list';
+        list.tabIndex = 0;
+        list.setAttribute('role', 'listbox');
+        list.setAttribute('aria-multiselectable', 'true');
+        list.setAttribute('aria-label', 'Local files');
+        list.title = 'Click to select, Shift or Ctrl/Cmd click to extend, Ctrl/Cmd+A for all. '
+            + 'Drag across empty space to box-select, or drag a selection into the space.';
+        list.addEventListener('pointerdown', (event) => {
+            if (event.button !== 0 || event.target?.closest?.('.ginv-local-file')) return;
+            list.focus?.();
+            this._startLocalMarquee(event, root);
+        });
+        list.addEventListener('contextmenu', (event) => {
+            if (event.target?.closest?.('.ginv-local-file')) return;
+            event.preventDefault();
+            event.stopPropagation();
+            this._showLocalListMenu(event, root);
+        });
         pane.appendChild(list);
         root._localList = list;
         root._localToolbar = { search, sort, refresh };
         this._renderLocalFiles(root);
         return pane;
+    }
+
+    // --- Local Files selection ---
+
+    _startLocalMarquee(event, root) {
+        const state = root._localState;
+        if (!state) return;
+        this._beginMarquee(event, {
+            axis: 'y',
+            container: root._localList,
+            itemSelector: '.ginv-local-file',
+            idOf: (row) => row.dataset?.hash ?? null,
+            baseIds: [...state.selection],
+            onSelect: (ids) => this._applyLocalSelection(root, ids, { keepAnchor: true }),
+            onEmptyClick: () => this._applyLocalSelection(root, [])
+        });
+    }
+
+    _listedLocalHashes(root) {
+        return [...(root?._localList?.querySelectorAll?.('.ginv-local-file') || [])]
+            .map((row) => row.dataset?.hash)
+            .filter(Boolean)
+            .map(String);
+    }
+
+    _applyLocalSelection(root, hashes, { keepAnchor = false, anchor = undefined } = {}) {
+        const state = root?._localState;
+        if (!state) return;
+        state.selection.clear();
+        for (const hash of hashes) state.selection.add(String(hash));
+        if (anchor !== undefined) state.anchorHash = anchor;
+        else if (!keepAnchor) {
+            state.anchorHash = hashes.length ? String(hashes[hashes.length - 1]) : null;
+        }
+        this._syncLocalSelection(root);
+    }
+
+    _syncLocalSelection(root) {
+        const state = root?._localState;
+        if (!state) return;
+        for (const row of root._localList?.querySelectorAll?.('.ginv-local-file') || []) {
+            const selected = state.selection.has(String(row.dataset?.hash));
+            row.classList.toggle('ginv-selected', selected);
+            row.setAttribute('aria-selected', String(selected));
+        }
+        this._renderLocalSummaryCount(root);
+    }
+
+    _selectLocalRow(root, hash, event = {}) {
+        const state = root?._localState;
+        if (!state) return;
+        const { ids, anchorId } = resolveListClickSelection({
+            selectedIds: [...state.selection],
+            orderedIds: this._listedLocalHashes(root),
+            anchorId: state.anchorHash,
+            targetId: hash,
+            toggle: !!(event.ctrlKey || event.metaKey),
+            range: !!event.shiftKey
+        });
+        this._applyLocalSelection(root, ids, { anchor: anchorId });
+    }
+
+    _selectAllLocalRows(root) {
+        const hashes = this._listedLocalHashes(root);
+        this._applyLocalSelection(root, hashes, { anchor: hashes[0] ?? null });
+        return hashes.length;
+    }
+
+    // Selected rows as catalog entries, in the order they are listed, so a
+    // batch action places or saves them the way the pane reads.
+    _selectedLocalFiles(root) {
+        const state = root?._localState;
+        if (!state) return [];
+        const byHash = new Map(state.rows.map((file) => [String(file.hash), file]));
+        return this._listedLocalHashes(root)
+            .filter((hash) => state.selection.has(hash))
+            .map((hash) => byHash.get(hash))
+            .filter(Boolean);
+    }
+
+    _renderLocalSummaryCount(root) {
+        const summary = root?._localSummary;
+        if (!summary) return;
+        const selected = root._localState?.selection?.size || 0;
+        const base = summary.dataset?.listSummary ?? summary.textContent ?? '';
+        summary.textContent = selected ? `${base} · ${selected} selected` : base;
+    }
+
+    _showLocalListMenu(event, root) {
+        const listed = this._listedLocalHashes(root).length;
+        const selected = root._localState?.selection?.size || 0;
+        this.grid.modules.get('core.ui')?.api?.showContextMenu?.(
+            event.clientX, event.clientY, [
+                { header: selected ? `${selected} selected` : 'Local Files' },
+                {
+                    label: `Select All (${listed})`,
+                    icon: '▤',
+                    disabled: !listed,
+                    action: () => this._selectAllLocalRows(root)
+                },
+                {
+                    label: 'Deselect All',
+                    icon: '▢',
+                    disabled: !selected,
+                    action: () => this._applyLocalSelection(root, [])
+                }
+            ]);
     }
 
     _buildToolbar(root) {
@@ -689,6 +1001,7 @@ export class InventoryWindow {
             searchTimer = setTimeout(() => {
                 root._invState.query = search.value;
                 root._invState.selection.clear();
+                root._invState.anchorCid = null;
                 this._renderInto(root);
             }, 120);
         });
@@ -806,8 +1119,16 @@ export class InventoryWindow {
                 ? `No local files match “${state.query.trim()}”`
                 : 'No files are stored locally yet');
         } else {
-            for (const file of rows) list.appendChild(this._makeLocalFileRow(file));
+            for (const file of rows) list.appendChild(this._makeLocalFileRow(file, root));
         }
+
+        // A filter or a refresh can hide rows that were selected; keeping them
+        // would let a batch action reach files the pane no longer shows.
+        const visible = new Set(rows.map((file) => String(file.hash)));
+        for (const hash of [...state.selection]) {
+            if (!visible.has(hash)) state.selection.delete(hash);
+        }
+        if (state.anchorHash && !visible.has(state.anchorHash)) state.anchorHash = null;
 
         const referenced = rows.filter((file) =>
             file.storageKind === 'reference' && file.available !== false).length;
@@ -823,7 +1144,9 @@ export class InventoryWindow {
         ];
         if (referenced) parts.push(`${referenced} referenced`);
         if (broken) parts.push(`${broken} missing`);
-        summary.textContent = parts.join(' · ') + (state.loading && state.loaded ? ' · Refreshing…' : '');
+        summary.dataset.listSummary = parts.join(' · ')
+            + (state.loading && state.loaded ? ' · Refreshing…' : '');
+        this._renderLocalSummaryCount(root);
         root._localToolbar.refresh.disabled = state.loading;
     }
 
@@ -834,11 +1157,17 @@ export class InventoryWindow {
         list.appendChild(message);
     }
 
-    _makeLocalFileRow(file) {
+    _makeLocalFileRow(file, root = null) {
+        const state = root?._localState || null;
         const row = document.createElement('div');
         row.className = 'ginv-local-file';
         row.tabIndex = 0;
         row.draggable = file.available !== false;
+        row.dataset.hash = String(file.hash || '');
+        row.setAttribute('role', 'option');
+        const selected = !!state?.selection?.has(String(file.hash));
+        row.setAttribute('aria-selected', String(selected));
+        if (selected) row.classList.add('ginv-selected');
         if (file.available === false) row.classList.add('ginv-local-unavailable');
         row.title = file.available === false
             ? `${file.name}\n${file.hash}`
@@ -872,24 +1201,34 @@ export class InventoryWindow {
         size.className = 'ginv-local-size';
         size.textContent = this._formatSize(file.size || 0);
         row.append(icon, main, size);
+        row.addEventListener('click', (event) => {
+            event.stopPropagation();
+            if (root) this._selectLocalRow(root, file.hash, event);
+        });
         row.addEventListener('dragstart', (event) => {
             if (file.available === false || !event.dataTransfer) {
                 event.preventDefault();
                 return;
             }
+            // Dragging outside the selection retargets it; dragging a member
+            // carries the whole group. Classes are synced in place because a
+            // rebuild would remove the node and cancel the drag.
+            if (root && !state?.selection?.has(String(file.hash))) {
+                this._applyLocalSelection(root, [file.hash]);
+            }
+            const dragged = root ? this._selectedLocalFiles(root) : [];
+            const files = (dragged.length ? dragged : [file])
+                .filter((candidate) => candidate.available !== false)
+                .map((candidate) => localFileDragPayload(candidate));
+            if (!files.length) {
+                event.preventDefault();
+                return;
+            }
+            // `file` stays the first entry so a reader that only knows about
+            // single-file drags keeps working.
             event.dataTransfer.setData(LOCAL_FILE_MIME, JSON.stringify({
-                file: {
-                    hash: file.hash,
-                    name: file.name,
-                    size: file.size,
-                    mimeType: file.mimeType,
-                    lastModified: file.lastModified,
-                    modelUpAxis: file.modelUpAxis,
-                    loopAnimation: file.loopAnimation,
-                    animationSpeed: file.animationSpeed,
-                    volume: file.volume,
-                    showBezel: file.showBezel
-                }
+                file: files[0],
+                files
             }));
             event.dataTransfer.effectAllowed = 'copy';
         });
@@ -902,7 +1241,10 @@ export class InventoryWindow {
         row.addEventListener('contextmenu', (event) => {
             event.preventDefault();
             event.stopPropagation();
-            this._showLocalFileMenu(event, file);
+            if (root && !state?.selection?.has(String(file.hash))) {
+                this._applyLocalSelection(root, [file.hash]);
+            }
+            this._showLocalFileMenu(event, file, root);
         });
         return row;
     }
@@ -935,7 +1277,12 @@ export class InventoryWindow {
         return this.manager.openItem(file);
     }
 
-    _showLocalFileMenu(event, file) {
+    _showLocalFileMenu(event, file, root = null) {
+        const selected = root ? this._selectedLocalFiles(root) : [];
+        if (selected.length > 1) {
+            this._showLocalBatchMenu(event, selected, root);
+            return;
+        }
         const unavailable = file.available === false;
         const actions = [{ header: file.referenced ? 'Referenced local file' : 'Stored local file' }];
         if (canOpenLocalFileInSpace(file)) {
@@ -969,6 +1316,56 @@ export class InventoryWindow {
             event.clientX, event.clientY, actions);
     }
 
+    // Batch actions skip rows whose bytes are missing rather than failing the
+    // whole group, and report what actually happened.
+    _showLocalBatchMenu(event, selected, root) {
+        const available = selected.filter((file) => file.available !== false);
+        const placeable = available.filter((file) => canOpenLocalFileInSpace(file));
+        const missing = selected.length - available.length;
+        const ui = () => this.grid.modules.get('core.ui')?.api;
+        ui()?.showContextMenu?.(event.clientX, event.clientY, [
+            {
+                header: `${selected.length} local files`
+                    + (missing ? ` · ${missing} missing` : '')
+            },
+            {
+                label: `Place ${available.length} in Space`,
+                icon: '🌍',
+                disabled: !available.length,
+                action: async () => {
+                    const spawned = await this.manager.placeLocalFilesInWorld(available);
+                    ui()?.showNotification?.(
+                        spawned.length
+                            ? `Placed ${spawned.length} local file${spawned.length === 1 ? '' : 's'} in the world`
+                            : 'No local files could be placed',
+                        2500);
+                }
+            },
+            {
+                label: `Open ${placeable.length} in Space`,
+                icon: '🖼',
+                disabled: !placeable.length,
+                action: () => {
+                    for (const file of placeable) this._openLocalFileInSpace(file);
+                }
+            },
+            {
+                label: `Save ${available.length} to Disk`,
+                icon: '💾',
+                disabled: !available.length,
+                action: async () => {
+                    for (const file of available) await this.manager.saveToDisk(file);
+                }
+            },
+            { separator: true },
+            {
+                label: 'Deselect All',
+                icon: '▢',
+                action: () => this._applyLocalSelection(root, [])
+            }
+        ]);
+    }
+
     _renderInto(root) {
         const state = root._invState;
         if (!state) return;
@@ -991,6 +1388,9 @@ export class InventoryWindow {
         for (const cid of [...state.selection]) {
             if (!state.records.has(cid)) state.selection.delete(cid);
         }
+        // A range measured from an item that is no longer listed would jump
+        // somewhere the user cannot see.
+        if (state.anchorCid && !state.records.has(state.anchorCid)) state.anchorCid = null;
 
         const { sortSel, dirBtn, viewBtn } = root._invToolbar || {};
         const prefs = this.manager.prefs;
@@ -1020,6 +1420,7 @@ export class InventoryWindow {
         for (const { meta, path } of records) {
             list.appendChild(this._makeTile(meta, root, path, searching));
         }
+        this._renderSelectionCount(root);
     }
 
     _renderCrumbs(root, matchCount = null) {
@@ -1045,6 +1446,7 @@ export class InventoryWindow {
                     this._clearSearch(root);
                     state.path = crumbPath;
                     state.selection.clear();
+                    state.anchorCid = null;
                     this._renderInto(root);
                 });
             }
@@ -1070,14 +1472,17 @@ export class InventoryWindow {
         const count = document.createElement('span');
         count.className = 'ginv-count';
         if (matchCount !== null) {
-            count.textContent = `${matchCount} match${matchCount === 1 ? '' : 'es'}`;
+            count.dataset.listSummary = `${matchCount} match${matchCount === 1 ? '' : 'es'}`;
         } else {
             const folder = this.manager.resolveFolder(state.path);
             const n = folder?.children?.length || 0;
             const bytes = (folder?.children || []).reduce((sum, c) => sum + (c.size || 0), 0);
-            count.textContent = `${n} item${n === 1 ? '' : 's'}${bytes ? ' · ' + this._formatSize(bytes) : ''}`;
+            count.dataset.listSummary =
+                `${n} item${n === 1 ? '' : 's'}${bytes ? ' · ' + this._formatSize(bytes) : ''}`;
         }
+        count.textContent = count.dataset.listSummary;
         crumbsEl.appendChild(count);
+        root._invCount = count;
     }
 
     _makeTile(meta, root, itemPath, searching = false) {
@@ -1086,7 +1491,10 @@ export class InventoryWindow {
         tile.className = 'ginv-tile';
         tile.dataset.cid = meta.cid;
         tile.draggable = true;
-        if (state.selection.has(meta.cid)) tile.classList.add('ginv-selected');
+        tile.setAttribute('role', 'option');
+        const selected = state.selection.has(meta.cid);
+        tile.setAttribute('aria-selected', String(selected));
+        if (selected) tile.classList.add('ginv-selected');
 
         const icon = document.createElement('span');
         icon.className = 'ginv-icon';
@@ -1116,14 +1524,7 @@ export class InventoryWindow {
 
         tile.addEventListener('click', (e) => {
             e.stopPropagation();
-            if (e.ctrlKey || e.metaKey) {
-                if (state.selection.has(meta.cid)) state.selection.delete(meta.cid);
-                else state.selection.add(meta.cid);
-            } else {
-                state.selection.clear();
-                state.selection.add(meta.cid);
-            }
-            this._renderInto(root);
+            this._selectTile(root, meta.cid, e);
         });
 
         tile.addEventListener('dblclick', (e) => {
@@ -1132,6 +1533,7 @@ export class InventoryWindow {
                 this._clearSearch(root);
                 state.path = [...itemPath, meta.cid];
                 state.selection.clear();
+                state.anchorCid = null;
                 this._renderInto(root);
             } else if (meta.itemType === 'module') {
                 this.grid.modules.get('core.ui')?.api?.openCyberdeck?.('modules');
@@ -1143,23 +1545,19 @@ export class InventoryWindow {
         tile.addEventListener('contextmenu', (e) => {
             e.preventDefault();
             e.stopPropagation();
+            // Right-clicking outside the selection retargets it; right-clicking
+            // inside keeps the group so the menu can act on all of it.
             if (!state.selection.has(meta.cid)) {
-                state.selection.clear();
-                state.selection.add(meta.cid);
-                this._renderInto(root);
+                this._applyTileSelection(root, [meta.cid]);
             }
             this._showItemMenu(e, meta, root, itemPath);
         });
 
         tile.addEventListener('dragstart', (e) => {
             if (!state.selection.has(meta.cid)) {
-                state.selection.clear();
-                state.selection.add(meta.cid);
-                // Update classes in place — re-rendering here would remove
-                // the dragged node and cancel the drag.
-                for (const t of root._invList.querySelectorAll('.ginv-tile')) {
-                    t.classList.toggle('ginv-selected', t === tile);
-                }
+                // Sync classes in place — re-rendering here would remove the
+                // dragged node and cancel the drag.
+                this._applyTileSelection(root, [meta.cid]);
             }
             e.dataTransfer.setData(INVENTORY_MIME, JSON.stringify({
                 records: this._selectedRecords(root).map(({ cid, path }) => ({ cid, path }))
@@ -1301,14 +1699,21 @@ export class InventoryWindow {
         try {
             payload = JSON.parse(e.dataTransfer.getData(LOCAL_FILE_MIME));
         } catch (err) { /* not ours */ }
-        if (!payload?.file?.hash) return;
+        // `files` carries a multi-row drag; `file` is the single-row form kept
+        // for payloads written before the catalog had a selection.
+        const files = (Array.isArray(payload?.files) && payload.files.length
+            ? payload.files
+            : [payload?.file]).filter((file) => file?.hash);
+        if (!files.length) return;
 
         const position = this.manager.dropPosition(e.clientX, e.clientY);
-        const entity = await this.manager.placeLocalFileInWorld(payload.file, position);
-        if (entity) {
-            this.grid.modules.get('core.ui')?.api?.showNotification?.(
-                `Placed a copy of ${payload.file.name || 'local file'} in the world`, 2500);
-        }
+        const spawned = await this.manager.placeLocalFilesInWorld(files, position);
+        if (!spawned.length) return;
+        this.grid.modules.get('core.ui')?.api?.showNotification?.(
+            spawned.length === 1
+                ? `Placed a copy of ${files[0].name || 'local file'} in the world`
+                : `Placed copies of ${spawned.length} local files in the world`,
+            2500);
     }
 
     // A world entity was released over this window (custom entity drag,
@@ -1458,9 +1863,24 @@ export class InventoryWindow {
         const ui = this.grid.modules.get('core.ui');
         const prefs = this.manager.prefs;
         const check = (on) => on ? '✔' : ' ';
+        const listed = this._listedCids(root).length;
+        const selected = root._invState?.selection?.size || 0;
 
         ui?.api?.showContextMenu?.(e.clientX, e.clientY, [
-            { header: 'Inventory' },
+            { header: selected ? `${selected} selected` : 'Inventory' },
+            {
+                label: `Select All (${listed})`,
+                icon: '▤',
+                disabled: !listed,
+                action: () => this._selectAllTiles(root)
+            },
+            {
+                label: 'Deselect All',
+                icon: '▢',
+                disabled: !selected,
+                action: () => this._applyTileSelection(root, [])
+            },
+            { separator: true },
             { label: 'New Folder', icon: '📁', action: () => this._createFolder(root) },
             {
                 label: 'Sort By',
