@@ -32,6 +32,7 @@ const MODULE_METHODS = [
     '_rotateThirdPersonOrbitOnWorldY',
     '_rotateThirdPersonOrbitOnLocalX',
     '_rotateFirstPersonPitch',
+    '_levelFlippedFirstPersonPose',
     '_reconcileExternalThirdPersonCameraChange',
     '_getMovementPosition',
     '_emitThirdPersonOffsetsChanged',
@@ -767,6 +768,52 @@ test('first-person free look obeys the same pitch limit as mouse look', () => {
         'free look stops at the pole instead of flipping the view');
     assert.ok(Math.abs(orientation.z) < 1e-9);
     assert.equal(scene.freeLookDelta.y, 0);
+});
+
+test('a rotation offset past vertical hands first person an upright camera', () => {
+    const input = createLookInput();
+    const { scene } = createHarness({ input });
+    scene.api.setCameraMode('third', { persist: false });
+    // The Cyberdeck allows ±180°, so an authored orbit can sit past vertical.
+    scene.api.setThirdPersonRotationOffset({ x: 120 }, { persist: false });
+    const flipped = cameraOrientation(scene.camera);
+    assert.ok(Math.abs(flipped.z) > Math.PI / 2,
+        'the authored third-person camera really is rolled over');
+    const facing = new THREE.Vector3();
+    scene.camera.getWorldDirection(facing);
+
+    scene.api.setCameraMode('first', { persist: false });
+
+    const handedOver = cameraOrientation(scene.camera);
+    assert.ok(Math.abs(handedOver.z) < 1e-9, 'first person arrives upright');
+    const firstPersonFacing = new THREE.Vector3();
+    scene.camera.getWorldDirection(firstPersonFacing);
+    assert.ok(firstPersonFacing.dot(facing) > 1 - 1e-9,
+        'levelling the flip keeps the direction the camera faced');
+
+    input.look(0, 600 / scene.lookSpeed);
+    scene.handleInput(0);
+    assert.ok(cameraOrientation(scene.camera).x < handedOver.x - 1e-6,
+        'vertical look still moves the view instead of being trapped');
+});
+
+test('a flipped first-person pose recovers on the next look input', () => {
+    const input = createLookInput();
+    const { scene } = createHarness({ input });
+    // Whatever left the view upside down, look input has to be a way out.
+    scene.camera.quaternion.setFromEuler(new THREE.Euler(0.4, 0.9, Math.PI, 'YXZ'));
+    const facing = new THREE.Vector3();
+    scene.camera.getWorldDirection(facing);
+
+    input.look(0, -0.2 / scene.lookSpeed);
+    scene.handleInput(0);
+
+    const orientation = cameraOrientation(scene.camera);
+    assert.ok(Math.abs(orientation.z) < 1e-9, 'the view levels out');
+    assert.ok(Math.abs(orientation.x - 0.6) < 1e-9,
+        'the same input then pitches from where the view was pointing');
+    assert.ok(Math.abs(orientation.y - 0.9) < 1e-9, 'the heading is untouched');
+    assert.ok(facing.length() > 0);
 });
 
 test('an authored first-person roll survives the pitch limit', () => {
