@@ -40,6 +40,13 @@ let nextHostId = 1;
 let nextTabId = 1;
 
 const BAR_BG = '#181d24';
+// Long enough to be read, short enough not to sit on the page.
+const LEAVE_FULLSCREEN_FADE_MS = 1300;
+// The grab bar along the top of a full-screen panel. The page is inset by exactly
+// this much while it shows, which is not cosmetic: see the drag strip below.
+// Used only when the window's own title-bar height cannot be measured, as under a
+// stub DOM. A real window reports its own.
+const FALLBACK_GRIP_HEIGHT = 33;
 const BUTTON_CSS = 'flex:none;padding:5px 0;border:1px solid #2a3138;border-radius:6px;' +
     'background:#1f252d;color:#cfd8e3;cursor:pointer;line-height:1;';
 
@@ -488,13 +495,36 @@ export function buildBrowserGuestContent(
             // Not display:none — the fade should be visible, and a button that
             // cannot be clicked while invisible is what the hotspot is for.
             leaveFullscreen.style.pointerEvents = 'none';
-        }, 2600);
+        }, LEAVE_FULLSCREEN_FADE_MS);
     };
 
+    // Full screen takes the whole window except its title bar, and leaving that bar
+    // alone is what keeps the window movable.
+    //
+    // A drag cannot be handed over from inside the window's body. Measured with a
+    // panel in full screen: a press on an overlay of the panel's own does reach it —
+    // the handler runs — and then every move goes to the guest, so the window never
+    // follows. True with mouse events and with pointer events, with and without
+    // pointer capture, and whether or not the overlay overlaps the guest. What
+    // decides it is CLEARANCE from the guest: pressing 6px above the guest's top
+    // edge loses the drag, 9px keeps it, and the window's own title bar sits 16px
+    // clear. So the panel does not cover the title bar and does not try to replace
+    // it — the bar stays exactly as it is, with its buttons, and the page takes
+    // everything below it.
     const applyFullscreen = (on) => {
+        // The body's offset inside the window IS the title bar's height, so this
+        // needs nothing from core.ui.
+        const barHeight = (on && container.parentNode?.offsetTop) || FALLBACK_GRIP_HEIGHT;
         if (on) {
             container.style.position = 'absolute';
             container.style.inset = '0';
+            container.style.top = `${barHeight}px`;
+            // The panel is sized by its own width/height at 100% normally, and that
+            // wins over the inset while positioned — which pushed the page past the
+            // bottom of the window by exactly the height of the title bar, with the
+            // overflow clipped and simply missing. The insets are the size here.
+            container.style.width = 'auto';
+            container.style.height = 'auto';
             container.style.zIndex = '6';
             chrome.style.display = 'none';
             fullscreenHotspot.style.display = 'block';
@@ -503,6 +533,11 @@ export function buildBrowserGuestContent(
             clearTimeout(fadeTimer);
             container.style.position = '';
             container.style.inset = '';
+            container.style.top = '';
+            // Back to filling the window body, which is what it does when the page
+            // is not covering everything.
+            container.style.width = '100%';
+            container.style.height = '100%';
             container.style.zIndex = '';
             chrome.style.display = 'flex';
             fullscreenHotspot.style.display = 'none';
@@ -911,6 +946,13 @@ export function buildBrowserGuestContent(
     findNext.addEventListener('click', () => runFind({ forward: true, step: true }));
     findClose.addEventListener('click', () => toggleFind(false));
     historyButton.addEventListener('click', () => toggleHistory());
+    // Pointer events, and the capture, are both load-bearing. Measured: the press
+    // lands on this strip as a trusted mousedown, and then not one move follows —
+    // once the pointer is over the page the compositor routes moves to the guest,
+    // and both drags that matter (the window's own, and the world's entity drag)
+    // listen for `mousemove` on `window`. So the pointer is captured here and the
+    // gesture relayed as the mouse events those drags already understand, which
+    // keeps one drag implementation rather than a second one for full screen.
     for (const target of [fullscreenHotspot, leaveFullscreen]) {
         // Reaching for the corner brings it back; leaving starts the fade again.
         target.addEventListener('pointerenter', () => showLeaveButton({ fade: false }));

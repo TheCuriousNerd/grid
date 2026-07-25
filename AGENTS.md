@@ -48,6 +48,15 @@ Electron bump (all were verified on 43):
   every frame rather than only the top one. Entering a real full screen also
   CONSUMES the activation, so the native `<video controls>` path always arrives
   with none left and Chromium's own grant stands in for it.
+- A window cannot be dragged from inside its own body once a guest is in it. A
+  press on an overlay of the panel's own IS delivered — the handler runs — and then
+  every move goes to the guest, so the window never follows: true for mouse and
+  pointer events, with and without `setPointerCapture`, and whether or not the
+  overlay overlaps the guest. What decides it is CLEARANCE from the guest: pressing
+  6px above its top edge loses the drag, 9px keeps it, and the window's own title
+  bar sits 16px clear. So a full-screen page is inset below the title bar rather
+  than covering it, and `beginWindowDrag` in WindowManager stays reachable only
+  from the header.
 - A guest cannot survive its element MOVING in the DOM, and the state-preserving
   move does not help: re-measured on Chromium 150 with both `appendChild` and
   `Element.prototype.moveBefore`, a fresh guest attached and the document was new
