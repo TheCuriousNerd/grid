@@ -2316,14 +2316,44 @@ export class FileManager {
 
             const storage = this.grid.modules.get('core.storage');
             if (storage?.api?.savePartialChunk) {
-                const saved = await storage.api.savePartialChunk(transfer.hash, seq, bytes, {
-                    total,
-                    size: transfer.size,
-                    chunkSize,
-                    session: transfer.partialSession,
-                    origin: 'remote',
-                    spaceKey: transfer.spaceKey
-                }, null, transfer.controller?.signal);
+                const save = () => storage.api.savePartialChunk(
+                    transfer.hash,
+                    seq,
+                    bytes,
+                    {
+                        total,
+                        size: transfer.size,
+                        chunkSize,
+                        session: transfer.partialSession,
+                        origin: 'remote',
+                        spaceKey: transfer.spaceKey
+                    },
+                    null,
+                    transfer.controller?.signal
+                );
+                let saved = await save();
+                if (saved?.status === 409 &&
+                    this.transfers.get(payload.requestId) === transfer &&
+                    transfer.state === 'downloading') {
+                    // Two renderers sharing one local backend can both observe
+                    // "no partial" before either writes chunk zero. The first
+                    // write establishes the durable session; the loser adopts
+                    // it and retries the same idempotent chunk instead of
+                    // failing the whole peer transfer.
+                    const partial = await storage.api.getPartial?.(transfer.hash);
+                    const compatible = partial &&
+                        partial.total === total &&
+                        partial.size === transfer.size &&
+                        partial.chunkSize === chunkSize &&
+                        typeof partial.session === 'string' &&
+                        partial.session !== transfer.partialSession;
+                    if (compatible &&
+                        this.transfers.get(payload.requestId) === transfer &&
+                        transfer.state === 'downloading') {
+                        transfer.partialSession = partial.session;
+                        saved = await save();
+                    }
+                }
                 if (!saved || saved.error) {
                     // A pause/cancel/failure may have replaced this transfer
                     // while the durable write was pending. Do not mutate the

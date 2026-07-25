@@ -12,6 +12,7 @@ import { WebSocket } from 'ws';
 
 import { P2PManager } from '../server/p2p.js';
 import { startServer } from '../server/server.js';
+import { StorageManager } from '../src/modules/core/storage/StorageManager.js';
 
 
 const sha256 = (value) => createHash('sha256').update(value).digest('hex');
@@ -338,6 +339,55 @@ test('the production preload derives file authority only from the File brand che
     assert.equal(calls[1].payload.targets[0].hash, 'a'.repeat(64));
     assert.equal(calls[1].payload.targets[0].size, 123);
     assert.equal(calls[1].payload.targets[1].size, null);
+});
+
+test('partial chunk storage preserves the backend rejection for the transfer UI', async (t) => {
+    const originalWindow = globalThis.window;
+    const originalFetch = globalThis.fetch;
+    t.after(() => {
+        if (originalWindow === undefined) delete globalThis.window;
+        else globalThis.window = originalWindow;
+        globalThis.fetch = originalFetch;
+    });
+
+    globalThis.window = {
+        location: { search: '?serverPort=312' },
+        gridProfileSession: null
+    };
+    let request = null;
+    globalThis.fetch = async (url, options) => {
+        request = { url, options };
+        return new Response(JSON.stringify({
+            error: 'Could not write partial file: disk is full'
+        }), {
+            status: 507,
+            headers: { 'Content-Type': 'application/json' }
+        });
+    };
+
+    const manager = new StorageManager('grid');
+    const result = await manager.savePartialChunk(
+        'a'.repeat(64),
+        0,
+        new Uint8Array([1, 2, 3]),
+        {
+            total: 1,
+            size: 3,
+            chunkSize: 4 * 1024 * 1024,
+            session: '11111111-1111-4111-8111-111111111111',
+            origin: 'remote',
+            spaceKey: 'personal:test:0'
+        }
+    );
+
+    assert.equal(request.options.method, 'PUT');
+    assert.equal(request.options.headers['X-Grid-Partial-Session'],
+        '11111111-1111-4111-8111-111111111111');
+    assert.deepEqual(result, {
+        success: false,
+        error: 'Could not write partial file: disk is full',
+        status: 507
+    });
 });
 
 test('streaming blob store supports ranges, resumable chunks, sparse TiB metadata, and safe cleanup', async (t) => {
