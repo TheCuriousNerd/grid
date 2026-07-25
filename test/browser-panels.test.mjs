@@ -475,10 +475,12 @@ function openSocket(port, headers) {
     });
 }
 
-function request(port, headers) {
+// Raw http.request, deliberately: node's fetch() silently rewrites the Host
+// header, which makes every rebinding assertion below pass for the wrong reason.
+function request(port, headers, requestPath = '/api/storage/list') {
     return new Promise((resolve, reject) => {
         const req = http.request(
-            { host: '127.0.0.1', port, path: '/api/storage/list', headers },
+            { host: '127.0.0.1', port, path: requestPath, headers },
             (res) => {
                 res.resume();
                 res.on('end', () => resolve({ status: res.statusCode, headers: res.headers }));
@@ -695,4 +697,141 @@ test('page text can never rewrite a menu label', () => {
     assert.match(menuLabelText('x'.repeat(80)), /…$/);
     assert.equal(menuLabelText(null), '');
     assert.equal(menuLabelText(undefined), '');
+});
+
+test('a panel partition blackholes hostnames that RESOLVE to loopback', () => {
+    // isLoopbackHostname is a NAME filter against an ADDRESS problem, which the
+    // test above pins as a known limitation. This is the half that closes it:
+    // a PAC that asks DNS instead of matching strings.
+    const made = new Map();
+    const harden = createBrowsedSessionHardener({
+        fromPartition(partition) {
+            if (!made.has(partition)) {
+                const session = fakeSession();
+                session.proxies = [];
+                session.setProxy = (config) => {
+                    session.proxies.push(config);
+                    return Promise.resolve();
+                };
+                made.set(partition, session);
+            }
+            return made.get(partition);
+        }
+    });
+
+    const panel = harden('panel', { blockLoopback: true, blackholeResolvedLoopback: true });
+    assert.equal(panel.proxies.length, 1);
+    assert.equal(panel.proxies[0].mode, 'pac_script');
+    // Inline data: URL, never a fetched one. Electron treats a PAC as MANDATORY:
+    // a script it cannot fetch fails CLOSED with
+    // ERR_MANDATORY_PROXY_CONFIGURATION_FAILED, breaking all browsing in the
+    // partition rather than degrading to DIRECT.
+    assert.match(panel.proxies[0].pacScript, /^data:application\/x-ns-proxy-autoconfig;base64,/);
+
+    // Run the actual script the way a PAC engine would, with a stub resolver.
+    const script = Buffer.from(
+        panel.proxies[0].pacScript.replace(/^data:[^,]+,/, ''), 'base64'
+    ).toString('utf8');
+    const answers = {
+        'example.com': '93.184.216.34',
+        '127.0.0.1.nip.io': '127.0.0.1',
+        'localtest.me': '127.0.0.1',
+        'unresolvable.invalid': null,
+        'zero.example': '0.0.0.0'
+    };
+    const sandbox = {
+        dnsResolve: (host) => answers[host] ?? null,
+        isInNet: (ip, pattern, mask) => {
+            if (!ip) return false;
+            const octets = (value) => value.split('.').map(Number);
+            const [a, b, c, d] = octets(ip);
+            const [pa, pb, pc, pd] = octets(pattern);
+            const [ma, mb, mc, md] = octets(mask);
+            return ((a & ma) === (pa & ma)) && ((b & mb) === (pb & mb))
+                && ((c & mc) === (pc & mc)) && ((d & md) === (pd & md));
+        }
+    };
+    // eslint-disable-next-line no-new-func
+    const FindProxyForURL = new Function(
+        'dnsResolve', 'isInNet', `${script}; return FindProxyForURL;`
+    )(sandbox.dnsResolve, sandbox.isInNet);
+
+    // A public host browses normally.
+    assert.equal(FindProxyForURL('https://example.com/', 'example.com'), 'DIRECT');
+    // The cases the name filter cannot see.
+    assert.equal(FindProxyForURL('http://127.0.0.1.nip.io:312/', '127.0.0.1.nip.io'), 'PROXY 0.0.0.0:1');
+    assert.equal(FindProxyForURL('http://localtest.me/', 'localtest.me'), 'PROXY 0.0.0.0:1');
+    assert.equal(FindProxyForURL('http://zero.example/', 'zero.example'), 'PROXY 0.0.0.0:1');
+    // A name that does not resolve is left alone rather than being blackholed —
+    // the load fails on its own, and guessing would break split-horizon DNS.
+    assert.equal(FindProxyForURL('http://unresolvable.invalid/', 'unresolvable.invalid'), 'DIRECT');
+
+    // The pop-out must NEVER get this: `browse window localhost:5173` reaching a
+    // dev server is a supported use of it.
+    const popout = harden('persist:popout', { blockLoopback: false });
+    assert.deepEqual(popout.proxies, [], 'no proxy is configured for the pop-out');
+});
+
+test('the two loopback defenses cover disjoint cases, so both stay', () => {
+    // Chromium's implicit proxy bypass sends LITERAL loopback DIRECT without ever
+    // consulting a PAC (verified on Electron 43), so the PAC cannot replace the
+    // name filter — and the name filter cannot see a rebinding host, so it cannot
+    // replace the PAC.
+    assert.equal(isLoopbackHostname('127.0.0.1'), true, 'the name filter catches this one');
+    assert.equal(isLoopbackHostname('127.0.0.1.nip.io'), false, 'and cannot catch this one');
+
+    const made = new Map();
+    const harden = createBrowsedSessionHardener({
+        fromPartition() {
+            const session = fakeSession();
+            session.proxies = [];
+            session.setProxy = (config) => { session.proxies.push(config); return Promise.resolve(); };
+            made.set('panel', session);
+            return session;
+        }
+    });
+    const panel = harden('panel', { blockLoopback: true, blackholeResolvedLoopback: true });
+    // Both installed on the same partition.
+    assert.equal(panel.calls.before, 1, 'the request filter is installed');
+    assert.equal(panel.proxies.length, 1, 'and so is the PAC');
+
+    // The request filter still cancels literal loopback.
+    let verdict = null;
+    panel.webRequest.handler({ url: 'http://127.0.0.1:312/api/storage/list' }, (result) => { verdict = result; });
+    assert.deepEqual(verdict, { cancel: true });
+    // And leaves ordinary web traffic alone.
+    panel.webRequest.handler({ url: 'https://example.com/' }, (result) => { verdict = result; });
+    assert.deepEqual(verdict, {});
+});
+
+test('the built bundle is behind the same rebound-Host guard as the API', async (t) => {
+    // Every /api route already sat behind the storage guard, which left the
+    // static bundle as the one thing a page on a rebound hostname could still
+    // fetch: Grid's own app shell, served at an origin that is not Grid's.
+    const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'grid-static-guard-'));
+    const staticDir = await fs.mkdtemp(path.join(os.tmpdir(), 'grid-static-dist-'));
+    await fs.writeFile(path.join(staticDir, 'index.html'), '<!doctype html><title>Grid</title>');
+    const started = await startServer(4500, dataDir, staticDir);
+    t.after(async () => {
+        await new Promise((resolve) => started.wss.close(resolve));
+        await new Promise((resolve) => started.server.close(resolve));
+        await fs.rm(dataDir, { recursive: true, force: true });
+        await fs.rm(staticDir, { recursive: true, force: true });
+    });
+    const { port } = started;
+
+    // The real renderer, in both the packaged and the Vite dev shape.
+    assert.equal((await request(port, { Host: `localhost:${port}` }, '/index.html')).status, 200);
+    assert.equal((await request(port, { Host: `127.0.0.1:${port}` }, '/index.html')).status, 200);
+    // A native local tool sends no Host at all, which HTTP/1.1 forbids for
+    // browsers and which scripts cannot forge.
+    assert.equal((await request(port, {}, '/index.html')).status, 200);
+
+    // A rebound hostname gets nothing, matching the API.
+    for (const host of [`evil.test:${port}`, `127.0.0.1.nip.io:${port}`, `localtest.me:${port}`]) {
+        assert.equal(
+            (await request(port, { Host: host }, '/index.html')).status, 403, host);
+        assert.equal(
+            (await request(port, { Host: host }, '/api/storage/list')).status, 403, host);
+    }
 });

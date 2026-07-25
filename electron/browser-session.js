@@ -17,6 +17,47 @@
 
 import { isLoopbackHostname } from './browser-urls.js';
 
+// A PAC script that sends anything resolving to a loopback (or unspecified)
+// address to a proxy that does not exist, and everything else DIRECT.
+//
+// This exists because `isLoopbackHostname` is a NAME filter against an ADDRESS
+// reachability problem: `127.0.0.1.nip.io`, `localtest.me` and classic DNS
+// rebinding all carry an ordinary public hostname that resolves to 127.0.0.1,
+// and no amount of string matching can see that. `dnsResolve` can.
+//
+// It composes with the name filter rather than replacing it, and that is not a
+// belt-and-braces flourish — Chromium's implicit proxy bypass sends LITERAL
+// loopback (`http://127.0.0.1:312`) DIRECT without ever consulting a PAC, so the
+// two cover disjoint cases. Verified on Electron 43: a rebound hostname resolves
+// to `PROXY 0.0.0.0:1`, a public host to `DIRECT`, and literal loopback to
+// `DIRECT` (i.e. only the name filter stops that one).
+//
+// Kept as an inline data: URL with no network dependency on purpose. Electron
+// treats a PAC as MANDATORY — a script it cannot fetch or parse fails closed
+// with ERR_MANDATORY_PROXY_CONFIGURATION_FAILED, which would break all browsing
+// in that partition rather than degrading to DIRECT.
+//
+// What this does NOT fix: rebinding proper. A record whose answer flips to
+// loopback after `dnsResolve` returned a public address still gets through, here
+// and in any pre-connect check. That is why the backend's own loopback-`Host`
+// requirement remains the load-bearing defense for Grid's own API. What this
+// does buy is every OTHER service on the user's machine — local model servers,
+// notebooks, admin panels, forwarded ports — which Grid's server-side guards
+// cannot protect at all.
+const LOOPBACK_BLACKHOLE_PAC = [
+    'function FindProxyForURL(url, host) {',
+    '  var ip = dnsResolve(host);',
+    '  if (!ip) return "DIRECT";',
+    '  if (isInNet(ip, "127.0.0.0", "255.0.0.0")) return "PROXY 0.0.0.0:1";',
+    '  if (isInNet(ip, "0.0.0.0", "255.255.255.255")) return "PROXY 0.0.0.0:1";',
+    '  return "DIRECT";',
+    '}'
+].join('\n');
+
+export function loopbackBlackholePacUrl(encode = (value) => Buffer.from(value).toString('base64')) {
+    return `data:application/x-ns-proxy-autoconfig;base64,${encode(LOOPBACK_BLACKHOLE_PAC)}`;
+}
+
 // Browsed pages are arbitrary. Grant only capabilities that cannot reach
 // devices, location, notifications, or the user's screen.
 const BASE_ALLOWED_PERMISSIONS = ['pointerLock', 'clipboard-sanitized-write'];
@@ -37,7 +78,13 @@ export function createBrowsedSessionHardener({ fromPartition }) {
         blockLoopback = false,
         denyDownloads = false,
         onDownload = null,
-        restrictSchemes = false
+        restrictSchemes = false,
+        // Separate from blockLoopback because it fails differently: the name
+        // filter cancels a request, while this makes the connection fail. A
+        // surface that opts into it must be one where NO local address is ever
+        // legitimate — never the pop-out, which exists partly so
+        // `browse window localhost:5173` can reach a dev server.
+        blackholeResolvedLoopback = false
     } = {}) {
         if (typeof partition !== 'string' || partition === '') {
             throw new TypeError('hardenBrowsedSession needs a partition string');
@@ -75,6 +122,20 @@ export function createBrowsedSessionHardener({ fromPartition }) {
             });
         } else if (denyDownloads) {
             ses.on?.('will-download', (event) => event.preventDefault());
+        }
+
+        if (blackholeResolvedLoopback && typeof ses.setProxy === 'function') {
+            // Not awaited: hardening runs during setup, and a partition's first
+            // guest cannot attach in the same tick. A rejection is logged rather
+            // than thrown so a proxy failure cannot stop the rest of the
+            // hardening from being installed.
+            Promise.resolve(ses.setProxy({
+                mode: 'pac_script',
+                pacScript: loopbackBlackholePacUrl()
+            })).catch((error) => {
+                console.error(
+                    `[Browser] Could not blackhole resolved loopback for '${partition}':`, error);
+            });
         }
 
         if (restrictSchemes || blockLoopback) {

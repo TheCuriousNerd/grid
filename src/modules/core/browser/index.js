@@ -92,6 +92,82 @@ export function hasPanelBrowserBridge(target = globalThis) {
 
 let nextHostId = 1;
 
+// Zoom levels are exponents of 1.2, matching Chromium: level 0 is 100%. The
+// bounds are the ends of the preset range Chromium's own UI offers, 25% to 500%,
+// derived rather than written as rounded decimals so the ends land exactly on
+// those percentages.
+const ZOOM_BASE = 1.2;
+const zoomLevelForScale = (scale) => Math.log(scale) / Math.log(ZOOM_BASE);
+export const PANEL_MIN_ZOOM_LEVEL = zoomLevelForScale(0.25);
+export const PANEL_MAX_ZOOM_LEVEL = zoomLevelForScale(5);
+export const PANEL_ZOOM_STEP = 0.5;
+// Versioned and profile-scoped, like WindowManager's private placements. Keyed by
+// HOST alone — no scheme, no port — which is how Chromium keys its own per-origin
+// zoom map, so Grid and Chromium never disagree within a session.
+export const PANEL_ZOOM_KEY = 'core.browser:zoomByHost:v1';
+// User-driven growth in localStorage, so it is bounded. Oldest-written entries go
+// first; a zoom nobody has touched in 200 sites is not worth keeping.
+const MAX_REMEMBERED_ZOOM_HOSTS = 200;
+
+export function clampPanelZoom(level) {
+    const numeric = Number(level);
+    if (!Number.isFinite(numeric)) return 0;
+    return Math.min(PANEL_MAX_ZOOM_LEVEL, Math.max(PANEL_MIN_ZOOM_LEVEL, numeric));
+}
+
+export function formatZoomPercent(level) {
+    return Math.round(ZOOM_BASE ** clampPanelZoom(level) * 100);
+}
+
+// The panel's state carries origin + pathname only, and '' for anything that is
+// not http(s) — so this is deliberately tolerant of both.
+export function hostOfPanelUrl(url) {
+    if (typeof url !== 'string' || url === '') return null;
+    try {
+        const { hostname } = new URL(url);
+        return hostname || null;
+    } catch {
+        return null;
+    }
+}
+
+// Resolved live per call, never cached: core.storage may hot-swap underneath us,
+// and a panel outlives any single instance of it.
+function zoomStore(grid = globalThis.grid) {
+    return grid?.modules?.get?.('core.storage')?.api || null;
+}
+
+export function readHostZoom(host, grid = globalThis.grid) {
+    if (!host) return null;
+    const stored = zoomStore(grid)?.get?.(PANEL_ZOOM_KEY, {});
+    if (!stored || typeof stored !== 'object' || Array.isArray(stored)) return null;
+    const level = Number(stored[host]);
+    return Number.isFinite(level) ? clampPanelZoom(level) : null;
+}
+
+export function rememberHostZoom(host, level, grid = globalThis.grid) {
+    const storage = zoomStore(grid);
+    if (!host || !storage?.get || !storage?.set) return false;
+    const stored = storage.get(PANEL_ZOOM_KEY, {});
+    const map = stored && typeof stored === 'object' && !Array.isArray(stored) ? { ...stored } : {};
+    const clamped = clampPanelZoom(level);
+    // 100% is the default, so store nothing rather than one entry per site the
+    // user ever visited and left alone.
+    if (clamped === 0) {
+        if (!Object.hasOwn(map, host)) return false;
+        delete map[host];
+    } else {
+        // Re-insert so insertion order tracks recency for the eviction below.
+        delete map[host];
+        map[host] = clamped;
+    }
+    const hosts = Object.keys(map);
+    for (const stale of hosts.slice(0, Math.max(0, hosts.length - MAX_REMEMBERED_ZOOM_HOSTS))) {
+        delete map[stale];
+    }
+    return storage.set(PANEL_ZOOM_KEY, map) !== false;
+}
+
 function navButton(doc, label, title) {
     const button = doc.createElement('button');
     button.type = 'button';
@@ -126,9 +202,19 @@ export function buildBrowserGuestContent(params = {}, doc = globalThis.document,
     back.disabled = true;
     forward.disabled = true;
 
+    const zoomOut = navButton(doc, '−', 'Zoom out');
+    const zoomLabel = doc.createElement('button');
+    zoomLabel.type = 'button';
+    zoomLabel.textContent = '100%';
+    zoomLabel.title = 'Reset zoom';
+    zoomLabel.setAttribute('aria-label', zoomLabel.title);
+    zoomLabel.style.cssText = 'flex:none;min-width:42px;padding:5px 4px;border:1px solid #2a3138;' +
+        'border-radius:6px;background:#1f252d;color:#cfd8e3;cursor:pointer;line-height:1;' +
+        'font-size:11px;font-variant-numeric:tabular-nums;';
+    const zoomIn = navButton(doc, '+', 'Zoom in');
     const popOut = navButton(doc, '⇱', 'Open in a desktop browser window');
     const staySignedIn = navButton(doc, '🔒', 'Stay signed in on this panel');
-    bar.append(staySignedIn, popOut);
+    bar.append(zoomOut, zoomLabel, zoomIn, staySignedIn, popOut);
 
     const status = doc.createElement('div');
     status.style.cssText = 'flex:none;padding:0 8px 6px;background:#181d24;color:#f88;' +
@@ -154,6 +240,30 @@ export function buildBrowserGuestContent(params = {}, doc = globalThis.document,
     back.addEventListener('click', () => send('back'));
     forward.addEventListener('click', () => send('forward'));
     reload.addEventListener('click', () => send(loading ? 'stop' : 'reload'));
+
+    // Per-host zoom. `zoomLevel` is always what main last reported, so the
+    // buttons step from the guest's real level rather than from a local guess
+    // that could drift after a ctrl+wheel or a stored level being applied.
+    let zoomLevel = 0;
+    let zoomHost = null;
+    const setZoom = (level) => {
+        const next = clampPanelZoom(level);
+        send('set-zoom', { level: next });
+        // Optimistic, so repeated clicks compound instead of all stepping from
+        // the same stale level while the state push is in flight.
+        zoomLevel = next;
+        syncZoomChrome();
+        if (zoomHost) rememberHostZoom(zoomHost, next);
+    };
+    const syncZoomChrome = () => {
+        zoomLabel.textContent = `${formatZoomPercent(zoomLevel)}%`;
+        zoomOut.disabled = zoomLevel <= PANEL_MIN_ZOOM_LEVEL;
+        zoomIn.disabled = zoomLevel >= PANEL_MAX_ZOOM_LEVEL;
+    };
+    syncZoomChrome();
+    zoomOut.addEventListener('click', () => setZoom(zoomLevel - PANEL_ZOOM_STEP));
+    zoomIn.addEventListener('click', () => setZoom(zoomLevel + PANEL_ZOOM_STEP));
+    zoomLabel.addEventListener('click', () => setZoom(0));
     popOut.addEventListener('click', async () => {
         if (!surfaceId) return;
         popOut.disabled = true;
@@ -215,6 +325,22 @@ export function buildBrowserGuestContent(params = {}, doc = globalThis.document,
                 || (state.fullscreen ? 'Full screen — press Escape to leave' : '');
             status.style.color = state.error ? '#f88' : '#8b97a6';
             status.style.display = (state.error || state.fullscreen) ? 'block' : 'none';
+
+            if (Number.isFinite(state.zoom)) zoomLevel = state.zoom;
+            // Apply a stored level only when the HOST changes, never on every
+            // push. State arrives often — each did-navigate-in-page, each
+            // loading toggle, each find result — and re-applying on all of them
+            // would fight a level the user is in the middle of adjusting.
+            const nextHost = hostOfPanelUrl(state.url);
+            if (nextHost && nextHost !== zoomHost) {
+                zoomHost = nextHost;
+                const stored = readHostZoom(nextHost);
+                if (stored !== null && stored !== zoomLevel) {
+                    zoomLevel = stored;
+                    send('set-zoom', { level: stored });
+                }
+            }
+            syncZoomChrome();
         });
     };
 
@@ -510,7 +636,21 @@ export default {
                 padlock to keep it signed in instead; that switches the panel to a
                 persistent session, which reloads the page.</p>
                 <p>Full screen works inside the panel: it fills the Grid window
-                rather than taking over the whole display, and Escape leaves it.</p>
+                rather than taking over the whole display, and Escape leaves it.
+                While a window has a browser panel in it, that window cannot
+                itself be put into full screen — maximizing still works.</p>
+                <p>Zoom with the −/+ controls or Ctrl/Cmd and the scroll wheel,
+                and click the percentage to go back to 100%. A site's zoom is
+                remembered per site, for this profile, and applies the next time
+                you open it.</p>
+                <p>While a panel has focus its page receives your typing, so Grid's
+                single-key shortcuts belong to the page. Grid's window shortcuts
+                are still reachable as Ctrl/Cmd+Shift with the same key — so
+                Ctrl/Cmd+Shift and the backquote key opens the Console. Escape
+                hands the keyboard back to Grid.</p>
+                <p>Right-click a page for back/forward/reload, the usual
+                copy/paste items, and actions for whatever is under the
+                pointer.</p>
                 <p>Addresses on this machine — <code>localhost</code>,
                 <code>127.0.0.1</code> and the like — open in a desktop browser
                 window instead of a panel. A panel browses in a session that is

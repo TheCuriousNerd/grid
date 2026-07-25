@@ -3,6 +3,14 @@ import test from 'node:test';
 
 import { sanitizeBrowserUrl } from '../electron/browser-urls.js';
 import webBrowser, {
+    PANEL_MAX_ZOOM_LEVEL,
+    PANEL_MIN_ZOOM_LEVEL,
+    PANEL_ZOOM_KEY,
+    clampPanelZoom,
+    formatZoomPercent,
+    hostOfPanelUrl,
+    readHostZoom,
+    rememberHostZoom,
     CORE_BROWSER_WINDOW_KIND,
     DEFAULT_START_URL,
     LEGACY_MODULE_ID,
@@ -433,4 +441,68 @@ test('module spawns and tracks desktop windows through the bridge', async (t) =>
     // ...and a real unload closes them.
     webBrowser.onUnload(reload.grid, {});
     assert.deepEqual(closed.sort(), [1, 2, 3]);
+});
+
+test('panel zoom is stored per host, profile-scoped, and bounded', () => {
+    const documents = new Map();
+    const grid = {
+        modules: {
+            get: (id) => (id === 'core.storage'
+                ? {
+                    api: {
+                        get: (key, fallback) => (documents.has(key) ? documents.get(key) : fallback),
+                        set: (key, value) => { documents.set(key, value); return true; }
+                    }
+                }
+                : null)
+        }
+    };
+
+    // Levels are exponents of 1.2, so 0 is 100% — the same scale Chromium uses.
+    assert.equal(formatZoomPercent(0), 100);
+    assert.equal(formatZoomPercent(PANEL_MAX_ZOOM_LEVEL), 500);
+    assert.equal(formatZoomPercent(PANEL_MIN_ZOOM_LEVEL), 25);
+    // Clamped, never rejected: a stored value from another build must degrade.
+    assert.equal(clampPanelZoom(1000), PANEL_MAX_ZOOM_LEVEL);
+    assert.equal(clampPanelZoom(-1000), PANEL_MIN_ZOOM_LEVEL);
+    assert.equal(clampPanelZoom('nope'), 0);
+    assert.equal(clampPanelZoom(undefined), 0);
+
+    // Keyed by host alone — no scheme, no port — matching Chromium's own map, so
+    // the two never disagree within a session.
+    assert.equal(hostOfPanelUrl('https://example.com/a/b'), 'example.com');
+    assert.equal(hostOfPanelUrl('http://example.com:8080/'), 'example.com');
+    // '' is what main sends for anything that is not http(s), including
+    // about:blank.
+    assert.equal(hostOfPanelUrl(''), null);
+    assert.equal(hostOfPanelUrl('nullblank'), null);
+    assert.equal(hostOfPanelUrl(undefined), null);
+
+    assert.equal(readHostZoom('example.com', grid), null);
+    assert.equal(rememberHostZoom('example.com', 2, grid), true);
+    assert.equal(readHostZoom('example.com', grid), 2);
+    // Port and scheme do not create a second entry.
+    assert.equal(readHostZoom(hostOfPanelUrl('http://example.com:9000/x'), grid), 2);
+
+    // 100% is the default, so it is REMOVED rather than stored — otherwise the
+    // map grows one entry per site the user ever visited and left alone.
+    assert.equal(rememberHostZoom('example.com', 0, grid), true);
+    assert.equal(readHostZoom('example.com', grid), null);
+    assert.deepEqual(documents.get(PANEL_ZOOM_KEY), {});
+
+    // Bounded: this is user-driven growth in localStorage.
+    for (let index = 0; index < 260; index++) {
+        rememberHostZoom(`host-${index}.example`, 1, grid);
+    }
+    const map = documents.get(PANEL_ZOOM_KEY);
+    assert.equal(Object.keys(map).length, 200);
+    // The oldest writes are the ones dropped.
+    assert.equal(Object.hasOwn(map, 'host-0.example'), false);
+    assert.equal(Object.hasOwn(map, 'host-259.example'), true);
+
+    // No storage module (core.storage disabled, or a plain browser without it)
+    // degrades to "no memory" rather than throwing.
+    const bare = { modules: { get: () => null } };
+    assert.equal(readHostZoom('example.com', bare), null);
+    assert.equal(rememberHostZoom('example.com', 2, bare), false);
 });

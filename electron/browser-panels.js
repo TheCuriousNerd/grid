@@ -50,6 +50,24 @@ const partitionFor = (record) => (
     record?.persist ? PERSISTENT_PANEL_PARTITION : PANEL_PARTITION
 );
 
+// ERR_PROXY_CONNECTION_FAILED and ERR_MANDATORY_PROXY_CONFIGURATION_FAILED. The
+// panel partitions route anything resolving to loopback at a proxy that does not
+// exist, so these mean "refused", not "broken".
+const PROXY_REFUSAL_CODES = new Set([-130, -131]);
+
+// Chromium's own zoom range, as levels of 1.2^level: 25% at the bottom and 500%
+// at the top, matching the presets its UI offers, and derived so the ends land
+// exactly on those percentages. The previous [-3, 4] was roughly 58%-207% and a
+// comment described it as Chromium's range, which it is not. The renderer's copy
+// of these bounds lives in src/modules/core/browser/index.js; this one is
+// authoritative, because a level can also arrive from ctrl+wheel.
+const ZOOM_BASE = 1.2;
+const MIN_ZOOM_LEVEL = Math.log(0.25) / Math.log(ZOOM_BASE);
+const MAX_ZOOM_LEVEL = Math.log(5) / Math.log(ZOOM_BASE);
+const ZOOM_STEP = 0.5;
+
+const clampZoomLevel = (level) => Math.min(MAX_ZOOM_LEVEL, Math.max(MIN_ZOOM_LEVEL, level));
+
 let registry = null;
 let deps = null;
 // Grid windows whose `fullscreenable` flag this module has cleared, and the
@@ -165,7 +183,13 @@ function pushState(record, extra = {}) {
     try {
         if (url) {
             const parsed = new URL(url);
-            url = `${parsed.origin}${parsed.pathname}`;
+            // Only http(s) has a meaningful origin+pathname. `about:blank` — which
+            // this file loads on the refusal path — has a null origin, so the
+            // join produced the literal string "nullblank" and the panel wrote
+            // that into its address bar.
+            url = parsed.protocol === 'http:' || parsed.protocol === 'https:'
+                ? `${parsed.origin}${parsed.pathname}`
+                : '';
         }
     } catch { url = ''; }
     owner.webContents.send('grid:browser-surface-state', {
@@ -185,6 +209,9 @@ function pushState(record, extra = {}) {
             // While true the page covers the window, including this panel's own
             // chrome, so the chrome can say how to get out of it.
             fullscreen: live ? record.fullscreen === true : false,
+            // So the panel can show the current percentage and so the renderer
+            // can tell an applied per-host zoom from one the user just set.
+            zoom: live ? guest.getZoomLevel() : 0,
             findMatches: record.findMatches || 0,
             findActive: record.findActive || 0,
             // Surfaced rather than swallowed, so a page whose popups were
@@ -299,7 +326,13 @@ function wireGuest(record, guest) {
     guest.on('did-fail-load', (_event, code, description, failedUrl, isMainFrame) => {
         // -3 is Chromium's benign ERR_ABORTED.
         if (!isMainFrame || code === -3) return;
-        record.lastError = `Could not load ${failedUrl} (${description || code})`;
+        // A hostname that RESOLVES to loopback is refused by the partition's PAC
+        // (see browser-session.js), which surfaces as a proxy failure. Reporting
+        // that verbatim would tell the user Grid is misconfigured; it is not, so
+        // say the same thing the name filter says.
+        record.lastError = PROXY_REFUSAL_CODES.has(code)
+            ? 'That address cannot be opened in a browser panel'
+            : `Could not load ${failedUrl} (${description || code})`;
         pushState(record);
     });
 
@@ -422,6 +455,16 @@ function wireGuest(record, guest) {
         });
     });
 
+    // Ctrl/Cmd+wheel over a guest. Electron reports the intent and applies
+    // nothing, and Chromium's visual (pinch) zoom is off by default, so without
+    // this the gesture does nothing at all in a panel.
+    guest.on('zoom-changed', (_event, direction) => {
+        if (guest.isDestroyed()) return;
+        const step = direction === 'in' ? ZOOM_STEP : -ZOOM_STEP;
+        guest.setZoomLevel(clampZoomLevel(guest.getZoomLevel() + step));
+        pushState(record);
+    });
+
     guest.on('found-in-page', (_event, result) => {
         record.findMatches = result?.matches ?? 0;
         record.findActive = result?.activeMatchOrdinal ?? 0;
@@ -467,6 +510,12 @@ export function setupBrowserPanels({
             // which contains the page to the embedder window's content area.
             allowFullscreen: true,
             blockLoopback: true,
+            // The name filter catches literal loopback, which a PAC never sees
+            // (Chromium bypasses proxies for it); the PAC catches hostnames that
+            // RESOLVE to loopback, which no name filter can see. Disjoint, so
+            // both. Panel partitions only — the pop-out is allowed local
+            // addresses by design.
+            blackholeResolvedLoopback: true,
             onDownload,
             restrictSchemes: true
         });
@@ -625,10 +674,8 @@ export function registerBrowserPanelIpc({ authorizedGridWindow, gridWindowGenera
             }
             case 'stop-find': guest.stopFindInPage('clearSelection'); break;
             case 'set-zoom': {
-                // Chromium's own range; anything wider makes a placed panel
-                // unreadable or unusable rather than merely zoomed.
                 const level = Number(payload.level);
-                if (Number.isFinite(level)) guest.setZoomLevel(Math.max(-3, Math.min(4, level)));
+                if (Number.isFinite(level)) guest.setZoomLevel(clampZoomLevel(level));
                 break;
             }
             default: break;
