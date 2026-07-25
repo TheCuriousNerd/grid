@@ -1,3 +1,8 @@
+import {
+    ListMarquee,
+    resolveListClickSelection
+} from '../ui/ListSelection.js';
+
 function templateIcon(type) {
     return {
         'core:cube': '⬛',
@@ -25,7 +30,8 @@ export class ObjectTemplatePane {
         pane.className = 'ginv-pane ginv-template-pane';
         pane.setAttribute('role', 'tabpanel');
         pane.hidden = true;
-        pane._templateState = { query: '' };
+        // Selected Prefab ids plus the Shift-range anchor.
+        pane._templateState = { query: '', selection: new Set(), anchorId: null };
 
         const toolbar = document.createElement('div');
         toolbar.className = 'ginv-toolbar';
@@ -35,6 +41,8 @@ export class ObjectTemplatePane {
         search.placeholder = 'Search Prefabs…';
         search.addEventListener('input', () => {
             pane._templateState.query = search.value;
+            pane._templateState.selection.clear();
+            pane._templateState.anchorId = null;
             this.render(pane);
         });
         search.addEventListener('keydown', (event) => event.stopPropagation());
@@ -46,6 +54,23 @@ export class ObjectTemplatePane {
 
         const list = document.createElement('div');
         list.className = 'ginv-list ginv-grid gtemplate-list';
+        list.tabIndex = 0;
+        list.setAttribute('role', 'listbox');
+        list.setAttribute('aria-multiselectable', 'true');
+        list.setAttribute('aria-label', 'Prefabs');
+        list.title = 'Click to select, Shift or Ctrl/Cmd click to extend, Ctrl/Cmd+A for all. '
+            + 'Drag across empty space to box-select, then right-click to place or delete the group.';
+        list.addEventListener('pointerdown', (event) => {
+            if (event.button !== 0 || event.target?.closest?.('.gtemplate-card')) return;
+            list.focus?.();
+            this._startMarquee(event, pane);
+        });
+        list.addEventListener('contextmenu', (event) => {
+            if (event.target?.closest?.('.gtemplate-card')) return;
+            event.preventDefault();
+            event.stopPropagation();
+            this._showListMenu(event, pane);
+        });
         pane._templateList = list;
         pane.append(toolbar, summary, list);
         this.render(pane);
@@ -54,6 +79,167 @@ export class ObjectTemplatePane {
 
     refreshAll() {
         for (const pane of document.querySelectorAll('.ginv-template-pane')) this.render(pane);
+    }
+
+    destroy() {
+        this._marquee?.destroy();
+        this._marquee = null;
+    }
+
+    // --- Selection ---
+
+    _startMarquee(event, pane) {
+        this._marquee?.destroy();
+        this._marquee = new ListMarquee({
+            // Prefab cards are tiled, so the box has to be a real rectangle.
+            axis: 'xy',
+            className: 'ginv-marquee',
+            itemSelector: '.gtemplate-card',
+            idOf: (card) => card.dataset?.prefabId ?? null,
+            onSelect: (ids) => this._applySelection(pane, ids, { keepAnchor: true }),
+            onEmptyClick: () => this._applySelection(pane, [])
+        });
+        this._marquee.start(event, pane._templateList, {
+            baseIds: [...(pane._templateState?.selection || [])]
+        });
+    }
+
+    _listedIds(pane) {
+        return [...(pane?._templateList?.querySelectorAll?.('.gtemplate-card') || [])]
+            .map((card) => card.dataset?.prefabId)
+            .filter(Boolean)
+            .map(String);
+    }
+
+    // Selection never rebuilds the pane: a marquee revises it per pointer move
+    // and a rebuild would drop an inline rename that happens to be open.
+    _applySelection(pane, ids, { keepAnchor = false, anchor = undefined } = {}) {
+        const state = pane?._templateState;
+        if (!state) return;
+        state.selection.clear();
+        for (const id of ids) state.selection.add(String(id));
+        if (anchor !== undefined) state.anchorId = anchor;
+        else if (!keepAnchor) state.anchorId = ids.length ? String(ids[ids.length - 1]) : null;
+        this._syncSelection(pane);
+    }
+
+    _syncSelection(pane) {
+        const state = pane?._templateState;
+        if (!state) return;
+        for (const card of pane._templateList?.querySelectorAll?.('.gtemplate-card') || []) {
+            const selected = state.selection.has(String(card.dataset?.prefabId));
+            card.classList.toggle('ginv-selected', selected);
+            card.setAttribute('aria-selected', String(selected));
+        }
+        this._renderSelectionCount(pane);
+    }
+
+    _select(pane, id, event = {}) {
+        const state = pane?._templateState;
+        if (!state) return;
+        const { ids, anchorId } = resolveListClickSelection({
+            selectedIds: [...state.selection],
+            orderedIds: this._listedIds(pane),
+            anchorId: state.anchorId,
+            targetId: id,
+            toggle: !!(event.ctrlKey || event.metaKey),
+            range: !!event.shiftKey
+        });
+        this._applySelection(pane, ids, { anchor: anchorId });
+    }
+
+    selectAll(pane) {
+        const ids = this._listedIds(pane);
+        this._applySelection(pane, ids, { anchor: ids[0] ?? null });
+        return ids.length;
+    }
+
+    clearSelection(pane) {
+        this._applySelection(pane, []);
+    }
+
+    // Selected Prefabs in listed order, resolved live so a definition deleted
+    // by another window cannot be acted on from a stale card.
+    _selectedTemplates(pane) {
+        const state = pane?._templateState;
+        if (!state?.selection.size) return [];
+        const byId = new Map(this.manager.list().map((template) => [String(template.id), template]));
+        return this._listedIds(pane)
+            .filter((id) => state.selection.has(id))
+            .map((id) => byId.get(id))
+            .filter(Boolean);
+    }
+
+    _renderSelectionCount(pane) {
+        const summary = pane?._templateSummary;
+        if (!summary) return;
+        const selected = pane._templateState?.selection?.size || 0;
+        const base = summary.dataset?.listSummary ?? summary.textContent ?? '';
+        summary.textContent = selected ? `${base} · ${selected} selected` : base;
+    }
+
+    _showListMenu(event, pane) {
+        const listed = this._listedIds(pane).length;
+        const selected = pane._templateState?.selection?.size || 0;
+        this.grid.modules.get('core.ui')?.api?.showContextMenu?.(
+            event.clientX, event.clientY, [
+                { header: selected ? `${selected} selected` : 'Prefabs' },
+                {
+                    label: `Select All (${listed})`,
+                    icon: '▤',
+                    disabled: !listed,
+                    action: () => this.selectAll(pane)
+                },
+                {
+                    label: 'Deselect All',
+                    icon: '▢',
+                    disabled: !selected,
+                    action: () => this.clearSelection(pane)
+                }
+            ]);
+    }
+
+    // Batch place/delete. Each Prefab keeps its own placement guard and error
+    // handling, so one failure never aborts the rest of the group.
+    _showBatchMenu(event, pane, selected) {
+        const ui = () => this.grid.modules.get('core.ui')?.api;
+        const placeAll = async (options) => {
+            for (const template of selected) await this._place(template, options);
+        };
+        ui()?.showContextMenu?.(event.clientX, event.clientY, [
+            { header: `${selected.length} Prefabs` },
+            {
+                label: `Place ${selected.length} in Space`,
+                icon: '✥',
+                action: () => placeAll()
+            },
+            {
+                label: `Place ${selected.length} Linked`,
+                icon: '🔗',
+                action: () => placeAll({ linked: true })
+            },
+            { separator: true },
+            {
+                label: `Delete ${selected.length} Prefabs`,
+                icon: '🗑',
+                submenu: [{
+                    label: 'Confirm Delete',
+                    icon: '⚠️',
+                    action: async () => {
+                        let removed = 0;
+                        for (const template of selected) {
+                            try {
+                                await this.manager.remove(template.id);
+                                removed++;
+                            } catch (error) { /* reported in the summary below */ }
+                        }
+                        this.clearSelection(pane);
+                        ui()?.showNotification?.(
+                            `Deleted ${removed} of ${selected.length} Prefabs`, 3000);
+                    }
+                }]
+            }
+        ]);
     }
 
     render(pane) {
@@ -66,10 +252,21 @@ export class ObjectTemplatePane {
                 .some((value) => String(value || '').toLocaleLowerCase().includes(query)))
             .sort((left, right) => (right.updatedAt || 0) - (left.updatedAt || 0));
         const total = this.manager.prefabs?.length ?? this.manager.templates?.length ?? templates.length;
-        summary.textContent = query
+        summary.dataset.listSummary = query
             ? `${templates.length} of ${total} Prefabs`
             : `${templates.length} Prefab${templates.length === 1 ? '' : 's'} · Right-click an object to save it`;
+        summary.textContent = summary.dataset.listSummary;
         list.replaceChildren();
+
+        // A Prefab deleted elsewhere, or filtered out by the search, must not
+        // stay selected: a batch action would then reach a card nobody sees.
+        const state = pane._templateState;
+        const visible = new Set(templates.map((template) => String(template.id)));
+        for (const id of [...(state?.selection || [])]) {
+            if (!visible.has(id)) state.selection.delete(id);
+        }
+        if (state?.anchorId && !visible.has(state.anchorId)) state.anchorId = null;
+
         if (!templates.length) {
             const empty = document.createElement('div');
             empty.className = 'ginv-empty';
@@ -77,15 +274,23 @@ export class ObjectTemplatePane {
                 ? `No Prefabs match “${pane._templateState.query.trim()}”`
                 : 'No Prefabs yet. Right-click an object and choose Save as Prefab.';
             list.appendChild(empty);
+            this._renderSelectionCount(pane);
             return;
         }
-        for (const template of templates) list.appendChild(this._card(template));
+        for (const template of templates) list.appendChild(this._card(template, pane));
+        this._renderSelectionCount(pane);
     }
 
-    _card(template) {
+    _card(template, pane = null) {
+        const state = pane?._templateState || null;
         const card = document.createElement('div');
         card.className = 'ginv-tile gtemplate-card';
         card.tabIndex = 0;
+        card.dataset.prefabId = String(template.id);
+        card.setAttribute('role', 'option');
+        const selected = !!state?.selection?.has(String(template.id));
+        card.setAttribute('aria-selected', String(selected));
+        if (selected) card.classList.add('ginv-selected');
         card.style.cssText = 'position:relative;min-height:90px;justify-content:center;padding-bottom:8px;';
 
         const icon = document.createElement('div');
@@ -148,6 +353,11 @@ export class ObjectTemplatePane {
         placeLinked.addEventListener('dblclick', (event) => event.stopPropagation());
         placeLinked.addEventListener('keydown', (event) => event.stopPropagation());
         card.append(icon, name, kind, place, placeLinked);
+        card.addEventListener('click', (event) => {
+            if (event.target?.closest?.('button, input')) return;
+            event.stopPropagation();
+            if (pane) this._select(pane, template.id, event);
+        });
         card.addEventListener('dblclick', (event) => {
             if (event.target === card || !event.target?.closest?.('button, input')) {
                 void this._place(template);
@@ -159,6 +369,16 @@ export class ObjectTemplatePane {
         card.addEventListener('contextmenu', (event) => {
             event.preventDefault();
             event.stopPropagation();
+            // Right-clicking outside the selection retargets it; right-clicking
+            // a member keeps the group so the menu can act on all of it.
+            if (pane && !state?.selection?.has(String(template.id))) {
+                this._applySelection(pane, [template.id]);
+            }
+            const selectedTemplates = pane ? this._selectedTemplates(pane) : [];
+            if (selectedTemplates.length > 1) {
+                this._showBatchMenu(event, pane, selectedTemplates);
+                return;
+            }
             this.grid.modules.get('core.ui')?.api?.showContextMenu?.(
                 event.clientX,
                 event.clientY,

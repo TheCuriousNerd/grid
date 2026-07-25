@@ -2948,6 +2948,81 @@ test('object rows synchronize click, modifier, shift-range, marquee, and drag se
     harness.menu._updateMarquee({ clientY: 40, preventDefault() {} });
     harness.menu._finishMarquee({ preventDefault() {} });
     assert.deepEqual([...selection.keys()].sort(), ['a', 'b', 'c']);
+
+    // Select All / Deselect All, both by keyboard and from the list menu.
+    harness.menu._setSelectedEntityIds([]);
+    let prevented = 0;
+    root.dispatch('keydown', {
+        key: 'a', ctrlKey: true, target: list, preventDefault() { prevented++; }
+    });
+    assert.deepEqual([...selection.keys()].sort(), ['a', 'b', 'c']);
+    assert.equal(prevented, 1,
+        'the shortcut is consumed so KeyA cannot also strafe the avatar');
+    assert.equal(root._objectsMenuState.selectionAnchorId, 'a');
+    assert.match(root.querySelector('.objects-menu-summary-count').textContent,
+        /3 selected$/);
+
+    root.dispatch('keydown', { key: 'a', ctrlKey: true, shiftKey: true, target: list });
+    assert.deepEqual([...selection.keys()], []);
+    assert.equal(root._objectsMenuState.selectionAnchorId, null);
+    assert.equal(
+        root.querySelector('.objects-menu-summary-count').textContent.includes('selected'),
+        false);
+
+    // A focused search field keeps its own text select-all.
+    root.dispatch('keydown', {
+        key: 'a', ctrlKey: true, target: root.querySelector('.objects-menu-search')
+    });
+    assert.deepEqual([...selection.keys()], []);
+
+    list.dispatch('contextmenu', { clientX: 4, clientY: 5, target: list });
+    const listMenu = harness.contextMenus.at(-1).items;
+    assert.equal(listMenu[0].header, 'Object list');
+    assert.equal(listMenu.find((item) => item.label === 'Deselect All').disabled, true);
+    listMenu.find((item) => item.label === 'Select All (3)').action();
+    assert.deepEqual([...selection.keys()].sort(), ['a', 'b', 'c']);
+
+    list.dispatch('contextmenu', { clientX: 4, clientY: 5, target: list });
+    const selectedMenu = harness.contextMenus.at(-1).items;
+    assert.equal(selectedMenu[0].header, '3 selected');
+    selectedMenu.find((item) => item.label === 'Deselect All').action();
+    assert.deepEqual([...selection.keys()], []);
+});
+
+test('a Shift range in the objects list skips rows the user may not modify', (t) => {
+    const entities = ['a', 'b', 'c'].map((id) => {
+        const entity = makeEntity(id, 'core:cube', { name: id.toUpperCase() });
+        entity.position = new THREE.Vector3();
+        entity.mesh = new THREE.Group();
+        return entity;
+    });
+    const harness = createHarness(t, {
+        entities,
+        activeIds: entities.map((entity) => entity.id)
+    });
+    harness.modulesById.set('core.scene', { scene: new THREE.Scene() });
+    const selection = new Map();
+    harness.modulesById.get('core.ui').worldInteractions = {
+        selection,
+        _canLocally: (_action, owner) => owner !== 'someone-else',
+        _deselect(id) { selection.delete(id); }
+    };
+    entities[1].data.owner = 'someone-else';
+
+    const root = harness.menu._buildOptions().content;
+    harness.document.body.appendChild(root);
+    const rows = root.querySelectorAll('.objects-menu-row');
+    rows[0].dispatch('click');
+    rows[2].dispatch('click', { shiftKey: true });
+    assert.deepEqual([...selection.keys()].sort(), ['a', 'c'],
+        'an object owned by someone else stays out of the range');
+
+    harness.menu._setSelectedEntityIds([]);
+    root.dispatch('keydown', {
+        key: 'a', ctrlKey: true, target: root.querySelector('.objects-menu-list')
+    });
+    assert.deepEqual([...selection.keys()].sort(), ['a', 'c'],
+        'Select All is bounded by the same rule');
 });
 
 test('hierarchy ordering nests active attachments and breaks malformed cycles safely', () => {

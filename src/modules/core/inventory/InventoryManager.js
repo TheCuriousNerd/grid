@@ -666,6 +666,24 @@ export class InventoryManager {
         }, position || this._positionInFront());
     }
 
+    // Several catalog rows at once. The copies are fanned out on the same 4-wide
+    // grid stored items use, so a multi-row drag does not stack everything on
+    // one point. Rows that cannot be placed are skipped, not fatal.
+    async placeLocalFilesInWorld(metas = [], position = null) {
+        const base = position || this._positionInFront();
+        const spawned = [];
+        for (const meta of metas) {
+            const index = spawned.length;
+            const entity = await this.placeLocalFileInWorld(meta, {
+                x: base.x + (index % 4) * 1.2,
+                y: base.y,
+                z: base.z + Math.floor(index / 4) * 1.2
+            });
+            if (entity) spawned.push(entity);
+        }
+        return spawned;
+    }
+
     async _spawnManifest(meta, position) {
         const entities = this.grid.modules.get('core.entities');
         const spaces = this.grid.modules.get('core.spaces');

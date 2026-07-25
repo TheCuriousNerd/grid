@@ -1,0 +1,1052 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+
+import {
+    LIST_MARQUEE_CSS,
+    ListMarquee,
+    isDeselectAllShortcut,
+    isSelectAllShortcut,
+    isTextEntryTarget,
+    resolveListClickSelection
+} from '../src/modules/core/ui/ListSelection.js';
+import {
+    INVENTORY_MIME,
+    InventoryWindow,
+    LOCAL_FILE_MIME,
+    localFileDragPayload
+} from '../src/modules/core/inventory/InventoryWindow.js';
+import { PrefabPane } from '../src/modules/core/inventory/ObjectTemplatePane.js';
+
+// --- Minimal DOM ---------------------------------------------------------
+
+class FakeClassList {
+    constructor(element) {
+        this.element = element;
+    }
+
+    _tokens() {
+        return new Set(String(this.element.className || '').split(/\s+/).filter(Boolean));
+    }
+
+    _write(tokens) {
+        this.element.className = [...tokens].join(' ');
+    }
+
+    contains(name) {
+        return this._tokens().has(name);
+    }
+
+    add(...names) {
+        const tokens = this._tokens();
+        for (const name of names) tokens.add(name);
+        this._write(tokens);
+    }
+
+    remove(...names) {
+        const tokens = this._tokens();
+        for (const name of names) tokens.delete(name);
+        this._write(tokens);
+    }
+
+    toggle(name, force) {
+        const tokens = this._tokens();
+        const enabled = force === undefined ? !tokens.has(name) : !!force;
+        if (enabled) tokens.add(name);
+        else tokens.delete(name);
+        this._write(tokens);
+        return enabled;
+    }
+}
+
+class FakeElement {
+    constructor(tagName, ownerDocument) {
+        this.tagName = String(tagName).toUpperCase();
+        this.ownerDocument = ownerDocument;
+        this.parentNode = null;
+        this.children = [];
+        this.style = {};
+        this.dataset = {};
+        this.attributes = new Map();
+        this.listeners = new Map();
+        this.className = '';
+        this.classList = new FakeClassList(this);
+        this.id = '';
+        this.textContent = '';
+        this.value = '';
+        this.type = '';
+        this.title = '';
+        this.hidden = false;
+        this.draggable = false;
+        this.tabIndex = -1;
+        this._rect = null;
+        this._innerHTML = '';
+    }
+
+    append(...nodes) {
+        for (const node of nodes) this.appendChild(node);
+    }
+
+    appendChild(node) {
+        if (node.parentNode) node.parentNode.removeChild(node);
+        this.children.push(node);
+        node.parentNode = this;
+        return node;
+    }
+
+    removeChild(node) {
+        const index = this.children.indexOf(node);
+        if (index >= 0) this.children.splice(index, 1);
+        node.parentNode = null;
+        return node;
+    }
+
+    replaceChildren(...nodes) {
+        for (const child of this.children) child.parentNode = null;
+        this.children = [];
+        this.append(...nodes);
+    }
+
+    replaceWith(node) {
+        const parent = this.parentNode;
+        if (!parent) return;
+        const index = parent.children.indexOf(this);
+        parent.children.splice(index, 1, node);
+        node.parentNode = parent;
+        this.parentNode = null;
+    }
+
+    remove() {
+        this.parentNode?.removeChild(this);
+    }
+
+    contains(node) {
+        return this === node || this.children.some((child) => child.contains(node));
+    }
+
+    set innerHTML(value) {
+        this._innerHTML = String(value);
+        this.replaceChildren();
+    }
+
+    get innerHTML() {
+        return this._innerHTML;
+    }
+
+    setAttribute(name, value) {
+        this.attributes.set(name, String(value));
+    }
+
+    getAttribute(name) {
+        return this.attributes.get(name) ?? null;
+    }
+
+    matches(selector) {
+        return String(selector).split(',').some((part) => this._matchesOne(part.trim()));
+    }
+
+    // Enough of a selector engine for the class, tag, and [data-*] forms the
+    // inventory panes actually query with.
+    _matchesOne(selector) {
+        const attribute = selector.match(/^(.*?)\[([\w-]+)="(.*)"\]$/);
+        if (attribute) {
+            const [, head, name, value] = attribute;
+            const key = name.startsWith('data-')
+                ? name.slice(5).replace(/-([a-z])/g, (_, c) => c.toUpperCase())
+                : name;
+            const actual = name.startsWith('data-')
+                ? this.dataset[key]
+                : this.getAttribute(name);
+            if (String(actual ?? '') !== value) return false;
+            return head ? this._matchesOne(head) : true;
+        }
+        const classes = selector.match(/\.[\w-]+/g) || [];
+        if (classes.length) {
+            return classes.every((entry) => this.classList.contains(entry.slice(1)));
+        }
+        if (selector.startsWith('#')) return this.id === selector.slice(1);
+        return this.tagName === selector.toUpperCase();
+    }
+
+    closest(selector) {
+        let node = this;
+        while (node instanceof FakeElement) {
+            if (node.matches(selector)) return node;
+            node = node.parentNode;
+        }
+        return null;
+    }
+
+    querySelector(selector) {
+        return this.querySelectorAll(selector)[0] || null;
+    }
+
+    querySelectorAll(selector) {
+        const matches = [];
+        const visit = (node) => {
+            for (const child of node.children) {
+                if (child.matches(selector)) matches.push(child);
+                visit(child);
+            }
+        };
+        visit(this);
+        return matches;
+    }
+
+    getBoundingClientRect() {
+        return this._rect
+            || { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 };
+    }
+
+    focus() {
+        this.ownerDocument.activeElement = this;
+    }
+
+    dispatch(type, overrides = {}) {
+        const target = overrides.target || this;
+        const event = {
+            key: '',
+            button: 0,
+            clientX: 0,
+            clientY: 0,
+            defaultPrevented: false,
+            preventDefault() { this.defaultPrevented = true; },
+            stopPropagation() { this.propagationStopped = true; },
+            ...overrides,
+            target,
+            currentTarget: this
+        };
+        for (const listener of this.listeners.get(type) || []) listener(event);
+        return event;
+    }
+
+    addEventListener(type, listener) {
+        if (!this.listeners.has(type)) this.listeners.set(type, []);
+        this.listeners.get(type).push(listener);
+    }
+
+    removeEventListener(type, listener) {
+        const list = this.listeners.get(type) || [];
+        const index = list.indexOf(listener);
+        if (index >= 0) list.splice(index, 1);
+    }
+}
+
+class FakeDocument {
+    constructor() {
+        this.head = new FakeElement('head', this);
+        this.body = new FakeElement('body', this);
+        this.activeElement = null;
+        this.listeners = new Map();
+    }
+
+    createElement(tagName) {
+        return new FakeElement(tagName, this);
+    }
+
+    getElementById(id) {
+        return this.head.querySelector(`#${id}`) || this.body.querySelector(`#${id}`);
+    }
+
+    querySelector(selector) {
+        return this.querySelectorAll(selector)[0] || null;
+    }
+
+    querySelectorAll(selector) {
+        return [
+            ...this.head.querySelectorAll(selector),
+            ...this.body.querySelectorAll(selector)
+        ];
+    }
+
+    addEventListener(type, listener) {
+        if (!this.listeners.has(type)) this.listeners.set(type, new Set());
+        this.listeners.get(type).add(listener);
+    }
+
+    removeEventListener(type, listener) {
+        this.listeners.get(type)?.delete(listener);
+    }
+}
+
+// A window whose pointer listeners can be driven by hand, so a drag can be
+// played out start to finish without a real event loop.
+function createFakeWindow() {
+    const handlers = new Map();
+    return {
+        innerWidth: 1280,
+        innerHeight: 800,
+        addEventListener(type, listener) {
+            if (!handlers.has(type)) handlers.set(type, new Set());
+            handlers.get(type).add(listener);
+        },
+        removeEventListener(type, listener) {
+            handlers.get(type)?.delete(listener);
+        },
+        emit(type, event) {
+            for (const listener of [...(handlers.get(type) || [])]) listener(event);
+        },
+        count(type) {
+            return handlers.get(type)?.size || 0;
+        }
+    };
+}
+
+// `autoRestore: false` lets a caller tear its own components down first —
+// after hooks run in registration order, and destroy() needs a live document.
+function installDom(t, { autoRestore = true } = {}) {
+    const previousDocument = globalThis.document;
+    const previousWindow = globalThis.window;
+    const document = new FakeDocument();
+    const fakeWindow = createFakeWindow();
+    globalThis.document = document;
+    globalThis.window = fakeWindow;
+    const restore = () => {
+        globalThis.document = previousDocument;
+        globalThis.window = previousWindow;
+    };
+    if (autoRestore) t.after(restore);
+    return { document, window: fakeWindow, restore };
+}
+
+// Rows stacked top to bottom, tall enough that a band can pick a subset.
+function stackRects(elements, { top = 100, height = 20, left = 10, right = 210 } = {}) {
+    elements.forEach((element, index) => {
+        const y = top + index * height;
+        element._rect = {
+            left,
+            right,
+            top: y,
+            bottom: y + height,
+            width: right - left,
+            height
+        };
+    });
+}
+
+// Two tiles per line, so a rectangle and a band disagree about what is hit.
+function gridRects(elements, { top = 100, height = 40, width = 60, columns = 2, left = 10 } = {}) {
+    elements.forEach((element, index) => {
+        const column = index % columns;
+        const row = Math.floor(index / columns);
+        const x = left + column * width;
+        const y = top + row * height;
+        element._rect = {
+            left: x,
+            right: x + width,
+            top: y,
+            bottom: y + height,
+            width,
+            height
+        };
+    });
+}
+
+// --- Harness -------------------------------------------------------------
+
+function createHarness(t, {
+    items = [],
+    localFiles = [],
+    prefabs = null
+} = {}) {
+    const dom = installDom(t, { autoRestore: false });
+    const notifications = [];
+    const contextMenus = [];
+    const placed = [];
+    const saved = [];
+    const removedPrefabs = [];
+    const prefs = { sortBy: 'name', sortDir: 'asc', view: 'grid' };
+
+    const manager = {
+        prefs,
+        copyOnDragOut: false,
+        isVisiting: () => false,
+        nearestValidPath: (path) => path,
+        listPath: () => [{ name: 'Inventory' }],
+        resolveFolder: (path) => (path.length ? null : { children: items }),
+        searchItems: (query, basePath) => items
+            .filter((meta) => meta.name.toLowerCase().includes(String(query).toLowerCase()))
+            .map((meta) => ({ meta, path: basePath })),
+        setPref: (key, value) => { prefs[key] = value; },
+        moveRecords: () => {},
+        removeRecords: async (records) => records.length,
+        placeRecords: async (records) => {
+            placed.push(...records);
+            return records;
+        },
+        placeLocalFilesInWorld: async (metas) => {
+            placed.push(...metas);
+            return metas;
+        },
+        placeLocalFileInWorld: async (meta) => {
+            placed.push(meta);
+            return meta;
+        },
+        dropPosition: () => ({ x: 0, y: 1, z: 0 }),
+        openItem: () => true,
+        saveToDisk: async (meta) => { saved.push(meta); return true; },
+        createFolder: async () => null,
+        renameItem: () => {},
+        getSpawnDescriptor: () => null
+    };
+
+    const templateManager = prefabs ? {
+        prefabs,
+        list: () => [...prefabs],
+        instantiate: async (id) => { placed.push(id); return { id }; },
+        instantiateLinked: async (id) => { placed.push(`${id}:linked`); return { id }; },
+        remove: async (id) => { removedPrefabs.push(id); return true; },
+        rename: async () => true,
+        getSpawnDescriptor: () => null,
+        get: () => null
+    } : null;
+
+    const uiApi = {
+        registerWindowKind: () => () => {},
+        showContextMenu: (x, y, entries) => { contextMenus.push({ x, y, entries }); },
+        showNotification: (message) => { notifications.push(message); },
+        createWindow: () => null
+    };
+    const modulesById = new Map([
+        ['core.input', { api: { bind() {}, on() {}, off() {} } }],
+        ['core.ui', { api: uiApi, windowManager: { windows: new Set() } }],
+        ['core.users', { api: { getCurrentUser: () => ({ publicKey: 'me' }) } }],
+        ['core.files', {
+            api: { listLocalStorageFiles: async () => localFiles.map((file) => ({ ...file })) }
+        }],
+        ['core.entities', { api: { get: () => null } }]
+    ]);
+    const busListeners = new Map();
+    const grid = {
+        modules: {
+            get: (id) => modulesById.get(id) || null,
+            on(event, listener) {
+                if (!busListeners.has(event)) busListeners.set(event, new Set());
+                busListeners.get(event).add(listener);
+            },
+            emit(event, payload) {
+                for (const listener of busListeners.get(event) || []) listener(payload);
+            }
+        }
+    };
+
+    const inventoryWindow = new InventoryWindow(grid, manager, templateManager);
+    inventoryWindow.init();
+    t.after(() => {
+        inventoryWindow.destroy();
+        dom.restore();
+    });
+    const root = inventoryWindow._buildOptions({ owner: 'me' }).content;
+    dom.document.body.appendChild(root);
+
+    return {
+        ...dom,
+        grid,
+        manager,
+        templateManager,
+        window: inventoryWindow,
+        browserWindow: dom.window,
+        root,
+        notifications,
+        contextMenus,
+        placed,
+        saved,
+        removedPrefabs
+    };
+}
+
+function makeItem(cid, name, extra = {}) {
+    return { cid, name, size: 100, mimeType: 'text/plain', ...extra };
+}
+
+function makeLocalFile(hash, name, extra = {}) {
+    return {
+        hash: hash.repeat(64).slice(0, 64),
+        name,
+        size: 2048,
+        mimeType: 'image/png',
+        storageKind: 'copy',
+        available: true,
+        ...extra
+    };
+}
+
+const tiles = (root) => root._invList.querySelectorAll('.ginv-tile');
+const selectedCids = (root) => [...root._invState.selection];
+
+// --- ListSelection -------------------------------------------------------
+
+test('modified clicks follow the desktop selection conventions', () => {
+    const order = ['a', 'b', 'c', 'd'];
+
+    assert.deepEqual(
+        resolveListClickSelection({ selectedIds: ['a'], orderedIds: order, targetId: 'c' }),
+        { ids: ['c'], anchorId: 'c' },
+        'a plain click replaces the selection and becomes the anchor'
+    );
+
+    assert.deepEqual(
+        resolveListClickSelection({
+            selectedIds: ['a', 'b'], orderedIds: order, anchorId: 'b', targetId: 'b', toggle: true
+        }),
+        { ids: ['a'], anchorId: 'b' },
+        'Ctrl/Cmd click on a selected item removes it'
+    );
+    assert.deepEqual(
+        resolveListClickSelection({
+            selectedIds: ['a'], orderedIds: order, anchorId: 'a', targetId: 'c', toggle: true
+        }),
+        { ids: ['a', 'c'], anchorId: 'c' },
+        'Ctrl/Cmd click on an unselected item adds it and moves the anchor'
+    );
+
+    const forward = resolveListClickSelection({
+        selectedIds: ['a'], orderedIds: order, anchorId: 'a', targetId: 'c', range: true
+    });
+    assert.deepEqual(forward, { ids: ['a', 'b', 'c'], anchorId: 'a' });
+    const shrunk = resolveListClickSelection({
+        selectedIds: forward.ids, orderedIds: order, anchorId: forward.anchorId,
+        targetId: 'b', range: true
+    });
+    assert.deepEqual(shrunk, { ids: ['a', 'b'], anchorId: 'a' },
+        'the anchor stays put so a second Shift click shrinks the same run');
+
+    assert.deepEqual(
+        resolveListClickSelection({
+            selectedIds: ['d'], orderedIds: order, anchorId: 'c', targetId: 'a',
+            range: true, toggle: true
+        }),
+        { ids: ['d', 'a', 'b', 'c'], anchorId: 'c' },
+        'Shift+Ctrl adds a backwards run to what is already selected'
+    );
+
+    assert.deepEqual(
+        resolveListClickSelection({
+            selectedIds: ['a'], orderedIds: order, anchorId: null, targetId: 'c', range: true
+        }),
+        { ids: ['c'], anchorId: 'c' },
+        'a Shift click with no anchor behaves like a plain click'
+    );
+    assert.deepEqual(
+        resolveListClickSelection({
+            selectedIds: ['a'], orderedIds: order, anchorId: 'gone', targetId: 'c', range: true
+        }),
+        { ids: ['c'], anchorId: 'c' },
+        'an anchor that is no longer listed cannot define a range'
+    );
+});
+
+test('select-all shortcuts ignore modifiers and text entry', () => {
+    assert.equal(isSelectAllShortcut({ key: 'a', ctrlKey: true }), true);
+    assert.equal(isSelectAllShortcut({ key: 'A', metaKey: true }), true);
+    assert.equal(isSelectAllShortcut({ key: 'a' }), false);
+    assert.equal(isSelectAllShortcut({ key: 'a', ctrlKey: true, shiftKey: true }), false);
+    assert.equal(isSelectAllShortcut({ key: 'a', ctrlKey: true, altKey: true }), false);
+    assert.equal(isDeselectAllShortcut({ key: 'a', ctrlKey: true, shiftKey: true }), true);
+    assert.equal(isDeselectAllShortcut({ key: 'a', ctrlKey: true }), false);
+
+    assert.equal(isTextEntryTarget({ tagName: 'INPUT', type: 'search' }), true);
+    assert.equal(isTextEntryTarget({ tagName: 'TEXTAREA' }), true);
+    assert.equal(isTextEntryTarget({ isContentEditable: true }), true);
+    assert.equal(isTextEntryTarget({ tagName: 'INPUT', type: 'checkbox' }), false);
+    assert.equal(isTextEntryTarget({ tagName: 'DIV' }), false);
+    assert.equal(isTextEntryTarget(null), false);
+
+    assert.match(LIST_MARQUEE_CSS, /position: fixed/);
+});
+
+test('the drag box reports rows in a band and tiles in a rectangle', (t) => {
+    const dom = installDom(t);
+    const container = dom.document.createElement('div');
+    container._rect = { left: 10, top: 100, right: 210, bottom: 300, width: 200, height: 200 };
+    dom.document.body.appendChild(container);
+    const items = ['a', 'b', 'c', 'd'].map((id) => {
+        const element = dom.document.createElement('div');
+        element.className = 'item';
+        element.dataset.id = id;
+        container.appendChild(element);
+        return element;
+    });
+    gridRects(items);
+
+    const selections = [];
+    const marquee = new ListMarquee({
+        axis: 'xy',
+        itemSelector: '.item',
+        onSelect: (ids) => selections.push(ids)
+    });
+
+    marquee.start({ clientX: 15, clientY: 105 }, container);
+    marquee.update({ clientX: 17, clientY: 107 });
+    assert.deepEqual(selections, [], 'a jitter below the threshold is not a drag');
+
+    // A tall, narrow box down the left column: 'a' and 'c', never 'b'/'d'.
+    marquee.update({ clientX: 20, clientY: 175 });
+    assert.deepEqual(selections.at(-1), ['a', 'c']);
+    assert.equal(dom.document.body.querySelectorAll('.grid-list-marquee').length, 1);
+
+    // The overlay is clipped to the container even when the pointer leaves it.
+    marquee.update({ clientX: 900, clientY: 900 });
+    const overlay = dom.document.body.querySelector('.grid-list-marquee');
+    assert.equal(overlay.style.left, '15px');
+    assert.equal(overlay.style.top, '105px');
+    assert.equal(overlay.style.width, '195px');
+    assert.equal(overlay.style.height, '195px');
+    assert.deepEqual(selections.at(-1), ['a', 'b', 'c', 'd'],
+        'hit testing still uses the unclamped pointer position');
+
+    marquee.finish({});
+    assert.equal(dom.document.body.querySelectorAll('.grid-list-marquee').length, 0);
+    assert.equal(dom.window.count('pointermove'), 0, 'the drag releases its window listeners');
+
+    // The same geometry in band mode ignores the horizontal extent.
+    const band = [];
+    const rowMarquee = new ListMarquee({
+        axis: 'y',
+        itemSelector: '.item',
+        onSelect: (ids) => band.push(ids)
+    });
+    rowMarquee.start({ clientX: 15, clientY: 105 }, container);
+    rowMarquee.update({ clientX: 20, clientY: 175 });
+    assert.deepEqual(band.at(-1), ['a', 'b', 'c', 'd']);
+    rowMarquee.finish({});
+});
+
+test('a drag box adds to the selection it started from and a bare click clears it', (t) => {
+    const dom = installDom(t);
+    const container = dom.document.createElement('div');
+    container._rect = { left: 0, top: 0, right: 200, bottom: 400, width: 200, height: 400 };
+    dom.document.body.appendChild(container);
+    const items = ['a', 'b', 'c'].map((id) => {
+        const element = dom.document.createElement('div');
+        element.className = 'item';
+        element.dataset.id = id;
+        container.appendChild(element);
+        return element;
+    });
+    stackRects(items, { top: 0, height: 20, left: 0, right: 200 });
+
+    let latest = null;
+    let cleared = 0;
+    const marquee = new ListMarquee({
+        axis: 'y',
+        itemSelector: '.item',
+        onSelect: (ids) => { latest = ids; },
+        onEmptyClick: () => { cleared++; }
+    });
+
+    marquee.start({ clientY: 25, ctrlKey: true }, container, { baseIds: ['a'] });
+    marquee.update({ clientY: 55 });
+    assert.deepEqual(latest, ['a', 'b', 'c'], 'a modified drag keeps what was already selected');
+    marquee.finish({});
+    assert.equal(cleared, 0, 'a modified press never clears the selection');
+
+    marquee.start({ clientY: 25 }, container, { baseIds: ['a'] });
+    marquee.finish({});
+    assert.equal(cleared, 1, 'an unmodified press that never moved clears the selection');
+
+    marquee.start({ clientY: 25 }, container);
+    marquee.finish({}, { cancel: true });
+    assert.equal(cleared, 1, 'a cancelled drag leaves the selection alone');
+});
+
+// --- Inventory tab -------------------------------------------------------
+
+test('inventory tiles support click, Ctrl, and Shift range selection', (t) => {
+    const harness = createHarness(t, {
+        items: ['a', 'b', 'c', 'd'].map((name, i) => makeItem(`c${i}`, name))
+    });
+    const rendered = tiles(harness.root);
+    assert.equal(rendered.length, 4);
+    assert.equal(harness.root._invList.getAttribute('role'), 'listbox');
+    assert.equal(rendered[0].getAttribute('role'), 'option');
+
+    rendered[0].dispatch('click');
+    assert.deepEqual(selectedCids(harness.root), ['c0']);
+    assert.equal(rendered[0].classList.contains('ginv-selected'), true);
+    assert.equal(rendered[0].getAttribute('aria-selected'), 'true');
+
+    rendered[2].dispatch('click', { shiftKey: true });
+    assert.deepEqual(selectedCids(harness.root), ['c0', 'c1', 'c2'],
+        'Shift click selects the run from the anchor');
+
+    rendered[1].dispatch('click', { ctrlKey: true });
+    assert.deepEqual(selectedCids(harness.root), ['c0', 'c2']);
+    assert.equal(rendered[1].classList.contains('ginv-selected'), false);
+
+    rendered[3].dispatch('click');
+    assert.deepEqual(selectedCids(harness.root), ['c3'], 'a plain click starts over');
+
+    // The tiles are updated in place: a selection change must not rebuild the
+    // list, which would cancel an inline rename or an in-flight drag.
+    assert.equal(tiles(harness.root)[3], rendered[3]);
+});
+
+test('Ctrl+A selects the listed inventory items and Ctrl+Shift+A clears them', (t) => {
+    const harness = createHarness(t, {
+        items: ['alpha', 'beta', 'gamma'].map((name, i) => makeItem(`c${i}`, name))
+    });
+
+    const handled = harness.root.dispatch('keydown', {
+        key: 'a',
+        ctrlKey: true,
+        target: harness.root._invList
+    });
+    assert.deepEqual(selectedCids(harness.root), ['c0', 'c1', 'c2']);
+    assert.equal(handled.defaultPrevented, true,
+        'the shortcut is consumed so KeyA cannot also strafe the avatar');
+    assert.equal(harness.notifications.at(-1), 'Selected 3 items');
+    assert.match(harness.root._invCount.textContent, /3 selected$/);
+
+    harness.root.dispatch('keydown', {
+        key: 'a', ctrlKey: true, shiftKey: true, target: harness.root._invList
+    });
+    assert.deepEqual(selectedCids(harness.root), []);
+    assert.equal(harness.root._invCount.textContent.includes('selected'), false);
+
+    // A search field keeps its own text select-all.
+    harness.root.dispatch('keydown', {
+        key: 'a', ctrlKey: true, target: harness.root._invToolbar.search
+    });
+    assert.deepEqual(selectedCids(harness.root), []);
+});
+
+test('Ctrl+A over the inventory reaches only the items the search shows', (t) => {
+    const harness = createHarness(t, {
+        items: [makeItem('c0', 'report.txt'), makeItem('c1', 'notes.txt'), makeItem('c2', 'photo.png')]
+    });
+    harness.root._invState.query = 'txt';
+    harness.window._renderInto(harness.root);
+
+    harness.root.dispatch('keydown', { key: 'a', ctrlKey: true, target: harness.root._invList });
+    assert.deepEqual(selectedCids(harness.root).sort(), ['c0', 'c1']);
+});
+
+test('a drag box over inventory tiles selects them and feeds the drag payload', (t) => {
+    const harness = createHarness(t, {
+        items: ['a', 'b', 'c', 'd'].map((name, i) => makeItem(`c${i}`, name))
+    });
+    const list = harness.root._invList;
+    list._rect = { left: 10, top: 100, right: 210, bottom: 300, width: 200, height: 200 };
+    gridRects(tiles(harness.root));
+
+    list.dispatch('pointerdown', { button: 0, clientX: 15, clientY: 105, target: list });
+    assert.equal(harness.document.activeElement, list, 'the list takes focus for Ctrl+A');
+    harness.browserWindow.emit('pointermove', {
+        clientX: 20, clientY: 175, preventDefault() {}
+    });
+    assert.deepEqual(selectedCids(harness.root), ['c0', 'c2'],
+        'a narrow box down one column skips the neighbouring column');
+    harness.browserWindow.emit('pointerup', { preventDefault() {} });
+
+    const transferred = new Map();
+    tiles(harness.root)[0].dispatch('dragstart', {
+        dataTransfer: {
+            setData: (type, value) => transferred.set(type, value),
+            getData: (type) => transferred.get(type) || ''
+        }
+    });
+    assert.deepEqual(
+        JSON.parse(transferred.get(INVENTORY_MIME)).records.map((record) => record.cid),
+        ['c0', 'c2'],
+        'dragging a selected tile carries the whole group'
+    );
+
+    // A press that never moves clears the selection again.
+    list.dispatch('pointerdown', { button: 0, clientX: 15, clientY: 105, target: list });
+    harness.browserWindow.emit('pointerup', { preventDefault() {} });
+    assert.deepEqual(selectedCids(harness.root), []);
+});
+
+test('the inventory background menu offers Select All and Deselect All', (t) => {
+    const harness = createHarness(t, {
+        items: ['a', 'b'].map((name, i) => makeItem(`c${i}`, name))
+    });
+    const list = harness.root._invList;
+
+    list.dispatch('contextmenu', { clientX: 5, clientY: 6, target: list });
+    const entries = harness.contextMenus.at(-1).entries;
+    const selectAll = entries.find((entry) => entry.label?.startsWith('Select All'));
+    assert.equal(selectAll.label, 'Select All (2)');
+    assert.equal(entries.find((entry) => entry.label === 'Deselect All').disabled, true);
+    selectAll.action();
+    assert.deepEqual(selectedCids(harness.root), ['c0', 'c1']);
+
+    list.dispatch('contextmenu', { clientX: 5, clientY: 6, target: list });
+    const afterEntries = harness.contextMenus.at(-1).entries;
+    assert.equal(afterEntries[0].header, '2 selected');
+    afterEntries.find((entry) => entry.label === 'Deselect All').action();
+    assert.deepEqual(selectedCids(harness.root), []);
+});
+
+test('a right-click inside a multi-selection keeps the group for batch actions', (t) => {
+    const harness = createHarness(t, {
+        items: ['a', 'b', 'c'].map((name, i) => makeItem(`c${i}`, name))
+    });
+    const rendered = tiles(harness.root);
+    rendered[0].dispatch('click');
+    rendered[2].dispatch('click', { shiftKey: true });
+
+    rendered[1].dispatch('contextmenu', { clientX: 1, clientY: 2 });
+    const entries = harness.contextMenus.at(-1).entries;
+    assert.equal(entries[0].header, '3 items');
+    assert.ok(entries.find((entry) => entry.label === 'Place 3 in World'));
+    assert.deepEqual(selectedCids(harness.root), ['c0', 'c1', 'c2']);
+
+    // Right-clicking outside it retargets the selection instead.
+    rendered[0].dispatch('click');
+    rendered[2].dispatch('contextmenu', { clientX: 1, clientY: 2 });
+    assert.deepEqual(selectedCids(harness.root), ['c2']);
+    assert.equal(harness.contextMenus.at(-1).entries[0].header, 'File');
+});
+
+// --- Local Files tab -----------------------------------------------------
+
+async function openLocalTab(harness) {
+    harness.window._setTab(harness.root, 'local');
+    await new Promise((resolve) => setTimeout(resolve, 0));
+}
+
+test('local file rows select like a list and drag as a group', async (t) => {
+    const harness = createHarness(t, {
+        localFiles: [
+            makeLocalFile('1', 'a.png'),
+            makeLocalFile('2', 'b.png'),
+            makeLocalFile('3', 'c.png')
+        ]
+    });
+    await openLocalTab(harness);
+
+    const rows = harness.root._localList.querySelectorAll('.ginv-local-file');
+    assert.equal(rows.length, 3);
+    rows[0].dispatch('click');
+    rows[2].dispatch('click', { shiftKey: true });
+    assert.equal(harness.root._localState.selection.size, 3);
+    assert.equal(rows[1].classList.contains('ginv-selected'), true);
+    assert.match(harness.root._localSummary.textContent, /3 selected$/);
+
+    const transferred = new Map();
+    rows[1].dispatch('dragstart', {
+        dataTransfer: {
+            setData: (type, value) => transferred.set(type, value),
+            getData: (type) => transferred.get(type) || ''
+        }
+    });
+    const payload = JSON.parse(transferred.get(LOCAL_FILE_MIME));
+    assert.deepEqual(payload.files.map((file) => file.name), ['a.png', 'b.png', 'c.png']);
+    assert.equal(payload.file.name, 'a.png',
+        'the single-file field stays populated for readers that predate multi-drag');
+
+    rows[0].dispatch('click');
+    assert.equal(harness.root._localState.selection.size, 1);
+});
+
+test('dropping a multi-file local drag into the world places every file', async (t) => {
+    const harness = createHarness(t, {
+        localFiles: [makeLocalFile('1', 'one.png'), makeLocalFile('2', 'two.png')]
+    });
+    await openLocalTab(harness);
+
+    const files = [makeLocalFile('1', 'one.png'), makeLocalFile('2', 'two.png')]
+        .map((file) => localFileDragPayload(file));
+    await harness.window._dropLocalFileIntoWorld({
+        clientX: 0,
+        clientY: 0,
+        dataTransfer: { getData: () => JSON.stringify({ file: files[0], files }) }
+    });
+    assert.deepEqual(harness.placed.map((file) => file.name), ['one.png', 'two.png']);
+    assert.equal(harness.notifications.at(-1), 'Placed copies of 2 local files in the world');
+
+    // A payload written before multi-drag still resolves to its one file.
+    harness.placed.length = 0;
+    await harness.window._dropLocalFileIntoWorld({
+        clientX: 0,
+        clientY: 0,
+        dataTransfer: { getData: () => JSON.stringify({ file: files[1] }) }
+    });
+    assert.deepEqual(harness.placed.map((file) => file.name), ['two.png']);
+});
+
+test('a local file batch menu places and saves only the available rows', async (t) => {
+    const harness = createHarness(t, {
+        localFiles: [
+            makeLocalFile('1', 'one.png'),
+            makeLocalFile('2', 'gone.png', { available: false, referenced: true }),
+            makeLocalFile('3', 'three.png')
+        ]
+    });
+    await openLocalTab(harness);
+
+    const count = harness.window._selectAllLocalRows(harness.root);
+    assert.equal(count, 3);
+
+    const rows = harness.root._localList.querySelectorAll('.ginv-local-file');
+    rows[0].dispatch('contextmenu', { clientX: 1, clientY: 2 });
+    const entries = harness.contextMenus.at(-1).entries;
+    assert.equal(entries[0].header, '3 local files · 1 missing');
+
+    await entries.find((entry) => entry.label?.startsWith('Place')).action();
+    assert.deepEqual(harness.placed.map((file) => file.name), ['one.png', 'three.png'],
+        'a row whose bytes are missing is skipped rather than failing the batch');
+
+    await entries.find((entry) => entry.label?.startsWith('Save')).action();
+    assert.deepEqual(harness.saved.map((file) => file.name), ['one.png', 'three.png']);
+
+    entries.find((entry) => entry.label === 'Deselect All').action();
+    assert.equal(harness.root._localState.selection.size, 0);
+});
+
+test('Ctrl+A on the Local Files tab selects that pane, not the inventory', async (t) => {
+    const harness = createHarness(t, {
+        items: [makeItem('c0', 'stored.txt')],
+        localFiles: [makeLocalFile('1', 'one.png'), makeLocalFile('2', 'two.png')]
+    });
+    await openLocalTab(harness);
+
+    harness.root.dispatch('keydown', {
+        key: 'a', ctrlKey: true, target: harness.root._localList
+    });
+    assert.equal(harness.root._localState.selection.size, 2);
+    assert.deepEqual(selectedCids(harness.root), []);
+    assert.equal(harness.notifications.at(-1), 'Selected 2 local files');
+
+    harness.root.dispatch('keydown', {
+        key: 'a', ctrlKey: true, shiftKey: true, target: harness.root._localList
+    });
+    assert.equal(harness.root._localState.selection.size, 0);
+});
+
+test('a local file selection drops rows a refresh no longer lists', async (t) => {
+    const localFiles = [makeLocalFile('1', 'one.png'), makeLocalFile('2', 'two.png')];
+    const harness = createHarness(t, { localFiles });
+    await openLocalTab(harness);
+    harness.window._selectAllLocalRows(harness.root);
+    assert.equal(harness.root._localState.selection.size, 2);
+
+    localFiles.pop();
+    await harness.window._refreshLocalFiles(harness.root);
+    assert.deepEqual(
+        harness.window._selectedLocalFiles(harness.root).map((file) => file.name),
+        ['one.png']
+    );
+});
+
+// --- Prefabs tab ---------------------------------------------------------
+
+const prefabCards = (root) => root._templatePane._templateList.querySelectorAll('.gtemplate-card');
+
+function makePrefab(id, name) {
+    return { id, name, type: 'core:cube', updatedAt: 0, preview: { objectCount: 1 } };
+}
+
+test('prefab cards select as a group and expose batch place and delete', async (t) => {
+    const harness = createHarness(t, {
+        prefabs: [makePrefab('p1', 'Bench'), makePrefab('p2', 'Lamp'), makePrefab('p3', 'Tree')]
+    });
+    harness.window._setTab(harness.root, 'templates');
+    const cards = prefabCards(harness.root);
+    assert.equal(cards.length, 3);
+    assert.equal(cards[0].getAttribute('role'), 'option');
+
+    cards[0].dispatch('click', { target: cards[0] });
+    cards[2].dispatch('click', { shiftKey: true, target: cards[2] });
+    assert.deepEqual([...harness.root._templatePane._templateState.selection], ['p1', 'p2', 'p3']);
+    assert.match(harness.root._templatePane._templateSummary.textContent, /3 selected$/);
+
+    cards[1].dispatch('contextmenu', { clientX: 1, clientY: 2, target: cards[1] });
+    const entries = harness.contextMenus.at(-1).entries;
+    assert.equal(entries[0].header, '3 Prefabs');
+    await entries.find((entry) => entry.label === 'Place 3 in Space').action();
+    assert.deepEqual(harness.placed, ['p1', 'p2', 'p3']);
+
+    harness.placed.length = 0;
+    await entries.find((entry) => entry.label === 'Place 3 Linked').action();
+    assert.deepEqual(harness.placed, ['p1:linked', 'p2:linked', 'p3:linked']);
+});
+
+test('a prefab batch delete removes every selected definition', async (t) => {
+    const harness = createHarness(t, {
+        prefabs: [makePrefab('p1', 'Bench'), makePrefab('p2', 'Lamp')]
+    });
+    harness.window._setTab(harness.root, 'templates');
+    const pane = harness.root._templatePane;
+    assert.equal(harness.window.templatePane.selectAll(pane), 2);
+
+    prefabCards(harness.root)[0].dispatch('contextmenu', {
+        clientX: 1, clientY: 2, target: prefabCards(harness.root)[0]
+    });
+    const entries = harness.contextMenus.at(-1).entries;
+    const remove = entries.find((entry) => entry.label === 'Delete 2 Prefabs');
+    await remove.submenu[0].action();
+    assert.deepEqual(harness.removedPrefabs, ['p1', 'p2']);
+    assert.equal(harness.notifications.at(-1), 'Deleted 2 of 2 Prefabs');
+    assert.equal(pane._templateState.selection.size, 0);
+});
+
+test('a single prefab card keeps its own menu and clicking a button never selects', (t) => {
+    const harness = createHarness(t, { prefabs: [makePrefab('p1', 'Bench')] });
+    harness.window._setTab(harness.root, 'templates');
+    const card = prefabCards(harness.root)[0];
+
+    const button = card.querySelectorAll('button')[0];
+    card.dispatch('click', { target: button });
+    assert.equal(harness.root._templatePane._templateState.selection.size, 0,
+        'a click on Place must not also change the selection');
+
+    card.dispatch('click', { target: card });
+    card.dispatch('contextmenu', { clientX: 1, clientY: 2, target: card });
+    const entries = harness.contextMenus.at(-1).entries;
+    assert.equal(entries[0].header, 'Bench');
+    assert.ok(entries.find((entry) => entry.label === 'Rename'));
+});
+
+test('Ctrl+A on the Prefabs tab selects the listed prefabs', (t) => {
+    const harness = createHarness(t, {
+        prefabs: [makePrefab('p1', 'Bench'), makePrefab('p2', 'Lamp')]
+    });
+    harness.window._setTab(harness.root, 'templates');
+
+    harness.root.dispatch('keydown', {
+        key: 'a', ctrlKey: true, target: harness.root._templatePane._templateList
+    });
+    assert.equal(harness.root._templatePane._templateState.selection.size, 2);
+    assert.equal(harness.notifications.at(-1), 'Selected 2 Prefabs');
+
+    harness.root.dispatch('keydown', {
+        key: 'a', ctrlKey: true, shiftKey: true, target: harness.root._templatePane._templateList
+    });
+    assert.equal(harness.root._templatePane._templateState.selection.size, 0);
+});
+
+test('a prefab drag box selects the cards it covers', (t) => {
+    const harness = createHarness(t, {
+        prefabs: ['p1', 'p2', 'p3', 'p4'].map((id, i) => makePrefab(id, `Prefab ${i}`))
+    });
+    harness.window._setTab(harness.root, 'templates');
+    const pane = harness.root._templatePane;
+    const list = pane._templateList;
+    list._rect = { left: 10, top: 100, right: 210, bottom: 300, width: 200, height: 200 };
+    gridRects(prefabCards(harness.root));
+
+    list.dispatch('pointerdown', { button: 0, clientX: 15, clientY: 105, target: list });
+    harness.browserWindow.emit('pointermove', { clientX: 130, clientY: 135, preventDefault() {} });
+    assert.deepEqual([...pane._templateState.selection], ['p1', 'p2']);
+    harness.browserWindow.emit('pointerup', { preventDefault() {} });
+    assert.equal(harness.browserWindow.count('pointermove'), 0);
+});
+
+test('a prefab selection drops definitions the search hides', (t) => {
+    const harness = createHarness(t, {
+        prefabs: [makePrefab('p1', 'Bench'), makePrefab('p2', 'Lamp')]
+    });
+    harness.window._setTab(harness.root, 'templates');
+    const pane = harness.root._templatePane;
+    harness.window.templatePane.selectAll(pane);
+    assert.equal(pane._templateState.anchorId, 'p1');
+
+    pane._templateState.query = 'Lamp';
+    harness.window.templatePane.render(pane);
+    assert.deepEqual([...pane._templateState.selection], ['p2'],
+        'the filtered-out Prefab leaves the selection');
+    assert.equal(pane._templateState.anchorId, null,
+        'a range anchor the search hid cannot define the next Shift click');
+});
