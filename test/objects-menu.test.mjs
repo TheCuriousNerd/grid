@@ -283,6 +283,19 @@ class FakeElement {
         this.title = '';
         this.tabIndex = -1;
         this._innerHTML = '';
+        // Scroll model: emptying a node drops the offset of every scroll
+        // container it sits in (the browser clamps against content it can
+        // measure), and focus() drags the offset to the focused element unless
+        // the caller opts out. Both are what make a rebuilt list jump.
+        this.scrollTop = 0;
+        this.scrollLeft = 0;
+    }
+
+    _dropAncestorScroll() {
+        for (let node = this; node; node = node.parentNode) {
+            node.scrollTop = 0;
+            node.scrollLeft = 0;
+        }
     }
 
     append(...nodes) {
@@ -306,6 +319,7 @@ class FakeElement {
     replaceChildren(...nodes) {
         for (const child of this.children) child.parentNode = null;
         this.children = [];
+        this._dropAncestorScroll();
         this.append(...nodes);
     }
 
@@ -414,8 +428,9 @@ class FakeElement {
         return { left: 10, top: 20, right: 210, bottom: 52, width: 200, height: 32 };
     }
 
-    focus() {
+    focus(options = null) {
         this.ownerDocument.activeElement = this;
+        if (options?.preventScroll !== true) this._dropAncestorScroll();
     }
 }
 
@@ -5493,6 +5508,54 @@ test('live refresh preserves row-action and context-menu return focus', async (t
     assert.equal(harness.document.activeElement, newAction);
     assert.equal(ui.contextMenu.returnFocus, newAction);
     assert.equal(newAction.isConnected, true);
+});
+
+test('a live refresh leaves the objects list where the user scrolled it', async (t) => {
+    const entities = Array.from({ length: 12 }, (_, index) =>
+        makeEntity(`cube-${index}`, 'core:cube', { name: `Cube ${index}` }));
+    const harness = createHarness(t, {
+        entities,
+        activeIds: entities.map((entity) => entity.id)
+    });
+    const root = harness.menu._buildOptions().content;
+    harness.document.body.appendChild(root);
+    const list = root.querySelector('.objects-menu-list');
+
+    // The user right-clicked the first row, then scrolled away from it.
+    root.querySelector('.objects-menu-row-action').focus();
+    list.scrollTop = 240;
+
+    entities[0].data.name = 'Renamed Cube';
+    harness.grid.modules.emit('entity:changed', { id: entities[0].id, entity: entities[0] });
+    await new Promise((resolve) => setTimeout(resolve, 5));
+
+    assert.equal(list.scrollTop, 240,
+        'rebuilding the rows must not scroll the list back to the focused row');
+    assert.equal(harness.document.activeElement?.getAttribute('aria-label'),
+        'Actions for Renamed Cube',
+        'focus still moves to the rebuilt control');
+});
+
+test('dismissing a context menu returns focus without scrolling the list back', (t) => {
+    const harness = createHarness(t);
+    const list = harness.document.createElement('div');
+    const trigger = harness.document.createElement('button');
+    list.appendChild(trigger);
+    harness.document.body.appendChild(list);
+    trigger.focus();
+
+    const contextMenu = new ContextMenu(harness.grid);
+    contextMenu.init();
+    contextMenu.show(20, 30, [{ label: 'Rename', action() {} }]);
+    // Opening the menu does not stop the user scrolling the list behind it.
+    list.scrollTop = 180;
+
+    contextMenu.hide();
+
+    assert.equal(harness.document.activeElement, trigger);
+    assert.equal(list.scrollTop, 180,
+        'returning focus must not pull the list back to the row the menu came from');
+    contextMenu.destroy();
 });
 
 test('active entity ids are returned as a defensive snapshot', () => {
