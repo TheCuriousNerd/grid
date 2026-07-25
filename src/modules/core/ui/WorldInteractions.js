@@ -3324,6 +3324,7 @@ export class WorldInteractions {
                     || componentViewState;
                 current?._disposeFileDataView?.();
                 current?._disposeComponentEditor?.();
+                current?._disposePropertyEdits?.();
             };
             const tabs = new Map();
             const persistSelectedTab = () => {
@@ -3759,6 +3760,16 @@ export class WorldInteractions {
         const content = document.createElement('div');
         const displayedTransform = this._visibleTransform(entity);
 
+        // Transform fields preview before they commit, so an edit can still be
+        // open when the pane goes away. Removing a focused input fires no blur
+        // or change, which would strand the edit — and with it the attachment
+        // suspend it holds — so settlement is also registered with the pane's
+        // disposal path (tab switch, window refresh, close, core.ui reload).
+        const pendingFieldEdits = new Set();
+        content._disposePropertyEdits = () => {
+            for (const settle of [...pendingFieldEdits]) settle();
+        };
+
         const addRow = (labelText, ...controls) => {
             const row = document.createElement('div');
             row.style.cssText = 'display:flex;align-items:center;gap:4px;margin-bottom:8px;';
@@ -3780,13 +3791,37 @@ export class WorldInteractions {
             input.style.cssText =
                 'width:48px;box-sizing:border-box;background:#222;color:#eee;border:1px solid #555;' +
                 'border-radius:3px;padding:2px 4px;';
-            input.addEventListener('change', () => {
+            // Preview while the value is typed or stepped rather than making
+            // the user commit before seeing anything. The undo snapshot is
+            // taken at the first preview and released when the field commits,
+            // so a run of arrow-key steps stays one undo entry.
+            let pendingBefore = null;
+            const settle = () => {
+                if (!pendingBefore) return;
+                const before = pendingBefore;
+                pendingBefore = null;
+                // Drop the registration before committing: the commit can
+                // refresh this window, which disposes the pane re-entrantly.
+                pendingFieldEdits.delete(settle);
+                this._pushTransformUndo('edit', before);
+            };
+            const preview = () => {
                 const v = parseFloat(input.value);
                 if (Number.isNaN(v)) return;
-                const before = this._beginTransformEdit([entity]);
+                if (!pendingBefore) {
+                    pendingBefore = this._beginTransformEdit([entity]);
+                    pendingFieldEdits.add(settle);
+                }
                 onChange(v);
-                this._pushTransformUndo('edit', before);
+            };
+            input.addEventListener('input', preview);
+            input.addEventListener('change', () => {
+                preview();
+                settle();
             });
+            // Losing focus without a change event (the value was typed back to
+            // what it was) must still release the edit the preview opened.
+            input.addEventListener('blur', settle);
             return input;
         };
 
@@ -3906,8 +3941,10 @@ export class WorldInteractions {
 
             const syncAlpha = (value) => {
                 const percent = Math.round(value * 100);
-                alpha.value = String(percent);
-                alphaNumber.value = String(percent);
+                // Never rewrite the control the edit is coming from: clamping a
+                // half-typed number back into the field fights the keystroke.
+                if (document.activeElement !== alpha) alpha.value = String(percent);
+                if (document.activeElement !== alphaNumber) alphaNumber.value = String(percent);
             };
             const applyAppearance = (rgb, opacity) => {
                 const resolved = splitSerializedColor(serializeColor(rgb, opacity));
@@ -3937,12 +3974,52 @@ export class WorldInteractions {
             };
 
             syncAlpha(initialOpacity);
-            color.addEventListener('input', () =>
-                applyAppearance(color.value, Number(alpha.value) / 100));
-            color.addEventListener('change', commitAppearance);
+
+            // The colour swatch opens a native OS picker, which does not
+            // reliably deliver `input` while the user is still moving around
+            // inside it — the object would only take the colour finally chosen,
+            // after clicking away. Poll the value for as long as the swatch is
+            // active so the pick previews continuously; the loop ends on blur,
+            // and self-terminates if the panel is rebuilt underneath it.
+            let lastColorValue = color.value;
+            let colorPoll = null;
+            const applyPickedColor = () => {
+                lastColorValue = color.value;
+                applyAppearance(color.value, Number(alpha.value) / 100);
+            };
+            const pollColor = () => {
+                if (!color.isConnected) {
+                    colorPoll = null;
+                    return;
+                }
+                if (color.value !== lastColorValue) applyPickedColor();
+                colorPoll = requestAnimationFrame(pollColor);
+            };
+            const stopColorPoll = () => {
+                if (colorPoll === null) return;
+                cancelAnimationFrame(colorPoll);
+                colorPoll = null;
+            };
+            color.addEventListener('focus', () => {
+                lastColorValue = color.value;
+                if (colorPoll === null) pollColor();
+            });
+            color.addEventListener('blur', stopColorPoll);
+
+            color.addEventListener('input', applyPickedColor);
+            color.addEventListener('change', () => {
+                applyPickedColor();
+                stopColorPoll();
+                commitAppearance();
+            });
             alpha.addEventListener('input', () =>
                 applyAppearance(color.value, Number(alpha.value) / 100));
             alpha.addEventListener('change', commitAppearance);
+            alphaNumber.addEventListener('input', () => {
+                const value = Number(alphaNumber.value);
+                if (!Number.isFinite(value)) return;
+                applyAppearance(color.value, Math.min(100, Math.max(0, value)) / 100);
+            });
             alphaNumber.addEventListener('change', () => {
                 const value = Number(alphaNumber.value);
                 if (!Number.isFinite(value)) {
@@ -3995,9 +4072,9 @@ export class WorldInteractions {
             const currentPct = () => Math.max(0, Math.round((entity.data.volume ?? 1) * 100));
             const syncReadout = () => {
                 const pct = currentPct();
-                readout.value = String(pct);
+                if (document.activeElement !== readout) readout.value = String(pct);
                 readout.style.color = pct > 100 ? '#ffb300' : '#eee';
-                volume.value = String(Math.min(500, pct));
+                if (document.activeElement !== volume) volume.value = String(Math.min(500, pct));
             };
             syncReadout();
 
@@ -4008,6 +4085,10 @@ export class WorldInteractions {
             };
             volume.addEventListener('input', () => setVolume(parseFloat(volume.value)));
             volume.addEventListener('change', () => commit());
+            readout.addEventListener('input', () => {
+                const pct = parseFloat(readout.value);
+                if (Number.isFinite(pct)) setVolume(pct);
+            });
             readout.addEventListener('change', () => {
                 const pct = parseFloat(readout.value);
                 if (Number.isFinite(pct)) setVolume(pct);
@@ -4050,8 +4131,10 @@ export class WorldInteractions {
                 entity.data.animationSpeed) * 100);
             const syncSpeed = () => {
                 const pct = currentPct();
-                readout.value = String(pct);
-                speed.value = String(Math.min(400, Math.max(25, pct)));
+                if (document.activeElement !== readout) readout.value = String(pct);
+                if (document.activeElement !== speed) {
+                    speed.value = String(Math.min(400, Math.max(25, pct)));
+                }
             };
             const applySpeed = (pct) => {
                 entity.data.animationSpeed = normalizeAnimationSpeed(pct / 100);
@@ -4064,6 +4147,10 @@ export class WorldInteractions {
             speed.addEventListener('input', () => applySpeed(parseFloat(speed.value)));
             speed.addEventListener('change', () => {
                 commitChildAwareProperty('animationSpeed', entity.data.animationSpeed, 1);
+            });
+            readout.addEventListener('input', () => {
+                const pct = parseFloat(readout.value);
+                if (Number.isFinite(pct)) applySpeed(pct);
             });
             readout.addEventListener('change', () => {
                 const pct = parseFloat(readout.value);
@@ -4319,8 +4406,12 @@ export class WorldInteractions {
 
         const syncRotateSpeed = () => {
             const value = normalizeObjectRotationSpeed(entity.data.rotationSpeed);
-            rotateSpeed.value = String(Math.min(360, value));
-            rotateSpeedNumber.value = String(Math.round(value * 100) / 100);
+            if (document.activeElement !== rotateSpeed) {
+                rotateSpeed.value = String(Math.min(360, value));
+            }
+            if (document.activeElement !== rotateSpeedNumber) {
+                rotateSpeedNumber.value = String(Math.round(value * 100) / 100);
+            }
         };
         const applyRotateSpeed = (value) => {
             entity.data.rotationSpeed = normalizeObjectRotationSpeed(value);
@@ -4333,6 +4424,10 @@ export class WorldInteractions {
         );
         rotateSpeed.addEventListener('input', () => applyRotateSpeed(rotateSpeed.value));
         rotateSpeed.addEventListener('change', commitRotateSpeed);
+        rotateSpeedNumber.addEventListener('input', () => {
+            if (rotateSpeedNumber.value === '') return;
+            applyRotateSpeed(rotateSpeedNumber.value);
+        });
         rotateSpeedNumber.addEventListener('change', () => {
             applyRotateSpeed(rotateSpeedNumber.value || DEFAULT_OBJECT_ROTATION_SPEED);
             commitRotateSpeed();
