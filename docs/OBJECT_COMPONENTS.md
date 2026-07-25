@@ -506,11 +506,14 @@ multiplayer property-patch path. The serialized flag for the Y axis is `rotate`,
 which predates the X and Z toggles (`rotateX`, `rotateZ`), so existing spaces,
 prefabs, and patches load unchanged.
 
-Ambient rotation is presentation state, like bobbing: it turns the rendered mesh
-without touching the serialized rotation, so a spinning object never drifts its
-saved transform, and Parent / Attachment can spin a parented object inside its
-attachment frame. Both are suspended while a transform gizmo owns the mesh so the
-gizmo's write-back cannot absorb the offset into the real transform.
+Ambient rotation and bobbing are both presentation state: they move the rendered
+mesh without touching the serialized transform, so an animated object never
+drifts its saved pose. Parent / Attachment resolves them as offsets inside the
+attachment frame at every level of the chain, so a parented object keeps
+spinning and hovering no matter how deeply it is nested, and a spinning or
+bobbing parent carries its descendants with it. Both are suspended while a
+transform gizmo owns the mesh so the gizmo's write-back cannot absorb the offset
+into the real transform.
 
 ### Object Movement Lock
 
