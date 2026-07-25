@@ -3968,6 +3968,42 @@ test('object and player hierarchy menus expose Go To', () => {
     assert.deepEqual(navigated, ['cube-1', 'avatar-alex']);
 });
 
+test('a minimap marker menu targets that marker, not the hidden multi-selection', () => {
+    const entity = {
+        id: 'cube-1',
+        type: 'core:cube',
+        data: {},
+        position: new THREE.Vector3(4, 1, -2)
+    };
+    const other = { id: 'cube-2', type: 'core:cube', data: {}, position: new THREE.Vector3(0, 1, 0) };
+
+    const shown = [];
+    const modules = new Map([
+        ['core.entities', { api: { get: (id) => [entity, other].find((e) => e.id === id) || null } }],
+        ['core.ui', { api: { showContextMenu: (x, y, items) => shown.push(items) } }]
+    ]);
+    const interactions = new WorldInteractions({
+        modules: { get: (id) => modules.get(id) || null, getState: () => null }
+    });
+    interactions.selection.set(entity.id, { entity, helper: null });
+    interactions.selection.set(other.id, { entity: other, helper: null });
+
+    interactions._onEntityRightClick({
+        entityId: entity.id, screenX: 10, screenY: 20, source: 'minimap'
+    });
+    // The minimap shows no selection state, so bulk actions would be a surprise.
+    assert.equal(shown.at(-1)[0].header, 'Cube');
+    assert.ok(shown.at(-1).some((item) => item.label === 'Go To'));
+    assert.ok(shown.at(-1).some((item) => item.label === 'Properties'));
+    assert.ok(!shown.at(-1).some((item) => String(item.label).startsWith('Delete 2')));
+
+    interactions._onEntityRightClick({
+        entityId: entity.id, screenX: 10, screenY: 20, source: 'objects-menu'
+    });
+    assert.equal(shown.at(-1)[0].header, '2 objects selected',
+        'surfaces that show the selection keep targeting all of it');
+});
+
 test('Go To frames the entity from the current side and looks at its center', () => {
     const entity = {
         position: new THREE.Vector3(5, 2, -4),
