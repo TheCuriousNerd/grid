@@ -134,7 +134,13 @@ export class ComponentRuntimeManager {
         this.componentIndex = new Map();
         this.updating = new Set();
         this.activeMessages = new Set();
+        // Scheduler options are injectable so a harness can supply a controlled
+        // clock or budgets. The manager's own resolvers are applied last and are
+        // never overridable. Production passes nothing and gets the defaults.
         this.scheduler = new ComponentScheduler({
+            ...(options.scheduler && typeof options.scheduler === 'object'
+                ? options.scheduler
+                : {}),
             visibilityResolver: (task) => this._isScheduledRecordVisible(task.instanceId),
             distanceResolver: (task) => this._scheduledRecordDistance(task.instanceId)
         });
