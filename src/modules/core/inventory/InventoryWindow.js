@@ -294,19 +294,25 @@ export class InventoryWindow {
         return inspector.buildOptions(params);
     }
 
-    // Prefer rows an open Local Files pane already loaded — that list is
+    // Answer from rows an open Local Files pane already loaded — that list is
     // refreshed by the same events this window listens to, so a catalog scan
-    // per open properties window would repeat work that just happened.
+    // per open properties window would repeat work that just happened. A miss
+    // is never trusted: a second window can hold an older list that predates
+    // the file, so absence is confirmed against the catalog itself. Throwing
+    // while core.files is away keeps a transient outage distinct from a row
+    // that really went missing.
     async _findLocalFile(hash) {
         if (!hash) return null;
         for (const root of document.querySelectorAll?.('.ginv-root') || []) {
             const state = root._localState;
-            if (state?.loaded && Array.isArray(state.rows)) {
-                return state.rows.find((row) => row.hash === hash) || null;
-            }
+            if (!state?.loaded || !Array.isArray(state.rows)) continue;
+            const row = state.rows.find((candidate) => candidate.hash === hash);
+            if (row) return row;
         }
         const files = this.grid.modules.get('core.files')?.api;
-        if (typeof files?.listLocalStorageFiles !== 'function') return null;
+        if (typeof files?.listLocalStorageFiles !== 'function') {
+            throw new Error('Local file storage is still loading');
+        }
         const rows = await files.listLocalStorageFiles();
         return (Array.isArray(rows) ? rows : []).find((row) => row.hash === hash) || null;
     }

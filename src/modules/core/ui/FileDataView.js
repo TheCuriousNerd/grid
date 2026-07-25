@@ -619,8 +619,14 @@ function manifestForEntity(entity) {
 /**
  * Shared file-only Properties pane. Transfer state is intentionally read
  * through core.files on every refresh; nothing here is written to entity.data.
+ *
+ * `transferActions: false` reports state without offering to start, pause, or
+ * cancel a transfer. Views over an identity that no peer can serve — a local
+ * storage catalog row, which names bytes rather than an owned file — must opt
+ * out: a download requested for one cannot resolve a provider, and it would
+ * register a failed transfer against a hash that real file entities share.
  */
-export function createFileDataView(grid, entityOrId) {
+export function createFileDataView(grid, entityOrId, { transferActions = true } = {}) {
     ensureFileDataStyles();
     const entityId = typeof entityOrId === 'string' ? entityOrId : entityOrId?.id;
     const root = document.createElement('div');
@@ -724,7 +730,7 @@ export function createFileDataView(grid, entityOrId) {
 
         const actionState = `${snapshot.state}:${!!api?.requestTransfer}:${!!api?.pauseTransfer}:` +
             `${!!api?.resumeTransfer}:${!!api?.cancelTransfer}`;
-        if (actionState !== lastActionState) {
+        if (transferActions && actionState !== lastActionState) {
             lastActionState = actionState;
             rebuildTransferActions(actions, grid, entityId, manifest, snapshot, onStatus);
         }
