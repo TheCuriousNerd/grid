@@ -2102,6 +2102,13 @@ export class ObjectsMenu {
     // and Ctrl/Cmd+Shift+A clears it. Text fields keep their own select-all.
     _handleListShortcut(event, root) {
         if (isTextEntryTarget(event?.target)) return false;
+        if (event?.key === 'Delete' || event?.code === 'Delete') {
+            const interactions = this._worldInteractions();
+            if (!interactions?._onDeleteSelection || !this._selectionMap().size) return false;
+            event.preventDefault?.();
+            interactions._onDeleteSelection(event);
+            return true;
+        }
         if (isDeselectAllShortcut(event)) {
             event.preventDefault?.();
             this._clearRowSelection(root);

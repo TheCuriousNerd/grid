@@ -800,6 +800,8 @@ export class StorageManager {
             allowCustomShaders: false,
             inventoryCopyOnDragOut: false,
             spawnImagesAndPdfsFlat: false,
+            confirmSingleObjectDelete: false,
+            confirmGroupObjectDelete: true,
             selectionDragColor: '#44aaff',
             selectionHighlightColor: '#44aaff',
             friends: [],

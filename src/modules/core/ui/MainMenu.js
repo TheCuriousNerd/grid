@@ -5,6 +5,12 @@ import {
     SELECTION_HIGHLIGHT_COLOR_SETTING,
     normalizeSelectionColor
 } from './SelectionAppearance.js';
+import {
+    CONFIRM_GROUP_OBJECT_DELETE_SETTING,
+    CONFIRM_SINGLE_OBJECT_DELETE_SETTING,
+    DEFAULT_CONFIRM_GROUP_OBJECT_DELETE,
+    DEFAULT_CONFIRM_SINGLE_OBJECT_DELETE
+} from './DeletionPreferences.js';
 
 // Opening this menu is the only entry point to the keybind editor, so its
 // action is the one binding that may not be cleared away — with no key left
@@ -376,6 +382,22 @@ export class MainMenu {
             'inventoryCopyOnDragOut',
             'Copy items on drag out',
             'Dragging an item into the world places a copy and keeps it stored; hold Alt to move it out. When off, dragging moves the item and Alt places a copy.'
+        );
+
+        const deletion = makeSection('Object Deletion');
+        toggleRow(
+            deletion,
+            CONFIRM_SINGLE_OBJECT_DELETE_SETTING,
+            'Confirm deleting one object',
+            'Ask before deleting a single selected object or using its Delete menu action.',
+            { defaultValue: DEFAULT_CONFIRM_SINGLE_OBJECT_DELETE }
+        );
+        toggleRow(
+            deletion,
+            CONFIRM_GROUP_OBJECT_DELETE_SETTING,
+            'Confirm deleting multiple objects',
+            'Ask before deleting a group of selected objects.',
+            { defaultValue: DEFAULT_CONFIRM_GROUP_OBJECT_DELETE }
         );
 
         const widgets = makeSection('Widgets');
