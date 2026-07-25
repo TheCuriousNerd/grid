@@ -220,7 +220,14 @@ function leaveGuestFullscreen(record, { push = true, reason = null } = {}) {
 function exitGuestFullscreen(record) {
     const guest = record.guest;
     if (!record.fullscreen || !guest || guest.isDestroyed()) return false;
-    return requestGuestFullscreenExit(guest);
+    const asked = requestGuestFullscreenExit(guest);
+    // Grid asked, so Grid decides: the emulated reason is dropped here rather
+    // than waiting for the page to report that it left. A page that simply never
+    // reports would otherwise keep the panel's chrome hidden for good, with its
+    // own signal the only thing that could ever bring it back. A real full screen
+    // is Chromium's to end, and its leave event clears that reason.
+    leaveGuestFullscreen(record, { reason: 'emulated' });
+    return asked;
 }
 // Per-embedder FIFO of tokens resolved in will-attach-webview, drained in
 // did-attach-webview. Electron processes one embedder's attach IPCs in order,
@@ -270,7 +277,8 @@ function pushState(record, extra = {}) {
             // installed) or is a real one filling the whole Grid window. The
             // panel says something different in each case, because in the
             // second the user is looking at a page over all of Grid.
-            fullscreenContained: record.fullscreenShim === true,
+            fullscreenContained: record.fullscreenShim === true
+                && !(record.fullscreenReasons?.has('real') === true),
             // So the panel can show the current percentage and so the renderer
             // can tell an applied per-host zoom from one the user just set.
             zoom: live ? guest.getZoomLevel() : 0,
@@ -391,6 +399,17 @@ function wireGuest(record, guest) {
         pushState(record);
     });
 
+    // A document carries the emulated full screen, so a navigation ends it: the
+    // next document gets a fresh shim with nothing on its stack and will never
+    // send the leave signal for a page that no longer exists. Without this the
+    // panel stays with its chrome hidden around a page that is not full screen,
+    // and the only way out is a control the user cannot see.
+    guest.on('did-navigate', () => {
+        if (fullscreenReasons(record).has('emulated')) {
+            leaveGuestFullscreen(record, { reason: 'emulated', push: false });
+        }
+    });
+
     for (const event of ['did-navigate', 'did-navigate-in-page', 'page-title-updated',
         'did-start-loading', 'did-stop-loading']) {
         guest.on(event, () => {
@@ -421,10 +440,31 @@ function wireGuest(record, guest) {
     // that, so the guest answers the Fullscreen API itself and the real one is
     // only ever an intermediate state the shim's converter takes back.
     void installGuestFullscreenShim(guest, {
-        onSignal: ({ active }) => {
+        onSignal: ({ active, gesture }) => {
             if (record.guest !== guest || guest.isDestroyed()) return;
-            if (active) enterGuestFullscreen(record, 'emulated');
-            else leaveGuestFullscreen(record, { reason: 'emulated' });
+            if (!active) {
+                leaveGuestFullscreen(record, { reason: 'emulated' });
+                return;
+            }
+            // Hiding the panel's chrome is the one thing this signal buys, and an
+            // address bar that a page can hide unprompted is a spoofing surface.
+            // The gesture reading comes from the isolated world, where the page
+            // cannot fake it, so this is the same bar the real Fullscreen API
+            // sets. Without it the page still gets its full screen — it just
+            // fills the page area under a toolbar that stays put.
+            //
+            // Chromium's own grant counts for more than the reading, though, and
+            // has to: entering a real full screen CONSUMES the transient
+            // activation, so by the time the converter has taken that full screen
+            // back and re-applied a contained one there is no gesture left to
+            // read. Measured — the native <video controls> button, the one path
+            // that cannot be intercepted in JavaScript, arrives here with
+            // `gesture` false every time. A real full screen Chromium granted
+            // moments ago is better evidence of a deliberate act than any reading
+            // this side could take.
+            const granted = Date.now() - (record.realFullscreenAt || 0) < 3000;
+            if (!gesture && !granted) return;
+            enterGuestFullscreen(record, 'emulated');
         }
     }).then((result) => {
         if (record.guest !== guest) return;
@@ -443,6 +483,9 @@ function wireGuest(record, guest) {
     // is the safety net: if a real full screen somehow persists, the panel still
     // learns about it and can say how to leave.
     guest.on('enter-html-full-screen', () => {
+        // Chromium granted this one, which is what lets the converted full screen
+        // that follows hide the panel's chrome without a gesture to show for it.
+        record.realFullscreenAt = Date.now();
         enterGuestFullscreen(record, 'real', { push: !record.fullscreenShim });
         if (!record.fullscreenShim) return;
         clearTimeout(record.realFullscreenTimer);
@@ -484,11 +527,16 @@ function wireGuest(record, guest) {
             // While the page is fullscreen, Escape means "leave fullscreen", and
             // Grid has to do that itself: measured on Electron 43, Chromium does
             // NOT exit a <webview> guest's fullscreen on Escape the way it does
-            // for an ordinary tab. Handing focus back to Grid instead would blur
-            // the guest and leave a window-sized page on screen with its own
-            // chrome covered and no way out at all.
+            // for an ordinary tab.
             exitGuestFullscreen(record);
-            return;
+            // Whether Escape ALSO hands the keyboard back depends on which kind
+            // of full screen this is, and that distinction is a boundary rather
+            // than a nicety. A real one covers the whole Grid window, so blurring
+            // the guest would leave a window-sized page with no keyboard route
+            // out — Escape stops here. An emulated one is contained to the panel
+            // and is entered on the page's own say-so, so stopping here would let
+            // a page that claims to be full screen keep Grid's keyboard for good.
+            if (fullscreenReasons(record).has('real')) return;
         }
         const owner = record.ownerKey;
         if (!owner || owner.isDestroyed?.() || owner.webContents?.isDestroyed?.()) return;

@@ -52,12 +52,32 @@
 // the panel's box. The embedder window's `fullscreenable` flag stays cleared
 // (see containWindowFullscreen) so nothing reaches the display inside that gap.
 
-// The page's main world can call this; a page can therefore lie about being in
-// full screen. That is deliberate and bounded: the signal only drives panel
-// chrome, never a capability, and Grid's own exit affordance and Escape are
-// always live. It cannot be otherwise — any channel out of an untrusted page is
-// forgeable by that page.
+// How Grid learns that a page went full screen, and why it is shaped this way.
+//
+// The obvious channel — a binding the shim calls from the page's own world — is
+// forgeable: any script can call it and claim to be full screen, and what that
+// buys is the panel hiding its address bar, which is a spoofing surface. So the
+// binding is exposed ONLY in an isolated world (`executionContextName`), where a
+// small watcher script reports on the page's behalf. Measured: with the binding
+// scoped this way the page cannot see it at all (`typeof window[name]` is
+// undefined in the main world), an event dispatched in the main world still
+// reaches a listener registered from the isolated world, and the isolated world
+// reads the same DOM.
+//
+// The watcher also reads `navigator.userActivation` there, and that reading is
+// trustworthy in a way the page's own cannot be — measured with a page that
+// redefined `navigator.userActivation` to claim an active gesture: the isolated
+// world still reported false. So Grid requires a real gesture before it will let
+// a page hide the panel's chrome, which is the same bar the real Fullscreen API
+// sets, enforced on the side the page cannot reach.
 export const FULLSCREEN_BINDING_NAME = '__gridPanelFullscreenSignal';
+// The isolated world the watcher and the binding live in.
+export const FULLSCREEN_WATCH_WORLD = 'grid-panel-fullscreen';
+// What the shim marks its full-screen element with, and how it tells the watcher
+// to look. Both are page-visible and page-forgeable; the gesture reading is what
+// makes forging them pointless.
+export const FULLSCREEN_MARKER_ATTRIBUTE = 'data-grid-panel-fullscreen';
+export const FULLSCREEN_CHANGE_EVENT = '__gridPanelFullscreenChanged';
 
 // Non-configurable and non-writable in the page, so a page can call it but
 // cannot replace it. Grid's exit path must not be shadowable: a page that
@@ -66,9 +86,13 @@ export const FULLSCREEN_BINDING_NAME = '__gridPanelFullscreenSignal';
 export const FULLSCREEN_EXIT_HOOK = '__gridPanelExitFullscreen';
 
 /**
- * Parse a full-screen signal from the guest's main world. Hostile input by
- * construction, so nothing is trusted: unknown shapes become null and the
- * caller ignores them.
+ * Parse a full-screen signal from the guest's watcher. Still treated as hostile
+ * input — the watcher reads a DOM marker the page can write — so unknown shapes
+ * become null and the caller ignores them.
+ *
+ * `gesture` is the isolated world's `navigator.userActivation` reading, which is
+ * the part the page cannot fake. Entering is only honoured with it; leaving is
+ * honoured always, because getting out is never a capability worth gating.
  */
 export function parseFullscreenSignal(payload) {
     if (typeof payload !== 'string' || payload.length > 512) return null;
@@ -80,8 +104,28 @@ export function parseFullscreenSignal(payload) {
     }
     if (!parsed || typeof parsed !== 'object') return null;
     if (typeof parsed.active !== 'boolean') return null;
-    return { active: parsed.active };
+    return { active: parsed.active, gesture: parsed.gesture === true };
 }
+
+// Runs in the isolated world, so nothing here is reachable from the page. It
+// reports what the DOM says and what the frame's real activation state is, and
+// lets the main process decide.
+export const PANEL_FULLSCREEN_WATCHER_SOURCE = `(() => {
+  if (window.__gridPanelWatcher) return;
+  window.__gridPanelWatcher = true;
+  var report = function () {
+    var active = false;
+    try { active = !!document.querySelector('[${FULLSCREEN_MARKER_ATTRIBUTE}]'); } catch (e) {}
+    var gesture = false;
+    try {
+      gesture = !!(navigator.userActivation && navigator.userActivation.isActive);
+    } catch (e) {}
+    try {
+      window.${FULLSCREEN_BINDING_NAME}(JSON.stringify({ active: active, gesture: gesture }));
+    } catch (e) {}
+  };
+  document.addEventListener('${FULLSCREEN_CHANGE_EVENT}', report, true);
+})();`;
 
 // The injected script. Kept in one string so it can be asserted in tests and
 // read as a unit; it runs before any page script, in every frame.
@@ -100,9 +144,12 @@ export const PANEL_FULLSCREEN_SHIM_SOURCE = `(() => {
   var docOverflow = null;
   var watcher = null;
 
+  // Deliberately not a call into Grid: the main world has no channel out. It
+  // dispatches an event that the watcher in the isolated world answers, which is
+  // what keeps a page from claiming to be full screen on its own say-so.
   var signal = function () {
-    if (!isTop || typeof window.${FULLSCREEN_BINDING_NAME} !== 'function') return;
-    try { window.${FULLSCREEN_BINDING_NAME}(JSON.stringify({ active: stack.length > 0 })); } catch (e) {}
+    if (!isTop) return;
+    try { document.dispatchEvent(new Event('${FULLSCREEN_CHANGE_EVENT}')); } catch (e) {}
   };
 
   var fire = function (element, name) {
@@ -145,7 +192,7 @@ export const PANEL_FULLSCREEN_SHIM_SOURCE = `(() => {
     if (!element.matches('video, img, iframe, embed, object')) {
       style.setProperty('background-color', '#000', 'important');
     }
-    element.setAttribute('data-grid-panel-fullscreen', '');
+    element.setAttribute('${FULLSCREEN_MARKER_ATTRIBUTE}', '');
   };
 
   var restore = function (element) {
@@ -153,7 +200,7 @@ export const PANEL_FULLSCREEN_SHIM_SOURCE = `(() => {
     saved.delete(element);
     if (previous === null || previous === undefined) element.removeAttribute('style');
     else element.setAttribute('style', previous);
-    element.removeAttribute('data-grid-panel-fullscreen');
+    element.removeAttribute('${FULLSCREEN_MARKER_ATTRIBUTE}');
   };
 
   var watch = function () {
@@ -223,14 +270,6 @@ export const PANEL_FULLSCREEN_SHIM_SOURCE = `(() => {
 
   var current = function () { return stack.length ? stack[stack.length - 1] : null; };
 
-  // Grid's own way out, protected from the page: callable but not replaceable.
-  Object.defineProperty(window, '${FULLSCREEN_EXIT_HOOK}', {
-    value: function () { var left = false; while (exit()) left = true; return left; },
-    writable: false,
-    configurable: false,
-    enumerable: false
-  });
-
   window.addEventListener('message', function (event) {
     var data = event && event.data;
     if (!data || typeof data !== 'object' || !data.__gridPanelFullscreen) return;
@@ -279,19 +318,41 @@ export const PANEL_FULLSCREEN_SHIM_SOURCE = `(() => {
     })(requestNames[r]);
   }
 
+  // Leaving covers both kinds. A real full screen can still be on — the
+  // converter takes one back within milliseconds, but if that ever fails this is
+  // the only route out, and an override that only knew about the emulated stack
+  // would strand the page.
+  var leaveAll = function () {
+    var left = false;
+    while (exit()) left = true;
+    if (nativeElement && nativeElement.call(document)) {
+      left = true;
+      try { nativeExit.call(document).catch(function () {}); } catch (e) {}
+    }
+    return left;
+  };
+
   var exitNames = ['exitFullscreen', 'webkitExitFullscreen', 'webkitCancelFullScreen',
     'mozCancelFullScreen', 'msExitFullscreen'];
   for (var x = 0; x < exitNames.length; x++) {
     (function (name) {
       try {
         Object.defineProperty(Document.prototype, name, {
-          value: function () { exit(); return Promise.resolve(); },
+          value: function () { leaveAll(); return Promise.resolve(); },
           writable: true,
           configurable: true
         });
       } catch (e) {}
     })(exitNames[x]);
   }
+
+  // Grid's own way out, protected from the page: callable but not replaceable.
+  Object.defineProperty(window, '${FULLSCREEN_EXIT_HOOK}', {
+    value: function () { return leaveAll(); },
+    writable: false,
+    configurable: false,
+    enumerable: false
+  });
 
   var elementNames = ['fullscreenElement', 'webkitFullscreenElement',
     'webkitCurrentFullScreenElement', 'mozFullScreenElement', 'msFullscreenElement'];
@@ -365,23 +426,56 @@ export async function installGuestFullscreenShim(guest, { onSignal } = {}) {
         }
         await debug.sendCommand('Page.enable');
         await debug.sendCommand('Runtime.enable');
-        await debug.sendCommand('Runtime.addBinding', { name: FULLSCREEN_BINDING_NAME });
-        await debug.sendCommand('Page.addScriptToEvaluateOnNewDocument', {
-            source: PANEL_FULLSCREEN_SHIM_SOURCE,
-            // So the already-loading document gets it too, not just the next one.
-            runImmediately: true
+        // Scoped to the isolated world, so the page cannot call it.
+        await debug.sendCommand('Runtime.addBinding', {
+            name: FULLSCREEN_BINDING_NAME,
+            executionContextName: FULLSCREEN_WATCH_WORLD
         });
-        // The document that was already committed when this ran never gets the
-        // document-start script, so seed it directly. Harmless when it did: the
-        // script's first line makes it idempotent.
-        await debug.sendCommand('Runtime.evaluate', {
-            expression: PANEL_FULLSCREEN_SHIM_SOURCE,
-            includeCommandLineAPI: false
-        }).catch(() => { /* nothing loaded yet */ });
+        for (const [source, worldName] of [
+            [PANEL_FULLSCREEN_SHIM_SOURCE, undefined],
+            [PANEL_FULLSCREEN_WATCHER_SOURCE, FULLSCREEN_WATCH_WORLD]
+        ]) {
+            await debug.sendCommand('Page.addScriptToEvaluateOnNewDocument', {
+                source,
+                ...(worldName ? { worldName } : {}),
+                // So the already-loading document gets it too, not just the next one.
+                runImmediately: true
+            });
+        }
+        // A document that had already committed when this ran never gets the
+        // document-start scripts, so seed it directly. Harmless when it did: both
+        // scripts start by checking whether they have run.
+        await seedCommittedDocument(debug);
         return { installed: true };
     } catch (error) {
         try { if (debug.isAttached()) debug.detach(); } catch { /* already gone */ }
         return { installed: false, reason: error?.message || 'shim install failed' };
+    }
+}
+
+// The main world can be evaluated into directly; the isolated one has to be
+// created for the frame first, which is what Page.createIsolatedWorld does.
+async function seedCommittedDocument(debug) {
+    try {
+        await debug.sendCommand('Runtime.evaluate', {
+            expression: PANEL_FULLSCREEN_SHIM_SOURCE,
+            includeCommandLineAPI: false
+        });
+        const { frameTree } = await debug.sendCommand('Page.getFrameTree');
+        const frameId = frameTree?.frame?.id;
+        if (!frameId) return;
+        const { executionContextId } = await debug.sendCommand('Page.createIsolatedWorld', {
+            frameId,
+            worldName: FULLSCREEN_WATCH_WORLD,
+            grantUniveralAccess: false
+        });
+        await debug.sendCommand('Runtime.evaluate', {
+            expression: PANEL_FULLSCREEN_WATCHER_SOURCE,
+            contextId: executionContextId,
+            includeCommandLineAPI: false
+        });
+    } catch {
+        // Nothing has loaded yet, so the document-start scripts will do it.
     }
 }
 
@@ -395,7 +489,9 @@ export function requestGuestFullscreenExit(guest) {
     try {
         guest.executeJavaScript(
             `(() => { const hook = window.${FULLSCREEN_EXIT_HOOK};
-                if (typeof hook === 'function' && hook()) return true;
+                // The hook leaves an emulated AND a real full screen. Without it
+                // there is no shim in this guest, so the real API is all there is.
+                if (typeof hook === 'function') return hook();
                 return document.exitFullscreen?.(), true; })()`
         ).catch(() => { /* the page or the guest went away */ });
         return true;

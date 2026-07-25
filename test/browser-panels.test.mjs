@@ -32,8 +32,11 @@ import {
 } from '../electron/browser-menu-policy.js';
 import {
     FULLSCREEN_BINDING_NAME,
+    FULLSCREEN_CHANGE_EVENT,
     FULLSCREEN_EXIT_HOOK,
+    FULLSCREEN_MARKER_ATTRIBUTE,
     PANEL_FULLSCREEN_SHIM_SOURCE,
+    PANEL_FULLSCREEN_WATCHER_SOURCE,
     parseFullscreenSignal
 } from '../electron/browser-fullscreen.js';
 import { isMaterialPopupDisposition, takePopupToken } from '../electron/browser-popup-policy.js';
@@ -917,10 +920,18 @@ test('the built bundle is behind the same rebound-Host guard as the API', async 
 // ---------------------------------------------------------------------------
 
 test('a full-screen signal from a page is parsed as hostile input', () => {
-    assert.deepEqual(parseFullscreenSignal('{"active":true}'), { active: true });
-    assert.deepEqual(parseFullscreenSignal('{"active":false}'), { active: false });
+    assert.deepEqual(parseFullscreenSignal('{"active":true}'), { active: true, gesture: false });
+    assert.deepEqual(parseFullscreenSignal('{"active":false}'), { active: false, gesture: false });
+    assert.deepEqual(parseFullscreenSignal('{"active":true,"gesture":true}'),
+        { active: true, gesture: true });
+    // Anything but a literal true is no gesture at all.
+    for (const claim of ['1', '"true"', 'null', '{}']) {
+        assert.deepEqual(parseFullscreenSignal(`{"active":true,"gesture":${claim}}`),
+            { active: true, gesture: false }, claim);
+    }
     // Extra keys are dropped rather than carried into Grid's state.
-    assert.deepEqual(parseFullscreenSignal('{"active":true,"owner":"evil"}'), { active: true });
+    assert.deepEqual(parseFullscreenSignal('{"active":true,"owner":"evil"}'),
+        { active: true, gesture: false });
     for (const hostile of [
         null, undefined, 42, {}, '', 'true', '{"active":"yes"}', '{"active":1}',
         '{}', '[]', '[{"active":true}]', 'not json', `{"active":true,"pad":"${'x'.repeat(600)}"}`
@@ -973,6 +984,7 @@ function runShimSandbox({ activation = true } = {}) {
         setAttribute(name, value) {
             if (name === 'style') { this.style.cssText = value; return; }
             this.attributes.set(name, String(value));
+            if (name === FULLSCREEN_MARKER_ATTRIBUTE) this.ownerSandbox?.__marked.push(this);
         }
         getAttribute(name) {
             if (name === 'style') return this.style.props.size ? this.style.cssText : null;
@@ -999,6 +1011,11 @@ function runShimSandbox({ activation = true } = {}) {
         }
         addEventListener(type, handler) { this.listeners.set(type, handler); }
         getElementsByTagName() { return this.iframes; }
+        dispatchEvent(event) {
+            this.events.push(event.type);
+            this.listeners.get(event.type)?.(event);
+            return true;
+        }
     }
 
     const document = new FakeDocument();
@@ -1031,15 +1048,28 @@ function runShimSandbox({ activation = true } = {}) {
     sandbox.window = sandbox;
     sandbox.top = sandbox;
     sandbox.parent = sandbox;
-    sandbox[FULLSCREEN_BINDING_NAME] = (payload) => signals.push(payload);
     sandbox.addEventListener = () => {};
+    // Both scripts share the DOM and nothing else, which is the arrangement CDP
+    // gives them: the shim in the page's own world, the watcher in an isolated
+    // one holding the only binding.
+    sandbox[FULLSCREEN_BINDING_NAME] = (payload) => signals.push(payload);
+    document.querySelector = (selector) => (
+        selector === `[${FULLSCREEN_MARKER_ATTRIBUTE}]`
+            ? sandbox.__marked.find((element) => element.getAttribute(FULLSCREEN_MARKER_ATTRIBUTE) !== null) || null
+            : null);
+    sandbox.__marked = [];
     vm.createContext(sandbox);
+    vm.runInContext(PANEL_FULLSCREEN_WATCHER_SOURCE, sandbox);
     vm.runInContext(PANEL_FULLSCREEN_SHIM_SOURCE, sandbox);
     return {
         sandbox,
         document,
         signals,
-        element: (tag = 'div') => new FakeElement(tag),
+        element: (tag = 'div') => {
+            const element = new FakeElement(tag);
+            element.ownerSandbox = sandbox;
+            return element;
+        },
         nativeExitCalls: () => nativeExitCalls
     };
 }
@@ -1082,6 +1112,29 @@ test('the panel full-screen shim fills the guest viewport instead of the display
     assert.equal(target.style.get('color'), 'red');
     assert.equal(target.style.get('width'), '320px');
     assert.deepEqual(signals.map((s) => JSON.parse(s).active), [true, false]);
+});
+
+test('only the isolated watcher reports full screen, and it reports the real gesture', async () => {
+    const { sandbox, document, signals, element } = runShimSandbox();
+    // The page's own world has no channel to Grid: the shim rings a bell in the
+    // DOM and the watcher — which holds the only binding — answers.
+    assert.match(PANEL_FULLSCREEN_SHIM_SOURCE, new RegExp(FULLSCREEN_CHANGE_EVENT));
+    assert.equal(PANEL_FULLSCREEN_SHIM_SOURCE.includes(FULLSCREEN_BINDING_NAME), false,
+        'the page-facing script never names the binding');
+    assert.ok(PANEL_FULLSCREEN_WATCHER_SOURCE.includes(FULLSCREEN_BINDING_NAME));
+
+    await sandbox.Element.prototype.requestFullscreen.call(element('div'));
+    assert.deepEqual(JSON.parse(signals.at(-1)), { active: true, gesture: true });
+
+    // A page can still write the marker and ring the bell itself — it owns the
+    // DOM. What it cannot fake is the gesture, read in the isolated world, so a
+    // forged claim arrives with gesture false and Grid refuses to act on it.
+    signals.length = 0;
+    const forged = element('div');
+    forged.setAttribute(FULLSCREEN_MARKER_ATTRIBUTE, '');
+    sandbox.navigator.userActivation.isActive = false;
+    document.dispatchEvent(new sandbox.Event(FULLSCREEN_CHANGE_EVENT));
+    assert.deepEqual(JSON.parse(signals.at(-1)), { active: true, gesture: false });
 });
 
 test('the shim answers every prefixed spelling of the Fullscreen API', () => {
@@ -1128,6 +1181,26 @@ test("Grid's way out of full screen cannot be shadowed by the page", async () =>
     assert.equal(sandbox[FULLSCREEN_EXIT_HOOK](), true);
     assert.equal(document.fullscreenElement, null);
     assert.equal(sandbox[FULLSCREEN_EXIT_HOOK](), false, 'idempotent when nothing is full screen');
+});
+
+test("Grid's exit path can leave a real full screen the converter failed to reclaim", async () => {
+    // The converter takes a real full screen back within milliseconds, but if it
+    // ever does not, an exit that only knew about the emulated stack would strand
+    // the page over the whole Grid window with no way out.
+    const { sandbox, document, element } = runShimSandbox();
+    const video = element('video');
+    document.realFullscreenElement = video;
+    assert.equal(document.fullscreenElement, video, 'the real one is reported');
+
+    assert.equal(sandbox[FULLSCREEN_EXIT_HOOK](), true);
+    assert.equal(document.realFullscreenElement, null);
+    assert.equal(document.fullscreenElement, null);
+
+    // The same is true through the page-facing API, which Grid falls back to for
+    // a guest with no shim at all.
+    document.realFullscreenElement = video;
+    await sandbox.Document.prototype.exitFullscreen.call(document);
+    assert.equal(document.realFullscreenElement, null);
 });
 
 test('a real full screen the shim cannot intercept is converted, not left alone', async () => {

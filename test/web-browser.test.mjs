@@ -895,9 +895,10 @@ function createPanelDocument() {
 }
 
 // A bridge that records everything and lets a test push main-process state.
-function createPanelBridge({ createFails = false } = {}) {
+function createPanelBridge({ createFails = false, deferCreate = false } = {}) {
     const calls = { created: [], mounted: [], commands: [], destroyed: [], forgotten: [] };
     const listeners = new Map();
+    const deferred = [];
     let counter = 0;
     const bridge = {
         browserPanel: {
@@ -905,7 +906,9 @@ function createPanelBridge({ createFails = false } = {}) {
                 calls.created.push(options);
                 if (createFails) throw new Error('Too many browser panels are open');
                 const surfaceId = `surface-${++counter}`;
-                return { surfaceId, url: options.url || '', persist: options.persist === true };
+                const surface = { surfaceId, url: options.url || '', persist: options.persist === true };
+                if (deferCreate) return new Promise((resolve) => deferred.push(() => resolve(surface)));
+                return surface;
             },
             async mount(surfaceId, hostId) { calls.mounted.push({ surfaceId, hostId }); return { mounted: true }; },
             async command(surfaceId, action, payload) {
@@ -925,6 +928,8 @@ function createPanelBridge({ createFails = false } = {}) {
         },
         calls,
         popOutFails: false,
+        /** Resolve every create() that is waiting, in order. */
+        flushCreates() { for (const resolve of deferred.splice(0)) resolve(); },
         /** Push a main-process state object at a surface. */
         push(surfaceId, state) { listeners.get(surfaceId)?.(state); },
         surfaces: () => [...listeners.keys()]
@@ -1213,5 +1218,58 @@ test('find on page reaches the main-process search that had no UI at all', async
     await newTab.fire('click');
     await settle();
     assert.equal(findRow.style.display, 'none');
+    await content._gridBrowserPanel.release();
+});
+
+test('a tab closed while its guest is still being created still hands it back', async (t) => {
+    const { grid } = createStorageGrid();
+    globalThis.grid = grid;
+    t.after(() => { delete globalThis.grid; });
+    // create() resolves only when the test says so, which is the window where a
+    // tab has no surface id yet — and a surface that never attached has no detach
+    // time to expire from, so nothing would ever sweep it.
+    const bridge = createPanelBridge({ deferCreate: true });
+    const content = buildBrowserGuestContent({ url: 'https://example.com/' }, createPanelDocument(), bridge);
+    await settle();
+    assert.equal(bridge.calls.created.length, 1);
+    assert.deepEqual(bridge.calls.destroyed, []);
+
+    const closing = content.findAll((node) => node.title === 'Close tab')[0].fire('click');
+    await settle();
+    bridge.flushCreates();
+    await closing;
+    await settle();
+    assert.deepEqual(bridge.calls.destroyed, ['surface-1'],
+        'the guest is released once its id arrives');
+
+    // The same for the panel being disposed mid-create.
+    const second = buildBrowserGuestContent({ url: 'https://example.org/' },
+        createPanelDocument(), bridge);
+    await settle();
+    const releasing = second._gridBrowserPanel.release();
+    bridge.flushCreates();
+    await releasing;
+    assert.ok(bridge.calls.destroyed.includes('surface-3'),
+        `released surfaces: ${bridge.calls.destroyed.join(',')}`);
+});
+
+test('the remembered active tab counts among the pages that can be restored', async (t) => {
+    const { grid } = createStorageGrid();
+    globalThis.grid = grid;
+    t.after(() => { delete globalThis.grid; });
+    const bridge = createPanelBridge();
+    // The first tab stays on its empty address bar, so it is not restorable...
+    const content = buildBrowserGuestContent({}, createPanelDocument(), bridge);
+    await settle();
+    const newTab = content.find((node) => node.getAttribute('aria-label') === 'New tab');
+    await newTab.fire('click');
+    await settle();
+    bridge.push('surface-2', { url: 'https://second.example/' });
+    await new Promise((resolve) => setTimeout(resolve, 450));
+
+    // ...so the active index must point at the second tab's position among the
+    // restorable ones, which is 0, not its position in the full list.
+    assert.deepEqual(readPanelSession(grid),
+        { tabs: ['https://second.example/'], activeIndex: 0 });
     await content._gridBrowserPanel.release();
 });
