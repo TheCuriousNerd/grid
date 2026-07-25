@@ -109,6 +109,14 @@ export class InputController {
         this.isRightMouseDown = false;
         this.mouseDelta = { x: 0, y: 0 };
 
+        // A held action can have more than one source at once: an iPad with a
+        // paired keyboard drives both. Tracking them separately and composing
+        // is what keeps a touch release from clearing a physically held key
+        // (and vice versa) — writing this.keys directly from either source
+        // makes the last writer win and strands the other until its next press.
+        this._heldByKeyboard = new Set();
+        this._heldByTouch = new Set();
+
         // Analog movement from a pointing device that has one — today the
         // touch joystick. x strafes right, y drives forward, and the vector's
         // length is the throttle, so this is a level rather than a delta and
@@ -234,7 +242,7 @@ export class InputController {
         this.unboundActions.delete(action);
         if (displaced) this._markUnboundIfLastKey(displaced);
 
-        if (displaced && displaced in this.keys) this.keys[displaced] = false;
+        this._releaseKeyboardAction(displaced);
         return displaced === action ? null : displaced;
     }
 
@@ -246,7 +254,7 @@ export class InputController {
         this.bindings.delete(code);
         this.customized = true;
         this._markUnboundIfLastKey(action);
-        if (action in this.keys) this.keys[action] = false;
+        this._releaseKeyboardAction(action);
     }
 
     // Drop every key for an action at once, leaving it deliberately unbound.
@@ -258,7 +266,7 @@ export class InputController {
         }
         this.customized = true;
         this.unboundActions.add(action);
-        if (action in this.keys) this.keys[action] = false;
+        this._releaseKeyboardAction(action);
     }
 
     // An action with no keys left is only "unbound" if the user emptied it;
@@ -286,9 +294,11 @@ export class InputController {
         // silently take the binding back from the action the user gave it to.
         if (displaced) this._markUnboundIfLastKey(displaced);
 
-        // Release any held state so keys don't stick through a rebind.
-        if (action in this.keys) this.keys[action] = false;
-        if (displaced && displaced in this.keys) this.keys[displaced] = false;
+        // Release any held state so keys don't stick through a rebind. Only
+        // the keyboard's claim is dropped; a touch holding the same action is
+        // not affected by which key it happens to also be bound to.
+        this._releaseKeyboardAction(action);
+        this._releaseKeyboardAction(displaced);
 
         return displaced === action ? null : displaced;
     }
@@ -297,6 +307,10 @@ export class InputController {
         this.bindings = new Map(this.defaultBindings);
         this.customized = false;
         this.unboundActions.clear();
+        // Clear the sources too, or the next compose resurrects a hold from a
+        // key that is no longer down.
+        this._heldByKeyboard.clear();
+        this._heldByTouch.clear();
         for (const key of Object.keys(this.keys)) {
             this.keys[key] = false;
         }
@@ -414,21 +428,34 @@ export class InputController {
     setMoveAxis(x = 0, y = 0) {
         const safeX = Number.isFinite(x) ? x : 0;
         const safeY = Number.isFinite(y) ? y : 0;
-        const length = Math.hypot(safeX, safeY);
         // Past full deflection the direction is still meaningful but the
         // throttle is not, so clamp to the unit disc instead of the unit square
         // — a diagonal push must not outrun a straight one.
-        const scale = length > 1 ? 1 / length : 1;
+        const length = Math.min(1, Math.hypot(safeX, safeY));
+
+        // A thumb resting on glass is never exactly centered. The deadzone has
+        // to zero the VECTOR, not just the booleans: core.scene treats any
+        // nonzero axis as analog and scales speed by its length, so clearing
+        // only the booleans still leaves the player creeping.
+        //
+        // Remapped rather than merely zeroed so speed is continuous — a hard
+        // cut would make the stick jump straight to 15% throttle the instant
+        // it engages.
+        const deadzone = 0.15;
+        const throttle = length <= deadzone ? 0 : (length - deadzone) / (1 - deadzone);
+        const scale = length > 0 ? throttle / length : 0;
         this.moveAxis.x = safeX * scale;
         this.moveAxis.y = safeY * scale;
 
-        // A thumb resting on glass is never exactly centered; below the
-        // deadzone the booleans stay clear so the player does not creep.
-        const deadzone = 0.15;
-        this.keys.right = this.moveAxis.x > deadzone;
-        this.keys.left = this.moveAxis.x < -deadzone;
-        this.keys.forward = this.moveAxis.y > deadzone;
-        this.keys.backward = this.moveAxis.y < -deadzone;
+        // Derived from the remapped vector so the booleans agree with it; a
+        // component threshold keeps a mostly-forward push from flickering
+        // left/right as the thumb wobbles. Routed through setActionState so a
+        // stick that is not pushing left does not release a held A key.
+        const component = 0.1;
+        this.setActionState('right', this.moveAxis.x > component);
+        this.setActionState('left', this.moveAxis.x < -component);
+        this.setActionState('forward', this.moveAxis.y > component);
+        this.setActionState('backward', this.moveAxis.y < -component);
     }
 
     getMoveAxis() {
@@ -437,10 +464,30 @@ export class InputController {
 
     // Hold or release a movement action from a source that is not a key.
     setActionState(action, pressed) {
-        if (action in this.keys) this.keys[action] = !!pressed;
+        if (!(action in this.keys)) return;
+        if (pressed) this._heldByTouch.add(action);
+        else this._heldByTouch.delete(action);
+        this._composeAction(action);
+    }
+
+    // An action is held while ANY source holds it.
+    _composeAction(action) {
+        if (!(action in this.keys)) return;
+        this.keys[action] = this._heldByKeyboard.has(action) ||
+            this._heldByTouch.has(action);
+    }
+
+    // Rebinding takes a key away mid-hold, so the keyboard's claim has to go
+    // with it. A touch holding the same action keeps its own claim.
+    _releaseKeyboardAction(action) {
+        if (!action || !(action in this.keys)) return;
+        this._heldByKeyboard.delete(action);
+        this._composeAction(action);
     }
 
     _releaseAllInputState() {
+        this._heldByKeyboard.clear();
+        this._heldByTouch.clear();
         for (const key of Object.keys(this.keys)) this.keys[key] = false;
         this.isRightMouseDown = false;
         this.mouseDelta.x = 0;
@@ -477,7 +524,8 @@ export class InputController {
             console.log(`InputController: Triggering action '${action}' for key '${event.code}'`);
             // Update state if it's a known movement key
             if (action in this.keys) {
-                this.keys[action] = true;
+                this._heldByKeyboard.add(action);
+                this._composeAction(action);
             }
 
             // Trigger listeners
@@ -500,9 +548,7 @@ export class InputController {
         const action = this.bindings.get(event.code);
         if (action) {
             // Update state if it's a known movement key
-            if (action in this.keys) {
-                this.keys[action] = false;
-            }
+            this._releaseKeyboardAction(action);
         }
     }
 

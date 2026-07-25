@@ -40,7 +40,10 @@ export default {
         // can be driven with a paired keyboard, and so a desktop can be tested
         // against the touch layer without a device.
         this.touchMode = grid.modules.get('core.storage')?.api?.get?.('touchControls', 'auto') || 'auto';
-        this.touch = new TouchControls(this.controller);
+        this.touch = new TouchControls(this.controller, {
+            // core.scene is not loaded yet, so this is a lookup, not a value.
+            resolveCanvas: () => grid.modules.get('core.scene')?.renderer?.domElement || null
+        });
         if (shouldEnableTouchControls(this.touchMode)) {
             this.touch.enable();
             console.log('[Input] Touch controls enabled');

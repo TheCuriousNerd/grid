@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
+import { isExpectedGridBrowserRequest } from '../server/addons.js';
 import { parseTrustedOrigins } from '../server/server.js';
 import {
     DEFAULT_SERVER_PORT,
@@ -98,6 +99,50 @@ test('explicit server params outrank both loopback and proxy inference', () => {
         resolveStorageApiBase(fakeLocation('https://mac.tailnet.ts.net/?serverPort=313')),
         'http://localhost:313/api/storage'
     );
+});
+
+test('the documented ws|wss switch selects the HTTP scheme', () => {
+    // AGENTS.md documents serverProtocol=ws|wss because NetworkManager owns
+    // the parameter. Reading it as http|https silently downgrades an explicitly
+    // secure endpoint, and the browser blocks the fetch as mixed content
+    // before the profile gate can finish.
+    assert.equal(
+        resolveStorageApiBase(fakeLocation('https://mac.ts.net/?serverHost=mac.ts.net&serverProtocol=wss')),
+        'https://mac.ts.net:312/api/storage'
+    );
+    assert.equal(
+        resolveStorageApiBase(fakeLocation('http://localhost:5173/?serverPort=313&serverProtocol=ws')),
+        'http://localhost:313/api/storage'
+    );
+    // The explicit https spelling keeps working for anything already using it.
+    assert.equal(
+        resolveStorageApiBase(fakeLocation('https://mac.ts.net/?serverPort=443&serverProtocol=https')),
+        'https://localhost:443/api/storage'
+    );
+});
+
+test('a proxy on a default port can still upgrade the renderer socket', () => {
+    // An HTTPS proxy listening on 443 forwards a bare Host with no ":443" to
+    // read. Assuming 80 there compares 443 against 80, so the app would load
+    // over the proxy and then never connect to collaboration.
+    const trusted = (origin) => origin === 'https://mac.tailnet.ts.net';
+    const upgrade = (origin, host) =>
+        isExpectedGridBrowserRequest({ headers: { origin, host } }, trusted);
+
+    assert.equal(upgrade('https://mac.tailnet.ts.net', 'mac.tailnet.ts.net'), true);
+    assert.equal(upgrade('https://mac.tailnet.ts.net', 'mac.tailnet.ts.net:443'), true);
+    // A mismatched port is still a mismatch.
+    assert.equal(upgrade('https://mac.tailnet.ts.net', 'mac.tailnet.ts.net:8443'), false);
+});
+
+test('loopback upgrades are unaffected by the default-port inference', () => {
+    const trusted = (origin) => origin.startsWith('http://localhost');
+    const upgrade = (origin, host) =>
+        isExpectedGridBrowserRequest({ headers: { origin, host } }, trusted);
+
+    assert.equal(upgrade('http://localhost:312', 'localhost:312'), true);
+    assert.equal(upgrade('http://localhost:312', 'localhost:313'), false);
+    assert.equal(upgrade('http://localhost', 'localhost'), true);
 });
 
 test('non-HTTP pages fall back to the loopback server', () => {

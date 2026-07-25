@@ -50,7 +50,13 @@ export function resolveStorageApiBase(location = globalThis.location) {
     // An explicit override names a server directly and outranks everything,
     // including a proxy: that is what the multi-instance recipe depends on.
     if (host || portParam) {
-        const protocol = params.get('serverProtocol') === 'https' ? 'https:' : 'http:';
+        // serverProtocol is documented as ws|wss because NetworkManager owns
+        // the parameter, so the same switch has to pick the HTTP scheme here.
+        // Reading it as http|https instead silently downgrades an explicitly
+        // secure endpoint, and the browser then blocks the fetch as mixed
+        // content before the profile gate can finish.
+        const requested = params.get('serverProtocol');
+        const protocol = requested === 'wss' || requested === 'https' ? 'https:' : 'http:';
         const port = portParam || DEFAULT_SERVER_PORT;
         return `${protocol}//${host || 'localhost'}:${port}/api/storage`;
     }
