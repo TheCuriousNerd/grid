@@ -1583,7 +1583,10 @@ export class WorldInteractions {
         if (!ui?.api?.showContextMenu) return;
 
         // Right-clicking one of several selected objects targets them all.
-        if (this.selection.has(entity.id) && this.selection.size > 1) {
+        // The minimap is exempt: it draws one dot per object and shows no
+        // selection state, so a marker can only be asking about that object,
+        // and bulk actions like Delete would arrive unannounced.
+        if (source !== 'minimap' && this.selection.has(entity.id) && this.selection.size > 1) {
             this._showSelectionMenu(entity, screenX, screenY);
             return;
         }
