@@ -92,6 +92,13 @@ export class InputController {
         // from modules then defer to it instead of re-adding default keys.
         this.customized = false;
 
+        // Actions the user deliberately left with no keys. Without this,
+        // "no binding for this action" is indistinguishable from "module
+        // hasn't registered its default yet", so the next bind() call — every
+        // module re-registers on boot and on hot reload — would hand the
+        // default key straight back and the clear would look like a reset.
+        this.unboundActions = new Set();
+
         // Listeners: action -> Set of callbacks
         this.listeners = new Map();
         // Observers for keydowns deliberately withheld from world actions.
@@ -154,6 +161,7 @@ export class InputController {
             bindings: new Map(this.bindings),
             defaultBindings: new Map(this.defaultBindings),
             customized: this.customized,
+            unboundActions: new Set(this.unboundActions),
             listeners: new Map([...this.listeners].map(([action, set]) => [action, new Set(set)])),
             suppressedKeyDownListeners: new Set(this.suppressedKeyDownListeners),
             rightClickListeners: this.rightClickListeners ? new Set(this.rightClickListeners) : null,
@@ -165,6 +173,7 @@ export class InputController {
         if (state.bindings) this.bindings = new Map(state.bindings);
         if (state.defaultBindings) this.defaultBindings = new Map(state.defaultBindings);
         if (typeof state.customized === 'boolean') this.customized = state.customized;
+        if (state.unboundActions) this.unboundActions = new Set(state.unboundActions);
         if (state.listeners) this.listeners = new Map([...state.listeners].map(([action, set]) => [action, new Set(set)]));
         if (state.suppressedKeyDownListeners) {
             this.suppressedKeyDownListeners = new Set(state.suppressedKeyDownListeners);
@@ -176,8 +185,10 @@ export class InputController {
         this.defaultBindings.set(code, action);
 
         // A saved custom layout wins over default registrations for actions
-        // it already covers (modules re-register their defaults every boot).
+        // it already covers, or that the user deliberately cleared (modules
+        // re-register their defaults every boot).
         if (this.customized) {
+            if (this.unboundActions.has(action)) return;
             for (const bound of this.bindings.values()) {
                 if (bound === action) return;
             }
@@ -197,9 +208,11 @@ export class InputController {
         this.bindings.delete(code);
     }
 
-    // Replace the layout with a user-saved map of code -> action.
-    applySavedBindings(map) {
+    // Replace the layout with a user-saved map of code -> action, plus the
+    // actions that layout deliberately leaves with no keys at all.
+    applySavedBindings(map, unboundActions = []) {
         this.bindings = new Map(Object.entries(map));
+        this.unboundActions = new Set(unboundActions);
         this.customized = true;
     }
 
@@ -211,6 +224,8 @@ export class InputController {
         const displaced = this.bindings.get(code) || null;
         this.bindings.set(code, action);
         this.customized = true;
+        this.unboundActions.delete(action);
+        if (displaced) this._markUnboundIfLastKey(displaced);
 
         if (displaced && displaced in this.keys) this.keys[displaced] = false;
         return displaced === action ? null : displaced;
@@ -223,7 +238,29 @@ export class InputController {
 
         this.bindings.delete(code);
         this.customized = true;
+        this._markUnboundIfLastKey(action);
         if (action in this.keys) this.keys[action] = false;
+    }
+
+    // Drop every key for an action at once, leaving it deliberately unbound.
+    clearAction(action) {
+        if (!action) return;
+
+        for (const [code, bound] of [...this.bindings]) {
+            if (bound === action) this.bindings.delete(code);
+        }
+        this.customized = true;
+        this.unboundActions.add(action);
+        if (action in this.keys) this.keys[action] = false;
+    }
+
+    // An action with no keys left is only "unbound" if the user emptied it;
+    // this runs from the paths where they did.
+    _markUnboundIfLastKey(action) {
+        for (const bound of this.bindings.values()) {
+            if (bound === action) return;
+        }
+        this.unboundActions.add(action);
     }
 
     // Move a binding to a different key. Returns the action that was
@@ -236,6 +273,11 @@ export class InputController {
         this.bindings.delete(oldCode);
         this.bindings.set(newCode, action);
         this.customized = true;
+        this.unboundActions.delete(action);
+        // Stealing another action's last key leaves it unbound on purpose;
+        // otherwise its module would re-claim that key on the next boot and
+        // silently take the binding back from the action the user gave it to.
+        if (displaced) this._markUnboundIfLastKey(displaced);
 
         // Release any held state so keys don't stick through a rebind.
         if (action in this.keys) this.keys[action] = false;
@@ -247,6 +289,7 @@ export class InputController {
     resetToDefaults() {
         this.bindings = new Map(this.defaultBindings);
         this.customized = false;
+        this.unboundActions.clear();
         for (const key of Object.keys(this.keys)) {
             this.keys[key] = false;
         }
@@ -255,6 +298,27 @@ export class InputController {
     getBindings() {
         // Return as array of { key, action } objects
         return Array.from(this.bindings.entries()).map(([key, action]) => ({ key, action }));
+    }
+
+    // Every action the editor should list, including ones the user emptied —
+    // a cleared action still needs a row to be rebindable from.
+    getActions() {
+        const actions = [];
+        const seen = new Set();
+        const add = (action) => {
+            if (!action || seen.has(action)) return;
+            seen.add(action);
+            actions.push(action);
+        };
+        // Registration order first so the list stays stable as keys move.
+        for (const action of this.defaultBindings.values()) add(action);
+        for (const action of this.bindings.values()) add(action);
+        for (const action of this.unboundActions) add(action);
+        return actions;
+    }
+
+    isActionUnbound(action) {
+        return this.unboundActions.has(action);
     }
 
     on(action, callback) {

@@ -6,6 +6,11 @@ import {
     normalizeSelectionColor
 } from './SelectionAppearance.js';
 
+// Opening this menu is the only entry point to the keybind editor, so its
+// action is the one binding that may not be cleared away — with no key left
+// for it there is no way back in to undo the clear.
+const MENU_TOGGLE_ACTION = 'toggleMainMenu';
+
 export class MainMenu {
     // Live module lookups (never cached): hot-swapped modules are always current.
     get ui() { return this.grid.modules.get('core.ui'); }
@@ -34,9 +39,9 @@ export class MainMenu {
         if (input && input.api) {
             // Unbind existing ESC if any (Console uses it? No, Console uses ` now)
             // But we should check collisions.
-            input.api.bind('Escape', 'toggleMainMenu');
+            input.api.bind('Escape', MENU_TOGGLE_ACTION);
             this._toggleHandler = () => this.toggle();
-            input.api.on('toggleMainMenu', this._toggleHandler);
+            input.api.on(MENU_TOGGLE_ACTION, this._toggleHandler);
         }
     }
 
@@ -44,7 +49,7 @@ export class MainMenu {
         this._cancelKeyCapture();
         const input = this.grid.modules.get('core.input');
         if (input?.api && this._toggleHandler) {
-            input.api.off('toggleMainMenu', this._toggleHandler);
+            input.api.off(MENU_TOGGLE_ACTION, this._toggleHandler);
             this._toggleHandler = null;
         }
         this.container?.remove();
@@ -540,7 +545,8 @@ export class MainMenu {
 
         const desc = document.createElement('p');
         desc.className = 'mm-desc';
-        desc.textContent = 'Click a slot, then press the new key. Esc cancels, Backspace clears.';
+        desc.textContent = 'Click a slot, then press the new key. Esc cancels, Backspace clears. '
+            + 'Use ✕ to clear a key and leave the action unbound.';
         this.contentArea.appendChild(desc);
 
         if (input.api.resetBindings) {
@@ -561,6 +567,10 @@ export class MainMenu {
         // One row per action, with two key slots (primary + alternate) so
         // multiple keys for the same action don't render as duplicate lines.
         const byAction = new Map();
+        // Actions the user emptied have no bindings left to derive a row from,
+        // so start from the registry — otherwise clearing an action's last key
+        // deletes its row and nothing but Reset to Defaults can bring it back.
+        (input.api.getActions?.() || []).forEach((action) => byAction.set(action, []));
         bindings.forEach(({ key, action }) => {
             if (!byAction.has(action)) byAction.set(action, []);
             byAction.get(action).push(key);
@@ -576,16 +586,18 @@ export class MainMenu {
                 const slotCount = Math.max(2, keys.length);
                 for (let i = 0; i < slotCount; i++) {
                     const code = keys[i] || null;
-                    const slot = document.createElement('span');
-                    slot.className = 'mm-keybind-key' + (code ? '' : ' mm-keybind-empty');
-                    slot.textContent = code ? this._formatKeyName(code) : '+';
-                    slot.onclick = () => this._beginKeyCapture(row, slot, code, action);
-                    row.appendChild(slot);
+                    row.appendChild(this._buildKeybindSlot(row, code, action, keys.length));
                 }
 
                 const actionEl = document.createElement('span');
                 actionEl.className = 'mm-keybind-action';
                 actionEl.textContent = action;
+                if (keys.length === 0) {
+                    const note = document.createElement('span');
+                    note.className = 'mm-keybind-note';
+                    note.textContent = 'unbound';
+                    actionEl.appendChild(note);
+                }
                 row.appendChild(actionEl);
 
                 list.appendChild(row);
@@ -593,6 +605,55 @@ export class MainMenu {
         }
 
         this.contentArea.appendChild(list);
+    }
+
+    // One key slot: click it to (re)bind, or press its ✕ to clear that key on
+    // the spot. The ✕ is the only clear that does not require guessing that
+    // Backspace does something while a capture is listening.
+    _buildKeybindSlot(row, code, action, boundKeyCount) {
+        const slot = document.createElement('span');
+        slot.className = 'mm-keybind-key' + (code ? '' : ' mm-keybind-empty');
+        slot.onclick = () => this._beginKeyCapture(row, slot, code, action);
+
+        const label = document.createElement('span');
+        label.className = 'mm-keybind-label';
+        label.textContent = code ? this._formatKeyName(code) : '+';
+        slot.appendChild(label);
+
+        if (!code) return slot;
+
+        const clear = document.createElement('button');
+        clear.type = 'button';
+        clear.className = 'mm-keybind-clear';
+        clear.textContent = '✕';
+        clear.title = `Clear ${this._formatKeyName(code)} from "${action}"`;
+        clear.setAttribute('aria-label', clear.title);
+        clear.onclick = (event) => {
+            event.stopPropagation();
+            this._clearKeybind(code, action, boundKeyCount);
+        };
+        slot.appendChild(clear);
+        return slot;
+    }
+
+    _clearKeybind(code, action, boundKeyCount) {
+        this._cancelKeyCapture();
+
+        const input = this.grid.modules.get('core.input');
+        if (!input?.api?.removeBinding) return;
+        const ui = this.grid.modules.get('core.ui');
+
+        const isLastKey = boundKeyCount <= 1;
+        if (isLastKey && action === MENU_TOGGLE_ACTION) {
+            ui?.api?.showNotification?.(
+                `"${action}" needs at least one key — it is how you reopen this menu`, 3500);
+            this.switchTab('keybinds');
+            return;
+        }
+
+        input.api.removeBinding(code);
+        if (isLastKey) ui?.api?.showNotification?.(`"${action}" is now unbound`, 2500);
+        this.switchTab('keybinds'); // re-render with the new layout
     }
 
     // Wait for the next keypress and apply it to the clicked slot:
@@ -604,8 +665,9 @@ export class MainMenu {
         const ui = this.grid.modules.get('core.ui');
         if (!input?.api?.rebindKey) return;
 
-        const restoreLabel = slotEl.textContent;
-        slotEl.textContent = 'Press a key…';
+        const labelEl = slotEl.querySelector('.mm-keybind-label') || slotEl;
+        const restoreLabel = labelEl.textContent;
+        labelEl.textContent = 'Press a key…';
         row.classList.add('mm-keybind-listening');
 
         this._keyCaptureHandler = (e) => {
@@ -614,13 +676,29 @@ export class MainMenu {
             this._cancelKeyCapture();
 
             if (e.code === 'Escape') {
-                slotEl.textContent = restoreLabel;
+                labelEl.textContent = restoreLabel;
                 row.classList.remove('mm-keybind-listening');
                 return;
             }
 
             if (e.code === 'Backspace') {
-                if (oldCode) input.api.removeBinding(oldCode);
+                if (oldCode) {
+                    const remaining = input.api.getBindings()
+                        .filter(({ action: bound }) => bound === action).length;
+                    this._clearKeybind(oldCode, action, remaining);
+                } else {
+                    labelEl.textContent = restoreLabel;
+                    row.classList.remove('mm-keybind-listening');
+                }
+                return;
+            }
+
+            // Taking this menu's last key strands it the same way clearing
+            // would, so it is refused for the same reason.
+            if (this._wouldStrandMenuToggle(input, e.code, action)) {
+                ui?.api?.showNotification?.(
+                    `${this._formatKeyName(e.code)} is the last key for "${MENU_TOGGLE_ACTION}" — give that action another key first`,
+                    3500);
                 this.switchTab('keybinds');
                 return;
             }
@@ -636,6 +714,17 @@ export class MainMenu {
 
         // Capture phase so the pressed key doesn't also trigger its action.
         window.addEventListener('keydown', this._keyCaptureHandler, true);
+    }
+
+    // True when binding `code` to `action` would leave the menu toggle with
+    // no keys, which would make the keybind editor unreachable.
+    _wouldStrandMenuToggle(input, code, action) {
+        if (action === MENU_TOGGLE_ACTION) return false;
+
+        const bindings = input.api.getBindings();
+        const owner = bindings.find(({ key }) => key === code)?.action;
+        if (owner !== MENU_TOGGLE_ACTION) return false;
+        return bindings.filter(({ action: bound }) => bound === MENU_TOGGLE_ACTION).length <= 1;
     }
 
     _cancelKeyCapture() {
@@ -905,6 +994,10 @@ export class MainMenu {
                 gap: 16px;
             }
             .mm-keybind-key {
+                display: inline-flex;
+                align-items: center;
+                justify-content: center;
+                gap: 6px;
                 background: rgba(255,255,255,0.1);
                 border: 1px solid rgba(255,255,255,0.2);
                 padding: 6px 12px;
@@ -915,9 +1008,33 @@ export class MainMenu {
                 min-width: 60px;
                 text-align: center;
             }
+            .mm-keybind-clear {
+                border: none;
+                background: none;
+                padding: 0;
+                margin: 0;
+                color: inherit;
+                font: inherit;
+                font-size: 11px;
+                line-height: 1;
+                opacity: 0.35;
+                cursor: pointer;
+            }
+            .mm-keybind-clear:hover,
+            .mm-keybind-clear:focus-visible {
+                opacity: 1;
+                color: #ff6b6b;
+            }
             .mm-keybind-action {
                 color: rgba(255,255,255,0.7);
                 font-size: 14px;
+            }
+            .mm-keybind-note {
+                margin-left: 8px;
+                font-size: 11px;
+                text-transform: uppercase;
+                letter-spacing: 1px;
+                opacity: 0.4;
             }
             .mm-keybind-key {
                 cursor: pointer;
@@ -933,6 +1050,9 @@ export class MainMenu {
                 border-color: #6366f1;
                 color: #a5b4fc;
                 background: rgba(99, 102, 241, 0.15);
+            }
+            .mm-keybind-listening .mm-keybind-clear {
+                display: none;
             }
             .mm-toggle-row {
                 display: flex;
