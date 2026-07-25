@@ -10,7 +10,9 @@ import {
 } from '../src/modules/core/components/builtins/ParentAttachmentComponent.js';
 import {
     Entity,
+    claimParentAttachmentPose,
     clearEntityPersistenceTransform,
+    releaseParentAttachmentPose,
     setEntityPersistenceTransform
 } from '../src/modules/core/entities/Entity.js';
 
@@ -311,6 +313,10 @@ test('base entity updates never overwrite an active attachment after module reor
     entity.mesh = new THREE.Object3D();
     entity.mesh.position.set(6, 0, 0);
 
+    // A running attachment claims the pose by writing the mesh. Ownership is
+    // demonstrated, not asserted by the authored record — an authored
+    // component whose runtime is not running owns nothing.
+    claimParentAttachmentPose(entity);
     entity.onUpdate(1 / 60);
     assert.ok(entity.mesh.position.equals(new THREE.Vector3(6, 0, 0)),
         'the attachment pose survives even when the entity module updates later');
@@ -320,6 +326,41 @@ test('base entity updates never overwrite an active attachment after module reor
     entity.onUpdate(1 / 60);
     assert.ok(entity.mesh.position.equals(new THREE.Vector3(9, 8, 7)),
         'an editor preview can temporarily materialize a world pose');
+});
+
+test('an attachment whose runtime is not running gives the pose back instead of freezing the object', () => {
+    const entity = new Entity('attached', 'core:cube', {
+        position: { x: 20, y: 3, z: 4 },
+        animate: true,
+        components: [{
+            id: 'attachment-attached',
+            type: 'parent-attachment',
+            enabled: true,
+            properties: { parentObjectId: 'parent', localX: 1 }
+        }]
+    }, { modules: { get: () => null } });
+    entity.mesh = new THREE.Object3D();
+    entity.mesh.position.set(6, 0, 0);
+
+    // Never started, or started and then stopped by the scheduler: either way
+    // no runtime is writing this mesh, so leaving it alone strands the object
+    // wherever it happened to be, with its Spinner ticking and nothing moving.
+    entity.onUpdate(1 / 60);
+    assert.ok(entity.mesh.position.equals(new THREE.Vector3(20, 3, 4)),
+        'the base entity reclaims the pose when nothing else owns it');
+    assert.ok(entity.mesh.quaternion.angleTo(new THREE.Quaternion()) > 0,
+        'and the Spinner reaches the mesh again');
+
+    claimParentAttachmentPose(entity);
+    entity.mesh.position.set(6, 0, 0);
+    entity.onUpdate(1 / 60);
+    assert.ok(entity.mesh.position.equals(new THREE.Vector3(6, 0, 0)),
+        'a runtime that resumes takes the pose straight back');
+
+    releaseParentAttachmentPose(entity);
+    entity.onUpdate(1 / 60);
+    assert.ok(entity.mesh.position.equals(new THREE.Vector3(20, 3, 4)),
+        'and a destroyed runtime hands it back without waiting out the claim');
 });
 
 test('nested attachments render exact shear instead of a wobbling decomposition', () => {
@@ -575,4 +616,34 @@ test('a gizmo gesture pauses bobbing on a parented object', () => {
     frame(1 / 1.5);
     assert.equal(child.mesh.position.y, 0,
         'the gizmo write-back cannot absorb a bob offset');
+});
+
+test('one faulting object cannot stop every object after it', async () => {
+    const { default: entitiesModule } = await import('../src/modules/core/entities/index.js');
+    const module = Object.create(entitiesModule);
+    module.entities = new Map();
+
+    const updated = [];
+    const make = (id, onUpdate) => ({ id, type: 'core:cube', onUpdate });
+    module.entities.set('before', make('before', () => updated.push('before')));
+    module.entities.set('bad', make('bad', () => { throw new Error('boom'); }));
+    module.entities.set('after', make('after', () => updated.push('after')));
+
+    const errors = [];
+    const realError = console.error;
+    console.error = (...args) => errors.push(args);
+    try {
+        // Without containment the throw escapes the whole module update, so
+        // 'after' silently loses its frame — and five such frames make
+        // ModuleManager disable core.entities, stopping every spinner in the
+        // world while the module's API keeps answering normally.
+        module.onUpdate(1 / 60);
+        module.onUpdate(1 / 60);
+    } finally {
+        console.error = realError;
+    }
+
+    assert.deepEqual(updated, ['before', 'after', 'before', 'after'],
+        'objects on both sides of the faulting one keep updating');
+    assert.equal(errors.length, 1, 'and the offender is reported once, not every frame');
 });
