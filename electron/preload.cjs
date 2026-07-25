@@ -134,7 +134,12 @@ ipcRenderer.on('grid:browser-surface-state', (_event, payload = {}) => {
 // shadow root, and a focusin listener that bounces focus back in. `focusin`
 // bubbles and is composed, so a listener on the ROOT sees the real sentinel as
 // its target; anything outside the closed root would only ever see the host.
-const guestFocusContained = new WeakSet(); // ShadowRoot
+// Root -> the guest currently inside it. A Map rather than a flag, because
+// mount() legitimately replaces the guest in an existing root (toggling "stay
+// signed in" destroys the surface and creates a new one on the same host), and a
+// listener that closed over the guest present when it was first registered would
+// keep bouncing focus into a detached element.
+const containedGuests = new WeakMap(); // ShadowRoot -> current <webview>
 
 function makeFocusSentinel() {
     const sentinel = document.createElement('span');
@@ -149,22 +154,25 @@ function makeFocusSentinel() {
 }
 
 function containGuestFocus(root, host, view) {
-    // mount() legitimately runs twice on one host — toggling "stay signed in"
-    // replaces the surface — so this must not stack listeners.
-    if (guestFocusContained.has(root)) return;
-    guestFocusContained.add(root);
+    // Always retarget, even when the listener is already installed, so a replaced
+    // guest becomes the bounce target.
+    const alreadyContained = containedGuests.has(root);
+    containedGuests.set(root, view);
+    if (alreadyContained) return;
     // The sentinels are absolutely positioned, and the host is authored by the
     // module without a `position`, so without this they would escape its box.
     if (!host.style.position) host.style.position = 'relative';
     root.addEventListener('focusin', (event) => {
         if (event.target?.dataset?.gridGuestSentinel !== 'true') return;
+        // Read the CURRENT guest rather than the one captured at registration.
+        const current = containedGuests.get(root);
         try {
             // Put focus back where it was: inside the guest.
-            view.focus();
-            // If that was a no-op, park focus on the document instead. Same
-            // outcome as Escape, and still far better than silently landing in
-            // a sibling panel's page.
-            if (document.activeElement === host) return;
+            current?.focus?.();
+            // If that was a no-op — or the guest is gone — park focus on the
+            // document instead. Same outcome as Escape, and still far better than
+            // silently landing in a sibling panel's page.
+            if (current && document.activeElement === host) return;
             event.target.blur?.();
             document.body?.focus?.();
         } catch { /* the panel may be mid-teardown */ }

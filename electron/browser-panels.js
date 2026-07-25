@@ -105,22 +105,58 @@ const fullscreenGuests = new Map(); // owner BrowserWindow -> Set<record>
 // works, which is what the window chrome's maximize control uses.
 function containWindowFullscreen(owner) {
     if (!owner || owner.isDestroyed?.() || containedWindows.has(owner)) return;
-    // If Grid is ALREADY fullscreen, leave the flag alone: clearing it mid-state
-    // is the unstable case, and "fill the Grid window" already means "fill the
-    // display" here, so the escalation is not a downgrade.
     try {
-        if (owner.isFullScreen()) return;
+        // If Grid is ALREADY OS-fullscreen, the flag cannot be cleared now:
+        // changing it mid-state is the unstable case above. "Fill the Grid
+        // window" also already means "fill the display" while it is, so nothing
+        // is lost yet — but the moment the user leaves OS fullscreen the window
+        // would be left uncontained, and the next requestFullscreen() would
+        // escalate. So arm a one-shot for that transition instead of returning.
+        if (owner.isFullScreen()) {
+            armFullscreenContainmentOnLeave(owner);
+            return;
+        }
         owner.setFullScreenable(false);
         containedWindows.add(owner);
     } catch { /* window mid-teardown */ }
 }
 
+// Grid windows waiting to leave OS fullscreen before they can be contained. The
+// listener is registered once per window and removed when it fires or when the
+// window's surfaces are all gone.
+const pendingContainment = new Map(); // owner BrowserWindow -> listener
+
+function armFullscreenContainmentOnLeave(owner) {
+    if (pendingContainment.has(owner)) return;
+    const onLeave = () => {
+        disarmFullscreenContainment(owner);
+        // Only if the window still has a panel to contain — the user may have
+        // closed it while Grid was fullscreen.
+        if (registry && registry.countForOwner(owner) > 0) containWindowFullscreen(owner);
+    };
+    pendingContainment.set(owner, onLeave);
+    owner.on('leave-full-screen', onLeave);
+}
+
+function disarmFullscreenContainment(owner) {
+    const onLeave = pendingContainment.get(owner);
+    if (!onLeave) return;
+    pendingContainment.delete(owner);
+    if (!owner.isDestroyed?.()) {
+        try { owner.removeListener('leave-full-screen', onLeave); } catch { /* gone */ }
+    }
+}
+
 function releaseWindowFullscreenContainment(owner) {
-    if (!owner || !containedWindows.has(owner)) return;
+    if (!owner) return;
     // Never restore while a guest is still fullscreen — that is exactly the
     // mid-cycle change that strands the page.
     if (fullscreenGuests.get(owner)?.size) return;
     if (registry && registry.countForOwner(owner) > 0) return;
+    // A window with no panels left has nothing to contain, so stop waiting for a
+    // fullscreen exit it no longer needs.
+    disarmFullscreenContainment(owner);
+    if (!containedWindows.has(owner)) return;
     containedWindows.delete(owner);
     if (owner.isDestroyed?.()) return;
     try { owner.setFullScreenable(true); } catch { /* mid-teardown */ }
@@ -709,7 +745,9 @@ export function releaseBrowserPanelsForWindow(win) {
         if (record.guest && !record.guest.isDestroyed()) record.guest.close();
     }
     // The window is going away; drop its bookkeeping rather than leaving it as
-    // a Map/Set key. No flag to restore — the window is closing.
+    // a Map/Set key. No flag to restore — the window is closing — but the
+    // fullscreen listener must come off before the window is destroyed.
+    disarmFullscreenContainment(win);
     fullscreenGuests.delete(win);
     containedWindows.delete(win);
 }
