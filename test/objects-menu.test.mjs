@@ -161,6 +161,43 @@ test('object delete warnings cancel or allow deletion according to single and gr
     assert.match(prompts.at(-1), /delete this object/i);
 });
 
+test('pending object deletion is cancelled after UI teardown', async (t) => {
+    const previousConfirm = globalThis.confirm;
+    t.after(() => {
+        if (previousConfirm === undefined) delete globalThis.confirm;
+        else globalThis.confirm = previousConfirm;
+    });
+
+    const harness = createHarness(t);
+    let resolveSettings;
+    harness.modulesById.get('core.storage').api.getUserSettings = () =>
+        new Promise((resolve) => { resolveSettings = resolve; });
+
+    const interactions = new WorldInteractions(harness.grid);
+    interactions._canLocally = () => true;
+    let prompts = 0;
+    let deletions = 0;
+    globalThis.confirm = () => {
+        prompts++;
+        return true;
+    };
+    interactions._deleteEntities = () => {
+        deletions++;
+        return true;
+    };
+
+    const deletion = interactions._confirmAndDeleteEntities([
+        { id: 'first', data: {} }
+    ]);
+    interactions.destroy();
+    resolveSettings({ confirmSingleObjectDelete: true });
+
+    assert.equal(await deletion, false);
+    assert.equal(prompts, 0);
+    assert.equal(deletions, 0);
+    assert.equal(interactions._deleteConfirmationPending, false);
+});
+
 test('selection appearance ignores a settings load that finishes after UI teardown', async (t) => {
     const harness = createHarness(t);
     let resolveSettings;

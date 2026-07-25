@@ -1212,6 +1212,8 @@ export class WorldInteractions {
                 console.warn('[UI] Could not load object deletion preferences:', error);
             }
 
+            if (this._destroyed) return false;
+
             if (shouldConfirmObjectDelete(settings, allowed.length)) {
                 const description = allowed.length === 1
                     ? 'this object'
