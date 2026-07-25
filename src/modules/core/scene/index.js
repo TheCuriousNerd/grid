@@ -3294,8 +3294,12 @@ export default {
         // World presses can grow into an entity carry or an empty-space
         // marquee. Cancel the browser's native drag-selection gesture at
         // its source so crossing a managed window does not highlight that
-        // window's text. This listener only runs for the WebGL canvas, so
-        // text and form controls inside windows keep their normal selection.
+        // window's text. preventDefault also suppresses Chromium's normal
+        // focus transfer, so release the active window control explicitly
+        // before canceling the event; world keybindings must resume as soon
+        // as the user returns to the canvas. This listener only runs for the
+        // WebGL canvas, so controls keep normal focus and selection otherwise.
+        document.activeElement?.blur?.();
         event.preventDefault();
 
         // Free look: aim through the center crosshair, not the frozen cursor.

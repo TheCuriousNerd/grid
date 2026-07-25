@@ -76,14 +76,25 @@ test('selection appearance colors normalize for storage, Three, and marquee CSS'
 
 test('world left presses prevent native text selection before starting a marquee', (t) => {
     const previousWindow = globalThis.window;
+    const previousDocument = globalThis.document;
     globalThis.window = { innerWidth: 100, innerHeight: 100 };
     t.after(() => {
         if (previousWindow === undefined) delete globalThis.window;
         else globalThis.window = previousWindow;
+        if (previousDocument === undefined) delete globalThis.document;
+        else globalThis.document = previousDocument;
     });
 
     const canvas = {};
     const emitted = [];
+    const focusEvents = [];
+    globalThis.document = {
+        activeElement: {
+            blur() {
+                focusEvents.push('blur');
+            }
+        }
+    };
     const sceneModule = Object.create(CoreScene);
     sceneModule.renderer = { domElement: canvas };
     sceneModule.scene = new THREE.Scene();
@@ -109,11 +120,14 @@ test('world left presses prevent native text selection before starting a marquee
         clientY: 40,
         shiftKey: false,
         preventDefault() {
+            focusEvents.push('preventDefault');
             prevented += 1;
         }
     });
 
     assert.equal(prevented, 1);
+    assert.deepEqual(focusEvents, ['blur', 'preventDefault'],
+        'focus leaves the active window control before the browser default is canceled');
     assert.equal(emitted[0]?.[0], 'world:mousedown');
 
     sceneModule.onCanvasMouseDown({
@@ -124,6 +138,8 @@ test('world left presses prevent native text selection before starting a marquee
         }
     });
     assert.equal(prevented, 1, 'presses outside the world canvas keep browser defaults');
+    assert.deepEqual(focusEvents, ['blur', 'preventDefault'],
+        'presses outside the world canvas do not blur the active control');
 });
 
 test('object deletion confirmation defaults protect groups but not single objects', () => {
