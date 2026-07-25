@@ -4322,6 +4322,95 @@ test('large transfer pulls one bounded chunk at a time and resumes a durable par
     assert.equal(provider.activeUploads.size, 0);
 });
 
+test('a chunk-zero partial session race adopts the durable winner and completes', async (t) => {
+    const bytes = new Uint8Array(Buffer.from('session-race-content'));
+    const hash = createHash('sha256').update(bytes).digest('hex');
+    const fileId = 'session-race-file';
+    const providerKey = 'session-race-provider';
+    const requesterKey = 'session-race-requester';
+    const durableSession = '77777777-7777-4777-8777-777777777777';
+    const hub = new NetworkHub();
+    const requesterStorage = makeStorage();
+    const savePartialChunk =
+        requesterStorage.api.savePartialChunk.bind(requesterStorage.api);
+    let saveAttempts = 0;
+    requesterStorage.api.savePartialChunk = async (savedHash, seq, chunk, meta) => {
+        saveAttempts++;
+        if (saveAttempts === 1) {
+            requesterStorage.partials.set(savedHash, {
+                total: meta.total,
+                size: meta.size,
+                chunkSize: meta.chunkSize,
+                session: durableSession,
+                chunks: new Map()
+            });
+            return {
+                success: false,
+                error: 'Partial belongs to a different session',
+                status: 409
+            };
+        }
+        assert.equal(meta.session, durableSession);
+        return await savePartialChunk(savedHash, seq, chunk, meta);
+    };
+
+    const providerEntity = {
+        id: 'session-race-provider-file',
+        type: 'core:file',
+        data: {
+            id: 'session-race-provider-file',
+            name: 'race.bin',
+            size: bytes.byteLength,
+            hash,
+            owner: providerKey,
+            state: 'local'
+        }
+    };
+    const requesterEntity = {
+        id: fileId,
+        type: 'core:file',
+        data: {
+            id: fileId,
+            name: 'race.bin',
+            size: bytes.byteLength,
+            hash,
+            owner: providerKey,
+            state: 'remote'
+        },
+        updateVisualState(state) { this.data.state = state; },
+        setTransferProgress(progress) { this.progress = progress; }
+    };
+    const provider = new FileManager(makeGrid({
+        network: hub.add('session-race-provider-peer', providerKey),
+        storage: makeStorage(),
+        entity: providerEntity,
+        userKey: providerKey
+    }));
+    const requester = new FileManager(makeGrid({
+        network: hub.add('session-race-requester-peer', requesterKey),
+        storage: requesterStorage,
+        entity: requesterEntity,
+        userKey: requesterKey,
+        context: { type: 'visiting', owner: providerKey, targetLayer: 0 }
+    }));
+    t.after(() => {
+        provider.destroy();
+        requester.destroy();
+    });
+    provider.blobsByHash.set(hash, new Blob([bytes]));
+    provider._setupTransferHandlers();
+    requester._setupTransferHandlers();
+
+    const completed = waitFor(requester, 'transfer-complete');
+    assert.equal((await requester.requestTransfer(fileId, providerKey)).ok, true);
+    const finalSnapshot = await completed;
+
+    assert.equal(finalSnapshot.state, 'available');
+    assert.equal(requesterEntity.data.state, 'local');
+    assert.equal(saveAttempts, 2);
+    assert.deepEqual(requesterStorage.blobs.get(hash), bytes);
+});
+
 test('provider requires signed identified unblocked requests for current-space manifests', async (t) => {
     const bytes = new Uint8Array([1, 2, 3, 4]);
     const hash = createHash('sha256').update(bytes).digest('hex');
