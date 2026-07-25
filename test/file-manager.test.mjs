@@ -1922,6 +1922,110 @@ test('image preview budget unloads oversized pictures and reloads when raised', 
     assert.equal(entity._imagePreviewLimits.imageMaxDimension, 4096);
 });
 
+test('a decode started under the old budget cannot paint after the budget changes', async () => {
+    const sourceSize = 80 * MIB;
+    let limits = {
+        modelMaxBytes: 50 * MIB,
+        modelMaxVertices: 2_000_000,
+        imageMaxBytes: 128 * MIB,
+        imageMaxDimension: 2048,
+        animatedImageMaxDimension: 1024
+    };
+    const files = {
+        api: {
+            async getAuthoritativeFileSize() { return sourceSize; },
+            getPreviewLimits() { return limits; }
+        }
+    };
+    const entity = Object.assign(Object.create(FileEntity.prototype), {
+        id: 'racing-image',
+        type: 'core:file',
+        data: { name: 'wide.png', mimeType: 'image/png', size: sourceSize },
+        grid: { modules: { get: (id) => (id === 'core.files' ? files : null) } },
+        imagePlane: { material: { needsUpdate: false } },
+        _loadImagePreview() {},
+        _disposeImagePreview() { this._previewLoaded = false; }
+    });
+
+    // Stand in for a decode that is already awaiting its texture: it captured
+    // this generation before the user touched the settings.
+    const inFlight = entity._imagePreviewGeneration || 0;
+    assert.equal(entity._imagePreviewCurrent(inFlight), true);
+
+    // Lowering the budget below the file size must retire that decode, or it
+    // would assign its texture and mark the oversized preview loaded.
+    limits = { ...limits, imageMaxBytes: 64 * MIB };
+    assert.equal(await entity.applyImagePreviewLimit(), false);
+    assert.equal(entity._imagePreviewCurrent(inFlight), false);
+    assert.equal(entity._previewReloadPending, false,
+        'the retired decode must not queue a reload of what was just unloaded');
+
+    // Raising it again retires the previous generation too, so a decode from
+    // the smaller ceiling cannot win a race against the fresh one.
+    const second = entity._imagePreviewGeneration;
+    limits = { ...limits, imageMaxBytes: 256 * MIB };
+    assert.equal(await entity.applyImagePreviewLimit(), true);
+    assert.equal(entity._imagePreviewCurrent(second), false);
+    assert.equal(entity._imagePreviewCurrent(entity._imagePreviewGeneration), true);
+
+    // A destroyed or plane-less entity is never current, whatever the count.
+    entity._destroyed = true;
+    assert.equal(entity._imagePreviewCurrent(entity._imagePreviewGeneration), false);
+});
+
+test('lowering the image budget mid-decode abandons the in-flight load', async () => {
+    const sourceSize = 80 * MIB;
+    let limits = {
+        modelMaxBytes: 50 * MIB,
+        modelMaxVertices: 2_000_000,
+        imageMaxBytes: 128 * MIB,
+        imageMaxDimension: 2048,
+        animatedImageMaxDimension: 1024
+    };
+    let releaseSize = null;
+    let sizeCalls = 0;
+    let blobReads = 0;
+    const files = {
+        api: {
+            getAuthoritativeFileSize() {
+                // The decode's own size probe is the await it is parked on;
+                // every later caller resolves immediately.
+                if (++sizeCalls === 1) {
+                    return new Promise((resolve) => { releaseSize = () => resolve(sourceSize); });
+                }
+                return Promise.resolve(sourceSize);
+            },
+            getPreviewLimits() { return limits; },
+            getFileBlob() {
+                blobReads++;
+                return null;
+            }
+        }
+    };
+    const entity = Object.assign(Object.create(FileEntity.prototype), {
+        id: 'mid-decode',
+        type: 'core:file',
+        data: { name: 'wide.png', mimeType: 'image/png', size: sourceSize },
+        grid: { modules: { get: (id) => (id === 'core.files' ? files : null) } },
+        imagePlane: { material: { needsUpdate: false } },
+        _disposeImagePreview() { this._previewLoaded = false; }
+    });
+
+    const decoding = entity._loadImagePreview();
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(entity._previewLoading, true, 'the decode is parked on its size probe');
+    assert.equal(blobReads, 0);
+
+    limits = { ...limits, imageMaxBytes: 64 * MIB };
+    assert.equal(await entity.applyImagePreviewLimit(), false);
+
+    releaseSize();
+    await decoding;
+    assert.equal(blobReads, 0, 'the abandoned decode never reads the bytes it was going to draw');
+    assert.notEqual(entity._previewLoaded, true);
+    assert.equal(entity._previewLoading, false);
+});
+
 test('geometry budget gates model previews independently of source size', async () => {
     const sourceSize = 4 * MIB;
     let limits = {

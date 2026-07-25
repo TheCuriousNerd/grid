@@ -53,6 +53,7 @@ const FILE_VISUAL_METHODS = [
     'onHoverEnd',
     '_reloadImagePreview',
     '_loadImagePreview',
+    '_imagePreviewCurrent',
     '_createAnimatedWorldTexture',
     '_mountAnimatedImageSource',
     '_updateAnimatedImageTexture',
