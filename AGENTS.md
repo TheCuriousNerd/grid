@@ -305,11 +305,19 @@ time:
   quiet before the manifest hands the download to the next candidate
   (`_advanceToNextProvider`); durable partials are hash-keyed, so switching
   peers mid-file is safe. A provider the user has **blocked** ends the request
-  outright: a stand-in must never route around a block.
-- An offline provider is parked in `_providerWaits` and retried on
-  `peer-joined`/`connected` rather than failing permanently. Waits remember the
-  recorded uploader separately from the peers left to try, and survive a
-  `core.files` reload.
+  outright: a stand-in must never route around a block, so every in-flight check
+  tests the recorded uploader as well as the peer actually sending
+  (`_transferIsBlocked`).
+- An offline provider — or one that answers "try again shortly" — is parked in
+  `_providerWaits` and retried rather than failing permanently. Waits remember
+  the recorded uploader separately from the peers left to try, survive a
+  `core.files` reload, hold until the bytes actually arrive (a signed request
+  is not proof of delivery), and give up after `MAX_PROVIDER_WAIT_ATTEMPTS`
+  until a roster change makes them interesting again. The retry sweep starts no
+  more than `MAX_CONCURRENT_AUTO_DOWNLOADS` at a time and is re-driven whenever
+  a transfer ends: a provider serves only `MAX_ACTIVE_UPLOADS_PER_PEER` at
+  once, so a host reconnecting to a room full of parked downloads must drain
+  them, not stampede and collect "upload limit reached" for most of the room.
 - On the provider side there are two ways to be allowed to serve a hash, and
   both exclude `assetReference` manifests — component and module JSON is
   collaborator editable, so those still need the manifest owner's signed,
