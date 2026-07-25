@@ -139,6 +139,10 @@ function normalizeTransfer(raw = {}, manifest = {}) {
         ? bytesReceived / totalBytes
         : (totalChunks > 0 ? completedChunks / totalChunks : 0);
 
+    const providers = Array.isArray(raw.providers)
+        ? [...new Set(raw.providers.filter((provider) =>
+            typeof provider === 'string' && provider))]
+        : [];
     return {
         raw,
         state,
@@ -159,6 +163,11 @@ function normalizeTransfer(raw = {}, manifest = {}) {
         eta: firstNumber(raw.eta, raw.etaSeconds, raw.remainingSeconds, -1),
         provider: raw.provider || raw.providerName || raw.providerPublicKey
             || raw.fromPeerId || manifest.owner || null,
+        providers,
+        activeProviderCount: Math.max(0, Math.floor(asCount(
+            raw.activeProviderCount ?? raw.activeProviders))),
+        contributorCount: Math.max(providers.length, Math.floor(asCount(
+            raw.contributorCount ?? raw.contributors))),
         error: raw.error?.message || raw.error || raw.reason || null,
         chunkSize: firstNumber(raw.chunkSize, chunks.size)
     };
@@ -807,8 +816,11 @@ export function createFileDataView(grid, entityOrId, { transferActions = true } 
         detailValues.get('Storage').textContent = typeof api?.getLocalStorageStatus === 'function'
             ? storageStatus.label
             : (isAvailable(snapshot) ? 'Available locally' : 'Not stored locally');
-        detailValues.get('Provider').textContent = snapshot.provider
-            ? String(snapshot.provider).slice(0, 24) : '—';
+        detailValues.get('Provider').textContent = snapshot.activeProviderCount > 1
+            ? `${snapshot.activeProviderCount} active peers`
+            : (snapshot.contributorCount > 1
+                ? `${snapshot.contributorCount} contributing peers`
+                : (snapshot.provider ? String(snapshot.provider).slice(0, 24) : '—'));
         detailValues.get('Rate').textContent = snapshot.rate ? formatRate(snapshot.rate) : '—';
         detailValues.get('ETA').textContent = snapshot.eta >= 0 ? formatDuration(snapshot.eta) : '—';
         detailValues.get('SHA-256').textContent = manifest.hash || '—';
