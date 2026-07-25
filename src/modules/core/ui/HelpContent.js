@@ -373,7 +373,7 @@ const BUILT_IN_HELP_PAGES = [
         keywords: ['object', 'entity', 'spawn', 'cube', 'create', 'delete', 'context menu', 'select',
             'box select', 'marquee', 'multi-select', 'hierarchy', 'go to', 'transform', 'gizmo', 'snap',
             'undo', 'redo', 'duplicate', 'align', 'distribute', 'properties', 'tag', 'search', 'sort',
-            'file filter', 'manual order', 'reorder',
+            'file filter', 'manual order', 'reorder', 'media', 'playing', 'playback', 'audio', 'video',
             'lock', 'movement lock', 'drag lock', 'prefab', 'template', 'spinner', 'rotate', 'rotation speed',
             'access', 'permission', 'owner', 'collaborator'],
         html: `
@@ -388,8 +388,13 @@ const BUILT_IN_HELP_PAGES = [
             file metadata; use <code>file:pdf</code>, <code>mime:image</code>, <code>ext:glb</code>,
             <code>tag:favorite</code>, or <code>#interactive</code> for a focused query. The
             <strong>View</strong> button includes or hides files, users, core objects, other extension entities,
-            tag chips, and hover highlighting, and can sort the list by manual order, name, type, or file size.
-            XYZ values update live while objects move.</p>
+            tag chips, media playback, and hover highlighting, and can sort the list by manual order, name, type,
+            or file size. XYZ values update live while objects move.</p>
+            <p>Audio and video rows carry a small level meter. It stays dim while the media is idle, and turns
+            green and animates while that object is playing — audio and video files as well as objects with a
+            Media Screen or Audio Source component. A playing row also gets a green edge and a ring around its
+            type icon, so you can find whatever is making noise without walking the space. Turn the meters off
+            under <strong>View → Show media playback</strong>.</p>
             <p>Click a row to select it, use <kbd>Cmd</kbd>/<kbd>Ctrl</kbd>-click to toggle rows, use
             <kbd>Shift</kbd>-click for a range, or drag over rows to marquee-select.
             <kbd>Ctrl</kbd>/<kbd>Cmd</kbd>+<kbd>A</kbd> selects everything the current filter lists and
