@@ -62,12 +62,16 @@ export class TouchControls {
     constructor(controller, {
         documentRef = globalThis.document,
         view = globalThis,
-        lookSensitivity = 1
+        lookSensitivity = 1,
+        resolveCanvas = null
     } = {}) {
         this.controller = controller;
         this.document = documentRef;
         this.view = view;
         this.lookSensitivity = lookSensitivity;
+        // Resolved per touch rather than held: core.input loads before
+        // core.scene, so there is no renderer to point at during construction.
+        this.resolveCanvas = resolveCanvas;
         this.enabled = false;
 
         // touch identifier -> gesture. Tracking by identifier is what lets the
@@ -128,8 +132,16 @@ export class TouchControls {
     // A touch belongs to the world only if it landed on the world. Anything
     // over a Grid window, menu, or console is that widget's to handle, and
     // those already work through pointer events.
+    //
+    // Matching any <canvas> is not good enough: the minimap, the component
+    // editor's curve control, and several file previews are canvases inside
+    // managed windows, and claiming those would steer the world while the
+    // user is dragging a curve. Only the scene renderer's own element counts.
+    //
+    // No renderer resolved means no world to drive yet, so nothing is claimed.
     _ownsTarget(target) {
-        return target?.tagName === 'CANVAS';
+        const canvas = this.resolveCanvas?.();
+        return !!canvas && target === canvas;
     }
 
     _handleTouchStart(event) {
