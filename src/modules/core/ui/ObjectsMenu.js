@@ -51,6 +51,26 @@ const CORE_OBJECT_TYPES = new Set([
 
 const FILE_ENTITY_TYPES = new Set(['core:file', 'core:directory']);
 
+// Components that own their own media element. Their runtime publishes the
+// same inspector playback state the component editor already polls.
+const MEDIA_COMPONENT_KINDS = Object.freeze({
+    'media-screen': 'video',
+    'audio-source': 'audio'
+});
+
+const MEDIA_KIND_LABELS = Object.freeze({
+    video: 'Video',
+    audio: 'Audio',
+    media: 'Media'
+});
+
+const NO_MEDIA_STATE = Object.freeze({ media: false, playing: false, kind: null });
+
+// Seconds between playback samples. Playback state lives on live media
+// elements and component runtimes rather than on entity data, so it has to be
+// polled; the equalizer animation itself is CSS and needs no frame work.
+const MEDIA_ACTIVITY_INTERVAL = 0.25;
+
 const TYPE_ICONS = {
     'core:cube': '⬛',
     'core:sphere': '⚪',
@@ -78,6 +98,7 @@ export const DEFAULT_OBJECTS_MENU_VIEW = Object.freeze({
     includePlayers: false,
     includeOtherEntities: true,
     showTags: true,
+    showMediaActivity: true,
     highlightOnHover: true,
     sortBy: 'name',
     sortDirection: 'asc'
@@ -103,6 +124,9 @@ function normalizeViewPreferences(value = {}) {
         showTags: typeof value.showTags === 'boolean'
             ? value.showTags
             : DEFAULT_OBJECTS_MENU_VIEW.showTags,
+        showMediaActivity: typeof value.showMediaActivity === 'boolean'
+            ? value.showMediaActivity
+            : DEFAULT_OBJECTS_MENU_VIEW.showMediaActivity,
         highlightOnHover: typeof value.highlightOnHover === 'boolean'
             ? value.highlightOnHover
             : DEFAULT_OBJECTS_MENU_VIEW.highlightOnHover,
@@ -313,6 +337,60 @@ export function getEntityTags(entity) {
     return [...unique.values()];
 }
 
+function fileMediaKind(entity) {
+    if (entity?.type !== 'core:file') return null;
+    // Deliberately the same raw mimeType test FileEntity.isMediaFile() uses,
+    // so the row indicator and the Play/Pause action always agree.
+    const mimeType = String(entity?.data?.mimeType || '').toLocaleLowerCase();
+    if (mimeType.startsWith('video/')) return 'video';
+    if (mimeType.startsWith('audio/')) return 'audio';
+    return null;
+}
+
+/**
+ * Summarize what an entity can play and whether anything is playing right now.
+ *
+ * `resolveComponentPlayback(componentId, component)` supplies the runtime
+ * playback state of one media component. It stays injected so this helper
+ * remains a pure function of entity data plus that lookup.
+ */
+export function describeEntityMedia(entity, resolveComponentPlayback = null) {
+    const available = new Set();
+    const active = new Set();
+
+    const fileKind = fileMediaKind(entity);
+    if (fileKind) {
+        available.add(fileKind);
+        // The media element is lazy: an untouched file reports "not playing"
+        // rather than creating one just to answer the hierarchy.
+        if (entity.isMediaPlaying?.() === true) active.add(fileKind);
+    }
+
+    for (const component of entity?.data?.components || []) {
+        const kind = MEDIA_COMPONENT_KINDS[component?.type];
+        if (!kind || component?.enabled === false) continue;
+        available.add(kind);
+        const playback = resolveComponentPlayback?.(component.id, component) || null;
+        if (playback?.available === true
+            && playback.paused !== true
+            && playback.ended !== true) {
+            active.add(kind);
+        }
+    }
+
+    const playing = active.size > 0;
+    const kinds = playing ? active : available;
+    return {
+        media: available.size > 0,
+        playing,
+        kind: kinds.size > 1 ? 'media' : [...kinds][0] || null
+    };
+}
+
+export function mediaActivityLabel({ playing, kind } = {}) {
+    return `${MEDIA_KIND_LABELS[kind] || MEDIA_KIND_LABELS.media} is ${playing ? 'playing' : 'not playing'}`;
+}
+
 export function getEntityCategory(entity) {
     if (entity?.type === 'core:avatar') return 'player';
     if (FILE_ENTITY_TYPES.has(entity?.type)) return 'file';
@@ -447,6 +525,7 @@ export class ObjectsMenu {
         this.preferences = { ...DEFAULT_OBJECTS_MENU_VIEW };
         this.manualOrder = [];
         this._refreshTimer = null;
+        this._mediaElapsed = 0;
         this._presenceApi = null;
         this._localSelection = new Map();
         this._hoverHighlight = null;
@@ -647,6 +726,61 @@ export class ObjectsMenu {
                 border-color: var(--grid-selection-highlight-color-58, rgba(68,170,255,0.58));
                 background: var(--grid-selection-highlight-color-18, rgba(68,170,255,0.18));
                 box-shadow: inset 2px 0 0 var(--grid-selection-highlight-color, #44aaff);
+            }
+            /* Playing rows keep their own accent after selection and focus so
+               a selected or keyboard-focused row never loses its indicator. */
+            .objects-menu-row.media-playing:not(.selected):not(:hover) {
+                border-color: rgba(52,211,153,0.32);
+                background: rgba(16,185,129,0.08);
+            }
+            .objects-menu-row.media-playing:not(.selected):not(:focus-visible) {
+                box-shadow: inset 2px 0 0 rgba(52,211,153,0.8);
+            }
+            .objects-menu-row.media-playing .objects-menu-row-icon {
+                background: rgba(16,185,129,0.16);
+                box-shadow: 0 0 0 1px rgba(52,211,153,0.55);
+            }
+            .objects-menu-media {
+                display: inline-flex;
+                align-items: flex-end;
+                flex: 0 0 auto;
+                gap: 2px;
+                height: 11px;
+                box-sizing: border-box;
+                padding: 0 3px 1px;
+                border-radius: 3px;
+                background: rgba(255,255,255,0.06);
+                opacity: 0.45;
+            }
+            .objects-menu-media-bar {
+                width: 2px;
+                height: 4px;
+                border-radius: 1px;
+                background: #9494a1;
+            }
+            .objects-menu-media[data-playing="true"] {
+                background: rgba(16,185,129,0.18);
+                opacity: 1;
+            }
+            .objects-menu-media[data-playing="true"] .objects-menu-media-bar {
+                background: #34d399;
+                animation: objects-menu-media-pulse 900ms ease-in-out infinite;
+            }
+            .objects-menu-media[data-playing="true"] .objects-menu-media-bar:nth-child(2) {
+                animation-delay: 150ms;
+            }
+            .objects-menu-media[data-playing="true"] .objects-menu-media-bar:nth-child(3) {
+                animation-delay: 300ms;
+            }
+            @keyframes objects-menu-media-pulse {
+                0%, 100% { height: 4px; }
+                50% { height: 10px; }
+            }
+            @media (prefers-reduced-motion: reduce) {
+                .objects-menu-media[data-playing="true"] .objects-menu-media-bar {
+                    height: 7px;
+                    animation: none;
+                }
             }
             .objects-menu-row[data-depth]:not([data-depth="0"])::before {
                 content: '';
@@ -994,7 +1128,7 @@ export class ObjectsMenu {
     // transforms, animation, and remote presence updates. Rebuilding the
     // hierarchy at frame rate would throw away focused controls and open-menu
     // focus, so update only the lightweight XYZ readouts in place.
-    update() {
+    update(deltaTime = 0) {
         const roots = [...document.querySelectorAll('.objects-menu-root')];
         if (!roots.length) return;
 
@@ -1003,11 +1137,15 @@ export class ObjectsMenu {
         );
         this._hoverHighlight?.helper?.update?.();
         const selection = this._selectionMap();
+        this._mediaElapsed += Math.max(0, Number(deltaTime) || 0);
+        const refreshMedia = this._mediaElapsed >= MEDIA_ACTIVITY_INTERVAL;
+        if (refreshMedia) this._mediaElapsed = 0;
         for (const root of roots) {
             for (const row of root.querySelectorAll('.objects-menu-row')) {
                 const entity = currentById.get(String(row.dataset.entityId));
                 const position = row.querySelector('.objects-menu-position');
                 if (entity && position) this._updatePositionReadout(position, entity);
+                if (refreshMedia && entity) this._applyMediaIndicator(row, entity);
                 const selected = selection.has(String(row.dataset.entityId));
                 row.classList.toggle('selected', selected);
                 row.setAttribute('aria-selected', String(selected));
@@ -1130,6 +1268,13 @@ export class ObjectsMenu {
                 role: 'menuitemcheckbox',
                 checked: this.preferences.showTags,
                 action: toggle('showTags')
+            },
+            {
+                label: 'Show media playback',
+                icon: checked(this.preferences.showMediaActivity),
+                role: 'menuitemcheckbox',
+                checked: this.preferences.showMediaActivity,
+                action: toggle('showMediaActivity')
             },
             {
                 label: 'Highlight hovered objects',
@@ -1433,6 +1578,11 @@ export class ObjectsMenu {
             }
         }
 
+        // Media capability comes from entity data, so the badge is created
+        // once per row build; only its playing state is polled afterwards.
+        const media = this._mediaStateFor(entity);
+        if (media.media) meta.appendChild(this._buildMediaBadge());
+
         const type = document.createElement('span');
         type.className = 'objects-menu-type';
         type.textContent = entity.type.split(':').pop() || entity.type;
@@ -1632,7 +1782,53 @@ export class ObjectsMenu {
         }
 
         row.append(movementLock, icon, main, pos, action);
+        this._applyMediaIndicator(row, entity, media);
         return row;
+    }
+
+    _buildMediaBadge() {
+        const badge = document.createElement('span');
+        badge.className = 'objects-menu-media';
+        badge.setAttribute('role', 'img');
+        for (let index = 0; index < 3; index++) {
+            const bar = document.createElement('i');
+            bar.className = 'objects-menu-media-bar';
+            badge.appendChild(bar);
+        }
+        return badge;
+    }
+
+    _mediaStateFor(entity) {
+        if (!this.preferences.showMediaActivity) return NO_MEDIA_STATE;
+        const components = this.grid.modules.get('core.components')?.api;
+        const resolve = typeof components?.getComponentRuntimeState === 'function'
+            ? (componentId) => {
+                try {
+                    return components.getComponentRuntimeState(
+                        { kind: 'object', id: entity.id },
+                        componentId
+                    )?.playback || null;
+                } catch (error) {
+                    // Inspector-style runtime state must never break the list.
+                    return null;
+                }
+            }
+            : null;
+        return describeEntityMedia(entity, resolve);
+    }
+
+    _applyMediaIndicator(row, entity, state = null) {
+        const badge = row.querySelector('.objects-menu-media');
+        if (!badge) return false;
+
+        const media = state || this._mediaStateFor(entity);
+        const playing = String(media.playing === true);
+        const label = mediaActivityLabel(media);
+        if (badge.dataset.playing !== playing) badge.dataset.playing = playing;
+        if (badge.getAttribute('aria-label') !== label) badge.setAttribute('aria-label', label);
+        if (badge.title !== label) badge.title = label;
+        row.classList.toggle('media-playing', media.playing === true);
+        return media.playing === true;
     }
 
     _worldInteractions() {
