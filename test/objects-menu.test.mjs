@@ -7,12 +7,14 @@ import {
     OBJECTS_MENU_ENTITY_DRAG_MIME,
     ObjectsMenu,
     arrangeObjectMenuHierarchy,
+    describeEntityMedia,
     formatFileSize,
     getEntityCategory,
     getEntityFileSize,
     getEntityLabel,
     getEntityTags,
     matchesEntityQuery,
+    mediaActivityLabel,
     sortObjectMenuEntities
 } from '../src/modules/core/ui/ObjectsMenu.js';
 import { ContextMenu } from '../src/modules/core/ui/ContextMenu.js';
@@ -3525,6 +3527,151 @@ test('file rows display their known size and expose file-size sorting in View', 
         'objects + files + other · file size ↑');
 });
 
+test('media playback state combines file elements with component runtimes', () => {
+    const idle = { id: 'idle', type: 'core:file', data: { mimeType: 'audio/mpeg' } };
+    assert.deepEqual(describeEntityMedia(idle), { media: true, playing: false, kind: 'audio' });
+
+    const clip = {
+        id: 'clip',
+        type: 'core:file',
+        data: { mimeType: 'video/mp4' },
+        isMediaPlaying: () => true
+    };
+    assert.deepEqual(describeEntityMedia(clip), { media: true, playing: true, kind: 'video' });
+    assert.deepEqual(
+        describeEntityMedia({ id: 'doc', type: 'core:file', data: { mimeType: 'application/pdf' } }),
+        { media: false, playing: false, kind: null },
+        'files without a media mime type never claim a meter');
+
+    const screen = {
+        id: 'screen',
+        type: 'core:cube',
+        data: {
+            components: [
+                { id: 'video-1', type: 'media-screen' },
+                { id: 'audio-1', type: 'audio-source', enabled: false },
+                { id: 'spin-1', type: 'transform-animator' }
+            ]
+        }
+    };
+    const playback = new Map();
+    const resolve = (componentId) => playback.get(componentId) || null;
+
+    assert.deepEqual(describeEntityMedia(screen, resolve),
+        { media: true, playing: false, kind: 'video' },
+        'a component with no live element is capable but idle');
+
+    playback.set('video-1', { available: true, paused: false, ended: false });
+    assert.equal(describeEntityMedia(screen, resolve).playing, true);
+
+    playback.set('video-1', { available: true, paused: false, ended: true });
+    assert.equal(describeEntityMedia(screen, resolve).playing, false, 'ended media is not playing');
+
+    playback.set('audio-1', { available: true, paused: false, ended: false });
+    assert.deepEqual(describeEntityMedia(screen, resolve),
+        { media: true, playing: false, kind: 'video' },
+        'a disabled component is ignored even while its runtime lingers');
+
+    screen.data.components[1].enabled = true;
+    assert.deepEqual(describeEntityMedia(screen, resolve),
+        { media: true, playing: true, kind: 'audio' },
+        'the kind follows whatever is actually playing');
+
+    playback.set('video-1', { available: true, paused: false, ended: false });
+    assert.equal(describeEntityMedia(screen, resolve).kind, 'media');
+
+    assert.equal(mediaActivityLabel({ playing: true, kind: 'video' }), 'Video is playing');
+    assert.equal(mediaActivityLabel({ playing: false, kind: 'audio' }), 'Audio is not playing');
+    assert.equal(mediaActivityLabel({ playing: true, kind: 'media' }), 'Media is playing');
+});
+
+test('hierarchy rows carry a live media meter that is polled a few times a second', (t) => {
+    let playing = false;
+    const clip = makeEntity('clip', 'core:file', { name: 'Loop.mp4' });
+    clip.data.mimeType = 'video/mp4';
+    clip.isMediaPlaying = () => playing;
+    const cube = makeEntity('cube', 'core:cube', { name: 'Cube' });
+    const harness = createHarness(t, {
+        entities: [clip, cube],
+        activeIds: ['clip', 'cube']
+    });
+
+    const root = harness.menu._buildOptions().content;
+    harness.document.body.appendChild(root);
+    const rowFor = (id) => root.querySelectorAll('.objects-menu-row')
+        .find((row) => row.dataset.entityId === id);
+
+    const meter = rowFor('clip').querySelector('.objects-menu-media');
+    assert.equal(meter.children.length, 3, 'the meter draws three bars');
+    assert.equal(meter.dataset.playing, 'false');
+    assert.equal(meter.title, 'Video is not playing');
+    assert.equal(meter.getAttribute('role'), 'img');
+    assert.equal(rowFor('cube').querySelector('.objects-menu-media'), null,
+        'objects without media stay unadorned');
+
+    playing = true;
+    harness.menu.update(0.1);
+    assert.equal(meter.dataset.playing, 'false', 'playback is sampled, not read every frame');
+
+    harness.menu.update(0.2);
+    assert.equal(meter.dataset.playing, 'true');
+    assert.equal(meter.getAttribute('aria-label'), 'Video is playing');
+    assert.equal(rowFor('clip').classList.contains('media-playing'), true);
+
+    playing = false;
+    harness.menu.update(0.3);
+    assert.equal(meter.dataset.playing, 'false');
+    assert.equal(rowFor('clip').classList.contains('media-playing'), false);
+
+    playing = true;
+    harness.menu.update(0.3);
+    root.querySelector('.objects-menu-view-button').dispatch('click');
+    const toggle = harness.contextMenus.at(-1).items.find(
+        (item) => item.label === 'Show media playback');
+    assert.equal(toggle.checked, true);
+    toggle.action();
+
+    assert.equal(harness.menu.preferences.showMediaActivity, false);
+    assert.equal(harness.storageWrites.at(-1).value.showMediaActivity, false);
+    assert.equal(root.querySelector('.objects-menu-media'), null);
+    assert.equal(rowFor('clip').classList.contains('media-playing'), false,
+        'hiding the meters also drops the row accent');
+});
+
+test('component media rows poll their own runtime and survive its failures', (t) => {
+    const screen = makeEntity('screen', 'core:cube', { name: 'Screen' });
+    screen.data.components = [{ id: 'media-1', type: 'media-screen' }];
+    const harness = createHarness(t, {
+        entities: [screen],
+        activeIds: ['screen']
+    });
+    const lookups = [];
+    let state = { playback: { available: true, paused: false, ended: false } };
+    harness.modulesById.set('core.components', {
+        api: {
+            getComponentRuntimeState(target, componentId) {
+                lookups.push({ target, componentId });
+                if (state instanceof Error) throw state;
+                return state;
+            }
+        }
+    });
+
+    const root = harness.menu._buildOptions().content;
+    harness.document.body.appendChild(root);
+    const row = root.querySelector('.objects-menu-row');
+
+    assert.deepEqual(lookups.at(-1),
+        { target: { kind: 'object', id: 'screen' }, componentId: 'media-1' });
+    assert.equal(row.querySelector('.objects-menu-media').dataset.playing, 'true');
+    assert.equal(row.classList.contains('media-playing'), true);
+
+    state = new Error('component runtime is between reloads');
+    harness.menu.update(0.3);
+    assert.equal(row.querySelector('.objects-menu-media').dataset.playing, 'false');
+    assert.equal(row.classList.contains('media-playing'), false);
+});
+
 test('object rows expose a leading movement padlock that uses the shared commit path', async (t) => {
     const object = makeEntity('lock-from-list', 'core:cube', {
         name: 'Lock from list',
@@ -5249,6 +5396,7 @@ test('default hierarchy view preserves the prior objects-and-extensions listing'
         includePlayers: false,
         includeOtherEntities: true,
         showTags: true,
+        showMediaActivity: true,
         highlightOnHover: true,
         sortBy: 'name',
         sortDirection: 'asc'
