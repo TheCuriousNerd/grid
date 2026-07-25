@@ -16,10 +16,12 @@ import {
     normalizeNotification
 } from '../server/index.js';
 import {
+    AI_DEV_DEFAULT_PERMISSION_CONFIG,
     AI_DEV_PERMISSION_CONFIG,
     AI_DEV_PERMISSION_PROFILE,
     CodexAppServerAdapter,
-    GRID_SPACE_DYNAMIC_TOOLS
+    GRID_SPACE_DYNAMIC_TOOLS,
+    codexAppServerArgs
 } from '../server/CodexAppServerAdapter.js';
 import { startServer } from '../../../../server/server.js';
 
@@ -197,6 +199,15 @@ test('Codex adapter uses a process-local restricted-read permission profile', as
     assert.match(AI_DEV_PERMISSION_CONFIG, /":minimal"="read"/);
     assert.match(AI_DEV_PERMISSION_CONFIG, /":workspace_roots"/);
     assert.match(AI_DEV_PERMISSION_CONFIG, /network=\{enabled=false\}/);
+    assert.equal(
+        AI_DEV_DEFAULT_PERMISSION_CONFIG,
+        `default_permissions="${AI_DEV_PERMISSION_PROFILE}"`
+    );
+    assert.deepEqual(codexAppServerArgs(), [
+        '-c', AI_DEV_PERMISSION_CONFIG,
+        '-c', AI_DEV_DEFAULT_PERMISSION_CONFIG,
+        'app-server', '--stdio'
+    ]);
 
     const adapter = new CodexAppServerAdapter();
     adapter.permissionProfileId = AI_DEV_PERMISSION_PROFILE;
