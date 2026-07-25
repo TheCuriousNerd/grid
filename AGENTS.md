@@ -94,6 +94,7 @@ HTTP path, so keep `dist/` current with `npm run build` when testing that mode.
 - The launch profile picker reads public descriptors and password-encrypted identity vaults from the backend data directory. Profile-scoped browser preferences use namespaced localStorage; spaces, settings, signed message history, machine identity, and content-addressed blobs live under the backend data directory. See `docs/PROFILES.md`.
 - `DEV_LOCAL_DATA=true` places Electron data in this repository's `grid_data/`; production Electron uses its application data directory.
 - `GRID_DISABLE_P2P=true` disables the server mesh. `GRID_P2P_NO_UDP=true` keeps a mesh test from using LAN discovery.
+- `GRID_TRUSTED_ORIGINS` is a comma-separated allowlist of extra browser origins that may act as a renderer, empty by default. See "Remote access" below before adding one.
 
 ## Repository Map
 
@@ -349,6 +350,33 @@ WebSocket clients identify before joining the roster. Broadcasts skip unidentifi
 getP2P, createFileReferenceToken }`; tests should close upgraded WebSocket/P2P
 resources as well as the HTTP server when they create them.
 
+### Remote access
+
+`server.listen(port)` binds every interface, so the port is open on the LAN. Four
+guards keep Grid loopback-only anyway, and they split into two kinds:
+
+- **Address** — `isLoopbackAddress` gates the storage API and the renderer
+  WebSocket upgrade. A LAN or public client fails here and cannot forge its way
+  past it.
+- **Name** — `isTrustedBrowserOrigin` (CORS and the WebSocket `Origin`) and
+  `isLoopbackHostHeader` (the bundle, and DNS-rebinding defense) check what the
+  request calls this machine.
+
+`GRID_TRUSTED_ORIGINS` relaxes the **name** guards only. That is what makes it
+safe: a reverse proxy such as `tailscale serve` terminates remotely and dials
+this server over loopback, so it passes the address guards on its own merit and
+needs only its name trusted. A direct LAN client still fails, including one that
+forges the allowlisted `Host`. Never relax the address guards to reach a client.
+
+Two client-side requirements come with it, both already handled:
+
+- `crypto.subtle` is used on the boot path (profile vaults), so a remote origin
+  must be a secure context. Plain `http://<lan-ip>` can never work; HTTPS or a
+  loopback origin can.
+- `src/core/serverEndpoint.js` resolves the API base. A proxied origin fronts
+  both the bundle and `/api`, so it uses same-origin URLs; loopback names the
+  server port because Vite dev serves the page from a different one.
+
 ## Default Controls
 
 Bindings are user-rebindable; register actions through `core.input` rather than raw keydown handlers.
@@ -360,6 +388,26 @@ Bindings are user-rebindable; register actions through `core.input` rather than 
   H: Help; B: Browser; backquote: console
 - Inside a focused browser panel the page owns single keys, so those toggles are
   reachable as Ctrl/Cmd+Shift plus the same key; Escape hands the keyboard back.
+
+### Touch
+
+Enabled automatically on a coarse pointer, and forced either way through
+`core.input`'s `setTouchControls('auto' | 'on' | 'off')`. Gestures are classified
+once at touchstart from where the finger landed and keep that role until it
+lifts; only touches whose target is the canvas are claimed, so windows and menus
+keep their own pointer handling.
+
+- Left half: virtual joystick, placed where the thumb lands and following it
+  past full deflection. Push past 85% to sprint.
+- Right half: drag to look.
+- Either screen edge: slide up or down for altitude (fly mode; `up`/`down` are
+  already no-ops in walk mode).
+
+The joystick reports a 360° vector through `getMoveAxis()`, whose length is a
+throttle, and mirrors onto the four movement booleans so `getKeys()` consumers
+still see motion. `core.scene` reads movement from the module object, not from
+`module.api` — a reader added only to `api` reads as undefined there and
+silently disables analog input without any other symptom.
   The forwarded set is fixed in the main process (`electron/browser-panel-policy.js`)
   and deliberately excludes held movement and world editing.
 - Ctrl/Cmd+Z: undo; Ctrl/Cmd+Shift+Z or Ctrl+Y: redo; Ctrl/Cmd+D: duplicate
@@ -381,6 +429,8 @@ Choose tests based on the changed surface, and report what was not exercised.
 |---|---|
 | Any renderer/module code | `npm run build`; reload the changed module twice |
 | Server/network/storage | `npm run smoke:test`; targeted WebSocket/API behavior |
+| Remote access/origin guards | `npm run test:remote`; confirm a LAN client is still refused the bundle, the storage API, and the WebSocket upgrade — including one forging an allowlisted `Host` |
+| Touch/input | `npm run test:input`; on a coarse-pointer viewport drive joystick, look, and edge altitude, and confirm release clears every held action |
 | Module lifecycle/registry | Reload self plus `core.network`, `core.ui`, `core.scene`, `core.entities`; unload and disable/enable |
 | Entity/world interaction | Spawn, persist/reload, select/raycast, transform, undo/redo, delete/restore |
 | Managed window | Desktop drag/resize/scroll/maximize, place in 3D, wheel, resize, retract, persistence reload; a resize must reach a second profile |

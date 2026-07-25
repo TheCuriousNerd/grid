@@ -180,6 +180,59 @@ function acquireDataDirectoryLock(dataDir) {
     return { lockPath, release };
 }
 
+// Extra browser origins that may act as a Grid renderer, from
+// GRID_TRUSTED_ORIGINS (comma-separated, e.g.
+// "https://my-mac.tailnet.ts.net"). Empty by default: Grid stays loopback-only
+// unless an operator opts in.
+//
+// This relaxes the NAME checks only — the Origin header and the Host header.
+// Every ADDRESS check is deliberately left untouched, which is the whole
+// safety argument: isLoopbackAddress still gates the storage API and the
+// renderer WebSocket upgrade, so an allowlisted origin is still unreachable
+// from the LAN or the public internet. The connection must arrive from
+// 127.0.0.1 regardless of what name it claims.
+//
+// That is exactly the shape a reverse proxy has. `tailscale serve` terminates
+// on the tailnet, authenticates the caller there, and dials this server over
+// loopback — measured: remoteAddress ::ffff:127.0.0.1, Host forwarded intact
+// as the ts.net name. So the proxy passes the address checks it should pass
+// and fails only the name checks this list exists to satisfy. An attacker who
+// merely learns the allowlisted name gains nothing, because they still have to
+// originate from loopback to use it.
+//
+// Consequently the name is not a secret and does not need to be. Do not add an
+// origin that something other than a trusted local proxy can present.
+export function parseTrustedOrigins(raw = '', logger = console) {
+    const origins = new Set();
+    const hostnames = new Set();
+
+    for (const entry of String(raw).split(',')) {
+        const value = entry.trim();
+        if (!value) continue;
+        let url;
+        try {
+            url = new URL(value);
+        } catch {
+            logger?.warn?.(`[Grid] Ignoring malformed GRID_TRUSTED_ORIGINS entry: ${value}`);
+            continue;
+        }
+        if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+            logger?.warn?.(`[Grid] Ignoring non-HTTP GRID_TRUSTED_ORIGINS entry: ${value}`);
+            continue;
+        }
+        origins.add(url.origin);
+        // Host is matched by hostname alone. The port is already pinned by the
+        // listener the request arrived on, and isExpectedGridBrowserRequest
+        // separately requires the Origin port to equal the Host port, so the
+        // pair cannot disagree. Matching the full authority instead would only
+        // add a way to get this wrong when a proxy uses a default port and
+        // omits it from one header but not the other.
+        hostnames.add(url.hostname);
+    }
+
+    return { origins, hostnames };
+}
+
 export function startServer(preferredPort = 312, customDataDir = null, staticDir = null) {
     const dataDir = resolveDataDirectory(customDataDir);
     const dataDirLock = acquireDataDirectoryLock(dataDir);
@@ -207,11 +260,18 @@ async function startServerLocked(preferredPort, DATA_DIR, staticDir, releaseData
         address === '::1' || address === '127.0.0.1' ||
         address.startsWith('::ffff:127.')
     );
+    const trusted = parseTrustedOrigins(process.env.GRID_TRUSTED_ORIGINS || '');
+    if (trusted.origins.size > 0) {
+        console.log(`[Grid] Trusting additional renderer origins: ${[...trusted.origins].join(', ')}`);
+        console.log('[Grid] Connections must still arrive over loopback; LAN clients remain refused.');
+    }
+
     const isTrustedBrowserOrigin = (origin = '') => {
         try {
             const url = new URL(origin);
-            return (url.protocol === 'http:' || url.protocol === 'https:') &&
-                ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
+            if (url.protocol !== 'http:' && url.protocol !== 'https:') return false;
+            return ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname) ||
+                trusted.origins.has(url.origin);
         } catch {
             return false;
         }
@@ -225,7 +285,9 @@ async function startServerLocked(preferredPort, DATA_DIR, staticDir, releaseData
     const isLoopbackHostHeader = (host) => {
         if (!host) return true;
         try {
-            return ['localhost', '127.0.0.1', '[::1]'].includes(new URL(`http://${host}`).hostname);
+            const { hostname } = new URL(`http://${host}`);
+            return ['localhost', '127.0.0.1', '[::1]'].includes(hostname) ||
+                trusted.hostnames.has(hostname);
         } catch {
             return false;
         }

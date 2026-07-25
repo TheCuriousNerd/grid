@@ -1,3 +1,4 @@
+import { DEFAULT_SERVER_PORT, isProxiedOrigin } from '../../../core/serverEndpoint.js';
 import { NetworkPanel } from '../ui/NetworkPanel.js';
 
 export const NETWORK_CLOCK_LIMITS = Object.freeze({
@@ -247,7 +248,22 @@ export class NetworkManager {
 
         const saved = this.grid.modules.get('core.storage')?.api?.get?.('networkEndpoint', {}) || {};
 
-        const port = Number.isFinite(paramPort) && paramPort > 0 ? paramPort : (saved.port || 312);
+        // Behind a reverse proxy the page's own port is the only one that
+        // reaches Grid: the proxy publishes a single port that is not 312, and
+        // the server is not listening under the proxy's hostname at all. The
+        // host fallback below was already right for that case; defaulting the
+        // port to 312 was not, so the socket dialed a port nothing answers on.
+        // location.port is empty on a default-port origin, which is exactly the
+        // shape Tailscale Serve publishes (https://host.ts.net/), so read the
+        // scheme's port rather than treating the blank as "unknown".
+        const proxied = isProxiedOrigin(window.location);
+        const originPort = Number(window.location.port) ||
+            (window.location.protocol === 'https:' ? 443 : 80);
+        const fallbackPort = proxied ? originPort : DEFAULT_SERVER_PORT;
+
+        const port = Number.isFinite(paramPort) && paramPort > 0
+            ? paramPort
+            : (saved.port || fallbackPort);
         const host = paramHost || saved.host || window.location.hostname || 'localhost';
 
         let protocol = paramProtocol || saved.protocol;

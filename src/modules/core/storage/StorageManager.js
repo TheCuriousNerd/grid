@@ -1,3 +1,5 @@
+import { resolveStorageApiBase } from '../../../core/serverEndpoint.js';
+
 export class StorageManager {
     constructor(namespace = 'grid', profileSession = null, profileManager = null) {
         const params = new URLSearchParams(window.location.search);
@@ -17,10 +19,9 @@ export class StorageManager {
             : this.legacyNamespace;
         this.filePrefix = this.profileId ? `profile_${this.profileId}_` : '';
 
-        const port = params.get('serverPort') || 312;
-
-        // Default to localhost:312 for dev, or relative /api if strictly served
-        this.apiBase = `http://localhost:${port}/api/storage`;
+        // Loopback deployments name the server port; a reverse proxy fronts
+        // both the bundle and /api on one origin and gets relative URLs.
+        this.apiBase = resolveStorageApiBase(window.location);
 
         // User settings are stored as one JSON document. Serialize every
         // read/merge/write transaction so independent callers cannot read the
