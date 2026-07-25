@@ -147,6 +147,13 @@ function isPlainObject(value) {
     return !!value && typeof value === 'object' && !Array.isArray(value);
 }
 
+// Model components are gated by both preview budgets, so a change to either
+// one has to restart them.
+function modelPreviewSignature(files) {
+    const limits = files?.api?.getPreviewLimits?.();
+    return `${files?.api?.getModelPreviewLimitBytes?.()}:${limits?.modelMaxVertices}`;
+}
+
 function finiteVector(value, fallback, label) {
     if (!isPlainObject(value)) throw new Error(`${label} must be an object`);
     const next = {};
@@ -841,9 +848,9 @@ export default {
             this.runtime?.refreshAssets(info.hash || null);
         };
         files.api.on('transfer-complete', this._onTransferComplete);
-        this._modelPreviewLimit = files.api.getModelPreviewLimitBytes?.();
+        this._modelPreviewLimit = modelPreviewSignature(files);
         this._onFilePolicyChanged = () => {
-            const nextLimit = files.api.getModelPreviewLimitBytes?.();
+            const nextLimit = modelPreviewSignature(files);
             if (Object.is(nextLimit, this._modelPreviewLimit)) return;
             this._modelPreviewLimit = nextLimit;
             this.runtime?.refreshTypes('model');

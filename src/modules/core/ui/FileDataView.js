@@ -1,7 +1,19 @@
 const KIB = 1024;
 const MIB = KIB * 1024;
 const GIB = MIB * 1024;
-const MAX_MODEL_PREVIEW_MIB = 512;
+// Preview budgets are entered in MiB even where the ceiling is measured in
+// gigabytes — one unit across the whole tab beats two that look alike.
+const MAX_PREVIEW_MIB = 5 * 1024;
+const MAX_PREVIEW_VERTICES = 64_000_000;
+const MIN_PREVIEW_DIMENSION = 64;
+const MAX_PREVIEW_DIMENSION = 16384;
+const PREVIEW_DEFAULTS = Object.freeze({
+    modelPreviewMaxBytes: 50 * MIB,
+    modelPreviewMaxVertices: 2_000_000,
+    imagePreviewMaxBytes: 128 * MIB,
+    imagePreviewMaxDimension: 2048,
+    animatedImagePreviewMaxDimension: 1024
+});
 const CHUNK_MAP_BINS = 256;
 const POLL_INTERVAL_MS = 750;
 const SPACE_FILES_PAGE_SIZE = 75;
@@ -204,7 +216,17 @@ function normalizePolicy(raw = {}) {
         remoteCacheCap: firstNumber(raw.remoteCacheCapBytes, raw.remoteCacheCap,
             raw.storageCap, raw.maxRemoteCacheBytes, 5 * GIB),
         cleanupAfterDays: firstNumber(raw.cleanupAfterDays, raw.maxUnusedDays, 30),
-        modelPreviewMaxBytes: firstNumber(raw.modelPreviewMaxBytes, 16 * MIB),
+        modelPreviewMaxBytes: firstNumber(
+            raw.modelPreviewMaxBytes, PREVIEW_DEFAULTS.modelPreviewMaxBytes),
+        modelPreviewMaxVertices: firstNumber(
+            raw.modelPreviewMaxVertices, PREVIEW_DEFAULTS.modelPreviewMaxVertices),
+        imagePreviewMaxBytes: firstNumber(
+            raw.imagePreviewMaxBytes, PREVIEW_DEFAULTS.imagePreviewMaxBytes),
+        imagePreviewMaxDimension: firstNumber(
+            raw.imagePreviewMaxDimension, PREVIEW_DEFAULTS.imagePreviewMaxDimension),
+        animatedImagePreviewMaxDimension: firstNumber(
+            raw.animatedImagePreviewMaxDimension,
+            PREVIEW_DEFAULTS.animatedImagePreviewMaxDimension),
         referenceLargeLocalFiles: raw.referenceLargeLocalFiles === true,
         localReferenceThresholdBytes: firstNumber(
             raw.localReferenceThresholdBytes,
@@ -212,23 +234,55 @@ function normalizePolicy(raw = {}) {
     };
 }
 
+function numberInput({ min = 0, max, step = '1' } = {}) {
+    const input = document.createElement('input');
+    input.type = 'number';
+    input.min = String(min);
+    if (max !== undefined) input.max = String(max);
+    input.step = String(step);
+    input.className = 'file-data-input';
+    input.addEventListener('keydown', (event) => event.stopPropagation());
+    return input;
+}
+
+function mibValue(bytes) {
+    return String(Math.round((bytes / MIB) * 100) / 100);
+}
+
 function createPreviewSettingsPane(grid, notify) {
     const pane = document.createElement('div');
     pane.className = 'file-data-manager-pane';
     pane._grid = grid;
 
-    const section = document.createElement('section');
-    section.className = 'file-data-section';
-    section.innerHTML = '<h3>In-world 3D models</h3>';
-    const limit = document.createElement('input');
-    limit.type = 'number';
-    limit.min = '0';
-    limit.max = String(MAX_MODEL_PREVIEW_MIB);
-    limit.step = '1';
-    limit.className = 'file-data-input';
-    limit.addEventListener('keydown', (event) => event.stopPropagation());
-    section.appendChild(field('Preview limit (MiB)', limit,
-        `Models with source files above this size stay as lightweight placeholders; 0 disables automatic model previews. Raising the limit can use several times more renderer and GPU memory. Maximum ${MAX_MODEL_PREVIEW_MIB} MiB; a separate geometry-complexity safeguard still applies.`));
+    const models = document.createElement('section');
+    models.className = 'file-data-section';
+    models.innerHTML = '<h3>In-world 3D models</h3>';
+    const modelLimit = numberInput({ max: MAX_PREVIEW_MIB });
+    const modelVertices = numberInput({ max: MAX_PREVIEW_VERTICES, step: '100000' });
+    models.append(
+        field('Preview limit (MiB)', modelLimit,
+            `Models with source files above this size stay as lightweight placeholders; 0 disables automatic model previews. Raising the limit can use several times more renderer and GPU memory. Maximum ${MAX_PREVIEW_MIB.toLocaleString()} MiB (5 GiB).`),
+        field('Geometry budget (vertices)', modelVertices,
+            `Parsed models above this vertex count are dropped even when the file itself fits the size limit; 0 disables automatic model previews. Default ${PREVIEW_DEFAULTS.modelPreviewMaxVertices.toLocaleString()}, maximum ${MAX_PREVIEW_VERTICES.toLocaleString()}. Model components use the same budget.`));
+
+    const images = document.createElement('section');
+    images.className = 'file-data-section';
+    images.innerHTML = '<h3>Images and textures</h3>';
+    const imageLimit = numberInput({ max: MAX_PREVIEW_MIB });
+    const imageDimension = numberInput({ min: MIN_PREVIEW_DIMENSION, max: MAX_PREVIEW_DIMENSION });
+    const animatedDimension = numberInput({
+        min: MIN_PREVIEW_DIMENSION,
+        max: MAX_PREVIEW_DIMENSION
+    });
+    images.append(
+        field('Preview limit (MiB)', imageLimit,
+            `Image files above this size render as a plain frame instead of the picture; 0 disables automatic image previews. Maximum ${MAX_PREVIEW_MIB.toLocaleString()} MiB (5 GiB).`),
+        field('Texture size (px)', imageDimension,
+            `Longest edge a still image is resampled to before upload. Default ${PREVIEW_DEFAULTS.imagePreviewMaxDimension}; each doubling costs about four times the GPU memory. Your graphics driver's own maximum still applies.`),
+        field('Animated texture size (px)', animatedDimension,
+            `Same ceiling for GIF, APNG, and animated WebP, which re-upload their texture every frame. Default ${PREVIEW_DEFAULTS.animatedImagePreviewMaxDimension}.`));
+
+    const inputs = [modelLimit, modelVertices, imageLimit, imageDimension, animatedDimension];
 
     const actions = document.createElement('div');
     actions.className = 'file-data-actions';
@@ -236,37 +290,62 @@ function createPreviewSettingsPane(grid, notify) {
     status.className = 'file-data-message';
     let busy = false;
     let dirty = false;
-    const save = button('Save preview limit', 'Apply this limit to current and future model files', async () => {
-        const api = filesApi(grid);
-        if (busy || typeof api?.setDownloadCachePolicy !== 'function') return;
-        busy = true;
-        save.disabled = true;
-        try {
-            const current = typeof api.getDownloadCachePolicy === 'function'
-                ? await api.getDownloadCachePolicy() || {} : {};
-            const modelPreviewMaxBytes = clamp(
-                firstNumber(limit.value, 16), 0, MAX_MODEL_PREVIEW_MIB) * MIB;
-            await api.setDownloadCachePolicy(
-                { ...current, modelPreviewMaxBytes },
-                { enforceCap: false });
-            dirty = false;
-            status.textContent = 'Preview limit saved. Existing model placeholders are being refreshed.';
+    const save = button('Save preview settings',
+        'Apply these budgets to current and future file objects', async () => {
+            const api = filesApi(grid);
+            if (busy || typeof api?.setDownloadCachePolicy !== 'function') return;
+            busy = true;
+            save.disabled = true;
+            try {
+                const current = typeof api.getDownloadCachePolicy === 'function'
+                    ? await api.getDownloadCachePolicy() || {} : {};
+                await api.setDownloadCachePolicy({
+                    ...current,
+                    modelPreviewMaxBytes: clamp(
+                        firstNumber(modelLimit.value, 50), 0, MAX_PREVIEW_MIB) * MIB,
+                    modelPreviewMaxVertices: Math.round(clamp(
+                        firstNumber(modelVertices.value, PREVIEW_DEFAULTS.modelPreviewMaxVertices),
+                        0, MAX_PREVIEW_VERTICES)),
+                    imagePreviewMaxBytes: clamp(
+                        firstNumber(imageLimit.value, 128), 0, MAX_PREVIEW_MIB) * MIB,
+                    imagePreviewMaxDimension: Math.round(clamp(
+                        firstNumber(imageDimension.value, PREVIEW_DEFAULTS.imagePreviewMaxDimension),
+                        MIN_PREVIEW_DIMENSION, MAX_PREVIEW_DIMENSION)),
+                    animatedImagePreviewMaxDimension: Math.round(clamp(
+                        firstNumber(animatedDimension.value,
+                            PREVIEW_DEFAULTS.animatedImagePreviewMaxDimension),
+                        MIN_PREVIEW_DIMENSION, MAX_PREVIEW_DIMENSION))
+                }, { enforceCap: false });
+                dirty = false;
+                status.textContent = 'Preview settings saved. Existing file objects are being refreshed.';
+                status.classList.remove('error');
+                notify?.('Preview settings saved');
+            } catch (error) {
+                status.textContent = error?.message || 'Could not save the preview settings.';
+                status.classList.add('error');
+            } finally {
+                busy = false;
+                save.disabled = typeof filesApi(grid)?.setDownloadCachePolicy !== 'function';
+            }
+        }, { primary: true });
+    const restore = button('Restore defaults',
+        'Fill in Grid’s built-in preview budgets without saving them yet', () => {
+            modelLimit.value = mibValue(PREVIEW_DEFAULTS.modelPreviewMaxBytes);
+            modelVertices.value = String(PREVIEW_DEFAULTS.modelPreviewMaxVertices);
+            imageLimit.value = mibValue(PREVIEW_DEFAULTS.imagePreviewMaxBytes);
+            imageDimension.value = String(PREVIEW_DEFAULTS.imagePreviewMaxDimension);
+            animatedDimension.value = String(PREVIEW_DEFAULTS.animatedImagePreviewMaxDimension);
+            dirty = true;
+            status.textContent = 'Defaults filled in. Choose Save preview settings to apply them.';
             status.classList.remove('error');
-            notify?.('Model preview limit saved');
-        } catch (error) {
-            status.textContent = error?.message || 'Could not save the preview limit.';
-            status.classList.add('error');
-        } finally {
-            busy = false;
-            save.disabled = typeof filesApi(grid)?.setDownloadCachePolicy !== 'function';
-        }
-    }, { primary: true });
-    actions.appendChild(save);
-    section.appendChild(actions);
-    pane.append(section, status);
+        });
+    actions.append(save, restore);
+    pane.append(models, images, actions, status);
 
-    for (const event of ['input', 'change']) {
-        limit.addEventListener(event, () => { dirty = true; });
+    for (const input of inputs) {
+        for (const event of ['input', 'change']) {
+            input.addEventListener(event, () => { dirty = true; });
+        }
     }
     startPolling(pane, async () => {
         const api = filesApi(grid);
@@ -280,7 +359,11 @@ function createPreviewSettingsPane(grid, notify) {
         if (dirty) return;
         const policy = normalizePolicy(await api.getDownloadCachePolicy() || {});
         if (!pane.isConnected) return;
-        limit.value = String(Math.round((policy.modelPreviewMaxBytes / MIB) * 100) / 100);
+        modelLimit.value = mibValue(policy.modelPreviewMaxBytes);
+        modelVertices.value = String(Math.round(policy.modelPreviewMaxVertices));
+        imageLimit.value = mibValue(policy.imagePreviewMaxBytes);
+        imageDimension.value = String(Math.round(policy.imagePreviewMaxDimension));
+        animatedDimension.value = String(Math.round(policy.animatedImagePreviewMaxDimension));
         if (!status.classList.contains('error')) status.textContent = '';
     }, 1500);
 

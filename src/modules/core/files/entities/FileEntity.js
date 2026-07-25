@@ -3,9 +3,9 @@ import {
     countModelVertices,
     createModelGeometryMesh,
     disposeModelAsset,
-    INLINE_MODEL_PREVIEW_MAX_VERTICES,
     parseModelAsset,
-    resolveModelPreviewLimit
+    resolveModelPreviewLimit,
+    resolveModelVertexLimit
 } from '../../assets/ModelAssetLoader.js';
 import { Entity } from '../../entities/Entity.js';
 import { NameTag } from '../../entities/NameTag.js';
@@ -21,7 +21,7 @@ import {
     resolveMimeType
 } from '../FileTypeSupport.js';
 
-const INLINE_IMAGE_PREVIEW_MAX_BYTES = 64 * 1024 * 1024;
+const INLINE_IMAGE_PREVIEW_MAX_BYTES = 128 * 1024 * 1024;
 export const WORLD_IMAGE_PREVIEW_MAX_DIMENSION = 2048;
 export const WORLD_ANIMATED_IMAGE_PREVIEW_MAX_DIMENSION = 1024;
 // File image planes must populate depth before ordinary transparent effects.
@@ -78,6 +78,36 @@ function createBoundedImageTexture(texture, maxDimension, documentRef = globalTh
 }
 function modelPreviewLimit(files, override = undefined) {
     return resolveModelPreviewLimit(override ?? files?.api?.getModelPreviewLimitBytes?.());
+}
+
+function positiveNumber(value, fallback) {
+    const number = Number(value);
+    return Number.isFinite(number) && number > 0 ? number : fallback;
+}
+
+/**
+ * Automatic-preview budgets, resolved from the user's Previews settings with
+ * the built-in defaults as the fallback for anything a stored policy (or a
+ * test double) does not carry.
+ */
+function resolvePreviewLimits(configured = {}) {
+    const limits = configured || {};
+    const imageMaxBytes = Number(limits.imageMaxBytes);
+    return {
+        modelMaxBytes: resolveModelPreviewLimit(limits.modelMaxBytes),
+        modelMaxVertices: resolveModelVertexLimit(limits.modelMaxVertices),
+        imageMaxBytes: Number.isFinite(imageMaxBytes) && imageMaxBytes >= 0
+            ? Math.floor(imageMaxBytes)
+            : INLINE_IMAGE_PREVIEW_MAX_BYTES,
+        imageMaxDimension: positiveNumber(
+            limits.imageMaxDimension, WORLD_IMAGE_PREVIEW_MAX_DIMENSION),
+        animatedImageMaxDimension: positiveNumber(
+            limits.animatedImageMaxDimension, WORLD_ANIMATED_IMAGE_PREVIEW_MAX_DIMENSION)
+    };
+}
+
+function previewLimits(files, override = undefined) {
+    return resolvePreviewLimits(override ?? files?.api?.getPreviewLimits?.() ?? {});
 }
 
 /**
@@ -482,15 +512,27 @@ export class FileEntity extends Entity {
         return group;
     }
 
+    // A load that started under an older budget must not paint its texture
+    // after the budget changed — every resume point re-checks this.
+    _imagePreviewCurrent(generation) {
+        return !this._destroyed && !!this.imagePlane
+            && generation === (this._imagePreviewGeneration || 0);
+    }
+
     async _loadImagePreview() {
         const files = this.grid?.modules?.get('core.files');
         if (!files || this._destroyed || this._previewLoaded || this._previewLoading) return;
+        const generation = this._imagePreviewGeneration || 0;
         this._previewLoading = true;
         let texture = null;
         let keepObjectUrl = false;
         try {
+            const limits = previewLimits(files, this._pendingImagePreviewLimits);
+            this._pendingImagePreviewLimits = undefined;
+            this._imagePreviewLimits = limits;
             const authoritativeSize = await files.api.getAuthoritativeFileSize?.(this.id, this.data);
-            if (Number(authoritativeSize ?? this.data.size) > INLINE_IMAGE_PREVIEW_MAX_BYTES) return;
+            if (!this._imagePreviewCurrent(generation)) return;
+            if (Number(authoritativeSize ?? this.data.size) > limits.imageMaxBytes) return;
             const blob = files.api.getFileBlob?.(this.id) || null;
             let url = null;
             if (this.data.hash && await files.api.hasBlobFor?.(this.data.hash)) {
@@ -500,7 +542,7 @@ export class FileEntity extends Entity {
                 url = URL.createObjectURL(blob);
                 this._previewObjectUrl = url;
             }
-            if (!url || this._destroyed || !this.imagePlane) return;
+            if (!url || !this._imagePreviewCurrent(generation)) return;
 
             let previewBlob = blob;
             // A restored image can have an HTTP blob URL without a memory
@@ -516,7 +558,7 @@ export class FileEntity extends Entity {
             }
             if (previewBlob && isGifType(this.data.mimeType, this.data.name)) {
                 previewBlob = await configureGifLoop(previewBlob, this.animationLoops());
-                if (this._destroyed || !this.imagePlane) return;
+                if (!this._imagePreviewCurrent(generation)) return;
                 if (this._previewObjectUrl) URL.revokeObjectURL(this._previewObjectUrl);
                 url = URL.createObjectURL(previewBlob);
                 this._previewObjectUrl = url;
@@ -534,7 +576,7 @@ export class FileEntity extends Entity {
             });
             const needsFrameUpdates = await animationCheck;
 
-            if (this._destroyed || !this.imagePlane) {
+            if (!this._imagePreviewCurrent(generation)) {
                 texture.dispose();
                 return;
             }
@@ -564,11 +606,17 @@ export class FileEntity extends Entity {
                 texture = createBoundedImageTexture(
                     texture,
                     Number.isFinite(rendererLimit)
-                        ? Math.min(WORLD_IMAGE_PREVIEW_MAX_DIMENSION, rendererLimit)
-                        : WORLD_IMAGE_PREVIEW_MAX_DIMENSION
+                        ? Math.min(limits.imageMaxDimension, rendererLimit)
+                        : limits.imageMaxDimension
                 );
             }
 
+            // The animated decode above awaits again, so re-check before the
+            // texture becomes the visible preview.
+            if (!this._imagePreviewCurrent(generation)) {
+                texture.dispose();
+                return;
+            }
             this._previewTexture = texture;
             this._previewNeedsFrameUpdates = needsFrameUpdates;
             const previewSource = this._animatedImageSource || texture.image;
@@ -606,6 +654,37 @@ export class FileEntity extends Entity {
         }
         this._disposeImagePreview();
         this._loadImagePreview();
+    }
+
+    /**
+     * Re-apply the image/texture preview budget after a settings change.
+     * Oversized sources drop back to the plain frame; a raised budget (or a
+     * new resolution ceiling) re-decodes the picture at the new size.
+     */
+    async applyImagePreviewLimit(configured = undefined) {
+        if (!this.imagePlane || this._destroyed) return false;
+        const files = this.grid?.modules?.get('core.files');
+        if (!files) return false;
+        const limits = previewLimits(files, configured);
+        const authoritativeSize = await files.api.getAuthoritativeFileSize?.(this.id, this.data);
+        if (this._destroyed || !this.imagePlane) return false;
+        this._imagePreviewLimits = limits;
+        // A decode already in flight captured the previous budget. Retire it
+        // here so it cannot paint an over-budget or over-resolution texture
+        // after this call decides what the preview should be.
+        this._imagePreviewGeneration = (this._imagePreviewGeneration || 0) + 1;
+        if (Number(authoritativeSize ?? this.data.size) > limits.imageMaxBytes) {
+            this._pendingImagePreviewLimits = undefined;
+            this._previewReloadPending = false;
+            this._disposeImagePreview();
+            this.imagePlane.material.needsUpdate = true;
+            return false;
+        }
+        // Resolution ceilings are baked into the decoded texture, so a loaded
+        // preview has to be rebuilt rather than merely re-checked.
+        this._pendingImagePreviewLimits = configured === undefined ? undefined : limits;
+        this._reloadImagePreview();
+        return true;
     }
 
     // Preserve an image's natural proportions while fitting it inside the
@@ -651,12 +730,15 @@ export class FileEntity extends Entity {
 
         const rendererLimit = Number(this.grid?.modules?.get('core.scene')
             ?.renderer?.capabilities?.maxTextureSize);
+        const animatedLimit = previewLimits(
+            this.grid?.modules?.get('core.files'),
+            this._imagePreviewLimits).animatedImageMaxDimension;
         const size = constrainImagePreviewDimensions(
             width,
             height,
             Number.isFinite(rendererLimit)
-                ? Math.min(WORLD_ANIMATED_IMAGE_PREVIEW_MAX_DIMENSION, rendererLimit)
-                : WORLD_ANIMATED_IMAGE_PREVIEW_MAX_DIMENSION
+                ? Math.min(animatedLimit, rendererLimit)
+                : animatedLimit
         );
         const canvas = documentRef.createElement('canvas');
         canvas.width = size.width;
@@ -1742,11 +1824,13 @@ export class FileEntity extends Entity {
             }
 
             const vertexCount = countModelVertices(model);
-            if (vertexCount > INLINE_MODEL_PREVIEW_MAX_VERTICES) {
+            const vertexLimit = previewLimits(files).modelMaxVertices;
+            if (vertexCount > vertexLimit) {
                 this._disposeModelObject(model);
                 console.warn(`[FileEntity] Skipping complex model preview (${vertexCount.toLocaleString()} vertices)`);
                 return;
             }
+            this._modelVertexCount = vertexCount;
 
             // Normalize to icon scale: fit inside ~0.6 units, centered on the
             // group origin (users can scale up via Properties).
@@ -1801,6 +1885,7 @@ export class FileEntity extends Entity {
             for (const child of [...this.modelGroup.children]) this._disposeModelObject(child);
         }
         this._modelLoaded = false;
+        this._modelVertexCount = 0;
     }
 
     async applyModelPreviewLimit(limitBytes = undefined) {
@@ -1810,7 +1895,12 @@ export class FileEntity extends Entity {
         const authoritativeSize = await files.api.getAuthoritativeFileSize?.(this.id, this.data);
         if (this._destroyed) return false;
         const limit = modelPreviewLimit(files, limitBytes);
-        if (Number(authoritativeSize ?? this.data.size) > limit) {
+        // A lowered geometry budget also has to unload an already-parsed
+        // model; vertex count is only known once the source has been read.
+        const vertexLimit = previewLimits(files).modelMaxVertices;
+        const overVertexBudget = this._modelLoaded
+            && Number(this._modelVertexCount || 0) > vertexLimit;
+        if (Number(authoritativeSize ?? this.data.size) > limit || overVertexBudget) {
             this._modelPreviewGeneration = (this._modelPreviewGeneration || 0) + 1;
             this._dispose3DModelPreview();
             this.applyModelVisibility();
