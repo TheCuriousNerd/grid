@@ -3324,6 +3324,7 @@ export class WorldInteractions {
                     || componentViewState;
                 current?._disposeFileDataView?.();
                 current?._disposeComponentEditor?.();
+                current?._disposePropertyEdits?.();
             };
             const tabs = new Map();
             const persistSelectedTab = () => {
@@ -3759,6 +3760,16 @@ export class WorldInteractions {
         const content = document.createElement('div');
         const displayedTransform = this._visibleTransform(entity);
 
+        // Transform fields preview before they commit, so an edit can still be
+        // open when the pane goes away. Removing a focused input fires no blur
+        // or change, which would strand the edit — and with it the attachment
+        // suspend it holds — so settlement is also registered with the pane's
+        // disposal path (tab switch, window refresh, close, core.ui reload).
+        const pendingFieldEdits = new Set();
+        content._disposePropertyEdits = () => {
+            for (const settle of [...pendingFieldEdits]) settle();
+        };
+
         const addRow = (labelText, ...controls) => {
             const row = document.createElement('div');
             row.style.cssText = 'display:flex;align-items:center;gap:4px;margin-bottom:8px;';
@@ -3785,17 +3796,23 @@ export class WorldInteractions {
             // taken at the first preview and released when the field commits,
             // so a run of arrow-key steps stays one undo entry.
             let pendingBefore = null;
-            const preview = () => {
-                const v = parseFloat(input.value);
-                if (Number.isNaN(v)) return;
-                if (!pendingBefore) pendingBefore = this._beginTransformEdit([entity]);
-                onChange(v);
-            };
             const settle = () => {
                 if (!pendingBefore) return;
                 const before = pendingBefore;
                 pendingBefore = null;
+                // Drop the registration before committing: the commit can
+                // refresh this window, which disposes the pane re-entrantly.
+                pendingFieldEdits.delete(settle);
                 this._pushTransformUndo('edit', before);
+            };
+            const preview = () => {
+                const v = parseFloat(input.value);
+                if (Number.isNaN(v)) return;
+                if (!pendingBefore) {
+                    pendingBefore = this._beginTransformEdit([entity]);
+                    pendingFieldEdits.add(settle);
+                }
+                onChange(v);
             };
             input.addEventListener('input', preview);
             input.addEventListener('change', () => {
