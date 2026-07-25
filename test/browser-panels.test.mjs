@@ -732,36 +732,101 @@ test('a panel partition blackholes hostnames that RESOLVE to loopback', () => {
     const script = Buffer.from(
         panel.proxies[0].pacScript.replace(/^data:[^,]+,/, ''), 'base64'
     ).toString('utf8');
-    const answers = {
+    // Answers per family. `dnsResolve` is IPv4-ONLY, which is the whole reason
+    // the script also consults dnsResolveEx: a name answering only with `::1`
+    // returns nothing dnsResolve can express.
+    const v4 = {
         'example.com': '93.184.216.34',
         '127.0.0.1.nip.io': '127.0.0.1',
         'localtest.me': '127.0.0.1',
-        'unresolvable.invalid': null,
-        'zero.example': '0.0.0.0'
+        'zero.example': '0.0.0.0',
+        'dual.example': '93.184.216.34'
+    };
+    const all = {
+        'example.com': '93.184.216.34',
+        '127.0.0.1.nip.io': '127.0.0.1',
+        'localtest.me': '127.0.0.1',
+        'zero.example': '0.0.0.0',
+        // IPv6 loopback only — the case an IPv4-only script sends DIRECT.
+        'ip6.example': '::1',
+        'ip6-unspecified.example': '::',
+        'mapped.example': '::ffff:127.0.0.1',
+        // A public answer AND a loopback one, so every address must be checked
+        // rather than only the first.
+        'dual.example': '93.184.216.34;::1'
+    };
+    const toV6 = (ip) => {
+        // Enough of an expansion for the prefixes this script uses.
+        if (ip.includes('.') && !ip.includes(':')) {
+            const [a, b, c, d] = ip.split('.').map(Number);
+            return [0, 0, 0, 0, 0, 0, (a << 8) | b, (c << 8) | d];
+        }
+        if (ip.startsWith('::ffff:') && ip.includes('.')) {
+            const [a, b, c, d] = ip.slice(7).split('.').map(Number);
+            return [0, 0, 0, 0, 0, 0xffff, (a << 8) | b, (c << 8) | d];
+        }
+        const halves = ip.split('::');
+        const parse = (part) => (part ? part.split(':').filter(Boolean).map((g) => parseInt(g, 16)) : []);
+        const head = parse(halves[0]);
+        const tail = halves.length > 1 ? parse(halves[1]) : [];
+        return [...head, ...new Array(8 - head.length - tail.length).fill(0), ...tail];
     };
     const sandbox = {
-        dnsResolve: (host) => answers[host] ?? null,
+        dnsResolve: (host) => v4[host] ?? null,
+        dnsResolveEx: (host) => all[host] ?? null,
         isInNet: (ip, pattern, mask) => {
-            if (!ip) return false;
+            if (!ip || ip.includes(':')) return false;
             const octets = (value) => value.split('.').map(Number);
             const [a, b, c, d] = octets(ip);
             const [pa, pb, pc, pd] = octets(pattern);
             const [ma, mb, mc, md] = octets(mask);
             return ((a & ma) === (pa & ma)) && ((b & mb) === (pb & mb))
                 && ((c & mc) === (pc & mc)) && ((d & md) === (pd & md));
+        },
+        // Prefix form, matching Chromium's IPv6-capable extension.
+        isInNetEx: (ip, prefix) => {
+            if (!ip) return false;
+            const [pattern, bitsText] = prefix.split('/');
+            const bits = Number(bitsText);
+            const isV4Prefix = pattern.includes('.') && !pattern.includes(':');
+            if (isV4Prefix) {
+                if (ip.includes(':')) return false;
+                const value = (text) => text.split('.').reduce((acc, part) => (acc << 8) | Number(part), 0) >>> 0;
+                const mask = bits === 0 ? 0 : (0xffffffff << (32 - bits)) >>> 0;
+                return (value(ip) & mask) === (value(pattern) & mask);
+            }
+            const left = toV6(ip);
+            const right = toV6(pattern);
+            let remaining = bits;
+            for (let index = 0; index < 8 && remaining > 0; index++) {
+                const width = Math.min(16, remaining);
+                const mask = width === 0 ? 0 : (0xffff << (16 - width)) & 0xffff;
+                if ((left[index] & mask) !== (right[index] & mask)) return false;
+                remaining -= width;
+            }
+            return true;
         }
     };
     // eslint-disable-next-line no-new-func
     const FindProxyForURL = new Function(
-        'dnsResolve', 'isInNet', `${script}; return FindProxyForURL;`
-    )(sandbox.dnsResolve, sandbox.isInNet);
+        'dnsResolve', 'dnsResolveEx', 'isInNet', 'isInNetEx',
+        `${script}; return FindProxyForURL;`
+    )(sandbox.dnsResolve, sandbox.dnsResolveEx, sandbox.isInNet, sandbox.isInNetEx);
 
     // A public host browses normally.
     assert.equal(FindProxyForURL('https://example.com/', 'example.com'), 'DIRECT');
-    // The cases the name filter cannot see.
+    // The IPv4 cases the name filter cannot see.
     assert.equal(FindProxyForURL('http://127.0.0.1.nip.io:312/', '127.0.0.1.nip.io'), 'PROXY 0.0.0.0:1');
     assert.equal(FindProxyForURL('http://localtest.me/', 'localtest.me'), 'PROXY 0.0.0.0:1');
     assert.equal(FindProxyForURL('http://zero.example/', 'zero.example'), 'PROXY 0.0.0.0:1');
+    // IPv6, which an IPv4-only script sends DIRECT. Verified against real
+    // Electron 43 too: `ip6-localhost` resolves to ::1 alone on this machine and
+    // was DIRECT before this and is refused after.
+    assert.equal(FindProxyForURL('http://ip6.example/', 'ip6.example'), 'PROXY 0.0.0.0:1');
+    assert.equal(FindProxyForURL('http://ip6-unspecified.example/', 'ip6-unspecified.example'), 'PROXY 0.0.0.0:1');
+    assert.equal(FindProxyForURL('http://mapped.example/', 'mapped.example'), 'PROXY 0.0.0.0:1');
+    // One public answer does not excuse a loopback one alongside it.
+    assert.equal(FindProxyForURL('http://dual.example/', 'dual.example'), 'PROXY 0.0.0.0:1');
     // A name that does not resolve is left alone rather than being blackholed —
     // the load fails on its own, and guessing would break split-horizon DNS.
     assert.equal(FindProxyForURL('http://unresolvable.invalid/', 'unresolvable.invalid'), 'DIRECT');

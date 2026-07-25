@@ -1416,11 +1416,71 @@ test('maximize is offered only where it means something', (t) => {
     });
     assert.equal(placed.maximizeBtn.hidden, true);
     assert.equal(placed.toggleMaximize(), false);
-    // Placement clears the maximized rect: coming back restores prev2D instead,
-    // so the saved rect would be stale.
     manager._restoreTo2D(placed);
     assert.equal(placed.isMaximized(), false);
     assert.equal(placed.maximizeBtn.hidden, false);
+});
+
+test('placing a maximized window un-maximizes it first', async (t) => {
+    // The trap this closes: _restoreTo2D restores prev2D's left/top only, so a
+    // maximized window that was placed and then retracted kept its viewport-sized
+    // element while the chrome reported it as unmaximized — the saved rect was
+    // unreachable and the next Maximize click would capture the maximized size as
+    // the "previous" one. Un-maximizing before placement means no maximized state
+    // can survive a placement at all.
+    const { grid, manager } = createHarness(t);
+    const spawned = [];
+    const entity = {
+        id: 'anchor-3',
+        data: {},
+        position: new THREE.Vector3(),
+        rotation: new THREE.Euler(),
+        scale: new THREE.Vector3(1, 1, 1)
+    };
+    const camera = new THREE.PerspectiveCamera(75, 16 / 9);
+    camera.position.set(0, 1.6, 0);
+    camera.lookAt(0, 1.6, -3);
+    camera.updateMatrixWorld(true);
+    grid.modules.get = (id) => {
+        if (id === 'core.scene') return { camera };
+        if (id === 'core.entities') {
+            return {
+                api: {
+                    async spawn(type, data) { spawned.push({ type, data }); return entity; },
+                    get: () => entity,
+                    remove() {}
+                }
+            };
+        }
+        return null;
+    };
+
+    const win = manager.create({ title: 'Notes', width: 340, height: 260, resizable: true });
+    win.el.style.left = '150px';
+    win.el.style.top = '100px';
+    win.el.getBoundingClientRect = () => ({
+        width: Number.parseInt(win.el.style.width || '340', 10),
+        height: Number.parseInt(win.el.style.height || '260', 10),
+        left: Number.parseInt(win.el.style.left || '150', 10),
+        top: Number.parseInt(win.el.style.top || '100', 10)
+    });
+
+    assert.equal(win.toggleMaximize(), true);
+    assert.equal(win.isMaximized(), true);
+    assert.equal(win.el.style.width, `${window.innerWidth - 40}px`);
+
+    await win.toggle3D();
+
+    // Restored before the placement rect was measured, so the anchor records the
+    // window's own size rather than the whole viewport — placing a screen-filling
+    // window would otherwise have produced an enormous panel in the world.
+    assert.equal(win.isMaximized(), false);
+    assert.equal(win.el.style.width, '340px');
+    assert.equal(win.el.style.height, '260px');
+    assert.equal(win.maximizeBtn.title, 'Maximize');
+    assert.equal(spawned.length, 1);
+    assert.equal(spawned[0].data.width, 340);
+    assert.equal(spawned[0].data.height, 260);
 });
 
 test('a pending size commit never outlives its window or its placement', (t) => {

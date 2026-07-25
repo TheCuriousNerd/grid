@@ -44,12 +44,40 @@ import { isLoopbackHostname } from './browser-urls.js';
 // does buy is every OTHER service on the user's machine — local model servers,
 // notebooks, admin panels, forwarded ports — which Grid's server-side guards
 // cannot protect at all.
+// Both address families, because `dnsResolve` is IPv4-ONLY: a hostname whose only
+// answer is `::1` resolves to nothing it can express and would take the DIRECT
+// branch, reaching IPv6-bound local services. Measured on Electron 43 with an
+// IPv4-only script: `ip6-localhost` (which this machine resolves to `::1` alone)
+// came back DIRECT while `127.0.0.1.nip.io` was correctly blocked.
+//
+// `dnsResolveEx` returns a semicolon-separated list of ALL addresses and
+// `isInNetEx` takes prefix notation; both are Chromium's IPv6-capable PAC
+// extensions and both were verified working here. Every address is checked, not
+// just the first — a name answering with one public and one loopback address must
+// be refused on the loopback one.
 const LOOPBACK_BLACKHOLE_PAC = [
     'function FindProxyForURL(url, host) {',
-    '  var ip = dnsResolve(host);',
-    '  if (!ip) return "DIRECT";',
-    '  if (isInNet(ip, "127.0.0.0", "255.0.0.0")) return "PROXY 0.0.0.0:1";',
-    '  if (isInNet(ip, "0.0.0.0", "255.255.255.255")) return "PROXY 0.0.0.0:1";',
+    '  var BLOCK = "PROXY 0.0.0.0:1";',
+    '  var v4 = null;',
+    '  try { v4 = dnsResolve(host); } catch (e) { v4 = null; }',
+    '  if (v4 && isInNet(v4, "127.0.0.0", "255.0.0.0")) return BLOCK;',
+    '  if (v4 && isInNet(v4, "0.0.0.0", "255.255.255.255")) return BLOCK;',
+    '  var all = null;',
+    '  try { all = dnsResolveEx(host); } catch (e) { all = null; }',
+    '  if (!all) return "DIRECT";',
+    '  var list = all.split(";");',
+    '  for (var i = 0; i < list.length; i++) {',
+    '    var ip = list[i].replace(/^\\s+|\\s+$/g, "");',
+    '    if (!ip) continue;',
+    '    if (isInNetEx(ip, "127.0.0.0/8")) return BLOCK;',
+    '    if (isInNetEx(ip, "0.0.0.0/32")) return BLOCK;',
+    '    if (isInNetEx(ip, "::1/128")) return BLOCK;',
+    '    if (isInNetEx(ip, "::/128")) return BLOCK;',
+    // The IPv4-mapped and IPv4-compatible spellings of the same addresses.
+    '    if (isInNetEx(ip, "::ffff:127.0.0.0/104")) return BLOCK;',
+    '    if (isInNetEx(ip, "::ffff:0.0.0.0/128")) return BLOCK;',
+    '    if (isInNetEx(ip, "::127.0.0.0/104")) return BLOCK;',
+    '  }',
     '  return "DIRECT";',
     '}'
 ].join('\n');

@@ -2803,6 +2803,17 @@ export class WindowManager {
         // programmatic place-in-world request (the visible button itself is
         // inaccessible while minimized).
         if (win.minimized) this._restoreMinimized(win, { focus: false });
+        // Same reasoning for maximized, and it is the fix for a real trap: a
+        // maximized window placed and then retracted kept its viewport-sized
+        // element (_restoreTo2D restores prev2D's left/top only) while the chrome
+        // reported it as unmaximized, so the saved rect was unreachable and the
+        // next Maximize click captured the maximized size as the "previous" one.
+        // Un-maximizing first means no maximized state can survive a placement —
+        // and placing a screen-filling window would have produced an enormous
+        // world panel anyway.
+        if (win.preMaximize !== null && !win.entityId) {
+            this._toggleMaximize(win, { maximized: false });
+        }
 
         if (win.entityId) {
             if (win.ownsEntity) {
