@@ -25,6 +25,8 @@ export default {
         this.api.getRemotePresences = this.api.getRemotePresences.bind(this);
         this.api.getPresence = this.api.getPresence.bind(this);
         this.api.getAvatarEntity = this.api.getAvatarEntity.bind(this);
+        this.api.isColocated = this.api.isColocated.bind(this);
+        this.api.getColocatedPublicKeys = this.api.getColocatedPublicKeys.bind(this);
         this.api.setBroadcastRate = this.api.setBroadcastRate.bind(this);
         this.api.on = this.api.on.bind(this);
         this.api.off = this.api.off.bind(this);
@@ -138,6 +140,17 @@ export default {
         // Get avatar entity for a user
         getAvatarEntity(publicKey) {
             return this.manager.getAvatarEntity(publicKey);
+        },
+
+        // Whether a remote user reports being in the space we are in. Pass
+        // { requireActivity: true } when an unplaceable peer must count as
+        // "not here" rather than "probably here".
+        isColocated(publicKey, options = {}) {
+            return this.manager.isColocated(publicKey, options);
+        },
+
+        getColocatedPublicKeys(options = {}) {
+            return this.manager.getColocatedPublicKeys(options);
         },
 
         // Set broadcast rate in Hz

@@ -1,3 +1,5 @@
+import { DEFAULT_FILE_DATA_POLICY } from '../files/FileManager.js';
+
 const KIB = 1024;
 const MIB = KIB * 1024;
 const GIB = MIB * 1024;
@@ -210,7 +212,8 @@ function normalizeUsage(raw = {}) {
 function normalizePolicy(raw = {}) {
     return {
         raw,
-        autoDownload: raw.autoDownload || raw.mode || raw.autoDownloadMode || 'never',
+        autoDownload: raw.autoDownload || raw.mode || raw.autoDownloadMode
+            || DEFAULT_FILE_DATA_POLICY.autoDownload,
         smallFileThreshold: firstNumber(raw.autoDownloadMaxBytes, raw.smallFileThreshold,
             raw.smallFileThresholdBytes, 25 * MIB),
         remoteCacheCap: firstNumber(raw.remoteCacheCapBytes, raw.remoteCacheCap,
@@ -1336,7 +1339,7 @@ function createStorageRulesPane(grid, notify) {
         const policy = normalizePolicy(await api.getDownloadCachePolicy() || {});
         if (!pane.isConnected) return;
         mode.value = ['never', 'small', 'always'].includes(policy.autoDownload)
-            ? policy.autoDownload : 'never';
+            ? policy.autoDownload : DEFAULT_FILE_DATA_POLICY.autoDownload;
         threshold.value = String(Math.round((policy.smallFileThreshold / MIB) * 100) / 100);
         cap.value = String(Math.round((policy.remoteCacheCap / GIB) * 100) / 100);
         age.value = String(Math.max(1, Math.round(policy.cleanupAfterDays)));
