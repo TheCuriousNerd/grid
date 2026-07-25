@@ -83,7 +83,7 @@ export function createModelGLTFLoader() {
 // Model parsers can expand a compact source file into substantially larger CPU
 // and GPU allocations. File objects and Model components share these guards so
 // attaching an asset through either authoring path has the same safety policy.
-export const DEFAULT_INLINE_MODEL_PREVIEW_MAX_BYTES = 16 * 1024 * 1024;
+export const DEFAULT_INLINE_MODEL_PREVIEW_MAX_BYTES = 50 * 1024 * 1024;
 export const INLINE_MODEL_PREVIEW_MAX_VERTICES = 2_000_000;
 
 export function resolveModelPreviewLimit(configured) {
@@ -91,6 +91,16 @@ export function resolveModelPreviewLimit(configured) {
     return Number.isFinite(value) && value >= 0
         ? Math.floor(value)
         : DEFAULT_INLINE_MODEL_PREVIEW_MAX_BYTES;
+}
+
+// Both guards are user-configurable in Cyberdeck → Data → Previews. An
+// unconfigured or malformed value falls back to the built-in budget rather
+// than to "no limit".
+export function resolveModelVertexLimit(configured) {
+    const value = Number(configured);
+    return Number.isFinite(value) && value >= 0
+        ? Math.floor(value)
+        : INLINE_MODEL_PREVIEW_MAX_VERTICES;
 }
 
 export function countModelVertices(model) {
