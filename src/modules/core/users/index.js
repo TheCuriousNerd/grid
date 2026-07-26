@@ -31,6 +31,10 @@ export default {
         this.api.getUserById = this.api.getUserById.bind(this);
         this.api.addRemoteUser = this.api.addRemoteUser.bind(this);
         this.api.removeRemoteUser = this.api.removeRemoteUser.bind(this);
+        this.api.rememberPeer = this.api.rememberPeer.bind(this);
+        this.api.getKnownPeer = this.api.getKnownPeer.bind(this);
+        this.api.getKnownPeers = this.api.getKnownPeers.bind(this);
+        this.api.forgetPeer = this.api.forgetPeer.bind(this);
         this.api.getFriends = this.api.getFriends.bind(this);
         this.api.isFriend = this.api.isFriend.bind(this);
         this.api.getFriendRequests = this.api.getFriendRequests.bind(this);
@@ -56,6 +60,7 @@ export default {
             : null;
 
         this.friends?.destroy?.();
+        this.manager?.destroy?.();
         this.manager = null;
         this.friends = null;
         if (state) return state;
@@ -92,6 +97,24 @@ export default {
 
         removeRemoteUser(userId) {
             return this.manager.removeRemoteUser(userId);
+        },
+
+        // Last-known identity for a public key, kept across disconnects and
+        // restarts so offline people still read as a name.
+        rememberPeer(record) {
+            return this.manager.rememberPeer(record);
+        },
+
+        getKnownPeer(publicKey) {
+            return this.manager.getKnownPeer(publicKey);
+        },
+
+        getKnownPeers() {
+            return this.manager.getKnownPeers();
+        },
+
+        forgetPeer(publicKey) {
+            return this.manager.forgetPeer(publicKey);
         },
 
         // Friends API

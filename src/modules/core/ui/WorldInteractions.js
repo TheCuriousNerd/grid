@@ -3467,6 +3467,10 @@ export class WorldInteractions {
                     || known.name || fallbackName || `${publicKey.slice(0, 12)}…`
             });
         };
+        // Last-known names first; live sources are added after and win.
+        for (const peer of users?.api?.getKnownPeers?.() || []) {
+            if (peer?.name) add(peer);
+        }
         for (const friend of users?.api?.getFriends?.() || []) add(friend, 'Friend');
         for (const user of users?.api?.getRemoteUsers?.() || []) add(user, 'Connected user');
         for (const remote of presence?.api?.getRemotePresences?.() || []) add(remote);
