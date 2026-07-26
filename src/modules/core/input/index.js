@@ -35,6 +35,14 @@ export default {
             this.controller.restoreState(previous);
         }
 
+        // Keyless actions belong to the module that declared them, so an
+        // unload has to take them with it — otherwise the keybind editor keeps
+        // offering a row whose listeners are gone. The user's own binding for
+        // it is left alone, because re-enabling the module should not mean
+        // rebinding the key they chose.
+        this._onModuleUnloaded = ({ id }) => this.controller?.purgeActionsByOwner(id);
+        grid.modules.on?.('module:unloaded', this._onModuleUnloaded);
+
         // Bind API methods to maintain correct 'this' context
         this.api.getKeys = this.api.getKeys.bind(this);
         this.api.getMouseDelta = this.api.getMouseDelta.bind(this);
@@ -60,6 +68,10 @@ export default {
     },
 
     onUnload(grid, { reloading } = {}) {
+        if (this._onModuleUnloaded) {
+            grid.modules.off?.('module:unloaded', this._onModuleUnloaded);
+            this._onModuleUnloaded = null;
+        }
         const state = reloading ? this.controller?.captureState() : null;
         this.controller?.dispose();
         this.controller = null;
@@ -134,8 +146,14 @@ export default {
 
         // Declare an action that ships without a key. It gets a row in the
         // keybind editor and stays inert until the user gives it one.
-        registerAction(action) {
-            return this.controller.registerAction(action);
+        // Returns a disposer; passing the owning module id also lets the
+        // registration be purged automatically when that module unloads.
+        registerAction(action, options = {}) {
+            return this.controller.registerAction(action, options);
+        },
+
+        unregisterAction(action) {
+            return this.controller.unregisterAction(action);
         },
 
         // Actions the editor should list, including ones the user emptied.

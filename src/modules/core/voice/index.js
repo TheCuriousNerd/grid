@@ -55,6 +55,11 @@ export default {
             input.api.off?.(PUSH_TO_TALK_ACTION, this._onPushToTalkDown);
             input.api.offRelease?.(PUSH_TO_TALK_ACTION, this._onPushToTalkUp);
         }
+        // The action row goes with the module that answers it. core.input
+        // purges by owner too, so this only matters when core.input outlives
+        // us in the other order.
+        this._disposeAction?.();
+        this._disposeAction = null;
         this._onPushToTalkDown = null;
         this._onPushToTalkUp = null;
 
@@ -75,7 +80,9 @@ export default {
     _bindPushToTalk() {
         const input = this.grid.modules.get('core.input');
         if (!input?.api?.registerAction) return;
-        input.api.registerAction(PUSH_TO_TALK_ACTION);
+        this._disposeAction = input.api.registerAction(PUSH_TO_TALK_ACTION, {
+            owner: this.grid.moduleId || 'core.voice'
+        });
         this._onPushToTalkDown = () => this.manager?.setPushToTalkActive(true);
         this._onPushToTalkUp = () => this.manager?.setPushToTalkActive(false);
         input.api.on(PUSH_TO_TALK_ACTION, this._onPushToTalkDown);

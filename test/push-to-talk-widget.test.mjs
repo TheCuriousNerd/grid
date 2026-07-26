@@ -157,6 +157,21 @@ class FakeDocument {
     constructor() {
         this.head = new FakeElement('head');
         this.body = new FakeElement('body');
+        this.visibilityState = 'visible';
+        this.listeners = new Map();
+    }
+
+    addEventListener(type, listener) {
+        if (!this.listeners.has(type)) this.listeners.set(type, new Set());
+        this.listeners.get(type).add(listener);
+    }
+
+    removeEventListener(type, listener) {
+        this.listeners.get(type)?.delete(listener);
+    }
+
+    dispatch(type) {
+        for (const listener of [...(this.listeners.get(type) || [])]) listener({});
     }
 
     createElement(tagName) {
@@ -336,6 +351,13 @@ function harness(t, {
         },
         release: () => {
             for (const fn of [...(windowListeners.get('mouseup') || [])]) fn({});
+        },
+        blurWindow: () => {
+            for (const fn of [...(windowListeners.get('blur') || [])]) fn({});
+        },
+        hidePage: () => {
+            document.visibilityState = 'hidden';
+            document.dispatch('visibilitychange');
         }
     };
 }
@@ -456,6 +478,84 @@ test('the first press turns the microphone on', async (t) => {
 
     assert.equal(voice.isEnabled(), true);
     assert.equal(h.button().classList.contains('grid-ptt--off'), false);
+});
+
+test('the first press does not mute the microphone it just turned on', async (t) => {
+    const voice = fakeVoice({ enabled: false });
+    const h = harness(t, { voice });
+    await flush();
+
+    // Voice activation is the mode where a click means mute, so enabling and
+    // then falling through would need a second click before anyone could hear
+    // you — from a button that says "click to turn it on".
+    h.press();
+    await flush();
+    h.release();
+    assert.equal(voice.isEnabled(), true);
+    assert.equal(voice.isMuted(), false);
+    assert.equal(h.button().classList.contains('grid-ptt--muted'), false);
+
+    // The next click is an ordinary mute.
+    h.press();
+    await flush();
+    h.release();
+    assert.equal(voice.isMuted(), true);
+});
+
+test('the first press in push to talk both enables and starts the hold', async (t) => {
+    const voice = fakeVoice({ enabled: false });
+    voice.state.mode = 'push-to-talk';
+    const h = harness(t, { settings: { voiceTransmitMode: 'push-to-talk' }, voice });
+    await flush();
+
+    h.press();
+    await flush();
+    assert.equal(voice.isEnabled(), true);
+    assert.equal(voice.state.held, true, 'the press it was already making still counts');
+
+    h.release();
+    assert.equal(voice.state.held, false);
+});
+
+test('losing the window mid-hold closes the microphone', async (t) => {
+    const voice = fakeVoice({ enabled: true });
+    voice.state.mode = 'push-to-talk';
+    const h = harness(t, { settings: { voiceTransmitMode: 'push-to-talk' }, voice });
+    await flush();
+
+    h.press();
+    await flush();
+    assert.equal(voice.state.held, true);
+
+    // Alt-Tab: the mouseup happens somewhere this document never hears about,
+    // and mousedown suppressed the default that would have focused the button,
+    // so its own blur cannot cover this either.
+    h.blurWindow();
+    assert.equal(voice.state.held, false);
+    assert.equal(h.windowListeners.get('mouseup')?.size || 0, 0,
+        'and the press listeners come off with it');
+    assert.equal(h.windowListeners.get('mousemove')?.size || 0, 0);
+
+    // A press after that still works, rather than being wedged.
+    h.press();
+    await flush();
+    assert.equal(voice.state.held, true);
+    h.release();
+    assert.equal(voice.state.held, false);
+});
+
+test('a backgrounded tab closes a held microphone too', async (t) => {
+    const voice = fakeVoice({ enabled: true });
+    voice.state.mode = 'push-to-talk';
+    const h = harness(t, { settings: { voiceTransmitMode: 'push-to-talk' }, voice });
+    await flush();
+
+    h.press();
+    await flush();
+    assert.equal(voice.state.held, true);
+
+    h.hidePage();
+    assert.equal(voice.state.held, false);
 });
 
 test('a microphone Grid is refused says so rather than looking on', async (t) => {

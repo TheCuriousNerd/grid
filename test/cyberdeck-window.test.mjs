@@ -2632,7 +2632,8 @@ function settingsHarness(t, {
     audioDevices = null,
     canSelectOutputDevice = true,
     microphoneEnabled = false,
-    microphoneError = null
+    microphoneError = null,
+    voiceLoaded = true
 } = {}) {
     const previousDocument = globalThis.document;
     const document = new FakeDocument();
@@ -2659,13 +2660,19 @@ function settingsHarness(t, {
 
     const writes = [];
     const events = [];
+    const moduleListeners = new Map();
     const widgetCalls = [];
     const bindingCalls = [];
     const notifications = [];
     const stored = { ...settings };
     const voiceCalls = [];
+    const voiceListeners = new Map();
     let startup = startupPreference;
     let micOn = microphoneEnabled;
+    let voiceUp = voiceLoaded;
+    const emitVoice = (event) => {
+        for (const cb of [...(voiceListeners.get(event) || [])]) cb({});
+    };
 
     // Untagged by default so assertions stay literal; a test that cares which
     // instance was written to swaps in a tagged one.
@@ -2713,7 +2720,13 @@ function settingsHarness(t, {
                     return { api: { canSelectOutputDevice: () => canSelectOutputDevice } };
                 }
                 if (id === 'core.voice') {
+                    if (!voiceUp) return null;
                     return { api: {
+                        on: (event, cb) => {
+                            if (!voiceListeners.has(event)) voiceListeners.set(event, new Set());
+                            voiceListeners.get(event).add(cb);
+                        },
+                        off: (event, cb) => voiceListeners.get(event)?.delete(cb),
                         isEnabled: () => micOn,
                         async enableMicrophone() {
                             voiceCalls.push({ op: 'enable' });
@@ -2735,15 +2748,29 @@ function settingsHarness(t, {
                 }
                 return null;
             },
-            on() {},
-            off() {},
-            emit(event, payload) { events.push({ event, payload }); }
+            on(event, listener) {
+                if (!moduleListeners.has(event)) moduleListeners.set(event, new Set());
+                moduleListeners.get(event).add(listener);
+            },
+            off(event, listener) { moduleListeners.get(event)?.delete(listener); },
+            emit(event, payload) {
+                events.push({ event, payload });
+                for (const listener of [...(moduleListeners.get(event) || [])]) listener(payload);
+            }
         }
     };
 
     return {
         grid, document, writes, events, widgetCalls, bindingCalls, notifications,
         voiceCalls, inputApi,
+        loadVoice: () => {
+            voiceUp = true;
+            grid.modules.emit('module:loaded', { id: 'core.voice' });
+        },
+        setMicrophoneEnabled: (on) => {
+            micOn = on === true;
+            emitVoice(micOn ? 'microphone-enabled' : 'microphone-disabled');
+        },
         // Stand in for a core.input hot reload: modules.get returns the new
         // instance from here on, exactly as it would after a swap.
         swapInput: (tag) => { inputApi = makeInputApi(tag); },
@@ -3385,6 +3412,35 @@ test('The Sound microphone toggle turns the microphone on and reports a refusal'
     await flush();
     assert.equal(refusedBox.checked, false, 'the toggle does not claim a microphone it never got');
     assert.match(refused.notifications.at(-1), /Permission denied/);
+});
+
+test('The Sound microphone toggle waits for core.voice instead of giving up', async (t) => {
+    // core.ui loads before core.voice, so a pane built early finds no module
+    // at all; a one-time lookup would leave the control dead for its lifetime.
+    const harness = settingsHarness(t, { voiceLoaded: false });
+    const pane = createSoundPane(harness.grid);
+    await pane._ready;
+    await flush();
+
+    const box = pane.querySelector('.cyb-sound-mic-toggle');
+    assert.equal(box.disabled, true);
+    assert.match(box.title, /unavailable/);
+
+    harness.loadVoice();
+    assert.equal(box.disabled, false, 'the control comes alive when the module does');
+    assert.equal(box.title, '');
+
+    // And it follows the microphone however it was turned on — the round
+    // push-to-talk button drives the same state.
+    harness.setMicrophoneEnabled(true);
+    assert.equal(box.checked, true);
+    harness.setMicrophoneEnabled(false);
+    assert.equal(box.checked, false);
+
+    // Disposing the pane releases what it subscribed to.
+    pane._dispose();
+    harness.setMicrophoneEnabled(true);
+    assert.equal(box.checked, false, 'a disposed pane stops listening');
 });
 
 test('Sound settings normalize into the two levels anything is actually played at', () => {

@@ -47,6 +47,7 @@ export class PushToTalkWidget {
         this.mode = VOICE_ACTIVITY_MODE;
         this._unregisterKind = null;
         this._voiceHandlers = null;
+        this._pressListeners = null;
         this._drag = null;
         this._pressing = false;
         this._rafId = null;
@@ -266,8 +267,10 @@ export class PushToTalkWidget {
         // A microphone that was never turned on is the common first press.
         // Turning it on IS the action, in either mode.
         if (!voice.isEnabled?.()) {
+            let enabled = false;
             try {
                 await voice.enableMicrophone?.();
+                enabled = voice.isEnabled?.() === true;
             } catch (error) {
                 this.grid.modules.get('core.ui')?.api?.showNotification?.(
                     `Microphone unavailable: ${error?.message || error}`, 4000);
@@ -275,6 +278,13 @@ export class PushToTalkWidget {
             this._render();
             // The press may already be over, or have become a drag.
             if (!this._pressing || this._drag?.moved) return;
+            // Turning it on was the whole action. Falling through would mute
+            // the microphone the click just opened, in the one mode where
+            // clicking means mute — a button that says "click to turn it on"
+            // must not need a second click before anyone can hear you.
+            // Push to talk still falls through, because there the press has to
+            // start the hold it was already making.
+            if (enabled && this.mode !== PUSH_TO_TALK_MODE) return;
         }
 
         if (this.mode === PUSH_TO_TALK_MODE) {
@@ -287,11 +297,61 @@ export class PushToTalkWidget {
         this._render();
     }
 
+    /**
+     * Everything that can end a mouse press, for as long as one is live.
+     *
+     * mouseup alone is not enough. The window can lose focus mid-press — an
+     * Alt-Tab, a click into another app, the OS taking over — and then the
+     * release happens somewhere this document never hears about. Nothing else
+     * would close the hold, so the microphone would stay open until some later
+     * mouseup wandered back into this window. The button's own blur cannot
+     * cover it either, because mousedown suppresses the default that would
+     * have focused it in the first place.
+     */
+    _attachPressListeners() {
+        if (this._pressListeners) return;
+        const end = () => {
+            this._detachPressListeners();
+            this._stopDrag();
+            this._endPress();
+        };
+        const listeners = {
+            mousemove: (event) => this._onPointerMove(event),
+            mouseup: end,
+            blur: end
+        };
+        for (const [type, handler] of Object.entries(listeners)) {
+            globalThis.window?.addEventListener?.(type, handler);
+        }
+        // A hidden tab never delivers blur on some platforms, and a press that
+        // outlives the page being backgrounded is the same open microphone.
+        const onVisibility = () => {
+            if (globalThis.document?.visibilityState === 'hidden') end();
+        };
+        globalThis.document?.addEventListener?.('visibilitychange', onVisibility);
+        this._pressListeners = { ...listeners, visibilitychange: onVisibility };
+    }
+
+    _detachPressListeners() {
+        const listeners = this._pressListeners;
+        if (!listeners) return;
+        this._pressListeners = null;
+        for (const [type, handler] of Object.entries(listeners)) {
+            if (type === 'visibilitychange') {
+                globalThis.document?.removeEventListener?.(type, handler);
+            } else {
+                globalThis.window?.removeEventListener?.(type, handler);
+            }
+        }
+    }
+
     // Releasing always closes a push-to-talk hold, whatever ended it — the
-    // button being released, focus leaving it, the widget being hidden,
-    // core.ui reloading. An unreported release leaves the microphone open.
+    // button being released, focus leaving the window, the widget being
+    // hidden, core.ui reloading. An unreported release leaves the microphone
+    // open.
     _endPress() {
         this._pressing = false;
+        this._detachPressListeners();
         this._voice?.setPushToTalkActive?.(false);
         this._render();
     }
@@ -388,21 +448,15 @@ export class PushToTalkWidget {
             '<span class="grid-ptt__ring" aria-hidden="true"></span>'
             + '<span class="grid-ptt__glyph" aria-hidden="true">🎙️</span>';
 
-        const onMove = (event) => this._onPointerMove(event);
-        const onUp = () => {
-            globalThis.window?.removeEventListener?.('mousemove', onMove);
-            globalThis.window?.removeEventListener?.('mouseup', onUp);
-            this._stopDrag();
-            this._endPress();
-        };
-
         button.addEventListener('mousedown', (event) => {
             if (event.button !== 0) return;
+            // Suppressing the default is what stops the browser focusing the
+            // button, which is also why this button's own blur event cannot be
+            // what ends a mouse press — see _attachPressListeners.
             event.preventDefault();
             event.stopPropagation();
             this._pressing = true;
-            globalThis.window?.addEventListener?.('mousemove', onMove);
-            globalThis.window?.addEventListener?.('mouseup', onUp);
+            this._attachPressListeners();
             void this._beginPress(event);
         });
 

@@ -71,6 +71,9 @@ export function pushToTalkKeys(grid) {
 export function createSoundPane(grid, { notify = null } = {}) {
     const pane = document.createElement('div');
     pane.className = 'cyb-settings-pane cyb-sound';
+    // Assigned by the async fill below and read at call time, so a dispose
+    // that lands before the settings load still reaches the subscriptions.
+    pane._dispose = () => pane._disposeSound?.();
     pane._ready = fillSoundPane(grid, pane, { notify });
     return pane;
 }
@@ -227,7 +230,7 @@ async function fillSoundPane(grid, pane, { notify }) {
         }
     });
 
-    appendMicrophoneToggle(grid, voice, { say });
+    pane._disposeSound = appendMicrophoneToggle(grid, voice, { say });
 
     // Devices last: enumerating them is the only asynchronous part, and the
     // rest of the pane should not wait behind a permission prompt.
@@ -359,6 +362,8 @@ async function fillDeviceSelects(grid, {
  * The microphone's own on/off. Push to talk gates a microphone that is already
  * open, so without this the mode has nothing to gate until a party or a call
  * happens to turn it on.
+ *
+ * Returns a teardown for the subscriptions below.
  */
 function appendMicrophoneToggle(grid, section, { say }) {
     const row = settingRow(
@@ -369,12 +374,38 @@ function appendMicrophoneToggle(grid, section, { say }) {
     const box = document.createElement('input');
     box.type = 'checkbox';
     box.className = 'cyb-sound-mic-toggle';
-    const voice = grid.modules.get('core.voice');
-    box.checked = voice?.api?.isEnabled?.() === true;
-    box.disabled = !voice?.api?.enableMicrophone;
-    if (box.disabled) box.title = 'The voice module is unavailable';
     row.append(box);
     section.appendChild(row);
+
+    const MIC_EVENTS = ['microphone-enabled', 'microphone-disabled'];
+    const sync = () => {
+        const api = grid.modules.get('core.voice')?.api;
+        box.checked = api?.isEnabled?.() === true;
+        box.disabled = !api?.enableMicrophone;
+        box.title = box.disabled ? 'The voice module is unavailable' : '';
+    };
+
+    // core.ui loads before core.voice, and core.voice can reload on its own
+    // afterwards. Resolving the module once would leave this control disabled
+    // for the life of the pane and listening to an api object that is gone, so
+    // both the state and the subscription are renewed whenever it changes.
+    //
+    // The events matter because this checkbox is not the only thing that turns
+    // the microphone on — the round push-to-talk button drives the same state.
+    let bound = null;
+    const rebind = () => {
+        for (const event of MIC_EVENTS) bound?.off?.(event, sync);
+        bound = grid.modules.get('core.voice')?.api || null;
+        for (const event of MIC_EVENTS) bound?.on?.(event, sync);
+        sync();
+    };
+    rebind();
+
+    const onModuleChanged = ({ id } = {}) => {
+        if (id === 'core.voice') rebind();
+    };
+    grid.modules.on?.('module:loaded', onModuleChanged);
+    grid.modules.on?.('module:unloaded', onModuleChanged);
 
     box.addEventListener('change', async () => {
         // Read the module live: this listener outlives a core.voice reload.
@@ -391,5 +422,11 @@ function appendMicrophoneToggle(grid, section, { say }) {
             say(`Microphone unavailable: ${error?.message || error}`, 4000);
         }
     });
-    return box;
+
+    return () => {
+        grid.modules.off?.('module:loaded', onModuleChanged);
+        grid.modules.off?.('module:unloaded', onModuleChanged);
+        for (const event of MIC_EVENTS) bound?.off?.(event, sync);
+        bound = null;
+    };
 }
