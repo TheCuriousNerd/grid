@@ -172,6 +172,7 @@ function createHarness({
     const preferenceStore = new Map();
     const broadcasts = [];
     const signedBroadcasts = [];
+    const signedDirectMessages = [];
     const directMessages = [];
     const networkListeners = new Map();
     const moduleListeners = new Map();
@@ -234,6 +235,9 @@ function createHarness({
         getConnectionStatus() {
             return 'connected';
         },
+        getPeers() {
+            return [...peers.values()];
+        },
         getPeerById(id) {
             return peers.get(id) || null;
         },
@@ -242,6 +246,10 @@ function createHarness({
         },
         sendMessage(peerId, payload) {
             directMessages.push({ peerId, payload: clone(payload) });
+        },
+        async sendSignedToPeer(peerId, type, payload) {
+            signedDirectMessages.push({ peerId, type, payload: clone(payload) });
+            return true;
         },
         async broadcastSigned(type, payload) {
             signedBroadcasts.push({ type, payload: clone(payload) });
@@ -262,6 +270,12 @@ function createHarness({
                 },
                 canUser() {
                     return true;
+                },
+                canUserVisitLayer() {
+                    return true;
+                },
+                getLevel() {
+                    return 1;
                 }
             }
         }],
@@ -323,6 +337,7 @@ function createHarness({
         storageWrites,
         broadcasts,
         signedBroadcasts,
+        signedDirectMessages,
         directMessages,
         networkListeners,
         networkApi,
@@ -388,6 +403,86 @@ test('world save preview validation checks encoded image dimensions', () => {
     const oversizedIntrinsic = makePreview(48, 'image/webp', 641, 360);
     assert.equal(normalizeWorldSavePreview({ ...oversizedIntrinsic, width: 640 }), null,
         'encoded dimensions cannot hide an oversized bitmap behind bounded metadata');
+});
+
+test('network layer catalogs expose only requester-accessible layers and require a signed owner response', async () => {
+    const ownerHarness = createHarness();
+    ownerHarness.manager.layerInfo.set(5, {
+        id: 5,
+        name: 'Private Lab',
+        owner: OWNER_KEY,
+        spaceId: null,
+        created: 2
+    });
+    ownerHarness.manager.layerInfo.set(6, {
+        id: 6,
+        name: 'Shared Gallery',
+        owner: OWNER_KEY,
+        spaceId: null,
+        created: 3
+    });
+    const permissions = ownerHarness.grid.modules.get('core.permissions').api;
+    permissions.canUserVisitLayer = (publicKey, layerId) =>
+        publicKey === VISITOR_KEY && layerId !== 5;
+    permissions.getLevel = (_publicKey, layerId) => layerId === 6 ? 2 : 1;
+
+    ownerHarness.manager._onNetworkLayerCatalogRequest({
+        type: 'space-layer-catalog-request',
+        ownerPublicKey: OWNER_KEY,
+        fromPeerId: 'visitor-peer'
+    });
+    await new Promise((resolve) => setImmediate(resolve));
+
+    assert.equal(ownerHarness.signedDirectMessages.length, 1);
+    assert.equal(ownerHarness.signedDirectMessages[0].peerId, 'visitor-peer');
+    assert.equal(ownerHarness.signedDirectMessages[0].type, 'space-layer-catalog-response');
+    assert.deepEqual(ownerHarness.signedDirectMessages[0].payload.layers, [
+        { id: PERSONAL_LAYER, name: 'Owned Layer', accessLevel: 1 },
+        { id: 6, name: 'Shared Gallery', accessLevel: 2 }
+    ]);
+
+    const visitorHarness = createHarness({ currentUserKey: VISITOR_KEY });
+    visitorHarness.networkApi.getPeerById('owner-peer').name = 'Alice';
+    const payload = ownerHarness.signedDirectMessages[0].payload;
+    visitorHarness.manager._onNetworkLayerCatalogResponse({
+        type: 'space-layer-catalog-response',
+        payload,
+        fromPeerId: 'owner-peer',
+        signer: OWNER_KEY,
+        verified: false
+    });
+    assert.deepEqual(visitorHarness.manager.listNetworkLayers(), [],
+        'an unsigned catalog cannot create a navigation target');
+
+    visitorHarness.manager._onNetworkLayerCatalogResponse({
+        type: 'space-layer-catalog-response',
+        payload,
+        fromPeerId: 'owner-peer',
+        signer: OWNER_KEY,
+        verified: true
+    });
+    assert.deepEqual(visitorHarness.manager.listNetworkLayers().map((layer) => ({
+        ownerPublicKey: layer.ownerPublicKey,
+        ownerName: layer.ownerName,
+        id: layer.id,
+        name: layer.name,
+        accessLevel: layer.accessLevel
+    })), [
+        {
+            ownerPublicKey: OWNER_KEY,
+            ownerName: 'Alice',
+            id: PERSONAL_LAYER,
+            name: 'Owned Layer',
+            accessLevel: 1
+        },
+        {
+            ownerPublicKey: OWNER_KEY,
+            ownerName: 'Alice',
+            id: 6,
+            name: 'Shared Gallery',
+            accessLevel: 2
+        }
+    ]);
 });
 
 async function deliverSignedReplacement(harness, {
