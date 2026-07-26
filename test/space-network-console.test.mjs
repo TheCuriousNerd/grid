@@ -440,6 +440,58 @@ test('network clock samples reset instead of blending when the server clock id c
     assert.equal(manager.getNetworkClockId(), null);
 });
 
+test('server identify challenges bind the advertised profile to a signed nonce', async () => {
+    const challenge = 'ab'.repeat(32);
+    let signedData = null;
+    let identifyMessage = null;
+    const manager = new NetworkManager({
+        modules: {
+            get(id) {
+                if (id === 'core.users') {
+                    return { api: { getCurrentUser: () => ({ name: 'Alice', status: 'Online' }) } };
+                }
+                if (id === 'core.crypto') {
+                    return {
+                        api: {
+                            getPublicKey: () => 'alice-public-key',
+                            async sign(data) {
+                                signedData = structuredClone(data);
+                                return {
+                                    data,
+                                    signature: 'identify-signature',
+                                    signer: 'alice-public-key'
+                                };
+                            }
+                        }
+                    };
+                }
+                return null;
+            }
+        }
+    });
+    manager.send = (message) => { identifyMessage = message; };
+
+    await manager._handleMessage({
+        type: 'identify-challenge',
+        payload: { challenge }
+    });
+
+    assert.deepEqual(signedData, {
+        type: 'identify',
+        challenge,
+        payload: {
+            name: 'Alice',
+            status: 'Online',
+            publicKey: 'alice-public-key',
+            discoverable: true
+        }
+    });
+    assert.equal(identifyMessage.type, 'identify');
+    assert.deepEqual(identifyMessage.payload, signedData.payload);
+    assert.equal(identifyMessage.proof.signer, 'alice-public-key');
+    assert.equal(identifyMessage.proof.signature, 'identify-signature');
+});
+
 test('signed targeted messages cover the sender clock id and verified events add trusted receipt metadata', async () => {
     let signedInput = null;
     let directMessage = null;
@@ -475,6 +527,21 @@ test('signed targeted messages cover the sender clock id and verified events add
     assert.equal(Number.isFinite(signedInput.timestamp), true);
     assert.equal(directMessage.peerId, 'peer-1');
 
+    manager.peers = [{ id: 'stale-peer-id', publicKey: 'peer-key' }];
+    let keyAddressedMessage = null;
+    manager.sendMessage = (peerId, data, options) => {
+        keyAddressedMessage = { peerId, data, options };
+    };
+    await manager.sendSignedToPublicKey(
+        'peer-key',
+        'space-layer-request',
+        { requestId: 'request-1' }
+    );
+    assert.equal(keyAddressedMessage.peerId, 'stale-peer-id');
+    assert.equal(keyAddressedMessage.options.targetPublicKey, 'peer-key');
+    assert.equal(keyAddressedMessage.data.signed, true);
+    assert.equal(keyAddressedMessage.data.data.type, 'space-layer-request');
+
     manager.peers = [{ id: 'peer-1', publicKey: 'peer-key' }];
     let typedEvent = null;
     manager.on('component-runtime-v1', (event) => { typedEvent = event; });
@@ -504,6 +571,43 @@ test('signed targeted messages cover the sender clock id and verified events add
     assert.equal(typedEvent.receiverClockId, 'clock-server-local');
     assert.equal(typedEvent.verified, true);
     assert.equal(typedEvent.signer, 'peer-key');
+});
+
+test('layer menu preserves the spaces failure notice and only announces completed entry', async () => {
+    const notifications = [];
+    let enterResult = false;
+    const grid = {
+        modules: {
+            get(id) {
+                if (id === 'core.ui') {
+                    return { api: { showNotification: (message) => notifications.push(message) } };
+                }
+                if (id === 'core.spaces') {
+                    return { api: { enterUserLayer: async () => enterResult } };
+                }
+                if (id === 'core.presence') {
+                    return {
+                        api: {
+                            getPresence: () => ({
+                                layers: [{ id: 0, name: 'Home' }]
+                            })
+                        }
+                    };
+                }
+                return null;
+            }
+        }
+    };
+    const manager = new NetworkManager(grid);
+    const [home] = manager._buildEnterLayerSubmenu('owner-key');
+
+    await home.action();
+    assert.deepEqual(notifications, [],
+        'a failed entry keeps the detailed notification emitted by SpaceManager visible');
+
+    enterResult = true;
+    await home.action();
+    assert.deepEqual(notifications, ['Entered Home']);
 });
 
 test('network clock falls back when its last valid sample is stale', () => {

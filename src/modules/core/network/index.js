@@ -262,6 +262,7 @@ export default {
         this.api.off = this.api.off.bind(this);
         this.api.sendMessage = this.api.sendMessage.bind(this);
         this.api.sendSignedToPeer = this.api.sendSignedToPeer.bind(this);
+        this.api.sendSignedToPublicKey = this.api.sendSignedToPublicKey.bind(this);
         this.api.broadcast = this.api.broadcast.bind(this);
         this.api.sendSigned = this.api.sendSigned.bind(this);
         this.api.broadcastSigned = this.api.broadcastSigned.bind(this);
@@ -393,6 +394,10 @@ export default {
 
         async sendSignedToPeer(peerId, type, payload) {
             return await this.manager.sendSignedToPeer(peerId, type, payload);
+        },
+
+        async sendSignedToPublicKey(publicKey, type, payload) {
+            return await this.manager.sendSignedToPublicKey(publicKey, type, payload);
         },
 
         broadcast(data) {
