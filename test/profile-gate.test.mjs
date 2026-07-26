@@ -114,21 +114,30 @@ function makeProfile(id, name) {
     };
 }
 
-function makeManagerStub({ profiles = [], lastUsedId = null, stored = {}, pending = null } = {}) {
+function makeManagerStub({
+    profiles = [],
+    lastUsedId = null,
+    stored = {},
+    pending = null,
+    legacyProfile = null
+} = {}) {
     return {
         pending,
         reads: [],
         getProfiles: () => profiles.map((profile) => ({ ...profile })),
-        getLegacyProfile: () => null,
+        getLegacyProfile: () => legacyProfile,
         getLastUsedProfileId: () => lastUsedId,
         getPendingDiscoverable() { return this.pending; },
         setPendingDiscoverable(value) {
             this.pending = value === null ? null : value === true;
             return this.pending;
         },
-        async readStartupDiscoverable(profileId) {
-            this.reads.push(profileId);
-            const saved = stored[profileId ?? 'unscoped'];
+        // Mirrors ProfileManager: nothing is stored for a profile that does not
+        // exist yet, and only the legacy view reads the unprefixed document.
+        async readStartupDiscoverable({ profileId = null, legacy = false } = {}) {
+            this.reads.push(profileId ?? (legacy ? 'legacy' : null));
+            if (!profileId && !legacy) return null;
+            const saved = stored[profileId ?? 'legacy'];
             return saved === undefined ? null : saved;
         }
     };
@@ -324,4 +333,68 @@ test('the switch is withdrawn when the profile store is unreachable', async () =
     assert.equal(gate.discoverSwitch, null);
     assert.equal(findNode(document, (node) =>
         node.className?.startsWith?.('profile-discover-switch')), null);
+});
+
+test('creating a profile shows the default it will connect with, not a legacy value', async () => {
+    const document = new FakeDocument();
+    // A hidden preference exists in the unprefixed document, but a brand new
+    // profile does not inherit it, so the switch must not promise otherwise.
+    const manager = makeManagerStub({ stored: { legacy: false } });
+    const gate = new ProfileGate(manager, document);
+
+    gate.open({});
+    await settle();
+    assert.equal(findNode(document, (node) => node.tagName === 'h1')?.textContent,
+        'Create your Grid profile');
+    assert.equal(switchState(gate).on, true);
+    assert.equal(manager.reads.at(-1), null);
+    assert.equal(manager.pending, null);
+});
+
+test('securing a legacy profile shows the preference that install already saved', async () => {
+    const document = new FakeDocument();
+    const manager = makeManagerStub({
+        stored: { legacy: false },
+        legacyProfile: { name: 'Existing User', publicKey: `04${'c'.repeat(20)}` }
+    });
+    const gate = new ProfileGate(manager, document);
+
+    gate.open({});
+    await settle();
+    assert.equal(findNode(document, (node) => node.tagName === 'h1')?.textContent,
+        'Secure your existing profile');
+    assert.equal(switchState(gate).on, false);
+    assert.equal(manager.reads.at(-1), 'legacy');
+});
+
+test('the switch describes the card the user is about to click', async () => {
+    const document = new FakeDocument();
+    const alex = makeProfile('aaaaaaaa', 'Alex');
+    const guest = { ...makeProfile('bbbbbbbb', 'Guest'), guest: true };
+    const manager = makeManagerStub({
+        profiles: [alex, guest],
+        lastUsedId: alex.id,
+        stored: { [alex.id]: false, [guest.id]: true }
+    });
+    const gate = new ProfileGate(manager, document);
+
+    gate.open({});
+    await settle();
+    assert.equal(switchState(gate).on, false, 'the last-used profile is hidden');
+
+    // A guest card enters immediately, so hovering it has to correct the
+    // switch before the click rather than after.
+    const card = findNode(document, (node) =>
+        node.getAttribute('aria-label') === 'Enter Guest without a password');
+    card.onpointerenter();
+    await settle();
+    assert.equal(switchState(gate).on, true);
+    assert.equal(manager.reads.at(-1), guest.id);
+
+    // Keyboard users reach the same card by focus.
+    findNode(document, (node) => node.getAttribute('aria-label') === 'Unlock Alex').onfocus();
+    await settle();
+    assert.equal(switchState(gate).on, false);
+    // Following a card is display only; nothing is staged for the session.
+    assert.equal(manager.pending, null);
 });

@@ -94,7 +94,11 @@ function normalizeDescriptor(raw) {
     const publicKey = typeof raw.publicKey === 'string' ? raw.publicKey.toLowerCase() : '';
     const userId = typeof raw.userId === 'string' ? raw.userId : publicKey.slice(0, 32);
     const name = typeof raw.name === 'string' ? raw.name.trim().slice(0, 32) : '';
-    if (!/^[a-zA-Z0-9-]{8,64}$/.test(id) || !/^04[0-9a-f]{128}$/.test(publicKey) ||
+    // The id has to survive filename sanitizing with something left: an id of
+    // only dashes — which an imported backup can carry — would resolve every
+    // profile-scoped document back to the unprefixed one the legacy install
+    // shares, and every such vault to the same file.
+    if (!/^(?=.*[a-zA-Z0-9])[a-zA-Z0-9-]{8,64}$/.test(id) || !/^04[0-9a-f]{128}$/.test(publicKey) ||
         !/^[a-zA-Z0-9-]{8,64}$/.test(userId) || !name) return null;
     const color = normalizeColor(raw.color, colorFromPublicKey(publicKey));
     return {
@@ -244,36 +248,44 @@ export class ProfileManager {
         return this._pendingDiscoverable;
     }
 
-    // Returns null when the profile has never stored a preference, so callers
-    // can show Grid's own default instead of inventing one.
-    async readStartupDiscoverable(profileId = null) {
+    // Returns null when nothing is stored for the target, so callers can show
+    // Grid's own default instead of inventing one. A profile that does not
+    // exist yet has no preference to show: `legacy` is the one exception,
+    // because securing the older plaintext install adopts the settings document
+    // that install already wrote.
+    async readStartupDiscoverable({ profileId = null, legacy = false } = {}) {
+        if (!profileId && !legacy) return null;
         const descriptor = profileId
             ? this.index.profiles.find((profile) => profile.id === profileId)
             : null;
         if (profileId && !descriptor) return null;
-        const settings = await this._readProfileSettings(descriptor);
+        const { settings } = await this._readProfileSettings(descriptor);
         return typeof settings?.discoverable === 'boolean' ? settings.discoverable : null;
     }
 
+    // Reports whether storage answered separately from what it held, the same
+    // distinction core.storage makes. A caller that merges what it read and
+    // writes the whole document back must not treat an unanswered read as an
+    // empty one — that writes over settings it simply could not see.
     async _readProfileSettings(descriptor) {
         const scoped = descriptor
             ? await this._loadSettingsFile(profileScopedFile(descriptor.id, USER_SETTINGS_FILE))
-            : null;
-        if (scoped) return scoped;
+            : { ok: true, settings: null };
+        if (!scoped.ok || scoped.settings) return scoped;
         // A profile secured from the older plaintext install, and an install
         // that predates profiles entirely, both still keep their settings in
         // the unprefixed document until core.storage migrates it.
-        if (descriptor && !descriptor.legacyFiles) return null;
+        if (descriptor && !descriptor.legacyFiles) return scoped;
         return await this._loadSettingsFile(USER_SETTINGS_FILE);
     }
 
     async _loadSettingsFile(filename) {
         try {
             const settings = await this.transport.load(filename);
-            return isSettingsDocument(settings) ? settings : null;
+            return { ok: true, settings: isSettingsDocument(settings) ? settings : null };
         } catch (error) {
             console.warn('[Profiles] Could not read stored settings:', error);
-            return null;
+            return { ok: false, settings: null };
         }
     }
 
@@ -281,14 +293,15 @@ export class ProfileManager {
         const value = this._pendingDiscoverable;
         if (value === null) return;
         try {
+            const { ok, settings } = await this._readProfileSettings(descriptor);
+            if (!ok) throw new Error('Stored settings could not be read');
             // Writing the whole document keeps a legacy profile's other
             // settings intact: core.storage's later migration skips a scoped
             // file that already exists and then removes the unprefixed copy.
-            const settings = await this._readProfileSettings(descriptor) || {};
-            if (settings.discoverable !== value) {
+            if (settings?.discoverable !== value) {
                 await this.transport.save(
                     profileScopedFile(descriptor.id, USER_SETTINGS_FILE),
-                    { ...settings, discoverable: value }
+                    { ...(settings || {}), discoverable: value }
                 );
             }
         } catch (error) {
@@ -300,7 +313,9 @@ export class ProfileManager {
             }
             console.warn('[Profiles] Could not save the discoverable startup setting:', error);
         }
-        this._pendingDiscoverable = null;
+        // Deliberately not cleared here. A creation that writes this and then
+        // fails on its vault is retried against a brand new identity, which
+        // has to be hidden too; _activate clears it once a session exists.
     }
 
     _getRuntimeIdentity() {
@@ -330,6 +345,9 @@ export class ProfileManager {
             legacyFiles: false,
             guest: false
         });
+        // Before anything is committed. A refusal here must not leave an
+        // identity in the index that the first-run form has no way back to.
+        await this._applyPendingDiscoverable(descriptor);
         const payload = { profile: profileFromDescriptor(descriptor), identity };
         const encrypted = await this._encryptPayload(payload, password);
 
@@ -365,6 +383,7 @@ export class ProfileManager {
             legacyFiles: false,
             guest: true
         });
+        await this._applyPendingDiscoverable(descriptor);
         const payload = { profile: profileFromDescriptor(descriptor), identity };
         // Guest vaults use the normal authenticated vault format, but no secret.
         // The explicit protection marker prevents this convenience path from
@@ -398,6 +417,10 @@ export class ProfileManager {
             legacyFiles: true,
             guest: false
         });
+        // Before the vault is written and the plaintext secrets are removed:
+        // this copies the legacy settings document into the profile's own
+        // namespace, and a refusal must leave the legacy install untouched.
+        await this._applyPendingDiscoverable(descriptor);
         const payload = { profile: profileFromDescriptor(descriptor), identity };
         const encrypted = await this._encryptPayload(payload, password);
 
@@ -834,6 +857,9 @@ export class ProfileManager {
             isGuest: descriptor.guest === true,
             unlockedAt: Date.now()
         };
+        // The staged choice has reached a real session, so it stops following
+        // later ones. Anything that failed before this point keeps it.
+        this._pendingDiscoverable = null;
         if (globalThis.window) globalThis.window.gridProfileSession = clone(this.session);
         return clone(this.session);
     }

@@ -8,19 +8,23 @@
 //   electron electron/main.js --guest --discoverable=off
 //   electron electron/main.js --hidden
 
+const TRUE_VALUES = new Set(['', '1', 'true', 'on', 'yes']);
 const FALSE_VALUES = new Set(['0', 'false', 'off', 'no']);
 
-// A bare `--discoverable` means on. Only the explicit negative spellings turn
-// it off, so a mistyped value can never quietly hide a session that asked to be
-// visible — or announce one that asked to stay hidden, which the renderer's own
-// parser refuses for the same reason.
+// A bare `--guest` or `--discoverable` means on. Anything the renderer's parser
+// would not accept returns null and the flag is ignored, so `--guest=maybe`
+// cannot bypass the picker and `--discoverable=maybe` cannot announce a session
+// that meant to stay hidden.
 function readFlagValue(value) {
     if (value === undefined) return true;
-    return !FALSE_VALUES.has(String(value).trim().toLowerCase());
+    const normalized = String(value).trim().toLowerCase();
+    if (TRUE_VALUES.has(normalized)) return true;
+    if (FALSE_VALUES.has(normalized)) return false;
+    return null;
 }
 
 export function parseLaunchFlags(argv = []) {
-    const flags = { guest: false, discoverable: null };
+    const flags = { guest: false, discoverable: null, ignored: [] };
     // argv[0] is the executable, and in development argv[1] is this script.
     // Neither can collide with a `--` flag name.
     for (const arg of argv.slice(1)) {
@@ -29,12 +33,18 @@ export function parseLaunchFlags(argv = []) {
         const name = separator === -1 ? raw : raw.slice(0, separator);
         const value = separator === -1 ? undefined : raw.slice(separator + 1);
         switch (name) {
-            case '--guest':
-                flags.guest = readFlagValue(value);
+            case '--guest': {
+                const parsed = readFlagValue(value);
+                if (parsed === null) flags.ignored.push(raw);
+                else flags.guest = parsed;
                 break;
-            case '--discoverable':
-                flags.discoverable = readFlagValue(value);
+            }
+            case '--discoverable': {
+                const parsed = readFlagValue(value);
+                if (parsed === null) flags.ignored.push(raw);
+                else flags.discoverable = parsed;
                 break;
+            }
             case '--no-discoverable':
             case '--hidden':
                 flags.discoverable = false;
@@ -53,4 +63,13 @@ export function launchQueryParams(flags = {}) {
         params.discoverable = flags.discoverable ? '1' : '0';
     }
     return params;
+}
+
+// The flags describe this launch, not every window. The first window carries
+// them in its URL, where an ordinary reload still finds them, and the renderer
+// drops them itself when the user switches or locks a profile. Windows opened
+// after that — macOS keeps the app alive once its last window closes — must
+// reach the picker instead of dropping back into the guest.
+export function spendLaunchFlags(flags = {}) {
+    return { guest: false, discoverable: null, ignored: flags.ignored || [] };
 }
