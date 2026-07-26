@@ -391,8 +391,7 @@ export function createKeybindSection(grid, { notify = null, onCaptureChange = nu
         // Disarm a slot armed in any other deck, and let it repaint its label.
         activeCapture?.();
 
-        const input = grid.modules.get('core.input');
-        if (!input?.api?.rebindKey) return;
+        if (!grid.modules.get('core.input')?.api?.rebindKey) return;
 
         const labelEl = slotEl.querySelector('.cyb-keybind-label') || slotEl;
         const restoreLabel = labelEl.textContent;
@@ -411,6 +410,18 @@ export function createKeybindSection(grid, { notify = null, onCaptureChange = nu
 
             if (e.code === 'Escape') {
                 cancelCapture();
+                return;
+            }
+
+            // An armed slot is a long-lived closure — the deck even defers its
+            // refresh to keep one alive — so core.input may have hot-swapped
+            // since the slot was clicked. The keystroke goes to the live
+            // module; the one captured at arm time is disposed, and writing to
+            // it would drop the rebind on the floor.
+            const input = grid.modules.get('core.input');
+            if (!input?.api?.rebindKey) {
+                cancelCapture();
+                render();
                 return;
             }
 
