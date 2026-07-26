@@ -1,3 +1,8 @@
+import {
+    PUSH_TO_TALK_ACTION,
+    isSoundSetting,
+    readSoundPreferences
+} from '../../../core/soundPreferences.js';
 import { VoiceManager } from './VoiceManager.js';
 
 export default {
@@ -7,6 +12,9 @@ export default {
 
         this.manager = new VoiceManager(grid);
         await this.manager.init();
+
+        this._bindPushToTalk();
+        this._watchSoundPreferences();
 
         // Bind API methods
         this.api.enableMicrophone = this.api.enableMicrophone.bind(this);
@@ -19,6 +27,12 @@ export default {
         this.api.endAllCalls = this.api.endAllCalls.bind(this);
         this.api.setVolume = this.api.setVolume.bind(this);
         this.api.setMasterVolume = this.api.setMasterVolume.bind(this);
+        this.api.setTransmitMode = this.api.setTransmitMode.bind(this);
+        this.api.getTransmitMode = this.api.getTransmitMode.bind(this);
+        this.api.setPushToTalkActive = this.api.setPushToTalkActive.bind(this);
+        this.api.isTransmitting = this.api.isTransmitting.bind(this);
+        this.api.setInputDevice = this.api.setInputDevice.bind(this);
+        this.api.setOutputDevice = this.api.setOutputDevice.bind(this);
         this.api.isEnabled = this.api.isEnabled.bind(this);
         this.api.isMuted = this.api.isMuted.bind(this);
         this.api.isSpeaking = this.api.isSpeaking.bind(this);
@@ -35,10 +49,67 @@ export default {
         }
     },
 
-    onUnload() {
+    onUnload(grid) {
+        const input = grid.modules.get('core.input');
+        if (input?.api && this._onPushToTalkDown) {
+            input.api.off?.(PUSH_TO_TALK_ACTION, this._onPushToTalkDown);
+            input.api.offRelease?.(PUSH_TO_TALK_ACTION, this._onPushToTalkUp);
+        }
+        // The action row goes with the module that answers it. core.input
+        // purges by owner too, so this only matters when core.input outlives
+        // us in the other order.
+        this._disposeAction?.();
+        this._disposeAction = null;
+        this._onPushToTalkDown = null;
+        this._onPushToTalkUp = null;
+
+        if (this._onSettingChanged) {
+            grid.modules.off?.('settings:changed', this._onSettingChanged);
+            this._onSettingChanged = null;
+        }
+        this._sound = null;
+
         if (this.manager) {
             this.manager.destroy();
         }
+    },
+
+    // The push-to-talk key. core.input keeps the action listed in the keybind
+    // editor even with no key on it, which is how a blank default stays
+    // discoverable instead of being a setting nothing can reach.
+    _bindPushToTalk() {
+        const input = this.grid.modules.get('core.input');
+        if (!input?.api?.registerAction) return;
+        this._disposeAction = input.api.registerAction(PUSH_TO_TALK_ACTION, {
+            owner: this.grid.moduleId || 'core.voice'
+        });
+        this._onPushToTalkDown = () => this.manager?.setPushToTalkActive(true);
+        this._onPushToTalkUp = () => this.manager?.setPushToTalkActive(false);
+        input.api.on(PUSH_TO_TALK_ACTION, this._onPushToTalkDown);
+        // Releases also arrive when the window loses focus or the key is
+        // rebound mid-hold, so the microphone can never be left open.
+        input.api.onRelease?.(PUSH_TO_TALK_ACTION, this._onPushToTalkUp);
+    },
+
+    _watchSoundPreferences() {
+        // Levels and device choices are kept in memory and patched from the
+        // event, so a slider drag is audible before the write lands.
+        this._sound = null;
+        this._onSettingChanged = (detail = {}) => {
+            if (!isSoundSetting(detail.key) || !this._sound) return;
+            this._sound = readSoundPreferences({ ...this._sound, [detail.key]: detail.value });
+            this.manager?.applySoundPreferences(this._sound);
+        };
+        this.grid.modules.on('settings:changed', this._onSettingChanged);
+        void this._loadSoundPreferences();
+    },
+
+    async _loadSoundPreferences() {
+        const settings = await this.grid.modules.get('core.storage')?.api?.getUserSettings?.();
+        // A reload can land while that read is in flight.
+        if (!this.manager) return;
+        this._sound = readSoundPreferences(settings || {});
+        await this.manager.applySoundPreferences(this._sound);
     },
 
     api: {
@@ -83,7 +154,33 @@ export default {
         },
 
         setMasterVolume(volume) {
-            this.manager.setMasterVolume(volume);
+            return this.manager.setMasterVolume(volume);
+        },
+
+        // Voice activation vs push to talk
+        setTransmitMode(mode) {
+            return this.manager.setTransmitMode(mode);
+        },
+
+        getTransmitMode() {
+            return this.manager.getTransmitMode();
+        },
+
+        setPushToTalkActive(active) {
+            return this.manager.setPushToTalkActive(active);
+        },
+
+        isTransmitting() {
+            return this.manager.isTransmitting();
+        },
+
+        // Devices
+        async setInputDevice(deviceId) {
+            return await this.manager.setInputDevice(deviceId);
+        },
+
+        async setOutputDevice(deviceId) {
+            return await this.manager.setOutputDevice(deviceId);
         },
 
         // State getters

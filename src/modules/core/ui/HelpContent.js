@@ -55,7 +55,8 @@ function buildControlsPage(grid) {
         toggleFriends: 'Friends window (list, requests, blocked)',
         toggleParty: 'Party list',
         toggleNetworkPanel: 'Network panel',
-        toggleConsole: 'Console'
+        toggleConsole: 'Console',
+        pushToTalk: 'Push to talk (hold) — no key by default'
     };
 
     const input = grid?.modules?.get?.('core.input');
@@ -113,7 +114,7 @@ function buildControlsPage(grid) {
         </table>
         <p class="help-note">This list is live: it shows your current layout, including any keys you have
         rebound. To change a binding, open the Cyberdeck (<kbd>C</kbd>) and go to
-        <strong>Settings → General → Keybinds</strong> — see the “Custom Keybindings” help page.</p>
+        <strong>Settings → Keybinds</strong> — see the “Custom Keybindings” help page.</p>
     `;
     el.appendChild(mouse);
 
@@ -294,7 +295,8 @@ const BUILT_IN_HELP_PAGES = [
         keywords: ['cyberdeck', 'profile', 'avatar', 'camera', 'fov', 'field of view', 'first person',
             'third person', 'walk mode', 'fly mode', 'module manager', 'install', 'reload', 'data',
             'storage', 'transfer', 'settings', 'preferences', 'keybinds', 'rebind', 'widgets',
-            'module settings', 'startup', 'plaza'],
+            'module settings', 'startup', 'plaza', 'sound', 'volume', 'audio', 'microphone',
+            'speakers', 'push to talk', 'voice activation', 'mute'],
         html: `
             <p>Press <kbd>C</kbd> to open your <strong>Cyberdeck</strong>. It collects the controls and
             information tied to your identity and this device.</p>
@@ -313,9 +315,13 @@ const BUILT_IN_HELP_PAGES = [
                     in both Fly and Walk Mode and reset to 0. Disc changes are
                     part of your public presence, so other people in the space
                     see the same design.</li>
-                <li><strong>Settings</strong> — everything the <kbd>ESC</kbd> menu used to hold, in three
+                <li><strong>Settings</strong> — everything the <kbd>ESC</kbd> menu used to hold, in five
                     sub-tabs. <strong>General</strong> covers controls, visual effects, selection colors,
-                    placement, inventory, object deletion, which space Grid starts in, and the keybind editor.
+                    placement, inventory, object deletion, and which space Grid starts in.
+                    <strong>Keybinds</strong> is the key layout. <strong>Sound</strong> holds output
+                    levels, your microphone and speakers, and whether you talk on voice activation or
+                    push to talk — the round microphone button above the chat bubble does the same
+                    job on screen, and right-clicking it switches modes or hides it.
                     <strong>Widgets</strong> shows, hides, and docks managed screen widgets.
                     <strong>Module Settings</strong> collects the settings installed modules contribute.</li>
                 <li><strong>Modules</strong> — inspect live module state; enable, disable, reload, install, or
@@ -962,7 +968,7 @@ const BUILT_IN_HELP_PAGES = [
             <h3>How to rebind</h3>
             <ol>
                 <li>Press <kbd>C</kbd> to open the Cyberdeck and go to
-                    <strong>Settings → General → Keybinds</strong>.</li>
+                    <strong>Settings → Keybinds</strong>.</li>
                 <li>Click the key slot next to the action you want to change.</li>
                 <li>Press the new key. Press <kbd>ESC</kbd> instead to cancel, or <kbd>Backspace</kbd> to
                     clear the slot.</li>
@@ -980,7 +986,7 @@ const BUILT_IN_HELP_PAGES = [
                 <li>Your layout is <strong>saved automatically</strong> and restored next time you start
                     Grid, including the actions you left unbound.</li>
                 <li>Two actions always keep at least one key: <em>toggleCyberdeck</em>, because the
-                    Cyberdeck holds the Keybinds list, and <em>toggleMainMenu</em>,
+                    Cyberdeck holds the Keybinds tab, and <em>toggleMainMenu</em>,
                     because the <kbd>ESC</kbd> menu is the only way to switch, create, or lock a
                     profile. If you do lose your way back, the <kbd>ESC</kbd> menu's
                     <strong>Open Settings</strong> button opens the Cyberdeck on its Settings
@@ -1018,7 +1024,8 @@ const BUILT_IN_HELP_PAGES = [
             before installing it.</p>
             <h3>Managing live modules</h3>
             <p>Open <strong>Cyberdeck → Modules</strong> to inspect state, enable/disable, reload, install, or
-            uninstall external modules. Drop a module file from the space, Inventory, or your computer to open
+            uninstall external modules. A module that documents itself shows a <strong>📖</strong> button on its
+            row that opens its pages in this manual. Drop a module file from the space, Inventory, or your computer to open
             a separate, scrollable review prompt; Grid does not execute it until you confirm Install. Developers
             can also use <code>mod list</code>, <code>mod install</code>, <code>mod reload</code>,
             <code>mod disable</code>, <code>mod enable</code>, and <code>mod unload</code> in the console.</p>

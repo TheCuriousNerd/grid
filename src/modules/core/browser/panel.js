@@ -34,6 +34,7 @@ import {
     writePanelSession,
     writePlacedTabs
 } from './store.js';
+import { getMediaVolume, onMediaVolumeChanged } from '../../../core/mediaVolume.js';
 import { DEFAULT_START_URL, hostOfPanelUrl, labelForUrl, normalizeWebUrl } from './urls.js';
 
 let nextHostId = 1;
@@ -212,6 +213,21 @@ export function buildBrowserGuestContent(
         });
     };
 
+    // A guest exposes mute and nothing else — Electron gives the renderer no
+    // way to attenuate a page — so Settings → Sound can only silence browser
+    // panels, and it does that at zero. The tab strip's own 🔇 stays the
+    // per-tab control, which is why the two intents are tracked separately:
+    // tab.muted is what the user asked for and what the strip shows, while
+    // the guest is muted for either reason.
+    let mediaSilenced = getMediaVolume() === 0;
+    const applyTabMute = (tab) => send(tab, 'set-muted', { muted: tab.muted || mediaSilenced });
+    const stopWatchingMediaVolume = onMediaVolumeChanged((level) => {
+        const silenced = level === 0;
+        if (silenced === mediaSilenced) return;
+        mediaSilenced = silenced;
+        for (const tab of panel.tabs) applyTabMute(tab);
+    });
+
     // Where this panel's open pages are remembered: against its anchor entity
     // while placed in the world, otherwise as "the last desktop panel", which is
     // what reopening with B restores.
@@ -373,7 +389,7 @@ export function buildBrowserGuestContent(
                 sound.addEventListener('click', (event) => {
                     event.stopPropagation();
                     tab.muted = !tab.muted;
-                    send(tab, 'set-muted', { muted: tab.muted });
+                    applyTabMute(tab);
                     renderTabs();
                 });
                 chip.appendChild(sound);
@@ -561,7 +577,10 @@ export function buildBrowserGuestContent(
         tab.findMatches = state.findMatches || 0;
         tab.findActive = state.findActive || 0;
         tab.audible = state.audible === true;
-        tab.muted = state.muted === true;
+        // While the device level silences every panel, the guest is muted for
+        // a reason the tab strip does not represent, so reading its mute back
+        // would show — and then toggle — an intent the user never expressed.
+        if (!mediaSilenced) tab.muted = state.muted === true;
         if (Number.isFinite(state.zoom)) tab.zoom = state.zoom;
 
         // Apply a stored level only when the HOST changes, never on every push.
@@ -652,6 +671,9 @@ export function buildBrowserGuestContent(
                     if (state) applyState(tab, state);
                 });
                 await bridge.browserPanel.mount(surface.surfaceId, hostId);
+                // A tab minted while the device level is at zero has to be
+                // told; nothing else re-sends the mute for a new surface.
+                if (mediaSilenced) applyTabMute(tab);
                 syncToolbar();
                 return surface;
             })
@@ -1074,6 +1096,7 @@ export function buildBrowserGuestContent(
         async release() {
             released = true;
             drag = null;
+            stopWatchingMediaVolume();
             clearTimeout(fadeTimer);
             // Flush before releasing: the debounced write is what remembers the
             // open pages, and closing the panel is exactly when it matters.

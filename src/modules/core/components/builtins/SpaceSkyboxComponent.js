@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { RGBELoader } from 'three/examples/jsm/loaders/RGBELoader.js';
 import { EXRLoader } from 'three/examples/jsm/loaders/EXRLoader.js';
+import { applyMediaElementVolume } from '../../../../core/mediaVolume.js';
 import { DEFAULT_SCENE_BACKGROUND_COLOR } from '../../scene/index.js';
 import { imageNeedsFrameUpdates } from '../../files/FileTypeSupport.js';
 
@@ -226,7 +227,8 @@ export class SpaceSkyboxComponentRuntime {
         video.muted = properties.muted !== false;
         video.defaultMuted = video.muted;
         const volume = Number(properties.volume);
-        video.volume = Number.isFinite(volume) ? THREE.MathUtils.clamp(volume, 0, 1) : 1;
+        applyMediaElementVolume(video,
+            Number.isFinite(volume) ? THREE.MathUtils.clamp(volume, 0, 1) : 1);
         const rate = Number(properties.playbackRate);
         video.defaultPlaybackRate = Number.isFinite(rate)
             ? THREE.MathUtils.clamp(rate, 0.1, 4)

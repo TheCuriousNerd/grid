@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { splitSerializedColor } from '../../../../core/color.js';
+import { applyMediaElementVolume } from '../../../../core/mediaVolume.js';
 import {
     captureBaseVisualMaterials,
     setBaseVisualReplacement
@@ -816,7 +817,8 @@ export class MediaScreenComponentRuntime {
         this.video.muted = this.context.isHostActive?.() === false
             ? true
             : properties.muted !== false;
-        this.video.volume = finiteNumber(properties.volume, 1, 0, 1);
+        // The space authors this level; the device's own Sound setting scales it.
+        applyMediaElementVolume(this.video, finiteNumber(properties.volume, 1, 0, 1));
         const rate = finiteNumber(properties.playbackRate, 1, 0.1, 4);
         this.video.defaultPlaybackRate = rate;
         this.video.playbackRate = rate;
