@@ -1239,13 +1239,17 @@ test('dropping source only stages exact bytes; explicit review Install evaluates
     const pane = renderModulesPane(harness);
     assert.equal(
         pane.querySelector('.cyb-mod-import-zone').querySelector('strong').textContent,
-        'Drop a module file or folder'
+        'Drop a module anywhere in this tab'
     );
     assert.deepEqual(
         pane.querySelector('.cyb-mod-import-buttons').querySelectorAll('.cyb-btn')
             .map((button) => button.textContent),
-        ['Import file…', 'Import folder…']
+        ['File…', 'Folder…', 'URL…']
     );
+    assert.equal(pane.dataset.gridEntityDrop, 'core:file',
+        'the whole Modules pane accepts world file drops');
+    assert.equal(pane.querySelector('.cyb-mod-urlbar').hidden, true,
+        'URL install stays out of the default working area');
     assert.equal(pane.querySelector('.cyb-mod-review'), null,
         'review no longer competes with the scrollable Modules pane');
     const reviewWindow = harness.windowManager.lastCreated;
@@ -1397,11 +1401,13 @@ test('Cyberdeck space file drops preserve the source entity and open review', as
     };
 
     const pane = renderModulesPane(harness);
-    const dropZone = pane.querySelector('.cyb-mod-import-zone');
-    assert.equal(dropZone.dataset.gridEntityDrop, 'core:file');
+    assert.equal(pane.dataset.gridEntityDrop, 'core:file');
+    assert.equal(pane.querySelector('.cyb-mod-list').dataset.gridEntityDrop,
+        'core:module core:file',
+        'the nested list does not intercept world file drops from the pane');
     let preserved = null;
     let response = null;
-    const event = dropZone.dispatch('grid:entity-drop', {
+    const event = pane.querySelector('.cyb-mod-list').dispatch('grid:entity-drop', {
         detail: {
             entityIds: [entity.id],
             preserveEntities(ids) { preserved = [...ids]; },
@@ -1797,6 +1803,16 @@ test('Cyberdeck modules pane splits rows into Core, External load-order, and Dis
     assert.deepEqual(idsIn('.cyb-mod-disabled'), ['core.chat', 'ext.parked', 'ext.skipped'],
         'paused, persist-disabled, and disabled-not-loaded rows land under Disabled');
 
+    const coreGroup = pane.querySelector('.cyb-mod-core-group');
+    assert.equal(coreGroup.open, false,
+        'the long built-in list starts collapsed in the default window');
+    assert.ok(
+        pane.querySelector('.cyb-mod-list').children.indexOf(
+            pane.querySelector('.cyb-mod-external-group')
+        ) < pane.querySelector('.cyb-mod-list').children.indexOf(coreGroup),
+        'installed modules come before built-in reference rows'
+    );
+
     const subFor = (id) => moduleRowByName(pane, id).querySelector('.cyb-mod-sub').textContent;
     assert.equal(subFor('core.chat'), 'paused (this session only)');
     assert.equal(subFor('ext.parked'), 'disabled — skipped at next launch');
@@ -1819,6 +1835,116 @@ test('Cyberdeck modules pane splits rows into Core, External load-order, and Dis
         'the Disabled section is wired as a drop target');
     assert.ok(pane.querySelector('.cyb-mod-externals').listeners.has('drop'),
         'the enabled-externals section is wired as a drop target');
+});
+
+test('Cyberdeck module filter reveals matching core rows without permanently expanding Core', (t) => {
+    const harness = createHarness(t);
+    harness.grid.modules.list = () => [
+        { id: 'core.scene', state: 'active', manifest: { id: 'core.scene', type: 'core' } },
+        { id: 'ext.weather', state: 'active', manifest: { id: 'ext.weather', type: 'user' } }
+    ];
+    harness.grid.modules.getInstalled = () => [
+        { id: 'ext.weather', url: '/modules/weather.js' }
+    ];
+
+    const pane = renderModulesPane(harness);
+    const filter = pane.querySelector('.cyb-mod-filter');
+    const coreGroup = pane.querySelector('.cyb-mod-core-group');
+    const externalGroup = pane.querySelector('.cyb-mod-external-group');
+
+    filter.value = 'scene';
+    filter.dispatch('input');
+    assert.equal(coreGroup.open, true, 'a matching built-in module is revealed');
+    assert.equal(coreGroup.hidden, false);
+    assert.equal(externalGroup.hidden, true);
+    assert.equal(moduleRowByName(pane, 'core.scene').hidden, false);
+
+    filter.value = '';
+    filter.dispatch('input');
+    assert.equal(coreGroup.open, false,
+        'clearing search restores the user-controlled collapsed state');
+    assert.equal(externalGroup.hidden, false);
+});
+
+test('the whole Modules pane snapshots native file drops and shows one pane-wide target', (t) => {
+    const harness = createHarness(t);
+    let staged = null;
+    harness.cyberdeck._stageNativeModuleImport = (snapshot) => {
+        staged = snapshot;
+        return Promise.resolve(snapshot);
+    };
+    const pane = renderModulesPane(harness);
+    const file = makeTextFile(
+        'pane-drop.js',
+        `export const manifest = { id: 'ext.pane-drop' }; export default {};`
+    );
+    const dataTransfer = {
+        types: ['Files'],
+        items: [],
+        files: [file],
+        dropEffect: 'none'
+    };
+
+    const drag = pane.dispatch('dragover', { dataTransfer });
+    assert.equal(drag.defaultPrevented, true);
+    assert.equal(dataTransfer.dropEffect, 'copy');
+    assert.equal(pane.classList.contains('cyb-mod-import-hover'), true);
+
+    const drop = pane.dispatch('drop', { dataTransfer });
+    assert.equal(drop.defaultPrevented, true);
+    assert.equal(pane.classList.contains('cyb-mod-import-hover'), false);
+    assert.deepEqual(staged, { kind: 'files', files: [file] });
+    assert.equal(pane.querySelectorAll('.cyb-mod-drop-notice').length, 1,
+        'one overlay communicates the pane-wide drop target');
+
+    const invalidTransfer = {
+        types: [INVENTORY_FILE_MIME],
+        getData() { return '{not-json'; },
+        dropEffect: 'none'
+    };
+    pane.dispatch('dragover', { dataTransfer: invalidTransfer });
+    assert.equal(pane.classList.contains('cyb-mod-import-hover'), true);
+    const invalidDrop = pane.dispatch('drop', { dataTransfer: invalidTransfer });
+    assert.equal(invalidDrop.defaultPrevented, true);
+    assert.equal(pane.classList.contains('cyb-mod-import-hover'), false,
+        'a rejected protected payload still clears the pane-wide overlay');
+});
+
+test('filtered module keyboard reorder uses the adjacent visible result', (t) => {
+    const harness = createHarness(t);
+    const installed = [
+        { id: 'ext.keep-first', url: '/modules/keep-first.js' },
+        { id: 'ext.hidden', url: '/modules/hidden.js' },
+        { id: 'ext.keep-last', url: '/modules/keep-last.js' }
+    ];
+    const orderCalls = [];
+    harness.grid.modules.list = () => installed.map((entry) => ({
+        id: entry.id,
+        state: 'active',
+        manifest: { id: entry.id, type: 'user' }
+    }));
+    harness.grid.modules.getInstalled = () => installed;
+    harness.grid.modules.setInstalledOrder = (ids) => {
+        orderCalls.push(ids);
+    };
+
+    const pane = renderModulesPane(harness);
+    const filter = pane.querySelector('.cyb-mod-filter');
+    filter.value = 'keep';
+    filter.dispatch('input');
+
+    assert.equal(moduleRowByName(pane, 'ext.hidden').hidden, true);
+    moduleRowByName(pane, 'ext.keep-last').querySelector('.cyb-mod-handle')
+        .dispatch('keydown', {
+            key: 'ArrowUp',
+            preventDefault() {},
+            stopPropagation() {}
+        });
+    assert.deepEqual(orderCalls.at(-1), [
+        'ext.keep-last',
+        'ext.keep-first',
+        'ext.hidden'
+    ], 'ArrowUp moves before the adjacent visible result, skipping the hidden row');
 });
 
 test('Cyberdeck module rows drag-to-disable through the Disabled section, essentials excepted', (t) => {
@@ -2030,7 +2156,7 @@ test('Cyberdeck safe mode requires an explicit confirm before entering', async (
     harness.grid.modules.getInstalled = () => [{ id: 'ext.plugin', url: '/modules/plugin.js' }];
 
     const pane = renderModulesPane(harness);
-    const [safeBtn] = pane.querySelector('.cyb-mod-toolbar').children;
+    const safeBtn = pane.querySelector('.cyb-mod-safe');
     assert.equal(safeBtn.textContent, '🛟 Safe mode');
 
     safeBtn.onclick();
@@ -2072,7 +2198,7 @@ test('Cyberdeck surfaces load-order violations as row badges and a pane warn bar
         '⚠ 1 load-order issue — Auto-sort fixes ordering problems');
     assert.equal(warnbar.title, message);
 
-    const sortBtn = pane.querySelector('.cyb-mod-toolbar').children[1];
+    const sortBtn = pane.querySelector('.cyb-mod-sort');
     assert.match(sortBtn.className, /\bcyb-btn-warn\b/,
         'a fixable violation highlights the Auto-sort button');
 
@@ -3226,6 +3352,18 @@ test('Closing a deck tears down its panes so a pending capture cannot outlive it
     harness.windowManager.create(options).close();
     assert.equal(disposedSettings, 1, 'the settings view releases its key capture');
     assert.equal(disposedData, 1, 'the data view stops polling');
+});
+
+test('Cyberdeck defaults to a useful content workspace while keeping compact minimums', (t) => {
+    const harness = createHarness(t);
+    harness.cyberdeck._render = () => {};
+
+    const options = harness.cyberdeck._buildOptions({ user: 'me', tab: 'modules' });
+
+    assert.equal(options.width, 520);
+    assert.equal(options.height, 560);
+    assert.equal(options.minWidth, 340);
+    assert.equal(options.minHeight, 360);
 });
 
 test('Reopening the deck restores it when it sits minimized in the dock', (t) => {
