@@ -2270,6 +2270,10 @@ test('loaded layer overlays stay visually ordered without joining the active edi
     assert.equal(harness.entities.get('overlay-cube').mesh.visible, false);
     assert.equal(await harness.manager.setLayerOverlay(overlayLayer, true), true);
     assert.equal(harness.entities.get('overlay-cube').mesh.visible, true);
+    assert.ok(
+        activeEntity.mesh.renderOrder > harness.entities.get('overlay-cube').mesh.renderOrder,
+        'enabling the first overlay immediately reapplies current-layer-first render priority'
+    );
     assert.equal(harness.manager.getActiveEntityIds().has('overlay-cube'), false,
         'overlay objects stay outside active-layer picking and editing');
     assert.equal(harness.manager.getVisibleEntityIds().has('overlay-cube'), true,
@@ -2328,8 +2332,9 @@ test('loaded layer overlays stay visually ordered without joining the active edi
         targetLayer: 7
     };
     harness.manager._refreshAllLayerVisibility();
-    assert.equal(harness.entities.get('overlay-cube').mesh.visible, false,
-        'personal overlays stay hidden while visiting another user');
+    assert.equal(harness.entities.get('overlay-cube').mesh.visible, true,
+        'personal overlays remain visible beside a network primary layer');
+    assert.equal(harness.manager.getVisibleEntityIds().has('overlay-cube'), true);
 
     harness.manager.activeLayer = PERSONAL_LAYER;
     harness.manager.context = {
@@ -2351,8 +2356,8 @@ test('loaded layer overlays stay visually ordered without joining the active edi
         [overlayLayer, PERSONAL_LAYER, lowerLayer]
     );
     assert.ok(
-        harness.entities.get('overlay-cube').mesh.renderOrder > activeEntity.mesh.renderOrder,
-        'the first listed layer receives the highest renderer priority'
+        activeEntity.mesh.renderOrder > harness.entities.get('overlay-cube').mesh.renderOrder,
+        'the current layer keeps primary renderer priority inside the active composition'
     );
     assert.ok(
         activeEntity.mesh.renderOrder > harness.entities.get('lower-cube').mesh.renderOrder
@@ -2374,6 +2379,171 @@ test('loaded layer overlays stay visually ordered without joining the active edi
     ).retained, true, 'hiding an overlay keeps its loaded runtime alive');
     assert.equal(await harness.manager.releaseLayerRuntime(overlayLayer), true);
     assert.equal(harness.entities.has('overlay-cube'), false);
+});
+
+test('network layers join one live composition and can trade the primary role', async () => {
+    const harness = createHarness({
+        currentUserKey: VISITOR_KEY,
+        context: {
+            type: 'personal',
+            owner: VISITOR_KEY,
+            targetLayer: PERSONAL_LAYER
+        },
+        activeLayer: PERSONAL_LAYER,
+        layerOwner: VISITOR_KEY
+    });
+    const personal = harness.addEntity(makeEntity('personal-primary'));
+    const snapshots = new Map([
+        [7, {
+            revision: 10,
+            entity: makeSavedEntity('remote-seven', 'core:sphere')
+        }],
+        [8, {
+            revision: 20,
+            entity: makeSavedEntity('remote-eight', 'core:cube')
+        }]
+    ]);
+    harness.networkApi.sendToPublicKey = (_publicKey, request) => {
+        const source = snapshots.get(request.layerId);
+        queueMicrotask(() => harness.manager._onLayerResponse({
+            type: 'space-layer-response',
+            payload: {
+                requestId: request.requestId,
+                ownerPublicKey: OWNER_KEY,
+                layerId: request.layerId,
+                denied: false,
+                accessLevel: 2,
+                worldRevision: source.revision,
+                snapshot: {
+                    spaceId: `remote-${request.layerId}`,
+                    entities: [source.entity]
+                }
+            },
+            timestamp: Date.now(),
+            fromPeerId: 'owner-peer',
+            signer: OWNER_KEY,
+            verified: true
+        }));
+        return true;
+    };
+
+    assert.equal(await harness.manager.setNetworkLayerOverlay(OWNER_KEY, 7, true), true);
+    assert.equal(await harness.manager.setNetworkLayerOverlay(OWNER_KEY, 8, true), true);
+
+    const sevenRuntime = harness.manager._findRemoteLayerRuntime(OWNER_KEY, 7);
+    const eightRuntime = harness.manager._findRemoteLayerRuntime(OWNER_KEY, 8);
+    assert.equal(sevenRuntime, VISITING_LAYER);
+    assert.equal(eightRuntime, VISITING_LAYER - 1);
+    assert.equal(harness.manager.activeLayer, PERSONAL_LAYER);
+    assert.deepEqual(harness.manager.getContext(), {
+        type: 'personal',
+        owner: VISITOR_KEY,
+        targetLayer: PERSONAL_LAYER
+    });
+    assert.deepEqual(
+        harness.manager.listLayerComposition().map((layer) => [
+            layer.runtimeLayerId,
+            layer.active,
+            layer.overlay
+        ]),
+        [
+            [PERSONAL_LAYER, true, false],
+            [sevenRuntime, false, true],
+            [eightRuntime, false, true]
+        ]
+    );
+    assert.equal(harness.manager.getActiveEntityIds().has('remote-seven'), false);
+    assert.equal(harness.manager.getVisibleEntityIds().has('remote-seven'), true);
+    assert.equal(harness.manager.getVisibleEntityIds().has('remote-eight'), true);
+
+    assert.equal(harness.manager.reorderLayerComposition([
+        eightRuntime,
+        sevenRuntime
+    ]), true);
+    assert.deepEqual(
+        harness.manager.listLayerComposition().map((layer) => layer.runtimeLayerId),
+        [PERSONAL_LAYER, eightRuntime, sevenRuntime]
+    );
+
+    await harness.manager._applySignedLayerEntityNow({
+        type: 'layer-entity',
+        payload: {
+            context: 'layer',
+            ownerPublicKey: OWNER_KEY,
+            layerId: 8,
+            revision: 21,
+            action: 'spawn',
+            entity: makeSavedEntity('remote-eight-live', 'core:sphere')
+        },
+        timestamp: Date.now(),
+        fromPeerId: 'owner-peer',
+        signer: OWNER_KEY,
+        verified: true
+    });
+    assert.equal(
+        harness.manager.layerEntities.get(eightRuntime).has('remote-eight-live'),
+        true,
+        'live network deltas route to the matching owner and layer runtime'
+    );
+    assert.equal(harness.manager.layerEntities.get(sevenRuntime).has('remote-eight-live'), false);
+
+    assert.equal(await harness.manager.activateLayerComposition(eightRuntime), true);
+    assert.equal(harness.manager.activeLayer, eightRuntime);
+    assert.deepEqual(harness.manager.getContext(), {
+        type: 'visiting',
+        owner: OWNER_KEY,
+        targetLayer: 8
+    });
+    assert.equal(harness.manager.overlayLayers.has(PERSONAL_LAYER), true);
+    assert.equal(personal.mesh.visible, true);
+    assert.equal(harness.manager.getActiveEntityIds().has('remote-eight'), true);
+    assert.equal(harness.manager.getActiveEntityIds().has('personal-primary'), false);
+
+    assert.equal(await harness.manager.activateLayerComposition(PERSONAL_LAYER), true);
+    assert.equal(harness.manager.activeLayer, PERSONAL_LAYER);
+    assert.equal(harness.manager.getContext().type, 'personal');
+    assert.equal(harness.manager.overlayLayers.has(eightRuntime), true);
+
+    assert.equal(await harness.manager.setNetworkLayerOverlay(OWNER_KEY, 7, false), true);
+    assert.equal(harness.manager._findRemoteLayerRuntime(OWNER_KEY, 7), null);
+    assert.equal(harness.entities.has('remote-seven'), false);
+    assert.equal(
+        harness.manager.listLayerComposition().some((layer) => layer.id === 7),
+        false
+    );
+});
+
+test('Plaza rejects new local and network overlays that it cannot render', async () => {
+    const harness = createHarness({
+        context: { type: 'plaza', owner: null, targetLayer: PLAZA_LAYER },
+        activeLayer: PLAZA_LAYER
+    });
+    const localLayer = PERSONAL_LAYER + 1;
+    harness.manager.layerInfo.set(localLayer, {
+        id: localLayer,
+        name: 'Local reference',
+        owner: OWNER_KEY,
+        spaceId: 'home',
+        created: 12346
+    });
+    harness.manager.layers.set(localLayer, 'home');
+    harness.manager.layerEntities.set(localLayer, new Set());
+    harness.manager.backgroundLoadedLayers.add(localLayer);
+
+    let networkRequests = 0;
+    harness.networkApi.sendToPublicKey = () => {
+        networkRequests++;
+        return true;
+    };
+
+    assert.equal(await harness.manager.setLayerOverlay(localLayer, true), false);
+    assert.equal(harness.manager.overlayLayers.has(localLayer), false);
+    assert.equal(
+        await harness.manager.setNetworkLayerOverlay(OWNER_KEY, 7, true),
+        false
+    );
+    assert.equal(networkRequests, 0,
+        'a rejected Plaza overlay does not request a remote snapshot');
 });
 
 test('engine startup restores marked background layers after the active layer is stable', async () => {

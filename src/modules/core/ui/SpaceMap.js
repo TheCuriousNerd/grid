@@ -3,7 +3,8 @@
  *
  * Five tabs:
  *  - Map: Local and Network sub-tabs for loaded personal-layer composition
- *    and accessible layers advertised by connected peers, plus navigation.
+ *    and accessible layers advertised by connected peers, plus a conditional
+ *    Overlays sub-tab for the active mixed local/network composition.
  *  - Layers: layer loading and management — load/unload, add, rename, delete.
  *  - Access: per-layer visibility and explicit Viewer/Editor/Admin grants.
  *  - Saves: per-user world snapshots; everyone can save, only an owner can
@@ -345,12 +346,24 @@ export class SpaceMap {
 
     // --- Map tab ---
     _renderMapTab(root, spacesModule) {
-        const mapSource = root.dataset.mapSource === 'network' ? 'network' : 'local';
+        const hasOverlays = (spacesModule.api.listLayerComposition?.() || [])
+            .some((layer) => layer.overlay);
+        const requestedSource = ['local', 'network', 'overlays']
+            .includes(root.dataset.mapSource)
+            ? root.dataset.mapSource
+            : 'local';
+        const mapSource = requestedSource === 'overlays' && !hasOverlays
+            ? 'local'
+            : requestedSource;
         root.dataset.mapSource = mapSource;
         root.appendChild(this._buildMapSourceTabs(root, spacesModule));
 
         if (mapSource === 'network') {
             this._renderNetworkMapTab(root, spacesModule);
+            return;
+        }
+        if (mapSource === 'overlays') {
+            this._renderOverlaysMapTab(root, spacesModule);
             return;
         }
 
@@ -363,7 +376,12 @@ export class SpaceMap {
         tabs.setAttribute('role', 'tablist');
         tabs.setAttribute('aria-label', 'Layer source');
 
-        for (const [id, label] of [['local', 'Local'], ['network', 'Network']]) {
+        const sources = [['local', 'Local'], ['network', 'Network']];
+        if ((spacesModule.api.listLayerComposition?.() || [])
+            .some((layer) => layer.overlay)) {
+            sources.push(['overlays', 'Overlays']);
+        }
+        for (const [id, label] of sources) {
             const button = document.createElement('button');
             const active = root.dataset.mapSource === id;
             button.className = `sm-map-tab ${active ? 'active' : ''}`;
@@ -521,7 +539,10 @@ export class SpaceMap {
                 const overlayBtn = document.createElement('button');
                 overlayBtn.className = `sm-btn sm-overlay-btn ${layer.overlay ? 'active' : ''}`;
                 overlayBtn.textContent = layer.overlay ? 'Overlay On' : 'Overlay';
-                overlayBtn.title = layer.overlay
+                overlayBtn.disabled = inPlaza && !layer.overlay;
+                overlayBtn.title = inPlaza && !layer.overlay
+                    ? 'Enter a personal or network layer before adding overlays'
+                    : layer.overlay
                     ? 'Hide this layer overlay but keep its runtime loaded'
                     : 'Show this loaded layer over the active layer';
                 overlayBtn.setAttribute('aria-pressed', layer.overlay ? 'true' : 'false');
@@ -603,7 +624,7 @@ export class SpaceMap {
             const viewing = context.type === 'visiting'
                 && context.owner === layer.ownerPublicKey
                 && (context.targetLayer ?? 0) === layer.id;
-            row.className = `sm-layer-item sm-network-layer-item ${viewing ? 'active' : ''}`;
+            row.className = `sm-layer-item sm-network-layer-item ${viewing ? 'active' : ''} ${layer.overlay ? 'overlay' : ''}`;
             row.dataset.networkLayerOwner = layer.ownerPublicKey;
             row.dataset.networkLayerId = String(layer.id);
 
@@ -647,6 +668,30 @@ export class SpaceMap {
                     }
                 };
                 actions.appendChild(visit);
+
+                const overlay = document.createElement('button');
+                overlay.className = `sm-btn sm-overlay-btn ${layer.overlay ? 'active' : ''}`;
+                overlay.type = 'button';
+                overlay.textContent = layer.overlay ? 'Overlay On' : 'Overlay';
+                overlay.disabled = context.type === 'plaza' && !layer.overlay;
+                overlay.title = context.type === 'plaza' && !layer.overlay
+                    ? 'Enter a personal or network layer before adding overlays'
+                    : layer.overlay
+                    ? 'Remove this network layer from the active overlay composition'
+                    : 'Show this network layer over the current layer';
+                overlay.setAttribute('aria-pressed', layer.overlay ? 'true' : 'false');
+                overlay.dataset.focusKey = `overlay-network-layer-${layer.ownerPublicKey}-${layer.id}`;
+                overlay.onclick = async () => {
+                    overlay.disabled = true;
+                    const ok = await spacesModule.api.setNetworkLayerOverlay?.(
+                        layer.ownerPublicKey,
+                        layer.id,
+                        !layer.overlay
+                    );
+                    if (!ok) this._notify('Could not change this network layer overlay');
+                    this._refreshAll();
+                };
+                actions.appendChild(overlay);
             }
 
             row.setAttribute(
@@ -658,6 +703,111 @@ export class SpaceMap {
         }
 
         root.appendChild(this._buildSection('Available Layers', list));
+    }
+
+    _renderOverlaysMapTab(root, spacesModule) {
+        const layers = spacesModule.api.listLayerComposition?.() || [];
+        if (!layers.some((layer) => layer.overlay)) {
+            root.dataset.mapSource = 'local';
+            this._renderBody(root);
+            return;
+        }
+
+        const content = document.createElement('div');
+        const hint = document.createElement('p');
+        hint.className = 'sm-layer-hint';
+        hint.textContent = 'The current layer stays first. Drag overlays to change their draw priority.';
+
+        const list = document.createElement('div');
+        list.className = 'sm-list sm-layer-list sm-overlay-composition';
+        list.dataset.layerList = 'overlays';
+
+        for (const layer of layers) {
+            const row = document.createElement('div');
+            row.className = `sm-layer-item ${layer.active ? 'active' : 'overlay'}`;
+            row.draggable = !layer.active;
+            row.dataset.compositionLayerId = String(layer.runtimeLayerId);
+            row.dataset.compositionLayerKey = layer.key;
+            row.setAttribute(
+                'aria-label',
+                `${layer.name}, ${layer.active ? 'current layer' : `overlay priority ${layer.priority}`}`
+            );
+            this._installCompositionReorderHandlers(row, layers, spacesModule);
+
+            const info = document.createElement('div');
+            info.className = 'sm-layer-info';
+
+            const grip = document.createElement('span');
+            grip.className = 'sm-layer-grip';
+            grip.setAttribute('aria-hidden', 'true');
+            grip.textContent = layer.active ? '●' : '⠿';
+
+            const number = document.createElement('span');
+            number.className = 'sm-layer-num';
+            number.textContent = layer.source === 'plaza' ? '🌐' : String(layer.id);
+
+            const description = document.createElement('span');
+            description.className = 'sm-layer-space';
+            description.textContent = layer.name;
+            const sub = document.createElement('span');
+            sub.className = 'sm-layer-sub';
+            sub.textContent = layer.source === 'network'
+                ? `${layer.ownerName} · Network`
+                : layer.source === 'plaza' ? 'Shared space' : 'Local';
+            description.appendChild(sub);
+            info.append(grip, number, description);
+
+            const actions = document.createElement('div');
+            actions.className = 'sm-layer-actions';
+            if (layer.active) {
+                const badge = document.createElement('span');
+                badge.className = 'sm-active-badge';
+                badge.textContent = 'Current';
+                actions.appendChild(badge);
+            } else {
+                const activate = document.createElement('button');
+                activate.className = 'sm-btn';
+                activate.type = 'button';
+                activate.textContent = 'Switch';
+                activate.title = 'Make this the current editable layer and keep the previous one overlaid';
+                activate.dataset.focusKey = `activate-composition-layer-${layer.runtimeLayerId}`;
+                activate.onclick = async () => {
+                    activate.disabled = true;
+                    const ok = await spacesModule.api.activateLayerComposition?.(
+                        layer.runtimeLayerId
+                    );
+                    if (!ok) this._notify('Could not switch the current overlay layer');
+                    this._refreshAll();
+                };
+                actions.appendChild(activate);
+
+                const remove = document.createElement('button');
+                remove.className = 'sm-btn sm-overlay-btn active';
+                remove.type = 'button';
+                remove.textContent = 'Turn Off';
+                remove.title = 'Remove this layer from the overlay composition';
+                remove.dataset.focusKey = `remove-composition-layer-${layer.runtimeLayerId}`;
+                remove.onclick = async () => {
+                    remove.disabled = true;
+                    const ok = layer.source === 'network'
+                        ? await spacesModule.api.setNetworkLayerOverlay?.(
+                            layer.ownerPublicKey,
+                            layer.id,
+                            false
+                        )
+                        : await spacesModule.api.setLayerOverlay?.(layer.id, false);
+                    if (!ok) this._notify('Could not turn off this overlay');
+                    this._refreshAll();
+                };
+                actions.appendChild(remove);
+            }
+
+            row.append(info, actions);
+            list.appendChild(row);
+        }
+
+        content.append(hint, list);
+        root.appendChild(this._buildSection('Active Composition', content));
     }
 
     _getLayerView(root, tab) {
@@ -753,6 +903,68 @@ export class SpaceMap {
                 .replace(/\s+dragging\b/g, '')
                 .replace(/\s+drag-over\b/g, '');
             this._draggedLayerId = null;
+        });
+    }
+
+    _installCompositionReorderHandlers(row, layers, spacesModule) {
+        row.addEventListener('dragstart', (event) => {
+            if (row.draggable !== true) {
+                event.preventDefault?.();
+                return;
+            }
+            this._draggedCompositionLayerId = Number(
+                row.dataset.compositionLayerId
+            );
+            row.className += ' dragging';
+            if (event.dataTransfer) {
+                event.dataTransfer.effectAllowed = 'move';
+                event.dataTransfer.setData(
+                    'application/x-grid-overlay-order',
+                    row.dataset.compositionLayerId
+                );
+            }
+        });
+        row.addEventListener('dragover', (event) => {
+            const targetId = Number(row.dataset.compositionLayerId);
+            if (!Number.isSafeInteger(this._draggedCompositionLayerId)
+                || this._draggedCompositionLayerId === targetId) return;
+            event.preventDefault();
+            if (event.dataTransfer) event.dataTransfer.dropEffect = 'move';
+            if (!row.className.includes(' drag-over')) row.className += ' drag-over';
+        });
+        row.addEventListener('dragleave', () => {
+            row.className = row.className.replace(/\s+drag-over\b/g, '');
+        });
+        row.addEventListener('drop', (event) => {
+            event.preventDefault();
+            const targetId = Number(row.dataset.compositionLayerId);
+            const draggedId = Number.isSafeInteger(this._draggedCompositionLayerId)
+                ? this._draggedCompositionLayerId
+                : Number(event.dataTransfer?.getData?.(
+                    'application/x-grid-overlay-order'
+                ));
+            row.className = row.className.replace(/\s+drag-over\b/g, '');
+            if (!Number.isSafeInteger(draggedId) || draggedId === targetId) return;
+
+            const orderedIds = layers
+                .filter((layer) => !layer.active)
+                .map((layer) => layer.runtimeLayerId);
+            const from = orderedIds.indexOf(draggedId);
+            if (from < 0) return;
+            orderedIds.splice(from, 1);
+            const target = layers.find((layer) => layer.runtimeLayerId === targetId);
+            const to = target?.active ? 0 : orderedIds.indexOf(targetId);
+            orderedIds.splice(to < 0 ? orderedIds.length : to, 0, draggedId);
+            const ok = spacesModule.api.reorderLayerComposition?.(orderedIds);
+            if (!ok) this._notify('Could not reorder these overlays');
+            this._draggedCompositionLayerId = null;
+            this._refreshAll();
+        });
+        row.addEventListener('dragend', () => {
+            row.className = row.className
+                .replace(/\s+dragging\b/g, '')
+                .replace(/\s+drag-over\b/g, '');
+            this._draggedCompositionLayerId = null;
         });
     }
 
@@ -1970,7 +2182,8 @@ export class SpaceMap {
 
             .sm-map-tabs {
                 display: grid;
-                grid-template-columns: repeat(2, minmax(0, 1fr));
+                grid-auto-flow: column;
+                grid-auto-columns: minmax(0, 1fr);
                 gap: 4px;
                 padding: 3px;
                 border: 1px solid rgba(255,255,255,0.1);

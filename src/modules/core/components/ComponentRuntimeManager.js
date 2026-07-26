@@ -1196,29 +1196,35 @@ export class ComponentRuntimeManager {
             ? activeLayer
             : Number(record.host.layerId);
         if (!Number.isSafeInteger(layerId)) layerId = activeLayer;
+        const layerContext = spacesApi?.getLayerContext?.(layerId) || context;
         let layerOwner = spacesApi?.getLayerInfo?.(layerId)?.owner || null;
         let targetId = String(record.host.target.id);
 
-        if (context.type === 'visiting' && layerId < 0) {
-            layerId = Number(context.targetLayer);
-            layerOwner = context.owner || null;
+        if (layerContext.type === 'visiting' && layerId < 0) {
+            const runtimeLayerId = layerId;
+            layerId = Number(layerContext.targetLayer);
+            layerOwner = layerContext.owner || null;
             if (record.host.target.kind === 'space') {
                 targetId = String(layerId);
             } else {
                 // Visiting entities can be collision-remapped locally. Runtime
                 // identity must use the owner's stable wire ID, never that
                 // local alias. Refuse registration if the mapping is absent.
-                const idMap = spaces?.manager?.remoteEntityIdMap;
-                if (idMap instanceof Map) {
-                    const wireEntry = [...idMap].find(([, localId]) =>
-                        String(localId) === String(record.host.target.id));
-                    if (wireEntry) targetId = String(wireEntry[0]);
-                    else return null;
-                } else {
-                    return null;
-                }
+                const wireId = spacesApi?.getRemoteWireEntityId?.(
+                    runtimeLayerId,
+                    record.host.target.id
+                ) ?? (() => {
+                    // Compatibility for a partially reloaded core.spaces
+                    // instance that predates per-runtime remote id maps.
+                    const idMap = spaces?.manager?.remoteEntityIdMap;
+                    if (!(idMap instanceof Map)) return null;
+                    return [...idMap].find(([, localId]) =>
+                        String(localId) === String(record.host.target.id))?.[0] || null;
+                })();
+                if (wireId) targetId = String(wireId);
+                else return null;
             }
-        } else if (context.type === 'plaza' && layerId < 0) {
+        } else if (layerContext.type === 'plaza' && layerId < 0) {
             layerId = -1;
             // Plaza has no person-authority contract. The sentinel gives
             // local-only runtimes a stable diagnostic identity, while shared
