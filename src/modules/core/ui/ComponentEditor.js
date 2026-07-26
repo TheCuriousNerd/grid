@@ -24,6 +24,7 @@ import {
     normalizeComponentReference,
     normalizeComponentSchema
 } from '../components/ComponentSchema.js';
+import { validateCreatorGraph } from '../components/CreatorRuntimeABI.js';
 import { getEntityDisplayName } from '../console/CommandUtils.js';
 import { captureScrollOffsets, focusWithoutScrolling } from './ScrollPreservation.js';
 
@@ -242,6 +243,7 @@ function optionEntries(schema = {}) {
 function fieldType(schema = {}, value) {
     if (schema.editor === 'direction3d' || schema.control === 'direction3d') return 'direction3d';
     if (schema.editor === 'range-number' || schema.control === 'range-number') return 'range-number';
+    if (schema.editor === 'visual-graph' || schema.control === 'visual-graph') return 'visual-graph';
     if (schema.editor === 'json' || schema.control === 'json') return 'json';
     if (schema.editor === 'runtime-enum' || schema.control === 'runtime-enum') return 'runtime-enum';
     if (schema.editor === 'behavior-properties') return 'behavior-properties';
@@ -466,6 +468,7 @@ export class ComponentEditor {
         this._externalActionTargets = new Set();
         this._actionDrafts = new Map();
         this._gradientSelections = new Map();
+        this._curveSelections = new Map();
         this._onComponentChanged = null;
         this._onEntityChanged = null;
         this._onSpaceComponentsChanged = null;
@@ -535,6 +538,17 @@ export class ComponentEditor {
             .ce-message.error { background:rgba(239,68,68,.12);border:1px solid rgba(248,113,113,.3);color:#fecaca; }
             .ce-message.warning { background:rgba(245,158,11,.12);border:1px solid rgba(251,191,36,.3);color:#fde68a; }
             .ce-message.info { background:rgba(59,130,246,.1);border:1px solid rgba(96,165,250,.25);color:#bfdbfe; }
+            .ce-curve-keyrow { display:flex;align-items:center;gap:5px;flex-wrap:wrap; }
+            .ce-curve-keyrow:empty { display:none; }
+            .ce-curve-key-label { color:#94a3b8;font-size:10px;white-space:nowrap; }
+            .ce-curve-number { width:64px;flex:none; }
+            .ce-curve-presets { width:auto;flex:none;padding:4px 6px;font-size:11px; }
+            .ce-visual-graph { display:flex;flex-direction:column;gap:6px;min-width:0; }
+            .ce-visual-graph-summary { color:#94a3b8;font-size:11px; }
+            .ce-visual-graph-summary.invalid { color:#fde68a; }
+            .ce-visual-graph-actions { display:flex;gap:6px;flex-wrap:wrap; }
+            .ce-visual-graph-advanced summary { color:#818cf8;font-size:10px;cursor:pointer; }
+            .ce-visual-graph-advanced[open] summary { margin-bottom:4px; }
             .ce-field { display:grid;grid-template-columns:minmax(90px,32%) 1fr;gap:4px 8px;align-items:center; }
             .ce-field-heading { display:flex;align-items:center;justify-content:space-between;gap:5px;min-width:0; }
             .ce-field-label { color:#cbd5e1;font-size:11px; }
@@ -1558,6 +1572,9 @@ export class ComponentEditor {
                 (nextValue) => this._setProperty(component, key, nextValue),
                 { root: visibleProperties, parent: visibleProperties, path: [key] }
             );
+        } else if (type === 'visual-graph') {
+            field.classList.add('ce-structured-field');
+            control = this._buildVisualGraphControl(component, key, value);
         } else if (type === 'json') {
             control = this._buildJSONControl(value, (nextValue) => {
                 this._setProperty(component, key, nextValue);
@@ -1643,7 +1660,7 @@ export class ComponentEditor {
         } else if (type === 'curve') {
             control = this._buildCurveControl(value, schema, (nextValue) => {
                 this._setProperty(component, key, nextValue);
-            });
+            }, { selectionKey: `${component.id}:${key}` });
         } else if (type === 'gradient') {
             control = this._buildGradientControl(component, key, value, (nextValue) => {
                 this._setProperty(component, key, nextValue);
@@ -3035,8 +3052,12 @@ export class ComponentEditor {
         return container;
     }
 
-    _buildCurveControl(value, schema, onChange) {
+    _buildCurveControl(value, schema, onChange, { selectionKey = null } = {}) {
         let keys = sanitizeCurve(value);
+        let selected = Math.min(
+            selectionKey ? this._curveSelections.get(selectionKey) ?? -1 : -1,
+            keys.length - 1
+        );
         // The registry leaves undeclared bounds unbounded, so the display
         // range must cover the actual key values or valid out-of-range keys
         // would render pinned to an edge and be rewritten into 0..1 by drags.
@@ -3060,10 +3081,117 @@ export class ComponentEditor {
         canvas.setAttribute('aria-label', `${schema.label || 'Curve'} editor`);
         const hint = document.createElement('span');
         hint.className = 'ce-curve-hint';
-        hint.textContent = this.readOnly
+        const defaultHint = this.readOnly
             ? `Values range from ${minValue} to ${maxValue}.`
             : 'Drag keys to edit. Double-click adds a key; right-click removes one.';
-        container.append(canvas, hint);
+        hint.textContent = defaultHint;
+        const keyRow = document.createElement('div');
+        keyRow.className = 'ce-curve-keyrow';
+        container.append(canvas, keyRow, hint);
+
+        const formatNumber = (numeric) => String(Number(Number(numeric).toFixed(3)));
+        const rememberSelection = (index) => {
+            selected = index;
+            if (selectionKey) this._curveSelections.set(selectionKey, index);
+        };
+        const clampValue = (numeric) => Math.min(maxValue, Math.max(minValue, numeric));
+        const commitKeys = (nextKeys, focusKey = null) => {
+            const sorted = sanitizeCurve(nextKeys);
+            const focusIndex = focusKey
+                ? sorted.findIndex((candidate) =>
+                    candidate.t === focusKey.t && candidate.v === focusKey.v)
+                : -1;
+            rememberSelection(focusIndex >= 0
+                ? focusIndex
+                : Math.min(selected, sorted.length - 1));
+            onChange(sorted);
+        };
+        const buildKeyRow = () => {
+            keyRow.replaceChildren();
+            if (this.readOnly) return;
+            const key = keys[selected] || null;
+            const label = document.createElement('span');
+            label.className = 'ce-curve-key-label';
+            label.textContent = key
+                ? `Key ${selected + 1}/${keys.length}`
+                : 'No key selected';
+            keyRow.appendChild(label);
+            if (key) {
+                const timeInput = document.createElement('input');
+                timeInput.type = 'number';
+                timeInput.className = 'ce-input ce-curve-number';
+                timeInput.min = '0';
+                timeInput.max = '1';
+                timeInput.step = '0.01';
+                timeInput.title = 'Key time (0..1)';
+                timeInput.setAttribute('aria-label', 'Selected key time');
+                timeInput.value = formatNumber(key.t);
+                timeInput.addEventListener('keydown', (event) => event.stopPropagation());
+                timeInput.addEventListener('change', () => {
+                    const numeric = Number(timeInput.value);
+                    if (!Number.isFinite(numeric)) return;
+                    const nextKey = {
+                        ...key,
+                        t: Math.min(1, Math.max(0, numeric))
+                    };
+                    commitKeys(keys.map((candidate, index) =>
+                        index === selected ? nextKey : candidate), nextKey);
+                });
+                const valueInput = document.createElement('input');
+                valueInput.type = 'number';
+                valueInput.className = 'ce-input ce-curve-number';
+                valueInput.step = 'any';
+                if (Number.isFinite(schemaMin)) valueInput.min = String(schemaMin);
+                if (Number.isFinite(schemaMax)) valueInput.max = String(schemaMax);
+                valueInput.title = `Key value (${formatBound(minValue)}..${formatBound(maxValue)})`;
+                valueInput.setAttribute('aria-label', 'Selected key value');
+                valueInput.value = formatNumber(key.v);
+                valueInput.addEventListener('keydown', (event) => event.stopPropagation());
+                valueInput.addEventListener('change', () => {
+                    const numeric = Number(valueInput.value);
+                    if (!Number.isFinite(numeric)) return;
+                    const nextKey = { ...key, v: clampValue(numeric) };
+                    commitKeys(keys.map((candidate, index) =>
+                        index === selected ? nextKey : candidate), nextKey);
+                });
+                const remove = document.createElement('button');
+                remove.type = 'button';
+                remove.className = 'ce-btn danger';
+                remove.textContent = 'Remove';
+                remove.disabled = keys.length <= 1;
+                remove.setAttribute('aria-label', `Remove curve key ${selected + 1}`);
+                remove.addEventListener('click', () => {
+                    rememberSelection(Math.max(0, selected - 1));
+                    onChange(sanitizeCurve(
+                        keys.filter((_, index) => index !== selected)));
+                });
+                keyRow.append(timeInput, valueInput, remove);
+            }
+            const presets = document.createElement('select');
+            presets.className = 'ce-select ce-curve-presets';
+            presets.setAttribute('aria-label', 'Curve presets');
+            const reference = keys.length ? Math.max(...keys.map((entry) => entry.v)) : 1;
+            const high = clampValue(reference > 0 ? reference : 1);
+            const low = clampValue(0);
+            const presetShapes = [
+                ['constant', 'Constant', [{ t: 0, v: high }]],
+                ['fade-in', 'Fade in', [{ t: 0, v: low }, { t: 1, v: high }]],
+                ['fade-out', 'Fade out', [{ t: 0, v: high }, { t: 1, v: low }]],
+                ['pulse', 'Pulse', [{ t: 0, v: low }, { t: 0.5, v: high }, { t: 1, v: low }]]
+            ];
+            presets.appendChild(new Option('Presets…', ''));
+            for (const [id, presetLabel] of presetShapes) {
+                presets.appendChild(new Option(presetLabel, id));
+            }
+            presets.addEventListener('change', () => {
+                const preset = presetShapes.find(([id]) => id === presets.value);
+                presets.value = '';
+                if (!preset) return;
+                rememberSelection(0);
+                onChange(sanitizeCurve(preset[2]));
+            });
+            keyRow.appendChild(presets);
+        };
 
         const pad = { left: 26, right: 8, top: 8, bottom: 14 };
         const plotWidth = () => Math.max(1, canvas.width - pad.left - pad.right);
@@ -3136,15 +3264,16 @@ export class ComponentEditor {
                 }
                 context.stroke();
             }
-            for (const candidate of keys) {
+            keys.forEach((candidate, index) => {
+                const isSelected = index === selected;
                 context.beginPath();
-                context.arc(toX(candidate.t), toY(candidate.v), 4, 0, Math.PI * 2);
-                context.fillStyle = '#facc15';
+                context.arc(toX(candidate.t), toY(candidate.v), isSelected ? 5 : 4, 0, Math.PI * 2);
+                context.fillStyle = isSelected ? '#f8fafc' : '#facc15';
                 context.fill();
-                context.strokeStyle = '#0f172a';
-                context.lineWidth = 1;
+                context.strokeStyle = isSelected ? '#818cf8' : '#0f172a';
+                context.lineWidth = isSelected ? 2 : 1;
                 context.stroke();
-            }
+            });
         };
 
         let dragIndex = -1;
@@ -3156,6 +3285,9 @@ export class ComponentEditor {
             dragged = false;
             if (dragIndex < 0) return;
             event.preventDefault();
+            rememberSelection(dragIndex);
+            buildKeyRow();
+            draw();
             canvas.setPointerCapture?.(event.pointerId);
         });
         canvas.addEventListener('pointermove', (event) => {
@@ -3163,14 +3295,20 @@ export class ComponentEditor {
             const point = fromPoint(event);
             dragged = true;
             keys[dragIndex] = { ...keys[dragIndex], t: point.t, v: point.v };
+            hint.textContent = `t ${formatNumber(point.t)} · value ${formatNumber(point.v)}`;
             draw();
         });
         canvas.addEventListener('pointerup', (event) => {
             if (this.readOnly || dragIndex < 0) return;
             canvas.releasePointerCapture?.(event.pointerId);
+            const moved = keys[dragIndex];
             dragIndex = -1;
+            hint.textContent = defaultHint;
             if (!dragged) return;
             keys = sanitizeCurve(keys);
+            rememberSelection(keys.findIndex((candidate) =>
+                candidate.t === moved.t && candidate.v === moved.v));
+            buildKeyRow();
             draw();
             onChange(keys);
         });
@@ -3178,14 +3316,20 @@ export class ComponentEditor {
             if (dragIndex < 0) return;
             canvas.releasePointerCapture?.(event.pointerId);
             dragIndex = -1;
+            hint.textContent = defaultHint;
             keys = sanitizeCurve(value);
+            buildKeyRow();
             draw();
         });
         canvas.addEventListener('dblclick', (event) => {
             if (this.readOnly || keys.length >= CURVE_MAX_KEYS) return;
             const point = fromPoint(event);
             if (keyAt(point.x, point.y) >= 0) return;
-            keys = sanitizeCurve([...keys, { t: point.t, v: point.v }]);
+            const added = { t: point.t, v: point.v };
+            keys = sanitizeCurve([...keys, added]);
+            rememberSelection(keys.findIndex((candidate) =>
+                candidate.t === added.t && candidate.v === added.v));
+            buildKeyRow();
             draw();
             onChange(keys);
         });
@@ -3196,9 +3340,16 @@ export class ComponentEditor {
             if (index < 0) return;
             event.preventDefault();
             keys = sanitizeCurve(keys.filter((_, candidate) => candidate !== index));
+            if (selected >= 0) {
+                rememberSelection(index < selected
+                    ? selected - 1
+                    : Math.min(selected, keys.length - 1));
+            }
+            buildKeyRow();
             draw();
             onChange(keys);
         });
+        buildKeyRow();
 
         // The canvas backing store can only match the rendered card width
         // once the control is attached; until then the default width keeps
@@ -4604,6 +4755,67 @@ export class ComponentEditor {
         return card;
     }
 
+    _supportsVisualGraphEditor() {
+        return !this.readOnly
+            && typeof this._api()?.openVisualGraphEditor === 'function';
+    }
+
+    _buildVisualGraphControl(component, key, value) {
+        const container = document.createElement('div');
+        container.className = 'ce-visual-graph';
+
+        const summary = document.createElement('div');
+        summary.className = 'ce-visual-graph-summary';
+        if (!value) {
+            summary.textContent =
+                'No graph yet. The node editor is the easiest way to build one.';
+        } else {
+            const nodes = Array.isArray(value?.nodes) ? value.nodes : [];
+            const events = nodes.filter((node) => node?.type === 'event').length;
+            const validation = validateCreatorGraph(value, component.properties?.quotas);
+            const state = validation.valid
+                ? 'valid'
+                : `${validation.errors.length} issue${validation.errors.length === 1 ? '' : 's'}`;
+            summary.textContent =
+                `${nodes.length} node${nodes.length === 1 ? '' : 's'} · ${events} event${events === 1 ? '' : 's'} · ${state}`;
+            if (!validation.valid) summary.classList.add('invalid');
+        }
+        container.appendChild(summary);
+
+        const actions = document.createElement('div');
+        actions.className = 'ce-visual-graph-actions';
+        if (this._supportsVisualGraphEditor()) {
+            const open = document.createElement('button');
+            open.type = 'button';
+            open.className = 'ce-btn primary';
+            open.textContent = value ? 'Open graph editor' : 'Create graph';
+            open.addEventListener('click', () => {
+                this._api()?.openVisualGraphEditor?.(this.target, component.id);
+            });
+            actions.appendChild(open);
+        }
+        if (value && !this.readOnly) {
+            const clear = document.createElement('button');
+            clear.type = 'button';
+            clear.className = 'ce-btn danger';
+            clear.textContent = 'Clear graph';
+            clear.addEventListener('click', () => this._setProperty(component, key, null));
+            actions.appendChild(clear);
+        }
+        if (actions.children.length) container.appendChild(actions);
+
+        const advanced = document.createElement('details');
+        advanced.className = 'ce-visual-graph-advanced';
+        const label = document.createElement('summary');
+        label.textContent = 'Edit as JSON';
+        advanced.appendChild(label);
+        advanced.appendChild(this._buildJSONControl(value, (nextValue) => {
+            this._setProperty(component, key, nextValue);
+        }, '{ "version": 1, "nodes": [] }'));
+        container.appendChild(advanced);
+        return container;
+    }
+
     _buildJSONControl(value, onChange, placeholder = '') {
         const control = document.createElement('textarea');
         control.className = 'ce-textarea';
@@ -4922,6 +5134,11 @@ export class ComponentDraftEditor extends ComponentEditor {
 
     _runtimeState() {
         return null;
+    }
+
+    // Drafts have no live target for the graph editor window to bind to.
+    _supportsVisualGraphEditor() {
+        return false;
     }
 
     _setProperty(_component, key, value) {
