@@ -93,7 +93,7 @@ function fakeStream(label = 'default') {
 
 // The renderer globals VoiceManager reaches for, swapped for the length of one
 // test and put back afterwards.
-function voiceHarness(t, { streams = null } = {}) {
+function voiceHarness(t, { streams = null, network = null } = {}) {
     const previous = new Map();
     const requested = [];
     const queue = streams ? [...streams] : null;
@@ -131,7 +131,14 @@ function voiceHarness(t, { streams = null } = {}) {
         }
     });
 
-    const grid = { modules: { get: () => null, on() {}, off() {}, emit() {} } };
+    const grid = {
+        modules: {
+            get: (id) => id === 'core.network' ? network : null,
+            on() {},
+            off() {},
+            emit() {}
+        }
+    };
     return { grid, requested };
 }
 
@@ -167,6 +174,39 @@ test('push to talk keeps the microphone closed until the key is held', async (t)
     voice.destroy();
 });
 
+test('scoped transmission blocks stay independent from user mute and other blockers', async (t) => {
+    const harness = voiceHarness(t);
+    const voice = new VoiceManager(harness.grid);
+    await voice.init();
+    const stream = await voice.enableMicrophone();
+    const [track] = stream.getAudioTracks();
+    const partyReason = 'core.spaces:party-group-mute';
+
+    voice.mute();
+    voice.setTransmissionBlocked(partyReason, true);
+    voice.setTransmissionBlocked(partyReason, false);
+    assert.equal(voice.isMuted(), true, 'releasing Party never clears a preexisting user mute');
+    assert.equal(track.enabled, false);
+
+    voice.unmute();
+    voice.setTransmissionBlocked(partyReason, true);
+    assert.equal(track.enabled, false);
+    voice.mute();
+    voice.unmute();
+    assert.equal(voice.isMuted(), false, 'the user mute preference still toggles normally');
+    assert.equal(track.enabled, false, 'unmuting cannot bypass an active Party block');
+
+    voice.setTransmissionBlocked('test:recording-lock', true);
+    voice.setTransmissionBlocked(partyReason, false);
+    assert.equal(voice.isTransmissionBlocked(partyReason), false);
+    assert.equal(voice.isTransmissionBlocked('test:recording-lock'), true);
+    assert.equal(track.enabled, false, 'releasing Party preserves another subsystem block');
+
+    voice.setTransmissionBlocked('test:recording-lock', false);
+    assert.equal(track.enabled, true);
+    voice.destroy();
+});
+
 test('a level above the threshold is not speaking while push to talk is up', async (t) => {
     const harness = voiceHarness(t);
     const voice = new VoiceManager(harness.grid);
@@ -186,6 +226,275 @@ test('a level above the threshold is not speaking while push to talk is up', asy
     assert.equal(voice.speaking, true);
 
     voice.destroy();
+});
+
+test('call state returns to idle after start failure, cancellation, disconnect, and peer departure', async (t) => {
+    const networkListeners = new Map();
+    const network = {
+        api: {
+            on(event, callback) {
+                if (!networkListeners.has(event)) networkListeners.set(event, new Set());
+                networkListeners.get(event).add(callback);
+            },
+            off(event, callback) {
+                networkListeners.get(event)?.delete(callback);
+            },
+            sendMessage() {}
+        }
+    };
+    const harness = voiceHarness(t, { network });
+    const voice = new VoiceManager(harness.grid);
+    await voice.init();
+    voice.localStream = fakeStream('local');
+
+    const lifecycle = [];
+    voice.on('call-state-changed', (detail) => lifecycle.push(['state', detail]));
+    voice.on('call-ended', (detail) => lifecycle.push(['ended', detail]));
+
+    const failedPc = {
+        connectionState: 'new',
+        addTrack() {},
+        createOffer: async () => { throw new Error('offer failed'); },
+        close() { this.connectionState = 'closed'; }
+    };
+    voice._createPeerConnection = () => failedPc;
+
+    await assert.rejects(() => voice.startCall('failed-peer'), /offer failed/);
+    assert.equal(voice.getCallState('failed-peer'), 'idle');
+    assert.equal(voice.peerConnections.has('failed-peer'), false,
+        'a rejected start does not reserve the peer forever');
+    assert.deepEqual(
+        lifecycle.filter(([type]) => type === 'state').map(([, detail]) => detail.state),
+        ['calling', 'idle']
+    );
+    assert.equal(
+        lifecycle.find(([type, detail]) =>
+            type === 'ended' && detail.peerId === 'failed-peer')?.[1].reason,
+        'start-failed'
+    );
+
+    lifecycle.length = 0;
+    let releaseMicrophone;
+    let createdOffer = false;
+    const cancelledPc = {
+        connectionState: 'new',
+        addTrack() {},
+        createOffer: async () => {
+            createdOffer = true;
+            return { type: 'offer', sdp: 'late' };
+        },
+        setLocalDescription: async () => {},
+        close() { this.connectionState = 'closed'; }
+    };
+    voice.localStream = null;
+    voice._createPeerConnection = () => cancelledPc;
+    voice.enableMicrophone = () => new Promise((resolve) => {
+        releaseMicrophone = () => {
+            voice.localStream = fakeStream('late-local');
+            resolve(voice.localStream);
+        };
+    });
+
+    const starting = voice.startCall('cancelled-peer');
+    assert.equal(voice.getCallState('cancelled-peer'), 'calling',
+        'the call is reserved before microphone permission resolves');
+    await voice.endCall('cancelled-peer');
+    releaseMicrophone();
+    assert.equal(await starting, false);
+    assert.equal(voice.getCallState('cancelled-peer'), 'idle');
+    assert.equal(createdOffer, false, 'cancelling at the microphone prompt sends no offer');
+
+    lifecycle.length = 0;
+    const disconnectedPc = {
+        connectionState: 'connected',
+        close() { this.connectionState = 'closed'; }
+    };
+    voice.peerConnections.set('disconnected-peer', disconnectedPc);
+    assert.equal(voice.getCallState('disconnected-peer'), 'connected');
+    voice._handlePeerConnectionStateChange('disconnected-peer', disconnectedPc);
+    disconnectedPc.connectionState = 'disconnected';
+    voice._handlePeerConnectionStateChange('disconnected-peer', disconnectedPc);
+
+    assert.equal(voice.getCallState('disconnected-peer'), 'idle');
+    assert.equal(
+        lifecycle.find(([type, detail]) =>
+            type === 'ended' && detail.peerId === 'disconnected-peer')?.[1].reason,
+        'disconnected'
+    );
+
+    lifecycle.length = 0;
+    const departedPc = {
+        connectionState: 'connected',
+        close() { this.connectionState = 'closed'; }
+    };
+    voice.peerConnections.set('departed-peer', departedPc);
+    for (const callback of networkListeners.get('peer-left') || []) {
+        callback({ id: 'departed-peer' });
+    }
+
+    assert.equal(voice.getCallState('departed-peer'), 'idle');
+    assert.equal(
+        lifecycle.find(([type, detail]) =>
+            type === 'state' && detail.peerId === 'departed-peer')?.[1].reason,
+        'peer-left'
+    );
+    assert.equal(
+        lifecycle.find(([type, detail]) =>
+            type === 'ended' && detail.peerId === 'departed-peer')?.[1].reason,
+        'peer-left'
+    );
+
+    voice.destroy();
+});
+
+test('an incoming call cancelled during microphone permission never sends an answer', async (t) => {
+    const sent = [];
+    const network = {
+        api: {
+            on() {},
+            off() {},
+            sendMessage(peerId, data) {
+                sent.push([peerId, data.type]);
+            }
+        }
+    };
+    const harness = voiceHarness(t, { network });
+    const voice = new VoiceManager(harness.grid);
+    await voice.init();
+
+    for (const cancellation of ['remote', 'local']) {
+        const peerId = `${cancellation}-cancelled-peer`;
+        let releaseMicrophone;
+        let touchedSdp = false;
+        const pc = {
+            connectionState: 'new',
+            getSenders: () => [],
+            addTrack() {},
+            setRemoteDescription: async () => { touchedSdp = true; },
+            createAnswer: async () => {
+                touchedSdp = true;
+                return { type: 'answer', sdp: 'must-not-send' };
+            },
+            setLocalDescription: async () => { touchedSdp = true; },
+            close() { this.connectionState = 'closed'; }
+        };
+        voice.localStream = null;
+        voice._createPeerConnection = () => pc;
+        voice.enableMicrophone = () => new Promise((resolve) => {
+            releaseMicrophone = () => {
+                voice.localStream = fakeStream(`${cancellation}-mic`);
+                resolve(voice.localStream);
+            };
+        });
+
+        const handling = voice._handleVoiceOffer(peerId, { sdp: 'offer' });
+        assert.equal(voice.peerConnections.get(peerId), pc,
+            'the inbound peer is reserved before microphone permission yields');
+
+        if (cancellation === 'remote') voice._handleVoiceEnd(peerId);
+        else await voice.endCall(peerId);
+        releaseMicrophone();
+
+        assert.equal(await handling, false);
+        assert.equal(voice.getCallState(peerId), 'idle');
+        assert.equal(touchedSdp, false, 'cancelled offers never enter SDP negotiation');
+        assert.equal(
+            sent.some(([id, type]) => id === peerId && type === 'voice-answer'),
+            false,
+            'neither cancellation path answers the retired offer'
+        );
+    }
+
+    voice.destroy();
+});
+
+test('voice listeners rebind to a reloaded network and disconnect tears calls down', async (t) => {
+    const makeNetwork = () => {
+        const listeners = new Map();
+        return {
+            listeners,
+            api: {
+                on(event, callback) {
+                    if (!listeners.has(event)) listeners.set(event, new Set());
+                    listeners.get(event).add(callback);
+                },
+                off(event, callback) {
+                    listeners.get(event)?.delete(callback);
+                },
+                sendMessage() {}
+            },
+            emit(event, payload) {
+                for (const callback of listeners.get(event) || []) callback(payload);
+            }
+        };
+    };
+
+    const first = makeNetwork();
+    const second = makeNetwork();
+    let current = first;
+    const moduleListeners = new Map();
+    const harness = voiceHarness(t);
+    harness.grid.modules = {
+        get: (id) => id === 'core.network' ? current : null,
+        on(event, callback) {
+            if (!moduleListeners.has(event)) moduleListeners.set(event, new Set());
+            moduleListeners.get(event).add(callback);
+        },
+        off(event, callback) {
+            moduleListeners.get(event)?.delete(callback);
+        },
+        emit(event, payload) {
+            for (const callback of moduleListeners.get(event) || []) callback(payload);
+        }
+    };
+
+    const voice = new VoiceManager(harness.grid);
+    await voice.init();
+    for (const event of ['message', 'peer-left', 'peer-disconnected']) {
+        assert.equal(first.listeners.get(event)?.size, 1);
+    }
+
+    current = second;
+    harness.grid.modules.emit('module:reloaded', { id: 'core.network' });
+    for (const event of ['message', 'peer-left', 'peer-disconnected']) {
+        assert.equal(first.listeners.get(event)?.size || 0, 0,
+            `${event} is released from the previous network`);
+        assert.equal(second.listeners.get(event)?.size, 1,
+            `${event} is attached to the replacement network`);
+    }
+
+    // Repeated load/reload events refresh rather than stack the stable callbacks.
+    harness.grid.modules.emit('module:loaded', { id: 'core.network' });
+    assert.equal(second.listeners.get('peer-disconnected').size, 1);
+
+    const lifecycle = [];
+    voice.on('call-state-changed', (detail) => lifecycle.push(['state', detail]));
+    voice.on('call-ended', (detail) => lifecycle.push(['ended', detail]));
+    const pc = {
+        connectionState: 'connected',
+        close() { this.connectionState = 'closed'; }
+    };
+    voice.peerConnections.set('blocked-peer', pc);
+    second.emit('peer-disconnected', { id: 'blocked-peer' });
+
+    assert.equal(voice.getCallState('blocked-peer'), 'idle');
+    assert.equal(
+        lifecycle.find(([type, detail]) =>
+            type === 'state' && detail.peerId === 'blocked-peer')?.[1].reason,
+        'peer-disconnected'
+    );
+    assert.equal(
+        lifecycle.find(([type, detail]) =>
+            type === 'ended' && detail.peerId === 'blocked-peer')?.[1].reason,
+        'peer-disconnected'
+    );
+
+    voice.destroy();
+    for (const event of ['message', 'peer-left', 'peer-disconnected']) {
+        assert.equal(second.listeners.get(event)?.size || 0, 0);
+    }
+    assert.equal(moduleListeners.get('module:loaded')?.size || 0, 0);
+    assert.equal(moduleListeners.get('module:reloaded')?.size || 0, 0);
 });
 
 test('the voice level scales both halves of a peer\'s audio path', async (t) => {

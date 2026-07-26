@@ -246,12 +246,16 @@ export class WidgetManager {
     }
 
     unregisterKind(kind) {
-        if (!this.kinds.delete(kind)) return false;
+        let removed = this.kinds.delete(kind);
         for (const widget of [...this.widgets.values()]) {
-            if (widget.kind === kind) this._destroy(widget);
+            if (widget.kind === kind) {
+                this._destroy(widget);
+                removed = true;
+            }
         }
+        const pendingCount = this.pendingWidgets.length;
         this.pendingWidgets = this.pendingWidgets.filter((widget) => widget.kind !== kind);
-        return true;
+        return removed || this.pendingWidgets.length !== pendingCount;
     }
 
     purgeKindsByOwner(owner) {

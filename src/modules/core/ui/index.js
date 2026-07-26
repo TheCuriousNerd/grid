@@ -86,7 +86,7 @@ export default {
         this.friendsWindow.init(this.windowManager);
 
         this.partyHUD = new PartyHUD(grid);
-        this.partyHUD.init(this.widgetManager, this.api);
+        this.partyHUD.init(this.windowManager, this.api, this.widgetManager);
 
         // Internal producers have now replaced builders captured from the
         // previous core.ui instance. Restore placed windows and foreign
