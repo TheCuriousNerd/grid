@@ -328,6 +328,8 @@ export default {
         this.api.getStartupPreference = this.api.getStartupPreference.bind(this);
         this.api.setStartupPreference = this.api.setStartupPreference.bind(this);
         this.api.getParty = this.api.getParty.bind(this);
+        this.api.getPartyCapabilities = this.api.getPartyCapabilities.bind(this);
+        this.api.getPendingPartyInvites = this.api.getPendingPartyInvites.bind(this);
         this.api.createParty = this.api.createParty.bind(this);
         this.api.leaveParty = this.api.leaveParty.bind(this);
         this.api.inviteUser = this.api.inviteUser.bind(this);
@@ -358,7 +360,7 @@ export default {
             }
             : null;
 
-        this.party?.destroy?.();
+        this.party?.destroy?.({ preserveState: reloading === true });
         this.manager?.destroy?.();
         this.party = null;
         this.manager = null;
@@ -628,6 +630,14 @@ export default {
         // Party API
         getParty() {
             return this.party.getParty();
+        },
+
+        getPartyCapabilities() {
+            return this.party.getCapabilities();
+        },
+
+        getPendingPartyInvites() {
+            return this.party.getPendingInvites();
         },
 
         createParty(options = {}) {

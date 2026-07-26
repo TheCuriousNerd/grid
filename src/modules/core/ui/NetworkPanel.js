@@ -45,8 +45,11 @@ export class NetworkPanel {
         this.createStatusWidget();
         this._applyWidgetSetting();
 
-        this.windowManager?.registerKind?.('network', () => this._buildNetworkOptions());
-        this.windowManager?.registerKind?.(
+        this._disposeNetworkKind = this.windowManager?.registerKind?.(
+            'network',
+            () => this._buildNetworkOptions()
+        );
+        this._disposeDiagnosticsKind = this.windowManager?.registerKind?.(
             'network-diagnostics',
             (params) => this._buildDiagnosticsOptions(params)
         );
@@ -68,9 +71,14 @@ export class NetworkPanel {
         this.diagnostics.destroy();
         this.widgetManager?.unregisterKind(NETWORK_STATUS_WIDGET_KIND);
         document.getElementById('grid-network-styles')?.remove();
-        for (const win of [...(this.windowManager?.windows || [])]) {
-            if (win.kind === 'network' || win.kind === 'network-diagnostics') win.close();
-        }
+        // The kind disposers discard desktop copies and detach placed copies
+        // without retracting their persisted core:window anchors. Calling
+        // win.close() here would delete an owned placed window during a
+        // routine core.network reload.
+        this._disposeDiagnosticsKind?.();
+        this._disposeDiagnosticsKind = null;
+        this._disposeNetworkKind?.();
+        this._disposeNetworkKind = null;
     }
 
     // --- Network window (N key) ---
@@ -103,68 +111,139 @@ export class NetworkPanel {
         const content = document.createElement('div');
         content.className = 'gn-net-root';
 
+        // Keep connection state and discoverability visible while the peer
+        // roster scrolls. This also gives a resized window one clear scroll
+        // region instead of three competing nested ones.
+        const overview = document.createElement('div');
+        overview.className = 'gn-overview';
+
         // Connection status + metrics
         const status = document.createElement('div');
         status.className = 'gn-conn-status';
-        content.appendChild(status);
+        overview.appendChild(status);
         this._renderStatusInto(status);
 
         // Discoverable toggle
         const toggleRow = document.createElement('div');
         toggleRow.className = 'gn-toggle-row';
-        toggleRow.innerHTML = `
-            <span>Discoverable</span>
-            <label class="gn-toggle">
-                <input type="checkbox" class="gn-discoverable-input" ${this.net.discoverable ? 'checked' : ''}>
-                <span class="gn-toggle-slider"></span>
-            </label>
-        `;
-        const toggle = toggleRow.querySelector('.gn-discoverable-input');
+        const toggleCopy = document.createElement('div');
+        toggleCopy.className = 'gn-toggle-copy';
+        const toggleTitle = document.createElement('span');
+        toggleTitle.className = 'gn-toggle-title';
+        toggleTitle.textContent = 'Discoverable';
+        const toggleDescription = document.createElement('span');
+        toggleDescription.className = 'gn-toggle-description';
+        toggleDescription.textContent = 'Let nearby Grid peers find this device';
+        toggleCopy.append(toggleTitle, toggleDescription);
+
+        const toggleLabel = document.createElement('label');
+        toggleLabel.className = 'gn-toggle';
+        toggleLabel.title = 'Allow nearby peers to discover this device';
+        const toggle = document.createElement('input');
+        toggle.type = 'checkbox';
+        toggle.className = 'gn-discoverable-input';
+        toggle.checked = Boolean(this.net.discoverable);
+        toggle.setAttribute('aria-label', 'Make this device discoverable to nearby peers');
+        const toggleSlider = document.createElement('span');
+        toggleSlider.className = 'gn-toggle-slider';
+        toggleSlider.setAttribute('aria-hidden', 'true');
+        toggleLabel.append(toggle, toggleSlider);
+        toggleRow.append(toggleCopy, toggleLabel);
+
         toggle.onchange = async () => {
             await this.net.setDiscoverable(toggle.checked);
             // Keep every open copy's toggle in sync
             document.querySelectorAll('.gn-discoverable-input').forEach((el) => {
                 el.checked = toggle.checked;
             });
+            // The empty nearby-roster copy explains the current discoverability
+            // state, so refresh every open window after the async change settles.
+            this.renderPeerList();
         };
-        content.appendChild(toggleRow);
+        overview.appendChild(toggleRow);
+        content.appendChild(overview);
+
+        const roster = document.createElement('div');
+        roster.className = 'gn-roster-scroll';
 
         // Nearby peers
-        const peersLabel = document.createElement('div');
-        peersLabel.className = 'gn-section-label';
-        peersLabel.textContent = 'Nearby peers';
-        content.appendChild(peersLabel);
-
+        const nearbySection = this._buildRosterSection(
+            'gn-nearby-section',
+            'Nearby peers',
+            'Discoverable peers on your local network'
+        );
         const peerList = document.createElement('div');
-        peerList.className = 'gn-peer-list';
-        content.appendChild(peerList);
+        peerList.className = 'gn-peer-list gn-nearby-list';
+        peerList.setAttribute('role', 'list');
+        nearbySection.appendChild(peerList);
         this._renderPeerListInto(peerList);
+        roster.appendChild(nearbySection);
 
-        // Recent connections (hidden while empty)
+        // Recent connections stay framed even while empty so their relationship
+        // to the nearby roster remains clear and the layout does not jump.
         const recentSection = document.createElement('div');
-        recentSection.className = 'gn-recent-section';
-        content.appendChild(recentSection);
+        recentSection.className = 'gn-roster-section gn-recent-section';
+        roster.appendChild(recentSection);
         this._renderRecentInto(recentSection);
+        content.appendChild(roster);
 
         // Footer actions
         const footer = document.createElement('div');
         footer.className = 'gn-footer-row';
 
-        const pill = (label, onClick) => {
-            const el = document.createElement('div');
-            el.className = 'gn-connection-pill';
+        const action = (label, title, onClick, { primary = false } = {}) => {
+            const el = document.createElement('button');
+            el.type = 'button';
+            el.className = `gn-action-button${primary ? ' primary' : ''}`;
             el.textContent = label;
+            el.title = title;
+            el.setAttribute('aria-label', title);
             el.onclick = onClick;
             footer.appendChild(el);
         };
-        pill('Retry', () => this.net.retryConnection());
-        pill('Diagnostics', () => this.toggleDiagnostics(true));
-        pill('Friends', () => this.toggleFriends());
-        pill('Party', () => this.toggleParty());
+        action('Retry', 'Retry the network connection', () => this.net.retryConnection(), {
+            primary: true
+        });
+        action('Diagnostics', 'Open network diagnostics', () => this.toggleDiagnostics(true));
+        action('Friends', 'Open the Friends window', () => this.toggleFriends());
+        action('Party', 'Open the Party window', () => this.toggleParty());
 
         content.appendChild(footer);
 
-        return { title: 'Network', content, width: 360 };
+        return {
+            title: 'Network',
+            content,
+            width: 400,
+            height: 520,
+            minWidth: 300,
+            minHeight: 360,
+            resizable: true
+        };
+    }
+
+    _buildRosterSection(className, title, description) {
+        const section = document.createElement('section');
+        section.className = `gn-roster-section ${className}`;
+
+        const heading = document.createElement('div');
+        heading.className = 'gn-section-heading';
+        const copy = document.createElement('div');
+        copy.className = 'gn-section-copy';
+        const label = document.createElement('div');
+        label.className = 'gn-section-label';
+        label.textContent = title;
+        const detail = document.createElement('div');
+        detail.className = 'gn-section-description';
+        detail.textContent = description;
+        copy.append(label, detail);
+
+        const count = document.createElement('span');
+        count.className = 'gn-section-count';
+        count.textContent = '0';
+        count.setAttribute('aria-label', `${title}: 0`);
+        heading.append(copy, count);
+        section.appendChild(heading);
+        return section;
     }
 
     _renderStatusInto(el) {
@@ -194,12 +273,16 @@ export class NetworkPanel {
     }
 
     _renderPeerListInto(listEl) {
-        listEl.innerHTML = '';
+        listEl.replaceChildren();
+        const count = this.net.peers.length;
+        this._updateSectionCount(listEl.closest?.('.gn-roster-section'), count, 'Nearby peers');
 
-        if (!this.net.peers.length) {
+        if (!count) {
             const empty = document.createElement('div');
             empty.className = 'gn-empty-state';
-            empty.textContent = 'Scanning for devices...';
+            empty.textContent = this.net.discoverable
+                ? 'Scanning for nearby peers…'
+                : 'Turn on Discoverable to appear to nearby peers.';
             listEl.appendChild(empty);
             return;
         }
@@ -207,7 +290,8 @@ export class NetworkPanel {
         for (const peer of this.net.peers) {
             const row = document.createElement('div');
             row.className = 'gn-peer-item';
-            row.style.cursor = 'context-menu';
+            row.setAttribute('role', 'listitem');
+            row.title = 'Right-click for more peer actions';
 
             const info = document.createElement('div');
             info.className = 'gn-peer-info';
@@ -228,13 +312,16 @@ export class NetworkPanel {
             actions.className = 'gn-peer-actions';
 
             const pingBtn = document.createElement('button');
+            pingBtn.type = 'button';
             pingBtn.textContent = 'Ping';
             pingBtn.className = 'gn-ping-btn';
+            pingBtn.title = `Ping ${peer.name || 'this peer'}`;
             pingBtn.onclick = (e) => {
                 e.stopPropagation();
                 this.net._pingPeer(peer);
             };
             actions.appendChild(pingBtn);
+            actions.appendChild(this._buildPeerMoreButton(peer));
 
             const quality = this.net.peerQuality.get(peer.id);
             if (quality) {
@@ -254,23 +341,34 @@ export class NetworkPanel {
     }
 
     _renderRecentInto(sectionEl) {
-        sectionEl.innerHTML = '';
-
+        sectionEl.replaceChildren();
         const recent = this.net.getRecentConnections?.() || [];
-        if (!recent.length) return;
-
-        const label = document.createElement('div');
-        label.className = 'gn-section-label';
-        label.textContent = `Recent connections (${recent.length})`;
-        sectionEl.appendChild(label);
+        const frame = this._buildRosterSection(
+            'gn-recent-frame',
+            'Recent connections',
+            'Peers you connected with recently'
+        );
+        this._updateSectionCount(frame, recent.length, 'Recent connections');
+        while (frame.firstChild) sectionEl.appendChild(frame.firstChild);
 
         const list = document.createElement('div');
-        list.className = 'gn-peer-list';
+        list.className = 'gn-peer-list gn-recent-list';
+        list.setAttribute('role', 'list');
+
+        if (!recent.length) {
+            const empty = document.createElement('div');
+            empty.className = 'gn-empty-state gn-empty-state-compact';
+            empty.textContent = 'No recent connections yet.';
+            list.appendChild(empty);
+            sectionEl.appendChild(list);
+            return;
+        }
 
         recent.forEach((entry) => {
             const row = document.createElement('div');
             row.className = 'gn-peer-item';
-            row.style.cursor = 'context-menu';
+            row.setAttribute('role', 'listitem');
+            row.title = 'Right-click for more peer actions';
 
             const info = document.createElement('div');
             info.className = 'gn-peer-info';
@@ -286,8 +384,10 @@ export class NetworkPanel {
             info.appendChild(seen);
 
             const enterBtn = document.createElement('button');
+            enterBtn.type = 'button';
             enterBtn.textContent = 'Enter Layer';
             enterBtn.className = 'gn-ping-btn';
+            enterBtn.title = `Enter ${entry.name || 'this peer'}'s layer`;
             enterBtn.onclick = async (e) => {
                 e.stopPropagation();
                 const spaces = this.grid.modules.get('core.spaces');
@@ -302,12 +402,40 @@ export class NetworkPanel {
                 this.showPeerContextMenu(e.clientX, e.clientY, entry);
             });
 
+            const actions = document.createElement('div');
+            actions.className = 'gn-peer-actions';
+            actions.append(enterBtn, this._buildPeerMoreButton(entry));
+
             row.appendChild(info);
-            row.appendChild(enterBtn);
+            row.appendChild(actions);
             list.appendChild(row);
         });
 
         sectionEl.appendChild(list);
+    }
+
+    _buildPeerMoreButton(peer) {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'gn-ping-btn gn-more-btn';
+        button.textContent = 'More';
+        button.title = `More actions for ${peer?.name || 'this peer'}`;
+        button.setAttribute('aria-label', button.title);
+        button.setAttribute('aria-haspopup', 'menu');
+        button.onclick = (event) => {
+            event?.stopPropagation?.();
+            const rect = event?.currentTarget?.getBoundingClientRect?.()
+                || { left: 0, bottom: 0 };
+            this.showPeerContextMenu(rect.left, rect.bottom + 4, peer);
+        };
+        return button;
+    }
+
+    _updateSectionCount(section, count, label) {
+        const badge = section?.querySelector?.('.gn-section-count');
+        if (!badge) return;
+        badge.textContent = String(count);
+        badge.setAttribute('aria-label', `${label}: ${count}`);
     }
 
     _formatTimeAgo(date) {
@@ -318,7 +446,7 @@ export class NetworkPanel {
 
     renderPeerList() {
         document.querySelectorAll('.gn-net-root').forEach((root) => {
-            const peerList = root.querySelector(':scope > .gn-peer-list');
+            const peerList = root.querySelector('.gn-nearby-list');
             if (peerList) this._renderPeerListInto(peerList);
             const recentSection = root.querySelector('.gn-recent-section');
             if (recentSection) this._renderRecentInto(recentSection);
@@ -552,24 +680,41 @@ export class NetworkPanel {
         const style = document.createElement('style');
         style.id = 'grid-network-styles';
         style.textContent = `
-            @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&display=swap');
-
             .gn-net-root {
                 display: flex;
                 flex-direction: column;
-                font-family: 'Inter', system-ui, sans-serif;
+                gap: 10px;
+                height: 100%;
+                min-height: 0;
+                overflow: hidden;
+                container-type: inline-size;
+                font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+                color: #f4f4f5;
+            }
+
+            .gn-overview {
+                flex: 0 0 auto;
+                overflow: hidden;
+                border: 1px solid rgba(255, 255, 255, 0.09);
+                border-radius: 10px;
+                background: rgba(255, 255, 255, 0.025);
+            }
+
+            .gn-conn-status {
+                padding: 12px;
             }
 
             .gn-status-row {
                 display: flex;
                 align-items: center;
-                gap: 10px;
+                gap: 8px;
             }
 
             .gn-status-dot {
-                width: 10px;
-                height: 10px;
-                border-radius: 50%;
+                width: 9px;
+                height: 9px;
+                flex: 0 0 auto;
+                border-radius: 999px;
             }
 
             .gn-status-label {
@@ -578,210 +723,335 @@ export class NetworkPanel {
             }
 
             .gn-metrics-row {
-                display: flex;
-                gap: 8px;
-                margin: 10px 0 2px 0;
+                display: grid;
+                grid-template-columns: repeat(3, minmax(0, 1fr));
+                gap: 6px;
+                margin-top: 10px;
             }
 
             .gn-metric {
-                flex: 1;
                 background: rgba(255, 255, 255, 0.04);
-                border: 1px solid rgba(255, 255, 255, 0.08);
-                border-radius: 10px;
-                padding: 8px;
+                border: 1px solid rgba(255, 255, 255, 0.07);
+                border-radius: 8px;
+                padding: 7px 8px;
+                min-width: 0;
             }
 
             .gn-metric span {
                 display: block;
                 font-size: 10px;
-                color: rgba(255, 255, 255, 0.6);
-                margin-bottom: 4px;
+                line-height: 1.25;
+                color: rgba(255, 255, 255, 0.55);
+                margin-bottom: 3px;
             }
 
             .gn-metric strong {
-                font-size: 13px;
-                color: #fff;
-            }
-
-            .gn-section-label {
-                font-size: 10px;
-                text-transform: uppercase;
-                letter-spacing: 1px;
-                color: rgba(255, 255, 255, 0.4);
-                margin: 12px 0 8px 0;
-            }
-
-            .gn-peer-list {
-                display: flex;
-                flex-direction: column;
-                gap: 8px;
-                min-height: 40px;
-                max-height: 180px;
-                overflow-y: auto;
-                overscroll-behavior: contain;
-                scrollbar-width: thin;
-                scrollbar-color: rgba(255, 255, 255, 0.15) transparent;
-            }
-
-            .gn-peer-list::-webkit-scrollbar {
-                width: 6px;
-            }
-
-            .gn-peer-list::-webkit-scrollbar-thumb {
-                background: rgba(255, 255, 255, 0.15);
-                border-radius: 3px;
-            }
-
-            .gn-peer-item {
-                display: flex;
-                align-items: center;
-                justify-content: space-between;
-                padding: 10px 12px;
-                background: rgba(255, 255, 255, 0.03);
-                border: 1px solid rgba(255, 255, 255, 0.05);
-                border-radius: 12px;
-                transition: all 0.2s ease;
-                animation: gn-slide-in 0.3s cubic-bezier(0.2, 0.8, 0.2, 1) forwards;
-            }
-
-            .gn-peer-item:hover {
-                background: rgba(255, 255, 255, 0.08);
-                border-color: rgba(255, 255, 255, 0.15);
-            }
-
-            .gn-peer-info {
-                display: flex;
-                flex-direction: column;
-                gap: 2px;
-            }
-
-            .gn-peer-name {
-                font-weight: 500;
-                font-size: 13px;
-                color: #fff;
-            }
-
-            .gn-peer-machine {
-                font-size: 10px;
-                color: rgba(255, 255, 255, 0.4);
-                font-family: 'Monaco', monospace;
-            }
-
-            .gn-peer-actions {
-                display: flex;
-                align-items: center;
-                gap: 8px;
-            }
-
-            .gn-ping-btn {
-                background: rgba(99, 102, 241, 0.1);
-                color: #818cf8;
-                border: 1px solid rgba(99, 102, 241, 0.2);
-                padding: 6px 12px;
-                border-radius: 8px;
-                font-size: 11px;
-                font-weight: 600;
-                cursor: pointer;
-                transition: all 0.2s ease;
-            }
-
-            .gn-ping-btn:hover {
-                background: rgba(99, 102, 241, 0.25);
-                color: #a5b4fc;
-                transform: scale(1.05);
-                box-shadow: 0 0 12px rgba(99, 102, 241, 0.2);
-            }
-
-            .gn-ping-btn:active {
-                transform: scale(0.95);
-            }
-
-            .gn-empty-state {
-                text-align: center;
-                padding: 20px;
-                color: rgba(255, 255, 255, 0.2);
+                display: block;
+                overflow: hidden;
                 font-size: 12px;
-                font-style: italic;
-                background: rgba(255, 255, 255, 0.01);
-                border-radius: 8px;
-                border: 1px dashed rgba(255, 255, 255, 0.05);
-            }
-
-            @keyframes gn-slide-in {
-                from { opacity: 0; transform: translateY(10px); }
-                to { opacity: 1; transform: translateY(0); }
+                line-height: 1.25;
+                color: #fff;
+                text-overflow: ellipsis;
+                white-space: nowrap;
             }
 
             .gn-toggle-row {
                 display: flex;
                 justify-content: space-between;
                 align-items: center;
-                padding: 12px 0;
-                margin-top: 4px;
-                border-bottom: 1px solid rgba(255,255,255,0.1);
+                gap: 12px;
+                min-width: 0;
+                padding: 10px 12px;
+                border-top: 1px solid rgba(255, 255, 255, 0.08);
+                background: rgba(255, 255, 255, 0.015);
             }
-            .gn-toggle-row span {
-                font-size: 13px;
-                color: rgba(255,255,255,0.8);
+
+            .gn-toggle-copy {
+                display: flex;
+                flex: 1 1 auto;
+                flex-direction: column;
+                min-width: 0;
+                gap: 2px;
             }
+
+            .gn-toggle-title {
+                color: rgba(255, 255, 255, 0.9);
+                font-size: 12px;
+                font-weight: 600;
+            }
+
+            .gn-toggle-description {
+                overflow: hidden;
+                color: rgba(255, 255, 255, 0.48);
+                font-size: 10px;
+                line-height: 1.3;
+                text-overflow: ellipsis;
+                white-space: nowrap;
+            }
+
             .gn-toggle {
                 position: relative;
                 display: inline-block;
                 width: 40px;
                 height: 22px;
+                flex: 0 0 auto;
             }
+
             .gn-toggle input {
+                position: absolute;
+                width: 1px;
+                height: 1px;
                 opacity: 0;
-                width: 0;
-                height: 0;
             }
+
             .gn-toggle-slider {
                 position: absolute;
+                inset: 0;
                 cursor: pointer;
-                top: 0; left: 0; right: 0; bottom: 0;
-                background: rgba(255,255,255,0.1);
-                border-radius: 22px;
-                transition: 0.3s;
+                border: 1px solid rgba(255, 255, 255, 0.14);
+                border-radius: 999px;
+                background: rgba(255, 255, 255, 0.09);
+                transition: background 0.16s ease, border-color 0.16s ease;
             }
-            .gn-toggle-slider:before {
+
+            .gn-toggle-slider::before {
                 position: absolute;
                 content: "";
-                height: 16px;
                 width: 16px;
-                left: 3px;
-                bottom: 3px;
-                background: #fff;
+                height: 16px;
+                left: 2px;
+                top: 2px;
                 border-radius: 50%;
-                transition: 0.3s;
+                background: #e4e4e7;
+                box-shadow: 0 1px 3px rgba(0, 0, 0, 0.35);
+                transition: transform 0.16s ease, background 0.16s ease;
             }
+
             .gn-toggle input:checked + .gn-toggle-slider {
-                background: #6366f1;
+                border-color: rgba(129, 140, 248, 0.72);
+                background: rgba(99, 102, 241, 0.85);
             }
-            .gn-toggle input:checked + .gn-toggle-slider:before {
+
+            .gn-toggle input:checked + .gn-toggle-slider::before {
                 transform: translateX(18px);
+                background: #fff;
+            }
+
+            .gn-toggle input:focus-visible + .gn-toggle-slider {
+                outline: 2px solid rgba(129, 140, 248, 0.9);
+                outline-offset: 2px;
+            }
+
+            .gn-roster-scroll {
+                flex: 1 1 auto;
+                min-height: 0;
+                overflow-y: auto;
+                overscroll-behavior: contain;
+                padding-right: 3px;
+            }
+
+            .gn-roster-section {
+                padding: 10px;
+                border: 1px solid rgba(255, 255, 255, 0.08);
+                border-radius: 10px;
+                background: rgba(255, 255, 255, 0.02);
+            }
+
+            .gn-roster-section + .gn-roster-section {
+                margin-top: 8px;
+            }
+
+            .gn-section-heading {
+                display: flex;
+                align-items: flex-start;
+                justify-content: space-between;
+                gap: 10px;
+                margin-bottom: 8px;
+            }
+
+            .gn-section-copy {
+                min-width: 0;
+            }
+
+            .gn-section-label {
+                color: rgba(255, 255, 255, 0.82);
+                font-size: 11px;
+                font-weight: 650;
+                letter-spacing: 0.035em;
+                line-height: 1.25;
+                text-transform: uppercase;
+            }
+
+            .gn-section-description {
+                margin-top: 2px;
+                color: rgba(255, 255, 255, 0.42);
+                font-size: 10px;
+                line-height: 1.35;
+            }
+
+            .gn-section-count {
+                display: inline-flex;
+                align-items: center;
+                justify-content: center;
+                min-width: 22px;
+                height: 20px;
+                padding: 0 6px;
+                box-sizing: border-box;
+                border: 1px solid rgba(255, 255, 255, 0.08);
+                border-radius: 999px;
+                background: rgba(255, 255, 255, 0.05);
+                color: rgba(255, 255, 255, 0.62);
+                font-size: 10px;
+                font-variant-numeric: tabular-nums;
+            }
+
+            .gn-peer-list {
+                display: flex;
+                flex-direction: column;
+                gap: 6px;
+                min-width: 0;
+            }
+
+            .gn-peer-item {
+                display: flex;
+                align-items: center;
+                justify-content: space-between;
+                gap: 8px;
+                min-width: 0;
+                padding: 8px 9px;
+                background: rgba(255, 255, 255, 0.03);
+                border: 1px solid rgba(255, 255, 255, 0.06);
+                border-radius: 8px;
+                cursor: context-menu;
+                transition: background 0.16s ease, border-color 0.16s ease;
+            }
+
+            .gn-peer-item:hover {
+                background: rgba(255, 255, 255, 0.065);
+                border-color: rgba(255, 255, 255, 0.12);
+            }
+
+            .gn-peer-info {
+                display: flex;
+                flex: 1 1 auto;
+                flex-direction: column;
+                min-width: 0;
+                gap: 2px;
+            }
+
+            .gn-peer-name {
+                overflow: hidden;
+                font-weight: 500;
+                font-size: 13px;
+                color: #fff;
+                text-overflow: ellipsis;
+                white-space: nowrap;
+            }
+
+            .gn-peer-machine {
+                overflow: hidden;
+                font-size: 10px;
+                color: rgba(255, 255, 255, 0.42);
+                font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+                text-overflow: ellipsis;
+                white-space: nowrap;
+            }
+
+            .gn-peer-actions {
+                display: flex;
+                align-items: center;
+                flex: 0 0 auto;
+                gap: 7px;
+            }
+
+            .gn-ping-btn {
+                flex: 0 0 auto;
+                min-height: 28px;
+                padding: 5px 9px;
+                border: 1px solid rgba(129, 140, 248, 0.28);
+                border-radius: 7px;
+                background: rgba(99, 102, 241, 0.12);
+                color: #c7d2fe;
+                font-size: 11px;
+                font-weight: 600;
+                cursor: pointer;
+                transition: background 0.16s ease, border-color 0.16s ease;
+            }
+
+            .gn-ping-btn:hover {
+                border-color: rgba(129, 140, 248, 0.55);
+                background: rgba(99, 102, 241, 0.24);
+                color: #eef2ff;
+            }
+
+            .gn-ping-btn:focus-visible,
+            .gn-action-button:focus-visible,
+            .gn-widget-btn:focus-visible {
+                outline: 2px solid rgba(129, 140, 248, 0.9);
+                outline-offset: 2px;
+            }
+
+            .gn-empty-state {
+                text-align: center;
+                padding: 14px 10px;
+                border: 1px dashed rgba(255, 255, 255, 0.09);
+                border-radius: 8px;
+                background: rgba(255, 255, 255, 0.012);
+                color: rgba(255, 255, 255, 0.38);
+                font-size: 11px;
+                line-height: 1.4;
+            }
+
+            .gn-empty-state-compact {
+                padding: 10px;
             }
 
             .gn-footer-row {
-                display: flex;
-                gap: 8px;
-                flex-wrap: wrap;
-                margin-top: 12px;
+                display: grid;
+                grid-template-columns: repeat(2, minmax(0, 1fr));
+                flex: 0 0 auto;
+                gap: 6px;
+                padding-top: 10px;
+                border-top: 1px solid rgba(255, 255, 255, 0.08);
             }
 
-            .gn-connection-pill {
-                padding: 8px 12px;
-                background: rgba(99, 102, 241, 0.1);
-                border: 1px solid rgba(99, 102, 241, 0.3);
-                color: #c7d2fe;
-                border-radius: 999px;
-                font-size: 11px;
+            @container (min-width: 540px) {
+                .gn-footer-row {
+                    grid-template-columns: repeat(4, minmax(0, 1fr));
+                }
+            }
+
+            .gn-action-button {
+                display: inline-flex;
+                align-items: center;
+                justify-content: center;
+                min-width: 0;
+                min-height: 32px;
+                padding: 7px 10px;
+                border: 1px solid rgba(255, 255, 255, 0.11);
+                border-radius: 8px;
+                background: rgba(255, 255, 255, 0.05);
+                color: rgba(255, 255, 255, 0.82);
+                font: 600 11px/1.2 system-ui, sans-serif;
                 cursor: pointer;
-                transition: all 0.2s ease;
+                transition: background 0.16s ease, border-color 0.16s ease, color 0.16s ease;
             }
 
-            .gn-connection-pill:hover {
+            .gn-action-button:hover {
+                border-color: rgba(255, 255, 255, 0.2);
+                background: rgba(255, 255, 255, 0.09);
+                color: #fff;
+            }
+
+            .gn-action-button.primary {
+                border-color: rgba(129, 140, 248, 0.42);
                 background: rgba(99, 102, 241, 0.2);
-                box-shadow: 0 4px 16px rgba(99, 102, 241, 0.25);
+                color: #e0e7ff;
+            }
+
+            .gn-action-button.primary:hover {
+                border-color: rgba(129, 140, 248, 0.68);
+                background: rgba(99, 102, 241, 0.34);
             }
 
             .gn-widget-btn {
@@ -792,21 +1062,22 @@ export class NetworkPanel {
                 padding: 6px 10px;
                 border-radius: 8px;
                 cursor: pointer;
-                transition: all 0.2s ease;
+                transition: background 0.16s ease, border-color 0.16s ease;
             }
 
             .gn-widget-btn.primary {
-                background: linear-gradient(135deg, #6366f1, #8b5cf6);
-                border: none;
+                border-color: rgba(129, 140, 248, 0.42);
+                background: rgba(99, 102, 241, 0.28);
             }
 
             .gn-widget-btn:hover {
-                transform: translateY(-1px);
-                box-shadow: 0 6px 18px rgba(0, 0, 0, 0.25);
+                border-color: rgba(129, 140, 248, 0.5);
+                background: rgba(99, 102, 241, 0.22);
             }
 
             .gn-quality-bars {
                 display: flex;
+                flex: 0 0 auto;
                 gap: 3px;
                 align-items: flex-end;
             }
