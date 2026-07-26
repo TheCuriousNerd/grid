@@ -1052,6 +1052,11 @@ export class CyberdeckWindow {
         const existing = [...this.windowManager.windows].find(
             (w) => w.kind === 'cyberdeck' && !w.entityId && w.params?.user === key);
         if (existing) {
+            // A minimized deck is still a live window, so re-focusing alone
+            // raises a hidden element: every caller here asked for an open
+            // deck, and one of them (the Escape menu's Settings shortcut)
+            // dismisses itself on the strength of what this returns.
+            if (existing.minimized) existing.restore?.();
             existing.el.dispatchEvent(new MouseEvent('mousedown')); // bring to front
             if (tab) {
                 const root = existing.el.querySelector('.cyb-root');
