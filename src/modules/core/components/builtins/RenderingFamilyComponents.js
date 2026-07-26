@@ -11,6 +11,20 @@ import {
     normalizeShaderAsset
 } from '../../scene/ShaderAssetManager.js';
 import { normalizeVFXAsset, VFXRuntime } from '../VFXSystem.js';
+import {
+    createSharedPlaybackReplication,
+    createSharedPlaybackState,
+    mayRunSharedPlaybackSideEffects,
+    reanchorSharedPlaybackDelta,
+    requestSharedPlaybackCommand,
+    resolveSharedPlaybackState,
+    sharedPlaybackDelta,
+    sharedPlaybackResolveNow,
+    sharedPlaybackSampleClock,
+    usesSharedPlayback
+} from '../SharedPlaybackReplication.js';
+
+const MAX_SHARED_VFX_CATCHUP_SECONDS = 4;
 
 function clone(value, fallback = null) {
     try { return structuredClone(value); } catch {
@@ -709,6 +723,14 @@ export class VFXGraphComponentRuntime {
         this.rendererOutputs = new Map();
         this.feature = null;
         this.ownerToken = Symbol('vfx-graph');
+        this.sharedElapsed = 0;
+        this.sharedCycle = 0;
+        this.transportRevision = 0;
+        this.lastSharedAction = { name: 'restart', args: {} };
+        this.lastSharedActionAt = 0;
+        this.replicationInitialized = false;
+        this.hasReplicatedState = false;
+        this.sharedClockTracker = {};
         this.schedule = [{
             id: 'vfx-fixed', phase: 'fixed', method: 'updateFrame',
             continuous: true, sleepWhenHidden: true, maxDistance: 500,
@@ -733,6 +755,10 @@ export class VFXGraphComponentRuntime {
                 return hit ? { hit: true, normal: hit.normal, objectId: hit.owner?.id } : null;
             },
             onEvent: (event) => this.context.isHostActive?.() === false
+                || !mayRunSharedPlaybackSideEffects(
+                    this.context,
+                    this.context.getComponent()?.properties?.syncPlayback !== false
+                )
                 ? false
                 : this.context.manager?.emitMessage?.(
                     this.context.target,
@@ -777,6 +803,7 @@ export class VFXGraphComponentRuntime {
             apply: () => this._setOutputsVisible(true),
             suspend: () => this._setOutputsVisible(false)
         }) || null;
+        if (this.usesSharedPlayback()) this.runtime.stop(null, { clear: true });
     }
 
     _baseMaterialParameters(emitter, properties) {
@@ -1002,17 +1029,275 @@ export class VFXGraphComponentRuntime {
         return count;
     }
 
+    usesSharedPlayback() {
+        return usesSharedPlayback(
+            this.context,
+            this.context.getComponent()?.properties?.syncPlayback !== false
+        );
+    }
+
+    async onReplicationRegistered({ restored = false } = {}) {
+        if (!this.runtime || this.replicationInitialized) return false;
+        this.replicationInitialized = true;
+        if (!this.usesSharedPlayback()) return true;
+        if (!this.context.replication.isAuthority()) {
+            if (!restored && !this.hasReplicatedState) {
+                this.context.setStatus?.('loading', 'Awaiting effects authority');
+            }
+            return true;
+        }
+        if (!restored) {
+            this.runtime.restart();
+            this.sharedElapsed = 0;
+            this.transportRevision++;
+            this.lastSharedAction = { name: 'restart', args: {} };
+        }
+        await this.context.replication.publishBaseline(
+            this.captureReplicatedState(),
+            restored ? { preserveRevision: true } : {}
+        );
+        return true;
+    }
+
+    captureReplicatedState() {
+        const diagnostics = this.runtime?.getDiagnostics?.() || {};
+        const emitterStates = (diagnostics.emitters || []).map((emitter) => ({
+            id: String(emitter.id),
+            playing: emitter.playing === true
+        }));
+        const clock = sharedPlaybackSampleClock(this.context, this.sharedClockTracker);
+        const checkpoint = this.runtime?.captureCheckpoint?.() || null;
+        return createSharedPlaybackState({
+            enabled: this.context.getComponent()?.properties?.syncPlayback !== false,
+            time: this.sharedElapsed,
+            playing: emitterStates.some((emitter) => emitter.playing),
+            rate: 1,
+            cycle: this.sharedCycle,
+            transportRevision: this.transportRevision,
+            sampledAt: clock.now,
+            clockSynchronized: clock.synchronized,
+            clockId: clock.id,
+            phaseAge: clock.phaseAge,
+            assetId: String(this.runtime?.asset?.id || '').slice(0, 128),
+            emitterStates,
+            action: this.lastSharedAction.name,
+            actionArgs: clone(this.lastSharedAction.args, {}),
+            actionAt: this.lastSharedActionAt,
+            checkpoint: checkpoint ? {
+                ...checkpoint,
+                at: this.sharedElapsed
+            } : null
+        });
+    }
+
+    _sharedSimulationContext() {
+        return {
+            visible: true,
+            distance: 0,
+            position: { x: 0, y: 0, z: 0 },
+            cameraPosition: null
+        };
+    }
+
+    _simulateSharedCatchup(seconds) {
+        let remaining = Math.min(
+            MAX_SHARED_VFX_CATCHUP_SECONDS,
+            Math.max(0, finite(seconds, 0))
+        );
+        const batch = Math.max(
+            this.runtime?.asset?.fixedStep || 1 / 60,
+            (this.runtime?.asset?.fixedStep || 1 / 60) * 8
+        );
+        while (remaining > 1e-12) {
+            const delta = Math.min(batch, remaining);
+            this.runtime.update(delta, this._sharedSimulationContext());
+            remaining -= delta;
+        }
+        this.sharedElapsed = finite(this.runtime?.time, this.sharedElapsed, 0);
+    }
+
+    _applyEmitterStates(states = []) {
+        const expected = new Map(states.map((state) => [String(state.id), state.playing === true]));
+        for (const emitter of this.runtime?.emitters?.values?.() || []) {
+            if (expected.get(String(emitter.definition.id)) === true) {
+                this.runtime.start(emitter.definition.id);
+            } else {
+                this.runtime.stop(emitter.definition.id);
+            }
+        }
+    }
+
+    _restoreRecentSharedSnapshot(state, resolved) {
+        this.runtime.restart();
+        this.sharedElapsed = 0;
+        const actionAt = Math.min(
+            resolved.time,
+            Math.max(0, finite(state.actionAt, 0))
+        );
+
+        // The last bounded action is part of the deterministic replay
+        // schedule. Replaying the whole phase first would make bursts age zero
+        // and would leave particles alive after stop({ clear: true }).
+        if (state.action === 'restart') {
+            // A replicated full restart defines the origin represented by
+            // state.time, so the restart above already applied this edge.
+            this._simulateSharedCatchup(resolved.time);
+            return;
+        }
+        this._simulateSharedCatchup(actionAt);
+        this._executeSharedActionLocal(state.action, state.actionArgs || {});
+        this._simulateSharedCatchup(Math.max(0, resolved.time - actionAt));
+    }
+
+    _restoreSharedSnapshot(state, resolved) {
+        const checkpoint = state.checkpoint;
+        const restoredCheckpoint = resolved.time > MAX_SHARED_VFX_CATCHUP_SECONDS
+            && this.runtime.restoreCheckpoint?.(checkpoint) === true;
+        if (restoredCheckpoint) {
+            this.sharedElapsed = Math.max(0, finite(checkpoint.at, resolved.time));
+            this._simulateSharedCatchup(
+                Math.max(0, resolved.time - this.sharedElapsed)
+            );
+        } else {
+            this._restoreRecentSharedSnapshot(state, resolved);
+        }
+        this._applyEmitterStates(state.emitterStates);
+    }
+
+    applyReplicatedState(state) {
+        if (!this.runtime || !this.usesSharedPlayback() || state?.enabled !== true) return false;
+        if (!Number.isSafeInteger(state.transportRevision)
+            || state.transportRevision < this.transportRevision) return false;
+        const resolved = resolveSharedPlaybackState(state, {
+            now: sharedPlaybackResolveNow(this.context, state)
+        });
+        const first = !this.hasReplicatedState;
+        const changed = state.transportRevision > this.transportRevision;
+        if (first) {
+            this._restoreSharedSnapshot(state, resolved);
+        } else if (changed) {
+            const maxLifetime = Math.max(0.01,
+                ...(this.runtime?.asset?.emitters || []).map((emitter) =>
+                    emitter.lifetime * (1 + Math.max(0, emitter.lifetimeVariance || 0))));
+            const actionAge = Math.max(0, resolved.time
+                - finite(state.actionAt, resolved.time, 0));
+            if (state.action !== 'burst' || actionAge < maxLifetime) {
+                this._executeSharedActionLocal(state.action, state.actionArgs || {});
+            }
+            const drift = resolved.time - this.sharedElapsed;
+            if (drift > 0) this._simulateSharedCatchup(drift);
+            this._applyEmitterStates(state.emitterStates);
+        } else {
+            const drift = resolved.time - this.sharedElapsed;
+            if (drift > 1e-3 && drift <= 0.5) {
+                this._simulateSharedCatchup(drift);
+            } else if (Math.abs(drift) > 1) {
+                this._restoreSharedSnapshot(state, resolved);
+            }
+        }
+        this.sharedElapsed = resolved.time;
+        this.sharedCycle = state.cycle;
+        this.transportRevision = state.transportRevision;
+        this.lastSharedAction = {
+            name: state.action,
+            args: clone(state.actionArgs, {})
+        };
+        this.lastSharedActionAt = finite(state.actionAt, resolved.time, 0);
+        this.hasReplicatedState = true;
+        reanchorSharedPlaybackDelta(this.context, this.sharedClockTracker);
+        this.context.setStatus?.('ready', '');
+        return true;
+    }
+
+    validateReplicatedCommand(name, args = {}) {
+        if (!['start', 'stop', 'restart', 'burst'].includes(name)) return false;
+        const emitterId = args?.emitterId;
+        if (emitterId !== undefined && emitterId !== null
+            && (typeof emitterId !== 'string' || emitterId.length > 128)) return false;
+        // A partial restart resets the runtime's global clock but cannot be
+        // reconstructed from the sparse full-effect checkpoint. Keep that
+        // local-only until the wire state can represent per-emitter epochs.
+        if (name === 'restart' && emitterId !== undefined && emitterId !== null) {
+            return false;
+        }
+        if (name === 'burst') {
+            const count = Number(args?.count ?? 1);
+            if (!Number.isSafeInteger(count) || count < 1 || count > 512) return false;
+        }
+        return name !== 'stop' || args?.clear === undefined || typeof args.clear === 'boolean';
+    }
+
+    _executeSharedActionLocal(name, args = {}) {
+        if (!this.runtime) return false;
+        if (name === 'start') {
+            this.runtime.start(args.emitterId || null);
+            return true;
+        }
+        if (name === 'stop') {
+            this.runtime.stop(args.emitterId || null, { clear: args.clear === true });
+            return true;
+        }
+        if (name === 'restart') {
+            this.runtime.restart(args.emitterId || null);
+            return true;
+        }
+        if (name === 'burst') {
+            this.runtime.burst(args.emitterId, args.count || 1);
+            return true;
+        }
+        return false;
+    }
+
+    executeReplicatedCommand(name, args = {}) {
+        if (!this.validateReplicatedCommand(name, args)) return false;
+        if (!this._executeSharedActionLocal(name, args)) return false;
+        this.transportRevision++;
+        if (name === 'restart') {
+            this.sharedCycle++;
+            this.sharedElapsed = 0;
+        }
+        this.lastSharedAction = {
+            name,
+            args: {
+                ...(args.emitterId ? { emitterId: String(args.emitterId) } : {}),
+                ...(name === 'stop' ? { clear: args.clear === true } : {}),
+                ...(name === 'burst' ? { count: Number(args.count || 1) } : {})
+            }
+        };
+        this.lastSharedActionAt = this.sharedElapsed;
+        return true;
+    }
+
+    requestCommand(name, args = {}, source = null) {
+        if (!this.usesSharedPlayback()) {
+            return this._executeSharedActionLocal(name, args);
+        }
+        return requestSharedPlaybackCommand(this, name, args, source);
+    }
+
     updateFrame(delta, frame = {}) {
-        if (!this.runtime || this.feature?.getStatus?.()?.active === false) return;
+        if (!this.runtime) return;
         const objectPosition = new THREE.Vector3();
         this.context.object.mesh.getWorldPosition(objectPosition);
         const cameraPosition = renderCamera(this.context)?.position;
-        const snapshot = this.runtime.update(delta, {
-            visible: this.context.object.mesh.visible,
-            distance: cameraPosition?.distanceTo?.(objectPosition) || 0,
-            position: { x: 0, y: 0, z: 0 },
-            cameraPosition: cameraPosition ? { x: cameraPosition.x, y: cameraPosition.y, z: cameraPosition.z } : null
-        });
+        const shared = this.usesSharedPlayback();
+        const logicalElapsed = shared
+            ? sharedPlaybackDelta(this.context, this.sharedClockTracker, delta)
+            : delta;
+        if (shared) this.sharedElapsed += Math.max(0, finite(logicalElapsed, 0));
+        const simulationElapsed = Math.min(0.5, Math.max(0, finite(logicalElapsed, 0)));
+        const snapshot = this.runtime.update(simulationElapsed, shared
+            ? this._sharedSimulationContext()
+            : {
+                visible: this.context.object.mesh.visible,
+                distance: cameraPosition?.distanceTo?.(objectPosition) || 0,
+                position: { x: 0, y: 0, z: 0 },
+                cameraPosition: cameraPosition
+                    ? { x: cameraPosition.x, y: cameraPosition.y, z: cameraPosition.z }
+                    : null
+            });
+        if (!shared) this.sharedElapsed = finite(this.runtime.time, this.sharedElapsed, 0);
+        if (this.feature?.getStatus?.()?.active === false) return;
         const particlesByEmitter = new Map();
         for (const particle of snapshot.particles) {
             if (!particlesByEmitter.has(particle.emitterId)) particlesByEmitter.set(particle.emitterId, []);
@@ -1043,10 +1328,10 @@ export class VFXGraphComponentRuntime {
         });
     }
 
-    startEffect(args = {}) { this.runtime?.start?.(args.emitterId || null); return true; }
-    stopEffect(args = {}) { this.runtime?.stop?.(args.emitterId || null, { clear: args.clear === true }); return true; }
-    restartEffect(args = {}) { this.runtime?.restart?.(args.emitterId || null); return true; }
-    burst(args = {}) { return this.runtime?.burst?.(args.emitterId, args.count || 1) || 0; }
+    startEffect(args = {}, source = null) { return this.requestCommand('start', args, source); }
+    stopEffect(args = {}, source = null) { return this.requestCommand('stop', args, source); }
+    restartEffect(args = {}, source = null) { return this.requestCommand('restart', args, source); }
+    burst(args = {}, source = null) { return this.requestCommand('burst', args, source); }
     update() { this.destroy(); this.start(); }
     getEditorState() {
         return {
@@ -1225,34 +1510,108 @@ export function createVFXGraphComponentDefinition() {
         type: 'vfx-graph', version: 1, displayName: 'VFX Graph', category: 'Effects',
         description: 'Runs a reusable bounded multi-emitter/module VFX asset with CPU fallback, events, sub-emitters, collision, LOD, and renderer budgets.',
         targets: ['object'], runtimeScope: 'visible', allowMultiple: true,
-        replication: {
-            runtime: 'local-only', fields: { '*': 'authored-configuration' },
-            commands: {
-                start: 'local-only',
-                stop: 'local-only',
-                restart: 'local-only',
-                burst: 'local-only'
+        replication: createSharedPlaybackReplication({
+            commands: ['start', 'stop', 'restart', 'burst'],
+            snapshotHz: 2,
+            validateState: (state) => {
+                const checkpoint = state.checkpoint;
+                if (typeof state.assetId !== 'string'
+                    || state.assetId.length > 128
+                    || !Array.isArray(state.emitterStates)
+                    || state.emitterStates.length > 16
+                    || !['start', 'stop', 'restart', 'burst'].includes(state.action)
+                    || !state.actionArgs
+                    || typeof state.actionArgs !== 'object'
+                    || Array.isArray(state.actionArgs)
+                    || (state.action === 'restart'
+                        && state.actionArgs.emitterId !== undefined
+                        && state.actionArgs.emitterId !== null)
+                    || !Number.isFinite(state.actionAt)
+                    || state.actionAt < 0
+                    || state.actionAt > 365 * 24 * 60 * 60
+                    || !checkpoint
+                    || checkpoint.version !== 1
+                    || !Number.isFinite(checkpoint.at)
+                    || checkpoint.at < 0
+                    || !Number.isFinite(checkpoint.time)
+                    || checkpoint.time < 0
+                    || !Number.isFinite(checkpoint.accumulator)
+                    || checkpoint.accumulator < 0
+                    || !Number.isSafeInteger(checkpoint.sequence)
+                    || checkpoint.sequence < 0
+                    || !Array.isArray(checkpoint.emitters)
+                    || checkpoint.emitters.length > 16) return false;
+                return state.emitterStates.every((emitter) =>
+                    emitter
+                    && typeof emitter.id === 'string'
+                    && emitter.id.length <= 128
+                    && typeof emitter.playing === 'boolean')
+                    && checkpoint.emitters.every((emitter) =>
+                        emitter
+                        && typeof emitter.id === 'string'
+                        && emitter.id.length <= 128
+                        && Number.isSafeInteger(emitter.randomState)
+                        && emitter.randomState >= 0
+                        && emitter.randomState <= 0xffffffff
+                        && Number.isFinite(emitter.accumulator)
+                        && emitter.accumulator >= 0
+                        && Number.isFinite(emitter.elapsed)
+                        && emitter.elapsed >= 0
+                        && Number.isSafeInteger(emitter.cycle)
+                        && emitter.cycle >= 0
+                        && typeof emitter.playing === 'boolean'
+                        && Array.isArray(emitter.burstCycles)
+                        && emitter.burstCycles.length <= 64
+                        && emitter.burstCycles.every((entry) =>
+                            Array.isArray(entry)
+                            && entry.length === 2
+                            && typeof entry[0] === 'string'
+                            && entry[0].length <= 128
+                            && Number.isSafeInteger(entry[1])
+                            && entry[1] >= 0));
             }
-        },
+        }),
         defaultProperties: {
             asset: { version: 1, id: 'effect', emitters: [{ id: 'main', rate: 20, lifetime: 2 }] },
-            pointSize: 0.1, blending: 'normal', collision: false, priority: 0
+            pointSize: 0.1, blending: 'normal', collision: false, priority: 0,
+            syncPlayback: true
         },
         propertySchema: {
             asset: { type: 'any', label: 'VFX asset (JSON)' },
             pointSize: { type: 'number', min: 0.001, max: 100 },
             blending: { type: 'enum', options: ['normal', 'additive'] },
-            collision: { type: 'boolean' }, priority: { type: 'number' }
+            collision: { type: 'boolean' }, priority: { type: 'number' },
+            syncPlayback: {
+                type: 'boolean',
+                label: 'Synchronize effect timing',
+                description: 'Shares effect transport and bursts while each peer renders the deterministic graph locally.'
+            }
         },
         validate(component) {
             try { normalizeVFXAsset(component?.properties?.asset); return []; }
             catch (error) { return [{ path: 'properties.asset', message: error?.message || String(error) }]; }
         },
         actions: {
-            start: { label: 'Start', execute: (runtime, args) => runtime?.startEffect?.(args) || false },
-            stop: { label: 'Stop', execute: (runtime, args) => runtime?.stopEffect?.(args) || false },
-            restart: { label: 'Restart', execute: (runtime, args) => runtime?.restartEffect?.(args) || false },
-            burst: { label: 'Burst', execute: (runtime, args) => runtime?.burst?.(args) || 0 }
+            start: {
+                label: 'Start',
+                execute: (runtime, args, _context, source) =>
+                    runtime?.startEffect?.(args, source) || false
+            },
+            stop: {
+                label: 'Stop',
+                execute: (runtime, args, _context, source) =>
+                    runtime?.stopEffect?.(args, source) || false
+            },
+            restart: {
+                label: 'Restart',
+                execute: (runtime, args, _context, source) =>
+                    runtime?.restartEffect?.(args, source) || false
+            },
+            burst: {
+                label: 'Burst',
+                execute: (runtime, args, _context, source) =>
+                    runtime?.burst?.(args, source) || false
+            }
         },
         createRuntime: (context) => new VFXGraphComponentRuntime(context)
     };

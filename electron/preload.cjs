@@ -217,7 +217,10 @@ contextBridge.exposeInMainWorld('gridDesktop', Object.freeze({
         async create(options = {}) {
             const surface = await ipcRenderer.invoke('grid:browser-surface-create', {
                 url: options.url || null,
-                persist: options.persist === true
+                persist: options.persist === true,
+                shared: options.shared === true,
+                shareId: options.shared === true ? options.shareId : null,
+                shareGeneration: options.shared === true ? options.shareGeneration : null
             });
             panelSurfaces.set(surface.surfaceId, {
                 partition: surface.partition,
@@ -230,7 +233,8 @@ contextBridge.exposeInMainWorld('gridDesktop', Object.freeze({
             return {
                 surfaceId: surface.surfaceId,
                 url: surface.url || null,
-                persist: surface.persist === true
+                persist: surface.persist === true,
+                shared: surface.shared === true
             };
         },
 
@@ -280,6 +284,21 @@ contextBridge.exposeInMainWorld('gridDesktop', Object.freeze({
         async command(surfaceId, action, payload = {}) {
             return await ipcRenderer.invoke('grid:browser-surface-command', {
                 surfaceId, action, ...payload
+            });
+        },
+
+        // Arms one exact shared guest for the immediately following
+        // getDisplayMedia() call. The capture stream itself stays in the main
+        // renderer and never crosses contextBridge.
+        async prepareCapture(surfaceId, shareId, shareGeneration) {
+            return await ipcRenderer.invoke('grid:browser-surface-capture-prepare', {
+                surfaceId, shareId, shareGeneration
+            });
+        },
+
+        async dispatchSharedInput(surfaceId, shareId, shareGeneration, envelope) {
+            return await ipcRenderer.invoke('grid:browser-surface-shared-input', {
+                surfaceId, shareId, shareGeneration, envelope
             });
         },
 

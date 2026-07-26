@@ -103,14 +103,28 @@ export function buildGuestMenuTemplate(params = {}, surface = {}) {
     // become the loophole.
     if (link) {
         groups.push([
-            { id: GUEST_MENU_ITEM.OPEN_LINK, label: 'Open link in a browser window', enabled: true, url: link },
+            ...(surface.allowExternalOpen === false
+                ? []
+                : [{
+                    id: GUEST_MENU_ITEM.OPEN_LINK,
+                    label: 'Open link in a browser window',
+                    enabled: true,
+                    url: link
+                }]),
             { id: GUEST_MENU_ITEM.COPY_LINK, label: 'Copy link address', enabled: true, url: link }
         ]);
     }
 
     if (image) {
         const items = [
-            { id: GUEST_MENU_ITEM.OPEN_IMAGE, label: 'Open image in a browser window', enabled: true, url: image },
+            ...(surface.allowExternalOpen === false
+                ? []
+                : [{
+                    id: GUEST_MENU_ITEM.OPEN_IMAGE,
+                    label: 'Open image in a browser window',
+                    enabled: true,
+                    url: image
+                }]),
             { id: GUEST_MENU_ITEM.COPY_IMAGE_ADDRESS, label: 'Copy image address', enabled: true, url: image }
         ];
         if (surface.allowDownloads === true) {

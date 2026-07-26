@@ -3,7 +3,25 @@ import { RGBELoader } from 'three/examples/jsm/loaders/RGBELoader.js';
 import { EXRLoader } from 'three/examples/jsm/loaders/EXRLoader.js';
 import { applyMediaElementVolume } from '../../../../core/mediaVolume.js';
 import { DEFAULT_SCENE_BACKGROUND_COLOR } from '../../scene/index.js';
-import { imageNeedsFrameUpdates } from '../../files/FileTypeSupport.js';
+import {
+    imageNeedsFrameUpdates,
+    readAnimatedImageFrameDurations
+} from '../../files/FileTypeSupport.js';
+import {
+    createSharedPlaybackState,
+    reanchorSharedPlaybackDelta,
+    resolveSharedPlaybackState,
+    sharedPlaybackDelta,
+    sharedPlaybackResolveNow,
+    sharedPlaybackSampleClock,
+    usesSharedPlayback,
+    validateSharedPlaybackState
+} from '../SharedPlaybackReplication.js';
+import {
+    SharedMediaPlaybackController,
+    validateSharedMediaPlaybackState
+} from './mediaPlayback.js';
+import { createSharedPlaybackReplication } from '../SharedPlaybackReplication.js';
 
 const IMAGE_EXTENSIONS = new Set([
     'apng', 'avif', 'bmp', 'gif', 'jpeg', 'jpg', 'png', 'svg', 'webp'
@@ -14,6 +32,49 @@ const ANIMATED_IMAGE_MIMES = new Set(['image/apng', 'image/gif']);
 const HDR_IMAGE_EXTENSIONS = new Set(['exr', 'hdr']);
 const HDR_IMAGE_MIMES = new Set(['image/vnd.radiance', 'image/x-exr', 'image/x-hdr']);
 const EXR_MIMES = new Set(['image/x-exr']);
+
+function resolveAnimatedSkyboxFrame(
+    frameCount,
+    frameDurations,
+    uniformFrameDuration,
+    rawTime,
+    repetitionCount = Infinity
+) {
+    const count = Math.max(1, Math.floor(Number(frameCount) || 1));
+    const exactDurations = frameDurations?.length === count ? frameDurations : null;
+    const durationAt = (index) => exactDurations
+        ? Math.max(0.02, Number(exactDurations[index]) || 0.1)
+        : Math.max(0.02, Number(uniformFrameDuration) || 0.1);
+    let cycleDuration = 0;
+    for (let index = 0; index < count; index++) cycleDuration += durationAt(index);
+    const requested = Math.max(0, Number(rawTime) || 0);
+    const repetitions = Number.isFinite(repetitionCount)
+        ? Math.max(0, Math.floor(repetitionCount))
+        : Infinity;
+    if (Number.isFinite(repetitions)
+        && requested >= cycleDuration * (repetitions + 1)) {
+        return {
+            frameIndex: count - 1,
+            elapsed: durationAt(count - 1),
+            completedRepetitions: repetitions
+        };
+    }
+    const completedRepetitions = Math.floor(requested / cycleDuration);
+    const phase = requested % cycleDuration;
+    let cursor = 0;
+    for (let frameIndex = 0; frameIndex < count; frameIndex++) {
+        const next = cursor + durationAt(frameIndex);
+        if (phase < next || frameIndex === count - 1) {
+            return {
+                frameIndex,
+                elapsed: Math.max(0, phase - cursor),
+                completedRepetitions
+            };
+        }
+        cursor = next;
+    }
+    return { frameIndex: count - 1, elapsed: 0, completedRepetitions };
+}
 
 function extension(name) {
     return String(name || '').toLowerCase().match(/\.([a-z0-9]+)(?:[?#].*)?$/)?.[1] || '';
@@ -83,6 +144,7 @@ function errorMessage(error) {
 export class SpaceSkyboxComponentRuntime {
     constructor(context) {
         this.context = context;
+        this.registerReplicationBeforeStart = true;
         this.ownerToken = Symbol('space-skybox-runtime');
         this.loadGeneration = 0;
         this.destroyed = false;
@@ -92,31 +154,104 @@ export class SpaceSkyboxComponentRuntime {
         this.animatedImage = false;
         this.mountedAnimatedImage = null;
         this.animatedImageElapsed = 0;
+        this.animatedImageDecoder = null;
+        this.animatedImageCanvasContext = null;
+        this.animatedImageDecodePending = false;
+        this.animatedImageFrameCount = 0;
+        this.animatedImageFrameIndex = 0;
+        this.animatedImageFrameDuration = 0;
+        this.animatedImageFrameDurations = null;
+        this.animatedImageUniformFrameDuration = 0;
+        this.animatedImageRepetitionCount = Infinity;
+        this.animatedImageCompletedRepetitions = 0;
+        this.animatedImageSharedElapsed = 0;
+        this.animatedImageSharedClockTracker = {};
+        this.hasReplicatedVisualState = false;
+        this.visualReplicationInitialized = false;
         this.needsUpdate = false;
         this.referenceId = null;
         this.pendingReferenceIds = new Set();
         this.pendingObjectUrls = new Set();
         this.pendingVideoLoads = new Map();
         this.lastStatus = { state: 'loading', message: '' };
+        this.playback = new SharedMediaPlaybackController(context, {
+            enabled: () => {
+                const properties = this.context.getComponent?.()?.properties || {};
+                return properties.syncPlayback !== false
+                    && classifySpaceSkyboxAsset(properties.asset) === 'video';
+            },
+            getAssetId: () => this.context.getComponent?.()?.properties?.asset?.hash || '',
+            getRate: () => {
+                const rate = Number(this.context.getComponent?.()?.properties?.playbackRate);
+                return Number.isFinite(rate) ? THREE.MathUtils.clamp(rate, 0.1, 4) : 1;
+            },
+            getLoop: () => this.context.getComponent?.()?.properties?.loop !== false,
+            shouldAutoplay: () => this.context.getComponent?.()?.properties?.autoplay !== false,
+            peekElement: () => this.video,
+            ensureElement: async () => this.video,
+            applySettings: (element) => this._applyLocalVideoSettings(element),
+            onPlaybackBlocked: () => {
+                this._setStatus(
+                    'ready',
+                    'Synchronized video skybox is waiting for local playback permission'
+                );
+            },
+            onPlaybackError: (error) => {
+                if (!this.destroyed) {
+                    this._setStatus(
+                        'error',
+                        `Skybox video is unavailable locally: ${errorMessage(error)}`
+                    );
+                }
+            }
+        });
     }
 
     start() {
         return this._applyConfiguredBackground();
     }
 
-    update(nextComponent, previousSnapshot) {
+    async update(nextComponent, previousSnapshot) {
         let previous = null;
         try { previous = JSON.parse(previousSnapshot || 'null'); } catch { /* rebuild below */ }
-        if (!nextComponent || !previous || skyboxAssetSourceKey(previous.properties?.asset)
-            !== skyboxAssetSourceKey(nextComponent.properties?.asset)) {
-            return this._applyConfiguredBackground();
+        const before = previous?.properties || {};
+        const next = nextComponent?.properties || {};
+        const assetChanged = !nextComponent || !previous
+            || skyboxAssetSourceKey(before.asset) !== skyboxAssetSourceKey(next.asset);
+        if (assetChanged) {
+            this.playback.stop();
+            this.animatedImageSharedElapsed = 0;
+            this.hasReplicatedVisualState = false;
+            this.visualReplicationInitialized = false;
+            this.animatedImageSharedClockTracker = {};
+            const applied = await this._applyConfiguredBackground();
+            if (applied && (this.usesSharedPlayback() || this.usesSharedVisualTime())
+                && this.context.replication?.isAuthority?.() === true) {
+                if (this.video && next.autoplay !== false) await this.playback.play();
+                await this.context.replication.publishBaseline(
+                    this.captureReplicatedState()
+                );
+            }
+            return applied;
         }
 
-        const properties = nextComponent.properties || {};
+        const properties = next;
         const fallbackColor = properties.fallbackColor || DEFAULT_SCENE_BACKGROUND_COLOR;
         const preservedStatus = this.lastStatus;
         this._applyCurrentBackground(fallbackColor);
-        this._applyVideoSettings();
+        const settingsChanged = before.loop !== next.loop
+            || before.playbackRate !== next.playbackRate;
+        this._applyVideoSettings(this.video, { publish: settingsChanged });
+        if (next.autoplay !== false && before.autoplay === false && this.video?.paused
+            && (!this.usesSharedPlayback()
+                || this.context.replication?.isAuthority?.() === true)) {
+            await this.playback.play();
+            if (this.usesSharedPlayback()) {
+                await this.context.replication.publishBaseline(
+                    this.captureReplicatedState()
+                );
+            }
+        }
         if (!properties.asset) {
             this._setStatus('ready', 'Using the fallback background color');
         } else {
@@ -126,6 +261,93 @@ export class SpaceSkyboxComponentRuntime {
             this._setStatus(preservedStatus.state, preservedStatus.message);
         }
         return true;
+    }
+
+    usesSharedPlayback() {
+        return this.playback.usesSharedPlayback();
+    }
+
+    usesSharedVisualTime() {
+        const properties = this.context.getComponent?.()?.properties || {};
+        return properties.syncVisualTime !== false
+            && classifySpaceSkyboxAsset(properties.asset) === 'animated-image'
+            && usesSharedPlayback(this.context, true);
+    }
+
+    async onReplicationRegistered(options = {}) {
+        await this.playback.onReplicationRegistered(options);
+        if (this.visualReplicationInitialized || !this.usesSharedVisualTime()) return true;
+        this.visualReplicationInitialized = true;
+        if (!this.context.replication?.isAuthority?.()) return true;
+        if (options.restored !== true && !this.hasReplicatedVisualState) {
+            this.animatedImageSharedElapsed = 0;
+            reanchorSharedPlaybackDelta(
+                this.context,
+                this.animatedImageSharedClockTracker
+            );
+        }
+        await this.context.replication.publishBaseline(
+            this.captureReplicatedState(),
+            options.restored === true ? { preserveRevision: true } : {}
+        );
+        return true;
+    }
+
+    captureReplicatedState() {
+        const state = this.playback.captureReplicatedState();
+        if (!this.usesSharedVisualTime()) return state;
+        const clock = sharedPlaybackSampleClock(
+            this.context,
+            this.animatedImageSharedClockTracker
+        );
+        return {
+            ...state,
+            visual: createSharedPlaybackState({
+                enabled: true,
+                time: this.animatedImageSharedElapsed,
+                playing: true,
+                rate: 1,
+                sampledAt: clock.now,
+                clockSynchronized: clock.synchronized,
+                clockId: clock.id,
+                phaseAge: clock.phaseAge
+            })
+        };
+    }
+
+    applyReplicatedState(state) {
+        const playbackApplied = this.playback.applyReplicatedState(state);
+        if (!this.usesSharedVisualTime()
+            || state?.visual?.enabled !== true
+            || !validateSharedPlaybackState(state.visual)) {
+            return playbackApplied;
+        }
+        const localAsset = this.context.getComponent?.()?.properties?.asset?.hash || '';
+        if (state.assetId && localAsset && state.assetId !== localAsset) {
+            return playbackApplied;
+        }
+        const resolved = resolveSharedPlaybackState(state.visual, {
+            now: sharedPlaybackResolveNow(this.context, state.visual)
+        });
+        this.animatedImageSharedElapsed = resolved.time;
+        this.hasReplicatedVisualState = true;
+        reanchorSharedPlaybackDelta(
+            this.context,
+            this.animatedImageSharedClockTracker
+        );
+        return true;
+    }
+
+    validateReplicatedCommand(name, args) {
+        return this.playback.validateReplicatedCommand(name, args);
+    }
+
+    executeReplicatedCommand(name, args) {
+        return this.playback.executeReplicatedCommand(name, args);
+    }
+
+    requestCommand(name, args = {}, source = null) {
+        return this.playback.requestCommand(name, args, source);
     }
 
     _sceneApi() {
@@ -220,20 +442,102 @@ export class SpaceSkyboxComponentRuntime {
         }
     }
 
-    _applyVideoSettings(video = this.video) {
+    _applyLocalVideoSettings(video = this.video) {
         if (!video) return;
         const properties = this.context.getComponent()?.properties || {};
-        video.loop = properties.loop !== false;
         video.muted = properties.muted !== false;
         video.defaultMuted = video.muted;
         const volume = Number(properties.volume);
         applyMediaElementVolume(video,
             Number.isFinite(volume) ? THREE.MathUtils.clamp(volume, 0, 1) : 1);
-        const rate = Number(properties.playbackRate);
-        video.defaultPlaybackRate = Number.isFinite(rate)
-            ? THREE.MathUtils.clamp(rate, 0.1, 4)
-            : 1;
-        video.playbackRate = video.defaultPlaybackRate;
+    }
+
+    _applyVideoSettings(video = this.video, { publish = false } = {}) {
+        const properties = this.context.getComponent()?.properties || {};
+        if (video === this.video) {
+            this.playback.syncAuthoredSettings({ publish });
+        }
+        if (!video) return;
+        if (video !== this.video) {
+            video.loop = properties.loop !== false;
+            const rate = Number(properties.playbackRate);
+            video.defaultPlaybackRate = Number.isFinite(rate)
+                ? THREE.MathUtils.clamp(rate, 0.1, 4)
+                : 1;
+            video.playbackRate = video.defaultPlaybackRate;
+        }
+        this._applyLocalVideoSettings(video);
+    }
+
+    async _prepareAnimatedImageTexture(blob, mimeType, sourceTexture) {
+        const Decoder = globalThis.ImageDecoder;
+        const source = sourceTexture?.image;
+        if (!Decoder || !blob?.arrayBuffer || !source || typeof document === 'undefined') {
+            return null;
+        }
+        const declaredType = String(mimeType || '').split(';', 1)[0].trim().toLowerCase();
+        const blobType = String(blob.type || '').split(';', 1)[0].trim().toLowerCase();
+        const type = declaredType.startsWith('image/') ? declaredType : blobType;
+        if (!type.startsWith('image/')) return null;
+
+        let decoder = null;
+        let frame = null;
+        try {
+            const data = await blob.arrayBuffer();
+            const frameDurations = readAnimatedImageFrameDurations(data);
+            decoder = new Decoder({ data, type });
+            await decoder.tracks.ready;
+            const track = decoder.tracks.selectedTrack;
+            if (!track || track.frameCount <= 1) return null;
+            const result = await decoder.decode({ frameIndex: 0 });
+            frame = result.image;
+            const width = Math.max(
+                1,
+                Math.round(Number(
+                    frame.displayWidth || frame.codedWidth
+                    || source.naturalWidth || source.width
+                ) || 1)
+            );
+            const height = Math.max(
+                1,
+                Math.round(Number(
+                    frame.displayHeight || frame.codedHeight
+                    || source.naturalHeight || source.height
+                ) || 1)
+            );
+            const canvas = document.createElement('canvas');
+            canvas.width = width;
+            canvas.height = height;
+            const context = canvas.getContext?.('2d');
+            if (!context) return null;
+            context.drawImage(frame, 0, 0, width, height);
+            const texture = new THREE.CanvasTexture(canvas);
+            sourceTexture.dispose();
+            const prepared = {
+                texture,
+                decoder,
+                context,
+                frameCount: track.frameCount,
+                frameIndex: 0,
+                frameDuration: Math.max(
+                    Number(frame.duration) / 1_000_000 || 0.1,
+                    0.02
+                ),
+                frameDurations: frameDurations?.length === track.frameCount
+                    ? frameDurations
+                    : null,
+                repetitionCount: Number.isFinite(track.repetitionCount)
+                    ? Math.max(0, track.repetitionCount)
+                    : Infinity
+            };
+            decoder = null;
+            return prepared;
+        } catch {
+            return null;
+        } finally {
+            frame?.close?.();
+            decoder?.close?.();
+        }
     }
 
     _disposeVideo(video) {
@@ -293,6 +597,7 @@ export class SpaceSkyboxComponentRuntime {
         const video = this.video;
         const sourceUrl = this.sourceUrl;
         const mountedAnimatedImage = this.mountedAnimatedImage;
+        const animatedImageDecoder = this.animatedImageDecoder;
         const referenceId = this.referenceId;
         this.needsUpdate = false;
         this.animatedImage = false;
@@ -301,7 +606,19 @@ export class SpaceSkyboxComponentRuntime {
         this.video = null;
         this.sourceUrl = null;
         this.mountedAnimatedImage = null;
+        this.animatedImageDecoder = null;
+        this.animatedImageCanvasContext = null;
+        this.animatedImageDecodePending = false;
+        this.animatedImageFrameCount = 0;
+        this.animatedImageFrameIndex = 0;
+        this.animatedImageFrameDuration = 0;
+        this.animatedImageFrameDurations = null;
+        this.animatedImageUniformFrameDuration = 0;
+        this.animatedImageRepetitionCount = Infinity;
+        this.animatedImageCompletedRepetitions = 0;
         mountedAnimatedImage?.remove?.();
+        animatedImageDecoder?.close?.();
+        if (video) this.playback.unbindElement(video);
         this._disposeVideo(video);
         texture?.dispose?.();
         if (sourceUrl) this._revokeObjectUrl(sourceUrl);
@@ -339,6 +656,7 @@ export class SpaceSkyboxComponentRuntime {
         let video = null;
         let animatedImage = false;
         let mountedAnimatedImage = null;
+        let animatedDecoder = null;
         try {
             const resolved = await this.context.resolveAsset(asset, 'asset');
             referenceId = resolved.referenceId;
@@ -368,10 +686,21 @@ export class SpaceSkyboxComponentRuntime {
                 if (!animatedImage) {
                     this._revokeObjectUrl(objectUrl);
                     objectUrl = null;
+                } else {
+                    const prepared = await this._prepareAnimatedImageTexture(
+                        resolved.blob,
+                        asset.mimeType,
+                        texture
+                    );
+                    if (prepared) {
+                        texture = prepared.texture;
+                        animatedDecoder = prepared;
+                    }
                 }
             }
             if (!this._configurationStillCurrent(generation, assetSourceKey)) {
                 this._disposeVideo(video);
+                animatedDecoder?.decoder?.close?.();
                 texture?.dispose?.();
                 if (objectUrl) this._revokeObjectUrl(objectUrl);
                 this._releaseReference(referenceId);
@@ -388,10 +717,12 @@ export class SpaceSkyboxComponentRuntime {
                 texture.generateMipmaps = false;
                 texture.minFilter = THREE.LinearFilter;
                 texture.magFilter = THREE.LinearFilter;
-                // Chromium may pause an animated image decoder while the
-                // TextureLoader-created element is detached. Keep that source
-                // invisibly mounted for the lifetime of the skybox texture.
-                mountedAnimatedImage = this._mountAnimatedImageSource(texture.image);
+                // Older runtimes keep the browser-owned image decoder alive
+                // by mounting its source. ImageDecoder-capable runtimes select
+                // an authority-stamped frame explicitly instead.
+                mountedAnimatedImage = animatedDecoder
+                    ? null
+                    : this._mountAnimatedImageSource(texture.image);
             }
             texture.needsUpdate = true;
             const live = animatedImage || !!video;
@@ -412,30 +743,41 @@ export class SpaceSkyboxComponentRuntime {
             this.sourceUrl = objectUrl;
             this.animatedImage = animatedImage;
             this.mountedAnimatedImage = mountedAnimatedImage;
+            if (animatedDecoder) {
+                this.animatedImageDecoder = animatedDecoder.decoder;
+                this.animatedImageCanvasContext = animatedDecoder.context;
+                this.animatedImageFrameCount = animatedDecoder.frameCount;
+                this.animatedImageFrameIndex = animatedDecoder.frameIndex;
+                this.animatedImageFrameDuration = animatedDecoder.frameDuration;
+                this.animatedImageFrameDurations = animatedDecoder.frameDurations;
+                this.animatedImageUniformFrameDuration =
+                    animatedDecoder.frameDuration;
+                this.animatedImageRepetitionCount =
+                    animatedDecoder.repetitionCount;
+                animatedDecoder = null;
+            }
             this.needsUpdate = this.animatedImage;
             this.referenceId = referenceId;
             this._setStatus('ready', '');
-            if (video) this._applyVideoSettings(video);
-            const currentProperties = this.context.getComponent()?.properties || properties;
-            if (video && currentProperties.autoplay !== false) {
-                const reportAutoplayDenied = () => {
-                    if (this._configurationStillCurrent(generation, assetSourceKey)) {
-                        this._setStatus(
-                            'ready',
-                            'Video skybox autoplay is waiting for a user gesture'
-                        );
-                    }
-                };
-                try {
-                    Promise.resolve(video.play()).catch(reportAutoplayDenied);
-                } catch {
-                    reportAutoplayDenied();
+            if (video) {
+                this.playback.bindElement(video);
+                this._applyVideoSettings(video);
+                this.playback.retryPending();
+                if (this.playback.desiredStatus === 'playing'
+                    && this.context.replication?.isAuthority?.() === true) {
+                    void this.playback.retryLocalPlayback();
                 }
+            }
+            const currentProperties = this.context.getComponent()?.properties || properties;
+            if (video && currentProperties.autoplay !== false
+                && !this.usesSharedPlayback()) {
+                await this.playback.play();
             }
             return true;
         } catch (error) {
             if (objectUrl) this._revokeObjectUrl(objectUrl);
             mountedAnimatedImage?.remove?.();
+            animatedDecoder?.decoder?.close?.();
             this._disposeVideo(video);
             texture?.dispose?.();
             if (referenceId) this._releaseReference(referenceId);
@@ -451,40 +793,154 @@ export class SpaceSkyboxComponentRuntime {
     }
 
     updateFrame(deltaTime = 0) {
-        // HTML image elements advance GIF/APNG frames independently of Three.
-        // Mark the texture dirty so the renderer uploads the current frame.
         if (!this.animatedImage || !this.texture) return;
-        if (Number.isFinite(deltaTime) && deltaTime > 0) {
-            this.animatedImageElapsed += deltaTime;
-            if (this.animatedImageElapsed < 1 / 30) return;
-            this.animatedImageElapsed %= 1 / 30;
+        const elapsed = Number.isFinite(deltaTime) ? Math.max(0, deltaTime) : 0;
+        if (this.animatedImageDecoder) {
+            if (this.animatedImageDecodePending) return;
+            const sharedElapsed = this._sharedAnimatedImageElapsed(elapsed);
+            if (Number.isFinite(sharedElapsed) && this.animatedImageFrameCount > 0) {
+                const resolved = resolveAnimatedSkyboxFrame(
+                    this.animatedImageFrameCount,
+                    this.animatedImageFrameDurations,
+                    this.animatedImageUniformFrameDuration
+                        || this.animatedImageFrameDuration,
+                    sharedElapsed,
+                    this.animatedImageRepetitionCount
+                );
+                this.animatedImageElapsed = resolved.elapsed;
+                this.animatedImageCompletedRepetitions =
+                    resolved.completedRepetitions;
+                if (resolved.frameIndex !== this.animatedImageFrameIndex) {
+                    void this._decodeAnimatedImageFrame(resolved.frameIndex);
+                }
+                return;
+            }
+            this.animatedImageElapsed += elapsed;
+            if (this.animatedImageElapsed < this.animatedImageFrameDuration) return;
+            const framesToAdvance = Math.floor(
+                this.animatedImageElapsed / this.animatedImageFrameDuration
+            );
+            this.animatedImageElapsed %= this.animatedImageFrameDuration;
+            const remainingRepetitions = Number.isFinite(this.animatedImageRepetitionCount)
+                ? Math.max(
+                    0,
+                    this.animatedImageRepetitionCount
+                        - this.animatedImageCompletedRepetitions
+                )
+                : Infinity;
+            const framesUntilCompletion = Number.isFinite(remainingRepetitions)
+                ? (this.animatedImageFrameCount - 1 - this.animatedImageFrameIndex)
+                    + remainingRepetitions * this.animatedImageFrameCount
+                : Infinity;
+            if (framesToAdvance > framesUntilCompletion) {
+                this.animatedImageCompletedRepetitions =
+                    this.animatedImageRepetitionCount;
+                this.animatedImageElapsed = 0;
+                const finalFrame = this.animatedImageFrameCount - 1;
+                if (finalFrame !== this.animatedImageFrameIndex) {
+                    void this._decodeAnimatedImageFrame(finalFrame);
+                }
+                return;
+            }
+            const absoluteFrame = this.animatedImageFrameIndex + framesToAdvance;
+            this.animatedImageCompletedRepetitions += Math.floor(
+                absoluteFrame / this.animatedImageFrameCount
+            );
+            void this._decodeAnimatedImageFrame(
+                absoluteFrame % this.animatedImageFrameCount
+            );
+            return;
         }
+
+        // A mounted HTML image has no seekable frame API. It remains a
+        // compatibility fallback with browser-owned local cadence.
+        this.animatedImageElapsed += elapsed;
+        if (elapsed > 0 && this.animatedImageElapsed < 1 / 30) return;
+        this.animatedImageElapsed %= 1 / 30;
         this.texture.needsUpdate = true;
     }
 
-    async play() {
-        if (!this.video) return false;
-        this._applyVideoSettings();
-        await this.video.play();
-        return true;
+    _sharedAnimatedImageElapsed(deltaTime = 0) {
+        if (!this.usesSharedVisualTime()) return null;
+        const mayAdvance = this.context.replication?.isAuthority?.() === true
+            || this.hasReplicatedVisualState;
+        if (!mayAdvance) return null;
+        this.animatedImageSharedElapsed += sharedPlaybackDelta(
+            this.context,
+            this.animatedImageSharedClockTracker,
+            deltaTime
+        );
+        return this.animatedImageSharedElapsed;
     }
 
-    pause() {
-        if (!this.video) return false;
-        this.video.pause();
-        return true;
+    async _decodeAnimatedImageFrame(frameIndex) {
+        const decoder = this.animatedImageDecoder;
+        if (!decoder || this.animatedImageDecodePending) return;
+        this.animatedImageDecodePending = true;
+        let frame = null;
+        try {
+            const result = await decoder.decode({ frameIndex });
+            frame = result.image;
+            if (this.destroyed || decoder !== this.animatedImageDecoder) return;
+            const canvas = this.animatedImageCanvasContext?.canvas;
+            if (!canvas) return;
+            this.animatedImageCanvasContext.drawImage(
+                frame,
+                0,
+                0,
+                canvas.width,
+                canvas.height
+            );
+            this.animatedImageFrameIndex = frameIndex;
+            this.animatedImageFrameDuration = Math.max(
+                Number(frame.duration) / 1_000_000 || 0.1,
+                0.02
+            );
+            this.texture.needsUpdate = true;
+        } catch {
+            // Closing or hot-reloading can reject an in-flight decode.
+        } finally {
+            frame?.close?.();
+            if (decoder === this.animatedImageDecoder) {
+                this.animatedImageDecodePending = false;
+            }
+        }
     }
 
-    stop() {
-        if (!this.video) return false;
-        this.video.pause();
-        try { this.video.currentTime = 0; } catch { /* metadata may no longer be ready */ }
-        return true;
+    play(args = {}, source = null) {
+        return this.requestCommand('play', args, source);
     }
 
-    async toggle() {
-        if (!this.video) return false;
-        return !this.video.paused && !this.video.ended ? this.pause() : await this.play();
+    pause(args = {}, source = null) {
+        return this.requestCommand('pause', args, source);
+    }
+
+    stop(args = {}, source = null) {
+        return this.requestCommand('stop', args, source);
+    }
+
+    toggle(args = {}, source = null) {
+        return this.requestCommand('toggle', args, source);
+    }
+
+    seek(args = {}, source = null) {
+        return this.requestCommand('seek', args, source);
+    }
+
+    replay(args = {}, source = null) {
+        return this.requestCommand('replay', args, source);
+    }
+
+    setPlaybackRate(args = {}, source = null) {
+        return this.requestCommand('set-rate', args, source);
+    }
+
+    setLoop(args = {}, source = null) {
+        return this.requestCommand('set-loop', args, source);
+    }
+
+    getEditorState() {
+        return this.playback.getEditorState();
     }
 
     destroy() {
@@ -499,13 +955,16 @@ export class SpaceSkyboxComponentRuntime {
         for (const referenceId of [...this.pendingReferenceIds]) {
             this._releaseReference(referenceId);
         }
+        this.playback.destroy();
     }
 }
 
 export function createSpaceSkyboxComponentDefinition() {
-    const invoke = (method, label) => ({
+    const invoke = (command, label) => ({
         displayName: label,
-        execute(runtime) { return runtime[method](); }
+        execute(runtime, args, _context, source) {
+            return runtime.requestCommand(command, args, source);
+        }
     });
     return {
         type: 'space-skybox',
@@ -520,6 +979,8 @@ export function createSpaceSkyboxComponentDefinition() {
             fallbackColor: DEFAULT_SCENE_BACKGROUND_COLOR,
             affectLighting: true,
             autoplay: true,
+            syncPlayback: true,
+            syncVisualTime: true,
             loop: true,
             muted: true,
             volume: 1,
@@ -547,6 +1008,16 @@ export function createSpaceSkyboxComponentDefinition() {
                 label: 'Autoplay video',
                 description: 'Animated images always animate; this setting applies to video skyboxes.'
             },
+            syncPlayback: {
+                type: 'boolean',
+                label: 'Synchronize video',
+                description: 'Aligns skybox video transport and position for visitors; playback permission remains local.'
+            },
+            syncVisualTime: {
+                type: 'boolean',
+                label: 'Synchronize animation',
+                description: 'Aligns explicitly decoded GIF/APNG frames to the space authority phase.'
+            },
             loop: { type: 'boolean', label: 'Loop video' },
             muted: {
                 type: 'boolean',
@@ -571,8 +1042,29 @@ export function createSpaceSkyboxComponentDefinition() {
             play: invoke('play', 'Play skybox video'),
             pause: invoke('pause', 'Pause skybox video'),
             stop: invoke('stop', 'Stop skybox video'),
-            toggle: invoke('toggle', 'Toggle skybox video')
+            toggle: invoke('toggle', 'Toggle skybox video'),
+            seek: invoke('seek', 'Seek skybox video'),
+            replay: invoke('replay', 'Replay skybox video'),
+            setPlaybackRate: invoke('set-rate', 'Set skybox video rate'),
+            setLoop: invoke('set-loop', 'Set skybox video loop')
         },
+        replication: createSharedPlaybackReplication({
+            commands: [
+                'play', 'pause', 'stop', 'toggle', 'seek', 'replay',
+                'set-rate', 'set-loop'
+            ],
+            snapshotHz: 2,
+            validateState: validateSharedMediaPlaybackState
+        }),
+        runtimeControls: [{
+            type: 'time-progress',
+            stateKey: 'playback',
+            action: 'seek',
+            label: 'Playback',
+            visibleWhen(properties = {}) {
+                return classifySpaceSkyboxAsset(properties.asset) === 'video';
+            }
+        }],
         createRuntime: (context) => new SpaceSkyboxComponentRuntime(context)
     };
 }

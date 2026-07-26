@@ -13,6 +13,7 @@ import {
     clearEntityPersistenceTransform,
     setEntityPersistenceTransform
 } from '../entities/Entity.js';
+import { usesSharedPlayback } from '../components/SharedPlaybackReplication.js';
 
 const CONTROLLER_LIMIT = 128;
 const MAX_DIMENSION = 10000;
@@ -21,6 +22,8 @@ const PHYSICS_TASK_ID = 'core.physics:fixed-step';
 const PHYSICS_INSTANCE_ID = 'core.physics';
 const SYSTEM_GROUND_ID = 'core.physics:ground';
 const INTERNAL_QUERY_CAPABILITIES = new WeakMap();
+const RIGID_BODY_REPLICATION_STATE_VERSION = 1;
+const MAX_REPLICATED_PHYSICS_VALUE = 1e9;
 
 export const CORE_PHYSICS_LIMITS = Object.freeze({
     ...SPATIAL_QUERY_LIMITS,
@@ -110,6 +113,52 @@ function vectorRecord(value) {
 
 function quaternionRecord(value) {
     return { x: value.x, y: value.y, z: value.z, w: value.w };
+}
+
+function finiteVectorRecord(value, maximum = MAX_REPLICATED_PHYSICS_VALUE) {
+    return !!value
+        && ['x', 'y', 'z'].every((axis) =>
+            Number.isFinite(value[axis]) && Math.abs(value[axis]) <= maximum);
+}
+
+function finiteQuaternionRecord(value) {
+    if (!value || !['x', 'y', 'z', 'w'].every((axis) => Number.isFinite(value[axis]))) {
+        return false;
+    }
+    const lengthSquared = value.x ** 2 + value.y ** 2 + value.z ** 2 + value.w ** 2;
+    return lengthSquared > 1e-12 && lengthSquared < 1e6;
+}
+
+function validateRigidBodyReplicationState(state) {
+    return !!state
+        && typeof state === 'object'
+        && !Array.isArray(state)
+        && state.stateVersion === RIGID_BODY_REPLICATION_STATE_VERSION
+        && typeof state.enabled === 'boolean'
+        && state.bodyType === 'dynamic'
+        && finiteVectorRecord(state.position)
+        && finiteQuaternionRecord(state.rotation)
+        && finiteVectorRecord(state.velocity)
+        && finiteVectorRecord(state.angularVelocity)
+        && typeof state.sleeping === 'boolean';
+}
+
+function interpolateRigidBodyReplicationState(from, to, alpha) {
+    const amount = THREE.MathUtils.clamp(Number(alpha) || 0, 0, 1);
+    const interpolateVector = (left, right) => ({
+        x: THREE.MathUtils.lerp(left.x, right.x, amount),
+        y: THREE.MathUtils.lerp(left.y, right.y, amount),
+        z: THREE.MathUtils.lerp(left.z, right.z, amount)
+    });
+    const rotation = quaternion(from.rotation).slerp(quaternion(to.rotation), amount);
+    return {
+        ...to,
+        position: interpolateVector(from.position, to.position),
+        rotation: quaternionRecord(rotation),
+        velocity: interpolateVector(from.velocity, to.velocity),
+        angularVelocity: interpolateVector(from.angularVelocity, to.angularVelocity),
+        sleeping: amount < 1 ? from.sleeping : to.sleeping
+    };
 }
 
 function captureObjectTransform(object) {
@@ -543,6 +592,8 @@ export class RigidBodyComponentRuntime extends PhysicsComponentRuntimeBase {
         this.lastAppliedTransform = null;
         this.bodyType = 'static';
         this.lastConfiguration = null;
+        this.replicationInitialized = false;
+        this.hasReplicatedState = false;
     }
 
     start() {
@@ -554,6 +605,31 @@ export class RigidBodyComponentRuntime extends PhysicsComponentRuntimeBase {
 
     update() {
         this._syncConfiguration(true);
+    }
+
+    usesSharedSimulation() {
+        const properties = componentProperties(this.context);
+        return properties.enabled !== false
+            && normalizedBodyType(properties.bodyType) === 'dynamic'
+            && usesSharedPlayback(this.context, properties.syncSimulation !== false);
+    }
+
+    async onReplicationRegistered({ restored = false } = {}) {
+        if (this.destroyed || this.replicationInitialized) return false;
+        this.replicationInitialized = true;
+        this._syncConfiguration(true);
+        if (!this.usesSharedSimulation()) return true;
+        if (!this.context.replication.isAuthority()) {
+            if (!restored && !this.hasReplicatedState) {
+                this.context.setStatus('loading', 'Awaiting physics authority');
+            }
+            return true;
+        }
+        await this.context.replication.publishBaseline(
+            this.captureReplicatedState(),
+            restored ? { preserveRevision: true } : {}
+        );
+        return true;
     }
 
     _setDynamicPersistence(enabled) {
@@ -578,11 +654,14 @@ export class RigidBodyComponentRuntime extends PhysicsComponentRuntimeBase {
             this._setDynamicPersistence(true);
         }
         this.bodyType = nextType;
+        const sharedFollower = this.usesSharedSimulation()
+            && this.context.replication?.isAuthority?.() !== true;
         const authority = componentAuthority(this.context, this.object);
         const snapshot = JSON.stringify({
             properties,
             scale: vectorRecord(visible.scale),
-            authority
+            authority,
+            sharedFollower
         });
         const api = this._api();
         if (!api) {
@@ -591,11 +670,14 @@ export class RigidBodyComponentRuntime extends PhysicsComponentRuntimeBase {
         }
         const token = this._token(api);
         if (force || token !== this.registeredToken || snapshot !== this.lastConfiguration) {
+            const bodyProperties = sharedFollower
+                ? { ...clonePlain(properties, {}), bodyType: 'kinematic' }
+                : clonePlain(properties, {});
             api.upsertComponentBody(
                 this.ownerToken,
                 this.context.component.id,
                 this.object,
-                clonePlain(properties, {}),
+                bodyProperties,
                 {
                     writeTransform: (state) => this._writePhysicsState(state),
                     layerId: authority.layerId
@@ -613,6 +695,8 @@ export class RigidBodyComponentRuntime extends PhysicsComponentRuntimeBase {
     updateFrame() {
         if (this.destroyed || !this._syncConfiguration(false)) return;
         const api = this.registeredApi;
+        if (this.usesSharedSimulation()
+            && this.context.replication?.isAuthority?.() !== true) return;
         const visible = captureObjectTransform(this.object);
         const externallyMoved = this.lastAppliedTransform
             && !transformsMatch(visible, this.lastAppliedTransform);
@@ -664,19 +748,104 @@ export class RigidBodyComponentRuntime extends PhysicsComponentRuntimeBase {
         return true;
     }
 
-    applyForce(value) {
+    captureReplicatedState() {
+        const visible = captureObjectTransform(this.object);
+        const state = this.registeredApi?.getBodyState?.(
+            this.ownerToken, this.context.component.id);
+        return {
+            stateVersion: RIGID_BODY_REPLICATION_STATE_VERSION,
+            enabled: this.usesSharedSimulation(),
+            bodyType: 'dynamic',
+            position: state?.position || vectorRecord(visible.position),
+            rotation: state?.rotation || quaternionRecord(visible.rotation),
+            velocity: state?.velocity || { x: 0, y: 0, z: 0 },
+            angularVelocity: state?.angularVelocity || { x: 0, y: 0, z: 0 },
+            sleeping: state?.sleeping === true
+        };
+    }
+
+    applyReplicatedState(state) {
+        if (this.destroyed
+            || !validateRigidBodyReplicationState(state)
+            || state.enabled !== true
+            || !this.usesSharedSimulation()
+            || this.context.replication?.isAuthority?.() === true) return false;
+        const visible = captureObjectTransform(this.object);
+        const transform = {
+            position: vector(state.position),
+            rotation: quaternion(state.rotation),
+            scale: visible.scale
+        };
+        applyObjectTransform(this.object, transform);
+        this.lastAppliedTransform = cloneTransform(transform);
+        this.hasReplicatedState = true;
+        this.registeredApi?.setKinematicTarget?.(
+            this.ownerToken,
+            this.context.component.id,
+            transformRecord(transform)
+        );
+        this.context.setStatus(
+            'ready',
+            state.sleeping ? 'Shared dynamic body (sleeping)' : 'Shared dynamic body'
+        );
+        return true;
+    }
+
+    validateReplicatedCommand(name, args) {
+        if (name === 'wake') return true;
+        if (!['applyForce', 'applyImpulse'].includes(name)) return false;
+        return finiteVectorRecord(args?.value || args);
+    }
+
+    executeReplicatedCommand(name, args = {}) {
+        if (!this.validateReplicatedCommand(name, args)) return false;
+        if (name === 'wake') return this._wakeLocal();
+        const value = args?.value || args;
+        return name === 'applyForce'
+            ? this._applyForceLocal(value)
+            : this._applyImpulseLocal(value);
+    }
+
+    _requestReplicatedCommand(name, args = {}) {
+        return this.context.replication.sendCommand(name, args)
+            .then((result) => result?.sent === true && result?.accepted !== false)
+            .catch((error) => {
+                if (error?.code === 'COMPONENT_AUTHORITY_UNREACHABLE') return false;
+                throw error;
+            });
+    }
+
+    _applyForceLocal(value) {
         return this.registeredApi?.applyForce?.(
             this.ownerToken, this.context.component.id, value) === true;
     }
 
-    applyImpulse(value) {
+    _applyImpulseLocal(value) {
         return this.registeredApi?.applyImpulse?.(
             this.ownerToken, this.context.component.id, value) === true;
     }
 
-    wake() {
+    _wakeLocal() {
         return this.registeredApi?.wakeBody?.(
             this.ownerToken, this.context.component.id) === true;
+    }
+
+    applyForce(value) {
+        return this.usesSharedSimulation()
+            ? this._requestReplicatedCommand('applyForce', { value })
+            : this._applyForceLocal(value);
+    }
+
+    applyImpulse(value) {
+        return this.usesSharedSimulation()
+            ? this._requestReplicatedCommand('applyImpulse', { value })
+            : this._applyImpulseLocal(value);
+    }
+
+    wake() {
+        return this.usesSharedSimulation()
+            ? this._requestReplicatedCommand('wake')
+            : this._wakeLocal();
     }
 
     reconcilePersistenceTransform() {
@@ -991,6 +1160,7 @@ export function createRigidBodyComponentDefinition() {
         defaultProperties: {
             bodyType: 'static',
             enabled: true,
+            syncSimulation: true,
             mass: 1,
             gravityScale: 1,
             friction: 0.5,
@@ -1013,6 +1183,11 @@ export function createRigidBodyComponentDefinition() {
         propertySchema: {
             bodyType: { type: 'enum', label: 'Body type', options: ['static', 'kinematic', 'dynamic'] },
             enabled: { type: 'boolean', label: 'Enabled' },
+            syncSimulation: {
+                type: 'boolean',
+                label: 'Synchronize dynamic motion',
+                description: 'Lets the layer owner simulate this body while visitors interpolate the same motion.'
+            },
             mass: { type: 'number', label: 'Mass', min: 0.0001, max: 1000000 },
             gravityScale: { type: 'number', label: 'Gravity scale', min: -100, max: 100 },
             friction: { type: 'number', label: 'Friction', min: 0, max: 4 },
@@ -1036,6 +1211,63 @@ export function createRigidBodyComponentDefinition() {
             applyForce: impulseAction('Apply Force', 'applyForce'),
             applyImpulse: impulseAction('Apply Impulse', 'applyImpulse'),
             wake: { displayName: 'Wake', execute: (runtime) => runtime.wake() }
+        },
+        replication: {
+            version: 1,
+            fields: { '*': 'authored-configuration' },
+            runtime: {
+                mode: 'authoritative-state',
+                authority: 'layer-owner',
+                stateVersion: RIGID_BODY_REPLICATION_STATE_VERSION,
+                snapshotHz: 10,
+                interpolationDelayMs: 100,
+                budgets: {
+                    maxStateBytes: 4 * 1024,
+                    maxDeltaBytes: 4 * 1024,
+                    maxCommandBytes: 2 * 1024,
+                    maxPacketBytes: 8 * 1024,
+                    maxMessagesPerSecond: 20,
+                    maxBytesPerSecond: 64 * 1024
+                },
+                isActive(runtime) {
+                    return runtime.usesSharedSimulation();
+                },
+                captureState(runtime) {
+                    return runtime.captureReplicatedState();
+                },
+                validateState(state) {
+                    return validateRigidBodyReplicationState(state);
+                },
+                applyState(runtime, state, context) {
+                    return runtime.applyReplicatedState(state, context);
+                },
+                reduceDelta(_current, delta) {
+                    return delta;
+                },
+                interpolateState(from, to, alpha) {
+                    return interpolateRigidBodyReplicationState(from, to, alpha);
+                },
+                validateCommand(runtime, name, args) {
+                    return runtime.usesSharedSimulation()
+                        && runtime.validateReplicatedCommand(name, args);
+                },
+                async executeCommand(runtime, name, args) {
+                    const accepted = await runtime.executeReplicatedCommand(name, args);
+                    return accepted
+                        ? { accepted: true, state: runtime.captureReplicatedState() }
+                        : {
+                            accepted: false,
+                            code: 'PHYSICS_COMMAND_REJECTED',
+                            reason: 'The physics action was invalid for this body',
+                            authoritativeState: runtime.captureReplicatedState()
+                        };
+                }
+            },
+            commands: {
+                applyForce: { mode: 'owner-authored-command', allow: 'permitted' },
+                applyImpulse: { mode: 'owner-authored-command', allow: 'permitted' },
+                wake: { mode: 'owner-authored-command', allow: 'permitted' }
+            }
         },
         createRuntime: (context) => new RigidBodyComponentRuntime(context)
     };

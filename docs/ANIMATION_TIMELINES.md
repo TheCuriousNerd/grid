@@ -50,13 +50,12 @@ bindings are limited to typed transform paths. Component bindings must resolve
 to a compatible leaf in that component's property schema and the target runtime
 must expose a reversible presentation adapter.
 
-The supported local clocks are scaled simulation time, fixed simulation time,
-and real time. A timeline uses the Tier 12 playback adapter only when both
-`clock: "replicated"` and `replicateClock: true` are explicitly authored.
-Revision, epoch, session, and tick ordering fail closed. Every other timeline
-continues to use its selected local clock. The adapter sends sparse playhead /
-transport samples resolved against `core.network`'s aligned clock; it never
-sends evaluated property frames.
+The supported clocks are replicated presentation time, scaled simulation time,
+fixed simulation time, and real time. New timelines default to
+`clock: "replicated"` with `replicateClock: true`; selecting one of the local
+clocks keeps playback local. Revision, epoch, session, and tick ordering fail
+closed. The adapter sends sparse playhead/transport samples resolved against
+`core.network`'s aligned clock; it never sends evaluated property frames.
 
 Each backend process exposes one stable clock ID for its lifetime. Clients keep
 at most 20 valid four-timestamp latency observations, select the lowest-round-
@@ -121,7 +120,7 @@ component property write at that boundary. No record or scrub sample performs a
 persistence or network write by itself.
 
 Saving serializes only component configuration and the two authored asset
-records. Reload creates fresh local playback or, for opted-in shared playback,
+records. Reload creates fresh local playback or, for replicated-clock playback,
 waits for a validated authority baseline. Reverse, loop, seek, preview restore,
 missing-target recovery, and replicated clock ordering remain focused camera,
 animation, binding, and runtime-replication test surfaces.
@@ -146,7 +145,7 @@ npm run test:replication
 npm run build
 ```
 
-The synchronized-playback release gate also requires two isolated profiles,
+Synchronized-playback acceptance also requires two isolated profiles,
 late join and reconnect without a later mutation, repeated `core.network` and
 `core.components` reloads, authority-only cue/completion behavior, and profiler
 budget inspection.

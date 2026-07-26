@@ -4,6 +4,7 @@ import {
     compileShaderAssetPlan,
     normalizeShaderAsset
 } from '../../scene/ShaderAssetManager.js';
+import { updateSharedPresentationTime } from '../SharedPresentationTime.js';
 
 const SHADER_REPLICATION = Object.freeze({
     runtime: 'local-only',
@@ -267,6 +268,7 @@ export class ShaderAssetComponentRuntime {
         this.destroyed = false;
         this.elapsed = 0;
         this.delta = 0;
+        this.presentationTime = { time: 0, delta: 0, synchronized: false, clockId: '' };
         this.hash = '';
         this.lastError = '';
         this.schedule = [{
@@ -505,9 +507,15 @@ export class ShaderAssetComponentRuntime {
     }
 
     updateFrame(deltaTime = 0) {
-        this.delta = finite(deltaTime, 0, 0, 0.25);
-        this.elapsed += this.delta;
         const properties = this.context.getComponent()?.properties || {};
+        updateSharedPresentationTime(
+            this.context,
+            this.presentationTime,
+            deltaTime,
+            properties.syncTime !== false
+        );
+        this.delta = this.presentationTime.delta;
+        this.elapsed = this.presentationTime.time;
         for (const uniforms of this.uniformSets) {
             if (uniforms.gridShaderTime) uniforms.gridShaderTime.value = this.elapsed;
             if (uniforms.gridShaderDeltaTime) uniforms.gridShaderDeltaTime.value = this.delta;
@@ -566,6 +574,7 @@ export function createShaderAssetComponentDefinition() {
         replication: SHADER_REPLICATION,
         defaultProperties: {
             enabled: true,
+            syncTime: true,
             priority: 0,
             expectedHash: '',
             materialSlots: [],
@@ -586,6 +595,11 @@ export function createShaderAssetComponentDefinition() {
         },
         propertySchema: {
             enabled: { type: 'boolean' },
+            syncTime: {
+                type: 'boolean',
+                label: 'Synchronize shader time',
+                description: 'Resolve procedural time from the shared network clock.'
+            },
             priority: { type: 'number', min: -1000, max: 1000 },
             expectedHash: { type: 'text', label: 'Expected SHA-256 (optional)' },
             materialSlots: { type: 'any', label: 'Material-slot selectors (JSON)' },

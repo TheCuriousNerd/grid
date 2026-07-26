@@ -58,6 +58,9 @@ export function normalizeObjectMutationAccess(raw) {
 export const ActionRequirements = {
     // Entity actions
     'entity:view': PermissionLevel.VIEWER,
+    // Runtime-only media transport (play, pause, seek) is safe for anyone who
+    // can view the layer. It does not grant authored entity mutation.
+    'entity:media-control': PermissionLevel.VIEWER,
     'entity:spawn': PermissionLevel.EDITOR,
     'entity:modify': PermissionLevel.EDITOR,
     'entity:modify:own': PermissionLevel.VIEWER,

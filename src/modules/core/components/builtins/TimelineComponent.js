@@ -52,8 +52,8 @@ const DEFAULTS = Object.freeze({
     autoplay: false,
     loopMode: 'once',
     speed: 1,
-    clock: 'scaled',
-    replicateClock: false
+    clock: 'replicated',
+    replicateClock: true
 });
 
 function clone(value, fallback = null) {

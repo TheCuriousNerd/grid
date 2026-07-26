@@ -703,6 +703,9 @@ export class PostProcessManager {
         this.lastError = '';
         this.elapsedTime = 0;
         this.frame = 0;
+        this.getSharedTimeSeconds = typeof options.getSharedTimeSeconds === 'function'
+            ? options.getSharedTimeSeconds
+            : null;
         this.width = Math.max(1, Math.round(Number(options.width) || 1));
         this.height = Math.max(1, Math.round(Number(options.height) || 1));
         this.pixelRatio = Math.max(0.1, Number(options.pixelRatio) || 1);
@@ -933,8 +936,15 @@ export class PostProcessManager {
         const delta = Number.isFinite(Number(deltaTime))
             ? Math.max(0, Number(deltaTime))
             : 0;
-        this.elapsedTime += delta;
-        this.frame++;
+        const sharedSeconds = Number(this.getSharedTimeSeconds?.());
+        if (Number.isFinite(sharedSeconds)) {
+            const day = 24 * 60 * 60;
+            this.elapsedTime = ((sharedSeconds % day) + day) % day;
+            this.frame = Math.floor(this.elapsedTime * 60);
+        } else {
+            this.elapsedTime += delta;
+            this.frame++;
+        }
         this.inputManager?.render?.();
         this._updateUniforms(delta);
 

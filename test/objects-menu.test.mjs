@@ -5025,12 +5025,15 @@ test('locked media still routes plain body clicks to its local controls', async 
     assert.equal(interactions.dragState, null);
 });
 
-test('shared video volume controls require object-modify permission', async (t) => {
+test('shared video transport and volume controls require object-modify permission', async (t) => {
     const actions = [];
     const media = {
         id: 'foreign-video',
         type: 'core:file',
         data: { owner: 'foreign' },
+        mediaPlaybackRuntime: () => ({
+            usesSharedPlayback: () => true
+        }),
         mediaControls: {
             handleMouseDown(object) {
                 actions.push(object.userData.mediaAction);
@@ -5066,7 +5069,48 @@ test('shared video volume controls require object-modify permission', async (t) 
         screenY: 34,
         alt: false
     });
-    assert.deepEqual(actions, ['toggle'], 'playback remains local and permission-free');
+    assert.deepEqual(actions, [],
+        'a denied viewer cannot mutate the synchronized transport');
+
+    media.mediaPlaybackRuntime = () => ({
+        usesSharedPlayback: () => false
+    });
+    await interactions._onEntityMouseDown({
+        entityId: media.id,
+        object: { userData: { mediaAction: 'toggle' } },
+        point: new THREE.Vector3(),
+        screenX: 12,
+        screenY: 34,
+        alt: false
+    });
+    assert.deepEqual(actions, ['toggle'],
+        'Plaza/local-only play remains a device-local action for a viewer');
+
+    await interactions._onEntityMouseDown({
+        entityId: media.id,
+        object: { userData: { mediaAction: 'volume-up' } },
+        point: new THREE.Vector3(),
+        screenX: 12,
+        screenY: 34,
+        alt: false
+    });
+    assert.deepEqual(actions, ['toggle'],
+        'authored volume still requires permission in local-only playback');
+
+    media.mediaPlaybackRuntime = () => ({
+        usesSharedPlayback: () => true
+    });
+    media.data.owner = 'local';
+    await interactions._onEntityMouseDown({
+        entityId: media.id,
+        object: { userData: { mediaAction: 'toggle' } },
+        point: new THREE.Vector3(),
+        screenX: 12,
+        screenY: 34,
+        alt: false
+    });
+    assert.deepEqual(actions, ['toggle', 'toggle'],
+        'a permitted collaborator can send an authority-validated transport command');
 });
 
 test('GIF properties expose a persisted loop toggle', (t) => {
@@ -5213,6 +5257,94 @@ test('Video properties expose autoplay state and duplication preserves the setti
 
     const folderMeta = interactions._folderMetaFromEntity(video);
     assert.equal(folderMeta.autoplay, true);
+});
+
+test('media playback speed applies immediately and persists through folder metadata', (t) => {
+    const harness = createHarness(t);
+    const previousOption = globalThis.Option;
+    globalThis.Option = function Option(text, value) {
+        const option = harness.document.createElement('option');
+        option.textContent = text;
+        option.value = value;
+        return option;
+    };
+    t.after(() => {
+        if (previousOption === undefined) delete globalThis.Option;
+        else globalThis.Option = previousOption;
+    });
+
+    const commits = [];
+    const applied = [];
+    const media = Object.assign(Object.create(FileEntity.prototype), {
+        id: 'playback-rate-audio',
+        type: 'core:file',
+        data: {
+            name: 'song.mp3',
+            mimeType: 'audio/mpeg',
+            playbackRate: 1
+        },
+        position: new THREE.Vector3(),
+        rotation: new THREE.Euler(),
+        scale: new THREE.Vector3(1, 1, 1),
+        mesh: new THREE.Group()
+    });
+    harness.modulesById.set('core.files', {
+        api: {
+            applyPlaybackRate(entityId) {
+                applied.push(entityId);
+                return true;
+            }
+        }
+    });
+    harness.modulesById.set('core.spaces', {
+        api: {
+            commitEntityTransform(entityId) {
+                commits.push(entityId);
+            }
+        }
+    });
+
+    const interactions = new WorldInteractions(harness.grid, harness.windowManager);
+    const pane = interactions._buildPropertiesPane(media);
+    const row = pane.children.find((entry) =>
+        entry.children[0]?.textContent === 'Playback speed');
+    assert.ok(row);
+    const slider = row.children[1];
+    const readout = row.children[2];
+    assert.equal(slider.value, '100');
+    assert.equal(readout.value, '100');
+
+    slider.value = '150';
+    slider.dispatch('input');
+    slider.dispatch('change');
+    assert.equal(media.data.playbackRate, 1.5);
+    assert.equal(readout.value, '150');
+    assert.deepEqual(applied, [media.id]);
+    assert.deepEqual(commits, [media.id]);
+
+    const childMeta = {
+        cid: 'child-audio',
+        name: 'song.mp3',
+        mimeType: 'audio/mpeg',
+        playbackRate: 1.5
+    };
+    const parent = {
+        id: 'folder',
+        children: [childMeta],
+        _commitRoot() { commits.push(this.id); }
+    };
+    media.data.parentDir = parent.id;
+    media.data.childId = childMeta.cid;
+    harness.modulesById.get('core.entities').api.get = (id) =>
+        id === parent.id ? parent : null;
+
+    readout.value = '100';
+    readout.dispatch('input');
+    readout.dispatch('change');
+    assert.equal(media.data.playbackRate, 1);
+    assert.equal(Object.hasOwn(childMeta, 'playbackRate'), false);
+    assert.deepEqual(applied, [media.id, media.id, media.id]);
+    assert.deepEqual(commits, [media.id, parent.id]);
 });
 
 test('batch duplication remaps copied attachments to the copied parent', async (t) => {

@@ -38,6 +38,12 @@ import {
     scrubAttachParams,
     surfacePartitionAttribute
 } from './browser-panel-policy.js';
+import {
+    createSharedBrowserCaptureGrantStore,
+    createSharedBrowserInputGate,
+    isSharedBrowserActorId,
+    isSharedBrowserOpaqueId
+} from './browser-sharing-policy.js';
 import { sanitizeBrowserUrl, sanitizeGuestUrl } from './browser-urls.js';
 
 // No `persist:` prefix: panel cookies are per-session by default. A panel is
@@ -50,9 +56,14 @@ const PANEL_PARTITION = 'grid-panel-browser';
 // navigation signal a module can observe into a read oracle — so persistence
 // is a deliberate act, never the default. Still never the pop-out's jar.
 const PERSISTENT_PANEL_PARTITION = 'persist:grid-panel-browser';
+const SHARED_PANEL_PARTITION_PREFIX = 'grid-shared-browser-';
 
 const partitionFor = (record) => (
-    record?.persist ? PERSISTENT_PANEL_PARTITION : PANEL_PARTITION
+    record?.shared && record.partition
+        ? record.partition
+        : record?.persist
+            ? PERSISTENT_PANEL_PARTITION
+            : PANEL_PARTITION
 );
 
 // ERR_PROXY_CONNECTION_FAILED and ERR_MANDATORY_PROXY_CONFIGURATION_FAILED. The
@@ -75,6 +86,97 @@ const clampZoomLevel = (level) => Math.min(MAX_ZOOM_LEVEL, Math.max(MIN_ZOOM_LEV
 
 let registry = null;
 let deps = null;
+// A shared panel gets a fresh, non-persistent cookie jar. Tabs in that one
+// panel share the jar, as browser tabs should, but no private panel, pop-out,
+// other shared panel, or future app run can observe it.
+const sharedPartitionsByOwner = new WeakMap(); // BrowserWindow -> Map<descriptor, record>
+
+// One-shot grants bind a getDisplayMedia call to the exact Grid frame that
+// requested capture and the exact shared guest it named. They exist only long
+// enough for the following browser API call and are consumed once.
+const displayCaptureGrants = createSharedBrowserCaptureGrantStore();
+const displayCaptureSessions = new WeakSet();
+
+function frameKey(frame) {
+    const top = frame?.top || frame;
+    const processId = Number(top?.processId);
+    const routingId = Number(top?.routingId);
+    if (!Number.isInteger(processId) || !Number.isInteger(routingId)) return null;
+    return `${processId}:${routingId}`;
+}
+
+function installSharedDisplayCaptureHandler(ses) {
+    if (!ses || displayCaptureSessions.has(ses)) return;
+    displayCaptureSessions.add(ses);
+    ses.setDisplayMediaRequestHandler?.((request, callback) => {
+        const key = frameKey(request?.frame);
+        const grant = key ? displayCaptureGrants.take(key) : null;
+        const record = grant ? registry?.get(grant.surfaceId) : null;
+        const guest = record?.guest;
+        if (!record?.shared
+            || record.ownerKey !== grant?.owner
+            || !guest
+            || guest.isDestroyed?.()
+            || !guest.mainFrame) {
+            callback({});
+            return;
+        }
+        // Electron 43 accepts a WebFrameMain here, so Chromium captures the
+        // guest directly instead of copying renderer bitmaps through JS.
+        callback({
+            video: guest.mainFrame,
+            // A WebFrameMain here captures this guest's audio only. Electron's
+            // string "loopback" alternative captures SYSTEM audio (and only on
+            // Windows), so it would be both a privacy bug and broken on macOS.
+            audio: guest.mainFrame,
+            // Capturing a frame mutes its local playback by default. The owner
+            // remains a participant in the shared browser, so keep it audible.
+            enableLocalEcho: true
+        });
+    });
+}
+
+function sharedPartitionKey(record) {
+    return `${record.generation}:${record.shareId}:${record.shareGeneration}`;
+}
+
+function getOrCreateSharedPartition(record) {
+    let partitions = sharedPartitionsByOwner.get(record.ownerKey);
+    if (!partitions) {
+        partitions = new Map();
+        sharedPartitionsByOwner.set(record.ownerKey, partitions);
+    }
+    const key = sharedPartitionKey(record);
+    let entry = partitions.get(key);
+    if (entry) return entry;
+    const partition = `${SHARED_PANEL_PARTITION_PREFIX}${deps.createToken()}`;
+    const ses = deps.hardenBrowsedSession(partition, {
+        allowFullscreen: true,
+        blockLoopback: true,
+        blackholeResolvedLoopback: true,
+        // Remote clicks may request a download, but only the page's host can
+        // decide where local bytes go. Shared sessions deny it outright.
+        denyDownloads: true,
+        restrictSchemes: true
+    });
+    entry = { partition, ses };
+    partitions.set(key, entry);
+    return entry;
+}
+
+function releaseSharedPartition(record) {
+    if (!record?.shared || !record.partition) return;
+    if (registry?.countForPartition(record.partition) > 0) return;
+    const partitions = sharedPartitionsByOwner.get(record.ownerKey);
+    const key = sharedPartitionKey(record);
+    const entry = partitions?.get(key);
+    if (!entry || entry.partition !== record.partition) return;
+    partitions.delete(key);
+    if (partitions.size === 0) sharedPartitionsByOwner.delete(record.ownerKey);
+    // Non-persistent partitions die with the app, but clearing immediately
+    // makes "stop sharing" a real credential boundary within the same run too.
+    void Promise.resolve(entry.ses?.clearStorageData?.()).catch(() => {});
+}
 // Grid windows whose `fullscreenable` flag this module has cleared, and the
 // surfaces currently in HTML fullscreen on each. See containWindowFullscreen.
 const containedWindows = new Set(); // owner BrowserWindow
@@ -328,6 +430,11 @@ function openGuestLink(record, rawUrl) {
         pushState(record);
         return false;
     };
+    // A shared guest is a deliberately temporary, isolated session. Letting a
+    // remotely controlled page escape through target=_blank into the owner's
+    // persistent desktop-browser partition would cross both the credential
+    // and control boundary.
+    if (record.shared) return refuse();
     const target = sanitizeGuestUrl(rawUrl);
     if (!target) return refuse();
     if (typeof deps.openExternalBrowser !== 'function') return refuse();
@@ -622,8 +729,9 @@ function wireGuest(record, guest) {
                 // Grid's own history, not the guest's — see stepGuestHistory.
                 canGoBack: record.historyIndex > 0,
                 canGoForward: record.historyIndex < record.history.length - 1,
-                canPopOut: true,
-                allowDownloads: true
+                canPopOut: record.shared !== true,
+                allowDownloads: record.shared !== true,
+                allowExternalOpen: record.shared !== true
             },
             actions: {
                 back: withState(() => stepGuestHistory(record, -1)),
@@ -645,7 +753,9 @@ function wireGuest(record, guest) {
                 // Lands on the existing download policy, which only sets the save
                 // dialog's default location — nothing is written without the user
                 // choosing a destination.
-                'save-image': (item) => { if (alive()) guest.downloadURL(item.url); },
+                'save-image': (item) => {
+                    if (alive() && !record.shared) guest.downloadURL(item.url);
+                },
                 'pop-out': () => {
                     if (!alive()) return;
                     try { popOutGuest(record); } catch { /* window cap or dead owner */ }
@@ -700,7 +810,12 @@ export function setupBrowserPanels({
     onDownload,
     createToken
 }) {
-    deps = { gridWindowForContents, openExternalBrowser };
+    deps = {
+        gridWindowForContents,
+        openExternalBrowser,
+        hardenBrowsedSession,
+        createToken
+    };
     registry = createSurfaceRegistry({ createToken });
 
     for (const partition of [PANEL_PARTITION, PERSISTENT_PANEL_PARTITION]) {
@@ -732,6 +847,8 @@ export function setupBrowserPanels({
             // release paths, so without this its window kept `fullscreenable`
             // cleared for the rest of the session.
             leaveGuestFullscreen(record, { push: false });
+            record.sharedInputGate?.clear?.();
+            releaseSharedPartition(record);
         }
     }, 5000);
     sweep.unref?.();
@@ -788,6 +905,90 @@ function openExternalBrowserRef(url, owner) {
     return deps.openExternalBrowser(url, owner);
 }
 
+function cdpModifiers(modifiers = {}) {
+    return (modifiers.alt ? 1 : 0)
+        | (modifiers.control ? 2 : 0)
+        | (modifiers.meta ? 4 : 0)
+        | (modifiers.shift ? 8 : 0);
+}
+
+async function ensureGuestDebugger(guest) {
+    if (!guest?.debugger) throw new Error('Browser guest input is unavailable');
+    if (!guest.debugger.isAttached?.()) {
+        try {
+            guest.debugger.attach('1.3');
+        } catch (error) {
+            // The fullscreen watcher may have attached between the check and
+            // this call. Only continue when somebody did attach successfully.
+            if (!guest.debugger.isAttached?.()) throw error;
+        }
+    }
+    return guest.debugger;
+}
+
+async function dispatchSharedGuestInput(record, input) {
+    const guest = record?.guest;
+    if (!guest || guest.isDestroyed?.()) return false;
+    const debuggerApi = await ensureGuestDebugger(guest);
+    const metrics = await debuggerApi.sendCommand('Page.getLayoutMetrics');
+    const viewport = metrics?.cssLayoutViewport || metrics?.layoutViewport;
+    const width = Number(viewport?.clientWidth);
+    const height = Number(viewport?.clientHeight);
+    if (!(width > 0) || !(height > 0)) return false;
+    const modifiers = cdpModifiers(input.modifiers);
+
+    if (input.type.startsWith('pointer') || input.type === 'wheel') {
+        const x = input.x * width;
+        const y = input.y * height;
+        const buttonNames = ['left', 'middle', 'right', 'back', 'forward'];
+        if (input.type === 'wheel') {
+            await debuggerApi.sendCommand('Input.dispatchMouseEvent', {
+                type: 'mouseWheel',
+                x,
+                y,
+                deltaX: input.deltaX,
+                deltaY: input.deltaY,
+                modifiers
+            });
+            return true;
+        }
+        const type = input.type === 'pointerMove'
+            ? 'mouseMoved'
+            : input.type === 'pointerDown'
+                ? 'mousePressed'
+                : 'mouseReleased';
+        await debuggerApi.sendCommand('Input.dispatchMouseEvent', {
+            type,
+            x,
+            y,
+            button: type === 'mouseMoved' && input.buttons === 0
+                ? 'none'
+                : buttonNames[input.button] || 'none',
+            buttons: input.buttons,
+            clickCount: input.type === 'pointerMove' ? 0 : 1,
+            modifiers
+        });
+        return true;
+    }
+
+    try { guest.focus(); } catch { /* an off-screen placed guest can still receive CDP input */ }
+    const keyDown = input.type === 'keyDown';
+    const printable = keyDown
+        && input.key.length === 1
+        && !input.modifiers.alt
+        && !input.modifiers.control
+        && !input.modifiers.meta;
+    await debuggerApi.sendCommand('Input.dispatchKeyEvent', {
+        type: keyDown ? 'keyDown' : 'keyUp',
+        key: input.key,
+        code: input.code,
+        modifiers,
+        autoRepeat: input.repeat === true,
+        ...(printable ? { text: input.key, unmodifiedText: input.key } : {})
+    });
+    return true;
+}
+
 export function registerBrowserPanelIpc({ authorizedGridWindow, gridWindowGeneration }) {
     const resolve = (event, surfaceId) => {
         const owner = authorizedGridWindow(event);
@@ -816,7 +1017,25 @@ export function registerBrowserPanelIpc({ authorizedGridWindow, gridWindowGenera
         }
         const record = registry.mint(owner, gridWindowGeneration(owner), url);
         if (!record) throw new Error('Too many browser panels are open');
-        record.persist = payload.persist === true;
+        const shared = payload.shared === true;
+        if (shared) {
+            if (!isSharedBrowserOpaqueId(payload.shareId)
+                || !isSharedBrowserOpaqueId(payload.shareGeneration)) {
+                registry.release(record.surfaceId);
+                throw new Error('Shared browser identity is invalid');
+            }
+            record.shared = true;
+            record.persist = false;
+            record.shareId = payload.shareId;
+            record.shareGeneration = payload.shareGeneration;
+            const sharedPartition = getOrCreateSharedPartition(record);
+            record.partition = sharedPartition.partition;
+            record.sharedSession = sharedPartition.ses;
+            record.sharedInputGate = createSharedBrowserInputGate();
+        } else {
+            record.shared = false;
+            record.persist = payload.persist === true;
+        }
         // Done at mint, before any guest exists, so the flag is already stable
         // by the time a page can ask for fullscreen.
         containWindowFullscreen(owner);
@@ -824,8 +1043,60 @@ export function registerBrowserPanelIpc({ authorizedGridWindow, gridWindowGenera
             surfaceId: record.surfaceId,
             partition: surfacePartitionAttribute(record.token),
             persist: record.persist,
+            shared: record.shared,
             url
         };
+    });
+
+    ipcMain.handle('grid:browser-surface-capture-prepare', (event, payload = {}) => {
+        const record = resolve(event, payload.surfaceId);
+        if (!record.shared
+            || payload.shareId !== record.shareId
+            || payload.shareGeneration !== record.shareGeneration) {
+            throw new Error('Only the matching shared browser may be captured');
+        }
+        if (!record.guest || record.guest.isDestroyed?.()) {
+            return { prepared: false, attached: false };
+        }
+        const key = frameKey(event.senderFrame);
+        if (!key) throw new Error('Shared browser capture frame is unavailable');
+        installSharedDisplayCaptureHandler(event.sender?.session);
+        displayCaptureGrants.set(key, {
+            surfaceId: record.surfaceId,
+            owner: record.ownerKey
+        });
+        return { prepared: true, attached: true };
+    });
+
+    ipcMain.handle('grid:browser-surface-shared-input', async (event, payload = {}) => {
+        const record = resolve(event, payload.surfaceId);
+        if (!record.shared
+            || payload.shareId !== record.shareId
+            || payload.shareGeneration !== record.shareGeneration) {
+            return { accepted: false, reason: 'wrong-session' };
+        }
+        const envelope = payload.envelope;
+        const actor = envelope?.actor;
+        if (!isSharedBrowserActorId(actor)) {
+            return { accepted: false, reason: 'invalid-actor' };
+        }
+        if (!isSharedBrowserOpaqueId(envelope?.inputGeneration)) {
+            return { accepted: false, reason: 'invalid-input-generation' };
+        }
+        const parsed = record.sharedInputGate.accept(envelope, {
+            shareId: record.shareId,
+            generation: record.shareGeneration,
+            actor,
+            inputGeneration: envelope.inputGeneration
+        });
+        if (!parsed.valid) return { accepted: false, reason: parsed.reason };
+        try {
+            const dispatched = await dispatchSharedGuestInput(record, parsed.input);
+            return { accepted: dispatched === true };
+        } catch (error) {
+            console.warn('[Browser] Could not dispatch shared input:', error?.message || error);
+            return { accepted: false, reason: 'dispatch-failed' };
+        }
     });
 
     ipcMain.handle('grid:browser-surface-command', (event, payload = {}) => {
@@ -842,6 +1113,9 @@ export function registerBrowserPanelIpc({ authorizedGridWindow, gridWindowGenera
         // to the panel's weaker posture. The user may have to sign in again,
         // and that is the correct trade.
         if (payload.action === 'pop-out') {
+            if (record.shared) {
+                throw new Error('Stop sharing before opening this page in another browser');
+            }
             try {
                 return popOutGuest(record, { url: payload.url || null });
             } catch (error) {
@@ -930,6 +1204,8 @@ export function registerBrowserPanelIpc({ authorizedGridWindow, gridWindowGenera
         if (guest && !guest.isDestroyed()) {
             try { guest.close(); } catch { /* already gone */ }
         }
+        record.sharedInputGate?.clear?.();
+        releaseSharedPartition(record);
         releaseWindowFullscreenContainment(record.ownerKey);
         return { destroyed: true };
     });
@@ -948,6 +1224,8 @@ export function releaseBrowserPanelsForWindow(win) {
         leaveGuestFullscreen(record, { push: false });
         clearTimeout(record.realFullscreenTimer);
         if (record.guest && !record.guest.isDestroyed()) record.guest.close();
+        record.sharedInputGate?.clear?.();
+        releaseSharedPartition(record);
     }
     // The window is going away; drop its bookkeeping rather than leaving it as
     // a Map/Set key. No flag to restore — the window is closing — but the
@@ -963,6 +1241,8 @@ export function releaseBrowserPanelGeneration(win, generation) {
         leaveGuestFullscreen(record, { push: false });
         clearTimeout(record.realFullscreenTimer);
         if (record.guest && !record.guest.isDestroyed()) record.guest.close();
+        record.sharedInputGate?.clear?.();
+        releaseSharedPartition(record);
     }
     // A reloading renderer keeps its window, so the flag must come back if it
     // has no panels left — otherwise reloading Grid once would cost the window

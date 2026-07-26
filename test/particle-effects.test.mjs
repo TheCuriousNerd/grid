@@ -932,6 +932,235 @@ test('pause and zero playback rebase movement without losing fractional distance
     effect.runtime.destroy();
 });
 
+test('shared particle playback restores deterministic late-join phase and routes actions to authority', async () => {
+    const clock = { value: 10_000 };
+    const makeShared = (authority) => {
+        const root = new THREE.Group();
+        const object = { id: authority ? 'authority-effect' : 'follower-effect', mesh: root };
+        const component = makeComponent({
+            autoplay: true,
+            syncPlayback: true,
+            simulationMode: 'fixed',
+            seed: 991,
+            rate: 24,
+            lifetime: 2,
+            lifetimeVariance: 0,
+            gravity: { x: 0, y: 0, z: 0 }
+        }, 'shared-particles');
+        const sent = [];
+        const published = [];
+        const harness = makeContext(component, object);
+        harness.context.grid.modules.get = (id) => {
+            if (id === 'core.network') {
+                return {
+                    api: {
+                        getNetworkTime: () => clock.value,
+                        getClockDiagnostics: () => ({
+                            synchronized: true,
+                            clockId: 'particle-test-clock'
+                        })
+                    }
+                };
+            }
+            if (id === 'core.spaces') return { api: { getContext: () => ({ type: 'personal' }) } };
+            return null;
+        };
+        harness.context.replication = {
+            isEnabled: () => true,
+            isShared: () => true,
+            isAuthority: () => authority,
+            publishBaseline: async (state) => {
+                published.push(structuredClone(state));
+                return { sent: true };
+            },
+            sendCommand: async (name, args) => {
+                sent.push({ name, args: structuredClone(args) });
+                return { sent: true, accepted: true };
+            }
+        };
+        const runtime = new ParticleEffectsComponentRuntime(harness.context);
+        runtime.start();
+        return { runtime, sent, published };
+    };
+
+    const authority = makeShared(true);
+    await authority.runtime.onReplicationRegistered();
+    authority.runtime.updateFrame(1);
+    clock.value += 500;
+    const state = authority.runtime.captureReplicatedState();
+
+    const follower = makeShared(false);
+    await follower.runtime.onReplicationRegistered();
+    assert.equal(follower.runtime.particles.length, 0);
+    assert.equal(follower.runtime.applyReplicatedState(state), true);
+    const authorityParticles = particleSnapshot(authority.runtime);
+    const followerParticles = particleSnapshot(follower.runtime);
+    assert.equal(followerParticles.length, authorityParticles.length);
+    for (let index = 0; index < authorityParticles.length; index++) {
+        assert.equal(followerParticles[index].seed, authorityParticles[index].seed);
+        assert.deepEqual(followerParticles[index].velocity, authorityParticles[index].velocity);
+        assert.ok(Math.abs(followerParticles[index].age - authorityParticles[index].age) < 0.001);
+        assert.ok(Math.hypot(
+            followerParticles[index].position.x - authorityParticles[index].position.x,
+            followerParticles[index].position.y - authorityParticles[index].position.y,
+            followerParticles[index].position.z - authorityParticles[index].position.z
+        ) < 0.001, 'late join catches up within one millisecond of effect phase');
+    }
+
+    assert.equal(authority.runtime.executeReplicatedCommand('burst', { count: 7 }), true);
+    const burstState = authority.runtime.captureReplicatedState();
+    assert.equal(follower.runtime.applyReplicatedState(burstState), true);
+    assert.equal(follower.runtime._randomState, burstState.checkpoint.randomState,
+        'rendering a replicated burst adopts the authority post-burst RNG checkpoint');
+    authority.runtime._emit(1, authority.runtime._config);
+    follower.runtime._emit(1, follower.runtime._config);
+    assert.equal(
+        follower.runtime.particles.at(-1).seed,
+        authority.runtime.particles.at(-1).seed,
+        'the next emission cannot reuse the burst random sequence'
+    );
+
+    authority.runtime.sharedElapsed = 20;
+    authority.runtime.sharedSimulatedElapsed = 20;
+    const oldState = authority.runtime.captureReplicatedState();
+    const oldFollower = makeShared(false);
+    await oldFollower.runtime.onReplicationRegistered();
+    assert.equal(oldFollower.runtime.applyReplicatedState(oldState), true);
+    assert.ok(Math.abs(oldFollower.runtime.sharedElapsed - 20) < 0.05);
+    assert.equal(oldFollower.runtime.particles.length, 0,
+        'an old late join restores the compact future-emission checkpoint');
+    oldFollower.runtime._emit(1, oldFollower.runtime._config);
+    const sentinelParticle = oldFollower.runtime.particles.at(-1);
+    assert.equal(oldFollower.runtime.applyReplicatedState(oldState), true);
+    assert.equal(oldFollower.runtime.particles.includes(sentinelParticle), true,
+        'a repeated maintenance snapshot does not reset an already aligned follower');
+
+    const beforeStall = authority.runtime.sharedElapsed;
+    authority.runtime.sharedClockTracker.initialized = true;
+    authority.runtime.sharedClockTracker.monotonicNow = performance.now() - 5_000;
+    authority.runtime.updateFrame(0);
+    assert.ok(authority.runtime.sharedElapsed - beforeStall > 4.5,
+        'logical shared time advances across a five-second render stall');
+    assert.ok(authority.runtime.sharedSimulatedElapsed - 20 <= 0.5 + 1e-9,
+        'the expensive local simulator remains bounded while logical time advances');
+
+    const remainderFollower = makeShared(false);
+    remainderFollower.runtime._clearSharedParticles();
+    remainderFollower.runtime.emitting = false;
+    remainderFollower.runtime.sharedSimulatedElapsed = 0;
+    assert.equal(remainderFollower.runtime._simulateSharedCatchup(0.005), 0);
+    assert.equal(remainderFollower.runtime.sharedSimulatedElapsed, 0,
+        'a fixed-step remainder is banked rather than simulated fractionally');
+    assert.equal(remainderFollower.runtime._simulateSharedCatchup(
+        FIXED_SIMULATION_STEP - 0.005
+    ), 1);
+    assert.ok(Math.abs(
+        remainderFollower.runtime.sharedSimulatedElapsed - FIXED_SIMULATION_STEP
+    ) < 1e-12, 'banked catch-up converges on the exact 60 Hz step');
+
+    assert.equal(await follower.runtime.burst({ count: 7 }), true);
+    assert.deepEqual(follower.sent, [{ name: 'burst', args: { count: 7 } }]);
+
+    authority.runtime.destroy();
+    follower.runtime.destroy();
+    oldFollower.runtime.destroy();
+    remainderFollower.runtime.destroy();
+});
+
+test('old particle burst checkpoint preserves phase-age RNG advancement', async (t) => {
+    const clock = { value: 20_000 };
+    const makeShared = (authority, id) => {
+        const root = new THREE.Group();
+        const object = { id: `${id}-host`, mesh: root };
+        const component = makeComponent({
+            autoplay: true,
+            syncPlayback: true,
+            simulationMode: 'fixed',
+            seed: 1701,
+            rate: 24,
+            maxParticles: 256,
+            burstCount: 5,
+            lifetime: 2,
+            lifetimeVariance: 0.25,
+            speedVariance: 0.5,
+            gravity: { x: 0, y: 0, z: 0 }
+        }, `${id}-particles`);
+        const harness = makeContext(component, object);
+        harness.context.grid.modules.get = (moduleId) => {
+            if (moduleId === 'core.network') {
+                return {
+                    api: {
+                        getNetworkTime: () => clock.value,
+                        getClockDiagnostics: () => ({
+                            synchronized: true,
+                            clockId: 'particle-phase-age-clock'
+                        })
+                    }
+                };
+            }
+            if (moduleId === 'core.spaces') {
+                return { api: { getContext: () => ({ type: 'personal' }) } };
+            }
+            return null;
+        };
+        harness.context.replication = {
+            isEnabled: () => true,
+            isShared: () => true,
+            isAuthority: () => authority,
+            publishBaseline: async () => ({ sent: true }),
+            sendCommand: async () => ({ sent: true, accepted: true })
+        };
+        const runtime = new ParticleEffectsComponentRuntime(harness.context);
+        runtime.start();
+        return runtime;
+    };
+    const advanceSimulation = (runtime, seconds) => {
+        let remaining = seconds;
+        while (remaining > 1e-12) {
+            const delta = Math.min(4, remaining);
+            runtime._simulateSharedCatchup(delta);
+            remaining -= delta;
+        }
+        runtime.sharedElapsed += seconds;
+    };
+
+    const authority = makeShared(true, 'phase-authority');
+    const expected = makeShared(true, 'phase-expected');
+    const follower = makeShared(false, 'phase-follower');
+    t.after(() => {
+        authority.destroy();
+        expected.destroy();
+        follower.destroy();
+    });
+    await authority.onReplicationRegistered();
+    await expected.onReplicationRegistered();
+    await follower.onReplicationRegistered();
+
+    advanceSimulation(authority, 5);
+    advanceSimulation(expected, 5);
+    assert.equal(authority.executeReplicatedCommand('burst', { count: 5 }), true);
+    assert.equal(expected.executeReplicatedCommand('burst', { count: 5 }), true);
+    const state = authority.captureReplicatedState();
+    assert.ok(state.checkpoint.simulationAt > 4);
+
+    clock.value += 100;
+    advanceSimulation(expected, 0.1);
+    assert.equal(follower.applyReplicatedState(state), true);
+    assert.equal(
+        follower._randomState,
+        expected._randomState,
+        'checkpoint restore retains continuous-emission RNG consumed during phase age'
+    );
+
+    assert.equal(expected.executeReplicatedCommand('burst', { count: 3 }), true);
+    assert.equal(follower.executeReplicatedCommand('burst', { count: 3 }), true);
+    assert.deepEqual(
+        particleSnapshot(follower).slice(-3),
+        particleSnapshot(expected).slice(-3),
+        'the next burst uses the same seeds and particle parameters'
+    );
+});
+
 test('schema accepts its own defaults and every emitter shape', () => {
     const registry = registryWithParticles();
     const definition = createParticleEffectsComponentDefinition();

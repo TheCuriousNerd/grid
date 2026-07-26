@@ -24,6 +24,13 @@
 
 import { buildBrowserGuestContent as buildGuestContent } from './panel.js';
 import {
+    SharedBrowserManager,
+    createSharedBrowserDescriptor
+} from './SharedBrowserManager.js';
+import {
+    parseSharedBrowserParams
+} from '../../../../electron/browser-sharing-policy.js';
+import {
     MAX_PANEL_TABS,
     PANEL_HISTORY_KEY,
     PANEL_HOME_KEY,
@@ -89,6 +96,7 @@ export {
 };
 
 export const CORE_BROWSER_WINDOW_KIND = 'core.browser:browser';
+export const SHARED_BROWSER_WINDOW_KIND = 'core.browser:shared';
 // The kind the external module registered. Placed panels store their kind — for
 // a private placement in owner-local storage, otherwise on the replicated
 // anchor — so dropping this would turn every already-placed browser panel into
@@ -113,6 +121,12 @@ export function hasDesktopBrowserBridge(target = globalThis) {
 // stays exactly as it was.
 export function hasPanelBrowserBridge(target = globalThis) {
     return typeof target?.gridDesktop?.browserPanel?.mount === 'function';
+}
+
+export function hasSharedBrowserBridge(target = globalThis) {
+    return hasPanelBrowserBridge(target)
+        && typeof target?.gridDesktop?.browserPanel?.prepareCapture === 'function'
+        && typeof target?.gridDesktop?.browserPanel?.dispatchSharedInput === 'function';
 }
 
 function buildPanelShell(doc) {
@@ -155,7 +169,14 @@ export function buildBrowserPanelContent(params = {}, doc = globalThis.document,
     if (hasPanelBrowserBridge()) {
         try {
             return buildGuestContent(params, doc, globalThis.gridDesktop, options);
-        } catch {
+        } catch (error) {
+            // A private panel can still be useful as a sandboxed iframe when
+            // Electron is temporarily unable to mint another guest. A shared
+            // panel cannot: its isolated session, exact-frame capture, and
+            // remote-input boundary all live behind the guest bridge. Showing
+            // a green LIVE control over an unshareable iframe would be a false
+            // security and functionality claim.
+            if (options.shared === true) throw error;
             // Over the surface cap, or the bridge failed. An iframe that shows
             // some sites beats an empty panel.
         }
@@ -287,6 +308,60 @@ export default {
         };
     },
 
+    _sharedWindowOptions(content, descriptor, { owner = true } = {}) {
+        this.panelContents.add(content);
+        const disposeShare = () => {
+            if (owner) this.sharedBrowser?.unregisterHost(descriptor.shareId);
+            else this.sharedBrowser?.unregisterViewer(descriptor.shareId);
+        };
+        return {
+            title: 'Shared Browser',
+            content,
+            width: 720,
+            height: 540,
+            resizable: true,
+            privatePlacement: false,
+            onDispose: () => {
+                this.panelContents.delete(content);
+                disposeShare();
+                void releaseBrowserGuest(content);
+            },
+            onVisibilityChange: (visible) => {
+                if (owner) void commandBrowserGuest(content, 'set-visible', { visible });
+            },
+            onPlacementChange: (mode, win) => {
+                if (!owner) return;
+                const entityId = mode === 'world' ? win?.entityId || null : null;
+                this.sharedBrowser?.setHostEntity(descriptor.shareId, entityId);
+                content._gridBrowserPanel?.setScope(entityId);
+            }
+        };
+    },
+
+    _buildSharedHost(descriptor, { url = null, entityId = null } = {}) {
+        const content = buildBrowserPanelContent(
+            url ? { url } : {},
+            globalThis.document,
+            {
+                shared: true,
+                shareId: descriptor.shareId,
+                shareGeneration: descriptor.generation,
+                entityId,
+                onActiveSurface: (surfaceId) => {
+                    void this.sharedBrowser?.setHostSurface(descriptor.shareId, surfaceId);
+                },
+                onShareEnabledChanged: (enabled) => (
+                    this.sharedBrowser?.setHostShareEnabled(descriptor.shareId, enabled)
+                ),
+                onControlChanged: (enabled) => (
+                    this.sharedBrowser?.setHostControl(descriptor.shareId, enabled)
+                )
+            }
+        );
+        this.sharedBrowser.registerHost(descriptor, content, { entityId });
+        return this._sharedWindowOptions(content, descriptor, { owner: true });
+    },
+
     // B, matching every other Grid window toggle. Toggles the DESKTOP panel only;
     // copies placed into the world stay, exactly as I does for the Inventory.
     //
@@ -356,6 +431,11 @@ export default {
         // node, and core.ui destroys the window element while disposing our
         // registrations. So there is nothing to carry — only to release.
         this.panelContents = new Set();
+        this.sharedBrowser = new SharedBrowserManager(grid);
+        this.sharedBrowser.start();
+        grid.modules.on('module:loaded', ({ id } = {}) => {
+            if (id === 'core.network') this.sharedBrowser?.rebindNetwork();
+        });
 
         const ui = grid.modules.get('core.ui')?.api;
 
@@ -380,7 +460,14 @@ export default {
             return this._windowOptions(buildBrowserPanelContent(params, globalThis.document, {
                 entityId,
                 restoreTabs: stored?.tabs,
-                restoreActiveIndex: stored?.activeIndex
+                restoreActiveIndex: stored?.activeIndex,
+                onShareRequested: ({ url } = {}) => {
+                    this.api?.openShared?.(url).catch((error) => {
+                        grid.modules.get('core.ui')?.api?.showNotification?.(
+                            error?.message || 'Could not start browser sharing', 5000
+                        );
+                    });
+                }
             }));
         };
         // Both kinds resolve to the same builder. The legacy id is what panels
@@ -389,6 +476,22 @@ export default {
         for (const kind of [CORE_BROWSER_WINDOW_KIND, LEGACY_WEB_BROWSER_WINDOW_KIND]) {
             ctx.use(ui?.registerWindowKind?.(kind, buildPanel));
         }
+
+        const buildSharedPanel = (params = {}, context = {}) => {
+            const descriptor = parseSharedBrowserParams(params);
+            if (!descriptor || !context.entity) return null;
+            const me = grid.modules.get('core.users')?.api?.getCurrentUser?.()?.publicKey;
+            const ownerKey = context.entity.data?.owner;
+            if (!me || !ownerKey) return null;
+            const entityId = context.entity.id || null;
+            if (me === ownerKey) {
+                return this._buildSharedHost(descriptor, { entityId });
+            }
+            const content = this.sharedBrowser.createViewer(descriptor, ownerKey, { entityId });
+            if (!content) return null;
+            return this._sharedWindowOptions(content, descriptor, { owner: false });
+        };
+        ctx.use(ui?.registerWindowKind?.(SHARED_BROWSER_WINDOW_KIND, buildSharedPanel));
 
         // B opens the browser, alongside M/O/I/C/F/P/N/H. `bind` records a default
         // that defers to a saved custom layout, so a user who rebound B keeps
@@ -437,6 +540,19 @@ export default {
                 into the 3D world like any other Grid window. Running
                 <code>browse</code> with no address reopens the pages you had open
                 last time.</p>
+                <p><strong>Live sharing.</strong> Click <strong>◉</strong>, or run
+                <code>browse shared &lt;url&gt;</code>, to open a separate shared
+                browser. Place that window in the world and colocated visitors see
+                the authoritative page as a live video-and-audio stream rather than
+                running a divergent copy. Its green <strong>LIVE</strong> control
+                pauses/resumes viewing; <strong>View</strong> separately opts into
+                remote mouse and keyboard control.</p>
+                <p>A shared browser always uses a fresh, temporary sign-in session.
+                It never reuses this private panel's cookies, and its public anchor
+                contains opaque sharing ids only — no URL, query string, history,
+                cookies or surface id. Downloads, device access and local-machine
+                addresses remain unavailable. Closing the shared window stops its
+                streams and clears that temporary session.</p>
                 <p>In the desktop app the panel hosts real browsing sessions, so
                 sites that refuse to be embedded in a frame still render, and you
                 can sign in. In a plain browser the panel falls back to a
@@ -534,7 +650,7 @@ export default {
             const rest = [...args];
             let mode = 'auto';
             const first = (rest[0] || '').toLowerCase();
-            if (first === 'panel' || first === 'window') {
+            if (first === 'panel' || first === 'window' || first === 'shared') {
                 mode = first;
                 rest.shift();
             }
@@ -544,9 +660,13 @@ export default {
                 return;
             }
             try {
-                const opened = await this.api.open(requested || null, { mode });
+                const opened = mode === 'shared'
+                    ? await this.api.openShared(requested || null)
+                    : await this.api.open(requested || null, { mode });
                 consoleApi.log(
-                    opened.redirectedFromPanel
+                    opened.shared
+                        ? 'Opened a shared browser — place it in the world for colocated users'
+                        : opened.redirectedFromPanel
                         ? `Opened a browser window for ${opened.url} — local addresses cannot open in a panel`
                         : opened.desktop
                             ? `Opened browser window for ${opened.url}`
@@ -561,7 +681,7 @@ export default {
                     '#f66'
                 );
             }
-        }, 'browse [window] <url> — open a page in a 2D Grid window, or a desktop browser window', { owner: grid.moduleId });
+        }, 'browse [panel|window|shared] <url> — open a private panel, desktop window, or shared browser', { owner: grid.moduleId });
 
         // Public surface for other modules: open(url, { mode }) resolves to
         // { desktop, url, id? }. mode 'auto' (default) opens a managed 2D
@@ -614,7 +734,14 @@ export default {
                 const session = url ? null : readPanelSession();
                 const content = buildBrowserPanelContent(params, globalThis.document, {
                     restoreTabs: session?.tabs,
-                    restoreActiveIndex: session?.activeIndex
+                    restoreActiveIndex: session?.activeIndex,
+                    onShareRequested: ({ url: sharedUrl } = {}) => {
+                        self.api.openShared(sharedUrl).catch((error) => {
+                            self.grid.modules.get('core.ui')?.api?.showNotification?.(
+                                error?.message || 'Could not start browser sharing', 5000
+                            );
+                        });
+                    }
                 });
                 // core.ui attaches the handle to the content node itself, for every
                 // window including the adopted ones a kind builder rebuilds — so
@@ -625,11 +752,42 @@ export default {
                     ...self._windowOptions(content)
                 });
                 return { desktop: false, url };
+            },
+
+            async openShared(rawUrl = null) {
+                if (!hasSharedBrowserBridge()) {
+                    throw new Error('Live browser sharing needs the Grid desktop app');
+                }
+                if (typeof globalThis.RTCPeerConnection !== 'function') {
+                    throw new Error('Live browser sharing needs WebRTC');
+                }
+                const requested = typeof rawUrl === 'string' && rawUrl.trim() !== '';
+                const url = requested ? normalizeWebUrl(rawUrl) : null;
+                if (requested && !url) throw new Error('Only http(s) web addresses can be shared');
+                if (url && isLoopbackWebUrl(url)) {
+                    throw new Error('Local addresses cannot be shared from a browser panel');
+                }
+                const uiApi = self.grid.modules.get('core.ui')?.api;
+                if (typeof uiApi?.createWindow !== 'function') {
+                    throw new Error('Grid windows are unavailable (core.ui is not ready)');
+                }
+                const descriptor = createSharedBrowserDescriptor();
+                const options = self._buildSharedHost(descriptor, { url });
+                uiApi.createWindow({
+                    kind: SHARED_BROWSER_WINDOW_KIND,
+                    // This is the entire public anchor payload. The URL and
+                    // every piece of browsing state remain owner-local.
+                    params: descriptor,
+                    ...options
+                });
+                return { desktop: false, shared: true, ...descriptor };
             }
         };
     },
 
     onUnload(grid, { reloading } = {}) {
+        this.sharedBrowser?.destroy();
+        this.sharedBrowser = null;
         // Panel guests go either way. core.ui disposes our window kind while
         // tearing down this module's registrations, which removes the window
         // element — and a guest belongs to its element. Releasing here keeps

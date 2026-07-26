@@ -749,9 +749,21 @@ dependency reloads, and the build gate cover this bounded contract.
       browser audio-consent recovery; synchronized model changes hard-cut while
       local opt-out retains cross-fades, and hydrated audio joins current gain
       without suppressing fades on later play edges
-- [x] Make Timeline sharing explicitly opt-in through `clock: "replicated"`
-      plus `replicateClock: true`; followers present the authority playhead but
-      do not replay cues, action lists, or bypass local camera consent
+- [x] Default new Timelines to `clock: "replicated"` plus
+      `replicateClock: true`; local clock choices remain an explicit opt-out,
+      and followers do not replay cues, action lists, or bypass camera consent
+- [x] Extend sparse transport to FileEntity audio/video, Media Screen video,
+      Space Skybox video, Particle Effects, and VFX Graph, keeping browser
+      autoplay/asset readiness local and never serializing media frames or live
+      particle buffers
+- [x] Add authoritative Dynamic Rigid Body snapshots and permission-checked
+      force/impulse/wake commands while leaving controllers and contact events
+      local
+- [x] Align FileEntity GIF/model and explicitly decoded Media Screen/Space
+      Skybox animation through a sparse authority-stamped phase that bridges
+      foreign server clocks; anchor shader/material, post-process, ambient
+      entity, and built-in behavior presentation to one sparse layer-owner
+      phase with a Plaza/local fallback
 - [x] Cover permission rejection, pause/seek/reverse/loop convergence, late
       join/reconnect, missing assets, autoplay blocking, hot reload, profiler
       budgets, and two isolated profiles before calling the slice complete
@@ -760,11 +772,13 @@ Acceptance and ordering: synchronized playback sends sparse versioned transport
 state (`time`, play state, direction/rate, cycle, transport revision, and a
 network-aligned sample time), not per-frame presentation data or persistent
 property patches. `syncPlayback: false` keeps Transform Animator, Model
-Animation, or Audio Source local. FileEntity audio/video, Media Screen video,
-video skyboxes, physics/controller simulation and collision/trigger events,
-navigation/AI runtime, particles/VFX state, Creator runtime state, remaining
-rendering presentation state, and World UI runtime/input events remain separate
-future adapters rather than being implied by this tier.
+Animation, Audio Source, Media Screen, Space Skybox, Particle Effects, or VFX
+Graph local. FileEntity, Media Screen, and Space Skybox animated visuals expose
+the equivalent `syncVisualTime` opt-out. Dynamic Rigid Body exposes its own
+`syncSimulation` opt-out. Character controllers, collision/trigger events,
+navigation/AI runtime, Creator runtime state, remaining rendering presentation
+state, and World UI runtime/input events remain separate future adapters rather
+than being implied by this tier.
 
 ## Cross-tier release rule
 

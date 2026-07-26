@@ -86,6 +86,7 @@ export const DEFAULT_COMPONENT_REPLICATION = Object.freeze({
 });
 
 const RUNTIME_HOOK_NAMES = Object.freeze([
+    'isActive',
     'captureState',
     'validateState',
     'applyState',
@@ -707,11 +708,11 @@ export const SUBSYSTEM_REPLICATION_POLICIES = deepFreeze({
         events: 'control boundaries replicate; per-frame transforms do not'
     },
     physics: {
-        mode: ReplicationMode.LOCAL_ONLY,
+        mode: ReplicationMode.AUTHORITATIVE_STATE,
         authority: RuntimeAuthorityPolicy.LAYER_OWNER,
-        enabled: false,
-        reconnect: 'restart from authored configuration',
-        events: 'collision and trigger events remain local'
+        enabled: true,
+        reconnect: 'dynamic rigid bodies restore an owner snapshot and interpolate at 10 Hz',
+        events: 'force, impulse, and wake are permissioned commands; collision events remain local'
     },
     ai: {
         mode: ReplicationMode.LOCAL_ONLY,
@@ -742,18 +743,18 @@ export const SUBSYSTEM_REPLICATION_POLICIES = deepFreeze({
         events: 'transport is shared while user-gesture consent and audio accessibility stay local'
     },
     'media-audio': {
-        mode: ReplicationMode.LOCAL_ONLY,
+        mode: ReplicationMode.AUTHORITATIVE_STATE,
         authority: RuntimeAuthorityPolicy.LAYER_OWNER,
-        enabled: false,
-        reconnect: 'FileEntity media, Media Screen video, and video skyboxes restart locally',
-        events: 'non-component media transport remains local until each surface has an adapter'
+        enabled: true,
+        reconnect: 'FileEntity and Media Screen restore sparse transport state; video skyboxes remain local',
+        events: 'play, pause, seek, and rate are permissioned while device volume and consent stay local'
     },
     particles: {
-        mode: ReplicationMode.LOCAL_ONLY,
+        mode: ReplicationMode.AUTHORITATIVE_STATE,
         authority: RuntimeAuthorityPolicy.LAYER_OWNER,
-        enabled: false,
-        reconnect: 'restart from authored seed and configuration',
-        events: 'live particles are never serialized'
+        enabled: true,
+        reconnect: 'restore seed, sparse transport phase, and bounded deterministic catch-up',
+        events: 'transport and bursts are permissioned; live particles are never serialized'
     },
     'creator-runtime': {
         mode: ReplicationMode.LOCAL_ONLY,

@@ -657,23 +657,29 @@ letting old cleanup overwrite the active space.
 ### Space Skybox
 
 The `space-skybox` component applies a content-addressed equirectangular image,
-animated image, or video as a space background and keeps a configurable
-fallback color visible while media resolves or when it is unavailable. GIF and
-APNG textures are refreshed while their browser decoder advances; videos expose
-autoplay, loop, mute, volume, and playback-rate settings. It is space-only and
-single-instance. The runtime uses the ordinary component asset-reference path,
-loads lazily, rejects stale async generations, and owns its texture, media
-element, object URL, and reference cleanup. The scene only borrows the resulting
-texture.
+animated image, HDR/EXR panorama, or video as a space background and keeps a
+configurable fallback color visible while media resolves or when it is
+unavailable. GIF/APNG animation uses explicitly selected decoder frames when
+`ImageDecoder` is available; videos expose autoplay, loop, mute, volume, and
+playback-rate settings. It is space-only and single-instance. The runtime uses
+the ordinary component asset-reference path, loads lazily, rejects stale async
+generations, and owns its texture, media element, object URL, and reference
+cleanup. The scene only borrows the resulting texture.
 
-Video skybox transport is still local per client. Authored playback settings
-synchronize, but current time and play/pause state do not yet use the shared
-playback adapter.
+Video transport synchronizes by default through the layer-owner playback
+adapter. Play/pause/seek/rate/loop state may arrive before local bytes, then the
+eventual video seeks to the current shared position. GIF/APNG frame selection
+uses a sparse authority phase with exact bounded delay tables; different LAN
+server clock offsets are re-anchored locally rather than compared directly.
+Autoplay permission remains a local browser decision. `syncPlayback` and
+`syncVisualTime` provide explicit local opt-outs. A mounted HTML-image fallback
+cannot seek its browser-owned animation and therefore remains local cadence.
 
 Disabling or removing the component, leaving the space, or reloading its scene
 or file dependencies deterministically restores the default background.
-HDR/EXR, six-face cubemaps, reflections, and image-based lighting wait for a
-shared texture/PMREM lease.
+Still-image HDR/EXR and ordinary equirectangular images may provide environment
+lighting; six-face cubemaps and animated/video environment lighting remain out
+of scope.
 
 ### Camera Effects
 
@@ -1055,8 +1061,18 @@ generation so large source files do not consume unbounded world texture memory.
 Video screens expose a live elapsed/total-time progress control in their
 expanded component card and can seek without persisting playback position.
 Background color alpha is combined with the screen's authored opacity.
-Video transport is still local per client; authored media settings synchronize,
-but current play/pause state and position do not use the shared playback adapter.
+Video transport synchronizes by default through a sparse layer-owner adapter.
+Play, pause, stop, toggle, seek, replay, rate, and loop changes use signed
+permission-checked commands; late joiners restore the current position rather
+than restarting autoplay. Missing local bytes and browser autoplay consent stay
+local, so a blocked client can join the shared clock after a gesture without
+stopping other viewers. `syncPlayback: false` keeps a screen deliberately local.
+Animated image screens use a separate sparse authority phase. GIF/APNG delays
+are read from bounded timing metadata, while WebP/AVIF sequences use the first
+decoded frame duration as a deterministic uniform fallback. ImageDecoder
+runtimes therefore select the same frame after late join or cross-server
+reconnect. A mounted HTML-image compatibility path cannot seek and stays on its
+local browser cadence; `syncVisualTime: false` explicitly chooses local timing.
 
 Web sources use the UI module's managed CSS3D surface layer and may be made
 non-interactive while the object is being selected or transformed. They run in
@@ -1134,6 +1150,19 @@ emitters.
 Version 4 expands the persisted blending enum with alpha-aware subtractive and
 multiply modes. Existing normal and additive effects migrate without changing
 their authored properties or appearance.
+
+New effects also enable **Synchronize effect timing** by default. The layer
+owner publishes sparse deterministic seed/phase, emitting/paused state, and
+action edges; each visitor renders its own particles with bounded catch-up.
+Live particle arrays are never serialized. Start, stop, pause/resume,
+restart/reset, and burst actions therefore line up without turning every
+simulation step into a network or persistence write. Authors can disable
+`syncPlayback` for a deliberately local effect.
+
+Recent joins replay at most four seconds. An older join restores a compact
+generator checkpoint and begins with an empty live pool, so future emissions
+and IDs align while particles that were already alive on the authority are
+intentionally absent until their remaining lifetime expires.
 
 Prewarm in Fixed mode uses exact 60 Hz steps when a lifetime fits within the
 240-step cap (up to four seconds). Legacy Per Frame mode keeps its previous
@@ -1445,12 +1474,16 @@ Persistent component configuration converges through GRID's normal signed
 personal-layer/visitor request flow. Component asset sharing additionally
 requires the provider's signed capability binding its content hash to that
 exact destination space; an editable serialized `owner` field is never proof
-of authorization. Transient audio playback position, render caches,
-and per-frame behavior state are intentionally not synchronized. In this
-release, an interaction or trigger executes locally; live play/pause/message
-events are not yet replicated as discrete multiplayer events. A later event
-transport should reuse stable object/component IDs and existing authority
-rules, not introduce a second networking system.
+of authorization. Render caches and live per-frame simulation arrays remain
+local, but bounded runtime adapters now share selected transient state:
+playback transport, deterministic effects phase, and dynamic rigid-body
+snapshots. Stateless shader/material/post-process, ambient entity, and built-in
+behavior time derives from a sparse per-layer owner presentation phase and uses
+a local fallback in Plaza. Composed overlays resolve their own host layer
+instead of inheriting whichever layer the viewer made active. None of those
+runtime samples become component property patches.
+Interactions, triggers, collision/trigger events, and undeclared behavior
+messages still execute locally.
 
 ## Adding a component type
 
@@ -1563,11 +1596,13 @@ Trusted behavior types use `components.api.registerBehavior(definition,
   Triangle meshes are static-only; convex/mesh sweeps and contacts are bounded
   approximations, and the basic joint constraints do not offer motors, limits,
   break forces, or production-grade stability.
-- Physics and controller simulation authority is local. Equal inputs have
-  stable ordering within one supported JavaScript runtime, but GRID makes no
-  cross-browser, cross-device, or bitwise determinism claim. Dynamic state and
-  collision/trigger events are not replicated; only authored component
-  configuration follows the existing persistence/sync path.
+- Dynamic Rigid Body simulation is layer-owner authoritative by default:
+  visitors interpolate bounded 10 Hz state and send force/impulse/wake commands
+  through object-mutation permissions. `syncSimulation: false`, static and
+  kinematic bodies, joints, and character controllers remain local. Equal
+  inputs have stable ordering within one supported JavaScript runtime, but GRID
+  makes no cross-browser, cross-device, or bitwise determinism claim.
+  Collision/trigger events are not replicated.
 - Prefab previews remain lightweight derived card metadata rather than rendered
   thumbnails. Linked reconciliation is owner-authoritative and shares the resulting
   entity graph; definition libraries themselves are personal, not a collaborative
@@ -1586,16 +1621,20 @@ Trusted behavior types use `components.api.registerBehavior(definition,
   replicated from the layer owner; they are not persisted as authored component
   properties. A `core.components` hot reload carries that transient state in
   memory, advances the fixed-owner epoch, and does not replay action lists; an
-  application restart still begins from authored initial configuration. Timer
-  clocks, particle state, and web activation consent remain transient per client.
-  Transform Animator, Model Animation, Audio Source, and explicitly opted-in
-  Timeline instances now have bounded sparse playback adapters, but their runtime
-  state is still transient rather than persisted. FileEntity audio/video, Media
-  Screen video, video skybox position, physics/controller simulation and
-  collision/trigger events, navigation/AI runtime, particles/VFX state, Creator
-  runtime state, remaining rendering presentation, and World UI runtime/input
-  events remain per-client. Persisting any selected runtime state still needs an
-  explicit authored checkpoint rather than per-frame property writes.
+  application restart still begins from authored initial configuration.
+  Transform Animator, Model Animation, Audio Source, Timeline, FileEntity
+  audio/video and GIF/model presentation, Media Screen media, Space Skybox
+  media, Particle Effects, and VFX Graph now have bounded sparse runtime
+  adapters. Dynamic Rigid Body has bounded interpolated state, while
+  shader/material/post-process, ambient entity, and built-in behavior time use
+  a stateless shared presentation clock. Those states
+  remain transient rather than persisted; live particles, web activation
+  consent, mounted-image fallback cadence, and render resources remain local.
+  Character controllers, collision/trigger events, navigation/AI runtime,
+  Creator runtime state, remaining rendering presentation, and World UI
+  runtime/input events remain per-client. Persisting selected runtime state
+  still needs an explicit authored checkpoint rather than per-frame property
+  writes.
 - Model Animation clips are picked from a live runtime-populated dropdown
   (`runtime-enum`), falling back to free text while clips load. Particles
   support seeded fixed-step simulation, distance trails, textures, flipbooks,

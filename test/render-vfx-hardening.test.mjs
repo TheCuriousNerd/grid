@@ -11,7 +11,8 @@ import {
     LODGroupComponentRuntime,
     MeshRendererComponentRuntime,
     RenderVisibilityComponentRuntime,
-    VFXGraphComponentRuntime
+    VFXGraphComponentRuntime,
+    createVFXGraphComponentDefinition
 } from '../src/modules/core/components/builtins/RenderingFamilyComponents.js';
 import {
     MaterialSurfaceComponentRuntime,
@@ -36,6 +37,62 @@ function componentContext(root, manager, component, camera, modules = {}) {
         setStatus() {},
         reportUsage() {}
     };
+}
+
+function createSharedVFXHarness({ authority, clock, asset }) {
+    const manager = new RenderFeatureManager();
+    const camera = new THREE.PerspectiveCamera(60, 1, 0.1, 1000);
+    const definition = createVFXGraphComponentDefinition();
+    const component = {
+        id: authority ? 'shared-vfx-authority' : 'shared-vfx-follower',
+        properties: {
+            ...definition.defaultProperties,
+            syncPlayback: true,
+            asset
+        }
+    };
+    const context = componentContext(
+        new THREE.Group(),
+        manager,
+        component,
+        camera,
+        {
+            'core.network': {
+                api: {
+                    getNetworkTime: () => clock.value,
+                    getClockDiagnostics: () => ({
+                        synchronized: true,
+                        clockId: 'vfx-regression-clock'
+                    })
+                }
+            },
+            'core.spaces': { api: { getContext: () => ({ type: 'personal' }) } }
+        }
+    );
+    context.replication = {
+        isEnabled: () => true,
+        isShared: () => true,
+        isAuthority: () => authority,
+        publishBaseline: async () => ({ sent: true }),
+        sendCommand: async () => ({ sent: true, accepted: true })
+    };
+    const runtime = new VFXGraphComponentRuntime(context);
+    runtime.start();
+    return { runtime, manager };
+}
+
+function advanceSharedVFX(runtime, seconds) {
+    let remaining = seconds;
+    const maxDelta = Math.max(
+        runtime.runtime.asset.fixedStep,
+        runtime.runtime.asset.fixedStep * 8
+    );
+    while (remaining > 1e-12) {
+        const delta = Math.min(maxDelta, remaining);
+        runtime.runtime.update(delta, runtime._sharedSimulationContext());
+        runtime.sharedElapsed += delta;
+        remaining -= delta;
+    }
 }
 
 test('failed high-priority render features release budget and retry only after update', () => {
@@ -449,4 +506,292 @@ test('overlaid VFX stays live without emitting inactive-layer component messages
 
     runtime.destroy();
     manager.destroy();
+});
+
+test('shared VFX restores deterministic late-join state and routes bursts to authority', async () => {
+    const camera = new THREE.PerspectiveCamera(60, 1, 0.1, 1000);
+    const clock = { value: 20_000 };
+    const definition = createVFXGraphComponentDefinition();
+    const makeShared = (authority) => {
+        const manager = new RenderFeatureManager();
+        const component = {
+            id: 'shared-vfx',
+            properties: {
+                ...definition.defaultProperties,
+                syncPlayback: true,
+                asset: {
+                    id: 'shared-effect',
+                    fixedStep: 1 / 60,
+                    emitters: [{
+                        id: 'main',
+                        seed: 44,
+                        rate: 30,
+                        lifetime: 2,
+                        lifetimeVariance: 0,
+                        maxParticles: 64
+                    }]
+                }
+            }
+        };
+        const network = {
+            api: {
+                getNetworkTime: () => clock.value,
+                getClockDiagnostics: () => ({
+                    synchronized: true,
+                    clockId: 'vfx-test-clock'
+                })
+            }
+        };
+        const spaces = { api: { getContext: () => ({ type: 'personal' }) } };
+        const context = componentContext(
+            new THREE.Group(),
+            manager,
+            component,
+            camera,
+            { 'core.network': network, 'core.spaces': spaces }
+        );
+        const sent = [];
+        context.replication = {
+            isEnabled: () => true,
+            isShared: () => true,
+            isAuthority: () => authority,
+            publishBaseline: async () => ({ sent: true }),
+            sendCommand: async (name, args) => {
+                sent.push({ name, args: structuredClone(args) });
+                return { sent: true, accepted: true };
+            }
+        };
+        const runtime = new VFXGraphComponentRuntime(context);
+        runtime.start();
+        return { runtime, sent, manager };
+    };
+
+    const authority = makeShared(true);
+    await authority.runtime.onReplicationRegistered();
+    authority.runtime.updateFrame(0.125);
+    const state = authority.runtime.captureReplicatedState();
+    const authoritySnapshot = authority.runtime.runtime.getSnapshot();
+
+    const follower = makeShared(false);
+    await follower.runtime.onReplicationRegistered();
+    assert.equal(follower.runtime.runtime.getDiagnostics().particleCount, 0);
+    assert.equal(follower.runtime.applyReplicatedState(state), true);
+    const followerSnapshot = follower.runtime.runtime.getSnapshot();
+    assert.equal(followerSnapshot.time, authoritySnapshot.time);
+    assert.deepEqual(followerSnapshot.particles, authoritySnapshot.particles);
+
+    assert.equal(authority.runtime.executeReplicatedCommand(
+        'burst', { emitterId: 'main', count: 5 }), true);
+    const burstState = authority.runtime.captureReplicatedState();
+    assert.equal(follower.runtime.applyReplicatedState(burstState), true);
+    assert.equal(
+        follower.runtime.runtime.emitters.get('main').random.getState(),
+        authority.runtime.runtime.emitters.get('main').random.getState(),
+        'a replicated burst leaves future generator state aligned'
+    );
+
+    authority.runtime.sharedElapsed = 20;
+    const oldState = authority.runtime.captureReplicatedState();
+    const oldFollower = makeShared(false);
+    await oldFollower.runtime.onReplicationRegistered();
+    assert.equal(oldFollower.runtime.applyReplicatedState(oldState), true);
+    assert.ok(Math.abs(oldFollower.runtime.sharedElapsed - 20) < 0.05);
+    assert.equal(oldFollower.runtime.runtime.getDiagnostics().particleCount, 0,
+        'an old join restores future emission state without an unbounded live-particle replay');
+    oldFollower.runtime.runtime.burst('main', 1);
+    const retained = oldFollower.runtime.runtime
+        .getSnapshot().particles.at(-1)?.id;
+    assert.equal(oldFollower.runtime.applyReplicatedState(oldState), true);
+    assert.equal(oldFollower.runtime.runtime.getSnapshot().particles
+        .some((particle) => particle.id === retained), true,
+    'maintenance baselines do not repeatedly reset an aligned old effect');
+
+    const beforeLogicalStall = authority.runtime.sharedElapsed;
+    const beforeSimulationStall = authority.runtime.runtime.time;
+    authority.runtime.sharedClockTracker.initialized = true;
+    authority.runtime.sharedClockTracker.monotonicNow = performance.now() - 5_000;
+    authority.runtime.updateFrame(0);
+    assert.ok(authority.runtime.sharedElapsed - beforeLogicalStall > 4.5);
+    assert.ok(authority.runtime.runtime.time - beforeSimulationStall <= 0.5 + 1e-9,
+        'VFX logical time survives a stall while expensive simulation stays bounded');
+
+    assert.equal(await follower.runtime.burst({ emitterId: 'main', count: 5 }), true);
+    assert.deepEqual(follower.sent, [{
+        name: 'burst',
+        args: { emitterId: 'main', count: 5 }
+    }]);
+
+    authority.runtime.destroy();
+    follower.runtime.destroy();
+    oldFollower.runtime.destroy();
+    authority.manager.destroy();
+    follower.manager.destroy();
+    oldFollower.manager.destroy();
+});
+
+test('recent shared VFX burst replays at action time before remaining simulation', async (t) => {
+    const clock = { value: 30_000 };
+    const asset = {
+        id: 'recent-burst-effect',
+        fixedStep: 1 / 60,
+        emitters: [{
+            id: 'main',
+            seed: 71,
+            rate: 12,
+            lifetime: 4,
+            lifetimeVariance: 0.25,
+            speed: 2,
+            speedVariance: 0.5,
+            maxParticles: 64
+        }]
+    };
+    const authority = createSharedVFXHarness({ authority: true, clock, asset });
+    const follower = createSharedVFXHarness({ authority: false, clock, asset });
+    t.after(() => {
+        authority.runtime.destroy();
+        follower.runtime.destroy();
+        authority.manager.destroy();
+        follower.manager.destroy();
+    });
+    await authority.runtime.onReplicationRegistered();
+    await follower.runtime.onReplicationRegistered();
+
+    advanceSharedVFX(authority.runtime, 0.125);
+    assert.equal(authority.runtime.executeReplicatedCommand(
+        'burst', { emitterId: 'main', count: 5 }), true);
+    advanceSharedVFX(authority.runtime, 0.25);
+    const state = authority.runtime.captureReplicatedState();
+
+    assert.equal(follower.runtime.applyReplicatedState(state), true);
+    assert.deepEqual(
+        follower.runtime.runtime.getSnapshot().particles,
+        authority.runtime.runtime.getSnapshot().particles,
+        'late join replays the burst at actionAt, then advances the remaining phase'
+    );
+});
+
+test('old shared VFX checkpoint does not consume its post-burst generator twice', async (t) => {
+    const clock = { value: 40_000 };
+    const asset = {
+        id: 'old-burst-effect',
+        fixedStep: 1 / 60,
+        emitters: [{
+            id: 'main',
+            seed: 83,
+            rate: 15,
+            lifetime: 2,
+            lifetimeVariance: 0.25,
+            speed: 3,
+            speedVariance: 0.5,
+            maxParticles: 128
+        }]
+    };
+    const authority = createSharedVFXHarness({ authority: true, clock, asset });
+    const follower = createSharedVFXHarness({ authority: false, clock, asset });
+    t.after(() => {
+        authority.runtime.destroy();
+        follower.runtime.destroy();
+        authority.manager.destroy();
+        follower.manager.destroy();
+    });
+    await authority.runtime.onReplicationRegistered();
+    await follower.runtime.onReplicationRegistered();
+
+    advanceSharedVFX(authority.runtime, 5);
+    assert.equal(authority.runtime.executeReplicatedCommand(
+        'burst', { emitterId: 'main', count: 4 }), true);
+    const state = authority.runtime.captureReplicatedState();
+
+    assert.equal(follower.runtime.applyReplicatedState(state), true);
+    assert.deepEqual(
+        follower.runtime.runtime.captureCheckpoint(),
+        {
+            version: state.checkpoint.version,
+            time: state.checkpoint.time,
+            accumulator: state.checkpoint.accumulator,
+            sequence: state.checkpoint.sequence,
+            emitters: state.checkpoint.emitters
+        },
+        'restoring a post-burst checkpoint preserves its RNG and sequence'
+    );
+
+    authority.runtime.runtime.burst('main', 3);
+    follower.runtime.runtime.burst('main', 3);
+    assert.deepEqual(
+        follower.runtime.runtime.getSnapshot().particles.slice(-3),
+        authority.runtime.runtime.getSnapshot().particles.slice(-3),
+        'the next burst uses the same ids and random parameters'
+    );
+});
+
+test('recent shared VFX stop with clear leaves a late follower empty', async (t) => {
+    const clock = { value: 50_000 };
+    const asset = {
+        id: 'clear-stop-effect',
+        fixedStep: 1 / 60,
+        emitters: [{
+            id: 'main',
+            seed: 97,
+            rate: 30,
+            lifetime: 4,
+            lifetimeVariance: 0,
+            maxParticles: 64
+        }]
+    };
+    const authority = createSharedVFXHarness({ authority: true, clock, asset });
+    const follower = createSharedVFXHarness({ authority: false, clock, asset });
+    t.after(() => {
+        authority.runtime.destroy();
+        follower.runtime.destroy();
+        authority.manager.destroy();
+        follower.manager.destroy();
+    });
+    await authority.runtime.onReplicationRegistered();
+    await follower.runtime.onReplicationRegistered();
+
+    advanceSharedVFX(authority.runtime, 0.2);
+    assert.ok(authority.runtime.runtime.getDiagnostics().particleCount > 0);
+    assert.equal(authority.runtime.executeReplicatedCommand(
+        'stop', { emitterId: 'main', clear: true }), true);
+    advanceSharedVFX(authority.runtime, 0.1);
+    const state = authority.runtime.captureReplicatedState();
+    assert.equal(authority.runtime.runtime.getDiagnostics().particleCount, 0);
+
+    assert.equal(follower.runtime.applyReplicatedState(state), true);
+    assert.equal(
+        follower.runtime.runtime.getDiagnostics().particleCount,
+        0,
+        'replaying a recent clear-stop cannot leave pre-action particles alive'
+    );
+});
+
+test('full VFX restart resets ids and shared restart rejects emitter scope', () => {
+    const runtime = new VFXRuntime({
+        fixedStep: 1 / 60,
+        emitters: [{
+            id: 'main',
+            enabled: false,
+            rate: 0,
+            lifetime: 2,
+            maxParticles: 16
+        }]
+    });
+    runtime.burst('main', 3);
+    assert.equal(runtime.getSnapshot().particles.at(-1).id, 'main:3');
+    runtime.restart();
+    runtime.burst('main', 1);
+    assert.equal(
+        runtime.getSnapshot().particles.at(-1).id,
+        'main:1',
+        'a full deterministic restart resets the global particle id sequence'
+    );
+    runtime.destroy();
+
+    const validate = VFXGraphComponentRuntime.prototype.validateReplicatedCommand;
+    assert.equal(validate.call(null, 'restart', {}), true);
+    assert.equal(
+        validate.call(null, 'restart', { emitterId: 'main' }),
+        false,
+        'emitter-scoped restart is not reconstructible from the shared checkpoint'
+    );
 });
