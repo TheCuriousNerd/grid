@@ -115,6 +115,7 @@ A builder or `createWidget()` override may supply:
 
 - Content: `title`, `subtitle`, `status`, `icon`, `content`, `actions`.
 - Layout: `placement`, `order`, `width`, `maxWidth`, `className`.
+- Corner controls: `cornerSnapping` plus an optional initial `cornerSlot`.
 - Behavior: `visible`, `collapsed`, `collapsible`, `dismissible`,
   `draggable`, `movementLocked`, `interactive`, `configurable`, `singleton`.
 - Accessibility: `role`, `ariaLabel`.
@@ -131,7 +132,8 @@ built-in emphasized variant.
 
 `createWidget()` returns a handle with stable identity and current state:
 `id`, `kind`, `params`, `owner`, `placement`, `order`, `visible`, `collapsed`,
-`x`, `y`, `movementLocked`, and the shell nodes `el`, `header`, and `body`.
+`x`, `y`, `cornerSlot`, `movementLocked`, and the shell nodes `el`, `header`,
+and `body`.
 
 Use its methods to update the managed shell:
 
@@ -145,6 +147,8 @@ handle.setVisible(true);
 handle.setCollapsed(false);
 handle.setPlacement('bottom-left', 10);
 handle.setPosition(80, 120);
+handle.setCornerSlot({ corner: 'bottom-right', axis: 'vertical', index: 1 });
+handle.snapToCorner({ distance: 80 });
 handle.setMovementLocked(true);
 handle.setTitle('Clock');
 handle.setSubtitle('12:30 PM');
@@ -159,8 +163,9 @@ The dismiss button hides an instance; it does not destroy it or discard its
 layout. Collapse, visibility, placement, and order changes emit
 `widget:collapse-changed`, `widget:visibility-changed`, and
 `widget:placement-changed`. Free movement and movement locking emit
-`widget:position-changed` and `widget:movement-lock-changed`. Creation and
-removal emit `widget:created` and `widget:removed`.
+`widget:position-changed` and `widget:movement-lock-changed`. Corner docking
+emits `widget:corner-slot-changed`. Creation and removal emit
+`widget:created` and `widget:removed`.
 
 ## Placements and persistence
 
@@ -180,13 +185,23 @@ Widgets, or calling
 `setPlacement()`, docks the widget back into that region and clears its free
 coordinates. Buttons and form controls in the header do not start a drag.
 
+Small circular controls may opt into corner snapping with
+`cornerSnapping: { size, gap, edge, snapDistance }`. The four corners each
+provide a base slot plus horizontal and vertical slots that grow inward.
+`cornerSlot` is `{ corner, axis, index }`, where the corner is `top-left`,
+`top-right`, `bottom-left`, or `bottom-right`, and the axis is `horizontal` or
+`vertical`. This allows controls to form a row, column, or L around a corner.
+Occupied slots are skipped. Dragging away clears the slot; dropping back
+within the snap distance selects the nearest open slot. Corner slots are
+recomputed on viewport resize.
+
 Right-clicking any draggable widget opens its movement menu. Movement locking
 only blocks user dragging; manager APIs may still reposition or dock a locked
 widget. Set `draggable: false` for a widget that should never expose movement
 controls.
 
 The manager stores `visible`, `collapsed`, `placement`, `order`, free `x`/`y`
-coordinates, and movement lock state by stable instance id in
+coordinates, corner slots, and movement lock state by stable instance id in
 profile-namespaced local storage under `widgetLayout:v1`.
 Saved state wins over kind defaults and creation overrides. Removing an
 instance leaves this preference intact so recreating the same id restores its

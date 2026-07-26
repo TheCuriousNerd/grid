@@ -10,14 +10,12 @@ import {
 export const PTT_WIDGET_KIND = 'core.ui:push-to-talk';
 export const PTT_WIDGET_ID = 'core.ui:push-to-talk';
 
-// Chat's own toggle is a 48px circle inset 20px from the bottom-right corner
-// (see ChatPanel's styles). This widget spawns directly above it, so the two
-// read as one column of round controls. Only the FIRST run uses these numbers:
-// after that the saved layout — including anywhere the user dragged it — wins.
+// Circular launchers share the same corner-slot geometry. Chat starts in the
+// corner and this widget starts one slot above it.
 const BUTTON_SIZE = 48;
-const CHAT_TOGGLE_SIZE = 48;
 const SCREEN_EDGE = 20;
 const STACK_GAP = 10;
+const CORNER_SNAP_DISTANCE = 80;
 
 // How far the pointer has to travel before a press is read as a drag instead
 // of as talking. Below this, small hand movement during a held press would
@@ -65,7 +63,7 @@ export class PushToTalkWidget {
                 owner: this.grid.moduleId || 'core.ui',
                 label: 'Push-to-talk button',
                 description:
-                    'Round microphone button above the chat bubble. Hold it to talk in '
+                    'Movable round microphone button. Hold it to talk in '
                     + 'push-to-talk, or click it to mute in voice activation.',
                 defaultPlacement: 'bottom-right',
                 defaultVisible: true,
@@ -393,7 +391,13 @@ export class PushToTalkWidget {
         drag.widget.el.classList.remove('grid-widget--dragging');
         // One write at the end of the gesture rather than one per mousemove.
         if (drag.moved) {
-            this.widgetManager.setPosition(PTT_WIDGET_ID, drag.widget.x, drag.widget.y);
+            const snapped = this.widgetManager.snapToCorner(
+                PTT_WIDGET_ID,
+                { distance: CORNER_SNAP_DISTANCE }
+            );
+            if (!snapped) {
+                this.widgetManager.setPosition(PTT_WIDGET_ID, drag.widget.x, drag.widget.y);
+            }
         }
     }
 
@@ -484,10 +488,20 @@ export class PushToTalkWidget {
             width: BUTTON_SIZE,
             className: 'grid-ptt-widget',
             ariaLabel: 'Push to talk',
-            // First run only: sit above the chat bubble. Once the layout knows
-            // where this widget lives, that answer wins — including after the
-            // user drags it somewhere else entirely.
-            ...(this.widgetManager.hasSavedState?.(PTT_WIDGET_ID) ? {} : this._spawnPosition()),
+            cornerSnapping: {
+                size: BUTTON_SIZE,
+                gap: STACK_GAP,
+                edge: SCREEN_EDGE,
+                snapDistance: CORNER_SNAP_DISTANCE
+            },
+            // The chat launcher owns the corner itself. The microphone begins
+            // in the first vertical slot above it, but dragging can detach it
+            // or snap it into any inward row/column at any screen corner.
+            cornerSlot: {
+                corner: 'bottom-right',
+                axis: 'vertical',
+                index: 1
+            },
             contextMenuItems: (widget) => this._contextMenuItems(widget),
             onCreate: () => this._render(),
             onVisibilityChange: (visible) => {
@@ -498,16 +512,6 @@ export class PushToTalkWidget {
             onDestroy: () => {
                 if (this.button === button) this.button = null;
             }
-        };
-    }
-
-    _spawnPosition() {
-        const width = globalThis.window?.innerWidth;
-        const height = globalThis.window?.innerHeight;
-        if (!Number.isFinite(width) || !Number.isFinite(height)) return {};
-        return {
-            x: width - SCREEN_EDGE - BUTTON_SIZE,
-            y: height - SCREEN_EDGE - CHAT_TOGGLE_SIZE - STACK_GAP - BUTTON_SIZE
         };
     }
 
