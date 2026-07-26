@@ -1,6 +1,7 @@
 // The Escape menu owns the profile session and nothing else. Settings,
 // keybinds, widgets, module settings, and the startup space all live in the
-// Cyberdeck's Settings tab (C).
+// Cyberdeck's Settings tab (C); the one other control here is a shortcut that
+// opens that tab rather than a second copy of it.
 //
 // This menu is still the only caller of profileManager.exitSession, so its
 // toggle remains a binding that may never be cleared away. That guard moved
@@ -72,6 +73,7 @@ export class MainMenu {
         card.appendChild(logo);
 
         card.appendChild(this._createProfileSessionPanel());
+        card.appendChild(this._createSettingsShortcut());
 
         // Nothing else opens the moved surfaces from here, so the menu says
         // where they went rather than leaving a dead end.
@@ -114,6 +116,37 @@ export class MainMenu {
             section.appendChild(button);
         }
         return section;
+    }
+
+    // The menu still owns no settings of its own; this is a jump link into
+    // the Cyberdeck's Settings tab so the most common reason to open this
+    // menu does not depend on knowing the C keybind.
+    _createSettingsShortcut() {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'mm-settings-shortcut';
+        button.dataset.menuAction = 'settings';
+
+        const label = document.createElement('span');
+        label.textContent = 'Open Settings';
+        const where = document.createElement('span');
+        where.className = 'mm-shortcut-where';
+        where.textContent = 'Cyberdeck · C';
+        button.append(label, where);
+
+        button.onclick = () => this._openSettings();
+        return button;
+    }
+
+    // Open first, close after: a deck that never opened would otherwise
+    // leave the menu dismissed with nothing to show for the click.
+    _openSettings() {
+        const opened = this.ui?.api?.openCyberdeck?.('settings');
+        if (!opened) {
+            this.ui?.api?.showNotification?.('Could not open the Cyberdeck', 3000);
+            return;
+        }
+        if (this.visible) this.toggle();
     }
 
     _syncProfileName() {
@@ -240,6 +273,31 @@ export class MainMenu {
                 color: #ffcccc;
             }
             .mm-profile-action.danger:hover { background: rgba(200, 50, 50, 0.4); }
+
+            .mm-settings-shortcut {
+                width: 100%;
+                display: flex;
+                align-items: center;
+                justify-content: space-between;
+                gap: 10px;
+                padding: 10px;
+                background: rgba(99, 102, 241, 0.18);
+                border: 1px solid rgba(99, 102, 241, 0.45);
+                color: #e7e8ff;
+                border-radius: 6px;
+                cursor: pointer;
+                text-align: left;
+                font-size: 12px;
+                font-family: inherit;
+            }
+            .mm-settings-shortcut:hover { background: rgba(99, 102, 241, 0.32); }
+            .mm-shortcut-where {
+                color: rgba(231, 232, 255, 0.55);
+                font-size: 10px;
+                letter-spacing: 0.6px;
+                text-transform: uppercase;
+                white-space: nowrap;
+            }
 
             .mm-hint {
                 margin: 0;
