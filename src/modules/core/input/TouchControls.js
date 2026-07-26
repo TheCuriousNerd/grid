@@ -168,7 +168,18 @@ export class TouchControls {
             if (kind === 'move') this._showStick(touch.clientX, touch.clientY);
         }
 
-        if (this.gestures.size > 0) event.preventDefault();
+        if (this.gestures.size > 0) {
+            // Mirrors onCanvasMouseDown in core.scene, which blurs before it
+            // cancels for exactly this reason: preventDefault suppresses the
+            // compatibility mouse events, and with them Chromium's focus
+            // transfer. Without this a text field in a managed window keeps
+            // focus — and on a phone keeps the on-screen keyboard up, over the
+            // joystick — while the player is trying to drive. The mouse path
+            // cannot cover this, because a claimed touch never synthesizes the
+            // mousedown that would run it.
+            this.document?.activeElement?.blur?.();
+            event.preventDefault();
+        }
     }
 
     _handleTouchMove(event) {
