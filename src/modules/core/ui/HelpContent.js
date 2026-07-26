@@ -47,7 +47,7 @@ function buildControlsPage(grid) {
         rotateLeft: 'Rotate camera left',
         rotateRight: 'Rotate camera right',
         toggleHelp: 'Help window (this one)',
-        toggleMainMenu: 'Profile menu (switch, create, lock)',
+        toggleMainMenu: 'Profile menu (switch, create, lock, delete)',
         toggleSpaceMap: 'Space map',
         toggleObjectsMenu: 'Objects menu',
         toggleInventory: 'Inventory window',
@@ -138,7 +138,7 @@ const BUILT_IN_HELP_PAGES = [
                     <kbd>SPACE</kbd> to fly up, <kbd>Z</kbd> to fly down,
                     and hold <kbd>L-SHIFT</kbd> to sprint. Double-tap <kbd>SPACE</kbd> to switch to
                     Walk Mode, where a single press jumps. Hold the right mouse button and drag to look around.</li>
-                <li><strong>Open the profile menu</strong> — press <kbd>ESC</kbd> to switch, create, or lock
+                <li><strong>Open the profile menu</strong> — press <kbd>ESC</kbd> to switch, create, lock, or delete
                     a profile. Press <kbd>C</kbd> for your Cyberdeck: profile, avatar, camera, settings,
                     keybinds, widgets, modules, and local data.</li>
                 <li><strong>Explore spaces</strong> — press <kbd>M</kbd> to open the Space Map and hop between
@@ -236,7 +236,7 @@ const BUILT_IN_HELP_PAGES = [
             <p>Placed windows keep their scrolling and resize handle. They cannot be minimized until they
             are brought back to the desktop.</p>
             <h3>Profile menu</h3>
-            <p>Press <kbd>ESC</kbd> to switch, create, or lock a profile — that is all it holds. Settings,
+            <p>Press <kbd>ESC</kbd> to switch, create, lock, or delete a profile — that is all it holds. Settings,
             keybinds, widgets, module settings, personal details, camera controls, modules, and data
             management all live in the Cyberdeck (<kbd>C</kbd>).</p>
             <h3>Default window shortcuts</h3>
@@ -989,7 +989,7 @@ const BUILT_IN_HELP_PAGES = [
                     Grid, including the actions you left unbound.</li>
                 <li>Two actions always keep at least one key: <em>toggleCyberdeck</em>, because the
                     Cyberdeck holds the Keybinds tab, and <em>toggleMainMenu</em>,
-                    because the <kbd>ESC</kbd> menu is the only way to switch, create, or lock a
+                    because the <kbd>ESC</kbd> menu is the only way to switch, create, lock, or delete a
                     profile. If you do lose your way back, the <kbd>ESC</kbd> menu's
                     <strong>Open Settings</strong> button opens the Cyberdeck on its Settings
                     tab.</li>

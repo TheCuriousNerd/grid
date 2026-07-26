@@ -2914,7 +2914,7 @@ test('Cyberdeck Settings owns the startup space that used to live in Spaces & La
 
 test('Cyberdeck Settings keybinds refuse to strand either door back in', async (t) => {
     // toggleCyberdeck is the only way back to this editor, and toggleMainMenu
-    // is the only way to switch, create, or lock a profile.
+    // is the only way to switch, create, lock, or delete a profile.
     const harness = settingsHarness(t, {
         bindings: [
             { key: 'KeyC', action: 'toggleCyberdeck' },
@@ -2938,7 +2938,7 @@ test('Cyberdeck Settings keybinds refuse to strand either door back in', async (
     section.querySelectorAll('.cyb-keybind-clear')[1].click(); // the menu's only key
     assert.deepEqual(harness.bindingCalls, [],
         'the last key for toggleMainMenu is never removed either');
-    assert.match(harness.notifications.at(-1), /switch, create, or lock a profile/);
+    assert.match(harness.notifications.at(-1), /switch, create, lock, or delete a profile/);
 
     section.querySelectorAll('.cyb-keybind-clear')[2].click(); // toggleHelp
     assert.deepEqual(harness.bindingCalls, [{ op: 'remove', key: 'KeyH' }],
@@ -3657,23 +3657,44 @@ test('Settings sections require an owner and a usable definition', (t) => {
     assert.equal(registry.getSection('ext.demo:options').label, 'First');
 });
 
-test('Escape menu exposes switch, create, and lock profile actions', async (t) => {
+test('Escape menu exposes session actions and gates profile deletion on the exact display name', async (t) => {
     const harness = createHarness(t);
     const exits = [];
+    const deletions = [];
     harness.grid.profileManager = {
         getSession: () => ({ profile: { name: 'Local User' } }),
-        exitSession: async (action) => exits.push(action)
+        exitSession: async (action) => exits.push(action),
+        deleteCurrentProfile: async (name) => deletions.push(name)
     };
     const menu = new MainMenu(harness.grid);
     const section = menu._createProfileSessionPanel();
+    menu.container = harness.document.createElement('div');
+    menu.container.appendChild(section);
 
     assert.equal(section.querySelector('.mm-profile-name').textContent, 'Local User');
     assert.deepEqual(
-        section.querySelectorAll('button').map((button) => button.textContent),
-        ['Switch Profile', 'Make New Profile', 'Lock Profile']
+        section.querySelectorAll('.mm-profile-action').map((button) => button.textContent),
+        ['Switch Profile', 'Make New Profile', 'Lock Profile', 'Delete Profile']
     );
     await menu._handleProfileAction('create');
     assert.deepEqual(exits, ['create']);
+
+    section.querySelectorAll('.mm-profile-action')[3].click();
+    const confirmation = section.querySelector('.mm-delete-confirmation');
+    const input = confirmation.querySelector('.mm-delete-input');
+    const yes = confirmation.querySelector('.mm-delete-yes');
+    assert.equal(confirmation.hidden, false);
+    assert.equal(confirmation.querySelector('.mm-delete-profile-name').textContent, 'Local User');
+    assert.equal(yes.disabled, true);
+
+    input.value = 'local user';
+    input.oninput();
+    assert.equal(yes.disabled, true, 'display-name matching is case sensitive');
+    input.value = 'Local User';
+    input.oninput();
+    assert.equal(yes.disabled, false);
+    await yes.onclick();
+    assert.deepEqual(deletions, ['Local User']);
 });
 
 test('Escape menu keeps the profile session and nothing else', (t) => {
@@ -3685,7 +3706,7 @@ test('Escape menu keeps the profile session and nothing else', (t) => {
 
     assert.equal(menu.container.querySelectorAll('.mm-nav-item').length, 0,
         'the Spaces, Keybinds, and Settings tabs are gone');
-    assert.equal(menu.container.querySelectorAll('.mm-profile-action').length, 3);
+    assert.equal(menu.container.querySelectorAll('.mm-profile-action').length, 4);
     for (const moved of [
         'renderSettingsContent', 'renderKeybindsContent', 'renderSpacesContent', 'switchTab'
     ]) {
