@@ -4,6 +4,9 @@ const ROSTER_EVENTS = [
     'request-received', 'request-sent', 'request-rejected',
     'request-cancelled', 'user-blocked', 'user-unblocked'
 ];
+// Roster events arrive in bursts (presence updates fire whenever anyone moves).
+// One frame's worth of coalescing turns a burst into a single rebuild.
+const RENDER_COALESCE_MS = 16;
 const TABS = [
     ['friends', 'Friends'],
     ['requests', 'Requests'],
@@ -40,6 +43,8 @@ export class FriendsWindow {
         // Root element -> the params object WindowManager holds for its window,
         // so a re-render triggered from outside can still record tab changes.
         this._rootParams = new WeakMap();
+        this._renderQueued = false;
+        this._renderTimer = null;
 
         this._onRosterChanged = this._onRosterChanged.bind(this);
     }
@@ -86,6 +91,7 @@ export class FriendsWindow {
     }
 
     destroy() {
+        this._cancelQueuedRender();
         const input = this.grid.modules.get('core.input');
         if (input?.api && this._toggleHandler) {
             input.api.off('toggleFriends', this._toggleHandler);
@@ -182,8 +188,30 @@ export class FriendsWindow {
         };
     }
 
+    // Presence updates arrive whenever anyone moves, so roster events come in
+    // bursts. Rendering each one rebuilds the whole tree — visibly flickering,
+    // resetting scroll, and interrupting whatever is being typed. Coalesce a
+    // burst into one render on the next frame instead.
     _onRosterChanged() {
-        this._renderAll();
+        if (this._renderQueued) return;
+        this._renderQueued = true;
+        // A timer, not requestAnimationFrame: rAF is paused entirely while the
+        // window is hidden, which leaves this coalescer armed and swallowing
+        // every later event. A timer still fires (throttled) when hidden, so
+        // the roster always converges, and it is the same path under test.
+        this._renderTimer = setTimeout(() => {
+            this._renderQueued = false;
+            this._renderTimer = null;
+            // Teardown can land between scheduling and running.
+            if (this.windowManager) this._renderAll();
+        }, RENDER_COALESCE_MS);
+    }
+
+    // Drop a render that has been scheduled but not run.
+    _cancelQueuedRender() {
+        if (this._renderTimer !== null) clearTimeout(this._renderTimer);
+        this._renderTimer = null;
+        this._renderQueued = false;
     }
 
     _renderAll() {
@@ -205,6 +233,20 @@ export class FriendsWindow {
         const tab = root.dataset.tab || 'friends';
         const requests = this.users?.api?.getFriendRequests?.() || { incoming: [], outgoing: [] };
         const blocked = this.users?.api?.getBlockedUsers?.() || [];
+
+        // A rebuild throws away live UI state. A peer moving must not wipe a
+        // half-typed public key, drop focus mid-keystroke, or jump the list
+        // back to the top, so carry those across.
+        const previousInput = root.querySelector?.('.friends-key-input') || null;
+        const carried = previousInput
+            ? {
+                value: previousInput.value,
+                focused: root.ownerDocument?.activeElement === previousInput,
+                selectionStart: previousInput.selectionStart,
+                selectionEnd: previousInput.selectionEnd
+            }
+            : null;
+        const previousScroll = root.querySelector?.('.friends-body')?.scrollTop || 0;
 
         root.innerHTML = '';
 
@@ -233,6 +275,17 @@ export class FriendsWindow {
         if (tab === 'friends') this._renderFriendsTab(body, root);
         else if (tab === 'requests') this._renderRequestsTab(body, requests);
         else this._renderBlockedTab(body, blocked);
+
+        if (previousScroll) body.scrollTop = previousScroll;
+
+        const input = root.querySelector?.('.friends-key-input');
+        if (input && carried) {
+            input.value = carried.value;
+            if (carried.focused) {
+                input.focus?.();
+                input.setSelectionRange?.(carried.selectionStart, carried.selectionEnd);
+            }
+        }
     }
 
     // A friend's stored record is only {publicKey, status, added}; the durable

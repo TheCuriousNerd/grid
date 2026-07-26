@@ -1049,6 +1049,28 @@ export class HelpMenu {
                 padding: 1px 5px;
                 font-size: 12px;
             }
+            /* A command someone has to copy: keep it on one line and let it
+               scroll on its own, rather than wrapping mid-argument or pushing
+               the whole article sideways. Selectable even though the world
+               suppresses selection during drags. */
+            .help-article pre {
+                background: rgba(0,0,0,0.35);
+                border: 1px solid rgba(255,255,255,0.12);
+                border-radius: 6px;
+                padding: 8px 10px;
+                margin: 8px 0;
+                overflow-x: auto;
+                max-width: 100%;
+                user-select: text;
+                -webkit-user-select: text;
+            }
+            .help-article pre code {
+                background: none;
+                padding: 0;
+                white-space: pre;
+                font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+                color: #e0e7ff;
+            }
             .help-article strong { color: #fff; }
             .help-article em { color: #c7d2fe; font-style: normal; }
             .help-article a, .help-empty a {

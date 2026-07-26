@@ -3756,6 +3756,82 @@ test('network quiescence waits for async verified typed listeners', async () => 
     assert.equal(quiesced, true);
 });
 
+test('visiting a peer keeps the objects it can show and drops the rest', () => {
+    // One entity of a type this client has no module for used to reject the
+    // entire snapshot, which made a peer's layer unreachable because of a
+    // single object — and it lands hardest on whichever layer they have
+    // actually built in.
+    const harness = createHarness({ currentUserKey: VISITOR_KEY });
+    const raw = {
+        version: 1,
+        components: [],
+        entities: [
+            { id: 'shown', type: 'core:cube', data: { id: 'shown' } },
+            { id: 'exotic', type: 'addon:not-installed-here', data: { id: 'exotic' } },
+            { id: 'avatar', type: 'core:avatar', data: { id: 'avatar' } },
+            { id: 'also-shown', type: 'core:cube', data: { id: 'also-shown' } }
+        ]
+    };
+
+    const visiting = harness.manager._normalizeWorldSnapshot(raw, -2, { lenient: true });
+    assert.ok(visiting, 'a peer layer is not refused over objects it cannot show');
+    assert.deepEqual(visiting.entities.map((e) => e.id), ['shown', 'also-shown']);
+    assert.equal(harness.manager._lastSnapshotSkipped, 2);
+
+    // Reported out of band: this snapshot gets persisted, and a diagnostic
+    // counter has no business in a saved world.
+    assert.ok(!('skipped' in visiting));
+});
+
+test('id problems are skipped during remapping, not fatal to the layer', () => {
+    // Remapping runs before normalization, so leniency has to reach it too —
+    // otherwise an entity with no usable id still rejects the whole layer
+    // before the lenient normalize path is ever consulted.
+    const harness = createHarness({ currentUserKey: VISITOR_KEY });
+    const raw = {
+        version: 1,
+        components: [],
+        entities: [
+            { id: 'good', type: 'core:cube', data: { id: 'good' } },
+            { type: 'core:cube', data: {} },                        // no id at all
+            { id: 'good', type: 'core:cube', data: { id: 'good' } }, // duplicate
+            { id: 'other', type: 'core:cube', data: { id: 'other' } }
+        ]
+    };
+
+    const visiting = harness.manager._remapRemoteSnapshot(raw, { lenient: true });
+    assert.ok(visiting, 'a peer layer is not refused over unusable ids');
+    assert.equal(visiting.snapshot.entities.length, 2);
+    assert.equal(harness.manager._lastRemapSkipped, 2);
+
+    // Own-world loads still refuse the whole thing rather than dropping data.
+    assert.equal(harness.manager._remapRemoteSnapshot(raw), null);
+});
+
+test('loading your own world stays strict, so nothing is silently deleted', () => {
+    // Dropping an entity here and then persisting the result would remove it
+    // from the user's own world permanently — which is exactly what refusing
+    // to load a layer with unavailable modules prevents.
+    const harness = createHarness();
+    const raw = {
+        version: 1,
+        components: [],
+        entities: [
+            { id: 'keep', type: 'core:cube', data: { id: 'keep' } },
+            { id: 'exotic', type: 'addon:module-not-loaded-yet', data: { id: 'exotic' } }
+        ]
+    };
+
+    assert.equal(harness.manager._normalizeWorldSnapshot(raw, 0), null,
+        'an own-world load with unavailable modules must still be refused whole');
+
+    const clean = harness.manager._normalizeWorldSnapshot({
+        ...raw,
+        entities: [raw.entities[0]]
+    }, 0);
+    assert.deepEqual(clean.entities.map((e) => e.id), ['keep']);
+});
+
 test('remote world replacement applies only when signed by the owner being visited', async (t) => {
     const replacement = {
         version: 1,

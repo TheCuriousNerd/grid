@@ -86,6 +86,9 @@ class Doc {
     querySelectorAll(selector) { return this.body.querySelectorAll(selector); }
 }
 
+// Roster renders are coalesced onto the next frame; wait past that timer.
+const flushRender = () => new Promise((resolve) => setTimeout(resolve, 40));
+
 function harness(t, {
     friends = [],
     peers = [],
@@ -277,7 +280,7 @@ test('requests can be accepted, rejected, blocked, and withdrawn', (t) => {
     assert.deepEqual(calls.at(-1), ['cancel', 'asked']);
 });
 
-test('every open copy re-renders, and each keeps its own tab', (t) => {
+test('every open copy re-renders, and each keeps its own tab', async (t) => {
     const { view, open } = harness(t, { blocked: ['blocked-key'] });
     const first = open().root;
     const second = open({ tab: 'blocked' }).root;
@@ -286,6 +289,7 @@ test('every open copy re-renders, and each keeps its own tab', (t) => {
     assert.equal(second.dataset.tab, 'blocked');
 
     view._onRosterChanged();
+    await flushRender();
 
     assert.equal(first.dataset.tab, 'friends', 'a shared re-render must not reset tabs');
     assert.equal(second.dataset.tab, 'blocked');
@@ -427,7 +431,7 @@ test('the window binds its roster sources once core.network arrives', (t) => {
     assert.equal(netListeners.get('peer-joined').size, 0);
 });
 
-test('the selected tab is written into the params reconstruction reads', (t) => {
+test('the selected tab is written into the params reconstruction reads', async (t) => {
     // WindowManager serializes `kind` + `params` when a window is placed into
     // 3D space. Keeping the tab only in the DOM meant a placed copy came back
     // on whatever tab it was first opened with.
@@ -445,6 +449,7 @@ test('the selected tab is written into the params reconstruction reads', (t) => 
 
     // A re-render driven from outside must not lose the association.
     view._onRosterChanged();
+    await flushRender();
     assert.equal(options.params.tab, 'requests');
 
     // Rebuilding from those params restores the tab.
