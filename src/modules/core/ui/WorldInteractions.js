@@ -23,6 +23,7 @@ import { shouldConfirmObjectDelete } from './DeletionPreferences.js';
 import { keyboardEventTargetsInteractiveUI } from '../input/InputController.js';
 import { createModelGLTFLoader } from '../assets/ModelAssetLoader.js';
 import { hydrateMarkdownView, isMarkdownFile, renderMarkdown } from './MarkdownRenderer.js';
+import { openOutboundLink } from './OutboundLinks.js';
 import {
     attachmentPropertiesForWorldMatrix,
     getParentAttachmentComponent,
@@ -4838,54 +4839,13 @@ export class WorldInteractions {
     }
 
     // A link inside a previewed Markdown file. The file may have come from
-    // another profile or peer, so it never gets to navigate Grid's own window
-    // and never reaches Electron's default popup path — the main window
-    // installs no window-open handler, so `target="_blank"` there would spawn
-    // an unmanaged BrowserWindow. Web pages go to core.browser (or the desktop
-    // bridge that backs it) and only a plain browser tab is left as the
-    // fallback. core.browser is resolved live and still optional here: it can
-    // be disabled for the session like any core module, and the old installable
-    // module is accepted so a profile that has not yet migrated still works.
-    async _openMarkdownLink(url) {
-        const ui = () => this.grid.modules.get('core.ui')?.api;
-        const isWebPage = /^https?:/i.test(String(url || ''));
-        if (isWebPage) {
-            const browser = this.grid.modules.get('core.browser')?.api
-                || this.grid.modules.get('ext.web-browser')?.api;
-            if (typeof browser?.open === 'function') {
-                try {
-                    await browser.open(url, { mode: 'auto' });
-                    return;
-                } catch (error) {
-                    ui()?.showNotification?.(
-                        `Could not open ${url}: ${error?.message || error}`, 4000);
-                    return;
-                }
-            }
-            if (typeof globalThis.gridDesktop?.openBrowserWindow === 'function') {
-                try {
-                    await globalThis.gridDesktop.openBrowserWindow(url);
-                    return;
-                } catch (error) {
-                    ui()?.showNotification?.(
-                        `Could not open ${url}: ${error?.message || error}`, 4000);
-                    return;
-                }
-            }
-        }
-        if (globalThis.gridDesktop) {
-            // Desktop app with no managed target for this link. Showing the
-            // address beats handing it to Electron's default popup path.
-            ui()?.showNotification?.(
-                isWebPage
-                    ? `Enable the Web Browser to open ${url}`
-                    : `This file links to ${url}`,
-                5000
-            );
-            return;
-        }
-        // Plain web build (or a mailto: address there): the host browser owns it.
-        window.open(url, '_blank', 'noopener,noreferrer');
+    // another profile or peer, so it goes through the shared outbound-link
+    // policy (OutboundLinks.js) rather than being allowed to navigate Grid's
+    // own window — the same path Help pages registered by external modules use.
+    _openMarkdownLink(url) {
+        return openOutboundLink(this.grid, url, {
+            nonWebNotice: (target) => `This file links to ${target}`
+        });
     }
 
     // --- Managed file viewer window ---

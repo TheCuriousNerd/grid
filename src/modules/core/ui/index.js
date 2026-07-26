@@ -8,6 +8,7 @@ import { WindowManager } from './WindowManager.js';
 import { WidgetManager } from './WidgetManager.js';
 import { Minimap } from './Minimap.js';
 import { FPSCounter } from './FPSCounter.js';
+import { PushToTalkWidget } from './PushToTalkWidget.js';
 import { ObjectsMenu } from './ObjectsMenu.js';
 import { HelpMenu } from './HelpMenu.js';
 import { HelpRegistry } from './HelpRegistry.js';
@@ -56,6 +57,9 @@ export default {
 
         this.fpsCounter = new FPSCounter(grid, this.widgetManager, ctx);
         this.fpsCounter.init();
+
+        this.pushToTalkWidget = new PushToTalkWidget(grid, this.widgetManager, ctx);
+        this.pushToTalkWidget.init();
 
         this.spaceMap = new SpaceMap(grid, this.windowManager);
         this.spaceMap.init();
@@ -294,7 +298,8 @@ export default {
             this.partyHUD, this.friendsWindow, this.cyberdeck, this.helpMenu,
             this.settingsRegistry, this.helpRegistry, this.objectsMenu,
             this.worldInteractions, this.chatPanel, this.contextMenu,
-            this.spaceMap, this.fpsCounter, this.minimap, this.widgetManager, this.windowManager,
+            this.spaceMap, this.pushToTalkWidget, this.fpsCounter, this.minimap,
+            this.widgetManager, this.windowManager,
             this.mainMenu, this.manager,
         ];
         for (const component of components) {
@@ -307,7 +312,8 @@ export default {
         this.partyHUD = this.friendsWindow = this.cyberdeck = this.helpMenu = this.helpRegistry = this.objectsMenu = null;
         this.settingsRegistry = null;
         this.worldInteractions = this.chatPanel = this.contextMenu = null;
-        this.spaceMap = this.fpsCounter = this.minimap = this.widgetManager = this.windowManager = null;
+        this.spaceMap = this.pushToTalkWidget = this.fpsCounter = null;
+        this.minimap = this.widgetManager = this.windowManager = null;
         this.mainMenu = this.manager = null;
 
         if (windowKinds || widgetState || helpPages || settingsSections) {

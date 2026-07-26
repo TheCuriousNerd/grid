@@ -1,5 +1,6 @@
 import { HELP_PAGES, getHelpPage } from './HelpContent.js';
 import { isHelpPageId } from './HelpRegistry.js';
+import { openOutboundLink, safeOutboundUrl } from './OutboundLinks.js';
 
 const MAX_HELP_TABS = 12;
 const MAX_HELP_HISTORY = 64;
@@ -418,40 +419,103 @@ export class HelpMenu {
         return page ? `${page.icon} ${page.title}` : `Unavailable: ${pageId}`;
     }
 
+    /**
+     * Classify a clicked link inside a rendered page. Pages come from module
+     * authors as well as from Grid, so every link a page carries is claimed
+     * here — an href that reached the document unhandled would navigate Grid's
+     * own window (or, in the desktop app, spawn an unmanaged Electron popup).
+     *
+     * - `{ kind: 'page' }`   another manual page: `#help/<id>` or data-help-page
+     * - `{ kind: 'anchor' }` a section of the page being read
+     * - `{ kind: 'outbound' }` a web or mailto address, for the managed browser
+     * - `{ kind: 'refused' }` anything else (javascript:, file:, relative, …)
+     */
     _helpLinkTarget(target) {
         const link = target?.closest?.('a, [data-help-page]');
         if (!link) return null;
 
         const explicit = link.getAttribute?.('data-help-page') || link.dataset?.helpPage;
-        if (explicit) return isHelpPageId(explicit) || explicit === 'home' ? explicit : null;
-
-        const href = link.getAttribute?.('href') || '';
-        if (!href.startsWith('#help/')) return null;
-        try {
-            const pageId = decodeURIComponent(href.slice('#help/'.length));
-            return isHelpPageId(pageId) || pageId === 'home' ? pageId : null;
-        } catch {
-            return null;
+        if (explicit) {
+            return isHelpPageId(explicit) || explicit === 'home'
+                ? { kind: 'page', pageId: explicit }
+                : { kind: 'refused', href: explicit };
         }
+
+        // An anchor with no href at all is not a link — a builder may be using
+        // it as its own click target, so it stays unclaimed. An href that is
+        // present but empty IS a link: it resolves to the current document, so
+        // following it would reload Grid.
+        const rawHref = link.getAttribute?.('href');
+        if (rawHref === null || rawHref === undefined) return null;
+        const href = String(rawHref).trim();
+        if (!href) return { kind: 'refused', href: rawHref };
+
+        if (href.startsWith('#help/')) {
+            let pageId = null;
+            try {
+                pageId = decodeURIComponent(href.slice('#help/'.length));
+            } catch {
+                return { kind: 'refused', href };
+            }
+            return isHelpPageId(pageId) || pageId === 'home'
+                ? { kind: 'page', pageId }
+                : { kind: 'refused', href };
+        }
+        if (href.startsWith('#')) return { kind: 'anchor', id: href.slice(1) };
+
+        const url = safeOutboundUrl(href);
+        return url ? { kind: 'outbound', url } : { kind: 'refused', href };
     }
 
     _handlePageLink(root, event) {
         if (event.type === 'auxclick' && event.button !== 1) return false;
         if (event.type === 'click' && event.button !== 0) return false;
 
-        const pageId = this._helpLinkTarget(event.target);
-        if (!pageId) return false;
+        const link = this._helpLinkTarget(event.target);
+        if (!link) return false;
 
+        // Consumed whatever the kind: the default action for every one of them
+        // is something Help does not want a page to be able to trigger.
         event.preventDefault?.();
         event.stopPropagation?.();
+
+        if (link.kind === 'anchor') return this._scrollToAnchor(root, link.id);
+        if (link.kind === 'outbound') {
+            void openOutboundLink(this.grid, link.url, {
+                nonWebNotice: (target) => `This help page links to ${target}`
+            });
+            return true;
+        }
+        if (link.kind === 'refused') {
+            console.warn(`[Help] Refused a page link to '${link.href}'`);
+            return false;
+        }
+
         const openInNewTab = event.button === 1
             || event.metaKey
             || event.ctrlKey
             || event.shiftKey
             || event.target?.closest?.('a')?.target === '_blank';
         return openInNewTab
-            ? this._openTab(root, pageId)
-            : this._navigate(root, pageId);
+            ? this._openTab(root, link.pageId)
+            : this._navigate(root, link.pageId);
+    }
+
+    // A page's own section link. Resolved inside the rendered page so a long
+    // module manual can cross-reference itself without an id colliding with
+    // Grid's own DOM (or with a second Help window showing the same page).
+    _scrollToAnchor(root, id) {
+        if (!id) return false;
+        const escaped = globalThis.CSS?.escape?.(id) ?? id;
+        let target = null;
+        try {
+            target = root?._els?.page?.querySelector?.(`#${escaped}`);
+        } catch {
+            return false; // an id that is not a usable selector
+        }
+        if (!target) return false;
+        target.scrollIntoView?.({ block: 'start' });
+        return true;
     }
 
     // --- Page rendering ---
