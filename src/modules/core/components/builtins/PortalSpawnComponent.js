@@ -2,6 +2,7 @@ import * as THREE from 'three';
 
 const SPAWN_SETTING_KEY = 'portalSpawnPoint';
 const MAX_COORDINATE = 1000000;
+const MAX_PUBLIC_KEY_LENGTH = 4096;
 
 function finiteNumber(value, fallback = 0, min = -MAX_COORDINATE, max = MAX_COORDINATE) {
     const numeric = Number(value);
@@ -41,6 +42,12 @@ function getObjectWorldPosition(object) {
 
 function currentUserKey(grid) {
     return grid.modules.get('core.users')?.api?.getCurrentUser?.()?.publicKey || null;
+}
+
+function normalizePublicKey(value) {
+    if (typeof value !== 'string') return null;
+    const key = value.trim();
+    return key && key.length <= MAX_PUBLIC_KEY_LENGTH && !/\s/.test(key) ? key : null;
 }
 
 export function isOwnedPortalLayer(grid, layerId) {
@@ -97,6 +104,23 @@ export class PortalSpawnComponentRuntime {
         return this.context.getComponent()?.properties || {};
     }
 
+    _resolvePortalOwner(properties) {
+        const configuredOwner = normalizePublicKey(properties.targetOwner);
+        if (configuredOwner) return configuredOwner;
+
+        const objectOwner = normalizePublicKey(this.context.object?.data?.owner);
+        if (objectOwner) return objectOwner;
+
+        const spaces = this.context.grid.modules.get('core.spaces')?.api;
+        const hostLayer = Number(this.context.host?.layerId);
+        const worldContext = spaces?.getContext?.() || {};
+        if (worldContext.type === 'visiting' && hostLayer < 0) {
+            return normalizePublicKey(worldContext.owner);
+        }
+        return normalizePublicKey(spaces?.getLayerInfo?.(hostLayer)?.owner)
+            || normalizePublicKey(worldContext.owner);
+    }
+
     _resolveObjectDestination(properties) {
         const requestedId = String(properties.targetObjectId || '').trim();
         const objectId = requestedId === 'self' ? this.context.object?.id : requestedId;
@@ -116,37 +140,85 @@ export class PortalSpawnComponentRuntime {
             ? properties.targetMode
             : 'coordinates';
         let layerId = Number(spaces?.api?.getActiveLayer?.());
+        let ownerPublicKey = null;
         let position;
 
         if (mode === 'object') {
             position = this._resolveObjectDestination(properties);
         } else {
             position = offsetPoint(pointFromProperties(properties), properties);
-            if (mode === 'layer') layerId = Number(properties.targetLayer);
+            if (mode === 'layer') {
+                layerId = Number(properties.targetLayer);
+                ownerPublicKey = this._resolvePortalOwner(properties);
+            }
         }
         if (!position || !Object.values(position).every(Number.isFinite)) return null;
-        if (!Number.isSafeInteger(layerId)) return null;
-        if ((mode === 'layer' || requireOwnedLayer)
-            && !isOwnedPortalLayer(this.context.grid, layerId)) return null;
+        if (!Number.isSafeInteger(layerId) || (mode === 'layer' && layerId < 0)) return null;
+        if (mode === 'layer' && !ownerPublicKey) return null;
+        if (requireOwnedLayer) {
+            const userKey = currentUserKey(this.context.grid);
+            if ((ownerPublicKey && ownerPublicKey !== userKey)
+                || !isOwnedPortalLayer(this.context.grid, layerId)) return null;
+        }
         return {
             layerId,
+            ...(ownerPublicKey ? { ownerPublicKey } : {}),
             position,
             yaw: finiteNumber(properties.yaw, 0, -36000, 36000)
         };
     }
 
+    _isCurrentLayerDestination(spaces, ownerPublicKey, layerId) {
+        const context = spaces?.api?.getContext?.() || {};
+        const userKey = currentUserKey(this.context.grid);
+        if (ownerPublicKey === userKey) {
+            return context.type === 'personal'
+                && Number(spaces?.api?.getActiveLayer?.()) === layerId;
+        }
+        return context.type === 'visiting'
+            && context.owner === ownerPublicKey
+            && Number(context.targetLayer) === layerId;
+    }
+
+    async _enterLayerDestination(spaces, ownerPublicKey, layerId) {
+        if (this._isCurrentLayerDestination(spaces, ownerPublicKey, layerId)) return true;
+
+        const userKey = currentUserKey(this.context.grid);
+        if (ownerPublicKey === userKey) {
+            if (!isOwnedPortalLayer(this.context.grid, layerId)) return false;
+            const context = spaces?.api?.getContext?.() || {};
+            return context.type === 'personal'
+                ? await spaces?.api?.switchLayer?.(layerId) === true
+                : await spaces?.api?.returnHome?.(layerId) === true;
+        }
+
+        // enterUserLayer performs the normal signed, owner-authoritative
+        // permission request. A portal is only a destination and never grants
+        // or raises access to the target layer.
+        return await spaces?.api?.enterUserLayer?.(ownerPublicKey, layerId) === true;
+    }
+
     async _activateDestination(destination) {
         if (!destination || this.destroyed) return false;
         const spaces = this.context.grid.modules.get('core.spaces');
-        const activeLayer = Number(spaces?.api?.getActiveLayer?.());
-        if (destination.layerId !== activeLayer) {
-            if (!isOwnedPortalLayer(this.context.grid, destination.layerId)) return false;
-            const switched = await spaces?.api?.switchLayer?.(destination.layerId);
-            if (!switched) return false;
-            // The successful switch intentionally destroys runtimes from the
-            // previous layer, including this portal. Finish the user-started
-            // navigation against the live scene rather than treating that
-            // expected teardown as cancellation.
+        if (destination.ownerPublicKey) {
+            const entered = await this._enterLayerDestination(
+                spaces,
+                destination.ownerPublicKey,
+                destination.layerId
+            );
+            if (!entered) return false;
+        } else {
+            const activeLayer = Number(spaces?.api?.getActiveLayer?.());
+            if (destination.layerId !== activeLayer) {
+                if (!isOwnedPortalLayer(this.context.grid, destination.layerId)) return false;
+                const switched = await spaces?.api?.switchLayer?.(destination.layerId);
+                if (!switched) return false;
+                // The successful switch intentionally destroys runtimes from
+                // the previous layer, including this portal. Finish the
+                // user-started navigation against the live scene rather than
+                // treating that expected teardown as cancellation.
+            }
         }
         const scene = this.context.grid.modules.get('core.scene');
         return teleportSceneCamera(scene, destination);
@@ -155,8 +227,6 @@ export class PortalSpawnComponentRuntime {
     async activate() {
         const destination = this._resolveConfiguredDestination();
         if (!destination) return false;
-        if (this._properties().targetMode === 'layer'
-            && !isOwnedPortalLayer(this.context.grid, destination.layerId)) return false;
         return await this._activateDestination(destination);
     }
 
@@ -168,7 +238,11 @@ export class PortalSpawnComponentRuntime {
         if (!destination || this.destroyed) return false;
         const storage = this.context.grid.modules.get('core.storage')?.api;
         if (!storage?.setUserSetting) return false;
-        return await storage.setUserSetting(SPAWN_SETTING_KEY, destination) === true;
+        return await storage.setUserSetting(SPAWN_SETTING_KEY, {
+            layerId: destination.layerId,
+            position: destination.position,
+            yaw: destination.yaw
+        }) === true;
     }
 
     async returnToSpawn() {
@@ -202,13 +276,14 @@ export function createPortalSpawnComponentDefinition() {
         type: 'portal-spawn',
         version: 1,
         displayName: 'Portal / Spawn Point',
-        description: 'Teleports the local user to coordinates, an object, or one of their owned layers.',
+        description: 'Teleports the local user to coordinates, an object, or a specific user layer when access is allowed.',
         category: 'Navigation',
         targets: ['object'],
         allowMultiple: true,
         defaultProperties: {
             targetMode: 'coordinates',
             targetObjectId: '',
+            targetOwner: '',
             targetLayer: 0,
             x: 0,
             y: 0,
@@ -226,15 +301,24 @@ export function createPortalSpawnComponentDefinition() {
                 options: [
                     { value: 'coordinates', label: 'Local coordinates' },
                     { value: 'object', label: 'Object' },
-                    { value: 'layer', label: 'Owned layer' }
+                    { value: 'layer', label: 'User layer' }
                 ]
             },
             targetObjectId: {
                 type: 'string', label: 'Target object ID', placeholder: 'Object UUID or self',
                 visibleWhen: { property: 'targetMode', equals: 'object' }
             },
+            targetOwner: {
+                type: 'string',
+                label: 'Layer owner public key',
+                description: "Leave blank to use the portal object's owner.",
+                placeholder: "Blank uses this portal's owner",
+                maxLength: MAX_PUBLIC_KEY_LENGTH,
+                pattern: '^\\S*$',
+                visibleWhen: { property: 'targetMode', equals: 'layer' }
+            },
             targetLayer: {
-                type: 'integer', label: 'Owned layer ID', min: 0, max: 1000000, step: 1,
+                type: 'integer', label: 'Layer ID', min: 0, max: 1000000, step: 1,
                 visibleWhen: { property: 'targetMode', equals: 'layer' }
             },
             x: {
