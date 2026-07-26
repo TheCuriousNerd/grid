@@ -4,6 +4,13 @@
 // the first 16 alphanumeric characters of the public key, or 'default' when no
 // identity was loaded at save time.
 const IDENTITY_SCOPED_DOCUMENT = /^(?:inventory|object_templates|world_saves)_([A-Za-z0-9]*)\.json$/;
+const LEGACY_MIGRATION_EXCLUSIONS = new Set([
+    'plaza_state.json',
+    // The server does not expose these catalogs through the renderer storage
+    // API, but excluding them here keeps alternate transports just as safe.
+    'blob_metadata.json',
+    'blob_references.json'
+]);
 
 // The part of a profile id that reaches a filename. Two profiles whose ids
 // reduce to the same value would share every scoped document, so ProfileManager
@@ -18,6 +25,35 @@ export function profileFileId(profileId) {
 export function profileScopedFile(profileId, filename) {
     const id = profileFileId(profileId);
     return id ? `profile_${id}_${filename}` : filename;
+}
+
+function identityScope(publicKey) {
+    return String(publicKey || '').replace(/[^a-zA-Z0-9]/g, '').slice(0, 16) || null;
+}
+
+function identityScopeOfDocument(filename) {
+    const match = typeof filename === 'string'
+        ? IDENTITY_SCOPED_DOCUMENT.exec(filename)
+        : null;
+    return match ? match[1] : null;
+}
+
+export function isLegacyProfileDocument(filename) {
+    return typeof filename === 'string'
+        && !filename.startsWith('profile_')
+        && filename !== 'profiles_index.json'
+        && !LEGACY_MIGRATION_EXCLUSIONS.has(filename);
+}
+
+// A legacy profile owns all of the old unprefixed documents except a
+// per-identity stash whose public-key suffix belongs to somebody else. Keep
+// this rule shared by migration and deletion: a failed migration leaves these
+// exact source files behind for a later retry or explicit profile deletion.
+export function isOwnedLegacyProfileDocument(filename, publicKey) {
+    if (!isLegacyProfileDocument(filename)) return false;
+    const scope = identityScopeOfDocument(filename);
+    const ownerScope = identityScope(publicKey);
+    return scope === null || (ownerScope !== null && scope === ownerScope);
 }
 
 export class StorageManager {
@@ -183,35 +219,13 @@ export class StorageManager {
         }
     }
 
-    _isLegacyProfileDocument(filename) {
-        return typeof filename === 'string'
-            && !filename.startsWith('profile_')
-            && filename !== 'profiles_index.json'
-            && !this._isMachineFile(filename);
-    }
-
-    // The identity a per-identity document belongs to, or null when the document
-    // is not scoped to one (space state, user settings, chat rooms).
-    _identityScopeOf(filename) {
-        const match = typeof filename === 'string'
-            ? IDENTITY_SCOPED_DOCUMENT.exec(filename)
-            : null;
-        return match ? match[1] : null;
-    }
-
-    _currentIdentityScope() {
-        const key = this.profileSession?.profile?.publicKey || '';
-        return key.replace(/[^a-zA-Z0-9]/g, '').slice(0, 16) || null;
-    }
-
     async completeLegacyFileMigration() {
         if (!this.filePrefix || !this.legacyFiles) return true;
         const files = await this._listPhysicalFiles();
         if (!files) return false;
 
         const physicalFiles = new Set(files);
-        const legacyDocuments = files.filter((filename) => this._isLegacyProfileDocument(filename));
-        const currentScope = this._currentIdentityScope();
+        const legacyDocuments = files.filter(isLegacyProfileDocument);
         const foreign = [];
         for (const filename of legacyDocuments) {
             // A stash belonging to another identity must not be swept up here.
@@ -219,8 +233,10 @@ export class StorageManager {
             // where its rightful owner can never read it and this profile never
             // looks for it, so leave it at the data root for the owner's own
             // migration to pick up.
-            const scope = this._identityScopeOf(filename);
-            if (scope !== null && scope !== currentScope) {
+            if (!isOwnedLegacyProfileDocument(
+                filename,
+                this.profileSession?.profile?.publicKey
+            )) {
                 foreign.push(filename);
                 continue;
             }
