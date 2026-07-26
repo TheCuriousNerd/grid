@@ -2,8 +2,8 @@
  * SpaceMap - a window (M key) for navigating spaces and managing layers.
  *
  * Five tabs:
- *  - Map: current context, Plaza/home navigation, loaded-layer composition,
- *    active-layer switching, overlays, and visual priority.
+ *  - Map: Local and Network sub-tabs for loaded personal-layer composition
+ *    and accessible layers advertised by connected peers, plus navigation.
  *  - Layers: layer loading and management — load/unload, add, rename, delete.
  *  - Access: per-layer visibility and explicit Viewer/Editor/Admin grants.
  *  - Saves: per-user world snapshots; everyone can save, only an owner can
@@ -95,6 +95,7 @@ export class SpaceMap {
         this.grid.modules.on('layer:runtime-retention-changed', refresh);
         this.grid.modules.on('layer:overlay-changed', refresh);
         this.grid.modules.on('layer:reordered', refresh);
+        this.grid.modules.on('network-layers:changed', refresh);
         this.grid.modules.on('context:changed', refresh);
         this.grid.modules.on('permissions:changed', refresh);
         this.grid.modules.on('space:loaded', refresh);
@@ -344,6 +345,51 @@ export class SpaceMap {
 
     // --- Map tab ---
     _renderMapTab(root, spacesModule) {
+        const mapSource = root.dataset.mapSource === 'network' ? 'network' : 'local';
+        root.dataset.mapSource = mapSource;
+        root.appendChild(this._buildMapSourceTabs(root, spacesModule));
+
+        if (mapSource === 'network') {
+            this._renderNetworkMapTab(root, spacesModule);
+            return;
+        }
+
+        this._renderLocalMapTab(root, spacesModule);
+    }
+
+    _buildMapSourceTabs(root, spacesModule) {
+        const tabs = document.createElement('div');
+        tabs.className = 'sm-map-tabs';
+        tabs.setAttribute('role', 'tablist');
+        tabs.setAttribute('aria-label', 'Layer source');
+
+        for (const [id, label] of [['local', 'Local'], ['network', 'Network']]) {
+            const button = document.createElement('button');
+            const active = root.dataset.mapSource === id;
+            button.className = `sm-map-tab ${active ? 'active' : ''}`;
+            button.type = 'button';
+            button.textContent = label;
+            button.dataset.mapSourceId = id;
+            button.dataset.focusKey = `map-source-${id}`;
+            button.setAttribute('role', 'tab');
+            button.setAttribute('aria-selected', active ? 'true' : 'false');
+            button.onclick = () => {
+                root.dataset.mapSource = id;
+                if (id === 'network') {
+                    root.dataset.networkLayersRequested = 'true';
+                    spacesModule.api.refreshNetworkLayers?.({ force: true });
+                }
+                this._renderBody(root);
+                queueMicrotask(() => {
+                    root.querySelector?.(`.sm-map-tab[data-map-source-id="${id}"]`)?.focus?.();
+                });
+            };
+            tabs.appendChild(button);
+        }
+        return tabs;
+    }
+
+    _renderLocalMapTab(root, spacesModule) {
         const context = spacesModule.api.getContext?.() || { type: 'personal' };
         const inPlaza = context.type === 'plaza';
 
@@ -416,12 +462,6 @@ export class SpaceMap {
             nav.appendChild(homeBtn);
         }
         if (nav.children.length) root.appendChild(nav);
-
-        // Visiting someone: their layers with permission info
-        if (context.type === 'visiting' && context.owner) {
-            root.appendChild(this._buildSection('Layers', this._buildVisitingLayerList(spacesModule, context)));
-            return;
-        }
 
         // Personal map composition: only active or explicitly loaded runtimes
         // belong here. The Layers tab remains the inventory of every layer.
@@ -507,6 +547,117 @@ export class SpaceMap {
         composition.append(hint, layerList);
         root.appendChild(this._buildSection('Loaded Layers', composition));
 
+    }
+
+    _renderNetworkMapTab(root, spacesModule) {
+        if (root.dataset.networkLayersRequested !== 'true') {
+            root.dataset.networkLayersRequested = 'true';
+            queueMicrotask(() => spacesModule.api.refreshNetworkLayers?.());
+        }
+
+        const network = this.grid.modules.get('core.network');
+        const connected = network?.api?.getConnectionStatus?.() === 'connected';
+        const peers = connected ? (network?.api?.getPeers?.() || []) : [];
+        const layers = connected ? (spacesModule.api.listNetworkLayers?.() || []) : [];
+        const context = spacesModule.api.getContext?.() || { type: 'personal' };
+
+        const header = document.createElement('div');
+        header.className = 'sm-network-map-header';
+
+        const summary = document.createElement('div');
+        summary.className = 'sm-network-map-summary';
+        if (!connected) {
+            summary.textContent = 'Connect to the network to discover accessible layers.';
+        } else {
+            const peerLabel = `${peers.length} connected ${peers.length === 1 ? 'peer' : 'peers'}`;
+            const layerLabel = `${layers.length} accessible ${layers.length === 1 ? 'layer' : 'layers'}`;
+            summary.textContent = `${layerLabel} from ${peerLabel}`;
+        }
+        header.appendChild(summary);
+
+        const refresh = document.createElement('button');
+        refresh.className = 'sm-btn';
+        refresh.type = 'button';
+        refresh.textContent = 'Refresh';
+        refresh.dataset.focusKey = 'refresh-network-layers';
+        refresh.disabled = !connected;
+        refresh.onclick = () => {
+            spacesModule.api.refreshNetworkLayers?.({ force: true });
+        };
+        header.appendChild(refresh);
+        root.appendChild(header);
+
+        const list = document.createElement('div');
+        list.className = 'sm-list sm-network-layer-list';
+        list.dataset.layerList = 'network';
+
+        if (!layers.length) {
+            list.appendChild(this._buildNotice(connected
+                ? 'No accessible network layers are currently being shared with you.'
+                : 'Network layers will appear here after you connect.'));
+        }
+
+        const accessLabels = ['No Access', 'Viewer', 'Editor', 'Admin', 'Owner'];
+        for (const layer of layers) {
+            const row = document.createElement('div');
+            const viewing = context.type === 'visiting'
+                && context.owner === layer.ownerPublicKey
+                && (context.targetLayer ?? 0) === layer.id;
+            row.className = `sm-layer-item sm-network-layer-item ${viewing ? 'active' : ''}`;
+            row.dataset.networkLayerOwner = layer.ownerPublicKey;
+            row.dataset.networkLayerId = String(layer.id);
+
+            const info = document.createElement('div');
+            info.className = 'sm-layer-info';
+
+            const number = document.createElement('span');
+            number.className = 'sm-layer-num';
+            number.textContent = String(layer.id);
+
+            const description = document.createElement('span');
+            description.className = 'sm-layer-space';
+            description.textContent = layer.name || `Layer ${layer.id}`;
+
+            const owner = document.createElement('span');
+            owner.className = 'sm-layer-sub';
+            const access = accessLabels[layer.accessLevel] || accessLabels[1];
+            owner.textContent = `${layer.ownerName || 'Unknown User'} · ${access}`;
+            description.appendChild(owner);
+            info.append(number, description);
+
+            const actions = document.createElement('div');
+            actions.className = 'sm-layer-actions';
+            if (viewing) {
+                const badge = document.createElement('span');
+                badge.className = 'sm-active-badge';
+                badge.textContent = 'Viewing';
+                actions.appendChild(badge);
+            } else {
+                const visit = document.createElement('button');
+                visit.className = 'sm-btn';
+                visit.type = 'button';
+                visit.textContent = 'Visit';
+                visit.dataset.focusKey = `visit-network-layer-${layer.ownerPublicKey}-${layer.id}`;
+                visit.onclick = async () => {
+                    visit.disabled = true;
+                    try {
+                        await spacesModule.api.enterUserLayer?.(layer.ownerPublicKey, layer.id);
+                    } finally {
+                        this._refreshAll();
+                    }
+                };
+                actions.appendChild(visit);
+            }
+
+            row.setAttribute(
+                'aria-label',
+                `${layer.name}, layer ${layer.id}, shared by ${layer.ownerName}, ${access}`
+            );
+            row.append(info, actions);
+            list.appendChild(row);
+        }
+
+        root.appendChild(this._buildSection('Available Layers', list));
     }
 
     _getLayerView(root, tab) {
@@ -1812,6 +1963,40 @@ export class SpaceMap {
                 color: #c7d2fe;
             }
 
+            .sm-map-tabs {
+                display: grid;
+                grid-template-columns: repeat(2, minmax(0, 1fr));
+                gap: 4px;
+                padding: 3px;
+                border: 1px solid rgba(255,255,255,0.1);
+                border-radius: 8px;
+                background: rgba(255,255,255,0.035);
+            }
+            .sm-map-tab {
+                border: 0;
+                border-radius: 6px;
+                background: transparent;
+                color: rgba(255,255,255,0.52);
+                cursor: pointer;
+                font: inherit;
+                font-size: 12px;
+                font-weight: 650;
+                padding: 7px 10px;
+            }
+            .sm-map-tab:hover {
+                background: rgba(255,255,255,0.07);
+                color: rgba(255,255,255,0.9);
+            }
+            .sm-map-tab.active {
+                background: rgba(99,102,241,0.22);
+                color: #dbe2ff;
+                box-shadow: inset 0 0 0 1px rgba(129,140,248,0.28);
+            }
+            .sm-map-tab:focus-visible {
+                outline: 2px solid #a5b4fc;
+                outline-offset: 1px;
+            }
+
             .sm-context-info {
                 padding: 8px 12px;
                 font-size: 12px;
@@ -2064,6 +2249,26 @@ export class SpaceMap {
                 justify-content: flex-end;
             }
             .sm-layer-list.grid .sm-layer-sub {
+                display: block;
+                margin: 2px 0 0;
+            }
+            .sm-network-map-header {
+                display: flex;
+                align-items: center;
+                justify-content: space-between;
+                gap: 10px;
+            }
+            .sm-network-map-summary {
+                color: rgba(255,255,255,0.52);
+                font-size: 11px;
+                line-height: 1.4;
+            }
+            .sm-network-layer-item .sm-layer-space {
+                display: flex;
+                flex-direction: column;
+                min-width: 0;
+            }
+            .sm-network-layer-item .sm-layer-sub {
                 display: block;
                 margin: 2px 0 0;
             }
