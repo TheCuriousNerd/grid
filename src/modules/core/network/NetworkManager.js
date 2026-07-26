@@ -1,6 +1,10 @@
 import { NetworkPanel } from '../ui/NetworkPanel.js';
 
 const IDENTIFY_FALLBACK_MS = 750;
+// Servers relay this connection's identity proof to the rest of the mesh, and
+// a relayed proof expires. Re-sign well inside that window so a long-lived
+// session is never announced to a newly joined server with a proof it rejects.
+const IDENTIFY_REFRESH_MS = 2 * 60_000;
 // Frames other modules hand us before identify completes are held, not sent.
 // The window is one challenge round-trip over loopback, so this only has to
 // absorb a burst — past it, dropping beats growing without bound.
@@ -217,6 +221,7 @@ export class NetworkManager {
         this.maxReconnectDelay = 30000;
         this.nextReconnectAt = null;
         this._identifyFallbackTimer = null;
+        this._identifyRefreshTimer = null;
         // The server drops any socket that speaks before it identifies, and
         // identify now waits for the server's challenge. Frames other modules
         // hand us in that window wait here instead of killing the connection.
@@ -317,6 +322,8 @@ export class NetworkManager {
             console.log('Disconnected from Grid Network');
             clearTimeout(this._identifyFallbackTimer);
             this._identifyFallbackTimer = null;
+            clearTimeout(this._identifyRefreshTimer);
+            this._identifyRefreshTimer = null;
             this._identifySent = false;
             this._pendingSends = [];
             this.connectedAt = null;
@@ -361,6 +368,10 @@ export class NetworkManager {
         if (this._identifyFallbackTimer) {
             clearTimeout(this._identifyFallbackTimer);
             this._identifyFallbackTimer = null;
+        }
+        if (this._identifyRefreshTimer) {
+            clearTimeout(this._identifyRefreshTimer);
+            this._identifyRefreshTimer = null;
         }
         if (this.pingInterval) {
             clearInterval(this.pingInterval);
@@ -447,6 +458,21 @@ export class NetworkManager {
             this._flushPendingSends();
             this._startLatencySampling();
         }
+
+        // Keep re-proving against the same nonce. The challenge binds the proof
+        // to this connection and does not go stale; what ages is the signed
+        // timestamp the rest of the mesh checks.
+        if (proof) this._scheduleIdentifyRefresh(normalizedChallenge);
+    }
+
+    _scheduleIdentifyRefresh(challenge) {
+        clearTimeout(this._identifyRefreshTimer);
+        this._identifyRefreshTimer = setTimeout(() => {
+            this._identifyRefreshTimer = null;
+            this._identify(challenge).catch((error) => {
+                console.warn('[Network] Could not refresh profile proof:', error);
+            });
+        }, IDENTIFY_REFRESH_MS);
     }
 
     // Anything sent between 'open' and the identify frame would reach the

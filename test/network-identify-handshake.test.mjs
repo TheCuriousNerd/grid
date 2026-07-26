@@ -14,6 +14,13 @@ import { startServer } from '../server/server.js';
 // that ordering broke, each of which killed every renderer socket on open and
 // left the network UI stuck in "Reconnecting" forever.
 
+// NetworkManager.send() reads WebSocket.OPEN off the global scope, which older
+// runtimes do not provide. Importing ws here only binds it in this module, so
+// install it globally for the unit tests rather than depending on the runtime.
+if (typeof globalThis.WebSocket === 'undefined') {
+    globalThis.WebSocket = WebSocket;
+}
+
 // A socket stand-in: NetworkManager.send only needs readyState and send().
 function fakeSocket() {
     return {
