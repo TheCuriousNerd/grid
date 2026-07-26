@@ -2653,6 +2653,109 @@ test('layer responses require a fresh signature from the requested owner', async
     assert.equal(accepted.worldRevision, 4);
 });
 
+test('a verified layer response survives an owner reconnect roster race', async () => {
+    const harness = createHarness({
+        currentUserKey: VISITOR_KEY,
+        context: { type: 'visiting', owner: OWNER_KEY, targetLayer: 7 },
+        activeLayer: VISITING_LAYER,
+        layerOwner: OWNER_KEY
+    });
+    harness.networkApi.getPeerById = () => null;
+    const response = harness.manager._waitForLayerResponse('reconnect-request', OWNER_KEY);
+
+    harness.manager._onLayerResponse({
+        type: 'space-layer-response',
+        payload: {
+            requestId: 'reconnect-request',
+            ownerPublicKey: OWNER_KEY,
+            layerId: 7,
+            denied: false,
+            worldRevision: 5,
+            snapshot: { entities: [] }
+        },
+        timestamp: Date.now(),
+        fromPeerId: 'new-owner-peer-id',
+        signer: OWNER_KEY,
+        verified: true
+    });
+
+    assert.equal((await response).worldRevision, 5);
+});
+
+test('signed layer requests authenticate by signer and answer by stable public key', async () => {
+    const harness = createHarness();
+    harness.networkApi.getPeerById = () => null;
+    const responses = [];
+    harness.networkApi.sendSignedToPublicKey = async (publicKey, type, payload) => {
+        responses.push({ publicKey, type, payload });
+        return true;
+    };
+
+    await harness.manager._onLayerRequest({
+        type: 'space-layer-request',
+        payload: {
+            requestId: 'signed-request',
+            ownerPublicKey: OWNER_KEY,
+            layerId: PERSONAL_LAYER
+        },
+        timestamp: Date.now(),
+        fromPeerId: 'reconnected-visitor-peer',
+        signer: VISITOR_KEY,
+        verified: true
+    });
+
+    assert.equal(responses.length, 1);
+    assert.equal(responses[0].publicKey, VISITOR_KEY);
+    assert.equal(responses[0].type, 'space-layer-response');
+    assert.equal(responses[0].payload.requestId, 'signed-request');
+    assert.equal(responses[0].payload.denied, false);
+});
+
+test('remote layer entry sends a signed request addressed by owner public key', async () => {
+    const harness = createHarness({
+        currentUserKey: VISITOR_KEY,
+        context: { type: 'visiting', owner: OWNER_KEY, targetLayer: 7 },
+        activeLayer: VISITING_LAYER,
+        layerOwner: OWNER_KEY
+    });
+    harness.addEntity(makeEntity('old-remote', 'core:cube'));
+    const requests = [];
+    harness.networkApi.sendToPublicKey = () => {
+        assert.fail('signed public-key routing should be preferred');
+    };
+    harness.networkApi.sendSignedToPublicKey = async (publicKey, type, payload) => {
+        requests.push({ publicKey, type, payload });
+        queueMicrotask(() => harness.manager._onLayerResponse({
+            type: 'space-layer-response',
+            payload: {
+                requestId: payload.requestId,
+                ownerPublicKey: OWNER_KEY,
+                layerId: 7,
+                denied: false,
+                worldRevision: 6,
+                snapshot: {
+                    spaceId: 'remote-space',
+                    entities: [makeSavedEntity('fresh-remote', 'core:sphere')]
+                }
+            },
+            timestamp: Date.now(),
+            fromPeerId: 'owner-peer',
+            signer: OWNER_KEY,
+            verified: true
+        }));
+        return true;
+    };
+
+    assert.equal(await harness.manager.enterUserLayer(OWNER_KEY, 7), true);
+    assert.equal(requests.length, 1);
+    assert.equal(requests[0].publicKey, OWNER_KEY);
+    assert.equal(requests[0].type, 'space-layer-request');
+    assert.deepEqual(
+        [...harness.manager.layerEntities.get(VISITING_LAYER)],
+        ['fresh-remote']
+    );
+});
+
 test('signed deltas received during layer entry apply after the signed snapshot', async () => {
     const harness = createHarness({
         currentUserKey: VISITOR_KEY,

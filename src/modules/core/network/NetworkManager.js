@@ -542,7 +542,7 @@ export class NetworkManager {
             case 'ping':
                 // Try to find name, otherwise use ID
                 const sender = this.peers.find(p => p.id === msg.from);
-                const name = sender ? sender.name : 'Unknown';
+                const name = sender?.name || msg.fromName || 'Unknown';
 
                 if (ui?.showNotification) {
                     ui.showNotification(`Ping from ${name}!`);
@@ -750,10 +750,11 @@ export class NetworkManager {
     }
 
     // Messaging methods
-    sendMessage(peerId, data) {
+    sendMessage(peerId, data, { targetPublicKey = null } = {}) {
         this.send({
             type: 'direct-message',
             targetId: peerId,
+            ...(targetPublicKey ? { targetPublicKey } : {}),
             data: data
         });
     }
@@ -770,8 +771,27 @@ export class NetworkManager {
             console.log('[Network] Available peers:', this.peers.map(p => ({ id: p.id, publicKey: p.publicKey?.slice(0, 8) })));
             return false;
         }
-        this.sendMessage(peer.id, data);
+        this.sendMessage(peer.id, data, { targetPublicKey: publicKey });
         return true;
+    }
+
+    async sendSignedToPublicKey(publicKey, type, payload) {
+        if (!this.crypto || !publicKey) return false;
+
+        const messageData = {
+            type,
+            payload,
+            timestamp: this.getNetworkTime(),
+            clockId: this.getNetworkClockId()
+        };
+        const signed = await this.crypto.api.sign(messageData);
+        const sent = this.sendToPublicKey(publicKey, {
+            signed: true,
+            data: signed.data,
+            signature: signed.signature,
+            signer: signed.signer
+        });
+        return sent ? signed : false;
     }
 
     broadcast(data) {
@@ -815,7 +835,8 @@ export class NetworkManager {
     _pingPeer(peer) {
         this.send({
             type: 'ping',
-            targetId: peer.id
+            targetId: peer.id,
+            ...(peer.publicKey ? { targetPublicKey: peer.publicKey } : {})
         });
 
         const ui = this.ui?.api;
@@ -1449,8 +1470,10 @@ export class NetworkManager {
                     console.log(`[Network] Attempting to enter ${layerName} (layer ${layer.id}) for user ${publicKey?.slice(0, 8)}...`);
                     if (spaces?.api?.enterUserLayer) {
                         try {
-                            await spaces.api.enterUserLayer(publicKey, layer.id);
-                            ui?.showNotification?.(`Entering ${layerName}...`);
+                            const entered = await spaces.api.enterUserLayer(publicKey, layer.id);
+                            if (entered) {
+                                ui?.showNotification?.(`Entered ${layerName}`);
+                            }
                         } catch (error) {
                             console.error(`[Network] Failed to enter ${layerName}:`, error);
                             ui?.showNotification?.(`Failed to enter ${layerName}`);
