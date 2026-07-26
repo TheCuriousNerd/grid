@@ -218,6 +218,7 @@ specifications and intentionally describe more than the current runtime.
 | [Permissions](./docs/PERMISSIONS.md) | Mixed specification | Current layer/object mutation model plus planned module capability catalog |
 | [MVP Task List](./docs/MVP_TASK_LIST.md) | Status/history | MVP completion record, post-MVP work, remaining hardening |
 | [Component Power Roadmap](./docs/COMPONENT_ROADMAP.md) | Roadmap | Landed component tiers and remaining engine/VFX work |
+| [Layer & Prefab Source Control](./docs/LAYER_SOURCE_CONTROL.md) | Proposal | Content-addressed commit history, fork/branch/diff/merge/review design for layers and Prefabs |
 
 ## What is next?
 
