@@ -877,11 +877,15 @@ transforms, and never enter raycasting or serialized snapshots.
 
 `portal-spawn` can provide its own interaction affordance or be invoked by a
 generic component action. It teleports the local user to coordinates, another
-object plus an offset, or coordinates in one of the current user's owned
-layers, with an optional arrival yaw. `set-spawn` stores a durable personal
-spawn only for an owned layer; `return-to-spawn` validates that ownership again
-before switching and teleporting. Portal activation moves no world objects and
-clears pre-teleport camera momentum.
+object plus an offset, or coordinates in a specific user's layer, with an
+optional arrival yaw. A layer destination consists of an owner public key and a
+layer ID; when the owner is left blank it resolves to the portal object's owner,
+so layer `0` naturally means that owner's home layer. Remote travel uses the
+normal owner-authoritative layer-entry request and a portal never grants or
+raises permission to enter its destination. `set-spawn` stores a durable
+personal spawn only for a layer owned by the current user; `return-to-spawn`
+validates that ownership again before switching and teleporting. Portal
+activation moves no world objects and clears pre-teleport camera momentum.
 
 ### Space Spawn Point
 
