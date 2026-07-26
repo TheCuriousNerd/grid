@@ -720,9 +720,9 @@ export class ObjectsMenu {
             }
             .objects-menu-row {
                 display: grid;
-                grid-template-columns: 20px 22px minmax(0, 1fr) auto 22px;
+                grid-template-columns: 20px 16px 22px minmax(0, 1fr) auto 22px;
                 align-items: center;
-                gap: 6px;
+                gap: 5px;
                 min-height: 43px;
                 box-sizing: border-box;
                 margin-bottom: 2px;
@@ -869,6 +869,44 @@ export class ObjectsMenu {
             .objects-menu-row-lock:disabled {
                 cursor: not-allowed;
                 opacity: 0.28;
+            }
+            .objects-menu-row-expander,
+            .objects-menu-row-expander-spacer {
+                width: 16px;
+                height: 22px;
+                box-sizing: border-box;
+            }
+            .objects-menu-row-expander {
+                display: inline-flex;
+                align-items: center;
+                justify-content: center;
+                padding: 0;
+                border: 1px solid transparent;
+                border-radius: 4px;
+                background: transparent;
+                color: #858594;
+                cursor: pointer;
+                opacity: 0.72;
+                transition: opacity 100ms ease, color 100ms ease,
+                    background 100ms ease, border-color 100ms ease;
+            }
+            .objects-menu-row-expander svg {
+                width: 10px;
+                height: 10px;
+                pointer-events: none;
+                transition: transform 120ms ease;
+            }
+            .objects-menu-row-expander[aria-expanded="false"] svg {
+                transform: rotate(-90deg);
+            }
+            .objects-menu-row:hover .objects-menu-row-expander,
+            .objects-menu-row-expander:focus-visible { opacity: 1; }
+            .objects-menu-row-expander:hover,
+            .objects-menu-row-expander:focus-visible {
+                border-color: rgba(255,255,255,0.14);
+                background: rgba(255,255,255,0.08);
+                color: #f2f2f7;
+                outline: 0;
             }
             .objects-menu-row-icon {
                 display: inline-flex;
@@ -1021,7 +1059,11 @@ export class ObjectsMenu {
     _buildOptions() {
         const root = document.createElement('div');
         root.className = 'objects-menu-root';
-        root._objectsMenuState = { query: '', selectionAnchorId: null };
+        root._objectsMenuState = {
+            query: '',
+            selectionAnchorId: null,
+            collapsedEntityIds: new Set()
+        };
 
         const toolbar = document.createElement('div');
         toolbar.className = 'objects-menu-toolbar';
@@ -1456,6 +1498,10 @@ export class ObjectsMenu {
 
     _renderRoot(root) {
         if (!root) return;
+        root._objectsMenuState ||= {};
+        if (!(root._objectsMenuState.collapsedEntityIds instanceof Set)) {
+            root._objectsMenuState.collapsedEntityIds = new Set();
+        }
         const list = root.querySelector('.objects-menu-list');
         const count = root.querySelector('.objects-menu-summary-count');
         const scope = root.querySelector('.objects-menu-summary-scope');
@@ -1479,6 +1525,9 @@ export class ObjectsMenu {
                 && matchesEntityQuery(entity, query)
             ),
             { ...this.preferences, manualOrder: this.manualOrder }
+        );
+        root._objectsMenuState.listedEntityIds = new Set(
+            filtered.map((entity) => String(entity.id))
         );
 
         count.dataset.listSummary = `${filtered.length} of ${current.length}`;
@@ -1504,8 +1553,23 @@ export class ObjectsMenu {
             return;
         }
 
-        for (const { entity, depth, parentId } of arrangeObjectMenuHierarchy(filtered)) {
-            list.appendChild(this._buildEntityRow(entity, root, depth, parentId));
+        const hierarchy = arrangeObjectMenuHierarchy(filtered);
+        const parentIds = new Set(
+            hierarchy.map(({ parentId }) => parentId).filter(Boolean)
+        );
+        const collapsedIds = root._objectsMenuState?.collapsedEntityIds || new Set();
+        const hiddenIds = new Set();
+        for (const { entity, depth, parentId } of hierarchy) {
+            const entityId = String(entity.id);
+            if (parentId && (collapsedIds.has(parentId) || hiddenIds.has(parentId))) {
+                hiddenIds.add(entityId);
+                continue;
+            }
+            const hasChildren = parentIds.has(entityId);
+            list.appendChild(this._buildEntityRow(entity, root, depth, parentId, {
+                hasChildren,
+                expanded: hasChildren && !collapsedIds.has(entityId)
+            }));
         }
         this._updateSelectionSummary(root);
         restoreScroll();
@@ -1525,6 +1589,9 @@ export class ObjectsMenu {
         if (element.classList?.contains('objects-menu-row-lock')) {
             return { entityId: row.dataset.entityId, control: 'movement-lock' };
         }
+        if (element.classList?.contains('objects-menu-row-expander')) {
+            return { entityId: row.dataset.entityId, control: 'expander' };
+        }
         if (element.classList?.contains('objects-menu-tag')) {
             return { entityId: row.dataset.entityId, control: 'tag', tag: element.textContent };
         }
@@ -1542,6 +1609,8 @@ export class ObjectsMenu {
             target = row.querySelector('.objects-menu-row-action');
         } else if (descriptor.control === 'movement-lock') {
             target = row.querySelector('.objects-menu-row-lock');
+        } else if (descriptor.control === 'expander') {
+            target = row.querySelector('.objects-menu-row-expander');
         } else if (descriptor.control === 'tag') {
             target = [...row.querySelectorAll('.objects-menu-tag')]
                 .find((chip) => chip.textContent === descriptor.tag);
@@ -1576,7 +1645,10 @@ export class ObjectsMenu {
         list.appendChild(empty);
     }
 
-    _buildEntityRow(entity, root, depth = 0, parentId = null) {
+    _buildEntityRow(entity, root, depth = 0, parentId = null, {
+        hasChildren = false,
+        expanded = false
+    } = {}) {
         const row = document.createElement('div');
         row.className = 'objects-menu-row';
         row.dataset.entityId = String(entity.id);
@@ -1590,6 +1662,7 @@ export class ObjectsMenu {
         row.classList.toggle('selected', selected);
         row.setAttribute('aria-selected', String(selected));
         row.setAttribute('aria-label', `${getEntityLabel(entity)}, ${entity.type}`);
+        if (hasChildren) row.setAttribute('aria-expanded', String(expanded));
         row.title = 'Right-click or use the menu button for actions';
 
         const icon = document.createElement('span');
@@ -1688,6 +1761,39 @@ export class ObjectsMenu {
             });
             movementLock.addEventListener('pointerdown', (event) => event.stopPropagation());
             movementLock.addEventListener('dragstart', (event) => {
+                event.preventDefault();
+                event.stopPropagation();
+            });
+        }
+
+        const expander = hasChildren
+            ? document.createElement('button')
+            : document.createElement('span');
+        expander.className = hasChildren
+            ? 'objects-menu-row-expander'
+            : 'objects-menu-row-expander-spacer';
+        if (hasChildren) {
+            const label = getEntityLabel(entity);
+            expander.type = 'button';
+            expander.setAttribute('aria-expanded', String(expanded));
+            expander.setAttribute(
+                'aria-label',
+                `${expanded ? 'Collapse' : 'Expand'} children of ${label}`
+            );
+            expander.title = `${expanded ? 'Collapse' : 'Expand'} children of ${label}`;
+            expander.innerHTML =
+                '<svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">' +
+                '<path d="M3.5 5.5h9L8 10.5z"/></svg>';
+            expander.addEventListener('click', (event) => {
+                event.preventDefault();
+                event.stopPropagation();
+                const collapsed = root._objectsMenuState.collapsedEntityIds;
+                if (collapsed.has(String(entity.id))) collapsed.delete(String(entity.id));
+                else collapsed.add(String(entity.id));
+                this._renderRoot(root);
+            });
+            expander.addEventListener('pointerdown', (event) => event.stopPropagation());
+            expander.addEventListener('dragstart', (event) => {
                 event.preventDefault();
                 event.stopPropagation();
             });
@@ -1822,7 +1928,7 @@ export class ObjectsMenu {
             });
         }
 
-        row.append(movementLock, icon, main, pos, action);
+        row.append(movementLock, expander, icon, main, pos, action);
         this._applyMediaIndicator(row, entity, media);
         return row;
     }
@@ -2047,16 +2153,22 @@ export class ObjectsMenu {
 
     // Selection changes far more often than the list is rebuilt — a marquee
     // updates it per pointer move — so the count is appended to the summary
-    // the last render produced instead of re-deriving the filtered set.
+    // the last render produced. The filtered-id snapshot includes collapsed
+    // descendants so a still-active hidden selection never disappears from
+    // the summary.
     _updateSelectionSummary(root, selectedCount = null) {
         const count = root?.querySelector?.('.objects-menu-summary-count');
         if (!count) return;
         const base = count.dataset?.listSummary ?? count.textContent ?? '';
         const selection = this._selectionMap();
-        const selected = selectedCount === null
-            ? [...(root.querySelectorAll?.('.objects-menu-row') || [])]
+        const listedIds = root?._objectsMenuState?.listedEntityIds;
+        let selected = selectedCount;
+        if (listedIds instanceof Set) {
+            selected = [...listedIds].filter((id) => selection.has(id)).length;
+        } else if (selected === null) {
+            selected = [...(root.querySelectorAll?.('.objects-menu-row') || [])]
                 .filter((row) => selection.has(String(row.dataset?.entityId))).length
-            : selectedCount;
+        }
         count.textContent = selected ? `${base} · ${selected} selected` : base;
     }
 
