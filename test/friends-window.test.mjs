@@ -94,6 +94,8 @@ function harness(t, {
     peers = [],
     blocked = [],
     requests = { incoming: [], outgoing: [] },
+    voiceStates = {},
+    voiceAvailable = true,
     selfKey = 'self-key'
 } = {}) {
     const previousDocument = globalThis.document;
@@ -105,7 +107,11 @@ function harness(t, {
     globalThis.confirm = () => true;
 
     const calls = [];
-    const state = { friends, peers, blocked, requests };
+    const state = { friends, peers, blocked, requests, voiceStates: { ...voiceStates } };
+    const voiceListeners = new Map();
+    const emitVoice = (event, payload) => {
+        for (const listener of voiceListeners.get(event) || []) listener(payload);
+    };
     const usersApi = {
         getPublicKey: () => selfKey,
         getFriends: () => state.friends,
@@ -126,14 +132,52 @@ function harness(t, {
     };
     const modules = {
         'core.users': { api: usersApi, friends: { on() {}, off() {} } },
-        'core.network': { api: { getPeers: () => state.peers, on() {}, off() {} } },
+        'core.network': {
+            api: {
+                getPeers: () => state.peers,
+                getPeerByPublicKey: (key) =>
+                    state.peers.find((peer) => peer.publicKey === key) || null,
+                on() {},
+                off() {}
+            }
+        },
         'core.presence': { api: { on() {}, off() {} } },
+        ...(voiceAvailable ? { 'core.voice': {
+            api: {
+                getCallState: (peerId) => state.voiceStates[peerId] || 'idle',
+                getConnectedPeers: () => Object.entries(state.voiceStates)
+                    .filter(([, value]) => value !== 'idle')
+                    .map(([peerId]) => peerId),
+                startCall: async (peerId) => {
+                    calls.push(['startCall', peerId]);
+                    state.voiceStates[peerId] = 'calling';
+                    emitVoice('call-started', { peerId });
+                },
+                endCall: async (peerId) => {
+                    calls.push(['endCall', peerId]);
+                    state.voiceStates[peerId] = 'idle';
+                    emitVoice('call-ended', { peerId });
+                },
+                on(event, callback) {
+                    if (!voiceListeners.has(event)) voiceListeners.set(event, new Set());
+                    voiceListeners.get(event).add(callback);
+                },
+                off(event, callback) {
+                    voiceListeners.get(event)?.delete(callback);
+                }
+            }
+        } } : {}),
         'core.ui': { api: { showNotification: (text) => calls.push(['notify', text]) } }
     };
     const grid = { modules: { get: (id) => modules[id] || null } };
 
     const view = new FriendsWindow(grid);
-    const windowManager = { registerKind() {}, unregisterKind() {}, windows: new Set() };
+    const windowManager = {
+        registerKind() {
+            return () => calls.push(['disposeKind']);
+        },
+        windows: new Set()
+    };
     view.init(windowManager);
 
     t.after(() => {
@@ -151,7 +195,7 @@ function harness(t, {
         doc.body.appendChild(options.content);
         return { root: options.content, options };
     };
-    return { view, doc, calls, state, open };
+    return { view, doc, calls, state, open, emitVoice, windowManager };
 }
 
 test('the window opens on three tabs and counts what needs attention', (t) => {
@@ -166,6 +210,21 @@ test('the window opens on three tabs and counts what needs attention', (t) => {
     assert.equal(root.dataset.tab, 'friends');
 });
 
+test('teardown uses the kind disposer instead of closing a placed Friends window', (t) => {
+    const { view, calls, windowManager } = harness(t);
+    windowManager.windows.add({
+        kind: 'friends',
+        entityId: 'friends-anchor',
+        close() {
+            throw new Error('placed Friends window was retracted during teardown');
+        }
+    });
+
+    view.destroy();
+
+    assert.ok(calls.some(([name]) => name === 'disposeKind'));
+});
+
 test('a friend can be removed, and it asks first', (t) => {
     const { open, calls } = harness(t, {
         friends: [{ publicKey: 'friend-key', name: 'Bob', status: 'online' }]
@@ -174,14 +233,104 @@ test('a friend can be removed, and it asks first', (t) => {
 
     let asked = null;
     globalThis.confirm = (message) => { asked = message; return false; };
-    root.button('Remove').onclick();
-    assert.match(asked, /Remove Bob/);
+    assert.ok(root.button('Remove Friend'), 'the destructive action says exactly what it removes');
+    root.button('Remove Friend').onclick();
+    assert.match(asked, /remove Bob/i);
     assert.deepEqual(calls.filter(([name]) => name === 'removeFriend'), [],
         'declining the prompt must not remove anyone');
 
     globalThis.confirm = () => true;
-    root.button('Remove').onclick();
+    root.button('Remove Friend').onclick();
     assert.deepEqual(calls.at(-1), ['removeFriend', 'friend-key']);
+});
+
+test('removing a friend ends their active voice call before the row disappears', async (t) => {
+    const { open, calls } = harness(t, {
+        friends: [{ publicKey: 'friend-key', name: 'Bob', status: 'online' }],
+        peers: [{ id: 'peer-1', publicKey: 'friend-key', name: 'Bob' }],
+        voiceStates: { 'peer-1': 'connected' }
+    });
+    const { root } = open();
+
+    assert.ok(root.button('End Call'));
+    await root.button('Remove Friend').onclick();
+
+    const actions = calls.filter(([name]) => name === 'endCall' || name === 'removeFriend');
+    assert.deepEqual(actions, [
+        ['endCall', 'peer-1'],
+        ['removeFriend', 'friend-key']
+    ]);
+    assert.equal(
+        calls.some(([kind, message]) =>
+            kind === 'notify' && /voice call ended/i.test(message)),
+        false,
+        'friend removal does not add a separate hang-up success toast'
+    );
+});
+
+test('friend actions explain themselves on hover', (t) => {
+    const { open } = harness(t, {
+        friends: [{ publicKey: 'friend-key', name: 'Bob', status: 'online' }],
+        peers: [{ id: 'peer-1', publicKey: 'friend-key', name: 'Bob' }]
+    });
+    const { root } = open();
+
+    for (const [label, description] of [
+        ['Invite', /current space/i],
+        ['DM', /private message/i],
+        ['Voice', /voice call/i],
+        ['Share', /screen sharing/i],
+        ['More', /more actions/i],
+        ['Remove Friend', /after confirmation/i]
+    ]) {
+        assert.match(root.button(label)?.title || '', description, `${label} has a useful tooltip`);
+    }
+});
+
+test('the voice action reflects call state and can cancel or end a call', async (t) => {
+    const friend = { publicKey: 'friend-key', name: 'Bob', status: 'online' };
+    const peer = { id: 'peer-1', publicKey: 'friend-key', name: 'Bob' };
+    const { open, calls, state, emitVoice } = harness(t, {
+        friends: [friend],
+        peers: [peer],
+        voiceStates: { 'peer-1': 'calling' }
+    });
+    const { root } = open();
+
+    assert.ok(root.button('Cancel Call'), 'an in-flight offer is not presented as connected');
+    assert.match(root.button('Cancel Call').title, /cancel/i);
+    await root.button('Cancel Call').onclick();
+    assert.ok(calls.some(([name, id]) => name === 'endCall' && id === 'peer-1'));
+    assert.ok(root.button('Voice'), 'ending returns the action to its idle state');
+
+    state.voiceStates['peer-1'] = 'connected';
+    emitVoice('call-state-changed', { peerId: 'peer-1', state: 'connected' });
+    await flushRender();
+
+    assert.ok(root.button('End Call'), 'a connected call exposes an explicit hang-up action');
+    assert.match(root.button('End Call').title, /End your voice call with Bob/);
+    await root.button('End Call').onclick();
+    assert.equal(state.voiceStates['peer-1'], 'idle');
+    assert.ok(root.button('Voice'));
+});
+
+test('voice action reports an unavailable voice module instead of false success', async (t) => {
+    const { open, calls } = harness(t, {
+        friends: [{ publicKey: 'friend-key', name: 'Bob', status: 'online' }],
+        peers: [{ id: 'peer-1', publicKey: 'friend-key', name: 'Bob' }],
+        voiceAvailable: false
+    });
+    const { root } = open();
+
+    await root.button('Voice').onclick();
+
+    assert.equal(calls.some(([name]) => name === 'startCall'), false);
+    assert.match(calls.find(([name]) => name === 'notify')?.[1] || '', /unavailable/i);
+    assert.equal(
+        calls.some(([name, message]) =>
+            name === 'notify' && /Starting voice call/i.test(message)),
+        false
+    );
 });
 
 test('a nearby peer can be added, and people already handled are not offered', (t) => {

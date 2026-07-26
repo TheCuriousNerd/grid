@@ -35,6 +35,11 @@ export class VoiceManager {
         // Voice state
         this.enabled = false;
         this.muted = false;
+        // Independent systems can suspend microphone transmission without
+        // rewriting the user's own mute preference. Reasons are idempotent:
+        // removing Party's block, for example, cannot unmute the user or clear
+        // a block owned by another feature.
+        this.transmissionBlocks = new Set();
         this.speaking = false;
         this.audioLevel = 0;
         this.peerQuality = new Map(); // peerId -> { quality, metrics }
@@ -67,6 +72,9 @@ export class VoiceManager {
 
         // Event listeners
         this.eventListeners = new Map();
+        this._networkHandlers = null;
+        this._boundNetworkApi = null;
+        this._onNetworkModuleChanged = null;
 
         // Animation frame for VAD
         this.vadAnimationFrame = null;
@@ -79,16 +87,19 @@ export class VoiceManager {
 
         // Listen for network events
         this._setupNetworkListeners();
+        this._onNetworkModuleChanged = ({ id }) => {
+            if (id === 'core.network') this._bindNetworkListeners();
+        };
+        this.grid.modules.on?.('module:loaded', this._onNetworkModuleChanged);
+        this.grid.modules.on?.('module:reloaded', this._onNetworkModuleChanged);
 
         console.log('[Voice] Initialized');
     }
 
     _setupNetworkListeners() {
-        const network = this.grid.modules.get('core.network');
-        if (!network) return;
-
         // Handlers are kept so destroy() can unhook them — otherwise a
-        // dead manager keeps answering voice offers after unload.
+        // dead manager keeps answering voice offers after unload. They also
+        // stay reference-stable when core.network hot-swaps underneath us.
         this._networkHandlers = {
             'message': async (msg) => {
                 if (msg.data?.type === 'voice-offer') {
@@ -101,14 +112,45 @@ export class VoiceManager {
                     this._handleVoiceEnd(msg.from);
                 }
             },
-            'peer-left': (peer) => {
-                this._cleanupPeerConnection(peer.id);
-            }
+            'peer-left': (peer) => this._handlePeerDeparture(peer, 'peer-left'),
+            'peer-disconnected': (peer) =>
+                this._handlePeerDeparture(peer, 'peer-disconnected')
         };
 
+        this._bindNetworkListeners();
+    }
+
+    _bindNetworkListeners() {
+        // Network's core definition may be reused while its manager is
+        // replaced. Calling off/on through the live API deliberately refreshes
+        // the carried listener set in that case; distinct module objects work
+        // through the same path.
+        this._unbindNetworkListeners();
+        const api = this.grid.modules.get('core.network')?.api;
+        if (!api?.on) return;
         for (const [event, handler] of Object.entries(this._networkHandlers)) {
-            network.api.on(event, handler);
+            api.on(event, handler);
         }
+        this._boundNetworkApi = api;
+    }
+
+    _unbindNetworkListeners() {
+        if (!this._boundNetworkApi || !this._networkHandlers) return;
+        for (const [event, handler] of Object.entries(this._networkHandlers)) {
+            this._boundNetworkApi.off?.(event, handler);
+        }
+        this._boundNetworkApi = null;
+    }
+
+    _handlePeerDeparture(peer, reason) {
+        const peerId = peer?.id;
+        if (!peerId) return;
+        const hadCall = this.peerConnections.has(peerId)
+            || this.remoteStreams.has(peerId);
+        this._cleanupPeerConnection(peerId);
+        if (!hadCall) return;
+        this._emit('call-state-changed', { peerId, state: 'idle', reason });
+        this._emit('call-ended', { peerId, reason });
     }
 
     // Open the capture device the user chose, or the system default. An
@@ -196,6 +238,31 @@ export class VoiceManager {
         return this.muted;
     }
 
+    setTransmissionBlocked(reason, blocked) {
+        const token = typeof reason === 'string' ? reason.trim() : '';
+        if (!token || token.length > 120) return false;
+        const hadReason = this.transmissionBlocks.has(token);
+        if (blocked === true) this.transmissionBlocks.add(token);
+        else this.transmissionBlocks.delete(token);
+        const hasReason = this.transmissionBlocks.has(token);
+        if (hadReason !== hasReason) {
+            this._applyTransmitState();
+            this._emit('transmission-block-changed', {
+                reason: token,
+                blocked: hasReason,
+                blockedReasons: Object.freeze([...this.transmissionBlocks])
+            });
+        }
+        return hasReason;
+    }
+
+    isTransmissionBlocked(reason = null) {
+        if (reason === null || reason === undefined) {
+            return this.transmissionBlocks.size > 0;
+        }
+        return this.transmissionBlocks.has(String(reason));
+    }
+
     // --- Transmission mode ---
 
     setTransmitMode(mode) {
@@ -229,13 +296,13 @@ export class VoiceManager {
 
     /** Whether anything the microphone hears is currently leaving this device. */
     isTransmitting() {
-        if (!this.enabled || this.muted) return false;
+        if (!this.enabled || this.muted || this.transmissionBlocks.size > 0) return false;
         return this.transmitMode !== PUSH_TO_TALK_MODE || this.pushToTalkHeld;
     }
 
-    // The single place track.enabled is decided. Mute, push-to-talk, and a
-    // capture restart all funnel through here so no two of them can disagree
-    // about whether the microphone is open.
+    // The single place track.enabled is decided. User mute, scoped transmission
+    // blocks, push-to-talk, and capture restarts all funnel through here so no
+    // two of them can disagree about whether the microphone is open.
     _applyTransmitState() {
         const live = this.isTransmitting();
         this.localStream?.getAudioTracks?.().forEach((track) => {
@@ -461,33 +528,59 @@ export class VoiceManager {
     async startCall(peerId) {
         if (this.peerConnections.has(peerId)) {
             console.log('[Voice] Already connected to peer:', peerId);
-            return;
+            return false;
         }
 
-        if (!this.localStream) {
-            await this.enableMicrophone();
-        }
-
+        // Reserve the peer before microphone permission or capture startup can
+        // yield. The UI can immediately show "Calling", a second click cannot
+        // race in another connection, and endCall() can cancel the attempt.
         const pc = this._createPeerConnection(peerId);
         this.peerConnections.set(peerId, pc);
+        this._emit('call-state-changed', { peerId, state: 'calling' });
 
-        // Add local stream
-        this.localStream.getTracks().forEach(track => {
-            pc.addTrack(track, this.localStream);
-        });
+        try {
+            if (!this.localStream) {
+                await this.enableMicrophone();
+            }
+            // The user can cancel while the microphone prompt is open.
+            if (this.peerConnections.get(peerId) !== pc) return false;
 
-        // Create and send offer
-        const offer = await pc.createOffer();
-        await pc.setLocalDescription(offer);
+            // Add local stream
+            this.localStream.getTracks().forEach(track => {
+                pc.addTrack(track, this.localStream);
+            });
 
-        const network = this.grid.modules.get('core.network');
-        network.api.sendMessage(peerId, {
-            type: 'voice-offer',
-            sdp: offer.sdp
-        });
+            // Create and send offer
+            const offer = await pc.createOffer();
+            await pc.setLocalDescription(offer);
+            // Do not send an offer after Cancel Call closed this connection.
+            if (this.peerConnections.get(peerId) !== pc) return false;
 
-        console.log('[Voice] Started call with:', peerId);
-        this._emit('call-started', { peerId });
+            const network = this.grid.modules.get('core.network');
+            network.api.sendMessage(peerId, {
+                type: 'voice-offer',
+                sdp: offer.sdp
+            });
+
+            console.log('[Voice] Started call with:', peerId);
+            this._emit('call-started', { peerId });
+            return true;
+        } catch (error) {
+            // A cancellation can make an in-flight WebRTC promise reject. The
+            // cancel path already announced idle and is not a call failure.
+            if (this.peerConnections.get(peerId) !== pc) return false;
+            // Creating an offer or sending it can fail after the connection was
+            // reserved. Retire that reservation so callers do not remain in a
+            // permanent "Calling" state.
+            this._cleanupPeerConnection(peerId);
+            this._emit('call-state-changed', {
+                peerId,
+                state: 'idle',
+                reason: 'start-failed'
+            });
+            this._emit('call-ended', { peerId, reason: 'start-failed' });
+            throw error;
+        }
     }
 
     async endCall(peerId) {
@@ -500,6 +593,7 @@ export class VoiceManager {
             type: 'voice-end'
         });
 
+        this._emit('call-state-changed', { peerId, state: 'idle', reason: 'local-end' });
         this._emit('call-ended', { peerId });
     }
 
@@ -531,10 +625,7 @@ export class VoiceManager {
 
         // Handle connection state changes
         pc.onconnectionstatechange = () => {
-            console.log(`[Voice] Connection state with ${peerId}:`, pc.connectionState);
-            if (pc.connectionState === 'disconnected' || pc.connectionState === 'failed') {
-                this._cleanupPeerConnection(peerId);
-            }
+            this._handlePeerConnectionStateChange(peerId, pc);
         };
 
         // Handle incoming tracks
@@ -546,44 +637,88 @@ export class VoiceManager {
         return pc;
     }
 
+    _handlePeerConnectionStateChange(peerId, pc) {
+        // A closed, replaced connection can deliver one final event. It no
+        // longer represents the peer's live call state.
+        if (this.peerConnections.get(peerId) !== pc) return;
+
+        console.log(`[Voice] Connection state with ${peerId}:`, pc.connectionState);
+        const state = this.getCallState(peerId);
+        this._emit('call-state-changed', {
+            peerId,
+            state,
+            connectionState: pc.connectionState
+        });
+
+        if (pc.connectionState === 'disconnected' || pc.connectionState === 'failed') {
+            const reason = pc.connectionState;
+            this._cleanupPeerConnection(peerId);
+            this._emit('call-ended', { peerId, reason });
+        }
+    }
+
     async _handleVoiceOffer(fromPeerId, data) {
         console.log('[Voice] Received offer from:', fromPeerId);
 
-        if (!this.localStream) {
-            await this.enableMicrophone();
-        }
-
+        // Reserve the peer before microphone permission can yield. A local
+        // hang-up or a remote voice-end removes this exact connection, and
+        // every post-await identity check below then turns the old offer into a
+        // no-op instead of answering it as a zombie call.
         let pc = this.peerConnections.get(fromPeerId);
         if (!pc) {
             pc = this._createPeerConnection(fromPeerId);
             this.peerConnections.set(fromPeerId, pc);
+            this._emit('call-state-changed', { peerId: fromPeerId, state: 'calling' });
         }
 
-        // Add local tracks
-        this.localStream.getTracks().forEach(track => {
-            const senders = pc.getSenders();
-            const hasTrack = senders.some(s => s.track === track);
-            if (!hasTrack) {
-                pc.addTrack(track, this.localStream);
+        try {
+            if (!this.localStream) {
+                await this.enableMicrophone();
             }
-        });
+            if (this.peerConnections.get(fromPeerId) !== pc) return false;
 
-        // Set remote description and create answer
-        await pc.setRemoteDescription(new RTCSessionDescription({
-            type: 'offer',
-            sdp: data.sdp
-        }));
+            // Add local tracks
+            this.localStream.getTracks().forEach(track => {
+                const senders = pc.getSenders();
+                const hasTrack = senders.some(s => s.track === track);
+                if (!hasTrack) {
+                    pc.addTrack(track, this.localStream);
+                }
+            });
 
-        const answer = await pc.createAnswer();
-        await pc.setLocalDescription(answer);
+            // Set remote description and create answer. Each await is a point
+            // where voice-end/endCall may retire this reservation.
+            await pc.setRemoteDescription(new RTCSessionDescription({
+                type: 'offer',
+                sdp: data.sdp
+            }));
+            if (this.peerConnections.get(fromPeerId) !== pc) return false;
 
-        const network = this.grid.modules.get('core.network');
-        network.api.sendMessage(fromPeerId, {
-            type: 'voice-answer',
-            sdp: answer.sdp
-        });
+            const answer = await pc.createAnswer();
+            if (this.peerConnections.get(fromPeerId) !== pc) return false;
+            await pc.setLocalDescription(answer);
+            if (this.peerConnections.get(fromPeerId) !== pc) return false;
 
-        this._emit('call-received', { peerId: fromPeerId });
+            this.grid.modules.get('core.network')?.api?.sendMessage?.(fromPeerId, {
+                type: 'voice-answer',
+                sdp: answer.sdp
+            });
+
+            this._emit('call-received', { peerId: fromPeerId });
+            return true;
+        } catch (error) {
+            // Cancellation can close the PC while an SDP promise is pending.
+            // The cancelling path already emitted idle/call-ended.
+            if (this.peerConnections.get(fromPeerId) !== pc) return false;
+            this._cleanupPeerConnection(fromPeerId);
+            this._emit('call-state-changed', {
+                peerId: fromPeerId,
+                state: 'idle',
+                reason: 'answer-failed'
+            });
+            this._emit('call-ended', { peerId: fromPeerId, reason: 'answer-failed' });
+            throw error;
+        }
     }
 
     async _handleVoiceAnswer(fromPeerId, data) {
@@ -612,14 +747,21 @@ export class VoiceManager {
     _handleVoiceEnd(fromPeerId) {
         console.log('[Voice] Call ended by:', fromPeerId);
         this._cleanupPeerConnection(fromPeerId);
+        this._emit('call-state-changed', {
+            peerId: fromPeerId,
+            state: 'idle',
+            reason: 'remote-end'
+        });
         this._emit('call-ended', { peerId: fromPeerId });
     }
 
     _cleanupPeerConnection(peerId) {
         const pc = this.peerConnections.get(peerId);
         if (pc) {
-            pc.close();
+            // Remove it before close(): Chromium may synchronously deliver the
+            // final state callback, which must not revive or double-end it.
             this.peerConnections.delete(peerId);
+            pc.close();
         }
 
         const remote = this.remoteStreams.get(peerId);
@@ -808,6 +950,20 @@ export class VoiceManager {
         return Array.from(this.peerConnections.keys());
     }
 
+    getCallState(peerId) {
+        const pc = this.peerConnections.get(peerId);
+        if (!pc) return 'idle';
+        if (pc.connectionState === 'connected') return 'connected';
+        if (pc.connectionState === 'disconnected'
+            || pc.connectionState === 'failed'
+            || pc.connectionState === 'closed') {
+            return 'idle';
+        }
+        // WebRTC begins in "new" while the offer/answer and ICE negotiation
+        // are in flight. Present that separately from a connected call.
+        return 'calling';
+    }
+
     // Event system
     _emit(event, data = {}) {
         const listeners = this.eventListeners.get(event);
@@ -838,12 +994,12 @@ export class VoiceManager {
 
     // Cleanup
     destroy() {
-        const network = this.grid.modules.get('core.network');
-        if (network && this._networkHandlers) {
-            for (const [event, handler] of Object.entries(this._networkHandlers)) {
-                network.api.off(event, handler);
-            }
+        if (this._onNetworkModuleChanged) {
+            this.grid.modules.off?.('module:loaded', this._onNetworkModuleChanged);
+            this.grid.modules.off?.('module:reloaded', this._onNetworkModuleChanged);
+            this._onNetworkModuleChanged = null;
         }
+        this._unbindNetworkListeners();
         this._networkHandlers = null;
 
         this.endAllCalls();

@@ -247,7 +247,7 @@ const BUILT_IN_HELP_PAGES = [
                 <tr><td class="help-keys-cell"><kbd>I</kbd></td><td>Inventory</td></tr>
                 <tr><td class="help-keys-cell"><kbd>C</kbd></td><td>Cyberdeck</td></tr>
                 <tr><td class="help-keys-cell"><kbd>F</kbd></td><td>Friends list</td></tr>
-                <tr><td class="help-keys-cell"><kbd>P</kbd></td><td>Party list</td></tr>
+                <tr><td class="help-keys-cell"><kbd>P</kbd></td><td>Party window</td></tr>
                 <tr><td class="help-keys-cell"><kbd>N</kbd></td><td>Network panel</td></tr>
                 <tr><td class="help-keys-cell"><kbd>\`</kbd></td><td>Console</td></tr>
             </table>
@@ -259,10 +259,10 @@ const BUILT_IN_HELP_PAGES = [
         title: 'Widgets & Screen Layout',
         blurb: 'Arrange persistent screen-space tools without turning them into windows.',
         keywords: ['widget', 'screen', 'layout', 'dock', 'drag', 'lock', 'minimap', 'fps',
-            'friends', 'party', 'network status', 'settings', 'visibility', 'collapse'],
+            'network status', 'settings', 'visibility', 'collapse'],
         html: `
             <p><strong>Widgets</strong> are persistent screen-space tools such as the minimap, FPS counter,
-            friends list, party HUD, and network status. They stay out of the 3D world while keeping useful
+            and network status. They stay out of the 3D world while keeping useful
             status and actions close at hand.</p>
             <h3>Arrange widgets</h3>
             <ul>
@@ -902,9 +902,10 @@ const BUILT_IN_HELP_PAGES = [
             (<kbd>N</kbd>), then see <strong>Network, Peers &amp; Diagnostics</strong> for local-network
             discovery and firewalls.</p>
             <h3>Parties (<kbd>P</kbd>)</h3>
-            <p>Form a party to stick together as a group — the party list keeps your group visible on screen
-            and party chat is available as a chat tab. A friend's <strong>DM</strong> action opens their
-            direct-message tab.</p>
+            <p>Form a party to stick together as a group. The resizable party window shows invitations,
+            live member activity, group travel and mute controls, and party chat is available as a chat tab.
+            You can also place the window privately in the world. A friend's <strong>DM</strong> action opens
+            their direct-message tab.</p>
             <h3>Network panel (<kbd>N</kbd>)</h3>
             <p>Shows your connection status. Direct and room chat messages are cryptographically signed with
             the unlocked identity key and retain their signature with local history.</p>
