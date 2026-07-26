@@ -2,11 +2,15 @@ const PARTY_CHAT_CACHE_KEY = 'partyChat:v1';
 const MAX_PARTY_THREADS = 20;
 const MAX_PARTY_MESSAGES = 500;
 const MAX_PARTY_MEMBERS = 64;
+const PARTY_TRANSMISSION_BLOCK = 'core.spaces:party-group-mute';
+const PARTY_ACCEPT_TIMEOUT_MS = 8000;
+const MAX_ADMITTED_INVITES = 256;
 const PARTY_EVENT = Object.freeze({
     invite: 'party:invite',
     response: 'party:response',
     update: 'party:update',
     memberJoined: 'party:member-joined',
+    memberLeft: 'party:member-left',
     controls: 'party:controls',
     chat: 'party-chat'
 });
@@ -32,14 +36,24 @@ export class PartyManager {
         this.friends = [];
 
         this._renderTimer = null;
+        this._networkSource = null;
+        this._presenceSource = null;
+        this._groupMuteRequested = false;
+        this._pendingAccepts = new Map();
+        this._admittedInvites = new Map();
+        this.acceptTimeoutMs = PARTY_ACCEPT_TIMEOUT_MS;
 
         this._onPartyInvite = this._onPartyInvite.bind(this);
         this._onPartyResponse = this._onPartyResponse.bind(this);
         this._onPartyUpdate = this._onPartyUpdate.bind(this);
         this._onPartyMemberJoined = this._onPartyMemberJoined.bind(this);
+        this._onPartyMemberLeft = this._onPartyMemberLeft.bind(this);
         this._onPartyControls = this._onPartyControls.bind(this);
         this._onPartyChat = this._onPartyChat.bind(this);
         this._onPresenceUpdate = this._onPresenceUpdate.bind(this);
+        this._onPresenceLeave = this._onPresenceLeave.bind(this);
+        this._onPeerLeft = this._onPeerLeft.bind(this);
+        this._onModuleChanged = this._onModuleChanged.bind(this);
     }
 
     // previous: party state carried across a hot reload — membership and
@@ -50,6 +64,15 @@ export class PartyManager {
             this.pendingInvites = previous.pendingInvites;
             this.eventListeners = previous.eventListeners;
             this.partyMessages = previous.partyMessages || new Map();
+            this._admittedInvites = previous.admittedInvites || new Map();
+            this._groupMuteRequested = previous.groupMuteRequested === true
+                || (previous.groupMuteRequested === undefined
+                    && this.party?.controls?.groupMute === true);
+            for (const invite of this.pendingInvites.values()) {
+                if (!invite?.accepting) continue;
+                invite.accepting = false;
+                invite.acceptError = 'retry';
+            }
         } else {
             await this._loadPartyMessages();
         }
@@ -57,6 +80,9 @@ export class PartyManager {
         await this._loadFriends();
         this._bindNetwork();
         this._bindPresence();
+        this._bindVoice();
+        this.grid.modules.on?.('module:loaded', this._onModuleChanged);
+        this.grid.modules.on?.('module:reloaded', this._onModuleChanged);
     }
 
     captureState() {
@@ -65,33 +91,36 @@ export class PartyManager {
             pendingInvites: this.pendingInvites,
             eventListeners: this.eventListeners,
             partyMessages: this.partyMessages,
+            admittedInvites: this._admittedInvites,
+            groupMuteRequested: this._groupMuteRequested,
         };
     }
 
-    destroy() {
+    destroy({ preserveState = false } = {}) {
         if (this._renderTimer) {
             cancelAnimationFrame(this._renderTimer);
             this._renderTimer = null;
         }
-        if (this.network?.api?.off) {
-            this.network.api.off(PARTY_EVENT.invite, this._onPartyInvite);
-            this.network.api.off(PARTY_EVENT.response, this._onPartyResponse);
-            this.network.api.off(PARTY_EVENT.update, this._onPartyUpdate);
-            this.network.api.off(PARTY_EVENT.memberJoined, this._onPartyMemberJoined);
-            this.network.api.off(PARTY_EVENT.controls, this._onPartyControls);
-            this.network.api.off(PARTY_EVENT.chat, this._onPartyChat);
-            if (this._onPeerLeft) this.network.api.off('peer-left', this._onPeerLeft);
+        this._cancelAllPendingAccepts(preserveState ? 'reload' : 'unloaded', {
+            emit: preserveState
+        });
+        this.grid.modules.off?.('module:loaded', this._onModuleChanged);
+        this.grid.modules.off?.('module:reloaded', this._onModuleChanged);
+        if (!preserveState) {
+            this._releaseGroupMute();
+            this.party = null;
+            this.pendingInvites.clear();
+            this._admittedInvites.clear();
+            this.eventListeners.clear();
         }
-        if (this.presence?.api?.off) {
-            this.presence.api.off('presence-update', this._onPresenceUpdate);
-            this.presence.api.off('user-enter', this._onPresenceUpdate);
-            if (this._onPresenceLeave) this.presence.api.off('user-leave', this._onPresenceLeave);
-        }
+        this._unbindPresence();
+        this._unbindNetwork();
     }
 
     // --- Party lifecycle ---
 
     createParty(options = {}) {
+        if (this.party) return this.getParty();
         const currentUser = this._getCurrentUser();
         if (!currentUser?.publicKey) {
             console.warn('[Party] Cannot create party without identity');
@@ -124,16 +153,27 @@ export class PartyManager {
     }
 
     leaveParty(reason = 'left') {
-        if (!this.party) return;
+        if (!this.party) return false;
 
         const wasLeader = this._isLeader();
         const currentParty = this.getParty();
+        const currentKey = this._getCurrentUser()?.publicKey;
         if (wasLeader) {
             void this._broadcastState('dissolved', { dissolved: true });
+        } else if (currentKey) {
+            void this._broadcastMemberLeft(currentParty.id, currentKey, reason);
         }
+        this._releaseGroupMute();
+        this._forgetAdmittedInvites(currentParty.id);
         this.party = null;
+        for (const [token, invite] of this.pendingInvites) {
+            if (invite?.direction === 'outgoing' && invite?.party?.id === currentParty.id) {
+                this.pendingInvites.delete(token);
+            }
+        }
 
         this._emit('party:left', { reason, previous: currentParty });
+        return true;
     }
 
     getParty() {
@@ -144,6 +184,60 @@ export class PartyManager {
     getMembers() {
         if (!this.party) return [];
         return Array.from(this.party.members.values()).map(m => this._serializeMember(m));
+    }
+
+    getCapabilities() {
+        return Object.freeze({
+            inParty: !!this.party,
+            isLeader: this._isLeader(),
+            canInvite: this._canInvite(),
+            canControl: this._canControl()
+        });
+    }
+
+    // The UI needs tokens to accept or decline an invitation, but it should
+    // never receive PartyManager's mutable invite records or party snapshots.
+    // Return a small frozen projection instead.
+    getPendingInvites() {
+        const entries = [];
+        for (const invite of this.pendingInvites.values()) {
+            const direction = invite?.direction === 'outgoing' ? 'outgoing' : 'incoming';
+            const partyId = invite?.party?.id;
+            if (!this._isSafeToken(invite?.token) || !this._isSafeToken(partyId)) continue;
+            const fromKey = invite?.from?.publicKey || invite?.inviter || '';
+            const targetKey = invite?.invitedPublicKey || '';
+            const target = this._peerToProfile(targetKey)
+                || this.users?.api?.getKnownPeer?.(targetKey)
+                || (this.users?.api?.getFriends?.() || []).find(
+                    (friend) => friend?.publicKey === targetKey
+                );
+            entries.push(Object.freeze({
+                token: invite.token,
+                partyId,
+                direction,
+                method: invite.method === 'link' ? 'link' : 'user',
+                createdAt: Number.isFinite(invite.createdAt) ? invite.createdAt : null,
+                accepting: invite.accepting === true,
+                acceptError: typeof invite.acceptError === 'string'
+                    ? invite.acceptError
+                    : null,
+                acceptAttempts: Number.isSafeInteger(invite.acceptAttempts)
+                    ? invite.acceptAttempts
+                    : 0,
+                from: Object.freeze({
+                    publicKey: String(fromKey || ''),
+                    name: String(invite?.from?.name || fromKey.slice?.(0, 8) || 'Party member')
+                }),
+                target: Object.freeze({
+                    publicKey: String(targetKey || ''),
+                    name: String(target?.name || targetKey.slice?.(0, 8) || 'Party member')
+                }),
+                memberCount: Array.isArray(invite?.party?.members)
+                    ? invite.party.members.length
+                    : 0
+            }));
+        }
+        return Object.freeze(entries);
     }
 
     // --- Party chat ---
@@ -220,10 +314,13 @@ export class PartyManager {
             party: this.getParty(),
             from: this._getCurrentUser(),
             createdAt: Date.now(),
-            method: 'link'
+            method: 'link',
+            direction: 'outgoing',
+            inviter: this._getCurrentUser()?.publicKey || null
         };
 
         this.pendingInvites.set(token, invite);
+        this._emit('party:invite-sent', this.getPendingInvites());
         const url = `grid://party/${this.party.id}?token=${token}`;
         return { token, url };
     }
@@ -244,7 +341,8 @@ export class PartyManager {
             token: this._generateToken(),
             method: 'user',
             from: currentUser,
-            invitedPublicKey: publicKey
+            invitedPublicKey: publicKey,
+            createdAt: Date.now()
         };
 
         const pending = {
@@ -262,6 +360,7 @@ export class PartyManager {
             return false;
         }
 
+        this._emit('party:invite-sent', this.getPendingInvites());
         return true;
     }
 
@@ -269,54 +368,67 @@ export class PartyManager {
         const invite = this._resolveInvite(token);
         const currentUser = this._getCurrentUser();
         if (!invite?.party || invite.direction === 'outgoing' || !currentUser?.publicKey) return false;
+        if (this.party) {
+            this.ui?.api?.showNotification?.(
+                'You are already in a party. Leave it before accepting an invitation.',
+                3000
+            );
+            return false;
+        }
+        const activeAttempt = this._pendingAccepts.values().next().value;
+        if (activeAttempt) {
+            if (activeAttempt.token === invite.token) return await activeAttempt.promise;
+            this.ui?.api?.showNotification?.(
+                'Wait for the current party join to finish or cancel it first.',
+                2600
+            );
+            return false;
+        }
+        if (!invite.from?.publicKey) return false;
 
-        this.party = this._inflateParty(invite.party);
-        this._ensureLeaderTracked();
-        const joinedMember = this._addOrUpdateMember(currentUser, {
+        const attempt = this._beginPendingAccept(invite);
+        const member = this._serializeMember({
+            publicKey: currentUser.publicKey,
+            name: currentUser.name || currentUser.publicKey.slice(0, 8),
             role: 'member',
             permissions: { canInvite: false, canControl: false },
-            online: true
+            activity: { speaking: false, typing: false, streaming: false, audioLevel: 0 },
+            status: 'active',
+            online: true,
+            lastSeen: Date.now()
         });
-        this._applyVoiceDefaults();
-        this._emit('party:joined', this.getParty());
-        this.pendingInvites.delete(invite.token);
 
-        // The response is signed by the joiner and tied to the exact outgoing
-        // invite token. The inviter only admits this member after verifying it.
-        if (invite.from?.publicKey && joinedMember) {
-            const sent = await this._sendSignedToPublicKey(
-                invite.from.publicKey,
-                PARTY_EVENT.response,
-                {
-                    accepted: true,
-                    token: invite.token,
-                    partyId: this.party.id,
-                    inviter: invite.from.publicKey,
-                    member: this._serializeMember(joinedMember)
-                },
-                invite.fromPeerId
+        // Keep the verified invite as the only local state. Membership is
+        // committed only when the party leader later signs a full state that
+        // contains this user.
+        void this._sendSignedToPublicKey(
+            invite.from.publicKey,
+            PARTY_EVENT.response,
+            {
+                accepted: true,
+                token: invite.token,
+                partyId: invite.party.id,
+                inviter: invite.from.publicKey,
+                member
+            },
+            invite.fromPeerId
+        ).then((sent) => {
+            if (sent || !this._pendingAccepts.has(invite.token)) return;
+            this.ui?.api?.showNotification?.(
+                'The party leader is unreachable. You have not joined.',
+                3000
             );
-            if (!sent) {
-                this.ui?.api?.showNotification?.('Joined locally; inviter is no longer reachable', 3000);
-            }
-        }
+            this._failPendingAccept(invite.token, 'unreachable');
+        });
 
-        return true;
+        return await attempt.promise;
     }
 
     async declineInvite(token, reason = 'declined') {
         const invite = this._resolveInvite(token);
         if (!invite || invite.direction === 'outgoing') return false;
-
-        if (invite.from?.publicKey) {
-            await this._sendSignedToPublicKey(invite.from.publicKey, PARTY_EVENT.response, {
-                accepted: false,
-                token: invite.token,
-                partyId: invite.party?.id,
-                inviter: invite.from.publicKey,
-                reason
-            }, invite.fromPeerId);
-        }
+        this._failPendingAccept(invite.token, 'declined', { emit: false });
+        await this._sendInviteWithdrawal(invite, reason);
 
         this.pendingInvites.delete(invite.token);
         this._emit('party:invite-declined', { invite, reason });
@@ -326,61 +438,63 @@ export class PartyManager {
     getInviteTargets() {
         const peers = this.network?.api?.getPeers?.() || [];
         const remoteUsers = this.users?.api?.getRemoteUsers?.() || [];
+        const currentKey = this._getCurrentUser()?.publicKey;
+        const memberKeys = new Set(this.party?.members?.keys?.() || []);
+        const liveFriends = this.users?.api?.getFriends?.() || this.friends;
 
-        // Friends list takes precedence
+        // Friends provide the preferred display name, but only connected peers
+        // are actionable invite targets. The old startup snapshot could show a
+        // removed or offline friend indefinitely and every invite then failed.
         const friendMap = new Map();
-        for (const friend of this.friends) {
+        for (const friend of liveFriends) {
             if (friend?.publicKey) {
-                friendMap.set(friend.publicKey, {
-                    publicKey: friend.publicKey,
-                    name: friend.name || friend.publicKey.slice(0, 6)
-                });
+                friendMap.set(friend.publicKey, friend);
             }
         }
 
-        // Add online peers
-        peers.forEach(peer => {
-            if (peer.publicKey && !friendMap.has(peer.publicKey)) {
-                friendMap.set(peer.publicKey, {
-                    publicKey: peer.publicKey,
-                    name: peer.name || peer.publicKey.slice(0, 6)
-                });
-            }
-        });
-
-        // Add remote users (for HUD targeting)
-        remoteUsers.forEach(user => {
-            if (user.publicKey && !friendMap.has(user.publicKey)) {
-                friendMap.set(user.publicKey, {
-                    publicKey: user.publicKey,
-                    name: user.name || user.publicKey.slice(0, 6)
-                });
-            }
-        });
-
-        return Array.from(friendMap.values());
+        const remoteMap = new Map(remoteUsers
+            .filter((user) => user?.publicKey)
+            .map((user) => [user.publicKey, user]));
+        const seen = new Set();
+        return peers.flatMap((peer) => {
+            const publicKey = peer?.publicKey;
+            if (!publicKey || publicKey === currentKey || memberKeys.has(publicKey)
+                || seen.has(publicKey)) return [];
+            seen.add(publicKey);
+            const friend = friendMap.get(publicKey);
+            const remote = remoteMap.get(publicKey);
+            return [{
+                publicKey,
+                name: friend?.alias || friend?.name || remote?.name || peer.name
+                    || publicKey.slice(0, 8),
+                isFriend: !!friend
+            }];
+        }).sort((a, b) => Number(b.isFriend) - Number(a.isFriend)
+            || a.name.localeCompare(b.name));
     }
 
     // --- Controls & shared state ---
 
     setFollowLeader(enabled) {
-        if (!this.party) return;
-        if (!this._canControl()) return;
+        if (!this.party || !this._canControl()) return false;
 
         const previous = { ...this.party.controls };
         this.party.controls.followLeader = !!enabled;
         void this._broadcastControls('follow-leader');
         this._applyControlsDiff(previous, this.party.controls);
+        this._emit('party:update', this.getParty());
+        return true;
     }
 
     setGroupMute(enabled) {
-        if (!this.party) return;
-        if (!this._canControl()) return;
+        if (!this.party || !this._canControl()) return false;
 
         const previous = { ...this.party.controls };
         this.party.controls.groupMute = !!enabled;
         void this._broadcastControls('group-mute');
         this._applyControlsDiff(previous, this.party.controls);
+        this._emit('party:update', this.getParty());
+        return true;
     }
 
     addWaypoint(label, position) {
@@ -408,36 +522,101 @@ export class PartyManager {
 
     // --- Internal: network / presence bindings ---
 
-    _bindNetwork() {
-        if (!this.network?.api) return;
-        this.network.api.on(PARTY_EVENT.invite, this._onPartyInvite);
-        this.network.api.on(PARTY_EVENT.response, this._onPartyResponse);
-        this.network.api.on(PARTY_EVENT.update, this._onPartyUpdate);
-        this.network.api.on(PARTY_EVENT.memberJoined, this._onPartyMemberJoined);
-        this.network.api.on(PARTY_EVENT.controls, this._onPartyControls);
-        this.network.api.on(PARTY_EVENT.chat, this._onPartyChat);
-        this._onPeerLeft = ({ publicKey }) => {
-            if (publicKey && this.party?.members?.has(publicKey)) {
-                const member = this.party.members.get(publicKey);
-                this.party.members.set(publicKey, { ...member, online: false, lastSeen: Date.now() });
-                this._scheduleEmit('party:update');
-            }
-        };
-        this.network.api.on('peer-left', this._onPeerLeft);
+    _onModuleChanged({ id } = {}) {
+        if (id === 'core.network') this._bindNetwork({ force: true });
+        if (id === 'core.presence') this._bindPresence({ force: true });
+        if (id === 'core.voice') this._bindVoice({ force: true });
     }
 
-    _bindPresence() {
-        if (!this.presence?.api) return;
-        this.presence.api.on('presence-update', this._onPresenceUpdate);
-        this.presence.api.on('user-enter', this._onPresenceUpdate);
-        this._onPresenceLeave = (presence) => {
-            if (presence?.publicKey && this.party?.members?.has(presence.publicKey)) {
-                const member = this.party.members.get(presence.publicKey);
-                this.party.members.set(presence.publicKey, { ...member, online: false, lastSeen: Date.now() });
-                this._emit('party:update', this.getParty());
-            }
-        };
-        this.presence.api.on('user-leave', this._onPresenceLeave);
+    _bindNetwork({ force = false } = {}) {
+        const source = this.network?.api;
+        if (!source?.on) {
+            this._unbindNetwork();
+            return;
+        }
+        if (source === this._networkSource && !force) return;
+        this._unbindNetwork();
+        source.on(PARTY_EVENT.invite, this._onPartyInvite);
+        source.on(PARTY_EVENT.response, this._onPartyResponse);
+        source.on(PARTY_EVENT.update, this._onPartyUpdate);
+        source.on(PARTY_EVENT.memberJoined, this._onPartyMemberJoined);
+        source.on(PARTY_EVENT.memberLeft, this._onPartyMemberLeft);
+        source.on(PARTY_EVENT.controls, this._onPartyControls);
+        source.on(PARTY_EVENT.chat, this._onPartyChat);
+        source.on('peer-left', this._onPeerLeft);
+        this._networkSource = source;
+    }
+
+    _unbindNetwork() {
+        const source = this._networkSource;
+        if (!source) return;
+        source.off?.(PARTY_EVENT.invite, this._onPartyInvite);
+        source.off?.(PARTY_EVENT.response, this._onPartyResponse);
+        source.off?.(PARTY_EVENT.update, this._onPartyUpdate);
+        source.off?.(PARTY_EVENT.memberJoined, this._onPartyMemberJoined);
+        source.off?.(PARTY_EVENT.memberLeft, this._onPartyMemberLeft);
+        source.off?.(PARTY_EVENT.controls, this._onPartyControls);
+        source.off?.(PARTY_EVENT.chat, this._onPartyChat);
+        source.off?.('peer-left', this._onPeerLeft);
+        this._networkSource = null;
+    }
+
+    _onPeerLeft({ publicKey } = {}) {
+        if (!publicKey || !this.party?.members?.has(publicKey)) return;
+        const member = this.party.members.get(publicKey);
+        const updated = { ...member, online: false, lastSeen: Date.now() };
+        this.party.members.set(publicKey, updated);
+        this._scheduleEmit('party:activity', { member: this._serializeMember(updated) });
+    }
+
+    _bindPresence({ force = false } = {}) {
+        const source = this.presence?.api;
+        if (!source?.on) {
+            this._unbindPresence();
+            return;
+        }
+        if (source === this._presenceSource && !force) return;
+        this._unbindPresence();
+        source.on('presence-update', this._onPresenceUpdate);
+        source.on('user-enter', this._onPresenceUpdate);
+        source.on('user-leave', this._onPresenceLeave);
+        this._presenceSource = source;
+    }
+
+    _unbindPresence() {
+        const source = this._presenceSource;
+        if (!source) return;
+        source.off?.('presence-update', this._onPresenceUpdate);
+        source.off?.('user-enter', this._onPresenceUpdate);
+        source.off?.('user-leave', this._onPresenceLeave);
+        this._presenceSource = null;
+    }
+
+    _onPresenceLeave(presence) {
+        if (!presence?.publicKey || !this.party?.members?.has(presence.publicKey)) return;
+        const member = this.party.members.get(presence.publicKey);
+        const updated = { ...member, online: false, lastSeen: Date.now() };
+        this.party.members.set(presence.publicKey, updated);
+        this._scheduleEmit('party:activity', { member: this._serializeMember(updated) });
+    }
+
+    _bindVoice() {
+        if (!this._groupMuteRequested) return;
+        this.voice?.api?.setTransmissionBlocked?.(PARTY_TRANSMISSION_BLOCK, true);
+    }
+
+    _setGroupMuteRequested(enabled) {
+        if (enabled) {
+            this._groupMuteRequested = true;
+            this._bindVoice();
+        } else {
+            this._releaseGroupMute();
+        }
+    }
+
+    _releaseGroupMute() {
+        this._groupMuteRequested = false;
+        this.voice?.api?.setTransmissionBlocked?.(PARTY_TRANSMISSION_BLOCK, false);
     }
 
     _onPresenceUpdate(presence) {
@@ -475,6 +654,10 @@ export class PartyManager {
 
     async _onPartyMemberJoined(event) {
         await this._handlePartyMemberJoined(event);
+    }
+
+    async _onPartyMemberLeft(event) {
+        await this._handlePartyMemberLeft(event);
     }
 
     _onPartyControls(event) {
@@ -578,6 +761,170 @@ export class PartyManager {
 
     // --- Handlers ---
 
+    _beginPendingAccept(invite) {
+        invite.accepting = true;
+        invite.acceptError = null;
+        invite.acceptAttempts = (Number.isSafeInteger(invite.acceptAttempts)
+            ? invite.acceptAttempts
+            : 0) + 1;
+
+        let resolve;
+        const promise = new Promise((nextResolve) => {
+            resolve = nextResolve;
+        });
+        const timeoutMs = Math.max(1, Number(this.acceptTimeoutMs) || PARTY_ACCEPT_TIMEOUT_MS);
+        const timer = setTimeout(() => {
+            if (!this._pendingAccepts.has(invite.token)) return;
+            this.ui?.api?.showNotification?.(
+                'The party leader did not confirm the join. You have not joined.',
+                3200
+            );
+            this._failPendingAccept(invite.token, 'timeout');
+        }, timeoutMs);
+
+        const attempt = {
+            token: invite.token,
+            partyId: invite.party.id,
+            leader: invite.party.leader,
+            promise,
+            resolve,
+            timer
+        };
+        this._pendingAccepts.set(invite.token, attempt);
+        this._emit('party:invite-accepting', this.getPendingInvites());
+        return attempt;
+    }
+
+    _settlePendingAccept(token, accepted, {
+        error = null,
+        emit = true
+    } = {}) {
+        const attempt = this._pendingAccepts.get(token);
+        if (!attempt) return false;
+        clearTimeout(attempt.timer);
+        this._pendingAccepts.delete(token);
+        const invite = this.pendingInvites.get(token);
+        if (invite) {
+            invite.accepting = false;
+            invite.acceptError = accepted ? null : error;
+        }
+        attempt.resolve(accepted === true);
+        if (emit) this._emit('party:invite-accepting', this.getPendingInvites());
+        return true;
+    }
+
+    _failPendingAccept(token, error, options = {}) {
+        return this._settlePendingAccept(token, false, {
+            error,
+            ...options
+        });
+    }
+
+    _cancelAllPendingAccepts(error, { emit = true } = {}) {
+        if (!this._pendingAccepts.size) return false;
+        for (const token of [...this._pendingAccepts.keys()]) {
+            this._failPendingAccept(token, error, { emit: false });
+        }
+        if (emit) this._emit('party:invite-accepting', this.getPendingInvites());
+        return true;
+    }
+
+    async _sendInviteWithdrawal(invite, reason = 'declined') {
+        const inviterKey = invite?.from?.publicKey;
+        const leaderKey = invite?.party?.leader;
+        if (!inviterKey || !leaderKey) return false;
+        const recipients = [...new Set([inviterKey, leaderKey])];
+        const results = await Promise.all(recipients.map((publicKey) =>
+            this._sendSignedToPublicKey(
+                publicKey,
+                PARTY_EVENT.response,
+                {
+                    withdrawal: true,
+                    accepted: false,
+                    token: invite.token,
+                    partyId: invite.party.id,
+                    inviter: inviterKey,
+                    leader: leaderKey,
+                    reason: String(reason || 'declined').slice(0, 160)
+                },
+                publicKey === inviterKey ? invite.fromPeerId : null
+            )
+        ));
+        return results.some(Boolean);
+    }
+
+    _rememberAdmittedInvite(token, partyId, memberPublicKey, inviter) {
+        if (!this._isSafeToken(token) || !this._isSafeToken(partyId)
+            || !memberPublicKey || !inviter) return false;
+        this._admittedInvites.delete(token);
+        this._admittedInvites.set(token, {
+            token,
+            partyId,
+            memberPublicKey,
+            inviter,
+            admittedAt: Date.now()
+        });
+        while (this._admittedInvites.size > MAX_ADMITTED_INVITES) {
+            this._admittedInvites.delete(this._admittedInvites.keys().next().value);
+        }
+        return true;
+    }
+
+    _forgetAdmittedInvites(partyId, memberPublicKey = null) {
+        for (const [token, record] of this._admittedInvites) {
+            if (record.partyId !== partyId
+                || (memberPublicKey && record.memberPublicKey !== memberPublicKey)) continue;
+            this._admittedInvites.delete(token);
+        }
+    }
+
+    _confirmPendingAccept(partyData, leaderKey) {
+        const currentKey = this._getCurrentUser()?.publicKey;
+        if (!currentKey || !partyData.members.some(
+            (member) => member.publicKey === currentKey
+        )) return false;
+
+        const attempts = [...this._pendingAccepts.values()].filter((attempt) => {
+            const invite = this.pendingInvites.get(attempt.token);
+            return invite?.accepting === true
+                && attempt.partyId === partyData.id
+                && attempt.leader === leaderKey
+                && invite.party?.id === partyData.id
+                && invite.party?.leader === leaderKey;
+        });
+        if (!attempts.length) return false;
+
+        const acceptedTokens = new Set(attempts.map((attempt) => attempt.token));
+        for (const [token] of [...this._pendingAccepts]) {
+            if (acceptedTokens.has(token)) continue;
+            const competingInvite = this.pendingInvites.get(token);
+            this._failPendingAccept(token, 'superseded', { emit: false });
+            if (competingInvite) {
+                void this._sendInviteWithdrawal(competingInvite, 'joined-another-party');
+                this.pendingInvites.delete(token);
+            }
+        }
+
+        this.party = this._inflateParty(partyData);
+        this._ensureLeaderTracked();
+        this._applyVoiceDefaults();
+        for (const attempt of attempts) {
+            this._settlePendingAccept(attempt.token, true, { emit: false });
+        }
+        for (const [token, invite] of this.pendingInvites) {
+            if (invite?.party?.id === partyData.id) this.pendingInvites.delete(token);
+        }
+
+        this._emit('party:joined', this.getParty());
+        this._emit('party:invite-response', {
+            accepted: true,
+            confirmed: true,
+            tokens: Object.freeze(attempts.map((attempt) => attempt.token)),
+            partyId: partyData.id
+        });
+        return true;
+    }
+
     _handleIncomingInvite(event) {
         const invite = event?.payload;
         const currentUser = this._getCurrentUser();
@@ -599,6 +946,12 @@ export class PartyManager {
         if (this.party?.id === invite.party.id) return;
 
         const peer = this._peerForEvent(event);
+        const existing = this.pendingInvites.get(invite.token);
+        if (existing && (existing.party?.id !== invite.party.id
+            || existing.from?.publicKey !== event.signer)) {
+            console.warn('[Party] Ignoring a party invite token collision');
+            return;
+        }
         const from = {
             publicKey: event.signer,
             name: invite.from?.name || peer?.name || event.signer.slice(0, 8),
@@ -611,7 +964,12 @@ export class PartyManager {
             signer: event.signer,
             signature: event.signature,
             verified: true,
-            direction: 'incoming'
+            direction: 'incoming',
+            accepting: existing?.accepting === true,
+            acceptError: existing?.acceptError || null,
+            acceptAttempts: Number.isSafeInteger(existing?.acceptAttempts)
+                ? existing.acceptAttempts
+                : 0
         };
         this.pendingInvites.set(invite.token, stored);
 
@@ -621,22 +979,75 @@ export class PartyManager {
 
     async _handleInviteResponse(event) {
         const response = event?.payload;
+        if (response?.withdrawal === true) {
+            await this._handleJoinWithdrawal(event);
+            return;
+        }
+        if (response?.ack === true) {
+            this._handleInviteRejection(event);
+            return;
+        }
+
         const pending = this.pendingInvites.get(response?.token);
         const currentKey = this._getCurrentUser()?.publicKey;
-        if (!this.party || !this._isVerifiedPartyEvent(event) || !this._eventSignerMatchesPeer(event) ||
-            !pending || pending.direction !== 'outgoing' || pending.inviter !== currentKey ||
-            pending.invitedPublicKey !== event.signer || response.partyId !== this.party.id ||
-            response.partyId !== pending.party?.id || response.inviter !== currentKey) {
+        const verified = this._isVerifiedPartyEvent(event)
+            && this._eventSignerMatchesPeer(event)
+            && this._isSafeToken(response?.token)
+            && this._isSafeToken(response?.partyId)
+            && response?.inviter === currentKey
+            && (response.accepted !== true
+                || (this._isValidMember(response.member)
+                    && response.member.publicKey === event.signer));
+        if (!verified) {
+            console.warn('[Party] Ignoring party response that does not match an outgoing invite');
+            return;
+        }
+
+        const partyMatches = this.party?.id === response.partyId;
+        const pendingMatches = pending?.direction === 'outgoing'
+            && pending.inviter === currentKey
+            && pending.invitedPublicKey === event.signer
+            && response.partyId === pending.party?.id;
+        if (!partyMatches || !pendingMatches) {
+            // A confirmation may have been dropped after the leader already
+            // admitted this exact signer. A signed retry asks the leader to
+            // rebroadcast authoritative state instead of creating a duplicate.
+            if (response.accepted === true && partyMatches
+                && this.party.members.has(event.signer)) {
+                if (this._isLeader()) {
+                    await this._broadcastState('join-confirmation-retry');
+                } else {
+                    await this._broadcastMemberJoined(
+                        this.party.members.get(event.signer),
+                        response.token
+                    );
+                }
+                return;
+            }
+            if (response.accepted === true) {
+                await this._sendInviteRejection(event, response, partyMatches
+                    ? 'invite-expired'
+                    : 'party-unavailable');
+                return;
+            }
             console.warn('[Party] Ignoring party response that does not match an outgoing invite');
             return;
         }
 
         if (response.accepted) {
-            if (!this._isValidMember(response.member) || response.member.publicKey !== event.signer) {
-                console.warn('[Party] Ignoring party response with mismatched member identity');
-                return;
+            this._rememberAdmittedInvite(
+                response.token,
+                response.partyId,
+                event.signer,
+                currentKey
+            );
+            for (const [token, invite] of this.pendingInvites) {
+                if (invite?.direction === 'outgoing'
+                    && invite.party?.id === response.partyId
+                    && invite.invitedPublicKey === event.signer) {
+                    this.pendingInvites.delete(token);
+                }
             }
-            this.pendingInvites.delete(response.token);
             const member = this._addOrUpdateMember(response.member, {
                 role: 'member',
                 permissions: { canInvite: false, canControl: false },
@@ -646,27 +1057,175 @@ export class PartyManager {
             if (this._isLeader()) await this._broadcastState('member-joined');
             this._emit('party:update', this.getParty());
             this.ui?.api?.showNotification?.(`${member.name || 'Member'} joined the party`, 2500);
+            this._emit('party:invite-response', {
+                accepted: true,
+                token: response.token,
+                partyId: response.partyId,
+                publicKey: event.signer
+            });
         } else {
             this.pendingInvites.delete(response.token);
+            this._emit('party:invite-response', {
+                accepted: false,
+                token: response.token,
+                partyId: response.partyId,
+                publicKey: event.signer,
+                reason: response.reason || 'declined'
+            });
             if (response.reason) {
                 this.ui?.api?.showNotification?.(`Invite declined: ${String(response.reason).slice(0, 160)}`, 2500);
             }
         }
     }
 
+    async _handleJoinWithdrawal(event) {
+        const response = event?.payload;
+        const currentKey = this._getCurrentUser()?.publicKey;
+        if (!this._isVerifiedPartyEvent(event)
+            || !this._eventSignerMatchesPeer(event)
+            || response?.accepted !== false
+            || !this._isSafeToken(response?.token)
+            || !this._isSafeToken(response?.partyId)
+            || typeof response?.leader !== 'string'
+            || !response.leader
+            || typeof response?.inviter !== 'string'
+            || !response.inviter) {
+            console.warn('[Party] Ignoring invalid post-admission withdrawal');
+            return false;
+        }
+
+        const pending = this.pendingInvites.get(response.token);
+        const pendingMatches = pending?.direction === 'outgoing'
+            && pending.party?.id === response.partyId
+            && pending.party?.leader === response.leader
+            && pending.inviter === currentKey
+            && pending.inviter === response.inviter
+            && pending.invitedPublicKey === event.signer;
+        const admitted = this._admittedInvites.get(response.token);
+        const admittedMatches = admitted?.partyId === response.partyId
+            && admitted.memberPublicKey === event.signer
+            && admitted.inviter === response.inviter;
+        const partyMatches = this.party?.id === response.partyId
+            && this.party.leader === response.leader;
+        const mayWithdrawAdmission = admittedMatches && partyMatches
+            && (currentKey === this.party.leader || currentKey === admitted.inviter);
+        if (!pendingMatches && !mayWithdrawAdmission) return false;
+
+        if (pendingMatches) this.pendingInvites.delete(response.token);
+        let member = null;
+        if (mayWithdrawAdmission && event.signer !== this.party.leader) {
+            member = this.party.members.get(event.signer) || null;
+            this.party.members.delete(event.signer);
+            this._forgetAdmittedInvites(response.partyId, event.signer);
+        }
+
+        if (member) {
+            if (this._isLeader()) await this._broadcastState('join-withdrawn');
+            this._emit('party:update', this.getParty());
+            this._emit('party:member-left', {
+                publicKey: event.signer,
+                name: member.name || event.signer.slice(0, 8),
+                reason: String(response.reason || 'declined').slice(0, 160)
+            });
+            this.ui?.api?.showNotification?.(
+                `${member.name || 'Member'} cancelled joining the party`,
+                2500
+            );
+        }
+        this._emit('party:invite-response', {
+            accepted: false,
+            withdrawn: !!member,
+            token: response.token,
+            partyId: response.partyId,
+            publicKey: event.signer,
+            reason: response.reason || 'declined'
+        });
+        return true;
+    }
+
+    async _sendInviteRejection(event, response, reason) {
+        const currentKey = this._getCurrentUser()?.publicKey;
+        if (!currentKey || !event?.signer) return false;
+        return await this._sendSignedToPublicKey(
+            event.signer,
+            PARTY_EVENT.response,
+            {
+                ack: true,
+                accepted: false,
+                token: response.token,
+                partyId: response.partyId,
+                responder: currentKey,
+                reason
+            },
+            event.fromPeerId
+        );
+    }
+
+    _handleInviteRejection(event) {
+        const response = event?.payload;
+        const invite = this.pendingInvites.get(response?.token);
+        if (!this._isVerifiedPartyEvent(event)
+            || !this._eventSignerMatchesPeer(event)
+            || response?.accepted !== false
+            || !this._isSafeToken(response?.token)
+            || !this._isSafeToken(response?.partyId)
+            || response.responder !== event.signer
+            || invite?.direction !== 'incoming'
+            || invite.party?.id !== response.partyId
+            || invite.from?.publicKey !== event.signer) {
+            console.warn('[Party] Ignoring invalid party invitation rejection');
+            return;
+        }
+
+        const tokens = [];
+        for (const [token, pending] of this.pendingInvites) {
+            if (pending?.direction !== 'incoming'
+                || pending.party?.id !== response.partyId
+                || pending.from?.publicKey !== event.signer) continue;
+            this._failPendingAccept(token, 'rejected', { emit: false });
+            this.pendingInvites.delete(token);
+            tokens.push(token);
+        }
+        this._emit('party:invite-revoked', {
+            partyId: response.partyId,
+            tokens: Object.freeze(tokens),
+            reason: String(response.reason || 'rejected').slice(0, 160)
+        });
+        this.ui?.api?.showNotification?.(
+            'The party invitation is no longer available.',
+            2800
+        );
+    }
+
     _handlePartyUpdate(event) {
         const payload = event?.payload;
         const partyData = payload?.party;
-        if (!this.party) return;
         if (!this._isVerifiedPartyEvent(event) || !this._eventSignerMatchesPeer(event) ||
-            !this._isValidPartySnapshot(partyData) || partyData.id !== this.party.id ||
-            event.signer !== this.party.leader || partyData.leader !== event.signer) {
+            !this._isValidPartySnapshot(partyData) || partyData.leader !== event.signer) {
+            if (this.party || payload?.dissolved) {
+                console.warn('[Party] Ignoring party state that was not signed by its leader');
+            }
+            return;
+        }
+
+        if (payload.dissolved) {
+            this._revokePendingInvitesForDissolution(partyData.id, event.signer);
+        }
+        if (!this.party) {
+            if (!payload.dissolved) {
+                this._confirmPendingAccept(partyData, event.signer);
+            }
+            return;
+        }
+        if (partyData.id !== this.party.id || event.signer !== this.party.leader) {
             console.warn('[Party] Ignoring party state that was not signed by the current leader');
             return;
         }
 
         if (payload.dissolved) {
             const previous = this.getParty();
+            this._releaseGroupMute();
+            this._forgetAdmittedInvites(partyData.id);
             this.party = null;
             this._emit('party:left', { reason: 'dissolved', previous });
             return;
@@ -675,6 +1234,8 @@ export class PartyManager {
         const currentKey = this._getCurrentUser()?.publicKey;
         if (!partyData.members.some((member) => member.publicKey === currentKey)) {
             const previous = this.getParty();
+            this._releaseGroupMute();
+            this._forgetAdmittedInvites(partyData.id);
             this.party = null;
             this._emit('party:left', { reason: 'removed', previous });
             return;
@@ -685,6 +1246,24 @@ export class PartyManager {
         this._ensureLeaderTracked();
         this._emit('party:update', this.getParty());
         this._applyControlsDiff(previousControls, this.party.controls);
+    }
+
+    _revokePendingInvitesForDissolution(partyId, leaderKey) {
+        const tokens = [];
+        for (const [token, invite] of this.pendingInvites) {
+            if (invite?.direction !== 'incoming' || invite?.party?.id !== partyId
+                || invite.party?.leader !== leaderKey) continue;
+            this._failPendingAccept(token, 'dissolved', { emit: false });
+            this.pendingInvites.delete(token);
+            tokens.push(token);
+        }
+        if (!tokens.length) return false;
+        this._emit('party:invite-revoked', {
+            partyId,
+            tokens: Object.freeze(tokens),
+            reason: 'dissolved'
+        });
+        return true;
     }
 
     async _handlePartyMemberJoined(event) {
@@ -699,6 +1278,12 @@ export class PartyManager {
             return;
         }
 
+        this._rememberAdmittedInvite(
+            payload.token,
+            payload.partyId,
+            payload.member.publicKey,
+            event.signer
+        );
         const member = this._addOrUpdateMember(payload.member, {
             role: 'member',
             permissions: { canInvite: false, canControl: false },
@@ -709,6 +1294,32 @@ export class PartyManager {
             await this._broadcastState('member-joined');
         }
         this.ui?.api?.showNotification?.(`${member.name || 'Member'} joined the party`, 2500);
+    }
+
+    async _handlePartyMemberLeft(event) {
+        const payload = event?.payload;
+        if (!this.party) return;
+        if (!this._isVerifiedPartyEvent(event)
+            || !this._eventSignerMatchesPeer(event)
+            || payload?.partyId !== this.party.id
+            || payload?.member !== event.signer
+            || event.signer === this.party.leader
+            || !this.party.members.has(event.signer)) {
+            console.warn('[Party] Ignoring invalid party departure');
+            return;
+        }
+
+        const member = this.party.members.get(event.signer);
+        this.party.members.delete(event.signer);
+        this._forgetAdmittedInvites(payload.partyId, event.signer);
+        this._emit('party:update', this.getParty());
+        this._emit('party:member-left', {
+            publicKey: event.signer,
+            name: member?.name || event.signer.slice(0, 8),
+            reason: String(payload.reason || 'left').slice(0, 160)
+        });
+        if (this._isLeader()) await this._broadcastState('member-left');
+        this.ui?.api?.showNotification?.(`${member?.name || 'A member'} left the party`, 2500);
     }
 
     _handlePartyControls(event) {
@@ -902,6 +1513,21 @@ export class PartyManager {
         }
     }
 
+    async _broadcastMemberLeft(partyId, publicKey, reason = 'left') {
+        if (!partyId || !publicKey || !this.network?.api?.broadcastSigned) return false;
+        try {
+            const signed = await this.network.api.broadcastSigned(PARTY_EVENT.memberLeft, {
+                partyId,
+                member: publicKey,
+                reason: String(reason || 'left').slice(0, 160)
+            });
+            return !!(signed?.signature && signed.signer === publicKey);
+        } catch (error) {
+            console.warn('[Party] Failed to broadcast departure:', error);
+            return false;
+        }
+    }
+
     async _broadcastControls(reason) {
         if (!this.party || !this._canControl() || !this.network?.api?.broadcastSigned) return false;
         try {
@@ -929,11 +1555,7 @@ export class PartyManager {
 
         // Group mute
         if (next.groupMute !== previous.groupMute) {
-            if (next.groupMute) {
-                this.voice?.api?.mute?.();
-            } else {
-                this.voice?.api?.unmute?.();
-            }
+            this._setGroupMuteRequested(next.groupMute === true);
         }
     }
 
@@ -942,9 +1564,7 @@ export class PartyManager {
         if (this.party.voice.autoJoinVoice) {
             this.voice?.api?.enableMicrophone?.().catch(() => {});
         }
-        if (this.party.controls?.groupMute) {
-            this.voice?.api?.mute?.();
-        }
+        this._setGroupMuteRequested(this.party.controls?.groupMute === true);
     }
 
     _peerToProfile(identifier) {

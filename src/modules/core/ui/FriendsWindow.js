@@ -4,6 +4,9 @@ const ROSTER_EVENTS = [
     'request-received', 'request-sent', 'request-rejected',
     'request-cancelled', 'user-blocked', 'user-unblocked'
 ];
+const VOICE_EVENTS = [
+    'call-started', 'call-received', 'call-ended', 'call-state-changed'
+];
 // Roster events arrive in bursts (presence updates fire whenever anyone moves).
 // One frame's worth of coalescing turns a burst into a single rebuild.
 const RENDER_COALESCE_MS = 16;
@@ -53,7 +56,7 @@ export class FriendsWindow {
         this.windowManager = windowManager;
         this._injectStyles();
 
-        this.windowManager?.registerKind?.(
+        this._disposeKind = this.windowManager?.registerKind?.(
             FRIENDS_WINDOW_KIND,
             (params) => this._buildOptions(params)
         );
@@ -73,7 +76,8 @@ export class FriendsWindow {
         // no-op.
         this._bindSources();
         this._onModuleLoaded = ({ id }) => {
-            if (id === 'core.network' || id === 'core.presence' || id === 'core.users') {
+            if (id === 'core.network' || id === 'core.presence'
+                || id === 'core.users' || id === 'core.voice') {
                 this._bindSources();
             }
         };
@@ -88,6 +92,9 @@ export class FriendsWindow {
         this.presence?.api?.on?.('status-change', this._onRosterChanged);
         this.network?.api?.on?.('peer-joined', this._onRosterChanged);
         this.network?.api?.on?.('peer-left', this._onRosterChanged);
+        for (const event of VOICE_EVENTS) {
+            this.voice?.api?.on?.(event, this._onRosterChanged);
+        }
     }
 
     destroy() {
@@ -108,11 +115,16 @@ export class FriendsWindow {
         this.presence?.api?.off?.('status-change', this._onRosterChanged);
         this.network?.api?.off?.('peer-joined', this._onRosterChanged);
         this.network?.api?.off?.('peer-left', this._onRosterChanged);
-        document.getElementById('friends-window-styles')?.remove();
-        for (const win of [...(this.windowManager?.windows || [])]) {
-            if (win.kind === FRIENDS_WINDOW_KIND) win.close();
+        for (const event of VOICE_EVENTS) {
+            this.voice?.api?.off?.(event, this._onRosterChanged);
         }
-        this.windowManager?.unregisterKind?.(FRIENDS_WINDOW_KIND);
+        document.getElementById('friends-window-styles')?.remove();
+        // The kind disposer discards desktop copies and detaches placed
+        // copies without retracting their persisted window anchors. Closing
+        // every copy here would delete an owned placed window during core.ui
+        // reload.
+        this._disposeKind?.();
+        this._disposeKind = null;
         this.windowManager = null;
     }
 
@@ -174,8 +186,8 @@ export class FriendsWindow {
         return {
             title: 'Friends',
             content: root,
-            width: 360,
-            height: 460,
+            width: 400,
+            height: 500,
             minWidth: 280,
             params,
             refresh: () => this._render(root, params),
@@ -318,6 +330,8 @@ export class FriendsWindow {
                 presenceName: presence.name,
                 name: friend.name
             });
+            const peer = this.network?.api?.getPeerByPublicKey?.(friend.publicKey) || null;
+            const callState = this._voiceCallState(peer?.id);
 
             const row = document.createElement('div');
             row.className = 'friend-row';
@@ -344,13 +358,43 @@ export class FriendsWindow {
 
             const actions = document.createElement('div');
             actions.className = 'friend-actions';
-            actions.appendChild(this._buildAction('Join', () => this._joinFriend(friend, presence)));
-            actions.appendChild(this._buildAction('Invite', () => this._inviteFriend(friend)));
-            actions.appendChild(this._buildAction('DM', () => this._dmFriend(friend, name)));
-            actions.appendChild(this._buildAction('Voice', () => this._startVoice(friend)));
-            actions.appendChild(this._buildAction('Share', () => this._shareScreen(friend)));
-            actions.appendChild(this._buildAction('More', () => this._showContext(friend, presence, name)));
-            actions.appendChild(this._buildAction('Remove', () => this._removeFriend(friend, name), 'danger'));
+            actions.appendChild(this._buildAction(
+                'Join',
+                () => this._joinFriend(friend, presence),
+                '',
+                `Join ${name}'s current space`
+            ));
+            actions.appendChild(this._buildAction(
+                'Invite',
+                () => this._inviteFriend(friend),
+                '',
+                `Invite ${name} to your current space`
+            ));
+            actions.appendChild(this._buildAction(
+                'DM',
+                () => this._dmFriend(friend, name),
+                '',
+                `Open a private message with ${name}`
+            ));
+            actions.appendChild(this._buildVoiceAction(friend, name, peer, callState));
+            actions.appendChild(this._buildAction(
+                'Share',
+                () => this._shareScreen(friend),
+                '',
+                `Ask ${name} to start screen sharing`
+            ));
+            actions.appendChild(this._buildAction(
+                'More',
+                () => this._showContext(friend, presence, name),
+                '',
+                `Show more actions for ${name}`
+            ));
+            actions.appendChild(this._buildAction(
+                'Remove Friend',
+                () => this._removeFriend(friend, name),
+                'danger',
+                `Remove ${name} from your friends after confirmation`
+            ));
 
             row.appendChild(info);
             row.appendChild(actions);
@@ -590,12 +634,47 @@ export class FriendsWindow {
         return empty;
     }
 
-    _buildAction(label, handler, variant = '') {
+    _buildAction(label, handler, variant = '', tooltip = '') {
         const btn = document.createElement('button');
         btn.className = `friend-action${variant ? ` friend-action-${variant}` : ''}`;
         btn.textContent = label;
+        btn.title = tooltip || label;
+        btn.setAttribute?.('aria-label', tooltip || label);
         btn.onclick = handler;
         return btn;
+    }
+
+    _buildVoiceAction(friend, name, peer, callState) {
+        if (callState === 'connected') {
+            return this._buildAction(
+                'End Call',
+                () => this._endVoice(peer?.id, name),
+                'call-active',
+                `End your voice call with ${name}`
+            );
+        }
+        if (callState === 'calling') {
+            return this._buildAction(
+                'Cancel Call',
+                () => this._endVoice(peer?.id, name),
+                'call-pending',
+                `Cancel the voice call with ${name}`
+            );
+        }
+        return this._buildAction(
+            'Voice',
+            () => this._startVoice(friend, name),
+            '',
+            `Start a voice call with ${name}`
+        );
+    }
+
+    _voiceCallState(peerId) {
+        if (!peerId) return 'idle';
+        const api = this.voice?.api;
+        const state = api?.getCallState?.(peerId);
+        if (state === 'connected' || state === 'calling') return state;
+        return api?.getConnectedPeers?.()?.includes?.(peerId) ? 'connected' : 'idle';
     }
 
     // --- Actions ---
@@ -632,7 +711,25 @@ export class FriendsWindow {
     }
 
     async _removeFriend(friend, name) {
-        if (!this._confirm(`Remove ${name} from your friends?`)) return;
+        if (!this._confirm(
+            `Are you sure you want to remove ${name} as a friend? ` +
+            'You will need to send a new friend request to reconnect.'
+        )) return;
+
+        // The row is also the only visible hang-up control. Resolve and end
+        // its call before removing the row so confirmed removal cannot leave
+        // an invisible voice connection running.
+        const peerId = this.network?.api?.getPeerByPublicKey?.(friend.publicKey)?.id;
+        if (peerId && this._voiceCallState(peerId) !== 'idle') {
+            try {
+                await this.voice?.api?.endCall?.(peerId);
+            } catch (error) {
+                // Removing the relationship must still proceed; the voice
+                // manager already tears its local connection down before its
+                // best-effort end signal.
+                console.warn('[Friends] Could not signal friend call end:', error);
+            }
+        }
         await this.users?.api?.removeFriend?.(friend.publicKey);
         this._renderAll();
     }
@@ -696,14 +793,50 @@ export class FriendsWindow {
         }
     }
 
-    _startVoice(friend) {
+    async _startVoice(friend, name = null) {
         const peer = this.network?.api?.getPeerByPublicKey?.(friend.publicKey);
         if (!peer?.id) {
             this.ui?.api?.showNotification?.('Friend not connected to voice', 2500);
             return;
         }
-        this.voice?.api?.startCall?.(peer.id);
-        this.ui?.api?.showNotification?.('Starting voice call', 2000);
+        const voiceApi = this.voice?.api;
+        if (!voiceApi?.startCall) {
+            this.ui?.api?.showNotification?.('Voice calling is unavailable', 2500);
+            return;
+        }
+        try {
+            const started = await voiceApi.startCall(peer.id);
+            if (started === false) {
+                this._renderAll();
+                return;
+            }
+            this.ui?.api?.showNotification?.(
+                `Starting voice call${name ? ` with ${name}` : ''}`, 2000
+            );
+        } catch (error) {
+            console.warn('[Friends] Could not start voice call:', error);
+            this.ui?.api?.showNotification?.('Could not start voice call', 2500);
+        }
+        this._renderAll();
+    }
+
+    async _endVoice(peerId, name = null) {
+        if (!peerId) return;
+        const voiceApi = this.voice?.api;
+        if (!voiceApi?.endCall) {
+            this.ui?.api?.showNotification?.('Voice calling is unavailable', 2500);
+            return;
+        }
+        try {
+            await voiceApi.endCall(peerId);
+            this.ui?.api?.showNotification?.(
+                `Voice call ended${name ? ` with ${name}` : ''}`, 2000
+            );
+        } catch (error) {
+            console.warn('[Friends] Could not end voice call:', error);
+            this.ui?.api?.showNotification?.('Could not end voice call', 2500);
+        }
+        this._renderAll();
     }
 
     _shareScreen(friend) {
@@ -747,6 +880,7 @@ export class FriendsWindow {
                 flex-direction: column;
                 height: 100%;
                 min-height: 0;
+                container-type: inline-size;
             }
             .friends-tabs {
                 display: flex;
@@ -784,7 +918,8 @@ export class FriendsWindow {
                 margin: 10px 0 6px;
             }
             .friends-compose {
-                display: flex;
+                display: grid;
+                grid-template-columns: minmax(0, 1fr) auto;
                 gap: 6px;
             }
             .friends-key-input {
@@ -804,14 +939,27 @@ export class FriendsWindow {
             .friend-row {
                 padding: 10px;
                 border-radius: 10px;
-                background: rgba(255,255,255,0.02);
-                border: 1px solid rgba(255,255,255,0.05);
+                background: linear-gradient(
+                    135deg,
+                    rgba(255,255,255,0.045),
+                    rgba(255,255,255,0.018)
+                );
+                border: 1px solid rgba(255,255,255,0.075);
                 margin-bottom: 8px;
+                transition: border-color 0.16s ease, background 0.16s ease;
+            }
+            .friend-row:hover {
+                background: linear-gradient(
+                    135deg,
+                    rgba(255,255,255,0.065),
+                    rgba(255,255,255,0.025)
+                );
+                border-color: rgba(255,255,255,0.12);
             }
             .friends-nearby-row {
-                display: flex;
+                display: grid;
+                grid-template-columns: minmax(0, 1fr) auto;
                 align-items: center;
-                justify-content: space-between;
                 gap: 8px;
             }
             .friend-info {
@@ -850,7 +998,7 @@ export class FriendsWindow {
             .status-offline { background: #6b7280; }
             .friend-actions {
                 display: grid;
-                grid-template-columns: repeat(3, minmax(0, 1fr));
+                grid-template-columns: repeat(auto-fit, minmax(78px, 1fr));
                 gap: 6px;
                 margin-top: 8px;
             }
@@ -865,16 +1013,48 @@ export class FriendsWindow {
                 border-radius: 8px;
                 color: #fff;
                 font-size: 11px;
-                padding: 6px;
+                min-height: 32px;
+                padding: 6px 8px;
                 cursor: pointer;
-                transition: background 0.2s, transform 0.1s;
+                line-height: 1.15;
+                transition:
+                    background 0.16s ease,
+                    border-color 0.16s ease,
+                    transform 0.1s ease;
             }
             .friend-action:hover {
                 background: rgba(99,102,241,0.25);
                 border-color: rgba(99,102,241,0.4);
             }
+            .friend-action:focus-visible {
+                outline: 2px solid rgba(129,140,248,0.9);
+                outline-offset: 2px;
+            }
             .friend-action:active {
                 transform: translateY(1px);
+            }
+            .friend-action-call-pending {
+                background: rgba(245,158,11,0.14);
+                border-color: rgba(245,158,11,0.32);
+                color: #fde68a;
+            }
+            .friend-action-call-pending:hover {
+                background: rgba(245,158,11,0.24);
+                border-color: rgba(245,158,11,0.5);
+            }
+            .friend-action-call-active {
+                background: rgba(34,197,94,0.14);
+                border-color: rgba(34,197,94,0.34);
+                color: #bbf7d0;
+            }
+            .friend-action-call-active:hover {
+                background: rgba(239,68,68,0.22);
+                border-color: rgba(239,68,68,0.48);
+                color: #fecaca;
+            }
+            .friend-actions > .friend-action-danger {
+                grid-column: 1 / -1;
+                color: #fecaca;
             }
             .friend-action-danger:hover {
                 background: rgba(239,68,68,0.25);
@@ -885,6 +1065,19 @@ export class FriendsWindow {
                 font-size: 12px;
                 text-align: center;
                 padding: 10px 0;
+            }
+            @container (max-width: 310px) {
+                .friends-compose,
+                .friends-nearby-row {
+                    grid-template-columns: minmax(0, 1fr);
+                }
+                .friends-nearby-actions {
+                    display: grid;
+                    grid-template-columns: repeat(2, minmax(0, 1fr));
+                }
+                .friend-actions {
+                    grid-template-columns: repeat(2, minmax(0, 1fr));
+                }
             }
         `;
         document.head.appendChild(style);

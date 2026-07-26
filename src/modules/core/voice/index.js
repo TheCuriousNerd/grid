@@ -22,6 +22,8 @@ export default {
         this.api.mute = this.api.mute.bind(this);
         this.api.unmute = this.api.unmute.bind(this);
         this.api.toggleMute = this.api.toggleMute.bind(this);
+        this.api.setTransmissionBlocked = this.api.setTransmissionBlocked.bind(this);
+        this.api.isTransmissionBlocked = this.api.isTransmissionBlocked.bind(this);
         this.api.startCall = this.api.startCall.bind(this);
         this.api.endCall = this.api.endCall.bind(this);
         this.api.endAllCalls = this.api.endAllCalls.bind(this);
@@ -38,6 +40,7 @@ export default {
         this.api.isSpeaking = this.api.isSpeaking.bind(this);
         this.api.getAudioLevel = this.api.getAudioLevel.bind(this);
         this.api.getConnectedPeers = this.api.getConnectedPeers.bind(this);
+        this.api.getCallState = this.api.getCallState.bind(this);
         this.api.on = this.api.on.bind(this);
         this.api.off = this.api.off.bind(this);
     },
@@ -135,6 +138,14 @@ export default {
             return this.manager.toggleMute();
         },
 
+        setTransmissionBlocked(reason, blocked) {
+            return this.manager.setTransmissionBlocked(reason, blocked);
+        },
+
+        isTransmissionBlocked(reason = null) {
+            return this.manager.isTransmissionBlocked(reason);
+        },
+
         // Call management
         async startCall(peerId) {
             return await this.manager.startCall(peerId);
@@ -202,6 +213,10 @@ export default {
 
         getConnectedPeers() {
             return this.manager.getConnectedPeers();
+        },
+
+        getCallState(peerId) {
+            return this.manager.getCallState(peerId);
         },
 
         // Event listeners
