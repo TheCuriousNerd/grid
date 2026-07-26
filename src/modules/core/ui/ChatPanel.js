@@ -901,11 +901,14 @@ export class ChatPanel {
         clear.disabled = !active;
         input.placeholder = unavailable ? 'This party is no longer active' : 'Message…';
 
-        messages.innerHTML = '';
         const visible = this._messagesFor(active)
             .filter((message) => message.status !== 'deleted')
             .sort((a, b) => (a.timestamp || 0) - (b.timestamp || 0))
             .slice(-200);
+        const viewportAnchor = scroll || (follow && wasNearBottom)
+            ? null
+            : this._captureMessageViewportAnchor(messages, visible);
+        messages.innerHTML = '';
         if (!visible.length) {
             const empty = document.createElement('div');
             empty.className = 'chat-empty';
@@ -917,12 +920,59 @@ export class ChatPanel {
         if (scroll || (follow && wasNearBottom)) {
             this._scrollMessagesToBottom(messages, jumpToLatest, { defer: true });
         } else {
-            const maxScrollTop = Math.max(0,
-                (Number(messages.scrollHeight) || 0) - (Number(messages.clientHeight) || 0));
-            messages.scrollTop = Math.min(previousScrollTop, maxScrollTop);
+            if (!this._restoreMessageViewportAnchor(messages, viewportAnchor)) {
+                const maxScrollTop = Math.max(0,
+                    (Number(messages.scrollHeight) || 0) - (Number(messages.clientHeight) || 0));
+                messages.scrollTop = Math.min(previousScrollTop, maxScrollTop);
+            }
             this._syncJumpToLatest(messages, jumpToLatest);
         }
         if (focus && !input.disabled) queueMicrotask(() => input.focus());
+    }
+
+    _captureMessageViewportAnchor(messages, nextMessages = []) {
+        if (!messages || typeof messages.getBoundingClientRect !== 'function') return null;
+        const retainedIds = new Set(nextMessages
+            .map((message) => message?.id)
+            .filter((id) => id !== null && id !== undefined)
+            .map(String));
+        if (!retainedIds.size) return null;
+
+        const viewport = messages.getBoundingClientRect();
+        for (const child of Array.from(messages.children || [])) {
+            const messageId = child.dataset?.messageId;
+            if (!messageId || !retainedIds.has(messageId)
+                || typeof child.getBoundingClientRect !== 'function') {
+                continue;
+            }
+            const rect = child.getBoundingClientRect();
+            if (rect.bottom <= viewport.top) continue;
+            if (rect.top >= viewport.bottom) break;
+            return {
+                messageId,
+                offset: rect.top - viewport.top
+            };
+        }
+        return null;
+    }
+
+    _restoreMessageViewportAnchor(messages, anchor) {
+        if (!messages || !anchor || typeof messages.getBoundingClientRect !== 'function') {
+            return false;
+        }
+        const child = Array.from(messages.children || [])
+            .find((candidate) => candidate.dataset?.messageId === anchor.messageId);
+        if (!child || typeof child.getBoundingClientRect !== 'function') return false;
+
+        const viewport = messages.getBoundingClientRect();
+        const rect = child.getBoundingClientRect();
+        const maxScrollTop = Math.max(0,
+            (Number(messages.scrollHeight) || 0) - (Number(messages.clientHeight) || 0));
+        const target = (Number(messages.scrollTop) || 0)
+            + (rect.top - viewport.top)
+            - anchor.offset;
+        messages.scrollTop = Math.max(0, Math.min(target, maxScrollTop));
+        return true;
     }
 
     _isNearBottom(messages) {
@@ -953,6 +1003,9 @@ export class ChatPanel {
     _renderMessage(message) {
         const item = document.createElement('div');
         item.className = 'chat-message';
+        if (message.id !== null && message.id !== undefined) {
+            item.dataset.messageId = String(message.id);
+        }
         const meta = document.createElement('div');
         meta.className = 'chat-meta';
         const name = document.createElement('span');

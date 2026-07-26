@@ -51,6 +51,45 @@ test('chat history bottom tracking drives the jump-to-latest control', async () 
         'opening a detached window retries after its message list has layout');
 });
 
+test('chat history anchors a retained visible message when the 200-row window advances', () => {
+    const panel = new ChatPanel({ modules: { get: () => null } });
+    const messages = {
+        scrollHeight: 200,
+        clientHeight: 100,
+        scrollTop: 50,
+        children: [],
+        getBoundingClientRect: () => ({ top: 0, bottom: 100 })
+    };
+    const row = (messageId, contentTop) => ({
+        dataset: { messageId },
+        getBoundingClientRect: () => ({
+            top: contentTop - messages.scrollTop,
+            bottom: contentTop - messages.scrollTop + 40
+        })
+    });
+    messages.children = [
+        row('message-1', 0),
+        row('message-2', 50),
+        row('message-3', 100)
+    ];
+
+    const anchor = panel._captureMessageViewportAnchor(messages, [
+        { id: 'message-2' },
+        { id: 'message-3' },
+        { id: 'message-4' }
+    ]);
+    assert.deepEqual(anchor, { messageId: 'message-2', offset: 0 });
+
+    messages.children = [
+        row('message-2', 0),
+        row('message-3', 50),
+        row('message-4', 100)
+    ];
+    assert.equal(panel._restoreMessageViewportAnchor(messages, anchor), true);
+    assert.equal(messages.scrollTop, 0,
+        'the retained message stays at the same viewport offset after the first row drops');
+});
+
 test('chat tabs normalize layer, party, and whisper targets and persist unique tabs', () => {
     assert.equal(getLayerChatRoomId('OWNER-KEY', -1), 'layer--1');
     assert.equal(getLayerChatRoomId('OWNER-KEY', 3), 'layer-owner-key-3');
