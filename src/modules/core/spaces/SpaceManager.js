@@ -4899,7 +4899,15 @@ export class SpaceManager {
     }
 
     _onNetworkStatusChanged({ status } = {}) {
-        if (status === 'connected' || this.networkLayerCatalogs.size === 0) return;
+        if (status === 'connected') {
+            const requested = this.refreshNetworkLayers();
+            this.grid.modules.emit('network-layers:changed', {
+                connected: true,
+                requested
+            });
+            return;
+        }
+
         this.networkLayerCatalogs.clear();
         this._networkLayerCatalogRequestedAt.clear();
         this.grid.modules.emit('network-layers:changed', { disconnected: true });
