@@ -11,6 +11,7 @@ const TOGGLE_EDGE = 20;
 const TOGGLE_GAP = 10;
 const TOGGLE_DRAG_THRESHOLD = 5;
 const TOGGLE_SNAP_DISTANCE = 80;
+const CHAT_BOTTOM_THRESHOLD = 24;
 
 function cleanLabel(value, fallback = 'Chat') {
     return String(value || fallback).trim().slice(0, 80) || fallback;
@@ -472,6 +473,16 @@ export class ChatPanel {
         messages.className = 'chat-messages';
         messages.setAttribute('role', 'log');
         messages.setAttribute('aria-live', 'polite');
+        const messageArea = document.createElement('div');
+        messageArea.className = 'chat-message-area';
+        const jumpToLatest = document.createElement('button');
+        jumpToLatest.type = 'button';
+        jumpToLatest.className = 'chat-jump-latest';
+        jumpToLatest.textContent = '↓';
+        jumpToLatest.title = 'Jump to latest message';
+        jumpToLatest.setAttribute('aria-label', 'Jump to latest message');
+        jumpToLatest.hidden = true;
+        messageArea.append(messages, jumpToLatest);
 
         const footer = document.createElement('div');
         footer.className = 'chat-footer';
@@ -487,12 +498,20 @@ export class ChatPanel {
         send.className = 'chat-send';
         send.textContent = 'Send';
         footer.append(input, send);
-        root.append(top, picker, messages, footer);
-        root._els = { status, tabs, add, clear, picker, messages, input, send };
+        root.append(top, picker, messageArea, footer);
+        root._els = {
+            status, tabs, add, clear, picker, messageArea, messages, jumpToLatest, input, send
+        };
 
         add.addEventListener('click', () => {
             picker.hidden = !picker.hidden;
             if (!picker.hidden) this._renderPicker(root);
+        });
+        messages.addEventListener('scroll', () => {
+            this._syncJumpToLatest(messages, jumpToLatest);
+        });
+        jumpToLatest.addEventListener('click', () => {
+            this._scrollMessagesToBottom(messages, jumpToLatest);
         });
         clear.addEventListener('click', () => this._clearActive());
         send.addEventListener('click', () => void this._sendActive());
@@ -549,7 +568,7 @@ export class ChatPanel {
             this.unread.delete(tab.id);
         }
         this._persistState();
-        this._renderAll({ focus: activate, scroll: true });
+        this._renderAll({ focus: activate, scroll: activate });
         return tab;
     }
 
@@ -696,7 +715,7 @@ export class ChatPanel {
     _handleRoomUpdate({ roomId, remote = false } = {}) {
         const tab = this.tabs.find((candidate) => candidate.type === 'layer' && candidate.roomId === roomId);
         if (tab && remote) this._markUnread(tab.id);
-        this._renderAll({ scroll: true });
+        this._renderAll({ follow: true });
     }
 
     _handleDirectMessage({ publicKey, message, cleared = false } = {}) {
@@ -706,7 +725,7 @@ export class ChatPanel {
             tab = this._openTab({ type: 'dm', publicKey, title: this._userName(publicKey) }, { activate: false });
         }
         if (tab && message?.direction === 'in') this._markUnread(tab.id);
-        if (tab || cleared) this._renderAll({ scroll: true });
+        if (tab || cleared) this._renderAll({ follow: true });
     }
 
     _handlePartyMessage({ partyId, message } = {}) {
@@ -716,7 +735,7 @@ export class ChatPanel {
             tab = this._openTab({ type: 'party', partyId, title: 'Party' }, { activate: false });
         }
         if (tab && message?.direction === 'in') this._markUnread(tab.id);
-        this._renderAll({ scroll: true });
+        this._renderAll({ follow: true });
     }
 
     _markUnread(tabId) {
@@ -778,9 +797,11 @@ export class ChatPanel {
         this._syncToggle();
     }
 
-    _renderView(root, { focus = false, scroll = false } = {}) {
+    _renderView(root, { focus = false, scroll = false, follow = false } = {}) {
         if (!root?._els) return;
-        const { status, tabs, messages, input, send, clear } = root._els;
+        const { status, tabs, messages, jumpToLatest, input, send, clear } = root._els;
+        const previousScrollTop = Number(messages.scrollTop) || 0;
+        const wasNearBottom = this._isNearBottom(messages);
         const connected = this.network?.api?.getConnectionStatus?.() === 'connected';
         status.classList.toggle('connected', connected);
 
@@ -893,8 +914,40 @@ export class ChatPanel {
         } else {
             for (const message of visible) messages.appendChild(this._renderMessage(message));
         }
-        if (scroll) messages.scrollTop = messages.scrollHeight;
+        if (scroll || (follow && wasNearBottom)) {
+            this._scrollMessagesToBottom(messages, jumpToLatest, { defer: true });
+        } else {
+            const maxScrollTop = Math.max(0,
+                (Number(messages.scrollHeight) || 0) - (Number(messages.clientHeight) || 0));
+            messages.scrollTop = Math.min(previousScrollTop, maxScrollTop);
+            this._syncJumpToLatest(messages, jumpToLatest);
+        }
         if (focus && !input.disabled) queueMicrotask(() => input.focus());
+    }
+
+    _isNearBottom(messages) {
+        if (!messages) return true;
+        const scrollHeight = Number(messages.scrollHeight) || 0;
+        const clientHeight = Number(messages.clientHeight) || 0;
+        const scrollTop = Number(messages.scrollTop) || 0;
+        return scrollHeight - clientHeight - scrollTop <= CHAT_BOTTOM_THRESHOLD;
+    }
+
+    _syncJumpToLatest(messages, jumpToLatest) {
+        if (!jumpToLatest) return;
+        jumpToLatest.hidden = this._isNearBottom(messages);
+    }
+
+    _scrollMessagesToBottom(messages, jumpToLatest, { defer = false } = {}) {
+        if (!messages) return;
+        const apply = () => {
+            messages.scrollTop = Number(messages.scrollHeight) || 0;
+            this._syncJumpToLatest(messages, jumpToLatest);
+        };
+        apply();
+        // A freshly built managed window is still detached during its first
+        // render, so scrollHeight may be zero until the builder returns.
+        if (defer) queueMicrotask(apply);
     }
 
     _renderMessage(message) {
@@ -1105,7 +1158,7 @@ export class ChatPanel {
             .chat-tabs{display:flex;align-items:stretch;gap:3px;min-width:0;flex:1;overflow-x:auto;scrollbar-width:thin}.chat-tab{display:flex;align-items:center;flex:0 0 auto;border-radius:6px 6px 0 0;background:rgba(255,255,255,.035);cursor:grab}.chat-tab:active{cursor:grabbing}.chat-tab.active{background:rgba(99,102,241,.2)}.chat-tab.dragging{opacity:.45}.chat-tab.drop-before{box-shadow:inset 3px 0 0 #818cf8}.chat-tab.drop-after{box-shadow:inset -3px 0 0 #818cf8}
             .chat-tab-button,.chat-tab-close,.chat-tab-add,.chat-clear{border:0;background:transparent;color:#aab2c1;cursor:pointer}.chat-tab-button{display:flex;align-items:center;gap:6px;max-width:190px;padding:8px 7px 7px 10px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.chat-tab.active .chat-tab-button{color:#fff}.chat-tab-close{padding:7px 7px 7px 2px}.chat-tab-add,.chat-clear{font-size:17px;padding:5px 7px}.chat-clear{font-size:12px}.chat-tab-button:hover,.chat-tab-close:hover,.chat-tab-add:hover,.chat-clear:hover{color:#fff;background:rgba(255,255,255,.07)}
             .chat-picker{position:absolute;z-index:4;top:40px;right:8px;width:min(310px,calc(100% - 16px));max-height:300px;overflow:auto;padding:8px;background:#151927;border:1px solid rgba(255,255,255,.14);border-radius:9px;box-shadow:0 12px 32px rgba(0,0,0,.45)}.chat-picker[hidden]{display:none}.chat-picker-heading{padding:7px 8px 4px;color:#78849a;font-size:10px;font-weight:700;text-transform:uppercase;letter-spacing:.08em}.chat-picker-item{display:block;width:100%;padding:8px;border:0;border-radius:6px;background:transparent;color:#e5e7eb;text-align:left;cursor:pointer}.chat-picker-item:hover{background:rgba(99,102,241,.2)}.chat-picker-empty{padding:14px;color:#778196;text-align:center}
-            .chat-messages{display:flex;flex:1 1 auto;min-height:0;overflow:auto;flex-direction:column;gap:9px;padding:12px 14px}.chat-empty{margin:auto;color:#667085;font-style:italic}.chat-message{font-size:13px}.chat-meta{display:flex;align-items:center;gap:7px}.chat-name{font-size:12px;font-weight:650;color:#a5b4fc}.chat-user{cursor:context-menu;border-radius:3px}.chat-user:hover{filter:brightness(1.25);text-decoration:underline}.chat-user:focus-visible{outline:2px solid rgba(129,140,248,.75);outline-offset:2px}.chat-time{color:#5c6575;font-size:10px}.chat-authenticated{padding:1px 4px;border:1px solid rgba(74,222,128,.28);border-radius:4px;color:rgba(134,239,172,.72);font-size:8px;font-weight:700;letter-spacing:.08em}.chat-text{margin-top:2px;color:rgba(255,255,255,.9);line-height:1.4;word-break:break-word}
+            .chat-message-area{position:relative;display:flex;flex:1 1 auto;min-height:0}.chat-messages{display:flex;flex:1 1 auto;min-width:0;min-height:0;overflow:auto;flex-direction:column;gap:9px;padding:12px 14px}.chat-jump-latest{position:absolute;z-index:2;left:50%;bottom:10px;display:grid;place-items:center;width:34px;height:34px;padding:0;transform:translateX(-50%);border:1px solid rgba(255,255,255,.18);border-radius:50%;background:rgba(28,33,46,.96);box-shadow:0 5px 18px rgba(0,0,0,.4);color:#eef2ff;font-size:19px;line-height:1;cursor:pointer}.chat-jump-latest:hover{border-color:rgba(129,140,248,.75);background:rgba(49,46,129,.96)}.chat-jump-latest:focus-visible{outline:2px solid #a5b4fc;outline-offset:2px}.chat-jump-latest[hidden]{display:none}.chat-empty{margin:auto;color:#667085;font-style:italic}.chat-message{font-size:13px}.chat-meta{display:flex;align-items:center;gap:7px}.chat-name{font-size:12px;font-weight:650;color:#a5b4fc}.chat-user{cursor:context-menu;border-radius:3px}.chat-user:hover{filter:brightness(1.25);text-decoration:underline}.chat-user:focus-visible{outline:2px solid rgba(129,140,248,.75);outline-offset:2px}.chat-time{color:#5c6575;font-size:10px}.chat-authenticated{padding:1px 4px;border:1px solid rgba(74,222,128,.28);border-radius:4px;color:rgba(134,239,172,.72);font-size:8px;font-weight:700;letter-spacing:.08em}.chat-text{margin-top:2px;color:rgba(255,255,255,.9);line-height:1.4;word-break:break-word}
             .chat-footer{display:flex;gap:7px;flex:0 0 auto;padding:10px 12px;border-top:1px solid rgba(255,255,255,.1);background:rgba(13,16,23,.96)}.chat-input{flex:1;min-width:0;border:1px solid rgba(255,255,255,.13);border-radius:8px;background:rgba(255,255,255,.045);color:#fff;padding:8px 10px}.chat-input:focus{outline:none;border-color:rgba(99,102,241,.7)}.chat-send{border:0;border-radius:8px;padding:8px 13px;background:linear-gradient(90deg,#6366f1,#8b5cf6);color:#fff;cursor:pointer}.chat-send:disabled,.chat-input:disabled{opacity:.5;cursor:not-allowed}
         `;
         document.head.appendChild(style);

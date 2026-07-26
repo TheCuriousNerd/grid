@@ -884,7 +884,9 @@ const BUILT_IN_HELP_PAGES = [
             <p>Chat opens as a managed, movable window. Use separate tabs for any available layer, your
             current party, or a direct message (whisper). Click <strong>+</strong> to add a conversation,
             drag tabs to reorder them, and right-click a message author for user actions. Type in the
-            message box and press <kbd>ENTER</kbd>. Your open tabs, their order, and drafts are saved to
+            message box and press <kbd>ENTER</kbd>. Existing conversations open at the latest message.
+            If you scroll up, use the centered down-arrow above the message box to jump back to the latest.
+            Your open tabs, their order, and drafts are saved to
             the current profile.</p>
             <h3>Friends (<kbd>F</kbd>)</h3>
             <p>The friends window has three tabs. <strong>Friends</strong> lists the people you have added,
