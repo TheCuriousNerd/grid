@@ -375,9 +375,17 @@ export function createComponentReplicationAdapter(grid, options = {}) {
             return peerAllowed(peer) ? { peerId: peer.id, publicKey: peer.publicKey } : null;
         },
         listInterestedPeers(identity = {}) {
-            const context = spacesApi()?.getContext?.();
-            if (!context || context.type === 'plaza' || Number(identity.layerId) < 0) return [];
+            const spaces = spacesApi();
             const identityLayerId = Number(identity.layerId);
+            const remoteRuntime = (spaces?.listLayerComposition?.() || [])
+                .find((layer) => layer.source === 'network'
+                    && layer.ownerPublicKey === identity.layerOwner
+                    && Number(layer.id) === identityLayerId);
+            const context = remoteRuntime
+                ? spaces?.getLayerContext?.(remoteRuntime.runtimeLayerId)
+                    || spaces?.getContext?.()
+                : spaces?.getContext?.();
+            if (!context || context.type === 'plaza' || Number(identity.layerId) < 0) return [];
             if (!Number.isSafeInteger(identityLayerId)) return [];
             const localKey = usersApi()?.getPublicKey?.()
                 || usersApi()?.getCurrentUser?.()?.publicKey

@@ -755,6 +755,7 @@ test('Space Map Map tab separates local layers from accessible network layers', 
     const visits = [];
     const overlays = [];
     const refreshes = [];
+    let context = { type: 'visiting', owner: 'bob-key', targetLayer: 4 };
     const localLayers = [{
         id: 0,
         name: 'Home',
@@ -787,7 +788,7 @@ test('Space Map Map tab separates local layers from accessible network layers', 
         manager: { loadPersonalLayer: async () => true, loadPlaza: async () => true },
         api: {
             getActiveLayer: () => -2,
-            getContext: () => ({ type: 'visiting', owner: 'bob-key', targetLayer: 4 }),
+            getContext: () => context,
             getSpaceComponents: () => [],
             listLayers: () => localLayers,
             listLayerComposition: () => [],
@@ -867,6 +868,23 @@ test('Space Map Map tab separates local layers from accessible network layers', 
     }]);
     buttons.find((button) => button.textContent === 'Refresh').onclick();
     assert.deepEqual(refreshes, [{}, { force: true }]);
+
+    context = { type: 'plaza', owner: null, targetLayer: -1 };
+    const plazaLocalRoot = document.createElement('div');
+    spaceMap._renderMapTab(plazaLocalRoot, spaces);
+    const localOverlay = findAllByTag(plazaLocalRoot, 'button')
+        .find((button) => button.textContent === 'Overlay');
+    assert.equal(localOverlay.disabled, true);
+
+    const plazaNetworkRoot = document.createElement('div');
+    plazaNetworkRoot.dataset.mapSource = 'network';
+    spaceMap._renderMapTab(plazaNetworkRoot, spaces);
+    await new Promise((resolve) => setImmediate(resolve));
+    const plazaNetworkOverlays = findAllByTag(plazaNetworkRoot, 'button')
+        .filter((button) => button.textContent === 'Overlay');
+    assert.equal(plazaNetworkOverlays.length, 2);
+    assert.equal(plazaNetworkOverlays.every((button) => button.disabled), true,
+        'Plaza disables overlay actions that cannot produce visible composition layers');
 });
 
 test('Space Map shows Overlays only for an active composition and manages mixed layers', async (t) => {
