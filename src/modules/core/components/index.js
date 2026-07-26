@@ -13,6 +13,7 @@ import {
 import { collectComponentSchemaAssets } from './ComponentSchema.js';
 import { ComponentProfilerWindow } from './ComponentProfilerWindow.js';
 import { ComponentListWindow } from './ComponentListWindow.js';
+import { VisualGraphEditorWindow } from './VisualGraphEditorWindow.js';
 import { BehaviorRegistry } from './BehaviorRegistry.js';
 import {
     ComponentRuntimeManager,
@@ -374,9 +375,17 @@ export function createComponentReplicationAdapter(grid, options = {}) {
             return peerAllowed(peer) ? { peerId: peer.id, publicKey: peer.publicKey } : null;
         },
         listInterestedPeers(identity = {}) {
-            const context = spacesApi()?.getContext?.();
-            if (!context || context.type === 'plaza' || Number(identity.layerId) < 0) return [];
+            const spaces = spacesApi();
             const identityLayerId = Number(identity.layerId);
+            const remoteRuntime = (spaces?.listLayerComposition?.() || [])
+                .find((layer) => layer.source === 'network'
+                    && layer.ownerPublicKey === identity.layerOwner
+                    && Number(layer.id) === identityLayerId);
+            const context = remoteRuntime
+                ? spaces?.getLayerContext?.(remoteRuntime.runtimeLayerId)
+                    || spaces?.getContext?.()
+                : spaces?.getContext?.();
+            if (!context || context.type === 'plaza' || Number(identity.layerId) < 0) return [];
             if (!Number.isSafeInteger(identityLayerId)) return [];
             const localKey = usersApi()?.getPublicKey?.()
                 || usersApi()?.getCurrentUser?.()?.publicKey
@@ -546,6 +555,9 @@ export default {
             previous.componentListState
         );
         this.componentListWindow.init();
+        this.visualGraphEditor = new VisualGraphEditorWindow(grid);
+        this.visualGraphEditor.restoreSessions(previous.visualGraphSessions);
+        this.visualGraphEditor.init();
 
         grid.modules.on('entity:spawned', ({ entity, componentRuntimeDeferred }) => {
             if (componentRuntimeDeferred || entity?._deferComponentRuntime) return;
@@ -738,6 +750,7 @@ export default {
             if (id === 'core.ui') {
                 this.profilerWindow?.init?.();
                 this.componentListWindow?.init?.();
+                this.visualGraphEditor?.init?.();
             }
             if (id === 'core.spaces') {
                 this.runtime?.syncActiveObjects();
@@ -781,6 +794,11 @@ export default {
             : null;
         this.componentListWindow?.destroy?.();
         this.componentListWindow = null;
+        const visualGraphSessions = reloading
+            ? this.visualGraphEditor?.exportSessions?.() || []
+            : null;
+        this.visualGraphEditor?.destroy?.({ reloading: reloading === true });
+        this.visualGraphEditor = null;
         this.profilerWindow?.destroy?.();
         this.profilerWindow = null;
         await this._replicationUpdate?.catch?.(() => {});
@@ -813,7 +831,8 @@ export default {
                 scheduledTasks,
                 authorityProviders,
                 replicationState,
-                componentListState
+                componentListState,
+                visualGraphSessions
             };
         }
         this.registry = null;
@@ -2024,6 +2043,13 @@ export default {
 
         openComponentList() {
             return this.componentListWindow?.open?.() || null;
+        },
+
+        // Open the node-based editor for a Behavior component's visual graph.
+        openVisualGraphEditor(rawTarget, componentId) {
+            const target = normalizeTarget(rawTarget, this.grid);
+            if (!target || !componentId) return null;
+            return this.visualGraphEditor?.open?.(target, componentId) || null;
         },
 
         getComponentScheduleStatus(componentId) {

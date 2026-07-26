@@ -390,7 +390,8 @@ export function createBehaviorComponentDefinition() {
             },
             visualGraph: {
                 type: 'json',
-                label: 'Visual graph v1',
+                editor: 'visual-graph',
+                label: 'Visual graph',
                 description: 'A bounded acyclic graph frontend for the exact same creator ABI.'
             },
             grants: {

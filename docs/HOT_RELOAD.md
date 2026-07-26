@@ -398,6 +398,12 @@ Hook points wired into the core today:
   builders, and static markup are owner-tagged, foreign pages survive a
   `core.ui` reload, and an old disposer cannot remove a newer replacement. Use
   a namespaced id and feed the returned disposer to `ctx.use()`.
+- **Settings sections** (`ui.api.registerSettingsSection(section, { owner })`):
+  the Cyberdeck's Settings → Module Settings sub-tab. Every section is foreign
+  (there are no built-ins), so all of them survive a `core.ui` reload; a second
+  owner is refused without `replace: true`, sections are purged on owner
+  unload, and an old disposer cannot remove a newer replacement. Use a
+  namespaced id and feed the returned disposer to `ctx.use()`.
 - **Key bindings**: rebinding a key that maps to a different action logs a
   warning instead of silently hijacking it.
 

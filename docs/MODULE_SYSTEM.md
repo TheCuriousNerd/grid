@@ -189,6 +189,12 @@ Complete manifest with all options:
 }
 ```
 
+> **Implemented:** module settings are contributed imperatively at runtime with
+> `core.ui`'s `registerSettingsSection(section, { owner })`, which renders them
+> in the Cyberdeck's Settings → Module Settings sub-tab. The manifest's
+> `settings.schema` above is not read by anything. See
+> [EXTENSION_API.md](./EXTENSION_API.md#module-settings).
+
 > **Implemented:** `loadAfter` is a soft ordering hint for installed external
 > modules — an array of module ids this module prefers to load after. Unlike
 > `dependencies` it is never enforced at load time; it only steers the
@@ -481,7 +487,7 @@ export default {
 Users can always revert:
 
 ```
-Settings → Modules → core.physics
+Cyberdeck → Modules → core.physics
   Status: Replaced by "Better Physics"
   [Restore Core Module]
 ```

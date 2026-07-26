@@ -631,6 +631,11 @@ class FakeElement {
         this.ownerDocument.activeElement = this;
         if (options?.preventScroll !== true) this._dropAncestorScroll();
     }
+
+    select() {
+        this.selectionStart = 0;
+        this.selectionEnd = String(this.value || '').length;
+    }
 }
 
 class FakeDocument {
@@ -1505,7 +1510,6 @@ test('trigger-only interactions supply the context label and own double-click', 
 
 test('object editing actions live in a keyboard-navigable Edit submenu', (t) => {
     const object = makeEntity('editable-cube', 'core:cube', { name: 'Editable Cube' });
-    object.nameTag = {};
     const harness = createHarness(t, {
         entities: [object],
         activeIds: [object.id]
@@ -1517,7 +1521,8 @@ test('object editing actions live in a keyboard-navigable Edit submenu', (t) => 
     interactions._beginRotate = (entity) => invoked.push(['Rotate', entity.id]);
     interactions._beginFreeTransform = (entity) => invoked.push(['Free Transform', entity.id]);
     interactions._clone = (entity) => invoked.push(['Clone', entity.id]);
-    interactions._beginRename = (entity, x, y) => invoked.push(['Rename', entity.id, x, y]);
+    interactions._beginDisplayLabelEdit = (entity, x, y) =>
+        invoked.push(['Rename', entity.id, x, y]);
 
     interactions._onEntityRightClick({
         entityId: object.id,
@@ -1617,6 +1622,50 @@ test('object editing actions live in a keyboard-navigable Edit submenu', (t) => 
         ['Clone', object.id],
         ['Rename', object.id, 44, 55]
     ]);
+});
+
+test('primitive Rename edits the same custom label exposed by Properties', (t) => {
+    const object = makeEntity('labelled-primitive', 'core:sphere', {
+        name: 'Sphere 12',
+        owner: 'local-user'
+    });
+    const harness = createHarness(t, {
+        entities: [object],
+        activeIds: [object.id]
+    });
+    harness.modulesById.get('core.entities').api.get = (id) =>
+        id === object.id ? object : null;
+    const commits = [];
+    harness.modulesById.get('core.spaces').api.commitEntityTransform = (id, options) => {
+        commits.push({ id, options });
+        return true;
+    };
+    const interactions = new WorldInteractions(harness.grid, harness.windowManager);
+
+    interactions._onEntityRightClick({
+        entityId: object.id,
+        screenX: 44,
+        screenY: 55,
+        source: 'objects-menu'
+    });
+    const edit = harness.contextMenus.at(-1).items.find((item) => item.label === 'Edit');
+    edit.submenu.find((item) => item.label === 'Rename').action();
+
+    const input = harness.document.body.querySelector('input');
+    assert.ok(input);
+    assert.equal(input.value, '');
+    assert.equal(input.placeholder, 'Sphere 12');
+    input.value = 'Lobby Orb';
+    input.dispatch('keydown', { key: 'Enter' });
+
+    assert.equal(object.data.displayLabel, 'Lobby Orb');
+    assert.equal(getEntityLabel(object), 'Lobby Orb');
+    assert.deepEqual(commits, [{
+        id: object.id,
+        options: { propertyOverrides: { displayLabel: 'Lobby Orb' } }
+    }]);
+    assert.equal(interactions.history.undoStack.at(-1).label, 'label object');
+    assert.equal(harness.document.body.querySelector('input'), null);
 });
 
 test('an enabled Resizable component adds a permission-gated Resize action', (t) => {
@@ -2951,6 +3000,45 @@ test('sorting is stable and deterministic by name or type in both directions', (
     );
 });
 
+test('sort direction is directly toggleable from the Objects toolbar', (t) => {
+    const entities = [
+        makeEntity('alpha', 'core:cube', { name: 'Alpha' }),
+        makeEntity('beta', 'core:cube', { name: 'Beta' })
+    ];
+    const harness = createHarness(t, {
+        entities,
+        activeIds: entities.map((entity) => entity.id)
+    });
+    const root = harness.menu._buildOptions().content;
+    harness.document.body.appendChild(root);
+    const direction = root.querySelector('.objects-menu-sort-direction-button');
+
+    assert.equal(direction.textContent, '↑');
+    assert.equal(direction.dataset.direction, 'asc');
+    assert.equal(direction.getAttribute('aria-label'), 'Sort direction: ascending');
+    assert.deepEqual(
+        root.querySelectorAll('.objects-menu-row').map((row) => row.dataset.entityId),
+        ['alpha', 'beta']
+    );
+
+    direction.dispatch('click');
+    assert.equal(harness.menu.preferences.sortDirection, 'desc');
+    assert.equal(direction.textContent, '↓');
+    assert.equal(direction.dataset.direction, 'desc');
+    assert.equal(direction.getAttribute('aria-label'), 'Sort direction: descending');
+    assert.deepEqual(
+        root.querySelectorAll('.objects-menu-row').map((row) => row.dataset.entityId),
+        ['beta', 'alpha']
+    );
+    assert.equal(harness.storageWrites.at(-1).value.sortDirection, 'desc');
+
+    root.querySelector('.objects-menu-view-button').dispatch('click');
+    harness.contextMenus.at(-1).items.find((item) => item.label === 'Manual order').action();
+    assert.equal(direction.disabled, true);
+    assert.equal(direction.getAttribute('aria-label'),
+        'Sort direction unavailable for manual order');
+});
+
 test('file-size sorting is numeric, preserves zero, and keeps unknown sizes last', () => {
     const entities = [
         makeEntity('unknown-file', 'core:file', { name: 'Alpha unknown' }),
@@ -3294,6 +3382,75 @@ test('hierarchy ordering nests active attachments and breaks malformed cycles sa
         arrangeObjectMenuHierarchy([a, b]).map(({ entity, depth }) => [entity.id, depth]),
         [['cycle-a', 0], ['cycle-b', 0]]
     );
+});
+
+test('parent rows collapse and restore their full descendant subtree per Objects window', (t) => {
+    const attachment = (parentObjectId) => [{
+        id: `attachment-${parentObjectId}`,
+        type: 'parent-attachment',
+        version: 1,
+        enabled: true,
+        properties: { parentObjectId }
+    }];
+    const parent = makeEntity('parent', 'core:cube', { name: 'Parent' });
+    const child = makeEntity('child', 'core:cube', { name: 'Child' });
+    const grandchild = makeEntity('grandchild', 'core:cube', { name: 'Grandchild' });
+    const sibling = makeEntity('sibling', 'core:cube', { name: 'Sibling' });
+    child.data.components = attachment(parent.id);
+    grandchild.data.components = attachment(child.id);
+    const entities = [parent, child, grandchild, sibling];
+    const harness = createHarness(t, {
+        entities,
+        activeIds: entities.map((entity) => entity.id)
+    });
+    const first = harness.menu._buildOptions().content;
+    const second = harness.menu._buildOptions().content;
+    harness.document.body.append(first, second);
+
+    const rowIds = (root) =>
+        root.querySelectorAll('.objects-menu-row').map((row) => row.dataset.entityId);
+    const firstParent = first.querySelectorAll('.objects-menu-row')
+        .find((row) => row.dataset.entityId === parent.id);
+    const parentExpander = firstParent.querySelector('.objects-menu-row-expander');
+    assert.ok(parentExpander, 'a row with children gets a disclosure triangle');
+    assert.equal(firstParent.getAttribute('aria-expanded'), 'true');
+    assert.equal(parentExpander.getAttribute('aria-expanded'), 'true');
+    assert.equal(
+        first.querySelectorAll('.objects-menu-row-expander').length,
+        2,
+        'only the parent and child rows with visible children are expandable'
+    );
+
+    harness.menu._localSelection.set(child.id, { entity: child });
+    harness.menu._syncSelectionRows();
+    parentExpander.focus();
+    parentExpander.dispatch('click');
+    assert.deepEqual(rowIds(first), ['parent', 'sibling']);
+    assert.match(first.querySelector('.objects-menu-summary-count').textContent, /1 selected/,
+        'a selected hidden child stays represented in the hierarchy summary');
+    const list = first.querySelector('.objects-menu-list');
+    list.dispatch('contextmenu', { clientX: 4, clientY: 5, target: list });
+    const collapsedMenu = harness.contextMenus.at(-1).items;
+    assert.equal(collapsedMenu[0].header, '1 selected');
+    assert.equal(collapsedMenu.find((item) => item.label === 'Deselect All').disabled, false,
+        'the empty-list menu can clear a selection hidden by a collapsed parent');
+    collapsedMenu.find((item) => item.label === 'Deselect All').action();
+    assert.deepEqual([...harness.menu._localSelection.keys()], []);
+    assert.deepEqual(rowIds(second), ['parent', 'child', 'grandchild', 'sibling'],
+        'another Objects window keeps its own expansion state');
+    const collapsedParent = first.querySelectorAll('.objects-menu-row')
+        .find((row) => row.dataset.entityId === parent.id);
+    const collapsedExpander = collapsedParent.querySelector('.objects-menu-row-expander');
+    assert.equal(collapsedParent.getAttribute('aria-expanded'), 'false');
+    assert.equal(collapsedExpander.getAttribute('aria-expanded'), 'false');
+    assert.equal(harness.document.activeElement, collapsedExpander,
+        'rebuilding the subtree preserves focus on the disclosure control');
+
+    harness.menu._renderRoot(first);
+    assert.deepEqual(rowIds(first), ['parent', 'sibling'],
+        'ordinary hierarchy refreshes retain the collapsed subtree');
+    first.querySelector('.objects-menu-row-expander').dispatch('click');
+    assert.deepEqual(rowIds(first), ['parent', 'child', 'grandchild', 'sibling']);
 });
 
 test('deriving a reparent snapshot leaves the undo attachment immutable', (t) => {
@@ -4013,8 +4170,10 @@ test('object rows expose a leading movement padlock that uses the shared commit 
 
     assert.equal(firstRow.children[0], firstLock,
         'the padlock is the first row control');
-    assert.equal(firstRow.children[1].className, 'objects-menu-row-icon',
-        'the type icon follows the padlock');
+    assert.equal(firstRow.children[1].className, 'objects-menu-row-expander-spacer',
+        'a disclosure slot follows the padlock for stable row alignment');
+    assert.equal(firstRow.children[2].className, 'objects-menu-row-icon',
+        'the type icon follows the disclosure slot');
     assert.equal(firstLock.dataset.locked, 'false');
     assert.equal(firstLock.getAttribute('aria-pressed'), 'false');
     assert.equal(firstLock.getAttribute('aria-label'),

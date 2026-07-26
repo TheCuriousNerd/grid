@@ -107,7 +107,7 @@ test('network adapter accepts only verified peer-bound signed messages and has n
     assert.equal(listeners.has('component-runtime-v1'), false);
 });
 
-test('replication interest includes verified visitors of owned visible overlay layers', () => {
+test('replication interest follows each visible local or network layer context', () => {
     const owner = { id: 'owner-peer', publicKey: 'owner-key' };
     const visitorA = { id: 'visitor-a-peer', publicKey: 'visitor-a-key' };
     const visitorB = { id: 'visitor-b-peer', publicKey: 'visitor-b-key' };
@@ -144,7 +144,17 @@ test('replication interest includes verified visitors of owned visible overlay l
         ['core.spaces', { api: {
             getContext: () => context,
             getActiveLayer: () => context.targetLayer,
-            getVisibleLayerIds: () => [...visibleLayerIds]
+            getVisibleLayerIds: () => [...visibleLayerIds],
+            listLayerComposition: () => [{
+                source: 'network',
+                ownerPublicKey: 'owner-key',
+                id: 2,
+                runtimeLayerId: -2,
+                overlay: true
+            }],
+            getLayerContext: (layerId) => layerId === -2
+                ? { type: 'visiting', owner: 'owner-key', targetLayer: 2 }
+                : context
         } }],
         ['core.permissions', { api: {
             canUserVisitLayer: (publicKey) => allowedVisitors.has(publicKey)
@@ -161,6 +171,10 @@ test('replication interest includes verified visitors of owned visible overlay l
     assert.deepEqual(adapter.listInterestedPeers({
         layerOwner: 'local-key', layerId: 1
     }), [{ peerId: 'visitor-b-peer', publicKey: 'visitor-b-key' }]);
+    assert.deepEqual(adapter.listInterestedPeers({
+        layerOwner: 'owner-key', layerId: 2
+    }), [{ peerId: 'owner-peer', publicKey: 'owner-key' }],
+        'a network overlay resolves interest from its own runtime context');
 
     allowedVisitors.delete('visitor-b-key');
     assert.deepEqual(adapter.listInterestedPeers({
@@ -518,7 +532,7 @@ test('runtime manager auto-acquires fixed layer-owner authority only for the mat
     manager.destroy();
 });
 
-test('runtime manager rebinds visited runtimes after their stable wire identity is committed', async () => {
+test('runtime manager rebinds overlaid network runtimes after their stable wire identity is committed', async () => {
     const registrations = [];
     let disposed = 0;
     const replication = {
@@ -540,14 +554,23 @@ test('runtime manager rebinds visited runtimes after their stable wire identity 
             }]
         }
     };
-    let context = { type: 'personal', owner: 'visitor-key', targetLayer: 0 };
+    const context = { type: 'personal', owner: 'visitor-key', targetLayer: 0 };
+    const remoteContext = { type: 'visiting', owner: 'layer-owner-key', targetLayer: 7 };
+    const remoteEntityIdMap = new Map();
     const spaces = {
-        manager: { remoteEntityIdMap: new Map() },
         api: {
-            getActiveLayer: () => -2,
+            getActiveLayer: () => 0,
             getActiveEntityIds: () => new Set([object.id]),
+            getVisibleLayerIds: () => new Set([0, -2]),
             getContext: () => context,
-            getLayerInfo: () => null
+            getLayerContext: (layerId) => layerId === -2 ? remoteContext : context,
+            getLayerInfo: () => null,
+            getEntityLayerId: () => -2,
+            getRemoteWireEntityId: (runtimeLayerId, localEntityId) => {
+                if (runtimeLayerId !== -2) return null;
+                return [...remoteEntityIdMap].find(([, localId]) =>
+                    localId === localEntityId)?.[0] || null;
+            }
         }
     };
     const modules = new Map([
@@ -561,6 +584,7 @@ test('runtime manager rebinds visited runtimes after their stable wire identity 
     const registry = new ComponentRegistry();
     registry.register(baseDefinition({
         type: 'shared-runtime',
+        runtimeScope: 'visible',
         replication: {
             runtime: {
                 mode: 'authoritative-state', authority: 'layer-owner',
@@ -577,10 +601,9 @@ test('runtime manager rebinds visited runtimes after their stable wire identity 
     manager.attachObject(object);
     await new Promise((resolve) => setImmediate(resolve));
     assert.equal(registrations.length, 0,
-        'the pre-commit visiting layer has no trustworthy replication identity');
+        'the pre-commit network overlay has no trustworthy replication identity');
 
-    context = { type: 'visiting', owner: 'layer-owner-key', targetLayer: 7 };
-    spaces.manager.remoteEntityIdMap = new Map([['wire-object-id', object.id]]);
+    remoteEntityIdMap.set('wire-object-id', object.id);
     assert.equal(manager.refreshReplicationRegistrations(), 1);
     assert.deepEqual(registrations[0].identity, {
         version: 1,

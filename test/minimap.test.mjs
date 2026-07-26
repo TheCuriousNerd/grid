@@ -4,7 +4,6 @@ import vm from 'node:vm';
 import { transform } from 'esbuild';
 import * as THREE from 'three';
 
-import { MainMenu } from '../src/modules/core/ui/MainMenu.js';
 import {
     collectMinimapEntities,
     describeMinimapMarker,
@@ -495,7 +494,7 @@ test('minimap markers name themselves on hover and reuse the standard object men
     assert.equal(findAllByClass(document.body, 'grid-minimap__tooltip').length, 0);
 });
 
-test('Space Map and Settings controls synchronize the same minimap widget id', (t) => {
+test('Space Map minimap toggle drives the shared widget id and refreshes on change', (t) => {
     installFakeDOM(t);
     const changes = [];
     const eventListeners = new Map();
@@ -535,15 +534,6 @@ test('Space Map and Settings controls synchronize the same minimap widget id', (
     };
     spaceMap.init();
 
-    const minimapBox = { dataset: { widgetId: MINIMAP_WIDGET_ID }, checked: false };
-    const otherBox = { dataset: { widgetId: 'other' }, checked: true };
-    const menu = new MainMenu(grid);
-    menu.setupInput = () => {};
-    menu.createInterface = () => {};
-    menu.injectStyles = () => {};
-    menu.container = { querySelectorAll: () => [minimapBox, otherBox] };
-    menu.init();
-
     const toggle = spaceMap._buildMinimapToggle();
     const box = findByTag(toggle, 'input');
     assert.equal(box.checked, false);
@@ -552,12 +542,11 @@ test('Space Map and Settings controls synchronize the same minimap widget id', (
     box.dispatch('change');
     assert.deepEqual(changes, [{ widgetId: MINIMAP_WIDGET_ID, visible: true }]);
     assert.equal(spaceMapRefreshes, 1);
-    assert.equal(minimapBox.checked, true);
 
+    // The Cyberdeck's Settings → Widgets checkboxes track the same event; that
+    // half of the contract is covered in test/cyberdeck-window.test.mjs.
     grid.modules.get('core.ui').api.setWidgetVisible(MINIMAP_WIDGET_ID, false);
     assert.equal(spaceMapRefreshes, 2);
-    assert.equal(minimapBox.checked, false);
-    assert.equal(otherBox.checked, true);
     assert.equal(findByTag(spaceMap._buildMinimapToggle(), 'input').checked, false);
 
     grid.modules.emit('space:components-changed', { layerId: 0 });
@@ -759,6 +748,275 @@ test('Space Map separates loaded composition from layer loading controls', async
         .map(({ title }) => title)
         .filter((title) => ['Cards', 'Compact list', 'Grid'].includes(title));
     assert.deepEqual(viewTitles, ['Cards', 'Compact list', 'Grid']);
+});
+
+test('Space Map Map tab separates local layers from accessible network layers', async (t) => {
+    const { document } = installFakeDOM(t);
+    const visits = [];
+    const overlays = [];
+    const refreshes = [];
+    let context = { type: 'visiting', owner: 'bob-key', targetLayer: 4 };
+    const localLayers = [{
+        id: 0,
+        name: 'Home',
+        spaceId: 'home',
+        active: false,
+        running: true,
+        retained: true,
+        overlay: false,
+        priority: 1
+    }];
+    const networkLayers = [
+        {
+            ownerPublicKey: 'alice-key',
+            ownerName: 'Alice',
+            peerId: 'alice-peer',
+            id: 2,
+            name: 'Workshop',
+            accessLevel: 2
+        },
+        {
+            ownerPublicKey: 'bob-key',
+            ownerName: 'Bob',
+            peerId: 'bob-peer',
+            id: 4,
+            name: 'Gallery',
+            accessLevel: 1
+        }
+    ];
+    const spaces = {
+        manager: { loadPersonalLayer: async () => true, loadPlaza: async () => true },
+        api: {
+            getActiveLayer: () => -2,
+            getContext: () => context,
+            getSpaceComponents: () => [],
+            listLayers: () => localLayers,
+            listLayerComposition: () => [],
+            listNetworkLayers: () => networkLayers,
+            refreshNetworkLayers(options = {}) {
+                refreshes.push(options);
+                return 2;
+            },
+            async enterUserLayer(ownerPublicKey, layerId) {
+                visits.push({ ownerPublicKey, layerId });
+                return true;
+            },
+            async setNetworkLayerOverlay(ownerPublicKey, layerId, enabled) {
+                overlays.push({ ownerPublicKey, layerId, enabled });
+                return true;
+            }
+        }
+    };
+    const modules = new Map([
+        ['core.spaces', spaces],
+        ['core.network', { api: {
+            getConnectionStatus: () => 'connected',
+            getPeers: () => [
+                { id: 'alice-peer', publicKey: 'alice-key', name: 'Alice' },
+                { id: 'bob-peer', publicKey: 'bob-key', name: 'Bob' }
+            ]
+        } }],
+        ['core.ui', { api: {
+            getWidget: () => null,
+            showNotification() {}
+        } }]
+    ]);
+    const grid = { modules: { get: (id) => modules.get(id) || null } };
+    const spaceMap = new SpaceMap(grid, { registerKind() {} });
+    spaceMap._refreshAll = () => {};
+
+    const localRoot = document.createElement('div');
+    spaceMap._renderMapTab(localRoot, spaces);
+    assert.deepEqual(
+        findAllByClass(localRoot, 'sm-map-tab').map((tab) => tab.textContent),
+        ['Local', 'Network']
+    );
+    assert.deepEqual(
+        findAllByClass(localRoot, 'sm-layer-item').map((row) => row.dataset.layerId),
+        ['0'],
+        'Local keeps the existing personal-layer composition'
+    );
+
+    const networkRoot = document.createElement('div');
+    networkRoot.dataset.mapSource = 'network';
+    spaceMap._renderMapTab(networkRoot, spaces);
+    await new Promise((resolve) => setImmediate(resolve));
+    const networkRows = findAllByClass(networkRoot, 'sm-network-layer-item');
+    assert.deepEqual(
+        networkRows.map((row) => [
+            row.dataset.networkLayerOwner,
+            Number(row.dataset.networkLayerId)
+        ]),
+        [['alice-key', 2], ['bob-key', 4]]
+    );
+    assert.equal(
+        findAllByClass(networkRows[0], 'sm-layer-sub')[0].textContent,
+        'Alice · Editor'
+    );
+    assert.ok(findAllByTag(networkRows[1], 'span').some(
+        (element) => element.textContent === 'Viewing'
+    ));
+
+    const buttons = findAllByTag(networkRoot, 'button');
+    await buttons.find((button) => button.textContent === 'Visit').onclick();
+    assert.deepEqual(visits, [{ ownerPublicKey: 'alice-key', layerId: 2 }]);
+    await buttons.find((button) => button.textContent === 'Overlay').onclick();
+    assert.deepEqual(overlays, [{
+        ownerPublicKey: 'alice-key',
+        layerId: 2,
+        enabled: true
+    }]);
+    buttons.find((button) => button.textContent === 'Refresh').onclick();
+    assert.deepEqual(refreshes, [{}, { force: true }]);
+
+    context = { type: 'plaza', owner: null, targetLayer: -1 };
+    const plazaLocalRoot = document.createElement('div');
+    spaceMap._renderMapTab(plazaLocalRoot, spaces);
+    const localOverlay = findAllByTag(plazaLocalRoot, 'button')
+        .find((button) => button.textContent === 'Overlay');
+    assert.equal(localOverlay.disabled, true);
+
+    const plazaNetworkRoot = document.createElement('div');
+    plazaNetworkRoot.dataset.mapSource = 'network';
+    spaceMap._renderMapTab(plazaNetworkRoot, spaces);
+    await new Promise((resolve) => setImmediate(resolve));
+    const plazaNetworkOverlays = findAllByTag(plazaNetworkRoot, 'button')
+        .filter((button) => button.textContent === 'Overlay');
+    assert.equal(plazaNetworkOverlays.length, 2);
+    assert.equal(plazaNetworkOverlays.every((button) => button.disabled), true,
+        'Plaza disables overlay actions that cannot produce visible composition layers');
+});
+
+test('Space Map shows Overlays only for an active composition and manages mixed layers', async (t) => {
+    const { document } = installFakeDOM(t);
+    const activations = [];
+    const localOverlays = [];
+    const networkOverlays = [];
+    const reorderings = [];
+    let composition = [
+        {
+            key: 'local:0',
+            runtimeLayerId: 0,
+            source: 'local',
+            id: 0,
+            name: 'Home',
+            ownerName: 'You',
+            active: true,
+            overlay: false,
+            priority: 3
+        },
+        {
+            key: 'network:alice-key:2',
+            runtimeLayerId: -2,
+            source: 'network',
+            id: 2,
+            name: 'Workshop',
+            ownerPublicKey: 'alice-key',
+            ownerName: 'Alice',
+            active: false,
+            overlay: true,
+            priority: 2
+        },
+        {
+            key: 'local:3',
+            runtimeLayerId: 3,
+            source: 'local',
+            id: 3,
+            name: 'Reference',
+            ownerName: 'You',
+            active: false,
+            overlay: true,
+            priority: 1
+        }
+    ];
+    const spaces = {
+        manager: { loadPersonalLayer: async () => true, loadPlaza: async () => true },
+        api: {
+            getActiveLayer: () => 0,
+            getContext: () => ({ type: 'personal' }),
+            getSpaceComponents: () => [],
+            listLayers: () => [],
+            listLayerComposition: () => composition,
+            async activateLayerComposition(runtimeLayerId) {
+                activations.push(runtimeLayerId);
+                return true;
+            },
+            async setLayerOverlay(layerId, enabled) {
+                localOverlays.push({ layerId, enabled });
+                return true;
+            },
+            async setNetworkLayerOverlay(ownerPublicKey, layerId, enabled) {
+                networkOverlays.push({ ownerPublicKey, layerId, enabled });
+                return true;
+            },
+            reorderLayerComposition(runtimeLayerIds) {
+                reorderings.push(runtimeLayerIds);
+                return true;
+            }
+        }
+    };
+    const modules = new Map([
+        ['core.spaces', spaces],
+        ['core.ui', { api: {
+            getWidget: () => null,
+            showNotification() {}
+        } }]
+    ]);
+    const grid = { modules: { get: (id) => modules.get(id) || null } };
+    const spaceMap = new SpaceMap(grid, { registerKind() {} });
+    spaceMap._refreshAll = () => {};
+
+    const root = document.createElement('div');
+    root.dataset.mapSource = 'overlays';
+    spaceMap._renderMapTab(root, spaces);
+    assert.deepEqual(
+        findAllByClass(root, 'sm-map-tab').map((tab) => tab.textContent),
+        ['Local', 'Network', 'Overlays']
+    );
+    const rows = findAllByClass(root, 'sm-layer-item');
+    assert.deepEqual(
+        rows.map((row) => Number(row.dataset.compositionLayerId)),
+        [0, -2, 3]
+    );
+    assert.equal(rows[0].draggable, false);
+    assert.equal(rows[1].draggable, true);
+
+    await findAllByTag(rows[1], 'button')
+        .find((button) => button.textContent === 'Switch').onclick();
+    assert.deepEqual(activations, [-2]);
+    await findAllByTag(rows[1], 'button')
+        .find((button) => button.textContent === 'Turn Off').onclick();
+    assert.deepEqual(networkOverlays, [{
+        ownerPublicKey: 'alice-key',
+        layerId: 2,
+        enabled: false
+    }]);
+    await findAllByTag(rows[2], 'button')
+        .find((button) => button.textContent === 'Turn Off').onclick();
+    assert.deepEqual(localOverlays, [{ layerId: 3, enabled: false }]);
+
+    const dragData = new Map();
+    rows[2].listeners.get('dragstart')[0]({
+        dataTransfer: {
+            effectAllowed: 'none',
+            setData(type, value) { dragData.set(type, value); }
+        }
+    });
+    rows[1].listeners.get('drop')[0]({
+        preventDefault() {},
+        dataTransfer: { getData: (type) => dragData.get(type) }
+    });
+    assert.deepEqual(reorderings, [[3, -2]]);
+
+    composition = [composition[0]];
+    const localOnlyRoot = document.createElement('div');
+    localOnlyRoot.dataset.mapSource = 'overlays';
+    spaceMap._renderMapTab(localOnlyRoot, spaces);
+    assert.equal(localOnlyRoot.dataset.mapSource, 'local');
+    assert.deepEqual(
+        findAllByClass(localOnlyRoot, 'sm-map-tab').map((tab) => tab.textContent),
+        ['Local', 'Network']
+    );
 });
 
 test('each Space Map save row can overwrite that save with the current world', async (t) => {
@@ -1097,6 +1355,62 @@ test('Space Map Access tab changes visibility and creates explicit grants', (t) 
     assert.equal(role.value, '1');
 });
 
+test('Space Map Access names an offline peer from the known-peer directory', (t) => {
+    const { document } = installFakeDOM(t);
+    const layerPermissions = { visibility: 'private', users: { 'friend-key': 2 } };
+    const spaces = { api: {
+        getActiveLayer: () => 2,
+        listLayers: () => [{ id: 2, name: 'Workshop', owner: 'owner-key', active: true }]
+    } };
+    const modules = new Map([
+        ['core.spaces', spaces],
+        ['core.permissions', { api: {
+            can: () => true,
+            getLayerPermissions: () => layerPermissions,
+            grant: () => true,
+            revoke: () => true,
+            clearUserPermission: () => true
+        } }],
+        // Nobody is connected: the live roster and presence are both empty,
+        // and the stored friend record carries no name of its own.
+        ['core.users', { api: {
+            getCurrentUser: () => ({ publicKey: 'owner-key' }),
+            getKnownPeers: () => [
+                { publicKey: 'friend-key', name: 'Taylor', lastSeen: 20 },
+                { publicKey: 'nameless-key', name: '', lastSeen: 5 }
+            ],
+            getFriends: () => [{ publicKey: 'friend-key', status: 'offline' }],
+            getRemoteUsers: () => []
+        } }],
+        ['core.presence', { api: { getRemotePresences: () => [] } }],
+        ['core.ui', { api: { showNotification() {} } }]
+    ]);
+    const grid = { modules: { get: (id) => modules.get(id) || null } };
+    const root = document.createElement('div');
+    const spaceMap = new SpaceMap(grid, { registerKind() {} });
+    spaceMap._refreshAll = () => {};
+
+    spaceMap._renderAccessTab(root, spaces);
+
+    const personName = findAllByTag(root, 'span').find(
+        (span) => span.className === 'sm-access-person-name'
+    );
+    assert.equal(personName.textContent, 'Taylor');
+    const role = findAllByTag(root, 'select').find(
+        (select) => select.dataset.focusKey === 'access-role-friend-key'
+    );
+    assert.equal(role.value, '2');
+
+    // A remembered key with no name adds nothing worth choosing.
+    const knownPeople = findAllByTag(root, 'select').find(
+        (select) => select.dataset.focusKey === 'access-known-person'
+    );
+    assert.deepEqual(
+        knownPeople.children.map((option) => option.value),
+        ['', 'friend-key']
+    );
+});
+
 test('Space Map Access dropdowns give native option popups a dark palette', (t) => {
     const { document } = installFakeDOM(t);
     const spaceMap = new SpaceMap({ modules: { get: () => null } }, { registerKind() {} });
@@ -1163,80 +1477,4 @@ test('Space Map spawn lookup survives the production browser transform', async (
     } });
     assert.equal(component.id, 'layer-spawn');
     assert.equal(component.layerId, 7);
-});
-
-test('Settings persists custom shader consent and flat image/PDF placement', async (t) => {
-    const { document } = installFakeDOM(t);
-    const writes = [];
-    const events = [];
-    const settings = {
-        doubleClickMouseLook: true,
-        allowSpaceCameraEffects: true,
-        allowAuthoredCameras: false,
-        allowCustomShaders: false,
-        inventoryCopyOnDragOut: false,
-        spawnImagesAndPdfsFlat: false,
-        confirmSingleObjectDelete: false,
-        confirmGroupObjectDelete: true
-    };
-    const grid = {
-        modules: {
-            get(id) {
-                if (id === 'core.storage') return { api: {
-                    getUserSettings: async () => ({ ...settings }),
-                    setUserSetting: async (key, value) => {
-                        writes.push({ key, value });
-                        settings[key] = value;
-                        return true;
-                    }
-                } };
-                if (id === 'core.ui') return { api: { listWidgets: () => [] } };
-                return null;
-            },
-            emit(event, payload) { events.push({ event, payload }); }
-        }
-    };
-    const menu = new MainMenu(grid);
-    menu.contentArea = document.createElement('div');
-
-    await menu.renderSettingsContent();
-    const inputs = findAllByTag(menu.contentArea, 'input');
-    const toggles = inputs.filter((input) => input.type === 'checkbox');
-    const settingText = findAllByTag(menu.contentArea, 'div')
-        .map((element) => element.textContent);
-    assert.equal(toggles.length, 8);
-    assert.equal(inputs.filter((input) => input.type === 'color').length, 2);
-    assert.ok(settingText.includes('Authored cameras'));
-    assert.ok(settingText.includes('Custom shaders'));
-    assert.ok(settingText.some((value) => value.includes('authored material and camera GLSL')));
-    assert.equal(toggles[1].checked, true, 'space camera effects are locally allowed');
-    assert.equal(toggles[2].checked, false, 'authored cameras require explicit consent');
-    assert.equal(toggles[3].checked, false, 'custom shaders require explicit consent');
-    assert.equal(toggles[4].checked, false);
-    assert.equal(toggles[6].checked, false, 'single-object delete confirmation defaults off');
-    assert.equal(toggles[7].checked, true, 'group delete confirmation defaults on');
-    assert.ok(settingText.includes('Confirm deleting one object'));
-    assert.ok(settingText.includes('Confirm deleting multiple objects'));
-
-    toggles[2].checked = true;
-    toggles[2].dispatch('change');
-    await new Promise((resolve) => setImmediate(resolve));
-
-    toggles[4].checked = true;
-    toggles[4].dispatch('change');
-    await new Promise((resolve) => setImmediate(resolve));
-    assert.deepEqual(writes, [
-        { key: 'allowAuthoredCameras', value: true },
-        { key: 'spawnImagesAndPdfsFlat', value: true }
-    ]);
-    assert.deepEqual(events, [
-        {
-            event: 'settings:changed',
-            payload: { key: 'allowAuthoredCameras', value: true }
-        },
-        {
-            event: 'settings:changed',
-            payload: { key: 'spawnImagesAndPdfsFlat', value: true }
-        }
-    ]);
 });

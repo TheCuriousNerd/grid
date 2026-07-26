@@ -99,8 +99,31 @@ export class InputController {
         // default key straight back and the clear would look like a reset.
         this.unboundActions = new Set();
 
+        // Actions registered without a default key. Nothing binds them, so
+        // they would be invisible to the keybind editor and unreachable
+        // forever; this is what gives push-to-talk a row to be bound from.
+        // Unlike unboundActions these are not a user decision, so they are
+        // never persisted and a reset to defaults leaves them alone.
+        //
+        // Keyed by action to its owning module, because this is a shared
+        // registry: a module that unloads must take its actions with it, or
+        // the editor keeps offering rows whose listeners are gone.
+        this.keylessActions = new Map();
+
         // Listeners: action -> Set of callbacks
         this.listeners = new Map();
+        // Release listeners: action -> Set of callbacks, fired on keyup and
+        // whenever held state is dropped. Hold-to-do-something actions need
+        // the end of the press as much as the start, and a press that is
+        // never reported as finished (focus left, module unloaded) would
+        // leave the thing it opened open.
+        this.releaseListeners = new Map();
+        // action -> the set of KEYS currently holding it down. An action can
+        // have two keys bound, and both can be down at once; tracking the
+        // action alone would let the first release close it while the other
+        // key is still held — for push to talk, that cuts the microphone
+        // mid-sentence.
+        this.heldKeys = new Map();
         // Observers for keydowns deliberately withheld from world actions.
         // This lets gesture owners invalidate partial gestures without
         // accidentally activating their normal action while UI has focus.
@@ -109,12 +132,11 @@ export class InputController {
         this.isRightMouseDown = false;
         this.mouseDelta = { x: 0, y: 0 };
 
-        // A held action can have more than one source at once: an iPad with a
-        // paired keyboard drives both. Tracking them separately and composing
-        // is what keeps a touch release from clearing a physically held key
-        // (and vice versa) — writing this.keys directly from either source
-        // makes the last writer win and strands the other until its next press.
-        this._heldByKeyboard = new Set();
+        // A held movement action can have more than one source at once: an iPad
+        // with a paired keyboard drives both. Keyboard holds already live in
+        // heldKeys (including multiple keys for one action), while this set
+        // keeps touch independent so releasing either source cannot cancel the
+        // other.
         this._heldByTouch = new Set();
 
         // Analog movement from a pointing device that has one — today the
@@ -165,6 +187,7 @@ export class InputController {
             this._windowHandlers = null;
         }
         this.listeners.clear();
+        this.releaseListeners.clear();
         this.suppressedKeyDownListeners.clear();
         this.rightClickListeners?.clear();
     }
@@ -177,7 +200,10 @@ export class InputController {
             defaultBindings: new Map(this.defaultBindings),
             customized: this.customized,
             unboundActions: new Set(this.unboundActions),
+            keylessActions: new Map(this.keylessActions),
             listeners: new Map([...this.listeners].map(([action, set]) => [action, new Set(set)])),
+            releaseListeners: new Map(
+                [...this.releaseListeners].map(([action, set]) => [action, new Set(set)])),
             suppressedKeyDownListeners: new Set(this.suppressedKeyDownListeners),
             rightClickListeners: this.rightClickListeners ? new Set(this.rightClickListeners) : null,
         };
@@ -189,7 +215,12 @@ export class InputController {
         if (state.defaultBindings) this.defaultBindings = new Map(state.defaultBindings);
         if (typeof state.customized === 'boolean') this.customized = state.customized;
         if (state.unboundActions) this.unboundActions = new Set(state.unboundActions);
+        if (state.keylessActions) this.keylessActions = new Map(state.keylessActions);
         if (state.listeners) this.listeners = new Map([...state.listeners].map(([action, set]) => [action, new Set(set)]));
+        if (state.releaseListeners) {
+            this.releaseListeners = new Map(
+                [...state.releaseListeners].map(([action, set]) => [action, new Set(set)]));
+        }
         if (state.suppressedKeyDownListeners) {
             this.suppressedKeyDownListeners = new Set(state.suppressedKeyDownListeners);
         }
@@ -221,6 +252,40 @@ export class InputController {
 
     unbind(code) {
         this.bindings.delete(code);
+    }
+
+    // Declare an action that ships with no key at all. It shows up in the
+    // keybind editor like any other, so the user can give it one; until then
+    // nothing triggers it. Returns a disposer, and the owner is what lets an
+    // unloading module's actions be purged without it.
+    registerAction(action, { owner = null } = {}) {
+        if (typeof action !== 'string' || !action) return null;
+        if (!owner) {
+            console.warn(
+                `[Input] Action '${action}' was registered with no owner; ` +
+                'it will not be removed automatically when its module unloads'
+            );
+        }
+        this.keylessActions.set(action, owner);
+        return () => {
+            if (this.keylessActions.get(action) === owner) this.unregisterAction(action);
+        };
+    }
+
+    unregisterAction(action) {
+        // The user's own binding for it is deliberately left alone: they may
+        // reinstall or re-enable the module, and silently dropping the key
+        // they chose would be the same as resetting it.
+        return this.keylessActions.delete(action);
+    }
+
+    purgeActionsByOwner(owner) {
+        if (!owner) return 0;
+        let removed = 0;
+        for (const [action, actionOwner] of [...this.keylessActions]) {
+            if (actionOwner === owner && this.unregisterAction(action)) removed++;
+        }
+        return removed;
     }
 
     // Replace the layout with a user-saved map of code -> action, plus the
@@ -255,6 +320,8 @@ export class InputController {
         this.customized = true;
         this._markUnboundIfLastKey(action);
         this._releaseKeyboardAction(action);
+        // The keyup for a key that is no longer bound resolves to nothing, so
+        // a rebind under a held key is the last chance to end the press.
     }
 
     // Drop every key for an action at once, leaving it deliberately unbound.
@@ -307,13 +374,15 @@ export class InputController {
         this.bindings = new Map(this.defaultBindings);
         this.customized = false;
         this.unboundActions.clear();
-        // Clear the sources too, or the next compose resurrects a hold from a
-        // key that is no longer down.
-        this._heldByKeyboard.clear();
+        // Clear every source too, or the next compose resurrects a hold from a
+        // key or touch that is no longer down.
         this._heldByTouch.clear();
+        for (const action of [...this.heldKeys.keys()]) this._emitRelease(action);
         for (const key of Object.keys(this.keys)) {
             this.keys[key] = false;
         }
+        this.moveAxis.x = 0;
+        this.moveAxis.y = 0;
     }
 
     getBindings() {
@@ -333,6 +402,7 @@ export class InputController {
         };
         // Registration order first so the list stays stable as keys move.
         for (const action of this.defaultBindings.values()) add(action);
+        for (const action of this.keylessActions.keys()) add(action);
         for (const action of this.bindings.values()) add(action);
         for (const action of this.unboundActions) add(action);
         return actions;
@@ -353,6 +423,47 @@ export class InputController {
         if (this.listeners.has(action)) {
             this.listeners.get(action).delete(callback);
         }
+    }
+
+    onRelease(action, callback) {
+        if (typeof callback !== 'function') return;
+        if (!this.releaseListeners.has(action)) {
+            this.releaseListeners.set(action, new Set());
+        }
+        this.releaseListeners.get(action).add(callback);
+    }
+
+    offRelease(action, callback) {
+        this.releaseListeners.get(action)?.delete(callback);
+    }
+
+    // End the press regardless of how many keys were holding it. This is the
+    // path for everything except a plain keyup: losing focus, and any layout
+    // change that leaves a held key resolving to nothing.
+    _emitRelease(action, event = null) {
+        if (!this.heldKeys.delete(action)) return false;
+        // Movement is polled from keys, so release observers must see the
+        // composed post-release value. A touch may still own the action; if it
+        // does, the value correctly remains true while the keyboard release is
+        // reported.
+        this._composeAction(action);
+        for (const callback of this.releaseListeners.get(action) || []) {
+            try {
+                callback(event);
+            } catch (error) {
+                console.error(`[Input] Error in release listener for '${action}':`, error);
+            }
+        }
+        return true;
+    }
+
+    // One key came up. The action is only released once its LAST held key has.
+    _releaseKey(action, code, event = null) {
+        const held = this.heldKeys.get(action);
+        if (!held) return false;
+        held.delete(code);
+        if (held.size > 0) return false;
+        return this._emitRelease(action, event);
     }
 
     onSuppressedKeyDown(callback) {
@@ -431,7 +542,8 @@ export class InputController {
         // Past full deflection the direction is still meaningful but the
         // throttle is not, so clamp to the unit disc instead of the unit square
         // — a diagonal push must not outrun a straight one.
-        const length = Math.min(1, Math.hypot(safeX, safeY));
+        const rawLength = Math.hypot(safeX, safeY);
+        const length = Math.min(1, rawLength);
 
         // A thumb resting on glass is never exactly centered. The deadzone has
         // to zero the VECTOR, not just the booleans: core.scene treats any
@@ -443,7 +555,10 @@ export class InputController {
         // it engages.
         const deadzone = 0.15;
         const throttle = length <= deadzone ? 0 : (length - deadzone) / (1 - deadzone);
-        const scale = length > 0 ? throttle / length : 0;
+        // Scale by the raw length, not the clamped one. Otherwise an external
+        // caller passing (1, 1) keeps that sqrt(2) magnitude even though the
+        // comment and API contract say the vector is clamped to the unit disc.
+        const scale = rawLength > 0 ? throttle / rawLength : 0;
         this.moveAxis.x = safeX * scale;
         this.moveAxis.y = safeY * scale;
 
@@ -462,6 +577,16 @@ export class InputController {
         return { ...this.moveAxis };
     }
 
+    // Keyboard-only horizontal input lets the scene combine a paired keyboard
+    // with the analog stick without re-adding the booleans the stick mirrors.
+    getKeyboardMoveAxis() {
+        const held = (action) => (this.heldKeys.get(action)?.size || 0) > 0;
+        return {
+            x: (held('right') ? 1 : 0) - (held('left') ? 1 : 0),
+            y: (held('forward') ? 1 : 0) - (held('backward') ? 1 : 0)
+        };
+    }
+
     // Hold or release a movement action from a source that is not a key.
     setActionState(action, pressed) {
         if (!(action in this.keys)) return;
@@ -473,21 +598,24 @@ export class InputController {
     // An action is held while ANY source holds it.
     _composeAction(action) {
         if (!(action in this.keys)) return;
-        this.keys[action] = this._heldByKeyboard.has(action) ||
+        this.keys[action] = (this.heldKeys.get(action)?.size || 0) > 0 ||
             this._heldByTouch.has(action);
     }
 
     // Rebinding takes a key away mid-hold, so the keyboard's claim has to go
     // with it. A touch holding the same action keeps its own claim.
-    _releaseKeyboardAction(action) {
-        if (!action || !(action in this.keys)) return;
-        this._heldByKeyboard.delete(action);
+    _releaseKeyboardAction(action, event = null) {
+        if (!action) return;
+        this._emitRelease(action, event);
         this._composeAction(action);
     }
 
     _releaseAllInputState() {
-        this._heldByKeyboard.clear();
         this._heldByTouch.clear();
+        // Losing focus mid-press is exactly when a hold-to-do-something action
+        // must be told the press ended: nothing else will ever report the
+        // keyup, and the thing it opened would stay open.
+        for (const action of [...this.heldKeys.keys()]) this._emitRelease(action);
         for (const key of Object.keys(this.keys)) this.keys[key] = false;
         this.isRightMouseDown = false;
         this.mouseDelta.x = 0;
@@ -522,18 +650,20 @@ export class InputController {
         // console.log('InputController: KeyDown', event.code);
         if (action) {
             console.log(`InputController: Triggering action '${action}' for key '${event.code}'`);
-            // Update state if it's a known movement key
-            if (action in this.keys) {
-                this._heldByKeyboard.add(action);
-                this._composeAction(action);
-            }
+            if (!this.heldKeys.has(action)) this.heldKeys.set(action, new Set());
+            this.heldKeys.get(action).add(event?.code);
+            // Update state after recording the key so multiple bindings for
+            // the same movement action compose correctly.
+            this._composeAction(action);
 
             // Trigger listeners
             const callbacks = this.listeners.get(action);
             if (callbacks) {
                 console.log(`InputController: Found ${callbacks.size} listeners for '${action}'`);
                 callbacks.forEach(cb => cb(event));
-            } else {
+            } else if (!(action in this.keys)) {
+                // Held movement actions are consumed through getKeys() polling,
+                // so they intentionally have no event listener.
                 console.warn(`InputController: No listeners for action '${action}'`);
             }
         } else {
@@ -547,8 +677,8 @@ export class InputController {
         // the player drifting until the key was pressed again.
         const action = this.bindings.get(event.code);
         if (action) {
-            // Update state if it's a known movement key
-            this._releaseKeyboardAction(action);
+            this._releaseKey(action, event.code, event);
+            this._composeAction(action);
         }
     }
 

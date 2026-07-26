@@ -276,6 +276,9 @@ export default {
         this.api.getSpaces = this.api.getSpaces.bind(this);
         this.api.getLayers = this.api.getLayers.bind(this);
         this.api.listLayers = this.api.listLayers.bind(this);
+        this.api.listNetworkLayers = this.api.listNetworkLayers.bind(this);
+        this.api.listLayerComposition = this.api.listLayerComposition.bind(this);
+        this.api.refreshNetworkLayers = this.api.refreshNetworkLayers.bind(this);
         this.api.getActiveLayer = this.api.getActiveLayer.bind(this);
         this.api.getActiveEntityIds = this.api.getActiveEntityIds.bind(this);
         this.api.getVisibleEntityIds = this.api.getVisibleEntityIds.bind(this);
@@ -283,6 +286,8 @@ export default {
         this.api.getLoadedEntityIds = this.api.getLoadedEntityIds.bind(this);
         this.api.getLoadedLayerIds = this.api.getLoadedLayerIds.bind(this);
         this.api.getEntityLayerId = this.api.getEntityLayerId.bind(this);
+        this.api.getLayerContext = this.api.getLayerContext.bind(this);
+        this.api.getRemoteWireEntityId = this.api.getRemoteWireEntityId.bind(this);
         this.api.getSpaceComponents = this.api.getSpaceComponents.bind(this);
         this.api.commitSpaceComponents = this.api.commitSpaceComponents.bind(this);
         this.api.refreshEntityVisibility = this.api.refreshEntityVisibility.bind(this);
@@ -292,7 +297,10 @@ export default {
         this.api.switchLayer = this.api.switchLayer.bind(this);
         this.api.setLayerRuntimeLoaded = this.api.setLayerRuntimeLoaded.bind(this);
         this.api.setLayerOverlay = this.api.setLayerOverlay.bind(this);
+        this.api.setNetworkLayerOverlay = this.api.setNetworkLayerOverlay.bind(this);
+        this.api.activateLayerComposition = this.api.activateLayerComposition.bind(this);
         this.api.reorderLayers = this.api.reorderLayers.bind(this);
+        this.api.reorderLayerComposition = this.api.reorderLayerComposition.bind(this);
         this.api.restoreBackgroundLayers = this.api.restoreBackgroundLayers.bind(this);
         this.api.unloadLayer = this.api.unloadLayer.bind(this);
         this.api.createLayer = this.api.createLayer.bind(this);
@@ -384,6 +392,19 @@ export default {
             return this.manager.listLayers();
         },
 
+        // Accessible personal layers advertised by currently connected owners.
+        listNetworkLayers() {
+            return this.manager.listNetworkLayers();
+        },
+
+        listLayerComposition() {
+            return this.manager.listLayerComposition();
+        },
+
+        refreshNetworkLayers(options = {}) {
+            return this.manager.refreshNetworkLayers(options);
+        },
+
         getActiveLayer() {
             return this.manager.activeLayer;
         },
@@ -413,6 +434,14 @@ export default {
 
         getEntityLayerId(entityId) {
             return this.manager.getEntityLayerId(entityId);
+        },
+
+        getLayerContext(layerId) {
+            return this.manager.getLayerContext(layerId);
+        },
+
+        getRemoteWireEntityId(layerId, localEntityId) {
+            return this.manager.getRemoteWireEntityId(layerId, localEntityId);
         },
 
         getSpaceComponents(layerId, options = {}) {
@@ -448,8 +477,24 @@ export default {
             return await this.manager.setLayerOverlay(layerId, enabled);
         },
 
+        async setNetworkLayerOverlay(ownerPublicKey, layerId, enabled) {
+            return await this.manager.setNetworkLayerOverlay(
+                ownerPublicKey,
+                layerId,
+                enabled
+            );
+        },
+
+        async activateLayerComposition(runtimeLayerId) {
+            return await this.manager.activateLayerComposition(runtimeLayerId);
+        },
+
         reorderLayers(orderedLayerIds) {
             return this.manager.reorderLayers(orderedLayerIds);
+        },
+
+        reorderLayerComposition(orderedRuntimeLayerIds) {
+            return this.manager.reorderLayerComposition(orderedRuntimeLayerIds);
         },
 
         async restoreBackgroundLayers(options = {}) {

@@ -777,6 +777,10 @@ export class StoredItemProperties {
         if (me?.publicKey === publicKey) return me.name ? `You (${me.name})` : 'You';
         const remote = users?.api?.getRemoteUser?.(publicKey);
         if (remote?.name) return remote.name;
+        // The roster is keyed by connection id and only holds people who are
+        // connected now; the known-peer directory answers for everyone else.
+        const known = users?.api?.getKnownPeer?.(publicKey);
+        if (known?.name) return known.name;
         return publicKey.length > 12 ? `${publicKey.slice(0, 12)}…` : publicKey;
     }
 

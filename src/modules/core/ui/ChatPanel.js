@@ -1,9 +1,16 @@
 import { getLayerChatRoomId } from '../network/RoomChatManager.js';
 
 const CHAT_WINDOW_KIND = 'chat';
+export const CHAT_TOGGLE_WIDGET_KIND = 'core.ui:chat-toggle';
+export const CHAT_TOGGLE_WIDGET_ID = 'core.ui:chat-toggle';
 const CHAT_STATE_KEY = 'chatWindow:v1';
 const CHAT_TAB_DRAG_MIME = 'application/x-grid-chat-tab';
 const MAX_TABS = 32;
+const TOGGLE_SIZE = 48;
+const TOGGLE_EDGE = 20;
+const TOGGLE_GAP = 10;
+const TOGGLE_DRAG_THRESHOLD = 5;
+const TOGGLE_SNAP_DISTANCE = 80;
 
 function cleanLabel(value, fallback = 'Chat') {
     return String(value || fallback).trim().slice(0, 80) || fallback;
@@ -51,6 +58,7 @@ export function normalizeChatTab(value) {
 export class ChatPanel {
     get ui() { return this.grid.modules.get('core.ui'); }
     get windowManager() { return this.ui?.windowManager; }
+    get widgetManager() { return this.ui?.widgetManager; }
     get storage() { return this.grid.modules.get('core.storage'); }
     get users() { return this.grid.modules.get('core.users'); }
     get spaces() { return this.grid.modules.get('core.spaces'); }
@@ -69,6 +77,11 @@ export class ChatPanel {
         this.views = new Set();
         this._sources = new Set();
         this._draggedTabId = null;
+        this._toggleWidget = null;
+        this._toggleDrag = null;
+        this._toggleDragListeners = null;
+        this._suppressToggleClick = false;
+        this._disposeToggleKind = null;
 
         this._onRoomUpdate = (detail = {}) => this._handleRoomUpdate(detail);
         this._onDirectMessage = (detail = {}) => this._handleDirectMessage(detail);
@@ -128,6 +141,10 @@ export class ChatPanel {
         if (this.ui?.api?.openChat === this._openChatApi) delete this.ui.api.openChat;
         this._disposeKind?.();
         this._disposeKind = null;
+        this._detachToggleDragListeners();
+        this._disposeToggleKind?.();
+        this._disposeToggleKind = null;
+        this._toggleWidget = null;
         this.toggleButton?.remove();
         this.toggleButton = null;
         this.views.clear();
@@ -150,17 +167,153 @@ export class ChatPanel {
     }
 
     _buildToggle() {
+        if (!this.widgetManager) {
+            this.toggleButton = this._createToggleButton();
+            this.ui?.manager?.addElement?.(this.toggleButton);
+            return;
+        }
+        this._disposeToggleKind?.();
+        this._disposeToggleKind = this.widgetManager.registerKind(
+            CHAT_TOGGLE_WIDGET_KIND,
+            () => ({
+                chrome: 'bare',
+                content: this._createToggleButton(),
+                width: TOGGLE_SIZE,
+                className: 'chat-toggle-widget',
+                ariaLabel: 'Open chat',
+                cornerSnapping: {
+                    size: TOGGLE_SIZE,
+                    gap: TOGGLE_GAP,
+                    edge: TOGGLE_EDGE,
+                    snapDistance: TOGGLE_SNAP_DISTANCE
+                },
+                cornerSlot: {
+                    corner: 'bottom-right',
+                    axis: 'vertical',
+                    index: 0
+                },
+                contextMenuItems: (widget) => [{
+                    label: 'Hide chat button',
+                    icon: '✕',
+                    action: () => widget.hide()
+                }],
+                onDestroy: () => {
+                    this._detachToggleDragListeners();
+                    this._toggleWidget = null;
+                    this.toggleButton = null;
+                }
+            }),
+            {
+                owner: this.grid.moduleId || 'core.ui',
+                label: 'Chat button',
+                description: 'Round launcher for chat. Drag it freely or snap it into a corner row or column.',
+                defaultPlacement: 'bottom-right',
+                defaultVisible: true,
+                configurable: true
+            }
+        );
+        this.widgetManager.remove?.(CHAT_TOGGLE_WIDGET_ID);
+        this._toggleWidget = this.widgetManager.create({
+            id: CHAT_TOGGLE_WIDGET_ID,
+            kind: CHAT_TOGGLE_WIDGET_KIND,
+            params: {}
+        });
+    }
+
+    _createToggleButton() {
         this.toggleButton = document.createElement('button');
         this.toggleButton.type = 'button';
         this.toggleButton.className = 'chat-toggle';
         this.toggleButton.title = 'Open chat';
         this.toggleButton.setAttribute('aria-label', 'Open chat');
         this.toggleButton.innerHTML = '💬<span class="chat-unread" hidden></span>';
-        this.toggleButton.addEventListener('click', () => this.open());
-        // ChatPanel is created while core.ui is still inside onLoad, before
-        // its public API functions are rebound to the module definition.
-        // UIManager itself is already initialized at this point.
-        this.ui?.manager?.addElement?.(this.toggleButton);
+        this.toggleButton.addEventListener('mousedown', (event) => this._beginToggleDrag(event));
+        this.toggleButton.addEventListener('click', (event) => {
+            if (this._suppressToggleClick) {
+                this._suppressToggleClick = false;
+                event.preventDefault();
+                event.stopPropagation();
+                return;
+            }
+            this.open();
+        });
+        return this.toggleButton;
+    }
+
+    _beginToggleDrag(event) {
+        const widget = this.widgetManager?.get?.(CHAT_TOGGLE_WIDGET_ID);
+        if (event.button !== 0 || !widget || widget.movementLocked) return;
+        event.preventDefault();
+        event.stopPropagation();
+        this._detachToggleDragListeners();
+        this._toggleDrag = {
+            widget,
+            startX: event.clientX,
+            startY: event.clientY,
+            moved: false,
+            offsetX: 0,
+            offsetY: 0
+        };
+        const move = (moveEvent) => this._moveToggleDrag(moveEvent);
+        const up = () => this._finishToggleDrag();
+        const blur = () => this._finishToggleDrag();
+        globalThis.window?.addEventListener?.('mousemove', move);
+        globalThis.window?.addEventListener?.('mouseup', up);
+        globalThis.window?.addEventListener?.('blur', blur);
+        this._toggleDragListeners = { move, up, blur };
+    }
+
+    _moveToggleDrag(event) {
+        const drag = this._toggleDrag;
+        if (!drag || drag.widget.movementLocked) return;
+        if (!drag.moved) {
+            const travelled = Math.hypot(event.clientX - drag.startX, event.clientY - drag.startY);
+            if (travelled < TOGGLE_DRAG_THRESHOLD) return;
+            drag.moved = true;
+            const rect = drag.widget.el.getBoundingClientRect();
+            drag.offsetX = drag.startX - rect.left;
+            drag.offsetY = drag.startY - rect.top;
+            drag.widget.el.classList.add('grid-widget--dragging');
+        }
+        const layerRect = this.widgetManager.layer?.getBoundingClientRect?.() || { left: 0, top: 0 };
+        this.widgetManager.setPosition(
+            CHAT_TOGGLE_WIDGET_ID,
+            event.clientX - layerRect.left - drag.offsetX,
+            event.clientY - layerRect.top - drag.offsetY,
+            { persist: false, notify: false }
+        );
+    }
+
+    _finishToggleDrag() {
+        const drag = this._toggleDrag;
+        this._toggleDrag = null;
+        this._detachToggleDragListeners();
+        if (!drag) return;
+        drag.widget.el.classList.remove('grid-widget--dragging');
+        if (!drag.moved) return;
+        this._suppressToggleClick = true;
+        setTimeout(() => {
+            this._suppressToggleClick = false;
+        }, 0);
+        if (!this.widgetManager.snapToCorner(
+            CHAT_TOGGLE_WIDGET_ID,
+            { distance: TOGGLE_SNAP_DISTANCE }
+        )) {
+            this.widgetManager.setPosition(
+                CHAT_TOGGLE_WIDGET_ID,
+                drag.widget.x,
+                drag.widget.y
+            );
+        }
+    }
+
+    _detachToggleDragListeners() {
+        const listeners = this._toggleDragListeners;
+        if (!listeners) return;
+        globalThis.window?.removeEventListener?.('mousemove', listeners.move);
+        globalThis.window?.removeEventListener?.('mouseup', listeners.up);
+        globalThis.window?.removeEventListener?.('blur', listeners.blur);
+        this._toggleDragListeners = null;
     }
 
     _bindForeignSources() {
@@ -535,7 +688,9 @@ export class ChatPanel {
         const friend = (this.users?.api?.getFriends?.() || [])
             .find((candidate) => candidate.publicKey === publicKey);
         const peer = this.network?.api?.getPeerByPublicKey?.(publicKey);
-        return friend?.alias || peer?.name || `${String(publicKey || '').slice(0, 8)}…`;
+        const known = this.users?.api?.getKnownPeer?.(publicKey);
+        return friend?.alias || peer?.name || known?.name
+            || `${String(publicKey || '').slice(0, 8)}…`;
     }
 
     _handleRoomUpdate({ roomId, remote = false } = {}) {
@@ -938,7 +1093,8 @@ export class ChatPanel {
         const style = document.createElement('style');
         style.id = 'chat-panel-styles';
         style.textContent = `
-            .chat-toggle{position:absolute;right:20px;bottom:20px;width:48px;height:48px;display:grid;place-items:center;font-size:20px;background:rgba(19,22,30,.92);border:1px solid rgba(255,255,255,.14);border-radius:50%;cursor:pointer;z-index:9600;color:#fff;box-shadow:0 6px 24px rgba(0,0,0,.35)}
+            .chat-toggle-widget{width:48px}
+            .chat-toggle{position:relative;width:48px;height:48px;display:grid;place-items:center;padding:0;font-size:20px;background:rgba(19,22,30,.92);border:1px solid rgba(255,255,255,.14);border-radius:50%;cursor:pointer;color:#fff;box-shadow:0 6px 24px rgba(0,0,0,.35)}
             .chat-toggle[hidden]{display:none}
             .chat-toggle:hover{border-color:rgba(255,255,255,.34);transform:translateY(-1px)}
             .chat-unread,.chat-tab-unread{display:inline-grid;place-items:center;min-width:18px;height:18px;padding:0 4px;background:#ef4444;color:#fff;border-radius:999px;font-size:10px;font-weight:700;box-sizing:border-box}

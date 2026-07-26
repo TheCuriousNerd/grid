@@ -4,12 +4,28 @@ export class ProfileGate {
         this.document = documentRef;
         this.root = null;
         this.panel = null;
+        this.discoverSwitch = null;
         this._resolve = null;
         this._busy = false;
+        this._notice = '';
+        // Display state for the corner switch. Until the user touches it the
+        // switch follows whichever profile the panel is currently offering, so
+        // it shows that profile's saved preference rather than a guess.
+        this._discoverable = true;
+        this._discoverableTouched = false;
+        this._discoverRequest = 0;
+    }
+
+    setNotice(message) {
+        this._notice = String(message || '');
     }
 
     open({ action = null } = {}) {
         this._mount();
+        // A launch flag is an explicit instruction, so the switch shows it and
+        // stops following the selected profile's saved preference.
+        const launched = this.manager?.getPendingDiscoverable?.() ?? null;
+        if (launched !== null) this._setDiscoverable(launched, { touched: true });
         if (action === 'create') this._renderCreate();
         else if (!this.manager.getProfiles().length && this.manager.getLegacyProfile()) this._renderLegacy();
         else if (!this.manager.getProfiles().length) this._renderCreate({ firstRun: true });
@@ -19,6 +35,11 @@ export class ProfileGate {
 
     showFatalError(error) {
         if (!this.root) this._mount();
+        // Nothing the switch writes could survive an unreachable profile store,
+        // so it does not pretend to be usable here.
+        this.discoverRow?.remove?.();
+        this.discoverRow = null;
+        this.discoverSwitch = null;
         this._resetPanel();
         this._heading('Grid could not open profiles', 'The local profile store is unavailable, so Grid stayed offline and did not load an identity.');
         const status = this._status(error?.message || 'Unknown profile storage error', 'error');
@@ -39,10 +60,13 @@ export class ProfileGate {
 
         const shell = this.document.createElement('section');
         shell.className = 'profile-shell';
+        const header = this.document.createElement('div');
+        header.className = 'profile-header';
         const brand = this.document.createElement('div');
         brand.className = 'profile-brand';
         brand.textContent = 'GRID OS';
-        shell.appendChild(brand);
+        header.append(brand, this._buildDiscoverSwitch());
+        shell.appendChild(header);
         this.panel = this.document.createElement('div');
         this.panel.className = 'profile-panel';
         shell.appendChild(this.panel);
@@ -51,9 +75,73 @@ export class ProfileGate {
         this._injectStyles();
     }
 
+    // The switch lives outside the panel so it survives every view change, and
+    // so a profile can be made discoverable — or hidden — before its identity
+    // is ever unlocked.
+    _buildDiscoverSwitch() {
+        const row = this.document.createElement('div');
+        row.className = 'profile-discover';
+        row.title = 'Whether other people on this network can find you as soon as you enter. '
+            + 'Grid remembers this for the profile you open, and the Network panel can change it later.';
+
+        const label = this.document.createElement('span');
+        label.className = 'profile-discover-label';
+        label.textContent = 'Discoverable';
+
+        const button = this.document.createElement('button');
+        button.type = 'button';
+        button.setAttribute('role', 'switch');
+        const knob = this.document.createElement('span');
+        knob.className = 'profile-discover-knob';
+        button.appendChild(knob);
+        button.onclick = () => this._setDiscoverable(!this._discoverable, { touched: true });
+
+        row.append(label, button);
+        this.discoverRow = row;
+        this.discoverSwitch = button;
+        this._paintDiscoverSwitch();
+        return row;
+    }
+
+    _setDiscoverable(value, { touched = false } = {}) {
+        this._discoverable = value === true;
+        if (touched) {
+            this._discoverableTouched = true;
+            this.manager?.setPendingDiscoverable?.(this._discoverable);
+        }
+        this._paintDiscoverSwitch();
+    }
+
+    _paintDiscoverSwitch() {
+        const button = this.discoverSwitch;
+        if (!button) return;
+        button.className = `profile-discover-switch${this._discoverable ? ' on' : ''}`;
+        button.setAttribute('aria-checked', this._discoverable ? 'true' : 'false');
+        button.setAttribute('aria-label', this._discoverable
+            ? 'Discoverable on entry. Turn off to enter hidden.'
+            : 'Hidden on entry. Turn on to be discoverable.');
+    }
+
+    // Follows the profile the current view would open, and falls back to Grid's
+    // default when that view opens a profile with no stored preference. A stale
+    // read from an earlier view must never repaint a later one, hence the
+    // request token.
+    _syncDiscoverTarget(target = {}) {
+        const token = ++this._discoverRequest;
+        if (this._discoverableTouched) return Promise.resolve();
+        return Promise.resolve(this.manager?.readStartupDiscoverable?.(target))
+            .catch(() => null)
+            .then((saved) => {
+                if (token !== this._discoverRequest || this._discoverableTouched) return;
+                this._setDiscoverable(saved === null || saved === undefined ? true : saved);
+            });
+    }
+
     _renderPicker(message = '') {
         this._resetPanel();
         this._heading('Choose a profile', 'Unlock a local identity, or enter as a guest without a password.');
+        this._renderNotice();
+        this._syncDiscoverTarget({ profileId: this.manager?.getLastUsedProfileId?.() || null });
         const status = this._status(message, message ? 'success' : 'error');
 
         const profiles = [...this.manager.getProfiles()].sort((a, b) =>
@@ -86,6 +174,11 @@ export class ProfileGate {
             used.className = 'profile-card-used';
             used.textContent = profile.lastUsed ? this._formatWhen(profile.lastUsed) : 'Not used yet';
             button.append(text, used);
+            // A guest card enters straight from here, so the switch has to
+            // describe that profile before the click rather than after it. A
+            // password card reaches its own view, which syncs there anyway.
+            button.onpointerenter = () => this._syncDiscoverTarget({ profileId: profile.id });
+            button.onfocus = () => this._syncDiscoverTarget({ profileId: profile.id });
             button.onclick = profile.guest
                 ? () => this._run(button, status, null, async () => {
                     const session = await this.manager.unlockGuestProfile(profile.id);
@@ -115,6 +208,10 @@ export class ProfileGate {
             ? null
             : this._button('Continue as Guest', 'secondary');
         if (guest) {
+            // This button only exists when there is no guest profile yet, so
+            // the session it starts begins at Grid's default.
+            guest.onpointerenter = () => this._syncDiscoverTarget();
+            guest.onfocus = () => this._syncDiscoverTarget();
             guest.onclick = () => this._run(guest, status, 'Entering…', async () => {
                 const session = await this.manager.enterGuestProfile();
                 this._finish(session);
@@ -137,6 +234,7 @@ export class ProfileGate {
         this._resetPanel();
         this._backButton(() => this._renderPicker());
         this._heading(profile.name, `Unlock identity ${this._fingerprint(profile.publicKey)}`);
+        this._syncDiscoverTarget({ profileId: profile.id });
         const form = this.document.createElement('form');
         form.className = 'profile-form';
         const password = this._input('Password', 'password', 'Profile password');
@@ -166,6 +264,10 @@ export class ProfileGate {
             firstRun ? 'Create your Grid profile' : 'Make a new profile',
             'This password encrypts the signing identity stored on this machine.'
         );
+        this._renderNotice();
+        // A profile that does not exist yet has nothing stored, so the switch
+        // shows the default this creation will actually connect with.
+        this._syncDiscoverTarget();
         const form = this.document.createElement('form');
         form.className = 'profile-form';
         const name = this._input('Display name', 'text', 'How others will see you');
@@ -221,6 +323,9 @@ export class ProfileGate {
         this._resetPanel();
         if (this.manager.getProfiles().length) this._backButton(() => this._renderPicker());
         this._heading('Secure your existing profile', 'Keep the same public identity and personal world, but move the private key into an encrypted vault.');
+        // Securing keeps the settings this install already wrote, including
+        // whatever it last chose here.
+        this._syncDiscoverTarget({ legacy: true });
 
         const summary = this.document.createElement('div');
         summary.className = 'profile-legacy-summary';
@@ -315,11 +420,21 @@ export class ProfileGate {
         this.root?.remove();
         this.document.getElementById('grid-profile-gate-styles')?.remove();
         this.root = null;
+        this.discoverRow = null;
+        this.discoverSwitch = null;
         resolve?.(session);
     }
 
     _resetPanel() {
         this.panel.replaceChildren();
+    }
+
+    // Shown once, for something that happened before this view existed — a
+    // guest launch that could not open its profile, for instance.
+    _renderNotice() {
+        const notice = this._notice;
+        this._notice = '';
+        if (notice) this._status(notice, 'error');
     }
 
     _heading(title, description) {
@@ -389,7 +504,15 @@ export class ProfileGate {
         style.textContent = `
             .profile-gate { position:fixed;inset:0;z-index:50000;display:grid;place-items:center;overflow:auto;padding:32px;box-sizing:border-box;background:radial-gradient(circle at 50% 15%,rgba(99,102,241,.16),transparent 34%),#09090c;color:#fff;font-family:'Inter',system-ui,sans-serif; }
             .profile-shell { width:min(620px,100%); }
-            .profile-brand { margin:0 0 18px 4px;color:#fff;font-size:19px;font-weight:800;letter-spacing:3px; }
+            .profile-header { display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px;margin:0 0 18px 4px; }
+            .profile-brand { color:#fff;font-size:19px;font-weight:800;letter-spacing:3px; }
+            .profile-discover { display:flex;align-items:center;gap:9px;padding:5px 6px 5px 12px;border:1px solid rgba(255,255,255,.1);border-radius:999px;background:rgba(22,22,28,.9); }
+            .profile-discover-label { color:rgba(255,255,255,.55);font-size:12px;font-weight:600; }
+            .profile-discover-switch { position:relative;box-sizing:border-box;width:38px;height:22px;padding:0;border:1px solid rgba(255,255,255,.18);border-radius:999px;background:rgba(0,0,0,.35);cursor:pointer;transition:background .15s,border-color .15s; }
+            .profile-discover-switch:hover,.profile-discover-switch:focus-visible { border-color:rgba(129,140,248,.7);outline:none; }
+            .profile-discover-switch.on { background:#6366f1;border-color:#6366f1; }
+            .profile-discover-knob { position:absolute;top:2px;left:2px;width:16px;height:16px;border-radius:50%;background:rgba(255,255,255,.7);transition:transform .15s,background .15s; }
+            .profile-discover-switch.on .profile-discover-knob { transform:translateX(16px);background:#fff; }
             .profile-panel { padding:30px;border:1px solid rgba(255,255,255,.1);border-radius:16px;background:rgba(22,22,28,.94);box-shadow:0 28px 80px rgba(0,0,0,.48); }
             .profile-panel h1 { margin:0;font-size:27px;font-weight:500;letter-spacing:-.02em; }
             .profile-description { margin:9px 0 24px;color:rgba(255,255,255,.58);font-size:14px;line-height:1.55; }

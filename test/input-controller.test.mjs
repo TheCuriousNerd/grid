@@ -81,6 +81,41 @@ test('movement defaults reserve Control for shortcuts while saved custom down bi
     controller.dispose();
 });
 
+test('polled movement actions do not warn about missing listeners', (t) => {
+    const previousWindow = globalThis.window;
+    const previousDocument = globalThis.document;
+    const previousWarn = console.warn;
+    const fakeWindow = new FakeWindow();
+    const body = target('BODY');
+    const warnings = [];
+    let controller = null;
+    globalThis.window = fakeWindow;
+    globalThis.document = { activeElement: body };
+    console.warn = (...args) => warnings.push(args);
+    t.after(() => {
+        controller?.dispose();
+        console.warn = previousWarn;
+        if (previousWindow === undefined) delete globalThis.window;
+        else globalThis.window = previousWindow;
+        if (previousDocument === undefined) delete globalThis.document;
+        else globalThis.document = previousDocument;
+    });
+
+    controller = new InputController();
+    fakeWindow.dispatch('keydown', { code: 'KeyW', target: body, repeat: false });
+    fakeWindow.dispatch('keydown', { code: 'KeyW', target: body, repeat: true });
+    assert.equal(controller.keys.forward, true);
+    assert.deepEqual(warnings, [],
+        'movement is consumed by getKeys() polling rather than action listeners');
+
+    fakeWindow.dispatch('keyup', { code: 'KeyW', target: body });
+    controller.bind('KeyX', 'unhandledAction');
+    fakeWindow.dispatch('keydown', { code: 'KeyX', target: body, repeat: false });
+    assert.deepEqual(warnings, [[
+        "InputController: No listeners for action 'unhandledAction'"
+    ]], 'listener-driven actions still expose missing consumers');
+});
+
 test('a cleared action stays cleared instead of reverting to its default key', (t) => {
     const previousWindow = globalThis.window;
     const previousDocument = globalThis.document;
@@ -179,6 +214,153 @@ test('clearing keys and stealing them leave actions unbound, and survive hot rel
 
     controller.dispose();
     reloaded.dispose();
+});
+
+test('an action registered with no key is listed, bindable, and reports its releases', (t) => {
+    const previousWindow = globalThis.window;
+    const previousDocument = globalThis.document;
+    const fakeWindow = new FakeWindow();
+    globalThis.window = fakeWindow;
+    globalThis.document = { activeElement: target('BODY') };
+    t.after(() => {
+        if (previousWindow === undefined) delete globalThis.window;
+        else globalThis.window = previousWindow;
+        if (previousDocument === undefined) delete globalThis.document;
+        else globalThis.document = previousDocument;
+    });
+
+    const controller = new InputController();
+    // Push to talk ships with no key: the action has to exist anyway, or the
+    // keybind editor has no row to bind it from and the mode is unreachable.
+    controller.registerAction('pushToTalk', { owner: 'core.voice' });
+    assert.ok(controller.getActions().includes('pushToTalk'));
+    assert.equal(controller.getBindings().some(({ action }) => action === 'pushToTalk'), false,
+        'and it takes no key away from anything else');
+
+    const presses = [];
+    const releases = [];
+    controller.on('pushToTalk', () => presses.push('down'));
+    controller.onRelease('pushToTalk', () => releases.push('up'));
+
+    // Inert until the user gives it a key.
+    fakeWindow.dispatch('keydown', { code: 'KeyV' });
+    fakeWindow.dispatch('keyup', { code: 'KeyV' });
+    assert.deepEqual(presses, []);
+    assert.deepEqual(releases, []);
+
+    controller.addBinding('KeyV', 'pushToTalk');
+    fakeWindow.dispatch('keydown', { code: 'KeyV' });
+    assert.deepEqual(presses, ['down']);
+    assert.deepEqual(releases, []);
+    fakeWindow.dispatch('keyup', { code: 'KeyV' });
+    assert.deepEqual(releases, ['up']);
+    fakeWindow.dispatch('keyup', { code: 'KeyV' });
+    assert.deepEqual(releases, ['up'], 'a second keyup does not release twice');
+
+    // Losing focus mid-hold is the case nothing else reports: without this the
+    // microphone would stay open with the key already up.
+    fakeWindow.dispatch('keydown', { code: 'KeyV' });
+    fakeWindow.dispatch('blur', {});
+    assert.deepEqual(releases, ['up', 'up']);
+
+    // So is rebinding out from under a held key — its keyup resolves to
+    // nothing once the key belongs to another action.
+    fakeWindow.dispatch('keydown', { code: 'KeyV' });
+    controller.rebindKey('KeyV', 'KeyB');
+    assert.deepEqual(releases, ['up', 'up', 'up']);
+
+    // Keyless actions are not user decisions, so a reset leaves them listed.
+    controller.resetToDefaults();
+    assert.ok(controller.getActions().includes('pushToTalk'));
+
+    const reloaded = new InputController();
+    reloaded.restoreState(controller.captureState());
+    assert.ok(reloaded.getActions().includes('pushToTalk'),
+        'and they survive a core.input hot reload');
+
+    controller.dispose();
+    reloaded.dispose();
+});
+
+test('an action with two keys down is only released when the last one comes up', (t) => {
+    const previousWindow = globalThis.window;
+    const previousDocument = globalThis.document;
+    const fakeWindow = new FakeWindow();
+    globalThis.window = fakeWindow;
+    globalThis.document = { activeElement: target('BODY') };
+    t.after(() => {
+        if (previousWindow === undefined) delete globalThis.window;
+        else globalThis.window = previousWindow;
+        if (previousDocument === undefined) delete globalThis.document;
+        else globalThis.document = previousDocument;
+    });
+
+    const controller = new InputController();
+    controller.registerAction('pushToTalk', { owner: 'core.voice' });
+    controller.addBinding('KeyV', 'pushToTalk');
+    controller.addBinding('KeyB', 'pushToTalk');
+
+    const releases = [];
+    controller.onRelease('pushToTalk', () => releases.push('up'));
+
+    // Both keys down. Letting go of either must not cut a hold the other one
+    // is still making.
+    fakeWindow.dispatch('keydown', { code: 'KeyV' });
+    fakeWindow.dispatch('keydown', { code: 'KeyB' });
+    fakeWindow.dispatch('keyup', { code: 'KeyV' });
+    assert.deepEqual(releases, [], 'the second key is still holding it');
+
+    fakeWindow.dispatch('keyup', { code: 'KeyB' });
+    assert.deepEqual(releases, ['up']);
+
+    // And a fresh press still works after the pair has fully released.
+    fakeWindow.dispatch('keydown', { code: 'KeyB' });
+    fakeWindow.dispatch('keyup', { code: 'KeyB' });
+    assert.deepEqual(releases, ['up', 'up']);
+
+    // Losing focus with both down is one release, not two.
+    fakeWindow.dispatch('keydown', { code: 'KeyV' });
+    fakeWindow.dispatch('keydown', { code: 'KeyB' });
+    fakeWindow.dispatch('blur', {});
+    assert.deepEqual(releases, ['up', 'up', 'up']);
+
+    controller.dispose();
+});
+
+test('keyless actions leave with the module that registered them', (t) => {
+    const previousWindow = globalThis.window;
+    const previousDocument = globalThis.document;
+    globalThis.window = new FakeWindow();
+    globalThis.document = { activeElement: target('BODY') };
+    t.after(() => {
+        if (previousWindow === undefined) delete globalThis.window;
+        else globalThis.window = previousWindow;
+        if (previousDocument === undefined) delete globalThis.document;
+        else globalThis.document = previousDocument;
+    });
+
+    const controller = new InputController();
+    const dispose = controller.registerAction('pushToTalk', { owner: 'core.voice' });
+    controller.registerAction('extAction', { owner: 'ext.demo' });
+    assert.equal(typeof dispose, 'function');
+    assert.ok(controller.getActions().includes('pushToTalk'));
+
+    // A module that unloads must not keep offering a row nothing answers.
+    assert.equal(controller.purgeActionsByOwner('ext.demo'), 1);
+    assert.equal(controller.getActions().includes('extAction'), false);
+    assert.equal(controller.getActions().includes('pushToTalk'), true,
+        'and it takes only its own with it');
+
+    // The user's binding survives, so re-enabling the module does not mean
+    // rebinding the key they chose.
+    controller.addBinding('KeyV', 'pushToTalk');
+    dispose();
+    assert.equal(controller.keylessActions.has('pushToTalk'), false);
+    assert.equal(controller.getBindings().some(({ key }) => key === 'KeyV'), true);
+    assert.ok(controller.getActions().includes('pushToTalk'),
+        'a bound action still has a row without its registration');
+
+    controller.dispose();
 });
 
 test('saved keybind layouts read both the legacy map and the cleared-action format', () => {

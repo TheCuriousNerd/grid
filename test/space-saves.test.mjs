@@ -172,6 +172,7 @@ function createHarness({
     const preferenceStore = new Map();
     const broadcasts = [];
     const signedBroadcasts = [];
+    const signedDirectMessages = [];
     const directMessages = [];
     const networkListeners = new Map();
     const moduleListeners = new Map();
@@ -234,6 +235,9 @@ function createHarness({
         getConnectionStatus() {
             return 'connected';
         },
+        getPeers() {
+            return [...peers.values()];
+        },
         getPeerById(id) {
             return peers.get(id) || null;
         },
@@ -242,6 +246,10 @@ function createHarness({
         },
         sendMessage(peerId, payload) {
             directMessages.push({ peerId, payload: clone(payload) });
+        },
+        async sendSignedToPeer(peerId, type, payload) {
+            signedDirectMessages.push({ peerId, type, payload: clone(payload) });
+            return true;
         },
         async broadcastSigned(type, payload) {
             signedBroadcasts.push({ type, payload: clone(payload) });
@@ -262,6 +270,12 @@ function createHarness({
                 },
                 canUser() {
                     return true;
+                },
+                canUserVisitLayer() {
+                    return true;
+                },
+                getLevel() {
+                    return 1;
                 }
             }
         }],
@@ -323,6 +337,7 @@ function createHarness({
         storageWrites,
         broadcasts,
         signedBroadcasts,
+        signedDirectMessages,
         directMessages,
         networkListeners,
         networkApi,
@@ -388,6 +403,165 @@ test('world save preview validation checks encoded image dimensions', () => {
     const oversizedIntrinsic = makePreview(48, 'image/webp', 641, 360);
     assert.equal(normalizeWorldSavePreview({ ...oversizedIntrinsic, width: 640 }), null,
         'encoded dimensions cannot hide an oversized bitmap behind bounded metadata');
+});
+
+test('network layer catalogs expose only requester-accessible layers and require a signed owner response', async () => {
+    const ownerHarness = createHarness();
+    ownerHarness.manager.layerInfo.set(5, {
+        id: 5,
+        name: 'Private Lab',
+        owner: OWNER_KEY,
+        spaceId: null,
+        created: 2
+    });
+    ownerHarness.manager.layerInfo.set(6, {
+        id: 6,
+        name: 'Shared Gallery',
+        owner: OWNER_KEY,
+        spaceId: null,
+        created: 3
+    });
+    const permissions = ownerHarness.grid.modules.get('core.permissions').api;
+    permissions.canUserVisitLayer = (publicKey, layerId) =>
+        publicKey === VISITOR_KEY && layerId !== 5;
+    permissions.getLevel = (_publicKey, layerId) => layerId === 6 ? 2 : 1;
+
+    ownerHarness.manager._onNetworkLayerCatalogRequest({
+        type: 'space-layer-catalog-request',
+        ownerPublicKey: OWNER_KEY,
+        fromPeerId: 'visitor-peer'
+    });
+    await new Promise((resolve) => setImmediate(resolve));
+
+    assert.equal(ownerHarness.signedDirectMessages.length, 1);
+    assert.equal(ownerHarness.signedDirectMessages[0].peerId, 'visitor-peer');
+    assert.equal(ownerHarness.signedDirectMessages[0].type, 'space-layer-catalog-response');
+    assert.deepEqual(ownerHarness.signedDirectMessages[0].payload.layers, [
+        { id: PERSONAL_LAYER, name: 'Owned Layer', accessLevel: 1 },
+        { id: 6, name: 'Shared Gallery', accessLevel: 2 }
+    ]);
+
+    const visitorHarness = createHarness({ currentUserKey: VISITOR_KEY });
+    visitorHarness.networkApi.getPeerById('owner-peer').name = 'Alice';
+    const payload = ownerHarness.signedDirectMessages[0].payload;
+    visitorHarness.manager._onNetworkLayerCatalogResponse({
+        type: 'space-layer-catalog-response',
+        payload,
+        fromPeerId: 'owner-peer',
+        signer: OWNER_KEY,
+        verified: false
+    });
+    assert.deepEqual(visitorHarness.manager.listNetworkLayers(), [],
+        'an unsigned catalog cannot create a navigation target');
+
+    visitorHarness.manager._onNetworkLayerCatalogResponse({
+        type: 'space-layer-catalog-response',
+        payload,
+        fromPeerId: 'owner-peer',
+        signer: OWNER_KEY,
+        verified: true
+    });
+    assert.deepEqual(visitorHarness.manager.listNetworkLayers().map((layer) => ({
+        ownerPublicKey: layer.ownerPublicKey,
+        ownerName: layer.ownerName,
+        id: layer.id,
+        name: layer.name,
+        accessLevel: layer.accessLevel
+    })), [
+        {
+            ownerPublicKey: OWNER_KEY,
+            ownerName: 'Alice',
+            id: PERSONAL_LAYER,
+            name: 'Owned Layer',
+            accessLevel: 1
+        },
+        {
+            ownerPublicKey: OWNER_KEY,
+            ownerName: 'Alice',
+            id: 6,
+            name: 'Shared Gallery',
+            accessLevel: 2
+        }
+    ]);
+});
+
+test('network layer catalogs survive a health dip and refresh when it recovers', () => {
+    const harness = createHarness({ currentUserKey: VISITOR_KEY });
+    const ownerPeer = harness.networkApi.getPeerById('owner-peer');
+    harness.networkApi.getPeers = () => [ownerPeer];
+    harness.networkApi.getConnectionStatus = () => 'connected';
+    harness.manager._onNetworkStatusChanged({ status: 'connected' });
+    harness.manager.networkLayerCatalogs.set(OWNER_KEY, {
+        ownerName: 'Alice',
+        peerId: ownerPeer.id,
+        layers: [{ id: PERSONAL_LAYER, name: 'Owned Layer', accessLevel: 1 }],
+        receivedAt: Date.now()
+    });
+    // Requested long enough ago that the throttle no longer covers it.
+    harness.manager._networkLayerCatalogRequestedAt.set(OWNER_KEY, Date.now() - 60_000);
+    harness.directMessages.length = 0;
+
+    // 'unstable' grades a socket that is still open. The peers behind these
+    // catalogs remain reachable, so nothing may be discarded — wiping here
+    // emptied Enter Layer and the Space Map on any Wi-Fi hiccup.
+    harness.networkApi.getConnectionStatus = () => 'unstable';
+    harness.manager._onNetworkStatusChanged({ status: 'unstable' });
+
+    assert.equal(harness.manager.networkLayerCatalogs.size, 1,
+        'a degraded socket is not a disconnect');
+    assert.notDeepEqual(harness.events.at(-1), {
+        event: 'network-layers:changed',
+        payload: { disconnected: true }
+    });
+
+    harness.networkApi.getConnectionStatus = () => 'connected';
+    harness.manager._onNetworkStatusChanged({ status: 'connected' });
+
+    assert.deepEqual(harness.directMessages, [{
+        peerId: ownerPeer.id,
+        payload: {
+            type: 'space-layer-catalog-request',
+            ownerPublicKey: OWNER_KEY
+        }
+    }], 'recovering health re-requests the catalog');
+    assert.deepEqual(harness.events.at(-1), {
+        event: 'network-layers:changed',
+        payload: { connected: true, requested: 1 }
+    });
+});
+
+test('a flapping health grade cannot become a catalog request storm', () => {
+    const harness = createHarness({ currentUserKey: VISITOR_KEY });
+    const ownerPeer = harness.networkApi.getPeerById('owner-peer');
+    harness.networkApi.getPeers = () => [ownerPeer];
+    harness.networkApi.getConnectionStatus = () => 'connected';
+    harness.manager._onNetworkStatusChanged({ status: 'connected' });
+    harness.directMessages.length = 0;
+
+    // Packet loss is cumulative per socket, so one lost probe can hold a
+    // session over the threshold and flip it repeatedly. The request throttle
+    // must survive that, or every flip re-requests from every peer.
+    for (let i = 0; i < 10; i++) {
+        harness.networkApi.getConnectionStatus = () => 'unstable';
+        harness.manager._onNetworkStatusChanged({ status: 'unstable' });
+        harness.networkApi.getConnectionStatus = () => 'connected';
+        harness.manager._onNetworkStatusChanged({ status: 'connected' });
+    }
+
+    // The loop is synchronous and finishes well inside the throttle window, so
+    // the initial request (cleared above) covers every one of these flips.
+    assert.equal(harness.directMessages.length, 0,
+        'ten health flips must not produce ten rounds of catalog requests');
+
+    // A real disconnect still clears everything.
+    harness.networkApi.getConnectionStatus = () => 'disconnected';
+    harness.manager._onNetworkStatusChanged({ status: 'disconnected' });
+    assert.equal(harness.manager.networkLayerCatalogs.size, 0);
+    assert.equal(harness.manager._networkLayerCatalogRequestedAt.size, 0);
+    assert.deepEqual(harness.events.at(-1), {
+        event: 'network-layers:changed',
+        payload: { disconnected: true }
+    });
 });
 
 async function deliverSignedReplacement(harness, {
@@ -2096,6 +2270,10 @@ test('loaded layer overlays stay visually ordered without joining the active edi
     assert.equal(harness.entities.get('overlay-cube').mesh.visible, false);
     assert.equal(await harness.manager.setLayerOverlay(overlayLayer, true), true);
     assert.equal(harness.entities.get('overlay-cube').mesh.visible, true);
+    assert.ok(
+        activeEntity.mesh.renderOrder > harness.entities.get('overlay-cube').mesh.renderOrder,
+        'enabling the first overlay immediately reapplies current-layer-first render priority'
+    );
     assert.equal(harness.manager.getActiveEntityIds().has('overlay-cube'), false,
         'overlay objects stay outside active-layer picking and editing');
     assert.equal(harness.manager.getVisibleEntityIds().has('overlay-cube'), true,
@@ -2154,8 +2332,9 @@ test('loaded layer overlays stay visually ordered without joining the active edi
         targetLayer: 7
     };
     harness.manager._refreshAllLayerVisibility();
-    assert.equal(harness.entities.get('overlay-cube').mesh.visible, false,
-        'personal overlays stay hidden while visiting another user');
+    assert.equal(harness.entities.get('overlay-cube').mesh.visible, true,
+        'personal overlays remain visible beside a network primary layer');
+    assert.equal(harness.manager.getVisibleEntityIds().has('overlay-cube'), true);
 
     harness.manager.activeLayer = PERSONAL_LAYER;
     harness.manager.context = {
@@ -2177,8 +2356,8 @@ test('loaded layer overlays stay visually ordered without joining the active edi
         [overlayLayer, PERSONAL_LAYER, lowerLayer]
     );
     assert.ok(
-        harness.entities.get('overlay-cube').mesh.renderOrder > activeEntity.mesh.renderOrder,
-        'the first listed layer receives the highest renderer priority'
+        activeEntity.mesh.renderOrder > harness.entities.get('overlay-cube').mesh.renderOrder,
+        'the current layer keeps primary renderer priority inside the active composition'
     );
     assert.ok(
         activeEntity.mesh.renderOrder > harness.entities.get('lower-cube').mesh.renderOrder
@@ -2200,6 +2379,171 @@ test('loaded layer overlays stay visually ordered without joining the active edi
     ).retained, true, 'hiding an overlay keeps its loaded runtime alive');
     assert.equal(await harness.manager.releaseLayerRuntime(overlayLayer), true);
     assert.equal(harness.entities.has('overlay-cube'), false);
+});
+
+test('network layers join one live composition and can trade the primary role', async () => {
+    const harness = createHarness({
+        currentUserKey: VISITOR_KEY,
+        context: {
+            type: 'personal',
+            owner: VISITOR_KEY,
+            targetLayer: PERSONAL_LAYER
+        },
+        activeLayer: PERSONAL_LAYER,
+        layerOwner: VISITOR_KEY
+    });
+    const personal = harness.addEntity(makeEntity('personal-primary'));
+    const snapshots = new Map([
+        [7, {
+            revision: 10,
+            entity: makeSavedEntity('remote-seven', 'core:sphere')
+        }],
+        [8, {
+            revision: 20,
+            entity: makeSavedEntity('remote-eight', 'core:cube')
+        }]
+    ]);
+    harness.networkApi.sendToPublicKey = (_publicKey, request) => {
+        const source = snapshots.get(request.layerId);
+        queueMicrotask(() => harness.manager._onLayerResponse({
+            type: 'space-layer-response',
+            payload: {
+                requestId: request.requestId,
+                ownerPublicKey: OWNER_KEY,
+                layerId: request.layerId,
+                denied: false,
+                accessLevel: 2,
+                worldRevision: source.revision,
+                snapshot: {
+                    spaceId: `remote-${request.layerId}`,
+                    entities: [source.entity]
+                }
+            },
+            timestamp: Date.now(),
+            fromPeerId: 'owner-peer',
+            signer: OWNER_KEY,
+            verified: true
+        }));
+        return true;
+    };
+
+    assert.equal(await harness.manager.setNetworkLayerOverlay(OWNER_KEY, 7, true), true);
+    assert.equal(await harness.manager.setNetworkLayerOverlay(OWNER_KEY, 8, true), true);
+
+    const sevenRuntime = harness.manager._findRemoteLayerRuntime(OWNER_KEY, 7);
+    const eightRuntime = harness.manager._findRemoteLayerRuntime(OWNER_KEY, 8);
+    assert.equal(sevenRuntime, VISITING_LAYER);
+    assert.equal(eightRuntime, VISITING_LAYER - 1);
+    assert.equal(harness.manager.activeLayer, PERSONAL_LAYER);
+    assert.deepEqual(harness.manager.getContext(), {
+        type: 'personal',
+        owner: VISITOR_KEY,
+        targetLayer: PERSONAL_LAYER
+    });
+    assert.deepEqual(
+        harness.manager.listLayerComposition().map((layer) => [
+            layer.runtimeLayerId,
+            layer.active,
+            layer.overlay
+        ]),
+        [
+            [PERSONAL_LAYER, true, false],
+            [sevenRuntime, false, true],
+            [eightRuntime, false, true]
+        ]
+    );
+    assert.equal(harness.manager.getActiveEntityIds().has('remote-seven'), false);
+    assert.equal(harness.manager.getVisibleEntityIds().has('remote-seven'), true);
+    assert.equal(harness.manager.getVisibleEntityIds().has('remote-eight'), true);
+
+    assert.equal(harness.manager.reorderLayerComposition([
+        eightRuntime,
+        sevenRuntime
+    ]), true);
+    assert.deepEqual(
+        harness.manager.listLayerComposition().map((layer) => layer.runtimeLayerId),
+        [PERSONAL_LAYER, eightRuntime, sevenRuntime]
+    );
+
+    await harness.manager._applySignedLayerEntityNow({
+        type: 'layer-entity',
+        payload: {
+            context: 'layer',
+            ownerPublicKey: OWNER_KEY,
+            layerId: 8,
+            revision: 21,
+            action: 'spawn',
+            entity: makeSavedEntity('remote-eight-live', 'core:sphere')
+        },
+        timestamp: Date.now(),
+        fromPeerId: 'owner-peer',
+        signer: OWNER_KEY,
+        verified: true
+    });
+    assert.equal(
+        harness.manager.layerEntities.get(eightRuntime).has('remote-eight-live'),
+        true,
+        'live network deltas route to the matching owner and layer runtime'
+    );
+    assert.equal(harness.manager.layerEntities.get(sevenRuntime).has('remote-eight-live'), false);
+
+    assert.equal(await harness.manager.activateLayerComposition(eightRuntime), true);
+    assert.equal(harness.manager.activeLayer, eightRuntime);
+    assert.deepEqual(harness.manager.getContext(), {
+        type: 'visiting',
+        owner: OWNER_KEY,
+        targetLayer: 8
+    });
+    assert.equal(harness.manager.overlayLayers.has(PERSONAL_LAYER), true);
+    assert.equal(personal.mesh.visible, true);
+    assert.equal(harness.manager.getActiveEntityIds().has('remote-eight'), true);
+    assert.equal(harness.manager.getActiveEntityIds().has('personal-primary'), false);
+
+    assert.equal(await harness.manager.activateLayerComposition(PERSONAL_LAYER), true);
+    assert.equal(harness.manager.activeLayer, PERSONAL_LAYER);
+    assert.equal(harness.manager.getContext().type, 'personal');
+    assert.equal(harness.manager.overlayLayers.has(eightRuntime), true);
+
+    assert.equal(await harness.manager.setNetworkLayerOverlay(OWNER_KEY, 7, false), true);
+    assert.equal(harness.manager._findRemoteLayerRuntime(OWNER_KEY, 7), null);
+    assert.equal(harness.entities.has('remote-seven'), false);
+    assert.equal(
+        harness.manager.listLayerComposition().some((layer) => layer.id === 7),
+        false
+    );
+});
+
+test('Plaza rejects new local and network overlays that it cannot render', async () => {
+    const harness = createHarness({
+        context: { type: 'plaza', owner: null, targetLayer: PLAZA_LAYER },
+        activeLayer: PLAZA_LAYER
+    });
+    const localLayer = PERSONAL_LAYER + 1;
+    harness.manager.layerInfo.set(localLayer, {
+        id: localLayer,
+        name: 'Local reference',
+        owner: OWNER_KEY,
+        spaceId: 'home',
+        created: 12346
+    });
+    harness.manager.layers.set(localLayer, 'home');
+    harness.manager.layerEntities.set(localLayer, new Set());
+    harness.manager.backgroundLoadedLayers.add(localLayer);
+
+    let networkRequests = 0;
+    harness.networkApi.sendToPublicKey = () => {
+        networkRequests++;
+        return true;
+    };
+
+    assert.equal(await harness.manager.setLayerOverlay(localLayer, true), false);
+    assert.equal(harness.manager.overlayLayers.has(localLayer), false);
+    assert.equal(
+        await harness.manager.setNetworkLayerOverlay(OWNER_KEY, 7, true),
+        false
+    );
+    assert.equal(networkRequests, 0,
+        'a rejected Plaza overlay does not request a remote snapshot');
 });
 
 test('engine startup restores marked background layers after the active layer is stable', async () => {
@@ -2651,6 +2995,109 @@ test('layer responses require a fresh signature from the requested owner', async
     });
     const accepted = await response;
     assert.equal(accepted.worldRevision, 4);
+});
+
+test('a verified layer response survives an owner reconnect roster race', async () => {
+    const harness = createHarness({
+        currentUserKey: VISITOR_KEY,
+        context: { type: 'visiting', owner: OWNER_KEY, targetLayer: 7 },
+        activeLayer: VISITING_LAYER,
+        layerOwner: OWNER_KEY
+    });
+    harness.networkApi.getPeerById = () => null;
+    const response = harness.manager._waitForLayerResponse('reconnect-request', OWNER_KEY);
+
+    harness.manager._onLayerResponse({
+        type: 'space-layer-response',
+        payload: {
+            requestId: 'reconnect-request',
+            ownerPublicKey: OWNER_KEY,
+            layerId: 7,
+            denied: false,
+            worldRevision: 5,
+            snapshot: { entities: [] }
+        },
+        timestamp: Date.now(),
+        fromPeerId: 'new-owner-peer-id',
+        signer: OWNER_KEY,
+        verified: true
+    });
+
+    assert.equal((await response).worldRevision, 5);
+});
+
+test('signed layer requests authenticate by signer and answer by stable public key', async () => {
+    const harness = createHarness();
+    harness.networkApi.getPeerById = () => null;
+    const responses = [];
+    harness.networkApi.sendSignedToPublicKey = async (publicKey, type, payload) => {
+        responses.push({ publicKey, type, payload });
+        return true;
+    };
+
+    await harness.manager._onLayerRequest({
+        type: 'space-layer-request',
+        payload: {
+            requestId: 'signed-request',
+            ownerPublicKey: OWNER_KEY,
+            layerId: PERSONAL_LAYER
+        },
+        timestamp: Date.now(),
+        fromPeerId: 'reconnected-visitor-peer',
+        signer: VISITOR_KEY,
+        verified: true
+    });
+
+    assert.equal(responses.length, 1);
+    assert.equal(responses[0].publicKey, VISITOR_KEY);
+    assert.equal(responses[0].type, 'space-layer-response');
+    assert.equal(responses[0].payload.requestId, 'signed-request');
+    assert.equal(responses[0].payload.denied, false);
+});
+
+test('remote layer entry sends a signed request addressed by owner public key', async () => {
+    const harness = createHarness({
+        currentUserKey: VISITOR_KEY,
+        context: { type: 'visiting', owner: OWNER_KEY, targetLayer: 7 },
+        activeLayer: VISITING_LAYER,
+        layerOwner: OWNER_KEY
+    });
+    harness.addEntity(makeEntity('old-remote', 'core:cube'));
+    const requests = [];
+    harness.networkApi.sendToPublicKey = () => {
+        assert.fail('signed public-key routing should be preferred');
+    };
+    harness.networkApi.sendSignedToPublicKey = async (publicKey, type, payload) => {
+        requests.push({ publicKey, type, payload });
+        queueMicrotask(() => harness.manager._onLayerResponse({
+            type: 'space-layer-response',
+            payload: {
+                requestId: payload.requestId,
+                ownerPublicKey: OWNER_KEY,
+                layerId: 7,
+                denied: false,
+                worldRevision: 6,
+                snapshot: {
+                    spaceId: 'remote-space',
+                    entities: [makeSavedEntity('fresh-remote', 'core:sphere')]
+                }
+            },
+            timestamp: Date.now(),
+            fromPeerId: 'owner-peer',
+            signer: OWNER_KEY,
+            verified: true
+        }));
+        return true;
+    };
+
+    assert.equal(await harness.manager.enterUserLayer(OWNER_KEY, 7), true);
+    assert.equal(requests.length, 1);
+    assert.equal(requests[0].publicKey, OWNER_KEY);
+    assert.equal(requests[0].type, 'space-layer-request');
+    assert.deepEqual(
+        [...harness.manager.layerEntities.get(VISITING_LAYER)],
+        ['fresh-remote']
+    );
 });
 
 test('signed deltas received during layer entry apply after the signed snapshot', async () => {
@@ -3477,6 +3924,82 @@ test('network quiescence waits for async verified typed listeners', async () => 
     releaseListener();
     await quiesce;
     assert.equal(quiesced, true);
+});
+
+test('visiting a peer keeps the objects it can show and drops the rest', () => {
+    // One entity of a type this client has no module for used to reject the
+    // entire snapshot, which made a peer's layer unreachable because of a
+    // single object — and it lands hardest on whichever layer they have
+    // actually built in.
+    const harness = createHarness({ currentUserKey: VISITOR_KEY });
+    const raw = {
+        version: 1,
+        components: [],
+        entities: [
+            { id: 'shown', type: 'core:cube', data: { id: 'shown' } },
+            { id: 'exotic', type: 'addon:not-installed-here', data: { id: 'exotic' } },
+            { id: 'avatar', type: 'core:avatar', data: { id: 'avatar' } },
+            { id: 'also-shown', type: 'core:cube', data: { id: 'also-shown' } }
+        ]
+    };
+
+    const visiting = harness.manager._normalizeWorldSnapshot(raw, -2, { lenient: true });
+    assert.ok(visiting, 'a peer layer is not refused over objects it cannot show');
+    assert.deepEqual(visiting.entities.map((e) => e.id), ['shown', 'also-shown']);
+    assert.equal(harness.manager._lastSnapshotSkipped, 2);
+
+    // Reported out of band: this snapshot gets persisted, and a diagnostic
+    // counter has no business in a saved world.
+    assert.ok(!('skipped' in visiting));
+});
+
+test('id problems are skipped during remapping, not fatal to the layer', () => {
+    // Remapping runs before normalization, so leniency has to reach it too —
+    // otherwise an entity with no usable id still rejects the whole layer
+    // before the lenient normalize path is ever consulted.
+    const harness = createHarness({ currentUserKey: VISITOR_KEY });
+    const raw = {
+        version: 1,
+        components: [],
+        entities: [
+            { id: 'good', type: 'core:cube', data: { id: 'good' } },
+            { type: 'core:cube', data: {} },                        // no id at all
+            { id: 'good', type: 'core:cube', data: { id: 'good' } }, // duplicate
+            { id: 'other', type: 'core:cube', data: { id: 'other' } }
+        ]
+    };
+
+    const visiting = harness.manager._remapRemoteSnapshot(raw, { lenient: true });
+    assert.ok(visiting, 'a peer layer is not refused over unusable ids');
+    assert.equal(visiting.snapshot.entities.length, 2);
+    assert.equal(harness.manager._lastRemapSkipped, 2);
+
+    // Own-world loads still refuse the whole thing rather than dropping data.
+    assert.equal(harness.manager._remapRemoteSnapshot(raw), null);
+});
+
+test('loading your own world stays strict, so nothing is silently deleted', () => {
+    // Dropping an entity here and then persisting the result would remove it
+    // from the user's own world permanently — which is exactly what refusing
+    // to load a layer with unavailable modules prevents.
+    const harness = createHarness();
+    const raw = {
+        version: 1,
+        components: [],
+        entities: [
+            { id: 'keep', type: 'core:cube', data: { id: 'keep' } },
+            { id: 'exotic', type: 'addon:module-not-loaded-yet', data: { id: 'exotic' } }
+        ]
+    };
+
+    assert.equal(harness.manager._normalizeWorldSnapshot(raw, 0), null,
+        'an own-world load with unavailable modules must still be refused whole');
+
+    const clean = harness.manager._normalizeWorldSnapshot({
+        ...raw,
+        entities: [raw.entities[0]]
+    }, 0);
+    assert.deepEqual(clean.entities.map((e) => e.id), ['keep']);
 });
 
 test('remote world replacement applies only when signed by the owner being visited', async (t) => {

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
+import { composeMovementInput } from '../src/core/movementInput.js';
 import CoreInput from '../src/modules/core/input/index.js';
 import { InputController } from '../src/modules/core/input/InputController.js';
 import {
@@ -43,7 +44,11 @@ function fakeDocument() {
         },
         dispatch(type, event) {
             let prevented = false;
-            const payload = { preventDefault: () => { prevented = true; }, ...event };
+            const payload = {
+                type,
+                preventDefault: () => { prevented = true; },
+                ...event
+            };
             for (const handler of listeners.get(type) || []) handler(payload);
             return prevented;
         },
@@ -70,13 +75,19 @@ function withFakeWindow(build) {
 
 const canvas = { tagName: 'CANVAS' };
 
-function setup() {
+function setup({
+    canvasRef = canvas,
+    now,
+    createMouseEvent
+} = {}) {
     const controller = withFakeWindow(() => new InputController());
     const document = fakeDocument();
     const touch = new TouchControls(controller, {
         documentRef: document,
         view: { innerWidth: WIDTH, innerHeight: HEIGHT },
-        resolveCanvas: () => canvas
+        resolveCanvas: () => canvasRef,
+        ...(now ? { now } : {}),
+        ...(createMouseEvent ? { createMouseEvent } : {})
     });
     touch.enable();
     return { controller, document, touch };
@@ -144,6 +155,62 @@ test('throttle is continuous across the deadzone edge', () => {
     // Full deflection still means full speed.
     controller.setMoveAxis(0, 1);
     assert.equal(controller.getMoveAxis().y, 1);
+});
+
+test('the controller clamps external analog vectors to the unit disc', () => {
+    const controller = withFakeWindow(() => new InputController());
+
+    // TouchControls already supplies a clamped vector, but setMoveAxis is also
+    // exposed through the controller. A diagonal outside the disc must keep
+    // its direction without leaking a magnitude above one.
+    controller.setMoveAxis(2, 2);
+    const axis = controller.getMoveAxis();
+    assert.ok(Math.abs(Math.hypot(axis.x, axis.y) - 1) < 1e-9);
+    assert.ok(Math.abs(axis.x - axis.y) < 1e-9);
+});
+
+test('paired keyboard direction composes with the analog stick', () => {
+    const movement = composeMovementInput({
+        moveAxis: { x: -1, y: 0 },
+        keyboardAxis: { x: 0, y: 1 },
+        keys: {}
+    });
+
+    assert.ok(movement.x < 0, 'the stick still strafes left');
+    assert.ok(movement.y > 0, 'the held W key still moves forward');
+    assert.ok(Math.abs(Math.hypot(movement.x, movement.y) - 1) < 1e-9);
+});
+
+test('keyboard diagonals are capped to the same speed as straight movement', () => {
+    const movement = composeMovementInput({
+        keyboardAxis: { x: 1, y: 1 }
+    });
+
+    assert.ok(Math.abs(Math.hypot(movement.x, movement.y) - 1) < 1e-9);
+    assert.ok(Math.abs(movement.x - movement.y) < 1e-9);
+});
+
+test('legacy analog providers do not have their mirrored booleans added twice', () => {
+    const movement = composeMovementInput({
+        moveAxis: { x: 0.25, y: 0.5 },
+        keys: { right: true, forward: true }
+    });
+
+    assert.deepEqual(movement, { x: 0.25, y: 0.5, vertical: 0 });
+});
+
+test('a partial stick does not throttle full vertical flight input', () => {
+    const movement = composeMovementInput({
+        moveAxis: { x: 0.2, y: 0 },
+        keyboardAxis: { x: 0, y: 0 },
+        keys: { up: true },
+        allowVertical: true
+    });
+
+    assert.ok(movement.x > 0);
+    assert.ok(movement.vertical > 0.95,
+        `expected near-full lift, got ${movement.vertical}`);
+    assert.ok(Math.hypot(movement.x, movement.y, movement.vertical) <= 1 + 1e-9);
 });
 
 test('full deflection sprints, and releasing clears it', () => {
@@ -240,6 +307,189 @@ test('a canvas inside a window is not the world', () => {
     assert.equal(controller.keys.forward, false);
 });
 
+test('a short still touch replays the scene left-click contract', () => {
+    const dispatched = [];
+    const worldCanvas = {
+        tagName: 'CANVAS',
+        dispatchEvent(event) {
+            dispatched.push(event);
+            return true;
+        }
+    };
+    let time = 1_000;
+    const { document } = setup({
+        canvasRef: worldCanvas,
+        now: () => time,
+        createMouseEvent: (type, init) => ({ type, ...init })
+    });
+
+    document.dispatch('touchstart', touchEvent(worldCanvas, point(1, 620, 280)));
+    time += 120;
+    document.dispatch('touchend', touchEvent(worldCanvas, point(1, 624, 284)));
+
+    assert.deepEqual(dispatched.map((event) => event.type), [
+        'mousedown',
+        'mouseup',
+        'click'
+    ]);
+    assert.deepEqual(
+        dispatched.map(({ clientX, clientY, button, buttons }) =>
+            ({ clientX, clientY, button, buttons })),
+        [
+            { clientX: 624, clientY: 284, button: 0, buttons: 1 },
+            { clientX: 624, clientY: 284, button: 0, buttons: 0 },
+            { clientX: 624, clientY: 284, button: 0, buttons: 0 }
+        ]
+    );
+});
+
+test('a nearby second tap replays click before the scene double-click', () => {
+    const dispatched = [];
+    const worldCanvas = {
+        tagName: 'CANVAS',
+        dispatchEvent(event) {
+            dispatched.push(event);
+            return true;
+        }
+    };
+    let time = 1_000;
+    const { document } = setup({
+        canvasRef: worldCanvas,
+        now: () => time,
+        createMouseEvent: (type, init) => ({ type, ...init })
+    });
+
+    document.dispatch('touchstart', touchEvent(worldCanvas, point(1, 620, 280)));
+    time += 80;
+    document.dispatch('touchend', touchEvent(worldCanvas, point(1, 620, 280)));
+    time += 180;
+    document.dispatch('touchstart', touchEvent(worldCanvas, point(2, 625, 284)));
+    time += 80;
+    document.dispatch('touchend', touchEvent(worldCanvas, point(2, 625, 284)));
+
+    assert.deepEqual(dispatched.map((event) => event.type), [
+        'mousedown',
+        'mouseup',
+        'click',
+        'mousedown',
+        'mouseup',
+        'click',
+        'dblclick'
+    ]);
+    assert.deepEqual(
+        dispatched.map((event) => event.detail),
+        [1, 1, 1, 2, 2, 2, 2]
+    );
+});
+
+test('a UI touch between world taps breaks the double-tap sequence', () => {
+    const dispatched = [];
+    const worldCanvas = {
+        tagName: 'CANVAS',
+        dispatchEvent(event) {
+            dispatched.push(event);
+            return true;
+        }
+    };
+    let time = 1_000;
+    const { document } = setup({
+        canvasRef: worldCanvas,
+        now: () => time,
+        createMouseEvent: (type, init) => ({ type, ...init })
+    });
+
+    document.dispatch('touchstart', touchEvent(worldCanvas, point(1, 620, 280)));
+    time += 60;
+    document.dispatch('touchend', touchEvent(worldCanvas, point(1, 620, 280)));
+
+    time += 100;
+    const windowControl = { tagName: 'BUTTON' };
+    document.dispatch('touchstart', touchEvent(windowControl, point(2, 620, 280)));
+    document.dispatch('touchend', touchEvent(windowControl, point(2, 620, 280)));
+
+    time += 100;
+    document.dispatch('touchstart', touchEvent(worldCanvas, point(3, 620, 280)));
+    time += 60;
+    document.dispatch('touchend', touchEvent(worldCanvas, point(3, 620, 280)));
+
+    assert.deepEqual(dispatched.map((event) => event.type), [
+        'mousedown',
+        'mouseup',
+        'click',
+        'mousedown',
+        'mouseup',
+        'click'
+    ]);
+    assert.deepEqual(dispatched.map((event) => event.detail), [1, 1, 1, 1, 1, 1]);
+});
+
+test('a world drag or canceled touch never clicks on release', () => {
+    const dispatched = [];
+    const worldCanvas = {
+        tagName: 'CANVAS',
+        dispatchEvent(event) {
+            dispatched.push(event);
+            return true;
+        }
+    };
+    const { document } = setup({
+        canvasRef: worldCanvas,
+        createMouseEvent: (type, init) => ({ type, ...init })
+    });
+
+    document.dispatch('touchstart', touchEvent(worldCanvas, point(1, 620, 280)));
+    document.dispatch('touchmove', touchEvent(worldCanvas, point(1, 650, 280)));
+    document.dispatch('touchend', touchEvent(worldCanvas, point(1, 650, 280)));
+
+    document.dispatch('touchstart', touchEvent(worldCanvas, point(2, 620, 280)));
+    document.dispatch('touchcancel', touchEvent(worldCanvas, point(2, 620, 280)));
+
+    assert.deepEqual(dispatched, []);
+});
+
+test('a long press or any second world finger suppresses the tap click', () => {
+    const dispatched = [];
+    const worldCanvas = {
+        tagName: 'CANVAS',
+        dispatchEvent(event) {
+            dispatched.push(event);
+            return true;
+        }
+    };
+    let time = 1_000;
+    const { document } = setup({
+        canvasRef: worldCanvas,
+        now: () => time,
+        createMouseEvent: (type, init) => ({ type, ...init })
+    });
+
+    document.dispatch('touchstart', touchEvent(worldCanvas, point(1, 620, 280)));
+    time += 600;
+    document.dispatch('touchend', touchEvent(worldCanvas, point(1, 620, 280)));
+
+    // Both fingers land in the look half. The second is intentionally ignored
+    // as a controller, but its arrival must still disqualify the first tap.
+    document.dispatch('touchstart', {
+        ...touchEvent(worldCanvas, point(2, 620, 280)),
+        touches: [point(2, 620, 280)]
+    });
+    document.dispatch('touchstart', {
+        ...touchEvent(worldCanvas, point(3, 650, 280)),
+        touches: [point(2, 620, 280), point(3, 650, 280)]
+    });
+    document.dispatch('touchend', touchEvent(worldCanvas, point(2, 620, 280)));
+
+    assert.deepEqual(dispatched, []);
+});
+
+test('touch-action is disabled only on the world canvas', () => {
+    const { touch } = setup();
+    const css = touch.styleTag.textContent;
+
+    assert.match(css, /\.grid-scene-canvas\s*\{\s*touch-action:\s*none;/);
+    assert.doesNotMatch(css, /(^|\s)canvas\s*\{\s*touch-action:\s*none;/);
+});
+
 test('nothing is claimed before the scene renderer exists', () => {
     // core.input loads first, so there is a window in which touches arrive
     // with no world to drive.
@@ -293,6 +543,29 @@ test('a keyboard release does not cancel a held joystick', () => {
     assert.equal(controller.keys.forward, false);
 });
 
+test('release observers see the composed post-keyboard movement state', () => {
+    const controller = withFakeWindow(() => new InputController());
+    controller.addBinding('ArrowUp', 'forward');
+    const observed = [];
+    controller.onRelease('forward', () => observed.push(controller.keys.forward));
+
+    // The first of two keyboard releases is not the end of the action.
+    controller.onKeyDown({ code: 'KeyW' });
+    controller.onKeyDown({ code: 'ArrowUp' });
+    controller.onKeyUp({ code: 'KeyW' });
+    assert.deepEqual(observed, []);
+    controller.onKeyUp({ code: 'ArrowUp' });
+    assert.deepEqual(observed, [false]);
+
+    // A touch-held direction stays visibly held while the keyboard release
+    // callback runs.
+    controller.setActionState('forward', true);
+    controller.onKeyDown({ code: 'KeyW' });
+    controller.onKeyUp({ code: 'KeyW' });
+    assert.deepEqual(observed, [false, true]);
+    controller.setActionState('forward', false);
+});
+
 test('sprint from touch survives a keyboard shift release', () => {
     const { controller, document } = setup();
     document.dispatch('touchstart', touchEvent(canvas, point(1, 200, 300)));
@@ -324,7 +597,7 @@ test('the movement loop can read the analog axis where it actually looks', () =>
     // booleans the player still moves — at full speed, in eight directions,
     // with no symptom other than the throttle quietly doing nothing.
     const stub = { controller: withFakeWindow(() => new InputController()) };
-    for (const name of ['getKeys', 'getMouseDelta', 'getMoveAxis']) {
+    for (const name of ['getKeys', 'getMouseDelta', 'getMoveAxis', 'getKeyboardMoveAxis']) {
         assert.equal(typeof CoreInput[name], 'function', `${name} must exist on the module`);
     }
     // Compared against the controller rather than a literal so the deadzone

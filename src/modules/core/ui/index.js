@@ -8,11 +8,13 @@ import { WindowManager } from './WindowManager.js';
 import { WidgetManager } from './WidgetManager.js';
 import { Minimap } from './Minimap.js';
 import { FPSCounter } from './FPSCounter.js';
+import { PushToTalkWidget } from './PushToTalkWidget.js';
 import { ObjectsMenu } from './ObjectsMenu.js';
 import { HelpMenu } from './HelpMenu.js';
 import { HelpRegistry } from './HelpRegistry.js';
+import { SettingsRegistry } from './SettingsRegistry.js';
 import { CyberdeckWindow } from './CyberdeckWindow.js';
-import { FriendsList } from './FriendsList.js';
+import { FriendsWindow } from './FriendsWindow.js';
 import { PartyHUD } from './PartyHUD.js';
 import {
     getEntityDisplayName,
@@ -45,11 +47,19 @@ export default {
         // recreated so no stale core builder closes over the old module.
         this.helpRegistry.init(ctx?.previousState?.helpPages);
 
+        this.settingsRegistry = new SettingsRegistry(grid);
+        // Every settings section is foreign — a module that did not itself
+        // reload never re-registers, so all of them cross the swap.
+        this.settingsRegistry.init(ctx?.previousState?.settingsSections);
+
         this.minimap = new Minimap(grid, this.widgetManager);
         this.minimap.init();
 
         this.fpsCounter = new FPSCounter(grid, this.widgetManager, ctx);
         this.fpsCounter.init();
+
+        this.pushToTalkWidget = new PushToTalkWidget(grid, this.widgetManager, ctx);
+        this.pushToTalkWidget.init();
 
         this.spaceMap = new SpaceMap(grid, this.windowManager);
         this.spaceMap.init();
@@ -72,8 +82,8 @@ export default {
         this.cyberdeck = new CyberdeckWindow(grid, this.windowManager);
         this.cyberdeck.init();
 
-        this.friendsList = new FriendsList(grid);
-        this.friendsList.init(this.widgetManager);
+        this.friendsWindow = new FriendsWindow(grid);
+        this.friendsWindow.init(this.windowManager);
 
         this.partyHUD = new PartyHUD(grid);
         this.partyHUD.init(this.widgetManager, this.api);
@@ -111,6 +121,8 @@ export default {
         this.api.registerHelpPage = this.api.registerHelpPage.bind(this);
         this.api.listHelpPages = this.api.listHelpPages.bind(this);
         this.api.openHelpPage = this.api.openHelpPage.bind(this);
+        this.api.registerSettingsSection = this.api.registerSettingsSection.bind(this);
+        this.api.listSettingsSections = this.api.listSettingsSections.bind(this);
         this.api.unregisterWidgetKind = this.api.unregisterWidgetKind.bind(this);
         this.api.createWidget = this.api.createWidget.bind(this);
         this.api.getWidget = this.api.getWidget.bind(this);
@@ -276,14 +288,18 @@ export default {
         const helpPages = reloading && this.helpRegistry
             ? this.helpRegistry.captureState()
             : null;
+        const settingsSections = reloading && this.settingsRegistry
+            ? this.settingsRegistry.captureState()
+            : null;
 
         // Reverse creation order; each destroy is isolated so one broken
         // component can't leave the rest of the UI half-alive.
         const components = [
-            this.partyHUD, this.friendsList, this.cyberdeck, this.helpMenu, this.helpRegistry,
-            this.objectsMenu,
+            this.partyHUD, this.friendsWindow, this.cyberdeck, this.helpMenu,
+            this.settingsRegistry, this.helpRegistry, this.objectsMenu,
             this.worldInteractions, this.chatPanel, this.contextMenu,
-            this.spaceMap, this.fpsCounter, this.minimap, this.widgetManager, this.windowManager,
+            this.spaceMap, this.pushToTalkWidget, this.fpsCounter, this.minimap,
+            this.widgetManager, this.windowManager,
             this.mainMenu, this.manager,
         ];
         for (const component of components) {
@@ -293,12 +309,16 @@ export default {
                 console.error('[UI] Error destroying component:', e);
             }
         }
-        this.partyHUD = this.friendsList = this.cyberdeck = this.helpMenu = this.helpRegistry = this.objectsMenu = null;
+        this.partyHUD = this.friendsWindow = this.cyberdeck = this.helpMenu = this.helpRegistry = this.objectsMenu = null;
+        this.settingsRegistry = null;
         this.worldInteractions = this.chatPanel = this.contextMenu = null;
-        this.spaceMap = this.fpsCounter = this.minimap = this.widgetManager = this.windowManager = null;
+        this.spaceMap = this.pushToTalkWidget = this.fpsCounter = null;
+        this.minimap = this.widgetManager = this.windowManager = null;
         this.mainMenu = this.manager = null;
 
-        if (windowKinds || widgetState || helpPages) return { windowKinds, widgetState, helpPages };
+        if (windowKinds || widgetState || helpPages || settingsSections) {
+            return { windowKinds, widgetState, helpPages, settingsSections };
+        }
     },
 
     api: {
@@ -328,7 +348,8 @@ export default {
             return this.cyberdeck?.open?.(userKey, tab) || null;
         },
 
-        // Open your own deck on a specific tab ('profile'|'avatar'|'modules'|'data').
+        // Open your own deck on a specific tab
+        // ('profile'|'avatar'|'settings'|'modules'|'data').
         openCyberdeck(tab = null) {
             return this.cyberdeck?.open?.(null, tab) || null;
         },
@@ -441,6 +462,21 @@ export default {
 
         openHelpPage(pageId, options) {
             return this.helpMenu.openPage(pageId, options);
+        },
+
+        // Contribute a settings section to the Cyberdeck's
+        // Settings → Module Settings sub-tab. Callers must pass
+        // { owner: grid.moduleId } and track the returned disposer with
+        // ctx.use, exactly like registerHelpPage. render(container, context)
+        // owns its own DOM and its own persistence — this registry stores no
+        // values, never writes to the core user settings blob, and never hands
+        // a section core.ui's scoped grid.
+        registerSettingsSection(section, options) {
+            return this.settingsRegistry.registerSection(section, options);
+        },
+
+        listSettingsSections() {
+            return this.settingsRegistry.listSummaries();
         },
 
         unregisterWidgetKind(kind) {

@@ -6,6 +6,60 @@ profile password must unlock the signing identity before Grid connects. A guest
 profile is the explicit exception: it reopens without a password for fast local
 access and can later be upgraded in place without changing its identity or data.
 
+## Launch flags
+
+The desktop app accepts two flags that decide how a window starts. Electron
+forwards them to the renderer as boot parameters (`?guest=1&discoverable=0`), so
+a browser launch can use the same query string:
+
+| Flag | Boot parameter | Effect |
+|---|---|---|
+| `--guest` | `guest=1` | Opens the guest profile immediately, creating it on first run, without showing the picker |
+| `--discoverable` / `--discoverable=off`, `--hidden` | `discoverable=1` / `discoverable=0` | Starts the session announced to the local network, or hidden, whichever the flag says |
+
+```bash
+npm run build
+DEV_LOCAL_DATA=true node_modules/.bin/electron electron/main.js --guest --discoverable=off
+```
+
+A value that is neither an on- nor an off-spelling is ignored rather than
+guessed, so a typo cannot announce a session that asked to stay hidden.
+
+The flags describe the launch, not every window. They open the first window; a
+window opened later — which on macOS happens when the app is reactivated after
+its last one closed — starts at the picker, as does the window that Switch
+Profile, Make New Profile, Lock Profile, or Delete Profile reloads.
+
+Within that first window the two parameters differ. `guest` stays in the URL,
+because it names the profile the window opens and a reload should open it again.
+`discoverable` is spent as soon as the session is entered, because by then it
+lives on the profile: leaving it in the URL would let an in-session reload
+re-apply it over a change made from the Network panel.
+
+## Discoverability before unlock
+
+Discoverability is stored per profile in `profile_<id>_user_settings.json`, and
+`core.network` reads it before it opens its socket, so a session enters in the
+state it last left. Two places set it:
+
+- The **Discoverable** switch in the corner of the profile picker. Untouched, it
+  shows what the profile the current view would open saved last time. Touched,
+  it stages that choice for whichever profile is actually entered — the picker
+  never writes to a profile that is not opened. With the launch flags above, it
+  is the only way to start a session hidden.
+- **Network panel → Discoverable** (`N`), or `net discoverable on|off`, once a
+  session is running.
+
+A launch flag overrides the stored value for the profile it opens and is saved
+there, so the next launch without flags keeps that state.
+
+Hidden fails closed at every step. When the hidden setting cannot be written,
+Grid refuses to enter the profile rather than connecting more visibly than
+asked, and when the settings document cannot be read back at connect time,
+`core.network` identifies as hidden instead of falling back to the discoverable
+default. The opposite direction only warns, because the Network panel can
+restore discoverability from inside the session.
+
 ## Where profile data lives
 
 Production Electron uses:
@@ -62,10 +116,16 @@ platform equivalent) when the whole data directory needs protection.
 
 ## Switching, locking, and migration
 
-The Escape menu owns session actions: **Switch Profile**, **Make New Profile**,
-and **Lock Profile**. Leaving a profile unloads modules in reverse order so
-spaces and message history flush before the in-memory signing identity is
-dropped, then reloads the profile picker.
+The Escape menu owns session actions and nothing else: **Switch Profile**,
+**Make New Profile**, **Lock Profile**, and **Delete Profile**. Deletion requires
+typing the active display name exactly and then choosing **Yes, delete profile**.
+It removes the local identity vault, profile-scoped documents, and that
+profile's browser preferences; machine-wide Plaza state and shared
+content-addressed blobs are not directly deleted. All four actions strip the
+launch parameters described above. Settings, keybinds, widgets, and module
+settings live in the Cyberdeck (`C`). Leaving or deleting a profile unloads
+modules in reverse order so spaces and message history flush before the
+in-memory signing identity is dropped, then reloads the profile picker.
 
 An installation with the older plaintext localStorage identity gets a one-time
 **Secure existing legacy profile** path. Grid writes and verifies the encrypted

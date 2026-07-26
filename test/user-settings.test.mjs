@@ -23,9 +23,11 @@ function createManager(initialSettings) {
     else globalThis.window = previousWindow;
 
     let disk = clone(initialSettings);
-    manager.readFile = async (filename) => {
+    // The failure-aware physical read is the seam: everything above it has to
+    // be able to tell an absent file from storage that did not answer.
+    manager._readPhysicalFileResult = async (filename) => {
         assert.equal(filename, 'user_settings.json');
-        return clone(disk);
+        return { ok: true, content: clone(disk) };
     };
     manager.saveFile = async (filename, content) => {
         assert.equal(filename, 'user_settings.json');
@@ -36,6 +38,9 @@ function createManager(initialSettings) {
     return {
         manager,
         getDisk: () => clone(disk),
+        setRead: (read) => {
+            manager._readPhysicalFileResult = read;
+        },
         setSaveFile: (saveFile) => {
             manager.saveFile = saveFile;
         }
@@ -70,6 +75,62 @@ test('getUserSettings upgrades missing defaults without replacing saved or unkno
     assert.deepEqual(writes[0], settings);
 });
 
+test('a read that does not land is reported, not mistaken for an empty file', async () => {
+    const saved = { cameraFov: 92, friends: [{ publicKey: 'a' }], knownPeers: [{ publicKey: 'b' }] };
+    const fixture = createManager(saved);
+    const writes = [];
+    fixture.setRead(async () => ({ ok: false, content: null }));
+    fixture.setSaveFile(async (_filename, content) => {
+        writes.push(clone(content));
+        return { success: true };
+    });
+
+    const result = await fixture.manager.readUserSettings();
+
+    assert.equal(result.failed, true);
+    // Filling in "missing" defaults here would overwrite everything above.
+    assert.deepEqual(writes, []);
+    assert.deepEqual(fixture.getDisk(), saved);
+});
+
+test('a missing file is an empty file, and its defaults are written once', async () => {
+    const fixture = createManager({});
+    const writes = [];
+    fixture.setRead(async () => ({ ok: true, content: null }));
+    fixture.setSaveFile(async (_filename, content) => {
+        writes.push(clone(content));
+        return { success: true };
+    });
+
+    const result = await fixture.manager.readUserSettings();
+
+    assert.equal(result.failed, false);
+    assert.equal(result.settings.cameraFov, 75);
+    assert.equal(writes.length, 1);
+});
+
+test('setUserSetting refuses rather than persisting defaults over unread values', async () => {
+    const saved = { cameraFov: 92, knownPeers: [{ publicKey: 'b', name: 'Bo' }] };
+    const fixture = createManager(saved);
+    fixture.setRead(async () => ({ ok: false, content: null }));
+    const writes = [];
+    fixture.setSaveFile(async (_filename, content) => {
+        writes.push(clone(content));
+        return { success: true };
+    });
+
+    assert.equal(await fixture.manager.setUserSetting('walkMode', true), false);
+    assert.deepEqual(writes, []);
+    assert.deepEqual(fixture.getDisk(), saved);
+});
+
+test('setUserSetting reports a save the backend rejected', async () => {
+    const fixture = createManager(StorageManager.USER_SETTINGS_DEFAULTS);
+    fixture.setSaveFile(async () => ({ error: 'disk full' }));
+
+    assert.equal(await fixture.manager.setUserSetting('walkMode', true), false);
+});
+
 test('concurrent distinct user-setting writes preserve both keys', async () => {
     const fixture = createManager({
         ...StorageManager.USER_SETTINGS_DEFAULTS,
@@ -81,10 +142,10 @@ test('concurrent distinct user-setting writes preserve both keys', async () => {
     let readCount = 0;
     let disk = fixture.getDisk();
 
-    fixture.manager.readFile = async () => {
+    fixture.setRead(async () => {
         readCount += 1;
-        return clone(disk);
-    };
+        return { ok: true, content: clone(disk) };
+    });
     fixture.setSaveFile(async (_filename, content) => {
         const call = writes.length;
         writes.push(clone(content));
@@ -120,7 +181,7 @@ test('rapid writes to the same user setting commit in call order', async () => {
     const writes = [];
     let disk = fixture.getDisk();
 
-    fixture.manager.readFile = async () => clone(disk);
+    fixture.setRead(async () => ({ ok: true, content: clone(disk) }));
     fixture.setSaveFile(async (_filename, content) => {
         const call = writes.length;
         writes.push(clone(content));
