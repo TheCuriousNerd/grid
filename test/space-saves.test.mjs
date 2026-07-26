@@ -485,6 +485,45 @@ test('network layer catalogs expose only requester-accessible layers and require
     ]);
 });
 
+test('network layer catalogs refresh when connection health recovers', () => {
+    const harness = createHarness({ currentUserKey: VISITOR_KEY });
+    const ownerPeer = harness.networkApi.getPeerById('owner-peer');
+    harness.networkApi.getPeers = () => [ownerPeer];
+    harness.manager.networkLayerCatalogs.set(OWNER_KEY, {
+        ownerName: 'Alice',
+        peerId: ownerPeer.id,
+        layers: [{ id: PERSONAL_LAYER, name: 'Owned Layer', accessLevel: 1 }],
+        receivedAt: Date.now()
+    });
+    harness.manager._networkLayerCatalogRequestedAt.set(OWNER_KEY, Date.now());
+
+    harness.networkApi.getConnectionStatus = () => 'unstable';
+    harness.manager._onNetworkStatusChanged({ status: 'unstable' });
+
+    assert.equal(harness.manager.networkLayerCatalogs.size, 0);
+    assert.equal(harness.manager._networkLayerCatalogRequestedAt.size, 0,
+        'an unstable connection must release the request throttle');
+    assert.deepEqual(harness.events.at(-1), {
+        event: 'network-layers:changed',
+        payload: { disconnected: true }
+    });
+
+    harness.networkApi.getConnectionStatus = () => 'connected';
+    harness.manager._onNetworkStatusChanged({ status: 'connected' });
+
+    assert.deepEqual(harness.directMessages, [{
+        peerId: ownerPeer.id,
+        payload: {
+            type: 'space-layer-catalog-request',
+            ownerPublicKey: OWNER_KEY
+        }
+    }]);
+    assert.deepEqual(harness.events.at(-1), {
+        event: 'network-layers:changed',
+        payload: { connected: true, requested: 1 }
+    });
+});
+
 async function deliverSignedReplacement(harness, {
     verified = true,
     signer = OWNER_KEY,
