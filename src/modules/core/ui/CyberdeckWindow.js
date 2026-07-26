@@ -915,6 +915,9 @@ export class CyberdeckWindow {
         // _syncWidgetVisibility) so an open pane never loses its scroll or a
         // half-finished interaction to a full re-render.
         this.grid.modules.on('settings:sections-changed', this._refreshHandler);
+        // Modules tab: a module's manual button appears and disappears with the
+        // Help pages it registers.
+        this.grid.modules.on('help:pages-changed', this._refreshHandler);
         this.grid.modules.on('widget:visibility-changed', ({ id, visible } = {}) =>
             this._syncWidgetVisibility(id, visible));
 
@@ -2774,6 +2777,7 @@ export class CyberdeckWindow {
         this._renderModuleImportControls(pane);
 
         const rows = this._moduleRows();
+        const helpPagesByOwner = this._helpPagesByOwner();
         const violations = this.grid.modules.checkInstalledOrder?.() || [];
         const violationsById = new Map();
         for (const violation of violations) {
@@ -2857,6 +2861,7 @@ export class CyberdeckWindow {
         for (const row of coreRows) {
             coreSection.appendChild(this._buildModuleRow(row, {
                 section: 'core',
+                helpPages: helpPagesByOwner.get(row.id),
                 violations: violationsById.get(row.id)
             }));
         }
@@ -2877,6 +2882,7 @@ export class CyberdeckWindow {
                 orderable: row.installed,
                 orderableIds,
                 root: rootEl,
+                helpPages: helpPagesByOwner.get(row.id),
                 violations: violationsById.get(row.id)
             }));
         }
@@ -2893,6 +2899,7 @@ export class CyberdeckWindow {
         for (const row of disabledRows) {
             disabledSection.appendChild(this._buildModuleRow(row, {
                 section: 'disabled',
+                helpPages: helpPagesByOwner.get(row.id),
                 violations: violationsById.get(row.id)
             }));
         }
@@ -2908,6 +2915,49 @@ export class CyberdeckWindow {
         hint.className = 'cyb-hint';
         hint.textContent = `${rows.length} modules · order and disables apply at the next launch · drag a row into the space to inspect it as an object.`;
         pane.appendChild(hint);
+    }
+
+    // One page opens straight into Help; several are offered in a menu so a
+    // module with a multi-page manual does not pick for the reader. core.ui is
+    // resolved per click rather than captured: a page can be unregistered (or
+    // core.ui reloaded) between this pane's render and the click.
+    _openModuleManual(pages, btn) {
+        const open = (page) => {
+            const api = this.grid.modules.get('core.ui')?.api;
+            if (!api?.openHelpPage?.(page.id)) {
+                this._notify(`“${page.title}” is no longer registered`);
+            }
+        };
+        if (pages.length === 1) {
+            open(pages[0]);
+            return;
+        }
+        const rect = btn.getBoundingClientRect();
+        this.grid.modules.get('core.ui')?.api?.showContextMenu?.(
+            rect.left,
+            rect.bottom + 4,
+            pages.slice(0, 12).map((page) => ({
+                label: page.title,
+                icon: page.icon || '📖',
+                action: () => open(page)
+            }))
+        );
+    }
+
+    // Manual pages grouped by the module that registered them. Built-in pages
+    // (owner core.ui) are the whole manual and already have the H key, so the
+    // core.ui row does not sprout a button for all of them.
+    _helpPagesByOwner() {
+        const pages = this.grid.modules.get('core.ui')?.api?.listHelpPages?.() || [];
+        const byOwner = new Map();
+        for (const page of pages) {
+            if (!page.owner || page.owner === 'core.ui') continue;
+            // An unlisted page is a linked subpage, not an entry point.
+            if (page.listed === false) continue;
+            if (!byOwner.has(page.owner)) byOwner.set(page.owner, []);
+            byOwner.get(page.owner).push(page);
+        }
+        return byOwner;
     }
 
     _sectionEmpty(text) {
@@ -3209,6 +3259,17 @@ export class CyberdeckWindow {
             };
             return btn;
         };
+
+        // A module that documents itself in the manual is reachable from the
+        // row that manages it, not only from Help's own index and search.
+        const helpPages = options.helpPages || [];
+        if (helpPages.length) {
+            actions.appendChild(actionBtn('📖',
+                helpPages.length === 1
+                    ? `Open the manual page “${helpPages[0].title}”`
+                    : `Open one of this module's ${helpPages.length} manual pages`,
+                (btn) => this._openModuleManual(helpPages, btn)));
+        }
 
         const isEssential = ESSENTIAL_MODULES.includes(row.id);
         if (!row.isCore) {

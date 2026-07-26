@@ -2089,6 +2089,63 @@ test('Cyberdeck surfaces load-order violations as row badges and a pane warn bar
     'clean rows carry no order badge');
 });
 
+test('Cyberdeck module rows open the manual pages their module registered', (t) => {
+    const harness = createHarness(t);
+    const opened = [];
+    const menus = [];
+    const notifications = [];
+    harness.cyberdeck._notify = (message) => notifications.push(message);
+    const baseGet = harness.grid.modules.get;
+    harness.grid.modules.get = (id) => {
+        if (id !== 'core.ui') return baseGet(id);
+        return {
+            api: {
+                listHelpPages: () => [
+                    { id: 'ext.solo:manual', title: 'Solo', icon: '📘', owner: 'ext.solo', listed: true },
+                    { id: 'ext.multi:manual', title: 'Multi', icon: '📗', owner: 'ext.multi', listed: true },
+                    { id: 'ext.multi:tuning', title: 'Tuning', icon: '📗', owner: 'ext.multi', listed: true },
+                    { id: 'ext.multi:internal', title: 'Internal', owner: 'ext.multi', listed: false },
+                    { id: 'objects', title: 'World Objects', owner: 'core.ui', listed: true }
+                ],
+                openHelpPage: (pageId) => {
+                    opened.push(pageId);
+                    return pageId !== 'ext.multi:tuning';
+                },
+                showContextMenu: (x, y, items) => menus.push({ x, y, items })
+            }
+        };
+    };
+    harness.grid.modules.list = () => [
+        { id: 'core.ui', state: 'active', manifest: { type: 'core' } },
+        { id: 'ext.solo', state: 'active', manifest: { type: 'user' } },
+        { id: 'ext.multi', state: 'active', manifest: { type: 'user' } },
+        { id: 'ext.quiet', state: 'active', manifest: { type: 'user' } }
+    ];
+
+    const pane = renderModulesPane(harness);
+    const manualBtn = (id) => moduleRowByName(pane, id)
+        .querySelectorAll('.cyb-btn-icon')
+        .find((btn) => btn.textContent === '📖') || null;
+
+    assert.equal(manualBtn('ext.quiet'), null, 'a module with no pages gets no button');
+    assert.equal(manualBtn('core.ui'), null,
+        'the built-in manual is the whole Help window, not a module row button');
+    assert.match(manualBtn('ext.solo').title, /Solo/);
+
+    manualBtn('ext.solo').click();
+    assert.deepEqual(opened, ['ext.solo:manual'], 'a single page opens straight into Help');
+    assert.deepEqual(menus, [], 'and needs no menu');
+
+    manualBtn('ext.multi').click();
+    assert.deepEqual(menus.at(-1).items.map((item) => item.label), ['Multi', 'Tuning'],
+        'several pages are offered; an unlisted subpage is not an entry point');
+
+    menus.at(-1).items[1].action();
+    assert.deepEqual(opened, ['ext.solo:manual', 'ext.multi:tuning']);
+    assert.ok(notifications.some((text) => /“Tuning” is no longer registered/.test(text)),
+        'a page that vanished between the render and the click is reported');
+});
+
 test('Cyberdeck Walk Mode uses the live scene API and synchronizes every open copy', (t) => {
     const harness = createHarness(t);
     const info = {
