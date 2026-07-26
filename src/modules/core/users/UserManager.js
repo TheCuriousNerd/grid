@@ -3,6 +3,7 @@ export class UserManager {
     // so a long-lived install keeps the people it actually knows.
     static KNOWN_PEER_LIMIT = 250;
     static KNOWN_PEER_WRITE_DELAY = 500;
+    static KNOWN_PEER_WRITE_RETRIES = 4;
 
     constructor(grid) {
         this.grid = grid;
@@ -14,7 +15,11 @@ export class UserManager {
         // Nothing may be written back before the stored directory has been
         // read, or the first peer we meet would replace every earlier one.
         this._knownPeersLoaded = false;
+        this._knownPeersDirty = false;
+        this._knownPeersWriting = false;
         this._knownPeersWrite = null;
+        this._knownPeersRetries = 0;
+        this._destroyed = false;
     }
 
     async init() {
@@ -59,13 +64,15 @@ export class UserManager {
     }
 
     destroy() {
-        // Flush rather than drop: a rename learned in the last half second is
-        // exactly the name an offline peer will be listed under next session.
+        this._destroyed = true;
         if (this._knownPeersWrite) {
             clearTimeout(this._knownPeersWrite);
             this._knownPeersWrite = null;
-            this._writeKnownPeers();
         }
+        // Flush rather than drop: a rename learned in the last half second is
+        // exactly the name an offline peer will be listed under next session.
+        // Nothing reschedules past here — _destroyed blocks further writes.
+        if (this._knownPeersDirty) void this._writeKnownPeers();
     }
 
     _createDefaultProfile(userId, publicKey, cryptoModule) {
@@ -127,9 +134,17 @@ export class UserManager {
 
     async _loadKnownPeers() {
         const storage = this.grid.modules.get('core.storage');
-        if (!storage?.api?.getUserSettings) return;
+        if (!storage?.api?.readUserSettings) return;
         try {
-            const settings = await storage.api.getUserSettings();
+            // Storage answers a failed read with defaults rather than an
+            // error, so ask the question that tells the two apart. Treating a
+            // failure as an empty directory and then writing it back would
+            // erase every name we have ever learned.
+            const { settings, failed } = await storage.api.readUserSettings();
+            if (failed) {
+                console.warn('[Users] Known peers unavailable; staying read-only this session');
+                return;
+            }
             for (const record of settings?.knownPeers || []) {
                 if (!record?.publicKey) continue;
                 this.knownPeers.set(record.publicKey, {
@@ -197,30 +212,62 @@ export class UserManager {
     }
 
     _persistKnownPeers() {
+        this._knownPeersDirty = true;
+        // A fresh change deserves a fresh retry budget.
+        this._knownPeersRetries = 0;
         if (!this._knownPeersLoaded) return;
-        if (this._knownPeersWrite) return;
-        // A room full of peers announces itself all at once; coalesce that
-        // burst into one settings write.
-        this._knownPeersWrite = setTimeout(() => {
-            this._knownPeersWrite = null;
-            this._writeKnownPeers();
-        }, UserManager.KNOWN_PEER_WRITE_DELAY);
+        this._scheduleKnownPeersWrite();
     }
 
-    _writeKnownPeers() {
-        if (!this._knownPeersLoaded) return;
+    // A room full of peers announces itself all at once; coalesce that burst
+    // into one settings write.
+    _scheduleKnownPeersWrite(delay = UserManager.KNOWN_PEER_WRITE_DELAY) {
+        if (this._destroyed || this._knownPeersWrite) return;
+        this._knownPeersWrite = setTimeout(() => {
+            this._knownPeersWrite = null;
+            void this._writeKnownPeers();
+        }, delay);
+    }
+
+    async _writeKnownPeers() {
+        if (!this._knownPeersLoaded || !this._knownPeersDirty) return;
+        if (this._knownPeersWriting) return;
         const storage = this.grid.modules.get('core.storage');
         if (!storage?.api?.setUserSetting) return;
+
         this._pruneKnownPeers();
+        const snapshot = Array.from(this.knownPeers.values());
+        this._knownPeersWriting = true;
+        this._knownPeersDirty = false;
+        let stored = false;
         try {
-            const result = storage.api.setUserSetting(
-                'knownPeers', Array.from(this.knownPeers.values()));
-            result?.catch?.((e) => {
-                console.error('[Users] Failed to persist known peers:', e);
-            });
+            stored = await storage.api.setUserSetting('knownPeers', snapshot) !== false;
         } catch (e) {
             console.error('[Users] Failed to persist known peers:', e);
+        } finally {
+            this._knownPeersWriting = false;
         }
+
+        if (stored) {
+            this._knownPeersRetries = 0;
+            // Anything learned while that write was in flight still needs one.
+            if (this._knownPeersDirty) this._scheduleKnownPeersWrite();
+            return;
+        }
+
+        // Storage reports a refused write by resolving false, not by throwing.
+        // The directory in memory already matches what we tried to store, so
+        // no later presence tick looks like a change and nothing would re-arm
+        // this on its own. Hold it dirty and back off; once the attempts are
+        // spent, the next genuine rename starts the budget over.
+        this._knownPeersDirty = true;
+        if (this._knownPeersRetries >= UserManager.KNOWN_PEER_WRITE_RETRIES) {
+            console.warn('[Users] Giving up on this known-peer write for now');
+            return;
+        }
+        this._knownPeersRetries++;
+        this._scheduleKnownPeersWrite(
+            UserManager.KNOWN_PEER_WRITE_DELAY * 2 ** this._knownPeersRetries);
     }
 
     // Remote user management

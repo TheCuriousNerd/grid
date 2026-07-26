@@ -53,6 +53,7 @@ export default {
         this.api.finalizePartial = this.api.finalizePartial.bind(this);
         this.api.deletePartial = this.api.deletePartial.bind(this);
         this.api.getUserSettings = this.api.getUserSettings.bind(this);
+        this.api.readUserSettings = this.api.readUserSettings.bind(this);
         this.api.setUserSetting = this.api.setUserSetting.bind(this);
 
         // Initialize user settings file (creates with defaults if missing)
@@ -194,6 +195,13 @@ export default {
         // User settings with defaults
         async getUserSettings() {
             return await this.manager.getUserSettings();
+        },
+
+        // { settings, failed } — `failed` marks defaults standing in for a
+        // read that did not land. Use this instead of getUserSettings when
+        // the answer decides whether to write the file back.
+        async readUserSettings() {
+            return await this.manager.readUserSettings();
         },
 
         async setUserSetting(key, value) {
