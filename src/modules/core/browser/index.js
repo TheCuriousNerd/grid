@@ -446,7 +446,8 @@ export default {
                 the × on a tab or a middle-click to close one; closing the last tab
                 closes the panel. A panel holds up to ${MAX_PANEL_TABS} tabs, each
                 with its own page, history and sign-in. Background tabs keep
-                running but stop drawing.</p>
+                running but stop drawing. Drag a tab to reorder it, or right-click
+                one to mute, move or close tabs.</p>
                 <p><strong>Sound.</strong> A tab that is making noise shows a
                 speaker; click it to mute just that tab, and click again to bring it
                 back. Audio and video keep playing while a panel is hidden or on a
