@@ -31,7 +31,7 @@
         "test:navigation": "node --test test/navigation-mesh.test.mjs test/navigation-ai.test.mjs test/navigation-module.test.mjs",
         "test:input": "node --test test/input-controller.test.mjs",
         "test:camera": "node --test test/camera-fov.test.mjs test/third-person-camera.test.mjs",
-        "test:profiles": "node --test test/profile-manager.test.mjs test/profile-gate.test.mjs test/signed-chat.test.mjs test/party-manager.test.mjs",
+        "test:profiles": "node --test test/profile-manager.test.mjs test/profile-gate.test.mjs test/launch-options.test.mjs test/signed-chat.test.mjs test/party-manager.test.mjs",
         "test:users": "node --test test/known-peers.test.mjs test/user-settings.test.mjs test/friends-window.test.mjs",
         "test:prefabs": "node --test test/object-templates.test.mjs",
         "test:templates": "node --test test/object-templates.test.mjs",

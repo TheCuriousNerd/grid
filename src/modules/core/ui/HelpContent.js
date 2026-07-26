@@ -728,7 +728,8 @@ const BUILT_IN_HELP_PAGES = [
         title: 'Profiles, Passwords & Recovery',
         blurb: 'Understand local identities, password scope, locking, and encrypted backups.',
         keywords: ['profile', 'identity', 'password', 'guest', 'full profile', 'security', 'vault',
-            'backup', 'import', 'recovery', 'lock', 'switch', 'argon2', 'encryption'],
+            'backup', 'import', 'recovery', 'lock', 'switch', 'argon2', 'encryption', 'discoverable',
+            'launch', 'command line', 'flag', 'kiosk'],
         html: `
             <p>Grid profiles are identities stored on this machine, not hosted accounts. A
             <strong>full profile</strong> must be unlocked before Grid starts its world and network. A
@@ -742,6 +743,16 @@ const BUILT_IN_HELP_PAGES = [
                     change a password, or export an encrypted identity backup.</li>
                 <li>Import a backup from the profile picker before Grid starts.</li>
             </ul>
+            <h3>Discoverability starts at the picker</h3>
+            <p>The <strong>Discoverable</strong> switch in the corner of the picker decides whether the profile
+            you are about to open is announced to the local network the moment it connects. It shows what that
+            profile saved last time, so a session you hid stays hidden the next time you launch, and the Network
+            panel (<kbd>N</kbd>) changes the same setting once you are inside.</p>
+            <h3>Launching straight into a guest</h3>
+            <p>The desktop app accepts <code>--guest</code> to open the guest profile without showing the
+            picker, and <code>--discoverable=off</code> (or <code>--hidden</code>) / <code>--discoverable</code>
+            to decide how that session starts. Switching or locking the profile always returns to the picker,
+            even in a window launched this way.</p>
             <h3>What the password protects</h3>
             <p>The password derives a key that encrypts and authenticates the profile's private signing key.
             It does <strong>not</strong> encrypt worlds, messages, inventory records, preferences, cached
@@ -822,6 +833,10 @@ const BUILT_IN_HELP_PAGES = [
             <p><strong>Discoverable</strong> controls whether the server advertises you and includes ordinary
             peers in the roster. Turning it off does not disconnect the backend. The Network status widget offers
             the same retry and diagnostics shortcuts at a glance.</p>
+            <p>The setting is remembered per profile, so the state you leave is the state you come back to.
+            Starting hidden has to be decided before the session connects: the profile picker's corner switch
+            does that, as does launching with <code>--discoverable=off</code>. See <strong>Profiles, Passwords
+            &amp; Recovery</strong>.</p>
             <h3>Finding people on the same network</h3>
             <p>Each machine runs its own Grid server. They announce themselves to the local network by UDP
             broadcast on port <strong>31200</strong>, then link to each other over TCP on the Grid server port
@@ -879,8 +894,9 @@ const BUILT_IN_HELP_PAGES = [
             leaving out anyone who is already a friend, already asked, blocked, or you. The key field takes a
             pasted public key for somebody who is not currently visible — that request is held and sent the
             moment they next appear, so it survives a restart.</p>
-            <p class="help-note">Nobody appearing under Nearby? See
-            <strong>Network, Peers &amp; Diagnostics</strong> for local-network discovery and firewalls.</p>
+            <p class="help-note">Nobody appearing under Nearby? Check that you are <strong>Discoverable</strong>
+            (<kbd>N</kbd>), then see <strong>Network, Peers &amp; Diagnostics</strong> for local-network
+            discovery and firewalls.</p>
             <h3>Parties (<kbd>P</kbd>)</h3>
             <p>Form a party to stick together as a group — the party list keeps your group visible on screen
             and party chat is available as a chat tab. A friend's <strong>DM</strong> action opens their
@@ -1098,7 +1114,7 @@ const HELP_PAGE_METADATA = {
     },
     'profiles-security': {
         section: 'Connect & Protect', order: 200,
-        related: ['cyberdeck', 'about', 'social']
+        related: ['cyberdeck', 'network', 'about', 'social']
     },
     'sharing-privacy': {
         section: 'Connect & Protect', order: 210,
@@ -1106,7 +1122,7 @@ const HELP_PAGE_METADATA = {
     },
     network: {
         section: 'Connect & Protect', order: 220,
-        related: ['social', 'voice', 'widgets']
+        related: ['social', 'voice', 'widgets', 'profiles-security']
     },
     social: {
         section: 'Connect & Protect', order: 230,

@@ -149,3 +149,62 @@ test('a frame arriving right behind identify is not treated as pre-identify', as
     assert.ok(received.some((msg) => msg.type === 'welcome'), 'identify was accepted');
     assert.ok(received.some((msg) => msg.type === 'latency-pong'), 'the trailing frame was handled');
 });
+
+// The picker refuses to enter a profile whose "hidden" choice could not be
+// saved, so the socket must not undo that by announcing the session when the
+// same settings document cannot be read back.
+test('settings that will not load identify as hidden rather than discoverable', async (t) => {
+    const cases = [
+        { label: 'storage did not answer', api: { readUserSettings: async () => ({ settings: { discoverable: true }, failed: true }) } },
+        { label: 'the read threw', api: { readUserSettings: async () => { throw new Error('offline'); } } },
+        { label: 'the profile stored hidden', api: { readUserSettings: async () => ({ settings: { discoverable: false }, failed: false }) } },
+        { label: 'the profile stored discoverable', api: { readUserSettings: async () => ({ settings: { discoverable: true }, failed: false }) } }
+    ];
+    const expected = [false, false, false, true];
+    const warnings = [];
+    const originalWarn = console.warn;
+    const originalError = console.error;
+    console.warn = (...args) => warnings.push(args.join(' '));
+    console.error = () => {};
+    t.after(() => { console.warn = originalWarn; console.error = originalError; });
+
+    for (const [index, { label, api }] of cases.entries()) {
+        const net = new NetworkManager({
+            modules: { get: (id) => (id === 'core.storage' ? { api } : null), on: () => {} }
+        });
+        assert.equal(await net._loadDiscoverableSetting(), expected[index], label);
+    }
+
+    assert.ok(warnings.some((line) => line.includes('staying hidden')));
+
+    // Hidden-because-unreadable has to be distinguishable from hidden-because-
+    // asked, or it reads as the LAN discovery failing.
+    const unreadable = new NetworkManager({
+        modules: {
+            get: (id) => (id === 'core.storage'
+                ? { api: { readUserSettings: async () => ({ settings: {}, failed: true }) } }
+                : null),
+            on: () => {}
+        }
+    });
+    await unreadable._loadDiscoverableSetting();
+    assert.equal(unreadable.discoverabilityUnavailable, true);
+    assert.equal(unreadable.getConnectionInfo().discoverabilityUnavailable, true);
+
+    const asked = new NetworkManager({
+        modules: {
+            get: (id) => (id === 'core.storage'
+                ? { api: { readUserSettings: async () => ({ settings: { discoverable: false }, failed: false }) } }
+                : null),
+            on: () => {}
+        }
+    });
+    await asked._loadDiscoverableSetting();
+    assert.equal(asked.discoverabilityUnavailable, false);
+    assert.equal(asked.getConnectionInfo().discoverabilityUnavailable, false);
+
+    // A build without the failure-aware read leaves the default alone rather
+    // than guessing in either direction.
+    const legacy = new NetworkManager({ modules: { get: () => ({ api: {} }), on: () => {} } });
+    assert.equal(await legacy._loadDiscoverableSetting(), null);
+});
