@@ -29,9 +29,10 @@ import {
     DEFAULT_CONFIRM_SINGLE_OBJECT_DELETE
 } from './DeletionPreferences.js';
 
-// Two bindings may never be cleared away, because each one is the only door to
-// a surface nothing else offers. The Cyberdeck holds this editor, so clearing
-// its last key strands the editor itself; the Escape menu is the only caller of
+// Two bindings may never be cleared away, because each one is the door to a
+// surface nothing else opens directly. The Cyberdeck holds this editor, so
+// clearing its last key leaves only the Escape menu's Settings shortcut between
+// you and the editor; the Escape menu is the only caller of
 // profileManager.exitSession, so clearing its last key takes switch, create,
 // and lock with it. (A cleared action still keeps a rebindable row here, so
 // neither is unrecoverable — but silently losing a surface is not something to

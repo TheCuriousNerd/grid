@@ -3014,6 +3014,49 @@ test('Closing a deck tears down its panes so a pending capture cannot outlive it
     assert.equal(disposedData, 1, 'the data view stops polling');
 });
 
+test('Reopening the deck restores it when it sits minimized in the dock', (t) => {
+    const previousMouseEvent = globalThis.MouseEvent;
+    if (previousMouseEvent === undefined) {
+        globalThis.MouseEvent = class { constructor(type) { this.type = type; } };
+    }
+    t.after(() => {
+        if (previousMouseEvent === undefined) delete globalThis.MouseEvent;
+        else globalThis.MouseEvent = previousMouseEvent;
+    });
+
+    // A minimized window is still live and still found by the reuse lookup,
+    // so raising its z-index alone leaves a hidden element and hands the
+    // caller a window that never appeared.
+    const dispatched = [];
+    const existing = {
+        kind: 'cyberdeck',
+        entityId: null,
+        params: { user: 'me-key' },
+        minimized: true,
+        restore() { this.minimized = false; },
+        el: {
+            dispatchEvent: (event) => dispatched.push(event.type),
+            querySelector: () => null
+        }
+    };
+    const cyberdeck = Object.assign(Object.create(CyberdeckWindow.prototype), {
+        grid: {
+            modules: {
+                get: (id) => (id === 'core.users'
+                    ? { api: { getCurrentUser: () => ({ publicKey: 'me-key' }) } }
+                    : null)
+            }
+        },
+        windowManager: { windows: new Set([existing]) }
+    });
+
+    const opened = cyberdeck.open(null, 'settings');
+
+    assert.equal(opened, existing, 'the desktop deck is reused, not duplicated');
+    assert.equal(existing.minimized, false, 'and comes back out of the dock');
+    assert.deepEqual(dispatched, ['mousedown'], 'still raised to the front');
+});
+
 test('Cyberdeck syncs widget checkboxes in place instead of re-rendering', (t) => {
     // Both start visible, and only 'a' is synced off: a sync that ignored the
     // id would drag 'b' off with it.
