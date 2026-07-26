@@ -761,6 +761,113 @@ test('Space Map separates loaded composition from layer loading controls', async
     assert.deepEqual(viewTitles, ['Cards', 'Compact list', 'Grid']);
 });
 
+test('Space Map Map tab separates local layers from accessible network layers', async (t) => {
+    const { document } = installFakeDOM(t);
+    const visits = [];
+    const refreshes = [];
+    const localLayers = [{
+        id: 0,
+        name: 'Home',
+        spaceId: 'home',
+        active: false,
+        running: true,
+        retained: true,
+        overlay: false,
+        priority: 1
+    }];
+    const networkLayers = [
+        {
+            ownerPublicKey: 'alice-key',
+            ownerName: 'Alice',
+            peerId: 'alice-peer',
+            id: 2,
+            name: 'Workshop',
+            accessLevel: 2
+        },
+        {
+            ownerPublicKey: 'bob-key',
+            ownerName: 'Bob',
+            peerId: 'bob-peer',
+            id: 4,
+            name: 'Gallery',
+            accessLevel: 1
+        }
+    ];
+    const spaces = {
+        manager: { loadPersonalLayer: async () => true, loadPlaza: async () => true },
+        api: {
+            getActiveLayer: () => -2,
+            getContext: () => ({ type: 'visiting', owner: 'bob-key', targetLayer: 4 }),
+            getSpaceComponents: () => [],
+            listLayers: () => localLayers,
+            listNetworkLayers: () => networkLayers,
+            refreshNetworkLayers(options = {}) {
+                refreshes.push(options);
+                return 2;
+            },
+            async enterUserLayer(ownerPublicKey, layerId) {
+                visits.push({ ownerPublicKey, layerId });
+                return true;
+            }
+        }
+    };
+    const modules = new Map([
+        ['core.spaces', spaces],
+        ['core.network', { api: {
+            getConnectionStatus: () => 'connected',
+            getPeers: () => [
+                { id: 'alice-peer', publicKey: 'alice-key', name: 'Alice' },
+                { id: 'bob-peer', publicKey: 'bob-key', name: 'Bob' }
+            ]
+        } }],
+        ['core.ui', { api: {
+            getWidget: () => null,
+            showNotification() {}
+        } }]
+    ]);
+    const grid = { modules: { get: (id) => modules.get(id) || null } };
+    const spaceMap = new SpaceMap(grid, { registerKind() {} });
+    spaceMap._refreshAll = () => {};
+
+    const localRoot = document.createElement('div');
+    spaceMap._renderMapTab(localRoot, spaces);
+    assert.deepEqual(
+        findAllByClass(localRoot, 'sm-map-tab').map((tab) => tab.textContent),
+        ['Local', 'Network']
+    );
+    assert.deepEqual(
+        findAllByClass(localRoot, 'sm-layer-item').map((row) => row.dataset.layerId),
+        ['0'],
+        'Local keeps the existing personal-layer composition'
+    );
+
+    const networkRoot = document.createElement('div');
+    networkRoot.dataset.mapSource = 'network';
+    spaceMap._renderMapTab(networkRoot, spaces);
+    await new Promise((resolve) => setImmediate(resolve));
+    const networkRows = findAllByClass(networkRoot, 'sm-network-layer-item');
+    assert.deepEqual(
+        networkRows.map((row) => [
+            row.dataset.networkLayerOwner,
+            Number(row.dataset.networkLayerId)
+        ]),
+        [['alice-key', 2], ['bob-key', 4]]
+    );
+    assert.equal(
+        findAllByClass(networkRows[0], 'sm-layer-sub')[0].textContent,
+        'Alice · Editor'
+    );
+    assert.ok(findAllByTag(networkRows[1], 'span').some(
+        (element) => element.textContent === 'Viewing'
+    ));
+
+    const buttons = findAllByTag(networkRoot, 'button');
+    await buttons.find((button) => button.textContent === 'Visit').onclick();
+    assert.deepEqual(visits, [{ ownerPublicKey: 'alice-key', layerId: 2 }]);
+    buttons.find((button) => button.textContent === 'Refresh').onclick();
+    assert.deepEqual(refreshes, [{}, { force: true }]);
+});
+
 test('each Space Map save row can overwrite that save with the current world', async (t) => {
     const { document } = installFakeDOM(t);
     const overwrites = [];

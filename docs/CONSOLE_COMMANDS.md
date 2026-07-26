@@ -96,7 +96,7 @@ respectively.
 
 - `net status`, `net peers`, and `net recent`
 - `net ping <user>` and `net quality [user]`
-- `net diagnostics` and `net retry`
+- `net diagnostics`, `net traffic`, `net clock`, and `net retry`
 - `net discoverable on|off`
 - `net disconnect <user> --yes`
 
