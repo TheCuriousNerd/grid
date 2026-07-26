@@ -548,6 +548,7 @@ export default {
         );
         this.componentListWindow.init();
         this.visualGraphEditor = new VisualGraphEditorWindow(grid);
+        this.visualGraphEditor.restoreSessions(previous.visualGraphSessions);
         this.visualGraphEditor.init();
 
         grid.modules.on('entity:spawned', ({ entity, componentRuntimeDeferred }) => {
@@ -785,7 +786,10 @@ export default {
             : null;
         this.componentListWindow?.destroy?.();
         this.componentListWindow = null;
-        this.visualGraphEditor?.destroy?.();
+        const visualGraphSessions = reloading
+            ? this.visualGraphEditor?.exportSessions?.() || []
+            : null;
+        this.visualGraphEditor?.destroy?.({ reloading: reloading === true });
         this.visualGraphEditor = null;
         this.profilerWindow?.destroy?.();
         this.profilerWindow = null;
@@ -819,7 +823,8 @@ export default {
                 scheduledTasks,
                 authorityProviders,
                 replicationState,
-                componentListState
+                componentListState,
+                visualGraphSessions
             };
         }
         this.registry = null;

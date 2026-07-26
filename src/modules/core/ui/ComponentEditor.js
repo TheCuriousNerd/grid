@@ -3161,9 +3161,14 @@ export class ComponentEditor {
                 remove.disabled = keys.length <= 1;
                 remove.setAttribute('aria-label', `Remove curve key ${selected + 1}`);
                 remove.addEventListener('click', () => {
-                    rememberSelection(Math.max(0, selected - 1));
-                    onChange(sanitizeCurve(
-                        keys.filter((_, index) => index !== selected)));
+                    // Filter by the captured index first: rememberSelection
+                    // mutates `selected`, and filtering afterwards would
+                    // delete the newly selected neighbor instead.
+                    const removeIndex = selected;
+                    const nextKeys = sanitizeCurve(
+                        keys.filter((_, index) => index !== removeIndex));
+                    rememberSelection(Math.max(0, removeIndex - 1));
+                    onChange(nextKeys);
                 });
                 keyRow.append(timeInput, valueInput, remove);
             }
@@ -3354,7 +3359,7 @@ export class ComponentEditor {
         // The canvas backing store can only match the rendered card width
         // once the control is attached; until then the default width keeps
         // coordinate mapping valid through getBoundingClientRect scaling.
-        requestAnimationFrame?.(() => {
+        globalThis.requestAnimationFrame?.(() => {
             const width = Math.round(canvas.clientWidth || 0);
             if (canvas.isConnected && width > 40 && canvas.width !== width) canvas.width = width;
             draw();

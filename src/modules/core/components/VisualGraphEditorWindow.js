@@ -100,7 +100,15 @@ export function ensureVisualGraphLayout(graph) {
     return graph;
 }
 
-class VisualGraphSession {
+export function visualGraphSessionKey(params) {
+    return [
+        params?.targetKind === 'space' ? 'space' : 'object',
+        String(params?.targetId ?? ''),
+        String(params?.componentId ?? '')
+    ].join(':');
+}
+
+export class VisualGraphSession {
     constructor(owner, params) {
         this.owner = owner;
         this.grid = owner.grid;
@@ -157,8 +165,56 @@ class VisualGraphSession {
             }
         });
         this.load();
+        this._consumeCarriedState();
         this.render();
         return this.root;
+    }
+
+    _carryKey() {
+        return visualGraphSessionKey({
+            targetKind: this.target.kind,
+            targetId: this.target.id,
+            componentId: this.componentId
+        });
+    }
+
+    /**
+     * Adopt reload-carried view state stashed by the previous module
+     * instance. The fresh component load stays authoritative unless the
+     * carried session had unsaved edits.
+     */
+    _consumeCarriedState() {
+        const carried = this.owner?._carriedState?.get(this._carryKey());
+        if (!carried) return false;
+        this.owner._carriedState.delete(this._carryKey());
+        this.pan = {
+            x: Math.min(0, Math.round(Number(carried.pan?.x) || 0)),
+            y: Math.min(0, Math.round(Number(carried.pan?.y) || 0))
+        };
+        this.selectedId = typeof carried.selectedId === 'string' && carried.selectedId
+            ? carried.selectedId
+            : null;
+        if (carried.dirty === true && carried.working
+            && typeof carried.working === 'object' && !Array.isArray(carried.working)) {
+            this.working = ensureVisualGraphLayout(cloneJSON(carried.working, this.working));
+            this.dirty = true;
+        }
+        return true;
+    }
+
+    exportCarriedState(placed) {
+        return {
+            params: {
+                targetKind: this.target.kind,
+                targetId: this.target.id,
+                componentId: this.componentId
+            },
+            working: cloneJSON(this.working, null),
+            dirty: this.dirty === true,
+            pan: { x: this.pan.x, y: this.pan.y },
+            selectedId: this.selectedId,
+            placed: placed === true
+        };
     }
 
     load() {
@@ -1308,6 +1364,10 @@ export class VisualGraphEditorWindow {
         this.disposeKind = null;
         this.destroyed = false;
         this._onComponentChanged = null;
+        // Reload-carried view state keyed by session, consumed exactly once
+        // by the next session built for the same component (whether that
+        // build comes from placed-window adoption or the reopen pass).
+        this._carriedState = new Map();
     }
 
     init() {
@@ -1337,7 +1397,61 @@ export class VisualGraphEditorWindow {
             };
             this.grid.modules.on?.('component:changed', this._onComponentChanged);
         }
+        // Placed windows were re-adopted by registerWindowKind above and
+        // consumed their carried state inside the builder; whatever remains
+        // belonged to desktop windows the kind disposer discarded on unload.
+        this._reopenCarriedSessions();
         return true;
+    }
+
+    _windowFor(params) {
+        const key = visualGraphSessionKey(params);
+        return [...(this.windowManager?.windows || [])].find((win) =>
+            win.kind === VISUAL_GRAPH_WINDOW_KIND
+            && visualGraphSessionKey(win.params || {}) === key) || null;
+    }
+
+    _reopenCarriedSessions() {
+        for (const [key, carried] of [...this._carriedState]) {
+            if (carried.placed === true) {
+                // Its anchor was not re-adopted (entity gone or still
+                // loading); a placed view cannot be conjured from here.
+                this._carriedState.delete(key);
+                continue;
+            }
+            if (this._windowFor(carried.params)) {
+                this._carriedState.delete(key);
+                continue;
+            }
+            this.open(
+                {
+                    kind: carried.params.targetKind,
+                    id: carried.params.targetId
+                },
+                carried.params.componentId
+            );
+        }
+        this._carriedState.clear();
+    }
+
+    /** Serializable view state of every open editor, for reload carry-over. */
+    exportSessions() {
+        return [...this.sessions]
+            .filter((session) => !session.destroyed && session.root?.isConnected)
+            .map((session) => session.exportCarriedState(
+                !!this._windowFor({
+                    targetKind: session.target.kind,
+                    targetId: session.target.id,
+                    componentId: session.componentId
+                })?.entityId));
+    }
+
+    /** Stash carried state; call before init() so adoption can consume it. */
+    restoreSessions(snapshots) {
+        for (const snapshot of Array.isArray(snapshots) ? snapshots : []) {
+            if (!snapshot?.params) continue;
+            this._carriedState.set(visualGraphSessionKey(snapshot.params), snapshot);
+        }
     }
 
     open(target, componentId) {
@@ -1381,22 +1495,31 @@ export class VisualGraphEditorWindow {
         };
     }
 
-    destroy() {
+    /**
+     * No window is ever close()d from lifecycle teardown: closing an owned
+     * placed window retracts its core:window entity and persists/broadcasts
+     * the removal, which a module reload or unload must not do. The kind
+     * disposer takes the platform path instead — it discards this kind's
+     * desktop windows (running their onDispose) and detaches placed views
+     * while PRESERVING their anchors for re-adoption. Reload continuity is
+     * state-based: exportSessions() before this, restoreSessions() after.
+     */
+    destroy({ reloading = false } = {}) {
         if (this.destroyed) return;
         this.destroyed = true;
-        for (const win of [...(this.windowManager?.windows || [])]) {
-            if (win.kind === VISUAL_GRAPH_WINDOW_KIND) win.close?.();
-        }
+        this.disposeKind?.();
+        this.disposeKind = null;
         for (const session of [...this.sessions]) session.destroy();
         this.sessions.clear();
+        this._carriedState.clear();
         if (this._onComponentChanged) {
             this.grid.modules.off?.('component:changed', this._onComponentChanged);
             this._onComponentChanged = null;
         }
-        this.disposeKind?.();
-        this.disposeKind = null;
         this.windowManager = null;
-        globalThis.document?.getElementById?.(STYLE_ID)?.remove?.();
+        if (!reloading) {
+            globalThis.document?.getElementById?.(STYLE_ID)?.remove?.();
+        }
     }
 
     _injectStyles() {
