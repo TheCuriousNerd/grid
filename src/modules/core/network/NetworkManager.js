@@ -8,6 +8,21 @@ export const NETWORK_CLOCK_LIMITS = Object.freeze({
     maxSampleAgeMs: 20_000
 });
 
+// Diagnostics retention. The latency history feeds the diagnostics sparkline
+// (one point per probe, so ~15 minutes at the 5s probe cadence), and the
+// traffic table is capped so a peer cannot grow it with invented message
+// types — everything past the cap folds into a single 'other' row.
+export const DIAGNOSTICS_LIMITS = Object.freeze({
+    latencyHistory: 180,
+    log: 200,
+    trafficTypes: 48,
+    trafficTypeLength: 48,
+    // Above this many code units a payload is assumed ASCII (world snapshots
+    // and base64 blobs are), so its length is the byte count. Scanning
+    // multi-megabyte strings per message just to count bytes is not worth it.
+    exactSizeScan: 65_536
+});
+
 function monotonicNow() {
     const value = globalThis.performance?.now?.();
     return Number.isFinite(value) ? value : Date.now();
@@ -56,6 +71,77 @@ export function computeNetworkClockSample({
     if (!Number.isFinite(offsetMs) || Math.abs(offsetMs) > maxAbsOffsetMs) return null;
 
     return { offsetMs, rttMs, roundTripMs, serverProcessingMs };
+}
+
+/**
+ * UTF-8 size of an outgoing/incoming frame, used only for the traffic
+ * counters. Long payloads short-circuit to their code-unit length (see
+ * DIAGNOSTICS_LIMITS.exactSizeScan).
+ */
+export function measurePayloadBytes(text) {
+    if (typeof text !== 'string') {
+        return Number.isFinite(text?.byteLength) ? text.byteLength : 0;
+    }
+    if (text.length > DIAGNOSTICS_LIMITS.exactSizeScan) return text.length;
+
+    let bytes = 0;
+    for (let i = 0; i < text.length; i++) {
+        const code = text.charCodeAt(i);
+        if (code < 0x80) bytes += 1;
+        else if (code < 0x800) bytes += 2;
+        else if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length) {
+            // Surrogate pair: one 4-byte code point, two code units.
+            bytes += 4;
+            i += 1;
+        } else bytes += 3;
+    }
+    return bytes;
+}
+
+/** Order-independent summary of a latency sample set (milliseconds). */
+export function summarizeLatencySamples(samples = []) {
+    const values = [];
+    for (const sample of samples) {
+        const value = Number.isFinite(sample) ? sample : sample?.ms;
+        if (Number.isFinite(value)) values.push(value);
+    }
+    if (!values.length) {
+        return { count: 0, min: null, max: null, avg: null, median: null, p95: null };
+    }
+
+    values.sort((a, b) => a - b);
+    const quantile = (q) => values[
+        Math.min(values.length - 1, Math.max(0, Math.ceil(q * values.length) - 1))
+    ];
+    const total = values.reduce((sum, value) => sum + value, 0);
+
+    return {
+        count: values.length,
+        min: values[0],
+        max: values[values.length - 1],
+        avg: Math.round(total / values.length),
+        median: quantile(0.5),
+        p95: quantile(0.95)
+    };
+}
+
+/** Human label for a WebSocket readyState (null when there is no socket). */
+export function describeReadyState(state) {
+    switch (state) {
+        case 0: return 'Connecting';
+        case 1: return 'Open';
+        case 2: return 'Closing';
+        case 3: return 'Closed';
+        default: return 'No socket';
+    }
+}
+
+function createTrafficCounters(now = Date.now()) {
+    return {
+        since: now,
+        sent: { messages: 0, bytes: 0, types: new Map() },
+        received: { messages: 0, bytes: 0, types: new Map() }
+    };
 }
 
 export class NetworkManager {
@@ -121,6 +207,10 @@ export class NetworkManager {
         this.diagnosticsLog = [];
         this.peerQuality = new Map(); // peerId -> { quality, metrics }
         this.connectionEndpoint = null;
+        this.connectedAt = null; // Start of the CURRENT socket session, if open
+        this.sessionCount = 0; // Sockets opened since this manager was created
+        this.latencyHistory = []; // { at, ms } — ms is null for a lost probe
+        this.traffic = createTrafficCounters();
 
     }
 
@@ -157,23 +247,30 @@ export class NetworkManager {
 
         this.ws.onopen = () => {
             console.log('Connected to Grid Network');
+            this.connectedAt = Date.now();
+            this.sessionCount += 1;
             this._identify();
             this._setStatus('connected');
             this._resetReconnectState();
             this._startLatencySampling();
-            this._logDiagnostic('connected', { message: 'Connection established' });
+            this._logDiagnostic('connected', {
+                message: `Connection established to ${this.connectionEndpoint?.url || 'server'}`
+            });
         };
 
         this.ws.onmessage = (event) => {
             if (!this._acceptingMessages) return;
             const receivedAt = Date.now();
+            const size = measurePayloadBytes(event.data);
             let msg;
             try {
                 msg = JSON.parse(event.data);
             } catch (err) {
+                this._recordTraffic('received', 'unparsed', size);
                 console.error('Network error:', err);
                 return;
             }
+            this._recordTraffic('received', msg?.type, size);
 
             this._messageQueue = this._messageQueue
                 .then(() => this._handleMessage(msg, receivedAt))
@@ -182,6 +279,7 @@ export class NetworkManager {
 
         this.ws.onclose = (event) => {
             console.log('Disconnected from Grid Network');
+            this.connectedAt = null;
             this.peers = [];
             this._updateRemoteUsers();
             this._renderPeerList();
@@ -281,9 +379,36 @@ export class NetworkManager {
     }
 
     send(msg) {
-        if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-            this.ws.send(JSON.stringify(msg));
+        if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return false;
+        const payload = JSON.stringify(msg);
+        this.ws.send(payload);
+        this._recordTraffic('sent', msg?.type, measurePayloadBytes(payload));
+        return true;
+    }
+
+    // Per-direction, per-type frame counters behind the diagnostics Traffic
+    // tab. Type keys come off the wire, so they are length-capped and the
+    // table folds into 'other' once it is full.
+    _recordTraffic(direction, type, bytes) {
+        const bucket = this.traffic?.[direction];
+        if (!bucket) return;
+
+        const size = Number.isFinite(bytes) && bytes > 0 ? bytes : 0;
+        bucket.messages += 1;
+        bucket.bytes += size;
+
+        let key = typeof type === 'string' && type ? type : 'untyped';
+        if (key.length > DIAGNOSTICS_LIMITS.trafficTypeLength) {
+            key = `${key.slice(0, DIAGNOSTICS_LIMITS.trafficTypeLength)}…`;
         }
+        if (!bucket.types.has(key) && bucket.types.size >= DIAGNOSTICS_LIMITS.trafficTypes) {
+            key = 'other';
+        }
+
+        const entry = bucket.types.get(key) || { messages: 0, bytes: 0 };
+        entry.messages += 1;
+        entry.bytes += size;
+        bucket.types.set(key, entry);
     }
 
     // Send a signed message (for important communications)
@@ -502,6 +627,9 @@ export class NetworkManager {
                 this._updateRemoteUsers();
                 this._renderPeerList();
                 if (ui?.showNotification) ui.showNotification('Joined Network');
+                this._logDiagnostic('welcome', {
+                    message: `Joined as ${this.clientId} with ${this.peers.length} peer(s) visible`
+                });
                 this._emit('connected', { clientId: this.clientId, peers: this.peers });
                 break;
 
@@ -517,6 +645,10 @@ export class NetworkManager {
                     this._updateRemoteUsers();
                     this._renderPeerList();
                     if (ui?.showNotification) ui.showNotification(`${msg.payload.name} joined`);
+                    this._logDiagnostic('peer-joined', {
+                        message: `${msg.payload.name || 'Unknown user'} joined`,
+                        peerId: msg.payload.id
+                    });
                     this._emit('peer-joined', msg.payload);
                 }
                 break;
@@ -536,6 +668,10 @@ export class NetworkManager {
                 this._updateRemoteUsers();
                 this._renderPeerList();
                 if (peer && ui?.showNotification) ui.showNotification(`${peer.name} left`);
+                this._logDiagnostic('peer-left', {
+                    message: `${peer?.name || 'Unknown user'} left`,
+                    peerId: msg.payload.id
+                });
                 this._emit('peer-left', peer || msg.payload);
                 break;
 
@@ -809,7 +945,7 @@ export class NetworkManager {
     _renderPeerList() { this.panelUI?.renderPeerList(); }
     _updateStatusWidget() { this.panelUI?.updateStatusWidget(); }
     _renderDiagnostics() { this.panelUI?.renderDiagnostics(); }
-    _toggleDiagnostics(show) { this.panelUI?.toggleDiagnostics(show); }
+    _toggleDiagnostics(show, tab = null) { this.panelUI?.toggleDiagnostics(show, tab); }
     toggle() { this.panelUI?.toggle(); }
 
     _pingPeer(peer) {
@@ -837,8 +973,8 @@ export class NetworkManager {
         await this._saveDiscoverableSetting(value);
     }
 
-    openDiagnostics() {
-        this._toggleDiagnostics(true);
+    openDiagnostics(tab = null) {
+        this._toggleDiagnostics(true, tab);
     }
 
     closeDiagnostics() {
@@ -963,6 +1099,7 @@ export class NetworkManager {
         this.metrics.latencyMs = latency;
         this.latencySamples.push(latency);
         if (this.latencySamples.length > 20) this.latencySamples.shift();
+        this._recordLatencySample(latency, receivedAt);
 
         const nextClockId = normalizeClockId(msg.clockId);
         if (this.clockId && this.clockId !== nextClockId) {
@@ -1052,9 +1189,107 @@ export class NetworkManager {
             this.metrics.packetLoss = this.totalPings
                 ? Math.min(100, Math.max(0, Math.round((this.lostPings / this.totalPings) * 100)))
                 : 0;
-            this._logDiagnostic('ping-timeout', { message: 'Latency probe timed out' });
+            this._recordLatencySample(null);
+            this._logDiagnostic('ping-timeout', {
+                message: `Latency probe timed out after ${this.pingTimeoutMs} ms`
+            });
             this._updateHealthFromMetrics();
         }
+    }
+
+    // One point per probe for the diagnostics sparkline. A null reading is a
+    // lost probe and is drawn as a gap rather than interpolated over.
+    _recordLatencySample(ms, at = Date.now()) {
+        this.latencyHistory.push({ at, ms: Number.isFinite(ms) ? ms : null });
+        const overflow = this.latencyHistory.length - DIAGNOSTICS_LIMITS.latencyHistory;
+        if (overflow > 0) this.latencyHistory.splice(0, overflow);
+    }
+
+    // Send one probe outside the sampling interval (diagnostics "Probe now").
+    // Reads OPEN off globalThis like retryConnection() reads CLOSED, so a
+    // mocked socket stays usable where there is no WebSocket constructor.
+    probeNow() {
+        const openState = globalThis.WebSocket?.OPEN ?? 1;
+        if (!this.ws || this.ws.readyState !== openState) return false;
+        this._sendLatencyPing();
+        return true;
+    }
+
+    getLatencyStats() {
+        const history = this.latencyHistory.map((sample) => ({ ...sample }));
+        return {
+            ...summarizeLatencySamples(history),
+            history,
+            last: this.metrics.latencyMs,
+            jitterMs: this.metrics.jitterMs,
+            packetLoss: this.metrics.packetLoss,
+            probesSent: this.totalPings,
+            probesLost: this.lostPings,
+            probesInflight: this.inflightPings.size,
+            intervalMs: this.pingFrequencyMs,
+            timeoutMs: this.pingTimeoutMs
+        };
+    }
+
+    getTrafficStats(now = Date.now()) {
+        const bucket = (source) => ({
+            messages: source.messages,
+            bytes: source.bytes,
+            types: [...source.types.entries()]
+                .map(([type, entry]) => ({ type, ...entry }))
+                .sort((a, b) => b.bytes - a.bytes
+                    || b.messages - a.messages
+                    || a.type.localeCompare(b.type))
+        });
+
+        return {
+            since: this.traffic.since,
+            elapsedMs: Math.max(0, now - this.traffic.since),
+            sent: bucket(this.traffic.sent),
+            received: bucket(this.traffic.received)
+        };
+    }
+
+    resetTraffic() {
+        this.traffic = createTrafficCounters();
+        this._renderDiagnostics();
+    }
+
+    getConnectionInfo(now = Date.now()) {
+        const endpoint = this.connectionEndpoint || {};
+        const readyState = this.ws ? this.ws.readyState : null;
+
+        return {
+            status: this.connectionStatus,
+            health: this.connectionHealth,
+            url: endpoint.url || null,
+            protocol: endpoint.protocol || null,
+            host: endpoint.host || null,
+            port: endpoint.port ?? null,
+            clientId: this.clientId,
+            discoverable: this.discoverable,
+            readyState,
+            readyStateLabel: describeReadyState(readyState),
+            connectedAt: this.connectedAt,
+            uptimeMs: this.connectedAt ? Math.max(0, now - this.connectedAt) : null,
+            sessionCount: this.sessionCount,
+            reconnectAttempts: this.metrics.reconnectAttempts,
+            reconnectDelayMs: this.reconnectDelay,
+            nextReconnectAt: this.nextReconnectAt,
+            lastDisconnect: this.metrics.lastDisconnect,
+            lastError: this.metrics.lastError,
+            bufferedBytes: Number.isFinite(this.ws?.bufferedAmount) ? this.ws.bufferedAmount : 0,
+            peerCount: this.peers.length,
+            verifiedPeerCount: this.verifiedPeers.size,
+            blockedPeerCount: this.blockedPeers.size,
+            recentCount: this.recentConnections.length,
+            online: typeof navigator === 'undefined' ? null : navigator.onLine !== false
+        };
+    }
+
+    clearDiagnosticsLog() {
+        this.diagnosticsLog = [];
+        this._renderDiagnostics();
     }
 
     _updateHealthFromMetrics() {
@@ -1086,8 +1321,8 @@ export class NetworkManager {
             timestamp: Date.now(),
             ...details
         });
-        if (this.diagnosticsLog.length > 100) {
-            this.diagnosticsLog = this.diagnosticsLog.slice(0, 100);
+        if (this.diagnosticsLog.length > DIAGNOSTICS_LIMITS.log) {
+            this.diagnosticsLog = this.diagnosticsLog.slice(0, DIAGNOSTICS_LIMITS.log);
         }
         this._renderDiagnostics();
     }
@@ -1135,6 +1370,10 @@ export class NetworkManager {
 
         this._updateRemoteUsers();
         this._renderPeerList();
+        this._logDiagnostic('peer-disconnected', {
+            message: `Disconnected ${peer?.name || peerId}`,
+            peerId
+        });
         this._emit('peer-disconnected', peer || { id: peerId });
     }
 
@@ -1145,6 +1384,9 @@ export class NetworkManager {
 
         this.blockedPeers.add(publicKey);
         console.log(`[Network] Blocked peer: ${publicKey}`);
+        this._logDiagnostic('peer-blocked', {
+            message: `Blocked ${peer.name || publicKey.slice(0, 12)}`
+        });
 
         // Also disconnect them immediately if they have an active session
         if (peer.id) {
@@ -1157,9 +1399,13 @@ export class NetworkManager {
 
     // Unblock a peer
     unblockPeer(publicKey) {
-        this.blockedPeers.delete(publicKey);
+        if (!this.blockedPeers.delete(publicKey)) return false;
         console.log(`[Network] Unblocked peer: ${publicKey}`);
+        this._logDiagnostic('peer-unblocked', {
+            message: `Unblocked ${String(publicKey).slice(0, 12)}`
+        });
         this._saveBlockedPeers();
+        return true;
     }
 
     // Get list of blocked peers
