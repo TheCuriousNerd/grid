@@ -19,6 +19,12 @@ const HTTP_HEADERS_TIMEOUT_MS = 60_000;
 const HTTP_REQUEST_INACTIVITY_TIMEOUT_MS = 2 * 60_000;
 const HTTP_STANDARD_REQUEST_TIMEOUT_MS = 5 * 60_000;
 const IDENTIFY_CHALLENGE_BYTES = 32;
+// How stale a relayed identity proof may be. Only this server issued the nonce
+// in a proof it verified itself, so a proof arriving over the mesh cannot be
+// checked against a challenge we know. The signed `at` stamp bounds how long a
+// captured proof stays replayable instead. Generous enough to absorb clock
+// skew between two machines that never agreed on a clock.
+const RELAYED_PROOF_MAX_AGE_MS = 5 * 60_000;
 
 function isHexBytes(value, byteLength) {
     return typeof value === 'string'
@@ -26,17 +32,14 @@ function isHexBytes(value, byteLength) {
         && /^[0-9a-f]+$/i.test(value);
 }
 
-async function verifyIdentifyProof(proof, challenge, payload) {
-    const signer = proof?.signer;
-    const signature = proof?.signature;
-    const signedData = proof?.data;
-    if (!isHexBytes(challenge, IDENTIFY_CHALLENGE_BYTES)
-        || !isHexBytes(signer, 65)
+// Signature check shared by the local and relayed paths: does `signer` really
+// hold the key it claims, over exactly the bytes it claims to have signed?
+async function verifyProofSignature(proof) {
+    const { signer, signature, data } = proof || {};
+    if (!isHexBytes(signer, 65)
         || !isHexBytes(signature, 64)
-        || signedData?.type !== 'identify'
-        || signedData.challenge !== challenge
-        || signedData.payload?.publicKey !== signer
-        || JSON.stringify(signedData.payload) !== JSON.stringify(payload)) {
+        || data?.type !== 'identify'
+        || data.payload?.publicKey !== signer) {
         return false;
     }
 
@@ -52,11 +55,41 @@ async function verifyIdentifyProof(proof, challenge, payload) {
             { name: 'ECDSA', hash: 'SHA-256' },
             publicKey,
             Buffer.from(signature, 'hex'),
-            new TextEncoder().encode(JSON.stringify(signedData))
+            new TextEncoder().encode(JSON.stringify(data))
         );
     } catch {
         return false;
     }
+}
+
+// A roster entry that arrived over the mesh. `publicKeyVerified` on the wire is
+// just a claim by whoever sent it — any LAN host can open a mesh link — so it
+// is recomputed here from the relayed proof. Trust on first use is preserved:
+// nothing has to be known about this key in advance, the holder only has to
+// demonstrate possession.
+async function verifyRelayedProof(proof, publicKey, now = Date.now()) {
+    const signedAt = proof?.data?.at;
+    if (!isHexBytes(publicKey, 65)
+        || proof?.signer !== publicKey
+        // A proof with no timestamp predates this check and cannot be bounded,
+        // so it does not confer verification. Fail closed.
+        || !Number.isFinite(signedAt)
+        || Math.abs(now - signedAt) > RELAYED_PROOF_MAX_AGE_MS) {
+        return false;
+    }
+    return await verifyProofSignature(proof);
+}
+
+async function verifyIdentifyProof(proof, challenge, payload) {
+    const signedData = proof?.data;
+    // This connection answered a nonce we issued, so the challenge pins the
+    // proof to this session and no timestamp is needed.
+    if (!isHexBytes(challenge, IDENTIFY_CHALLENGE_BYTES)
+        || signedData?.challenge !== challenge
+        || JSON.stringify(signedData.payload) !== JSON.stringify(payload)) {
+        return false;
+    }
+    return await verifyProofSignature(proof);
 }
 
 function resolveDataDirectory(customDataDir) {
@@ -2935,6 +2968,19 @@ async function startServerLocked(preferredPort, DATA_DIR, staticDir, releaseData
         publicKeyVerified: client.publicKeyVerified === true
     });
 
+    // The mesh variant carries the proof itself, because the receiving server
+    // cannot take our word for `publicKeyVerified` — it has no way to know we
+    // are not lying, and neither do we about anyone else. The proof is kept off
+    // the local fan-out: local clients already have a verified roster, and
+    // handing them a replayable proof only widens where one can leak from.
+    const describeClientForMesh = (client) => {
+        const payload = describeClient(client);
+        if (client.publicKeyVerified === true && client.identifyProof) {
+            payload.proof = client.identifyProof;
+        }
+        return payload;
+    };
+
     // Public keys are stable across renderer reconnects; server-assigned peer
     // ids are not. Exact live ids remain authoritative. A key can recover a
     // stale route only after that connection proves it controls the key.
@@ -3085,7 +3131,19 @@ async function startServerLocked(preferredPort, DATA_DIR, staticDir, releaseData
                         if (shuttingDown) return;
                         p2pManager = new P2PManager(machineId, port, DATA_DIR);
 
+                        // Verifying a relayed identity proof is asynchronous, so
+                        // mesh messages are chained rather than handled as they
+                        // arrive. Letting them overlap would allow a peer-left
+                        // to be applied before the peer-joined it retracts,
+                        // stranding a ghost peer in the roster forever.
+                        let meshChain = Promise.resolve();
                         p2pManager.on('message', (msg, info) => {
+                            meshChain = meshChain
+                                .then(() => handleMeshMessage(msg, info))
+                                .catch((error) => console.error('[P2P] Error handling mesh message:', error));
+                        });
+
+                        const handleMeshMessage = async (msg, info) => {
                             // Targeted messages: deliver to the local client only.
                             // The public-key fallback survives a renderer reconnect
                             // between roster discovery and delivery.
@@ -3115,8 +3173,32 @@ async function startServerLocked(preferredPort, DATA_DIR, staticDir, releaseData
                                 // must not enter the remote roster.
                                 const isLocal = Array.from(clients.values()).some(c => c.id === msg.payload.id);
                                 if (isLocal) return;
-                                remotePeers.set(msg.payload.id, {
-                                    payload: msg.payload,
+
+                                // A relayed proof is a bearer credential: it is
+                                // not bound to the link that carried it, so a
+                                // mesh participant replaying a captured one
+                                // could otherwise re-announce a peer id it does
+                                // not own and take over its route. A live entry
+                                // is therefore only updated by the link that
+                                // owns it. When that link dies, peer-disconnected
+                                // drops its entries, and the id is free again.
+                                const held = remotePeers.get(msg.payload.id);
+                                if (held && held.via !== info?.peerId) return;
+
+                                // Everything in this payload is a claim by
+                                // whoever sent it; the mesh is open to any LAN
+                                // host. Recompute the one field that grants
+                                // routing power, then drop the proof so it is
+                                // neither stored nor forwarded any further.
+                                const { proof, ...payload } = msg.payload;
+                                payload.publicKeyVerified = await verifyRelayedProof(
+                                    proof,
+                                    payload.publicKey
+                                );
+                                msg.payload = payload;
+
+                                remotePeers.set(payload.id, {
+                                    payload,
                                     via: info?.peerId,
                                     seenAt: Date.now()
                                 });
@@ -3126,7 +3208,7 @@ async function startServerLocked(preferredPort, DATA_DIR, staticDir, releaseData
 
                             // Broadcast to LOCAL clients only
                             connectionBroadcast(msg, null, true);
-                        });
+                        };
 
                         p2pManager.on('peer-disconnected', ({ peerId }) => {
                             // The mesh link died without peer-left messages for the
@@ -3151,7 +3233,7 @@ async function startServerLocked(preferredPort, DATA_DIR, staticDir, releaseData
                                 .forEach(c => {
                                     p2pManager.broadcastToMesh({
                                         type: 'peer-joined',
-                                        payload: describeClient(c)
+                                        payload: describeClientForMesh(c)
                                     });
                                 });
                         });
@@ -3192,12 +3274,25 @@ async function startServerLocked(preferredPort, DATA_DIR, staticDir, releaseData
             console.warn(`[WebSocket] Client ${clientId} error:`, error.message);
         });
 
-        ws.on('message', async (data) => {
+        // Handling one frame is asynchronous (identify awaits signature
+        // verification), so frames must be chained rather than run as they
+        // arrive. Without this, the frame behind `identify` starts while
+        // identify is still awaiting, sees no entry in `clients` yet, and is
+        // closed out as a pre-identify message.
+        let messageChain = Promise.resolve();
+        ws.on('message', (data) => {
             const serverReceivedAt = Date.now();
+            messageChain = messageChain
+                .then(() => handleClientMessage(data, serverReceivedAt))
+                .catch((error) => console.error('Failed to handle message:', error));
+        });
+
+        const handleClientMessage = async (data, serverReceivedAt) => {
             try {
                 const msg = JSON.parse(data);
 
                 if (!clients.has(ws) && msg.type !== 'identify') {
+                    console.warn(`[WebSocket] Client ${clientId} sent '${msg.type}' before identifying`);
                     ws.close(1008, 'Identify before sending messages');
                     return;
                 }
@@ -3214,6 +3309,30 @@ async function startServerLocked(preferredPort, DATA_DIR, staticDir, releaseData
                     );
                     const user = { ...msg.payload };
                     delete user.publicKeyVerified;
+
+                    // A client that is already identified is re-proving, not
+                    // joining. Mesh announcements carry the stored proof, and a
+                    // relayed proof expires — so without this, any session
+                    // older than RELAYED_PROOF_MAX_AGE_MS would be announced to
+                    // a newly joined server with a proof that server rejects,
+                    // silently dropping a legitimate peer to unverified and
+                    // disabling its key-addressed routing. Refresh quietly: no
+                    // second welcome, no local re-announce, but do re-announce
+                    // to the mesh so the fresh proof propagates.
+                    const identified = clients.get(ws);
+                    if (identified) {
+                        identified.user = user;
+                        identified.publicKeyVerified = publicKeyVerified;
+                        identified.identifyProof = publicKeyVerified ? msg.proof : null;
+                        if (identified.discoverable !== false && p2pManager) {
+                            p2pManager.broadcastToMesh({
+                                type: 'peer-joined',
+                                payload: describeClientForMesh(identified)
+                            });
+                        }
+                        return;
+                    }
+
                     // Use discoverable from payload if provided, default to true
                     const clientDiscoverable = user.discoverable !== undefined
                         ? user.discoverable
@@ -3223,6 +3342,9 @@ async function startServerLocked(preferredPort, DATA_DIR, staticDir, releaseData
                         id: clientId,
                         user,
                         publicKeyVerified,
+                        // Kept so other servers can check this identity for
+                        // themselves rather than believing our claim about it.
+                        identifyProof: publicKeyVerified ? msg.proof : null,
                         discoverable: clientDiscoverable,
                         ws
                     });
@@ -3255,7 +3377,10 @@ async function startServerLocked(preferredPort, DATA_DIR, staticDir, releaseData
                         connectionBroadcast({
                             type: 'peer-joined',
                             payload: describeClient(client)
-                        }, ws, false);
+                        }, ws, false, {
+                            type: 'peer-joined',
+                            payload: describeClientForMesh(client)
+                        });
                     }
                 } else if (msg.type === 'visibility') {
                     // Handle discoverability toggle
@@ -3291,7 +3416,10 @@ async function startServerLocked(preferredPort, DATA_DIR, staticDir, releaseData
                                 connectionBroadcast({
                                     type: 'peer-joined',
                                     payload: describeClient(client)
-                                }, ws, false);
+                                }, ws, false, {
+                                    type: 'peer-joined',
+                                    payload: describeClientForMesh(client)
+                                });
                             }
 
                             // Always send current discoverable peers to this client (refresh)
@@ -3436,7 +3564,7 @@ async function startServerLocked(preferredPort, DATA_DIR, staticDir, releaseData
                 }
                 console.error('Failed to parse message:', e);
             }
-        });
+        };
 
         ws.on('close', () => {
             const client = clients.get(ws);
@@ -3476,7 +3604,7 @@ async function startServerLocked(preferredPort, DATA_DIR, staticDir, releaseData
 
 
     // Wrap broadcast to handle mesh syncing more intentionally
-    const connectionBroadcast = (msg, sourceWs = null, fromMesh = false) => {
+    const connectionBroadcast = (msg, sourceWs = null, fromMesh = false, meshMsg = null) => {
         const data = JSON.stringify(msg);
 
         // 1. Send to local clients (respecting discoverable status)
@@ -3493,9 +3621,11 @@ async function startServerLocked(preferredPort, DATA_DIR, staticDir, releaseData
             }
         });
 
-        // 2. Send to Mesh (if not already from mesh)
+        // 2. Send to Mesh (if not already from mesh). Roster announcements send
+        // a different body here — one carrying the identity proof that local
+        // clients neither need nor should be handed.
         if (p2pManager && !fromMesh) {
-            p2pManager.broadcastToMesh(msg);
+            p2pManager.broadcastToMesh(meshMsg || msg);
         }
     };
 

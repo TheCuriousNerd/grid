@@ -476,9 +476,14 @@ test('server identify challenges bind the advertised profile to a signed nonce',
         payload: { challenge }
     });
 
-    assert.deepEqual(signedData, {
+    // The stamp lets a server on the far side of the mesh — which relays this
+    // proof but never issued its challenge — bound how long it stays replayable.
+    assert.ok(Math.abs(Date.now() - signedData.at) < 60_000,
+        'the proof carries a fresh signed timestamp');
+    assert.deepEqual({ ...signedData, at: undefined }, {
         type: 'identify',
         challenge,
+        at: undefined,
         payload: {
             name: 'Alice',
             status: 'Online',

@@ -13,7 +13,7 @@ import { HelpMenu } from './HelpMenu.js';
 import { HelpRegistry } from './HelpRegistry.js';
 import { SettingsRegistry } from './SettingsRegistry.js';
 import { CyberdeckWindow } from './CyberdeckWindow.js';
-import { FriendsList } from './FriendsList.js';
+import { FriendsWindow } from './FriendsWindow.js';
 import { PartyHUD } from './PartyHUD.js';
 import {
     getEntityDisplayName,
@@ -78,8 +78,8 @@ export default {
         this.cyberdeck = new CyberdeckWindow(grid, this.windowManager);
         this.cyberdeck.init();
 
-        this.friendsList = new FriendsList(grid);
-        this.friendsList.init(this.widgetManager);
+        this.friendsWindow = new FriendsWindow(grid);
+        this.friendsWindow.init(this.windowManager);
 
         this.partyHUD = new PartyHUD(grid);
         this.partyHUD.init(this.widgetManager, this.api);
@@ -291,7 +291,7 @@ export default {
         // Reverse creation order; each destroy is isolated so one broken
         // component can't leave the rest of the UI half-alive.
         const components = [
-            this.partyHUD, this.friendsList, this.cyberdeck, this.helpMenu,
+            this.partyHUD, this.friendsWindow, this.cyberdeck, this.helpMenu,
             this.settingsRegistry, this.helpRegistry, this.objectsMenu,
             this.worldInteractions, this.chatPanel, this.contextMenu,
             this.spaceMap, this.fpsCounter, this.minimap, this.widgetManager, this.windowManager,
@@ -304,7 +304,7 @@ export default {
                 console.error('[UI] Error destroying component:', e);
             }
         }
-        this.partyHUD = this.friendsList = this.cyberdeck = this.helpMenu = this.helpRegistry = this.objectsMenu = null;
+        this.partyHUD = this.friendsWindow = this.cyberdeck = this.helpMenu = this.helpRegistry = this.objectsMenu = null;
         this.settingsRegistry = null;
         this.worldInteractions = this.chatPanel = this.contextMenu = null;
         this.spaceMap = this.fpsCounter = this.minimap = this.widgetManager = this.windowManager = null;

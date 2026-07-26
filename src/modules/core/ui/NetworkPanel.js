@@ -508,8 +508,7 @@ export class NetworkPanel {
     // --- Shared helpers ---
 
     toggleFriends() {
-        const ui = this.grid.modules.get('core.ui');
-        if (!ui?.api?.toggleWidget?.('core.ui:friends')) ui?.friendsList?.toggle();
+        this.grid.modules.get('core.ui')?.friendsWindow?.toggle();
     }
 
     toggleParty() {
