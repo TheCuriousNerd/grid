@@ -1941,14 +1941,18 @@ export class WorldInteractions {
             }
         ];
 
-        if (entity.nameTag) {
-            editItems.push({
-                label: 'Rename',
-                icon: '✏️',
-                disabled: !canModify,
-                action: () => this._beginRename(entity, screenX, screenY)
-            });
-        }
+        editItems.push({
+            label: 'Rename',
+            icon: '✏️',
+            disabled: !canModify,
+            // Files, folders and the few other entities with a NameTag have
+            // a real authored name to rename. Primitives deliberately have no
+            // floating NameTag, so their visible Objects-window name is the
+            // custom Label from Properties instead.
+            action: () => entity.nameTag
+                ? this._beginRename(entity, screenX, screenY)
+                : this._beginDisplayLabelEdit(entity, screenX, screenY)
+        });
 
         items.push({
             label: 'Edit',
@@ -2385,6 +2389,30 @@ export class WorldInteractions {
     }
 
     _beginRename(entity, x, y) {
+        this._beginTextEditPopup(x, y, {
+            value: entity.data.name || '',
+            commit: (name) => this._renameEntity(entity, name)
+        });
+    }
+
+    _beginDisplayLabelEdit(entity, x, y) {
+        const typeName = entity.type?.split(':').pop() || 'object';
+        this._beginTextEditPopup(x, y, {
+            value: this._normalizeDisplayLabel(entity.data?.displayLabel),
+            placeholder: entity.data?.name
+                || entity.data?.title
+                || `${typeName.charAt(0).toUpperCase()}${typeName.slice(1)}`,
+            maxLength: DISPLAY_LABEL_MAX_LENGTH,
+            commit: (label) => this._setEntityDisplayLabel(entity, label)
+        });
+    }
+
+    _beginTextEditPopup(x, y, {
+        value = '',
+        placeholder = '',
+        maxLength = null,
+        commit
+    } = {}) {
         this._renamePopup?.close?.();
 
         const wrap = document.createElement('div');
@@ -2396,7 +2424,11 @@ export class WorldInteractions {
 
         const input = document.createElement('input');
         input.type = 'text';
-        input.value = entity.data.name || '';
+        input.value = value;
+        input.placeholder = placeholder;
+        if (Number.isInteger(maxLength) && maxLength > 0) {
+            input.maxLength = maxLength;
+        }
         input.style.cssText =
             'width:200px;box-sizing:border-box;background:#222;color:#eee;border:1px solid #555;' +
             'border-radius:4px;padding:4px 8px;font:13px Inter,sans-serif;';
@@ -2418,7 +2450,7 @@ export class WorldInteractions {
         input.addEventListener('keydown', (e) => {
             e.stopPropagation(); // keep typing away from world hotkeys
             if (e.key === 'Enter') {
-                this._renameEntity(entity, input.value);
+                commit?.(input.value);
                 close();
             } else if (e.key === 'Escape') {
                 close();
