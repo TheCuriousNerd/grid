@@ -1,3 +1,5 @@
+const LAST_SEEN_CHECKPOINT_MS = 60_000;
+
 export class FriendsManager {
     // Live module lookups (never cached): hot-swapped modules are always current.
     get storage() { return this.grid.modules.get('core.storage'); }
@@ -20,6 +22,7 @@ export class FriendsManager {
 
         this.eventListeners = new Map();
         this.statusNotifications = new Map();
+        this._lastPresencePersistAt = 0;
 
         this._handleFriendEvent = this._handleFriendEvent.bind(this);
         this._onPeerJoined = () => { void this._flushPendingRequests(); };
@@ -372,6 +375,7 @@ export class FriendsManager {
         const status = presence.availability || presence.status || 'online';
         if (friend) {
             const prevStatus = friend.status;
+            const prevActivity = friend.activity || null;
             friend.status = status;
             friend.activity = presence.activity || null;
             friend.lastSeen = presence.lastUpdate || Date.now();
@@ -381,7 +385,27 @@ export class FriendsManager {
             if (prevStatus && prevStatus !== status) {
                 this._notifyStatusChange(presence);
             }
-            this._persist();
+            // `presence-update` arrives on every remote movement tick. Persisting
+            // three user-settings keys for every packet grows an unbounded
+            // StorageManager queue; later readers (including the Cyberdeck's
+            // General and Sound panes) then sit behind that write backlog and
+            // appear empty. The live snapshot and lastSeen still update on
+            // every packet. Durable state changes immediately at roster
+            // boundaries and otherwise checkpoints at a bounded interval, so
+            // an exit without a user-leave cannot leave lastSeen arbitrarily
+            // stale.
+            const activityChanged =
+                JSON.stringify(prevActivity) !== JSON.stringify(friend.activity);
+            const now = Date.now();
+            const rosterChanged = prevStatus !== status || activityChanged;
+            const checkpointDue =
+                now - this._lastPresencePersistAt >= LAST_SEEN_CHECKPOINT_MS;
+            if (rosterChanged || checkpointDue) {
+                // Advance before enqueueing: rapid packets received while the
+                // write is pending must not schedule duplicate checkpoints.
+                this._lastPresencePersistAt = now;
+                this._persist();
+            }
         }
     }
 
