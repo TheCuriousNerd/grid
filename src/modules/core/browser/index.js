@@ -308,11 +308,29 @@ export default {
         };
     },
 
-    _sharedWindowOptions(content, descriptor, { owner = true } = {}) {
+    _sharedWindowOptions(content, descriptor, {
+        owner = true,
+        manager = this.sharedBrowser,
+        registration = null
+    } = {}) {
         this.panelContents.add(content);
         const disposeShare = () => {
-            if (owner) this.sharedBrowser?.unregisterHost(descriptor.shareId);
-            else this.sharedBrowser?.unregisterViewer(descriptor.shareId);
+            if (owner) {
+                // A live anchor survives core.ui and window-kind rebuilds.
+                // Closing its old DOM should close peer connections so viewers
+                // reconnect, but must not tell them the owner ended sharing.
+                const notify = !manager?.isHostAnchorLive(
+                    descriptor.shareId,
+                    registration
+                );
+                manager?.unregisterHost(
+                    descriptor.shareId,
+                    registration,
+                    { notify }
+                );
+            } else {
+                manager?.unregisterViewer(descriptor.shareId, registration);
+            }
         };
         return {
             title: 'Shared Browser',
@@ -332,13 +350,19 @@ export default {
             onPlacementChange: (mode, win) => {
                 if (!owner) return;
                 const entityId = mode === 'world' ? win?.entityId || null : null;
-                this.sharedBrowser?.setHostEntity(descriptor.shareId, entityId);
+                manager?.setHostEntity(descriptor.shareId, entityId, registration);
                 content._gridBrowserPanel?.setScope(entityId);
             }
         };
     },
 
     _buildSharedHost(descriptor, { url = null, entityId = null } = {}) {
+        const manager = this.sharedBrowser;
+        // Reject a colliding persisted/malformed anchor before constructing a
+        // panel: mounting one can asynchronously mint Electron guest surfaces,
+        // and a rejected copy must never acquire those resources.
+        if (!manager?.canRegisterHost(descriptor, { entityId })) return null;
+        let registration = null;
         const content = buildBrowserPanelContent(
             url ? { url } : {},
             globalThis.document,
@@ -348,18 +372,36 @@ export default {
                 shareGeneration: descriptor.generation,
                 entityId,
                 onActiveSurface: (surfaceId) => {
-                    void this.sharedBrowser?.setHostSurface(descriptor.shareId, surfaceId);
+                    if (registration) {
+                        void manager.setHostSurface(
+                            descriptor.shareId,
+                            surfaceId,
+                            registration
+                        );
+                    }
                 },
-                onShareEnabledChanged: (enabled) => (
-                    this.sharedBrowser?.setHostShareEnabled(descriptor.shareId, enabled)
-                ),
-                onControlChanged: (enabled) => (
-                    this.sharedBrowser?.setHostControl(descriptor.shareId, enabled)
-                )
+                onShareEnabledChanged: (enabled) => registration
+                    ? manager.setHostShareEnabled(descriptor.shareId, enabled, registration)
+                    : false,
+                onControlChanged: (enabled) => registration
+                    ? manager.setHostControl(descriptor.shareId, enabled, registration)
+                    : false
             }
         );
-        this.sharedBrowser.registerHost(descriptor, content, { entityId });
-        return this._sharedWindowOptions(content, descriptor, { owner: true });
+        registration = manager.registerHost(descriptor, content, { entityId });
+        if (!registration) {
+            void releaseBrowserGuest(content);
+            return null;
+        }
+        content._gridBrowserPanel?.setSharingState?.({
+            shareEnabled: registration.shareEnabled,
+            allowControl: registration.allowControl
+        });
+        return this._sharedWindowOptions(content, descriptor, {
+            owner: true,
+            manager,
+            registration
+        });
     },
 
     // B, matching every other Grid window toggle. Toggles the DESKTOP panel only;
@@ -431,7 +473,9 @@ export default {
         // node, and core.ui destroys the window element while disposing our
         // registrations. So there is nothing to carry — only to release.
         this.panelContents = new Set();
-        this.sharedBrowser = new SharedBrowserManager(grid);
+        this.sharedBrowser = new SharedBrowserManager(grid, {
+            reloadHosts: ctx.previousState?.sharedBrowserHosts
+        });
         this.sharedBrowser.start();
         grid.modules.on('module:loaded', ({ id } = {}) => {
             if (id === 'core.network') this.sharedBrowser?.rebindNetwork();
@@ -487,11 +531,33 @@ export default {
             if (me === ownerKey) {
                 return this._buildSharedHost(descriptor, { entityId });
             }
-            const content = this.sharedBrowser.createViewer(descriptor, ownerKey, { entityId });
-            if (!content) return null;
-            return this._sharedWindowOptions(content, descriptor, { owner: false });
+            const manager = this.sharedBrowser;
+            // As with owners, reject before buildSharedBrowserViewer attaches
+            // listeners or starts its request/retry lifecycle.
+            if (!manager?.canCreateViewer(descriptor, ownerKey, { entityId })) return null;
+            const content = manager.createViewer(descriptor, ownerKey, { entityId });
+            const registration = content?._gridSharedBrowserRegistration;
+            if (!content || !registration) return null;
+            return this._sharedWindowOptions(
+                content,
+                descriptor,
+                { owner: false, manager, registration }
+            );
         };
-        ctx.use(ui?.registerWindowKind?.(SHARED_BROWSER_WINDOW_KIND, buildSharedPanel));
+        ctx.use(ui?.registerWindowKind?.(
+            SHARED_BROWSER_WINDOW_KIND,
+            buildSharedPanel,
+            {
+                // Duplicating the anchor creates a new empty, temporary shared
+                // browser. Browsing state remains owner-local and the new
+                // anchor never aliases the source session on any peer.
+                duplicateParams(params) {
+                    return parseSharedBrowserParams(params)
+                        ? createSharedBrowserDescriptor()
+                        : null;
+                }
+            }
+        ));
 
         // B opens the browser, alongside M/O/I/C/F/P/N/H. `bind` records a default
         // that defers to a saved custom layout, so a user who rebound B keeps
@@ -773,6 +839,9 @@ export default {
                 }
                 const descriptor = createSharedBrowserDescriptor();
                 const options = self._buildSharedHost(descriptor, { url });
+                if (!options) {
+                    throw new Error('Could not reserve a unique shared browser session');
+                }
                 uiApi.createWindow({
                     kind: SHARED_BROWSER_WINDOW_KIND,
                     // This is the entire public anchor payload. The URL and
@@ -786,7 +855,17 @@ export default {
     },
 
     onUnload(grid, { reloading } = {}) {
-        this.sharedBrowser?.destroy();
+        const sharedBrowser = this.sharedBrowser;
+        // A module hot reload reconstructs the same placed anchors. Closing
+        // transports is enough to make viewers retry; a terminal state would
+        // leave them paused even after the replacement manager is ready.
+        sharedBrowser?.destroy({ notify: !reloading });
+        // destroy() advances each host's lifecycle revision before it emits
+        // reconnect, so capture afterward; the replacement must never restart
+        // below the revision viewers just accepted.
+        const sharedBrowserHosts = reloading
+            ? sharedBrowser?.captureReloadState?.() || []
+            : null;
         this.sharedBrowser = null;
         // Panel guests go either way. core.ui disposes our window kind while
         // tearing down this module's registrations, which removes the window
@@ -799,7 +878,10 @@ export default {
         if (reloading) {
             // The desktop windows live in the main process; keep tracking
             // them across our own hot reload.
-            return { desktopWindowIds: [...this.desktopWindowIds] };
+            return {
+                desktopWindowIds: [...this.desktopWindowIds],
+                sharedBrowserHosts
+            };
         }
         if (hasDesktopBrowserBridge()) {
             for (const id of this.desktopWindowIds) {

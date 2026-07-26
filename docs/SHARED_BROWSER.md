@@ -98,6 +98,13 @@ the browsed address. It does not hide information visibly rendered or played by
 the page from an accepted viewer. Remote input also necessarily reveals the
 forwarded key and pointer actions to the owner.
 
+Duplicating a placed shared-browser anchor mints a new descriptor before the
+copy is spawned. The copy is therefore a separate, initially empty temporary
+browser; its source URL and session are not copied. As a defense for malformed
+or older saved worlds, a second live anchor that still carries an already
+registered descriptor is refused before a host guest or viewer is built, and
+cannot evict the first anchor's live session.
+
 Shared sessions never reuse a private panel's cookies or a pop-out window's
 cookie jar. Tabs inside one shared browser share its temporary jar, as normal
 browser tabs do. Shared tab/session state is not written to the private panel
@@ -122,10 +129,26 @@ as the anchor owner. Same-clock-domain messages use signed network time for
 freshness. Cross-server messages use the receiving server/client's stamped
 receipt time instead of comparing unrelated server clocks.
 
+Every viewer instance has an input generation, and every actual view request
+adds a fresh negotiation ID. Offer, answer, and ICE messages must match both.
+The host also assigns a random lifecycle ID to its current incarnation and
+carries it across a transient UI or browser-module rebuild. A real app restart
+creates a new lifecycle ID. A viewer accepts that replacement lifecycle only
+when an offer, state, or ICE message answers its current negotiation; after one
+lifecycle wins that request, delayed messages from another cannot flip it back.
+Within one lifecycle, share/control state carries an ordered revision. Together
+these fields keep a counter reset after restart, delayed offer, pause,
+retraction, rebuild, or terminal close from reviving stale state. Control-only
+revisions do not invalidate an otherwise current media negotiation; a viewer
+finishes that offer without letting its older permission snapshot overwrite
+newer state.
+
 Signaling is bounded before it reaches WebRTC: SDP is limited to 128 KiB, one
 ICE candidate to 8 KiB, and a not-yet-ready route retains at most 32
-candidates. Per-signer ten-second windows accept at most 8 offers, 8 answers,
-and 128 ICE messages, with at most 1,024 tracked actors.
+candidates. Starting another request removes the prior viewer route, so stale
+negotiation IDs cannot accumulate candidate queues. Per-signer ten-second
+windows accept at most 8 offers, 8 answers, and 128 ICE messages, with at most
+1,024 tracked actors.
 
 The host rechecks authorization every second. Losing colocation or layer access
 closes that viewer's peer connection, removes its input generation, and stops
@@ -180,18 +203,21 @@ clamped to `[-1000, 1000]`, key/code strings are bounded, and arbitrary command
 or clipboard payloads are rejected.
 
 Each viewer session has a random input generation and increasing sequence.
-Inputs must match the signed actor, share generation, and input generation;
-replays and stale sequences are rejected. The fixed-window limit is 120 accepted
-inputs per second per actor/input generation. Pointer moves are also coalesced
-to animation frames in the viewer.
+Inputs must match the signed actor, share generation, host lifecycle, input
+generation, and current media negotiation; replays and stale sequences are
+rejected. The negotiation is invalidated before an active-tab capture switches,
+so a delayed click authored against the previous page cannot land on the new
+one. Accepted sequence ordering survives a transient host rebuild. The
+fixed-window limit is 120 accepted inputs per second per actor/input
+generation. Pointer moves are also coalesced to animation frames in the viewer.
 
 The collaboration controller consumes sequence ordering before checking the
 mutable control flag, so an input received while control is off cannot be
 replayed after it is enabled. It then requires live sharing, owner-granted
-control, current authorization, and the current active surface. Electron applies
-a second descriptor, actor, generation, sequence, shape, and rate gate before
-mapping normalized coordinates to the guest's current CSS viewport and
-dispatching through CDP.
+control, a rendered current video stream, current authorization, and the current
+active surface. Electron applies a second descriptor, actor, generation,
+sequence, shape, and rate gate before mapping normalized coordinates to the
+guest's current CSS viewport and dispatching through CDP.
 
 ## Lifecycle and reconnection
 
@@ -200,19 +226,44 @@ dispatching through CDP.
 - Pausing keeps known viewers subscribed but closes their peer connections and
   capture. Resuming broadcasts state; disconnected viewers request a new
   stream.
-- Switching the owner's active tab captures the replacement surface. If that
-  fails, old tracks are stopped and peers are closed rather than leaving
-  viewers on the previous tab.
+- Switching the owner's active tab first suspends input for the old media
+  negotiation, captures the replacement surface, then closes peers and asks
+  viewers to reconnect. If capture or track replacement fails, both the old and
+  attempted replacement tracks are stopped rather than leaving viewers on the
+  wrong tab.
 - An ended capture track broadcasts an interrupted state and closes peers.
 - Viewers retry failed requests with exponential backoff from 1.5 seconds up to
   15 seconds. A network reconnect or matching peer join also triggers a new
-  request.
+  request. A viewer last known to be paused keeps at most one subscription probe
+  in flight and retries a lost probe with the same bounded backoff, without
+  optimistically changing its UI; a current host response can keep it paused or
+  establish a restarted live lifecycle. Starting any request revokes the old
+  control grant until the matching host response grants it again, and input
+  remains disabled until that negotiation renders a current video stream.
 - A viewer leaving sends a targeted leave and closes its peer. When the host
-  has no viewers or peers, capture stops.
-- Closing the shared window, unloading `core.browser`, ending the renderer
+  has no viewers or peers, capture stops. The leave carries that viewer
+  instance's input generation and accepted host lifecycle. If the viewer closes
+  before learning that lifecycle, the leave instead has to match its exact
+  in-flight negotiation. A delayed teardown therefore cannot close a
+  replacement viewer or a restarted host that already negotiated the same
+  anchor. Async offer/answer cleanup is additionally fenced to its exact peer,
+  so a failed old negotiation cannot close a newer one.
+- Rebuilding a live host for the same surviving anchor (including a `core.ui`
+  or `core.browser` hot reload) sends a nonterminal reconnect state and closes
+  its old peer connections. Viewers immediately request the replacement. The
+  owner's paused/control choice and known viewers survive the rebuild, so a
+  paused page never silently resumes. The live window remembers the last anchor
+  identity while temporarily on the desktop, letting delete/undo reattach the
+  original guest rather than build a blank second one; a copied descriptor
+  still cannot take it over.
+- Closing the shared window, a real non-reload unload of `core.browser`, ending the renderer
   generation, or closing the Grid window closes peer connections, stops tracks,
   clears input gates, releases guests, and clears the temporary partition when
   its last surface is gone.
+- If `core.browser` is temporarily unloaded while its public anchors remain,
+  `core.ui` retains a fail-closed duplication policy. A placeholder cannot be
+  copied with the old descriptor; registering the kind again replaces that
+  tombstone with its normal fresh-descriptor policy.
 
 A persisted anchor can retain its opaque descriptor, but it cannot restore the
 owner's URL, credentials, or live page state. Capture and WebRTC connections

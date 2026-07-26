@@ -1338,6 +1338,13 @@ export function buildBrowserGuestContent(
         get activeSurfaceId() { return activeTab()?.surfaceId || null; },
         get shareEnabled() { return panel.shareEnabled; },
         get allowControl() { return panel.allowControl; },
+        setSharingState({ shareEnabled, allowControl } = {}) {
+            if (!sharedMode) return false;
+            panel.shareEnabled = shareEnabled === true;
+            panel.allowControl = panel.shareEnabled && allowControl === true;
+            syncSharingChrome();
+            return true;
+        },
         setVisible(visible) {
             for (const tab of panel.tabs) send(tab, 'set-visible', { visible });
         },

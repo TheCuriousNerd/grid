@@ -97,6 +97,11 @@ function randomOpaqueId() {
     return value.replaceAll('-', '_');
 }
 
+function normalizeLifecycleRevision(value) {
+    const revision = Number(value);
+    return Number.isSafeInteger(revision) && revision > 0 ? revision : null;
+}
+
 /**
  * A foreign shared panel is only a media sink and an input source. It never
  * creates a guest, receives a URL, or gets a partition/surface identifier.
@@ -305,7 +310,8 @@ export class SharedBrowserManager {
         bridge = globalThis.gridDesktop?.browserPanel,
         document = globalThis.document,
         mediaDevices = globalThis.navigator?.mediaDevices,
-        RTCPeerConnection = globalThis.RTCPeerConnection
+        RTCPeerConnection = globalThis.RTCPeerConnection,
+        reloadHosts = null
     } = {}) {
         this.grid = grid;
         this.bridge = bridge;
@@ -313,6 +319,17 @@ export class SharedBrowserManager {
         this.mediaDevices = mediaDevices;
         this.RTCPeerConnection = RTCPeerConnection;
         this.hosts = new Map();
+        // Desired share/control state and known viewers outlive a transient
+        // DOM/module rebuild even though guests, streams, and peer connections
+        // do not. Entries also reserve their descriptor for the same anchor
+        // while no live host record exists.
+        this.rebuildHosts = new Map();
+        for (const record of Array.isArray(reloadHosts) ? reloadHosts : []) {
+            const normalized = this._normalizeHostRebuildState(record);
+            if (normalized) {
+                this.rebuildHosts.set(normalized.descriptor.shareId, normalized);
+            }
+        }
         this.viewers = new Map();
         this.pendingIce = new Map();
         this.signalRates = new Map();
@@ -334,7 +351,9 @@ export class SharedBrowserManager {
             'peer-left': (peer) => this._onPeerLeft(peer),
             'peer-joined': (peer) => this._onPeerJoined(peer),
             'connected': () => {
-                for (const viewer of this.viewers.values()) this._requestViewer(viewer);
+                for (const viewer of this.viewers.values()) {
+                    this._requestViewer(viewer, { allowPaused: !viewer.sharing });
+                }
             }
         };
         const bound = this.rebindNetwork();
@@ -356,7 +375,9 @@ export class SharedBrowserManager {
             network.on(event, handler);
         }
         this.boundNetwork = network;
-        for (const viewer of this.viewers.values()) this._requestViewer(viewer);
+        for (const viewer of this.viewers.values()) {
+            this._requestViewer(viewer, { allowPaused: !viewer.sharing });
+        }
         return true;
     }
 
@@ -447,6 +468,8 @@ export class SharedBrowserManager {
         host.requestAt?.delete(publicKey);
         host.requestSignedAt?.delete(publicKey);
         host.inputGenerations?.delete(publicKey);
+        host.inputSequences?.delete(publicKey);
+        host.negotiations?.delete(publicKey);
         host.inputGate?.forget?.(publicKey);
         if ((host.viewers?.size || 0) === 0 && host.peers.size === 0) {
             this._stopCapture(host);
@@ -463,77 +486,295 @@ export class SharedBrowserManager {
         }
     }
 
+    _normalizeHostRebuildState(record) {
+        const descriptor = parseSharedBrowserParams(record?.descriptor);
+        if (!descriptor) return null;
+        const anchorEntityId = typeof record?.anchorEntityId === 'string'
+            && record.anchorEntityId
+            ? record.anchorEntityId
+            : null;
+        const shareEnabled = record?.shareEnabled === true;
+        const viewers = [];
+        for (const publicKey of Array.isArray(record?.viewers) ? record.viewers : []) {
+            if (!isSharedBrowserActorId(publicKey) || viewers.includes(publicKey)) continue;
+            viewers.push(publicKey);
+            if (viewers.length >= SHARED_BROWSER_SIGNAL_LIMITS.maxSignalActors) break;
+        }
+        const inputGenerations = [];
+        const rawInputGenerations = record?.inputGenerations instanceof Map
+            ? [...record.inputGenerations]
+            : Array.isArray(record?.inputGenerations)
+                ? record.inputGenerations
+                : [];
+        for (const entry of rawInputGenerations) {
+            if (!Array.isArray(entry) || entry.length < 2) continue;
+            const [publicKey, inputGeneration] = entry;
+            if (!viewers.includes(publicKey)
+                || !isSharedBrowserOpaqueId(inputGeneration)
+                || inputGenerations.some(([known]) => known === publicKey)) continue;
+            inputGenerations.push([publicKey, inputGeneration]);
+        }
+        const inputSequences = [];
+        const rawInputSequences = record?.inputSequences instanceof Map
+            ? [...record.inputSequences]
+            : Array.isArray(record?.inputSequences)
+                ? record.inputSequences
+                : [];
+        for (const entry of rawInputSequences) {
+            if (!Array.isArray(entry) || entry.length < 2) continue;
+            const [publicKey, sequence] = entry;
+            if (!inputGenerations.some(([known]) => known === publicKey)
+                || !Number.isSafeInteger(Number(sequence))
+                || Number(sequence) <= 0
+                || inputSequences.some(([known]) => known === publicKey)) continue;
+            inputSequences.push([publicKey, Number(sequence)]);
+        }
+        return {
+            descriptor,
+            anchorEntityId,
+            shareEnabled,
+            allowControl: shareEnabled && record?.allowControl === true,
+            viewers,
+            inputGenerations,
+            inputSequences,
+            lifecycleId: isSharedBrowserOpaqueId(record?.lifecycleId)
+                ? record.lifecycleId
+                : randomOpaqueId(),
+            revision: normalizeLifecycleRevision(record?.revision) || 1
+        };
+    }
+
+    _hostRebuildState(host) {
+        return this._normalizeHostRebuildState({
+            descriptor: host?.descriptor,
+            anchorEntityId: host?.anchorEntityId || host?.entityId || null,
+            shareEnabled: host?.shareEnabled === true,
+            allowControl: host?.allowControl === true,
+            viewers: [...(host?.viewers || [])],
+            inputGenerations: host?.inputGenerations,
+            inputSequences: host?.inputSequences,
+            lifecycleId: this._hostLifecycleId(host),
+            revision: this._hostRevision(host)
+        });
+    }
+
+    captureReloadState() {
+        const records = new Map(this.rebuildHosts);
+        for (const host of this.hosts.values()) {
+            const record = this._hostRebuildState(host);
+            if (record) records.set(record.descriptor.shareId, record);
+        }
+        return [...records.values()].map((record) => ({
+            descriptor: { ...record.descriptor },
+            anchorEntityId: record.anchorEntityId,
+            shareEnabled: record.shareEnabled,
+            allowControl: record.allowControl,
+            viewers: [...record.viewers],
+            inputGenerations: record.inputGenerations.map((entry) => [...entry]),
+            inputSequences: record.inputSequences.map((entry) => [...entry]),
+            lifecycleId: record.lifecycleId,
+            revision: record.revision
+        }));
+    }
+
+    _hostLifecycleId(host) {
+        if (!host) return null;
+        if (!isSharedBrowserOpaqueId(host.lifecycleId)) {
+            host.lifecycleId = randomOpaqueId();
+        }
+        return host.lifecycleId;
+    }
+
+    _acceptViewerLifecycle(viewer, payload) {
+        const lifecycleId = payload?.lifecycleId;
+        if (!isSharedBrowserOpaqueId(lifecycleId)) return false;
+        if (viewer.lifecycleId === lifecycleId) {
+            if (payload.negotiationId === viewer.negotiationId
+                && viewer.negotiationLifecycleId === null) {
+                viewer.negotiationLifecycleId = lifecycleId;
+            }
+            return true;
+        }
+        // Only a response to the viewer's current request may establish a new
+        // host incarnation. Once one epoch wins that request, delayed messages
+        // from another incarnation cannot flip it back.
+        if (payload.negotiationId !== viewer.negotiationId
+            || !isSharedBrowserOpaqueId(payload.negotiationId)
+            || (viewer.negotiationLifecycleId
+                && viewer.negotiationLifecycleId !== lifecycleId)) {
+            return false;
+        }
+        viewer.lifecycleId = lifecycleId;
+        viewer.negotiationLifecycleId = lifecycleId;
+        viewer.revision = 0;
+        viewer.reconnectLifecycleId = lifecycleId;
+        viewer.reconnectRevision = 0;
+        return true;
+    }
+
+    _hostRevision(host) {
+        const revision = normalizeLifecycleRevision(host?.revision) || 1;
+        if (host) host.revision = revision;
+        return revision;
+    }
+
+    _advanceHostRevision(host) {
+        const current = this._hostRevision(host);
+        host.revision = current < Number.MAX_SAFE_INTEGER ? current + 1 : 1;
+        return host.revision;
+    }
+
+    canRegisterHost(descriptor, { entityId = null } = {}) {
+        const parsed = parseSharedBrowserParams(descriptor);
+        if (!parsed) return false;
+        if (this.viewers.has(parsed.shareId)) return false;
+        const existing = this.hosts.get(parsed.shareId);
+        // Rebuilding the live view for this same anchor is a legitimate
+        // replacement. A second anchor carrying the same descriptor is not:
+        // first registration wins, before another Electron guest is created.
+        if (existing) {
+            return existing.descriptor.generation === parsed.generation
+                && (existing.anchorEntityId || existing.entityId || null) === (entityId || null);
+        }
+        const reserved = this.rebuildHosts.get(parsed.shareId);
+        return !reserved
+            || (reserved.descriptor.generation === parsed.generation
+                && (reserved.anchorEntityId || null) === (entityId || null));
+    }
+
     registerHost(descriptor, content, { entityId = null } = {}) {
         const parsed = parseSharedBrowserParams(descriptor);
         if (!parsed || !content) return null;
-        this.unregisterHost(parsed.shareId);
+        if (!this.canRegisterHost(parsed, { entityId })) return null;
+        const previous = this.hosts.get(parsed.shareId);
+        // Replacing the live DOM for the same persisted anchor is not the
+        // owner ending the session. Keep remote viewers in retry mode while
+        // the old peer connections are closed and the new host comes online.
+        if (previous) {
+            this.unregisterHost(parsed.shareId, previous, { notify: false });
+        }
+        const carried = this.rebuildHosts.get(parsed.shareId);
+        if (carried) this.rebuildHosts.delete(parsed.shareId);
         const host = {
             descriptor: parsed,
             content,
-            entityId,
-            shareEnabled: true,
-            allowControl: false,
+            entityId: entityId || null,
+            // `entityId` is the currently attached world surface and becomes
+            // null when an owned anchor is deleted/retracted. Remember the
+            // last anchor separately so undo can rebuild that exact identity
+            // without allowing a copied descriptor to take over the session.
+            anchorEntityId: entityId || null,
+            shareEnabled: carried?.shareEnabled ?? true,
+            allowControl: carried?.allowControl ?? false,
+            lifecycleId: carried?.lifecycleId || randomOpaqueId(),
+            revision: carried?.revision || 1,
             surfaceId: content._gridBrowserPanel?.activeSurfaceId || null,
             captureSurfaceId: null,
             stream: null,
             capturePromise: null,
+            capturePromiseSurfaceId: null,
             peers: new Map(),
-            viewers: new Set(),
+            viewers: new Set(carried?.viewers || []),
             requestAt: new Map(),
             requestSignedAt: new Map(),
-            inputGenerations: new Map(),
+            inputGenerations: new Map(carried?.inputGenerations || []),
+            inputSequences: new Map(carried?.inputSequences || []),
+            negotiations: new Map(),
             inputGate: createSharedBrowserInputGate()
         };
         this.hosts.set(parsed.shareId, host);
         return host;
     }
 
-    setHostEntity(shareId, entityId) {
+    setHostEntity(shareId, entityId, expected = null) {
         const host = this.hosts.get(shareId);
-        if (!host) return false;
+        if (!host || (expected && host !== expected)) return false;
+        const wasPlaced = Boolean(host.entityId);
         host.entityId = entityId || null;
+        if (host.entityId) host.anchorEntityId = host.entityId;
         if (!host.entityId) {
+            this._advanceHostRevision(host);
             void this._broadcastHostState(host, 'Shared browser left the world', {
                 sharing: false
             });
             this._closeHostPeers(host);
             this._stopCapture(host);
+        } else if (!wasPlaced) {
+            this._advanceHostRevision(host);
+            void this._broadcastHostState(host, 'Shared browser returned', {
+                sharing: host.shareEnabled,
+                reconnect: true
+            });
         }
         return true;
     }
 
-    async setHostSurface(shareId, surfaceId) {
+    async setHostSurface(shareId, surfaceId, expected = null) {
         const host = this.hosts.get(shareId);
-        if (!host || host.surfaceId === surfaceId) return false;
+        if (!host || (expected && host !== expected) || host.surfaceId === surfaceId) {
+            return false;
+        }
         host.surfaceId = surfaceId || null;
+        const requestedSurfaceId = host.surfaceId;
         if (!host.stream) return true;
         if (!host.surfaceId) {
             this._stopCapture(host);
             this._closeHostPeers(host);
-            await this._broadcastHostState(host, 'Shared page unavailable');
+            this._advanceHostRevision(host);
+            await this._broadcastHostState(host, 'Shared page unavailable', {
+                reconnect: true
+            });
             return true;
         }
+        // Inputs are authored against the page currently visible to the
+        // viewer. Invalidate every media negotiation before capture can switch
+        // tracks, so a delayed click from the previous tab cannot land on the
+        // replacement page.
+        host.negotiations?.clear();
+        let replacement = null;
         try {
-            const replacement = await this._captureHost(host, { replace: true });
-            if (replacement) return true;
+            replacement = await this._captureHost(host, { replace: true });
         } catch (error) {
+            if (this.hosts.get(shareId) !== host
+                || host.surfaceId !== requestedSurfaceId) return false;
             console.warn('[Browser] Could not switch the shared capture:', error?.message || error);
+        }
+        // A same-anchor rebuild or another tab switch can finish while capture
+        // is awaiting Electron. Its completion owns the replacement; this stale
+        // call must not stop tracks or publish state for the old host/surface.
+        if (this.hosts.get(shareId) !== host
+            || host.surfaceId !== requestedSurfaceId) return false;
+        if (replacement && host.captureSurfaceId === requestedSurfaceId) {
+            this._closeHostPeers(host);
+            if ((host.viewers?.size || 0) === 0) {
+                this._stopCapture(host);
+                return true;
+            }
+            this._advanceHostRevision(host);
+            await this._broadcastHostState(host, 'Shared page changed — reconnecting…', {
+                reconnect: true
+            });
+            return true;
         }
         // Never leave peers watching the previous tab after the owner's active
         // tab has changed. If the replacement cannot be captured, stop at the
         // boundary and let viewers reconnect to the right surface later.
         this._stopCapture(host);
         this._closeHostPeers(host);
-        await this._broadcastHostState(host, 'Capture unavailable — reconnecting…');
+        this._advanceHostRevision(host);
+        await this._broadcastHostState(host, 'Capture unavailable — reconnecting…', {
+            reconnect: true
+        });
         return true;
     }
 
-    async setHostShareEnabled(shareId, enabled) {
+    async setHostShareEnabled(shareId, enabled, expected = null) {
         const host = this.hosts.get(shareId);
-        if (!host) return false;
+        if (!host || (expected && host !== expected)) return false;
         const next = enabled === true;
         if (host.shareEnabled === next) return true;
         host.shareEnabled = next;
+        this._advanceHostRevision(host);
         if (!next) {
             host.allowControl = false;
             await this._broadcastHostState(host, 'Sharing paused');
@@ -545,10 +786,11 @@ export class SharedBrowserManager {
         return true;
     }
 
-    async setHostControl(shareId, enabled) {
+    async setHostControl(shareId, enabled, expected = null) {
         const host = this.hosts.get(shareId);
-        if (!host || !host.shareEnabled) return false;
+        if (!host || (expected && host !== expected) || !host.shareEnabled) return false;
         host.allowControl = enabled === true;
+        this._advanceHostRevision(host);
         await this._broadcastHostState(
             host,
             host.allowControl ? 'Remote control allowed' : 'View only'
@@ -556,25 +798,59 @@ export class SharedBrowserManager {
         return true;
     }
 
-    unregisterHost(shareId) {
+    isHostAnchorLive(shareId, expected = null) {
         const host = this.hosts.get(shareId);
-        if (!host) return false;
+        if (!host || (expected && host !== expected) || !host.entityId) return false;
+        return Boolean(
+            this.grid.modules.get('core.entities')?.api?.get?.(host.entityId)
+        );
+    }
+
+    unregisterHost(shareId, expected = null, options = null) {
+        const host = this.hosts.get(shareId);
+        if (!host || (expected && host !== expected)) return false;
         this.hosts.delete(shareId);
-        void this._broadcastHostState(host, 'Owner stopped sharing', { sharing: false });
+        this._advanceHostRevision(host);
+        if (options?.notify === false) {
+            const record = this._hostRebuildState(host);
+            if (record) this.rebuildHosts.set(shareId, record);
+            void this._broadcastHostState(host, 'Host reconnecting…', {
+                sharing: host.shareEnabled,
+                reconnect: true
+            });
+        } else {
+            this.rebuildHosts.delete(shareId);
+            void this._broadcastHostState(host, 'Owner stopped sharing', { sharing: false });
+        }
         this._closeHostPeers(host);
         this._stopCapture(host);
         host.inputGate.clear();
         return true;
     }
 
+    canCreateViewer(descriptor, ownerKey, { entityId = null } = {}) {
+        const parsed = parseSharedBrowserParams(descriptor);
+        if (!parsed || !isSharedBrowserActorId(ownerKey)) return false;
+        if (this.hosts.has(parsed.shareId)) return false;
+        const existing = this.viewers.get(parsed.shareId);
+        return !existing
+            || ((existing.entityId || null) === (entityId || null)
+                && existing.ownerKey === ownerKey);
+    }
+
     createViewer(descriptor, ownerKey, { entityId = null } = {}) {
         const parsed = parseSharedBrowserParams(descriptor);
         if (!parsed || !isSharedBrowserActorId(ownerKey)) return null;
-        this.unregisterViewer(parsed.shareId);
+        if (!this.canCreateViewer(parsed, ownerKey, { entityId })) return null;
+        const previous = this.viewers.get(parsed.shareId);
+        if (previous) this.unregisterViewer(parsed.shareId, previous);
+        let viewer = null;
         const controller = buildSharedBrowserViewer(parsed, this.document, {
-            onInput: (input) => this._queueViewerInput(parsed.shareId, input)
+            onInput: (input) => {
+                if (viewer) this._queueViewerInput(parsed.shareId, input, viewer);
+            }
         });
-        const viewer = {
+        viewer = {
             descriptor: parsed,
             ownerKey,
             entityId,
@@ -582,62 +858,142 @@ export class SharedBrowserManager {
             pc: null,
             sequence: 0,
             inputGeneration: randomOpaqueId(),
+            negotiationId: null,
+            negotiationLifecycleId: null,
+            probeNegotiationId: null,
+            lifecycleId: null,
             sendChain: Promise.resolve(),
             requestedAt: 0,
             retryMs: 1_500,
             retryTimer: null,
+            revision: 0,
+            peerRevision: null,
+            peerNegotiationId: null,
+            peerLifecycleId: null,
+            mediaReady: false,
+            reconnectLifecycleId: null,
+            reconnectRevision: 0,
             allowControl: false,
-            sharing: true
+            sharing: true,
+            resumeOnOwnerJoin: false
         };
         this.viewers.set(parsed.shareId, viewer);
         this._requestViewer(viewer);
+        // Preserve createViewer's element return contract while giving the
+        // owning window an opaque identity token for stale-disposal fencing.
+        Object.defineProperty(controller.element, '_gridSharedBrowserRegistration', {
+            value: viewer,
+            configurable: true
+        });
         return controller.element;
     }
 
-    unregisterViewer(shareId) {
+    unregisterViewer(shareId, expected = null) {
         const viewer = this.viewers.get(shareId);
-        if (!viewer) return false;
+        if (!viewer || (expected && viewer !== expected)) return false;
         this.viewers.delete(shareId);
         if (viewer.retryTimer) {
             clearTimeout(viewer.retryTimer);
             this.timers.delete(viewer.retryTimer);
             viewer.retryTimer = null;
         }
+        const hasCurrentNegotiation = isSharedBrowserOpaqueId(viewer.negotiationId);
+        const lifecycleMatchesCurrentNegotiation = !hasCurrentNegotiation
+            || viewer.negotiationLifecycleId === viewer.lifecycleId;
         void this._send(viewer.ownerKey, SHARED_BROWSER_SIGNAL.leave, {
-            ...viewer.descriptor
+            ...viewer.descriptor,
+            inputGeneration: viewer.inputGeneration,
+            ...(hasCurrentNegotiation
+                ? { negotiationId: viewer.negotiationId }
+                : {}),
+            ...(lifecycleMatchesCurrentNegotiation
+                && isSharedBrowserOpaqueId(viewer.lifecycleId)
+                ? { lifecycleId: viewer.lifecycleId }
+                : {})
         });
         this._closeViewerPeer(viewer);
         viewer.controller.destroy();
         return true;
     }
 
-    _requestViewer(viewer) {
+    _requestViewer(viewer, { allowPaused = false } = {}) {
+        const pausedProbe = allowPaused === true && viewer?.sharing === false;
         if (this.destroyed
-            || !viewer.sharing
+            || (!viewer.sharing && !pausedProbe)
             || this.viewers.get(viewer.descriptor.shareId) !== viewer) return;
+        if (pausedProbe && isSharedBrowserOpaqueId(viewer.probeNegotiationId)) return;
         const now = Date.now();
         if (now - viewer.requestedAt < 1_000) return;
         viewer.requestedAt = now;
-        viewer.controller.setState({ status: 'Requesting live view…' });
+        // A proactive reconnect may supersede a request while its retry is
+        // already armed. Retire that timer here so this request can install a
+        // full-delay retry instead of inheriting a near-expiry callback that
+        // is then swallowed by the one-second request throttle.
+        if (viewer.retryTimer) {
+            clearTimeout(viewer.retryTimer);
+            this.timers.delete(viewer.retryTimer);
+            viewer.retryTimer = null;
+        }
+        // A matching peer join may proactively renegotiate while the old PC
+        // still exists. Retire it before minting the new request so its later
+        // failure callback cannot invalidate the new negotiation.
+        if (viewer.pc) this._closeViewerPeer(viewer);
+        this._clearPendingIceRoute(viewer.descriptor, viewer.ownerKey);
+        const negotiationId = randomOpaqueId();
+        viewer.negotiationId = negotiationId;
+        viewer.negotiationLifecycleId = null;
+        viewer.probeNegotiationId = pausedProbe ? negotiationId : null;
+        viewer.mediaReady = false;
+        viewer.allowControl = false;
+        const requestIsCurrent = () => (
+            !this.destroyed
+            && (viewer.sharing || viewer.probeNegotiationId === negotiationId)
+            && this.viewers.get(viewer.descriptor.shareId) === viewer
+            && viewer.negotiationId === negotiationId
+            && !(viewer.pc && viewer.peerNegotiationId === negotiationId)
+        );
+        viewer.controller.setState({
+            allowControl: false,
+            status: pausedProbe ? 'Checking owner state…' : 'Requesting live view…'
+        });
         void Promise.resolve(this._send(viewer.ownerKey, SHARED_BROWSER_SIGNAL.request, {
             ...viewer.descriptor,
-            inputGeneration: viewer.inputGeneration
+            inputGeneration: viewer.inputGeneration,
+            negotiationId
         })).then((sent) => {
-            if (!sent) viewer.controller.setState({ status: 'Waiting for the owner…' });
+            if (requestIsCurrent() && !sent) {
+                viewer.controller.setState({ status: 'Waiting for the owner…' });
+            }
         }).catch(() => {
-            viewer.controller.setState({ status: 'Waiting for the owner…' });
-        }).finally(() => this._scheduleViewerRetry(viewer));
+            if (requestIsCurrent()) {
+                viewer.controller.setState({ status: 'Waiting for the owner…' });
+            }
+        }).finally(() => {
+            if (requestIsCurrent()) {
+                this._scheduleViewerRetry(viewer, { allowPaused: pausedProbe });
+            }
+        });
     }
 
-    _scheduleViewerRetry(viewer) {
+    _scheduleViewerRetry(viewer, { allowPaused = false } = {}) {
+        const pausedProbe = allowPaused === true && viewer?.sharing === false;
         if (this.destroyed
-            || !viewer.sharing
+            || (!viewer.sharing && !pausedProbe)
             || this.viewers.get(viewer.descriptor.shareId) !== viewer) return;
         if (viewer.retryTimer) return;
         const timer = setTimeout(() => {
             this.timers.delete(timer);
             if (viewer.retryTimer === timer) viewer.retryTimer = null;
             if (viewer.pc) return;
+            if (!viewer.sharing) {
+                if (!pausedProbe) return;
+                viewer.negotiationId = null;
+                viewer.negotiationLifecycleId = null;
+                viewer.probeNegotiationId = null;
+                viewer.requestedAt = 0;
+                this._requestViewer(viewer, { allowPaused: true });
+                return;
+            }
             this._requestViewer(viewer);
         }, viewer.retryMs);
         this.timers.add(timer);
@@ -648,7 +1004,17 @@ export class SharedBrowserManager {
     async _captureHost(host, { replace = false } = {}) {
         if (!host.shareEnabled || !host.surfaceId) return null;
         if (!replace && host.stream && host.captureSurfaceId === host.surfaceId) return host.stream;
-        if (host.capturePromise) return host.capturePromise;
+        if (host.capturePromise) {
+            if (host.capturePromiseSurfaceId === host.surfaceId) {
+                return host.capturePromise;
+            }
+            // A newer tab switch must not treat the older surface's shared
+            // promise as its own successful capture. Wait for that work to
+            // settle, then capture whichever surface is current now.
+            try { await host.capturePromise; } catch { /* superseded capture */ }
+            if (!host.shareEnabled || !host.surfaceId) return null;
+            return this._captureHost(host, { replace });
+        }
         const surfaceId = host.surfaceId;
         const attempt = (async () => {
             const prepared = await this.bridge?.prepareCapture?.(
@@ -677,25 +1043,37 @@ export class SharedBrowserManager {
                 track.addEventListener?.('ended', () => {
                     if (host.stream !== stream) return;
                     this._stopCapture(host);
+                    this._advanceHostRevision(host);
                     void this._broadcastHostState(
                         host,
                         'Capture interrupted — reconnecting…',
-                        { sharing: host.shareEnabled }
+                        { sharing: host.shareEnabled, reconnect: true }
                     );
                     this._closeHostPeers(host);
                 }, { once: true });
             }
             if (previous && previous !== stream) {
-                await this._replaceHostTracks(host, stream);
-                previous.getTracks?.().forEach((track) => track.stop());
+                try {
+                    await this._replaceHostTracks(host, stream);
+                } finally {
+                    // Once the replacement is published as host.stream, the
+                    // previous capture is no longer reachable. Stop it even if
+                    // one sender rejects replaceTrack; setHostSurface will then
+                    // close peers and stop the replacement as its safe fallback.
+                    previous.getTracks?.().forEach((track) => track.stop());
+                }
             }
             return stream;
         })();
         host.capturePromise = attempt;
+        host.capturePromiseSurfaceId = surfaceId;
         try {
             return await attempt;
         } finally {
-            if (host.capturePromise === attempt) host.capturePromise = null;
+            if (host.capturePromise === attempt) {
+                host.capturePromise = null;
+                host.capturePromiseSurfaceId = null;
+            }
         }
     }
 
@@ -716,7 +1094,15 @@ export class SharedBrowserManager {
         stream?.getTracks?.().forEach((track) => track.stop());
     }
 
-    _makePeerConnection({ publicKey, descriptor, onTrack = null }) {
+    _makePeerConnection({
+        publicKey,
+        descriptor,
+        inputGeneration,
+        negotiationId,
+        lifecycleId,
+        revision,
+        onTrack = null
+    }) {
         if (typeof this.RTCPeerConnection !== 'function') {
             throw new Error('WebRTC is unavailable');
         }
@@ -731,6 +1117,10 @@ export class SharedBrowserManager {
             if (!candidate) return;
             void this._send(publicKey, SHARED_BROWSER_SIGNAL.ice, {
                 ...descriptor,
+                inputGeneration,
+                negotiationId,
+                lifecycleId,
+                revision,
                 candidate
             });
         };
@@ -745,7 +1135,8 @@ export class SharedBrowserManager {
         if (!host
             || !this._matches(payload, host)
             || !this._canView(event.signer, host, { requireSharing: false })) return false;
-        if (!isSharedBrowserOpaqueId(payload.inputGeneration)) return false;
+        if (!isSharedBrowserOpaqueId(payload.inputGeneration)
+            || !isSharedBrowserOpaqueId(payload.negotiationId)) return false;
         if (!host.requestAt) host.requestAt = new Map();
         if (!host.requestSignedAt) host.requestSignedAt = new Map();
         const requestedAt = Number(event.receivedNetworkAt) || Date.now();
@@ -796,45 +1187,114 @@ export class SharedBrowserManager {
         if (host.inputGenerations.get(event.signer) !== payload.inputGeneration) {
             host.inputGate.forget(event.signer);
             host.inputGenerations.set(event.signer, payload.inputGeneration);
+            host.inputSequences?.delete(event.signer);
         }
+        if (!host.negotiations) host.negotiations = new Map();
+        if (host.negotiations.get(event.signer) !== payload.negotiationId) {
+            this._clearPendingIceRoute(host.descriptor, event.signer);
+        }
+        host.negotiations.set(event.signer, payload.negotiationId);
         host.viewers.add(event.signer);
         if (!host.shareEnabled) {
             await this._sendHostState(host, event.signer, 'Sharing paused', { sharing: false });
             return false;
         }
+        const negotiationRevision = this._hostRevision(host);
+        const lifecycleId = this._hostLifecycleId(host);
+        const inputGeneration = payload.inputGeneration;
+        const negotiationId = payload.negotiationId;
+        let peer = null;
         try {
             const stream = await this._captureHost(host);
             if (!stream
+                || this.hosts.get(host.descriptor.shareId) !== host
+                || host.stream !== stream
+                || host.captureSurfaceId !== host.surfaceId
+                || host.inputGenerations.get(event.signer) !== inputGeneration
+                || host.negotiations.get(event.signer) !== negotiationId
                 || !host.viewers.has(event.signer)
-                || !this._canView(event.signer, host)) return false;
+                || !this._canView(event.signer, host)) {
+                if (this.hosts.get(host.descriptor.shareId) === host
+                    && (host.viewers?.size || 0) === 0
+                    && host.peers.size === 0) {
+                    this._stopCapture(host);
+                }
+                return false;
+            }
             this._closeHostPeer(host, event.signer);
             const pc = this._makePeerConnection({
                 publicKey: event.signer,
-                descriptor: host.descriptor
+                descriptor: host.descriptor,
+                inputGeneration,
+                negotiationId,
+                lifecycleId,
+                revision: negotiationRevision
             });
-            host.peers.set(event.signer, { pc, peerId: event.fromPeerId });
+            peer = {
+                pc,
+                peerId: event.fromPeerId,
+                inputGeneration,
+                negotiationId,
+                lifecycleId,
+                revision: negotiationRevision
+            };
+            host.peers.set(event.signer, peer);
             pc.onconnectionstatechange = () => {
                 if (pc.connectionState === 'failed' || pc.connectionState === 'closed') {
-                    this._closeHostPeer(host, event.signer);
+                    this._closeHostPeer(host, event.signer, peer);
                 }
             };
             for (const track of stream.getTracks?.() || []) pc.addTrack(track, stream);
-            await this._drainIce(host.descriptor, event.signer, pc);
+            await this._drainIce(
+                host.descriptor,
+                event.signer,
+                inputGeneration,
+                negotiationId,
+                lifecycleId,
+                pc
+            );
             const offer = await pc.createOffer();
             await pc.setLocalDescription(offer);
+            if (this.hosts.get(host.descriptor.shareId) !== host
+                || host.stream !== stream
+                || host.inputGenerations.get(event.signer) !== inputGeneration
+                || host.negotiations.get(event.signer) !== negotiationId
+                || host.peers.get(event.signer) !== peer
+                || !this._canView(event.signer, host)) {
+                this._closeHostPeer(host, event.signer, peer);
+                return false;
+            }
             await this._send(event.signer, SHARED_BROWSER_SIGNAL.offer, {
                 ...host.descriptor,
+                inputGeneration,
+                negotiationId,
+                lifecycleId,
+                revision: negotiationRevision,
                 sdp: offer.sdp,
                 sharing: host.shareEnabled,
                 allowControl: host.allowControl
             });
+            if (this.hosts.get(host.descriptor.shareId) !== host
+                || host.stream !== stream
+                || host.inputGenerations.get(event.signer) !== inputGeneration
+                || host.negotiations.get(event.signer) !== negotiationId
+                || host.peers.get(event.signer) !== peer
+                || !this._canView(event.signer, host)) {
+                this._closeHostPeer(host, event.signer, peer);
+                return false;
+            }
             await this._sendHostState(host, event.signer, 'Live');
             return true;
         } catch (error) {
             console.warn('[Browser] Could not start shared browser stream:', error?.message || error);
-            await this._sendHostState(host, event.signer, 'Capture unavailable', {
-                sharing: host.shareEnabled
-            });
+            if (peer) this._closeHostPeer(host, event.signer, peer);
+            if (this.hosts.get(host.descriptor.shareId) === host
+                && host.inputGenerations.get(event.signer) === inputGeneration
+                && host.negotiations.get(event.signer) === negotiationId) {
+                await this._sendHostState(host, event.signer, 'Capture unavailable', {
+                    sharing: host.shareEnabled
+                });
+            }
             return false;
         }
     }
@@ -846,7 +1306,29 @@ export class SharedBrowserManager {
         const sdp = normalizeSharedBrowserSdp(payload?.sdp);
         if (!sdp) return false;
         const viewer = this.viewers.get(payload?.shareId);
-        if (!viewer || event.signer !== viewer.ownerKey || !this._matches(payload, viewer)) return false;
+        const revision = normalizeLifecycleRevision(payload?.revision);
+        const inputGeneration = payload?.inputGeneration;
+        const negotiationId = payload?.negotiationId;
+        const lifecycleId = payload?.lifecycleId;
+        const isPausedProbe = viewer?.sharing === false
+            && viewer?.probeNegotiationId === negotiationId;
+        if (!viewer
+            || event.signer !== viewer.ownerKey
+            || !this._matches(payload, viewer)
+            || inputGeneration !== viewer.inputGeneration
+            || negotiationId !== viewer.negotiationId
+            || !isSharedBrowserOpaqueId(negotiationId)
+            || !isSharedBrowserOpaqueId(lifecycleId)
+            || !revision
+            || (viewer.sharing === false && !isPausedProbe)
+            || payload.sharing === false) return false;
+        if (!this._acceptViewerLifecycle(viewer, payload)) return false;
+        if (isPausedProbe) viewer.probeNegotiationId = null;
+        viewer.resumeOnOwnerJoin = false;
+        // One request has one offer. A replay must not replace an in-flight or
+        // established peer and race its async cleanup against the replacement.
+        if (viewer.pc && viewer.peerNegotiationId === negotiationId) return false;
+        let pc = null;
         try {
             if (viewer.retryTimer) {
                 clearTimeout(viewer.retryTimer);
@@ -855,41 +1337,99 @@ export class SharedBrowserManager {
             }
             viewer.retryMs = 1_500;
             this._closeViewerPeer(viewer, { clearIce: false });
-            const pc = this._makePeerConnection({
+            pc = this._makePeerConnection({
                 publicKey: viewer.ownerKey,
                 descriptor: viewer.descriptor,
+                inputGeneration,
+                negotiationId,
+                lifecycleId,
+                revision,
                 onTrack: (trackEvent) => {
+                    if (viewer.pc !== pc
+                        || viewer.peerNegotiationId !== negotiationId
+                        || viewer.peerLifecycleId !== lifecycleId) return;
                     const stream = trackEvent.streams?.[0]
                         || (typeof MediaStream === 'function' ? new MediaStream([trackEvent.track]) : null);
-                    if (stream) viewer.controller.setStream(stream);
+                    if (stream) {
+                        viewer.controller.setStream(stream);
+                        if (trackEvent.track?.kind === 'video'
+                            || (stream.getVideoTracks?.().length || 0) > 0) {
+                            viewer.mediaReady = true;
+                        }
+                    }
                 }
             });
             viewer.pc = pc;
+            viewer.peerRevision = revision;
+            viewer.peerNegotiationId = negotiationId;
+            viewer.peerLifecycleId = lifecycleId;
+            // A control-only state can legitimately overtake the offer. Finish
+            // the media negotiation, but never roll its newer permissions back
+            // to the offer's older lifecycle snapshot.
+            if (revision >= (viewer.revision || 0)) {
+                viewer.revision = revision;
+                viewer.sharing = payload.sharing !== false;
+                viewer.allowControl = payload.allowControl === true;
+            }
             pc.onconnectionstatechange = () => {
                 if (pc.connectionState !== 'failed' && pc.connectionState !== 'closed') return;
-                if (viewer.pc === pc) this._closeViewerPeer(viewer);
-                this._scheduleViewerRetry(viewer);
+                const closed = this._closeViewerPeer(viewer, {
+                    expectedPc: pc,
+                    invalidateNegotiation: true
+                });
+                if (closed) this._scheduleViewerRetry(viewer);
             };
-            viewer.sharing = payload.sharing !== false;
-            viewer.allowControl = payload.allowControl === true;
             viewer.controller.setState({
                 sharing: viewer.sharing,
                 allowControl: viewer.allowControl,
                 status: 'Connecting media…'
             });
             await pc.setRemoteDescription({ type: 'offer', sdp });
-            await this._drainIce(viewer.descriptor, viewer.ownerKey, pc);
+            await this._drainIce(
+                viewer.descriptor,
+                viewer.ownerKey,
+                inputGeneration,
+                negotiationId,
+                lifecycleId,
+                pc
+            );
             const answer = await pc.createAnswer();
             await pc.setLocalDescription(answer);
+            if (this.viewers.get(viewer.descriptor.shareId) !== viewer
+                || viewer.pc !== pc
+                || viewer.peerRevision !== revision
+                || viewer.peerNegotiationId !== negotiationId
+                || viewer.peerLifecycleId !== lifecycleId
+                || viewer.lifecycleId !== lifecycleId
+                || viewer.negotiationId !== negotiationId
+                || viewer.sharing === false
+                || inputGeneration !== viewer.inputGeneration) {
+                this._closeViewerPeer(viewer, { expectedPc: pc });
+                return false;
+            }
             await this._send(viewer.ownerKey, SHARED_BROWSER_SIGNAL.answer, {
                 ...viewer.descriptor,
+                inputGeneration,
+                negotiationId,
+                lifecycleId,
+                revision,
                 sdp: answer.sdp
             });
             return true;
         } catch (error) {
-            viewer.controller.setState({ status: 'Could not connect — retrying…' });
-            this._closeViewerPeer(viewer);
-            this._scheduleViewerRetry(viewer);
+            const ownsAttempt = this.viewers.get(viewer.descriptor.shareId) === viewer
+                && viewer.negotiationId === negotiationId
+                && (!pc || viewer.pc === pc);
+            if (ownsAttempt) {
+                viewer.controller.setState({ status: 'Could not connect — retrying…' });
+                this._closeViewerPeer(viewer, {
+                    expectedPc: pc,
+                    invalidateNegotiation: true
+                });
+                this._scheduleViewerRetry(viewer);
+            } else if (pc) {
+                try { pc.close(); } catch { /* stale offer */ }
+            }
             return false;
         }
     }
@@ -902,23 +1442,60 @@ export class SharedBrowserManager {
         if (!sdp) return false;
         const host = this.hosts.get(payload?.shareId);
         const peer = host?.peers.get(event.signer);
+        const revision = normalizeLifecycleRevision(payload?.revision);
+        const lifecycleId = payload?.lifecycleId;
         if (!host
             || !peer
             || !host.shareEnabled
             || !this._matches(payload, host)
+            || !isSharedBrowserOpaqueId(lifecycleId)
+            || lifecycleId !== this._hostLifecycleId(host)
+            || lifecycleId !== peer.lifecycleId
+            || payload.inputGeneration !== host.inputGenerations?.get(event.signer)
+            || payload.inputGeneration !== peer.inputGeneration
+            || payload.negotiationId !== host.negotiations?.get(event.signer)
+            || payload.negotiationId !== peer.negotiationId
+            || !isSharedBrowserOpaqueId(payload.negotiationId)
+            || !revision
+            || revision !== peer.revision
             || !this._canView(event.signer, host)) return false;
         try {
             await peer.pc.setRemoteDescription({ type: 'answer', sdp });
-            await this._drainIce(host.descriptor, event.signer, peer.pc);
+            await this._drainIce(
+                host.descriptor,
+                event.signer,
+                peer.inputGeneration,
+                peer.negotiationId,
+                lifecycleId,
+                peer.pc
+            );
+            if (this.hosts.get(host.descriptor.shareId) !== host
+                || host.peers.get(event.signer) !== peer
+                || host.inputGenerations?.get(event.signer) !== peer.inputGeneration
+                || host.negotiations?.get(event.signer) !== peer.negotiationId
+                || this._hostLifecycleId(host) !== lifecycleId
+                || !host.shareEnabled
+                || !this._canView(event.signer, host)) {
+                this._closeHostPeer(host, event.signer, peer);
+                return false;
+            }
             return true;
         } catch {
-            this._closeHostPeer(host, event.signer);
+            this._closeHostPeer(host, event.signer, peer);
             return false;
         }
     }
 
-    _iceKey(descriptor, publicKey) {
-        return `${descriptor.shareId}:${descriptor.generation}:${publicKey}`;
+    _iceKey(descriptor, publicKey, inputGeneration, negotiationId, lifecycleId) {
+        return `${descriptor.shareId}:${descriptor.generation}:${publicKey}:` +
+            `${inputGeneration}:${negotiationId}:${lifecycleId}`;
+    }
+
+    _clearPendingIceRoute(descriptor, publicKey) {
+        const prefix = `${descriptor.shareId}:${descriptor.generation}:${publicKey}:`;
+        for (const key of this.pendingIce.keys()) {
+            if (key.startsWith(prefix)) this.pendingIce.delete(key);
+        }
     }
 
     async _onIce(event) {
@@ -926,31 +1503,91 @@ export class SharedBrowserManager {
             || !this._acceptSignalRate(event, SHARED_BROWSER_SIGNAL.ice)) return false;
         const payload = event.payload;
         const candidate = normalizeSharedBrowserIceCandidate(payload?.candidate);
-        if (!candidate) return false;
+        const revision = normalizeLifecycleRevision(payload?.revision);
+        const lifecycleId = payload?.lifecycleId;
+        if (!candidate
+            || !revision
+            || !isSharedBrowserOpaqueId(payload?.inputGeneration)
+            || !isSharedBrowserOpaqueId(payload?.negotiationId)
+            || !isSharedBrowserOpaqueId(lifecycleId)) {
+            return false;
+        }
         const host = this.hosts.get(payload.shareId);
         if (host && this._matches(payload, host)) {
             if (!host.viewers?.has(event.signer)
+                || lifecycleId !== this._hostLifecycleId(host)
+                || payload.inputGeneration !== host.inputGenerations?.get(event.signer)
+                || payload.negotiationId !== host.negotiations?.get(event.signer)
                 || !this._canView(event.signer, host, { requireSharing: false })) return false;
             const peer = host.peers.get(event.signer);
+            if (!peer
+                || peer.inputGeneration !== payload.inputGeneration
+                || peer.negotiationId !== payload.negotiationId
+                || peer.lifecycleId !== lifecycleId
+                || peer.revision !== revision) return false;
             if (peer?.pc?.remoteDescription) {
                 try { await peer.pc.addIceCandidate(candidate); return true; } catch { return false; }
             }
-            this._queueIce(host.descriptor, event.signer, candidate);
+            this._queueIce(
+                host.descriptor,
+                event.signer,
+                payload.inputGeneration,
+                payload.negotiationId,
+                lifecycleId,
+                candidate
+            );
             return true;
         }
         const viewer = this.viewers.get(payload.shareId);
-        if (viewer && event.signer === viewer.ownerKey && this._matches(payload, viewer)) {
+        if (viewer
+            && event.signer === viewer.ownerKey
+            && this._matches(payload, viewer)
+            && payload.inputGeneration === viewer.inputGeneration
+            && payload.negotiationId === viewer.negotiationId) {
             if (viewer.pc?.remoteDescription) {
+                if (viewer.peerRevision !== revision
+                    || viewer.peerNegotiationId !== payload.negotiationId
+                    || viewer.peerLifecycleId !== lifecycleId) return false;
                 try { await viewer.pc.addIceCandidate(candidate); return true; } catch { return false; }
             }
-            this._queueIce(viewer.descriptor, viewer.ownerKey, candidate);
+            if (!this._acceptViewerLifecycle(viewer, payload)) return false;
+            this._queueIce(
+                viewer.descriptor,
+                viewer.ownerKey,
+                viewer.inputGeneration,
+                viewer.negotiationId,
+                lifecycleId,
+                candidate
+            );
             return true;
         }
         return false;
     }
 
-    _queueIce(descriptor, publicKey, candidate) {
-        const key = this._iceKey(descriptor, publicKey);
+    _queueIce(
+        descriptor,
+        publicKey,
+        inputGeneration,
+        negotiationId,
+        lifecycleId,
+        candidate
+    ) {
+        const routePrefix = `${descriptor.shareId}:${descriptor.generation}:${publicKey}:` +
+            `${inputGeneration}:${negotiationId}:`;
+        const key = this._iceKey(
+            descriptor,
+            publicKey,
+            inputGeneration,
+            negotiationId,
+            lifecycleId
+        );
+        // A negotiation may bind to only one host lifecycle. Bound pre-offer
+        // candidate memory even when delayed epochs race for the same request.
+        for (const pendingKey of this.pendingIce.keys()) {
+            if (pendingKey !== key && pendingKey.startsWith(routePrefix)) {
+                this.pendingIce.delete(pendingKey);
+            }
+        }
         const queue = this.pendingIce.get(key) || [];
         if (queue.length < SHARED_BROWSER_SIGNAL_LIMITS.maxPendingIceCandidates) {
             queue.push(candidate);
@@ -958,8 +1595,21 @@ export class SharedBrowserManager {
         this.pendingIce.set(key, queue);
     }
 
-    async _drainIce(descriptor, publicKey, pc) {
-        const key = this._iceKey(descriptor, publicKey);
+    async _drainIce(
+        descriptor,
+        publicKey,
+        inputGeneration,
+        negotiationId,
+        lifecycleId,
+        pc
+    ) {
+        const key = this._iceKey(
+            descriptor,
+            publicKey,
+            inputGeneration,
+            negotiationId,
+            lifecycleId
+        );
         const queue = this.pendingIce.get(key) || [];
         this.pendingIce.delete(key);
         for (const candidate of queue) {
@@ -971,7 +1621,29 @@ export class SharedBrowserManager {
         if (!this._validEvent(event)) return false;
         const payload = event.payload;
         const viewer = this.viewers.get(payload?.shareId);
-        if (!viewer || event.signer !== viewer.ownerKey || !this._matches(payload, viewer)) return false;
+        const revision = normalizeLifecycleRevision(payload?.revision);
+        const lifecycleId = payload?.lifecycleId;
+        if (!viewer
+            || event.signer !== viewer.ownerKey
+            || !this._matches(payload, viewer)
+            || payload.inputGeneration !== viewer.inputGeneration
+            || !revision
+            || !isSharedBrowserOpaqueId(lifecycleId)
+            || (payload.negotiationId != null
+                && !isSharedBrowserOpaqueId(payload.negotiationId))) return false;
+        if (!this._acceptViewerLifecycle(viewer, payload)
+            || revision < (viewer.revision || 0)) return false;
+        if (viewer.retryTimer) {
+            clearTimeout(viewer.retryTimer);
+            this.timers.delete(viewer.retryTimer);
+            viewer.retryTimer = null;
+        }
+        viewer.retryMs = 1_500;
+        if (payload.negotiationId === viewer.probeNegotiationId) {
+            viewer.probeNegotiationId = null;
+        }
+        viewer.revision = revision;
+        viewer.resumeOnOwnerJoin = false;
         viewer.sharing = payload.sharing !== false;
         viewer.allowControl = payload.allowControl === true;
         viewer.controller.setState({
@@ -979,8 +1651,37 @@ export class SharedBrowserManager {
             allowControl: viewer.allowControl,
             status: payload.status || (viewer.sharing ? 'Live' : 'Sharing paused')
         });
-        if (!viewer.sharing) this._closeViewerPeer(viewer);
-        else if (!viewer.pc) this._scheduleViewerRetry(viewer);
+        const peerSupersedesReconnect = payload.reconnect === true
+            && viewer.pc
+            && viewer.peerLifecycleId === lifecycleId
+            && Number(viewer.peerRevision) >= revision;
+        const reconnectAlreadyApplied = payload.reconnect === true
+            && viewer.reconnectLifecycleId === lifecycleId
+            && Number(viewer.reconnectRevision) >= revision;
+        const shouldReconnect = payload.reconnect === true
+            && !peerSupersedesReconnect
+            && !reconnectAlreadyApplied;
+        if (payload.reconnect === true
+            && (shouldReconnect || peerSupersedesReconnect)) {
+            viewer.reconnectLifecycleId = lifecycleId;
+            viewer.reconnectRevision = revision;
+        }
+        if (!viewer.sharing) {
+            this._closeViewerPeer(viewer, { invalidateNegotiation: true });
+        }
+        else if (shouldReconnect) {
+            if (viewer.retryTimer) {
+                clearTimeout(viewer.retryTimer);
+                this.timers.delete(viewer.retryTimer);
+                viewer.retryTimer = null;
+            }
+            this._closeViewerPeer(viewer, { invalidateNegotiation: true });
+            viewer.requestedAt = 0;
+            viewer.retryMs = 1_500;
+            this._requestViewer(viewer);
+        } else if (!viewer.pc) {
+            this._scheduleViewerRetry(viewer);
+        }
         return true;
     }
 
@@ -988,16 +1689,28 @@ export class SharedBrowserManager {
         if (!this._validEvent(event)) return false;
         const payload = event.payload;
         const host = this.hosts.get(payload?.shareId);
+        const peer = host?.peers.get(event.signer);
         if (!host
             || !this._matches(payload, host)
             || payload.actor !== event.signer
+            || payload.lifecycleId !== this._hostLifecycleId(host)
+            || !isSharedBrowserOpaqueId(payload.negotiationId)
+            || payload.negotiationId !== host.negotiations?.get(event.signer)
+            || payload.negotiationId !== peer?.negotiationId
+            || payload.lifecycleId !== peer?.lifecycleId
             || payload.inputGeneration !== host.inputGenerations?.get(event.signer)) return false;
+        if (!host.inputSequences) host.inputSequences = new Map();
+        const receivedSequence = Number(payload.sequence);
+        const previousSequence = Number(host.inputSequences.get(event.signer)) || 0;
+        if (!Number.isSafeInteger(receivedSequence)
+            || receivedSequence <= previousSequence) return false;
         const parsed = host.inputGate.accept(payload, {
             shareId: host.descriptor.shareId,
             generation: host.descriptor.generation,
             actor: event.signer,
             inputGeneration: payload.inputGeneration
         });
+        if (parsed.valid) host.inputSequences.set(event.signer, parsed.sequence);
         // Consume ordering before consulting the mutable authorization flags.
         // An input that arrived while control was being revoked must not become
         // replayable if control is granted again inside the freshness window.
@@ -1021,20 +1734,33 @@ export class SharedBrowserManager {
         return result?.accepted === true;
     }
 
-    _queueViewerInput(shareId, input) {
+    _queueViewerInput(shareId, input, expected = null) {
         const viewer = this.viewers.get(shareId);
-        if (!viewer?.allowControl || !viewer.sharing) return false;
+        if (!viewer
+            || (expected && viewer !== expected)
+            || !viewer.allowControl
+            || !viewer.sharing
+            || viewer.mediaReady !== true
+            || !isSharedBrowserOpaqueId(viewer.negotiationId)
+            || !isSharedBrowserOpaqueId(viewer.lifecycleId)) return false;
         const actor = this._currentKey();
         if (!isSharedBrowserActorId(actor)) return false;
+        const lifecycleId = viewer.lifecycleId;
+        const negotiationId = viewer.negotiationId;
         viewer.sendChain = viewer.sendChain
             .catch(() => {})
             .then(async () => {
-                if (this.viewers.get(shareId) !== viewer || !viewer.allowControl) return false;
+                if (this.viewers.get(shareId) !== viewer
+                    || !viewer.allowControl
+                    || viewer.negotiationId !== negotiationId
+                    || viewer.lifecycleId !== lifecycleId) return false;
                 const sequence = ++viewer.sequence;
                 return await this._send(viewer.ownerKey, SHARED_BROWSER_SIGNAL.input, {
                     ...viewer.descriptor,
                     actor,
                     inputGeneration: viewer.inputGeneration,
+                    negotiationId,
+                    lifecycleId,
                     sequence,
                     input
                 });
@@ -1043,8 +1769,15 @@ export class SharedBrowserManager {
     }
 
     async _sendHostState(host, publicKey, status, overrides = {}) {
+        const inputGeneration = host.inputGenerations?.get(publicKey);
+        if (!isSharedBrowserOpaqueId(inputGeneration)) return false;
+        const negotiationId = host.negotiations?.get(publicKey);
         return await this._send(publicKey, SHARED_BROWSER_SIGNAL.state, {
             ...host.descriptor,
+            inputGeneration,
+            lifecycleId: this._hostLifecycleId(host),
+            ...(isSharedBrowserOpaqueId(negotiationId) ? { negotiationId } : {}),
+            revision: this._hostRevision(host),
             sharing: host.shareEnabled,
             allowControl: host.allowControl,
             status,
@@ -1063,7 +1796,18 @@ export class SharedBrowserManager {
         if (!this._validEvent(event)) return false;
         const payload = event.payload;
         const host = this.hosts.get(payload?.shareId);
-        if (!host || !this._matches(payload, host)) return false;
+        const lifecycleMatches = isSharedBrowserOpaqueId(payload?.lifecycleId)
+            && payload.lifecycleId === this._hostLifecycleId(host);
+        const pendingNegotiationMatches = payload?.lifecycleId == null
+            && isSharedBrowserOpaqueId(payload?.negotiationId)
+            && host?.negotiations?.get(event.signer) === payload.negotiationId;
+        if (!host
+            || !this._matches(payload, host)
+            || !isSharedBrowserOpaqueId(payload?.inputGeneration)
+            || (!lifecycleMatches && !pendingNegotiationMatches)
+            || host.inputGenerations?.get(event.signer) !== payload.inputGeneration) {
+            return false;
+        }
         this._forgetHostViewer(host, event.signer);
         return true;
     }
@@ -1076,7 +1820,15 @@ export class SharedBrowserManager {
         }
         for (const viewer of this.viewers.values()) {
             if (viewer.ownerKey !== publicKey) continue;
-            this._closeViewerPeer(viewer);
+            if (viewer.retryTimer) {
+                clearTimeout(viewer.retryTimer);
+                this.timers.delete(viewer.retryTimer);
+                viewer.retryTimer = null;
+            }
+            viewer.resumeOnOwnerJoin = viewer.sharing === true;
+            viewer.sharing = false;
+            viewer.allowControl = false;
+            this._closeViewerPeer(viewer, { invalidateNegotiation: true });
             viewer.controller.setState({ status: 'Owner left', sharing: false });
         }
     }
@@ -1084,16 +1836,42 @@ export class SharedBrowserManager {
     _onPeerJoined(peer) {
         if (!peer?.publicKey) return;
         for (const viewer of this.viewers.values()) {
-            if (viewer.ownerKey === peer.publicKey) this._requestViewer(viewer);
+            if (viewer.ownerKey !== peer.publicKey) continue;
+            if (viewer.resumeOnOwnerJoin) {
+                viewer.resumeOnOwnerJoin = false;
+                viewer.sharing = true;
+                viewer.allowControl = false;
+            }
+            if (!viewer.sharing
+                && isSharedBrowserOpaqueId(viewer.probeNegotiationId)) continue;
+            if (viewer.retryTimer) {
+                clearTimeout(viewer.retryTimer);
+                this.timers.delete(viewer.retryTimer);
+                viewer.retryTimer = null;
+            }
+            viewer.requestedAt = 0;
+            viewer.retryMs = 1_500;
+            this._requestViewer(viewer, { allowPaused: !viewer.sharing });
         }
     }
 
-    _closeHostPeer(host, publicKey) {
+    _closeHostPeer(host, publicKey, expectedPeer = null) {
         const peer = host.peers.get(publicKey);
-        if (!peer) return false;
+        if (!peer || (expectedPeer && peer !== expectedPeer)) {
+            if (expectedPeer) {
+                try { expectedPeer.pc.close(); } catch { /* stale peer */ }
+            }
+            return false;
+        }
         host.peers.delete(publicKey);
         try { peer.pc.close(); } catch { /* already closed */ }
-        this.pendingIce.delete(this._iceKey(host.descriptor, publicKey));
+        this.pendingIce.delete(this._iceKey(
+            host.descriptor,
+            publicKey,
+            peer.inputGeneration,
+            peer.negotiationId,
+            peer.lifecycleId
+        ));
         return true;
     }
 
@@ -1101,19 +1879,37 @@ export class SharedBrowserManager {
         for (const publicKey of [...host.peers.keys()]) this._closeHostPeer(host, publicKey);
     }
 
-    _closeViewerPeer(viewer, { clearIce = true } = {}) {
+    _closeViewerPeer(viewer, {
+        clearIce = true,
+        expectedPc = null,
+        invalidateNegotiation = false
+    } = {}) {
         const pc = viewer.pc;
+        if (expectedPc && pc !== expectedPc) {
+            try { expectedPc.close(); } catch { /* stale peer */ }
+            return false;
+        }
         viewer.pc = null;
+        viewer.peerRevision = null;
+        viewer.peerNegotiationId = null;
+        viewer.peerLifecycleId = null;
+        viewer.mediaReady = false;
+        if (invalidateNegotiation) {
+            viewer.negotiationId = null;
+            viewer.negotiationLifecycleId = null;
+            viewer.probeNegotiationId = null;
+        }
         if (pc) {
             try { pc.close(); } catch { /* already closed */ }
         }
         viewer.controller.setStream(null);
         if (clearIce) {
-            this.pendingIce.delete(this._iceKey(viewer.descriptor, viewer.ownerKey));
+            this._clearPendingIceRoute(viewer.descriptor, viewer.ownerKey);
         }
+        return true;
     }
 
-    destroy() {
+    destroy(options = null) {
         this.destroyed = true;
         for (const [event, handler] of Object.entries(this.handlers || {})) {
             this.boundNetwork?.off?.(event, handler);
@@ -1125,7 +1921,9 @@ export class SharedBrowserManager {
         for (const timer of this.timers) clearTimeout(timer);
         this.timers.clear();
         for (const shareId of [...this.viewers.keys()]) this.unregisterViewer(shareId);
-        for (const shareId of [...this.hosts.keys()]) this.unregisterHost(shareId);
+        for (const shareId of [...this.hosts.keys()]) {
+            this.unregisterHost(shareId, null, options);
+        }
         this.pendingIce.clear();
         this.signalRates.clear();
     }

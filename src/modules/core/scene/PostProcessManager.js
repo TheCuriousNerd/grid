@@ -936,7 +936,10 @@ export class PostProcessManager {
         const delta = Number.isFinite(Number(deltaTime))
             ? Math.max(0, Number(deltaTime))
             : 0;
-        const sharedSeconds = Number(this.getSharedTimeSeconds?.());
+        const sharedValue = this.getSharedTimeSeconds?.();
+        const sharedSeconds = sharedValue === null || sharedValue === undefined
+            ? Number.NaN
+            : Number(sharedValue);
         if (Number.isFinite(sharedSeconds)) {
             const day = 24 * 60 * 60;
             this.elapsedTime = ((sharedSeconds % day) + day) % day;

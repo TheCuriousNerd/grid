@@ -1335,6 +1335,54 @@ test('a pinned Properties window shows unavailable state and reconnects on same-
     object.mesh.material.dispose();
 });
 
+test('placed-window duplication applies a kind-specific params transform before spawn', (t) => {
+    const harness = createHarness(t);
+    const source = {
+        id: 'shared-browser-anchor',
+        type: 'core:window',
+        data: {
+            owner: 'browser-owner',
+            kind: 'core.browser:shared',
+            params: {
+                version: 1,
+                shareId: 'source_share_1234567890',
+                generation: 'source_generation_123456'
+            }
+        },
+        position: new THREE.Vector3(1, 2, 3),
+        rotation: new THREE.Euler(0.1, 0.2, 0.3),
+        scale: new THREE.Vector3(1, 1, 1)
+    };
+    const fresh = {
+        version: 1,
+        shareId: 'fresh_share_12345678901',
+        generation: 'fresh_generation_1234567'
+    };
+    let received = null;
+    harness.windowManager.duplicateWindowParams = (kind, params, context) => {
+        received = { kind, params, context };
+        return structuredClone(fresh);
+    };
+    const interactions = new WorldInteractions(harness.grid, harness.windowManager);
+    const copy = interactions._cloneData(source, { x: 1, y: 0, z: -1 });
+
+    assert.deepEqual(copy.params, fresh);
+    assert.notEqual(copy.params, fresh, 'the duplication boundary keeps serializable ownership');
+    assert.deepEqual(source.data.params, {
+        version: 1,
+        shareId: 'source_share_1234567890',
+        generation: 'source_generation_123456'
+    });
+    assert.equal(received.kind, 'core.browser:shared');
+    assert.equal(received.context.entity, source);
+    assert.equal(copy.owner, undefined);
+    assert.deepEqual(copy.position, { x: 2, y: 2, z: 2 });
+
+    harness.windowManager.duplicateWindowParams = () => null;
+    assert.equal(interactions._cloneData(source), null,
+        'a kind can fail closed instead of aliasing unsafe source params');
+});
+
 test('an owned placed Properties window persists its selected tab on the anchor', (t) => {
     const object = makeEntity('placed-target', 'core:cube', { name: 'Placed Target' });
     object.position = new THREE.Vector3();
