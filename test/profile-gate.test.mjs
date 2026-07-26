@@ -7,6 +7,145 @@ function makeGate() {
     return new ProfileGate(null, {});
 }
 
+// Just enough DOM for the gate: it builds elements, nests them, and swaps the
+// panel's children. Nothing here needs layout or real events.
+class FakeElement {
+    constructor(tagName) {
+        this.tagName = tagName;
+        this.children = [];
+        this.parentElement = null;
+        this.attributes = new Map();
+        this.listeners = new Map();
+        this.className = '';
+        this.textContent = '';
+        this.style = { display: '', setProperty() {} };
+        this.classList = {
+            add: (...names) => {
+                const classes = new Set(this.className.split(' ').filter(Boolean));
+                for (const name of names) classes.add(name);
+                this.className = [...classes].join(' ');
+            },
+            remove: (...names) => {
+                const classes = this.className.split(' ').filter(Boolean);
+                this.className = classes.filter((name) => !names.includes(name)).join(' ');
+            },
+            contains: (name) => this.className.split(' ').includes(name)
+        };
+    }
+
+    appendChild(child) {
+        child.parentElement?.removeChild?.(child);
+        child.parentElement = this;
+        this.children.push(child);
+        return child;
+    }
+
+    append(...nodes) {
+        for (const node of nodes) {
+            if (typeof node === 'string') this.textContent += node;
+            else this.appendChild(node);
+        }
+    }
+
+    replaceChildren(...nodes) {
+        for (const child of this.children) child.parentElement = null;
+        this.children = [];
+        this.append(...nodes);
+    }
+
+    removeChild(child) {
+        const index = this.children.indexOf(child);
+        if (index >= 0) this.children.splice(index, 1);
+        child.parentElement = null;
+    }
+
+    remove() {
+        this.parentElement?.removeChild(this);
+    }
+
+    setAttribute(name, value) { this.attributes.set(name, String(value)); }
+    getAttribute(name) { return this.attributes.has(name) ? this.attributes.get(name) : null; }
+    addEventListener(type, listener) {
+        if (!this.listeners.has(type)) this.listeners.set(type, new Set());
+        this.listeners.get(type).add(listener);
+    }
+
+    focus() {}
+
+    *walk() {
+        for (const child of this.children) {
+            yield child;
+            yield* child.walk();
+        }
+    }
+}
+
+class FakeDocument {
+    constructor() {
+        this.head = new FakeElement('head');
+        this.body = new FakeElement('body');
+    }
+
+    createElement(tagName) { return new FakeElement(tagName); }
+
+    getElementById(id) {
+        for (const node of [...this.head.walk(), ...this.body.walk()]) {
+            if (node.id === id) return node;
+        }
+        return null;
+    }
+}
+
+function findNode(document, predicate) {
+    for (const node of document.body.walk()) {
+        if (predicate(node)) return node;
+    }
+    return null;
+}
+
+function makeProfile(id, name) {
+    return {
+        id,
+        name,
+        color: '#6366f1',
+        publicKey: `04${id.repeat(4)}`,
+        lastUsed: Date.now(),
+        guest: false
+    };
+}
+
+function makeManagerStub({ profiles = [], lastUsedId = null, stored = {}, pending = null } = {}) {
+    return {
+        pending,
+        reads: [],
+        getProfiles: () => profiles.map((profile) => ({ ...profile })),
+        getLegacyProfile: () => null,
+        getLastUsedProfileId: () => lastUsedId,
+        getPendingDiscoverable() { return this.pending; },
+        setPendingDiscoverable(value) {
+            this.pending = value === null ? null : value === true;
+            return this.pending;
+        },
+        async readStartupDiscoverable(profileId) {
+            this.reads.push(profileId);
+            const saved = stored[profileId ?? 'unscoped'];
+            return saved === undefined ? null : saved;
+        }
+    };
+}
+
+// The switch repaints from an awaited read, two microtasks past the render.
+async function settle() {
+    for (let i = 0; i < 4; i++) await Promise.resolve();
+}
+
+function switchState(gate) {
+    return {
+        on: gate.discoverSwitch.getAttribute('aria-checked') === 'true',
+        className: gate.discoverSwitch.className
+    };
+}
+
 function makeButton(label) {
     return { textContent: label, disabled: false, isConnected: true };
 }
@@ -77,4 +216,112 @@ test('profile actions complete and surface errors without a requestAnimationFram
     assert.equal(button.disabled, false);
     assert.equal(button.textContent, 'Unlock Profile');
     assert.equal(gate._busy, false);
+});
+
+test('the corner switch follows the profile each view would open', async () => {
+    const document = new FakeDocument();
+    const alex = makeProfile('aaaaaaaa', 'Alex');
+    const hidden = makeProfile('bbbbbbbb', 'Hidden');
+    const manager = makeManagerStub({
+        profiles: [alex, hidden],
+        lastUsedId: alex.id,
+        stored: { [alex.id]: true, [hidden.id]: false }
+    });
+    const gate = new ProfileGate(manager, document);
+
+    gate.open({});
+    await settle();
+    assert.equal(switchState(gate).on, true);
+    assert.equal(manager.reads.at(-1), alex.id);
+
+    const card = findNode(document, (node) =>
+        node.getAttribute('aria-label') === 'Unlock Hidden');
+    card.onclick();
+    await settle();
+
+    // Untouched, the switch reports what that profile actually saved, and
+    // nothing is staged for the session.
+    assert.equal(switchState(gate).on, false);
+    assert.equal(switchState(gate).className, 'profile-discover-switch');
+    assert.equal(manager.pending, null);
+});
+
+test('touching the switch stages the choice and stops following the selection', async () => {
+    const document = new FakeDocument();
+    const alex = makeProfile('aaaaaaaa', 'Alex');
+    const hidden = makeProfile('bbbbbbbb', 'Hidden');
+    const manager = makeManagerStub({
+        profiles: [alex, hidden],
+        lastUsedId: alex.id,
+        stored: { [alex.id]: true, [hidden.id]: false }
+    });
+    const gate = new ProfileGate(manager, document);
+
+    gate.open({});
+    await settle();
+    gate.discoverSwitch.onclick();
+    assert.equal(manager.pending, false);
+    assert.equal(switchState(gate).on, false);
+
+    // A profile whose saved preference is the opposite must not silently
+    // overwrite what the user just chose for this launch.
+    findNode(document, (node) => node.getAttribute('aria-label') === 'Unlock Alex').onclick();
+    await settle();
+    assert.equal(switchState(gate).on, false);
+    assert.equal(manager.pending, false);
+
+    gate.discoverSwitch.onclick();
+    assert.equal(manager.pending, true);
+    assert.equal(switchState(gate).on, true);
+    assert.equal(switchState(gate).className, 'profile-discover-switch on');
+});
+
+test('a launch flag owns the switch instead of the stored preference', async () => {
+    const document = new FakeDocument();
+    const alex = makeProfile('aaaaaaaa', 'Alex');
+    const manager = makeManagerStub({
+        profiles: [alex],
+        lastUsedId: alex.id,
+        stored: { [alex.id]: true },
+        pending: false
+    });
+    const gate = new ProfileGate(manager, document);
+
+    gate.open({});
+    await settle();
+    assert.equal(switchState(gate).on, false);
+    assert.equal(manager.pending, false);
+});
+
+test('a guest launch failure is shown once on the picker it falls back to', async () => {
+    const document = new FakeDocument();
+    const manager = makeManagerStub({
+        profiles: [makeProfile('aaaaaaaa', 'Alex')],
+        lastUsedId: 'aaaaaaaa'
+    });
+    const gate = new ProfileGate(manager, document);
+
+    gate.setNotice('Guest profile vault is damaged');
+    gate.open({});
+    await settle();
+    assert.ok(findNode(document, (node) =>
+        node.textContent === 'Guest profile vault is damaged'));
+
+    gate._renderPicker();
+    assert.equal(findNode(document, (node) =>
+        node.textContent === 'Guest profile vault is damaged'), null);
+});
+
+test('the switch is withdrawn when the profile store is unreachable', async () => {
+    const document = new FakeDocument();
+    const gate = new ProfileGate(makeManagerStub(), document);
+
+    gate.open({});
+    await settle();
+    assert.ok(gate.discoverSwitch);
+
+    gate.showFatalError(new Error('storage offline'));
+    assert.equal(gate.discoverSwitch, null);
+    assert.equal(findNode(document, (node) =>
+        node.className?.startsWith?.('profile-discover-switch')), null);
 });

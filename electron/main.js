@@ -12,6 +12,7 @@ import {
 } from './browser-panels.js';
 import { createBrowsedSessionHardener } from './browser-session.js';
 import { openExternalBrowser, setupExternalBrowserWindows } from './browser-windows.js';
+import { launchQueryParams, parseLaunchFlags } from './launch-flags.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -25,6 +26,11 @@ const userDataPath = isDevLocalData
 const dataDir = path.join(userDataPath, 'grid_data');
 
 console.log(`Data directory: ${dataDir} (dev local: ${isDevLocalData})`);
+
+const launchFlags = parseLaunchFlags(process.argv);
+if (launchFlags.guest || launchFlags.discoverable !== null) {
+    console.log(`Launch flags: guest=${launchFlags.guest}, discoverable=${launchFlags.discoverable ?? 'profile default'}`);
+}
 
 let serverPort = 312;
 let createFileReferenceToken = null;
@@ -291,10 +297,13 @@ const createWindow = () => {
         gridWindowGenerations.delete(win);
     });
 
-    const queryInfo = `?serverPort=${serverPort}`;
+    const query = new URLSearchParams({
+        serverPort: String(serverPort),
+        ...launchQueryParams(launchFlags)
+    });
     const targetUrl = isViteRendererDev
-        ? `http://localhost:5173${queryInfo}`
-        : `http://localhost:${serverPort}/index.html${queryInfo}`;
+        ? `http://localhost:5173/?${query}`
+        : `http://localhost:${serverPort}/index.html?${query}`;
     gridWindowOrigins.set(win, new URL(targetUrl).origin);
 
     // In dev, load vite server

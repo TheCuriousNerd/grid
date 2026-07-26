@@ -6,6 +6,47 @@ profile password must unlock the signing identity before Grid connects. A guest
 profile is the explicit exception: it reopens without a password for fast local
 access and can later be upgraded in place without changing its identity or data.
 
+## Launch flags
+
+The desktop app accepts two flags that decide how a window starts. Electron
+forwards them to the renderer as boot parameters (`?guest=1&discoverable=0`), so
+a browser launch can use the same query string:
+
+| Flag | Boot parameter | Effect |
+|---|---|---|
+| `--guest` | `guest=1` | Opens the guest profile immediately, creating it on first run, without showing the picker |
+| `--discoverable` / `--discoverable=off`, `--hidden` | `discoverable=1` / `discoverable=0` | Starts the session announced to the local network, or hidden, whichever the flag says |
+
+```bash
+npm run build
+DEV_LOCAL_DATA=true node_modules/.bin/electron electron/main.js --guest --discoverable=off
+```
+
+A value that is neither an on- nor an off-spelling is ignored rather than
+guessed, so a typo cannot announce a session that asked to stay hidden. Switch
+Profile, Make New Profile, and Lock Profile strip both parameters, so leaving a
+session always reaches the picker even in a window launched straight into a
+guest.
+
+## Discoverability before unlock
+
+Discoverability is stored per profile in `profile_<id>_user_settings.json`, and
+`core.network` reads it before it opens its socket, so a session enters in the
+state it last left. Two places set it:
+
+- The **Discoverable** switch in the corner of the profile picker. Untouched, it
+  shows what the profile the current view would open saved last time. Touched,
+  it stages that choice for whichever profile is actually entered — the picker
+  never writes to a profile that is not opened. This is the only way to enter
+  hidden from the first frame.
+- **Network panel → Discoverable** (`N`), or `net discoverable on|off`, once a
+  session is running.
+
+A launch flag overrides the stored value for the profile it opens and is saved
+there, so the next launch without flags keeps that state. When the hidden
+setting cannot be written, Grid refuses to enter the profile rather than
+connecting more visibly than asked; the opposite direction only warns.
+
 ## Where profile data lives
 
 Production Electron uses:
@@ -63,7 +104,7 @@ platform equivalent) when the whole data directory needs protection.
 ## Switching, locking, and migration
 
 The Escape menu owns session actions: **Switch Profile**, **Make New Profile**,
-and **Lock Profile**. Leaving a profile unloads modules in reverse order so
+and **Lock Profile**. All three drop the launch parameters described above. Leaving a profile unloads modules in reverse order so
 spaces and message history flush before the in-memory signing identity is
 dropped, then reloads the profile picker.
 

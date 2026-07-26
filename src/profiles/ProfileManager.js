@@ -1,9 +1,14 @@
 import { argon2id } from 'hash-wasm';
 
 import { normalizeAvatarDisc } from '../core/avatarDisc.js';
+import { parseLaunchOptions, stripLaunchParams } from '../core/launchOptions.js';
+import { profileScopedFile } from '../modules/core/storage/StorageManager.js';
 import { ProfileGate } from './ProfileGate.js';
 
 const INDEX_FILE = 'profiles_index.json';
+// core.storage owns this document once the engine runs. The gate only ever
+// touches its `discoverable` key, and only for the profile being opened.
+const USER_SETTINGS_FILE = 'user_settings.json';
 const BACKUP_FORMAT = 'grid-profile';
 const INDEX_VERSION = 1;
 const VAULT_VERSION = 1;
@@ -61,6 +66,10 @@ function normalizeColor(value, fallback) {
 
 function clone(value) {
     return value === undefined ? undefined : JSON.parse(JSON.stringify(value));
+}
+
+function isSettingsDocument(value) {
+    return !!value && typeof value === 'object' && !Array.isArray(value);
 }
 
 function profileFile(id) {
@@ -169,13 +178,36 @@ export class ProfileManager {
         this.index = { version: INDEX_VERSION, lastUsedId: null, profiles: [] };
         this.session = null;
         this._legacy = null;
+        // Set only when a launch flag or the gate's switch asked for a specific
+        // startup discoverability. While it is null every profile keeps the
+        // preference it saved for itself, so one profile's choice at the picker
+        // can never change another one's.
+        this._pendingDiscoverable = null;
         this.gate = new ProfileGate(this, documentRef);
     }
 
     async start() {
         await this._loadIndex();
         this._legacy = this._readLegacyProfile();
-        const action = new URLSearchParams(this.location?.search || '').get('profileAction');
+        const params = new URLSearchParams(this.location?.search || '');
+        const action = params.get('profileAction');
+        const launch = parseLaunchOptions(this.location?.search || '');
+        if (launch.discoverable !== null) this.setPendingDiscoverable(launch.discoverable);
+
+        // An explicit "make a new profile" exit still wins over a stale guest
+        // parameter, so Switch Profile → Make New Profile cannot loop back into
+        // the guest the window was launched with.
+        if (launch.guest && action !== 'create') {
+            try {
+                const session = await this.enterGuestProfile();
+                this._clearActionFromUrl();
+                return session;
+            } catch (error) {
+                console.warn('[Profiles] Guest launch could not open a guest profile:', error);
+                this.gate.setNotice(error?.message || 'Could not open a guest profile');
+            }
+        }
+
         const session = await this.gate.open({ action });
         this._clearActionFromUrl();
         return session;
@@ -191,6 +223,84 @@ export class ProfileManager {
 
     getSession() {
         return this.session ? clone(this.session) : null;
+    }
+
+    getLastUsedProfileId() {
+        return this.index.lastUsedId || null;
+    }
+
+    // --- Startup discoverability ---
+    //
+    // The saved value belongs to the profile, and core.network reads it from
+    // the same settings document once the engine boots. The gate can only read
+    // and write it directly because it runs before core.storage exists.
+
+    getPendingDiscoverable() {
+        return this._pendingDiscoverable;
+    }
+
+    setPendingDiscoverable(value) {
+        this._pendingDiscoverable = value === null ? null : value === true;
+        return this._pendingDiscoverable;
+    }
+
+    // Returns null when the profile has never stored a preference, so callers
+    // can show Grid's own default instead of inventing one.
+    async readStartupDiscoverable(profileId = null) {
+        const descriptor = profileId
+            ? this.index.profiles.find((profile) => profile.id === profileId)
+            : null;
+        if (profileId && !descriptor) return null;
+        const settings = await this._readProfileSettings(descriptor);
+        return typeof settings?.discoverable === 'boolean' ? settings.discoverable : null;
+    }
+
+    async _readProfileSettings(descriptor) {
+        const scoped = descriptor
+            ? await this._loadSettingsFile(profileScopedFile(descriptor.id, USER_SETTINGS_FILE))
+            : null;
+        if (scoped) return scoped;
+        // A profile secured from the older plaintext install, and an install
+        // that predates profiles entirely, both still keep their settings in
+        // the unprefixed document until core.storage migrates it.
+        if (descriptor && !descriptor.legacyFiles) return null;
+        return await this._loadSettingsFile(USER_SETTINGS_FILE);
+    }
+
+    async _loadSettingsFile(filename) {
+        try {
+            const settings = await this.transport.load(filename);
+            return isSettingsDocument(settings) ? settings : null;
+        } catch (error) {
+            console.warn('[Profiles] Could not read stored settings:', error);
+            return null;
+        }
+    }
+
+    async _applyPendingDiscoverable(descriptor) {
+        const value = this._pendingDiscoverable;
+        if (value === null) return;
+        try {
+            // Writing the whole document keeps a legacy profile's other
+            // settings intact: core.storage's later migration skips a scoped
+            // file that already exists and then removes the unprefixed copy.
+            const settings = await this._readProfileSettings(descriptor) || {};
+            if (settings.discoverable !== value) {
+                await this.transport.save(
+                    profileScopedFile(descriptor.id, USER_SETTINGS_FILE),
+                    { ...settings, discoverable: value }
+                );
+            }
+        } catch (error) {
+            // Entering more visible than the user asked for is the one failure
+            // worth refusing the session over. The opposite direction only
+            // costs discoverability, which the Network panel can restore.
+            if (value === false) {
+                throw new Error('Could not save the hidden startup setting, so Grid did not enter this profile');
+            }
+            console.warn('[Profiles] Could not save the discoverable startup setting:', error);
+        }
+        this._pendingDiscoverable = null;
     }
 
     _getRuntimeIdentity() {
@@ -527,6 +637,9 @@ export class ProfileManager {
 
         const url = new URL(this.location.href);
         url.searchParams.delete('profileAction');
+        // Leaving a profile must always land on the picker, even in a window
+        // that was launched straight into a guest.
+        stripLaunchParams(url);
         if (action === 'create') url.searchParams.set('profileAction', 'create');
         this.location.assign(url.toString());
     }
@@ -708,6 +821,9 @@ export class ProfileManager {
     }
 
     async _activate(descriptor, payload, key, runtimeIdentity = null) {
+        // Before the session exists, so core.network's first identify frame
+        // already carries the discoverability the user asked for.
+        await this._applyPendingDiscoverable(descriptor);
         this.#vaultKey = key;
         this.#vaultPayload = clone(payload);
         this.#runtimeIdentity = runtimeIdentity || await this._validateIdentityPair(payload.identity);

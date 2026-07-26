@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import { ProfileManager, ProfileFiles } from '../src/profiles/ProfileManager.js';
-import { StorageManager } from '../src/modules/core/storage/StorageManager.js';
+import { profileScopedFile, StorageManager } from '../src/modules/core/storage/StorageManager.js';
 
 const TEST_KDF = {
     iterations: 1,
@@ -50,15 +50,30 @@ class MemoryStorage {
     key(index) { return [...this.data.keys()][index] ?? null; }
 }
 
-function makeManager(transport, storage = new MemoryStorage()) {
+function makeManager(transport, storage = new MemoryStorage(), { search = '' } = {}) {
     return new ProfileManager({
         transport,
         storage,
         kdf: TEST_KDF,
         documentRef: null,
-        locationRef: { search: '', href: 'http://localhost:312/' },
+        locationRef: { search, href: `http://localhost:312/${search}` },
         historyRef: null
     });
+}
+
+// start() must never reach the picker on a guest launch, so the gate is
+// replaced with one that fails the test if it is opened.
+function refuseGate(manager) {
+    const notices = [];
+    manager.gate = {
+        open: () => assert.fail('the profile picker opened during a guest launch'),
+        setNotice: (message) => notices.push(message)
+    };
+    return notices;
+}
+
+function settingsFor(transport, profileId) {
+    return transport.files.get(profileScopedFile(profileId, 'user_settings.json')) || null;
 }
 
 async function generateLegacyIdentity() {
@@ -418,4 +433,181 @@ test('legacy migration markers remain retryable when the profile index write fai
     assert.equal(await storageManager.completeLegacyFileMigration(), false);
     assert.equal(storageManager.legacyFiles, true);
     assert.equal(retrySession.legacyFiles, true);
+});
+
+test('a guest launch opens the guest profile without the picker and reuses it next time', async () => {
+    const transport = new MemoryTransport();
+    const manager = makeManager(transport, new MemoryStorage(), { search: '?guest=1' });
+    refuseGate(manager);
+
+    const session = await manager.start();
+    assert.equal(session.isGuest, true);
+    assert.equal(manager.getProfiles().length, 1);
+
+    const relaunch = makeManager(transport, new MemoryStorage(), { search: '?guest=1' });
+    refuseGate(relaunch);
+    const second = await relaunch.start();
+    assert.equal(second.profileId, session.profileId);
+    assert.equal(relaunch.getProfiles().length, 1);
+});
+
+test('a guest launch that cannot open a guest falls back to the picker with the reason', async () => {
+    const transport = new MemoryTransport();
+    const manager = makeManager(transport, new MemoryStorage(), { search: '?guest=1' });
+    transport.failNextSave('profiles_index.json');
+    const notices = [];
+    manager.gate = {
+        open: async () => 'picker-session',
+        setNotice: (message) => notices.push(message)
+    };
+
+    assert.equal(await manager.start(), 'picker-session');
+    assert.equal(notices.length, 1);
+    assert.match(notices[0], /profiles_index\.json/);
+});
+
+test('launch discoverability is stored for the profile the window opens', async () => {
+    const transport = new MemoryTransport();
+    const manager = makeManager(transport, new MemoryStorage(), { search: '?guest=1&discoverable=off' });
+    refuseGate(manager);
+
+    const session = await manager.start();
+    assert.equal(settingsFor(transport, session.profileId).discoverable, false);
+    assert.equal(manager.getPendingDiscoverable(), null);
+    assert.equal(await manager.readStartupDiscoverable(session.profileId), false);
+
+    // A later launch without the flag keeps whatever the profile last stored,
+    // which is what core.network reads when it connects.
+    const relaunch = makeManager(transport, new MemoryStorage(), { search: '?guest=1' });
+    refuseGate(relaunch);
+    const second = await relaunch.start();
+    assert.equal(settingsFor(transport, second.profileId).discoverable, false);
+});
+
+test('an unrecognized discoverable value is ignored instead of guessed', async () => {
+    const transport = new MemoryTransport();
+    const manager = makeManager(transport, new MemoryStorage(), { search: '?guest=1&discoverable=maybe' });
+    refuseGate(manager);
+
+    const session = await manager.start();
+    assert.equal(manager.getPendingDiscoverable(), null);
+    assert.equal(settingsFor(transport, session.profileId), null);
+});
+
+test('the picker switch writes only to the profile that is actually opened', async () => {
+    const transport = new MemoryTransport();
+    const manager = makeManager(transport);
+    await manager._loadIndex();
+    const first = await manager.createProfile({ name: 'First', password: 'first profile password' });
+    const second = await manager.createProfile({ name: 'Second', password: 'second profile password' });
+
+    // Chosen while the picker was offering the last-used profile, then a
+    // different profile is unlocked.
+    manager.setPendingDiscoverable(false);
+    await manager.unlockProfile(first.profileId, 'first profile password');
+
+    assert.equal(settingsFor(transport, first.profileId).discoverable, false);
+    assert.equal(settingsFor(transport, second.profileId), null);
+    assert.equal(manager.getPendingDiscoverable(), null);
+
+    // An untouched switch leaves every stored preference alone.
+    await manager.unlockProfile(second.profileId, 'second profile password');
+    assert.equal(settingsFor(transport, second.profileId), null);
+});
+
+test('a hidden startup that cannot be saved refuses the session and stays retryable', async (t) => {
+    const warnings = [];
+    const originalWarn = console.warn;
+    console.warn = (...args) => warnings.push(args.join(' '));
+    t.after(() => { console.warn = originalWarn; });
+
+    const transport = new MemoryTransport();
+    const manager = makeManager(transport);
+    await manager._loadIndex();
+    const created = await manager.createProfile({ name: 'Hidden', password: 'hidden profile password' });
+    const settingsFile = profileScopedFile(created.profileId, 'user_settings.json');
+
+    manager.setPendingDiscoverable(false);
+    transport.failNextSave(settingsFile);
+    const before = manager.getSession();
+    await assert.rejects(
+        manager.unlockProfile(created.profileId, 'hidden profile password'),
+        /did not enter this profile/
+    );
+    // The gate never reaches _finish, so no session is handed to the engine.
+    assert.deepEqual(manager.getSession(), before);
+    assert.equal(manager.getPendingDiscoverable(), false);
+
+    const retried = await manager.unlockProfile(created.profileId, 'hidden profile password');
+    assert.equal(retried.profileId, created.profileId);
+    assert.equal(settingsFor(transport, created.profileId).discoverable, false);
+
+    // The opposite direction only costs discoverability, so it warns and enters.
+    manager.setPendingDiscoverable(true);
+    transport.failNextSave(settingsFile);
+    assert.ok(await manager.unlockProfile(created.profileId, 'hidden profile password'));
+    assert.equal(settingsFor(transport, created.profileId).discoverable, false);
+    assert.ok(warnings.some((line) => line.includes('discoverable startup setting')));
+});
+
+test('startup discoverability merges into a legacy profile settings document', async () => {
+    const originalIdentity = await generateLegacyIdentity();
+    const storage = new MemoryStorage({
+        'grid:identity': JSON.stringify(originalIdentity),
+        'grid:userProfile': JSON.stringify({
+            id: originalIdentity.publicKeyHex.slice(0, 32),
+            publicKey: originalIdentity.publicKeyHex,
+            name: 'Existing User'
+        })
+    });
+    const transport = new MemoryTransport();
+    await transport.save('user_settings.json', { cameraFov: 90, discoverable: true, walkMode: true });
+
+    const manager = makeManager(transport, storage);
+    await manager._loadIndex();
+    manager._legacy = manager._readLegacyProfile();
+    manager.setPendingDiscoverable(false);
+    const session = await manager.secureLegacyProfile('legacy secure password');
+
+    // core.storage's migration skips a scoped document that already exists and
+    // then deletes the unprefixed one, so the copy has to carry every setting.
+    assert.deepEqual(settingsFor(transport, session.profileId), {
+        cameraFov: 90,
+        discoverable: false,
+        walkMode: true
+    });
+    assert.equal((await transport.load('user_settings.json')).discoverable, true);
+    assert.equal(await manager.readStartupDiscoverable(session.profileId), false);
+});
+
+test('leaving a profile drops the launch parameters', async (t) => {
+    const priorWindow = globalThis.window;
+    let assigned = null;
+    const location = {
+        search: '?serverPort=312&guest=1&discoverable=0',
+        href: 'http://localhost:312/?serverPort=312&guest=1&discoverable=0',
+        assign(value) { assigned = value; }
+    };
+    globalThis.window = {};
+    t.after(() => {
+        if (priorWindow === undefined) delete globalThis.window;
+        else globalThis.window = priorWindow;
+    });
+
+    const manager = new ProfileManager({
+        transport: new MemoryTransport(),
+        storage: new MemoryStorage(),
+        kdf: TEST_KDF,
+        documentRef: null,
+        locationRef: location,
+        historyRef: null
+    });
+    refuseGate(manager);
+    await manager.start();
+    await manager.exitSession('switch');
+
+    const params = new URL(assigned).searchParams;
+    assert.equal(params.get('serverPort'), '312');
+    assert.equal(params.get('guest'), null);
+    assert.equal(params.get('discoverable'), null);
 });

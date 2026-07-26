@@ -141,6 +141,7 @@ HTTP path, so keep `dist/` current with `npm run build` when testing that mode.
 - Do not change the packaged app back to `file://`. Workers, blob workers, and the PDF WASM/font assets require an HTTP origin.
 - The backend tries port 312 and increments if it is occupied. Electron passes the selected port in `?serverPort=`.
 - Query parameters support local multi-client testing: `profile`, `serverHost`, `serverPort`, and `serverProtocol=ws|wss`. `profile` isolates localStorage identity/preferences on one browser origin.
+- Boot parameters decide how a window starts: `guest=1` opens the guest profile without showing the picker, and `discoverable=1|0` sets how that session connects. Electron maps `--guest` and `--discoverable[=on|off]`/`--hidden` onto them (`electron/launch-flags.js` → `src/core/launchOptions.js`), and leaving a session strips both. See `docs/PROFILES.md`.
 - The launch profile picker reads public descriptors and password-encrypted identity vaults from the backend data directory. Profile-scoped browser preferences use namespaced localStorage; spaces, settings, signed message history, machine identity, and content-addressed blobs live under the backend data directory. See `docs/PROFILES.md`.
 - `DEV_LOCAL_DATA=true` places Electron data in this repository's `grid_data/`; production Electron uses its application data directory.
 - `GRID_DISABLE_P2P=true` disables the server mesh. `GRID_P2P_NO_UDP=true` keeps a mesh test from using LAN discovery.
@@ -157,6 +158,7 @@ src/
 │   ├── ModuleContext.js            Tracked cleanup and scoped module facade
 │   ├── HookRegistry.js             Priority hooks with owner cleanup
 │   ├── ModuleLoader.js             Fresh URL/source imports for external modules
+│   ├── launchOptions.js            Guest/discoverability boot parameters read before the gate
 │   └── semver.js                   Manifest dependency range matching
 └── modules/core/
     ├── storage/                    localStorage + server files/blob store
@@ -512,7 +514,8 @@ Choose tests based on the changed surface, and report what was not exercised.
 | Audio/rendering/World UI | `npm run test:rendering`; accessibility fallbacks, renderer/audio budgets, focus/navigation, dependency reload and cleanup |
 | PDF or Electron loading | `npm run build`; packaged/static HTTP path; real image-bearing PDF and fallback |
 | Multiplayer/permissions | At least two isolated profiles; owner and visitor behavior; reconnect/reload |
-| Profiles/identity/chat signing | Create, wrong-password rejection, unlock, switch/lock, password change, backup/import, legacy migration, and signed-message reload |
+| Profiles/identity/chat signing | `npm run test:profiles`; create, wrong-password rejection, unlock, switch/lock, password change, backup/import, legacy migration, and signed-message reload |
+| Profile launch flags/discoverability | `npm run test:profiles`; `--guest` with and without `--discoverable=off`, the picker switch across views, and a relaunch that keeps the state |
 
 The automated smoke suite covers server boot, peer discovery, room broadcast, direct-message routing, and voice signaling. It is not a UI or Electron end-to-end suite.
 
