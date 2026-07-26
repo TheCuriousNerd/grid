@@ -62,10 +62,11 @@ platform equivalent) when the whole data directory needs protection.
 
 ## Switching, locking, and migration
 
-The Escape menu owns session actions: **Switch Profile**, **Make New Profile**,
-and **Lock Profile**. Leaving a profile unloads modules in reverse order so
-spaces and message history flush before the in-memory signing identity is
-dropped, then reloads the profile picker.
+The Escape menu owns session actions and nothing else: **Switch Profile**,
+**Make New Profile**, and **Lock Profile**. Settings, keybinds, widgets, and
+module settings live in the Cyberdeck (`C`). Leaving a profile unloads modules
+in reverse order so spaces and message history flush before the in-memory
+signing identity is dropped, then reloads the profile picker.
 
 An installation with the older plaintext localStorage identity gets a one-time
 **Secure existing legacy profile** path. Grid writes and verifies the encrypted
