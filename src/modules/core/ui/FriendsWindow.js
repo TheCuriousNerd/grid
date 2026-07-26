@@ -1,4 +1,9 @@
 const FRIENDS_WINDOW_KIND = 'friends';
+const ROSTER_EVENTS = [
+    'friend-status-changed', 'friend-added', 'friend-removed',
+    'request-received', 'request-sent', 'request-rejected',
+    'request-cancelled', 'user-blocked', 'user-unblocked'
+];
 const TABS = [
     ['friends', 'Friends'],
     ['requests', 'Requests'],
@@ -14,8 +19,10 @@ const TABS = [
  * a public key for someone who is not currently visible.
  *
  * Every open copy of this window (including copies placed into 3D space) is
- * re-rendered from the same live state, so each keeps its own tab selection in
- * `data-tab` on its root rather than in one shared field.
+ * re-rendered from the same live state, so each keeps its own tab selection on
+ * its own root rather than in one shared field. The selection is mirrored into
+ * the window's params, which is what reconstruction reads when a placed copy is
+ * restored.
  */
 export class FriendsWindow {
     // Live module lookups (never cached): hot-swapped modules are always current.
@@ -30,6 +37,9 @@ export class FriendsWindow {
     constructor(grid) {
         this.grid = grid;
         this.windowManager = null;
+        // Root element -> the params object WindowManager holds for its window,
+        // so a re-render triggered from outside can still record tab changes.
+        this._rootParams = new WeakMap();
 
         this._onRosterChanged = this._onRosterChanged.bind(this);
     }
@@ -50,11 +60,23 @@ export class FriendsWindow {
             input.api.on('toggleFriends', this._toggleHandler);
         }
 
-        for (const event of [
-            'friend-status-changed', 'friend-added', 'friend-removed',
-            'request-received', 'request-sent', 'request-rejected',
-            'request-cancelled', 'user-blocked', 'user-unblocked'
-        ]) {
+        // core.ui loads before core.network and core.presence, so binding only
+        // here would silently subscribe to nothing on a cold boot and an open
+        // window would never notice a peer joining or leaving. Bind now for the
+        // hot-reload case, and again as each source arrives; every emitter here
+        // keys listeners by reference, so re-binding the same handler is a
+        // no-op.
+        this._bindSources();
+        this._onModuleLoaded = ({ id }) => {
+            if (id === 'core.network' || id === 'core.presence' || id === 'core.users') {
+                this._bindSources();
+            }
+        };
+        this.grid.modules.on?.('module:loaded', this._onModuleLoaded);
+    }
+
+    _bindSources() {
+        for (const event of ROSTER_EVENTS) {
             this.users?.friends?.on?.(event, this._onRosterChanged);
         }
         this.presence?.api?.on?.('presence-update', this._onRosterChanged);
@@ -69,11 +91,11 @@ export class FriendsWindow {
             input.api.off('toggleFriends', this._toggleHandler);
             this._toggleHandler = null;
         }
-        for (const event of [
-            'friend-status-changed', 'friend-added', 'friend-removed',
-            'request-received', 'request-sent', 'request-rejected',
-            'request-cancelled', 'user-blocked', 'user-unblocked'
-        ]) {
+        if (this._onModuleLoaded) {
+            this.grid.modules.off?.('module:loaded', this._onModuleLoaded);
+            this._onModuleLoaded = null;
+        }
+        for (const event of ROSTER_EVENTS) {
             this.users?.friends?.off?.(event, this._onRosterChanged);
         }
         this.presence?.api?.off?.('presence-update', this._onRosterChanged);
@@ -105,12 +127,12 @@ export class FriendsWindow {
             return;
         }
 
+        const params = tab ? { tab } : {};
         this.windowManager.create({
-            ...this._buildOptions({ tab }),
+            ...this._buildOptions(params),
             x: 80,
             y: 80,
-            kind: FRIENDS_WINDOW_KIND,
-            params: tab ? { tab } : {}
+            kind: FRIENDS_WINDOW_KIND
         });
     }
 
@@ -131,11 +153,17 @@ export class FriendsWindow {
 
     // --- Window kind ---
 
+    // `params` is the same object WindowManager keeps on the window and
+    // serializes when it is placed into 3D space or restored, so the selected
+    // tab is written back into it — otherwise reconstruction would rebuild the
+    // window on whatever tab it was first opened with.
     _buildOptions(params = {}) {
         const root = document.createElement('div');
         root.className = 'friends-root';
         root.dataset.tab = TABS.some(([id]) => id === params?.tab) ? params.tab : 'friends';
-        this._render(root);
+        params.tab = root.dataset.tab;
+        this._rootParams.set(root, params);
+        this._render(root, params);
 
         return {
             title: 'Friends',
@@ -143,11 +171,13 @@ export class FriendsWindow {
             width: 360,
             height: 460,
             minWidth: 280,
-            refresh: () => this._render(root),
+            params,
+            refresh: () => this._render(root, params),
             setTab: (name) => {
                 if (!TABS.some(([id]) => id === name)) return;
                 root.dataset.tab = name;
-                this._render(root);
+                params.tab = name;
+                this._render(root, params);
             }
         };
     }
@@ -158,15 +188,19 @@ export class FriendsWindow {
 
     _renderAll() {
         for (const root of document.querySelectorAll('.friends-root')) {
-            this._render(root);
+            this._render(root, this._paramsFor(root));
         }
+    }
+
+    _paramsFor(root) {
+        return this._rootParams.get(root) || null;
     }
 
     // --- Rendering ---
 
     // Called on a root that is not in the document yet (the builder renders
     // before the window is assembled), so no connectedness check here.
-    _render(root) {
+    _render(root, params = null) {
         if (!root) return;
         const tab = root.dataset.tab || 'friends';
         const requests = this.users?.api?.getFriendRequests?.() || { incoming: [], outgoing: [] };
@@ -185,7 +219,8 @@ export class FriendsWindow {
             btn.textContent = count ? `${label} ${count}` : label;
             btn.onclick = () => {
                 root.dataset.tab = id;
-                this._render(root);
+                if (params) params.tab = id;
+                this._render(root, params);
             };
             strip.appendChild(btn);
         }
@@ -432,7 +467,10 @@ export class FriendsWindow {
             nameEl.textContent = this._displayName(request.publicKey);
             const status = document.createElement('div');
             status.className = 'friend-status';
-            status.textContent = 'Pending';
+            // Distinguish "they have it, no answer yet" from "not delivered".
+            status.textContent = request.undelivered
+                ? 'Waiting for them to come online'
+                : 'Pending';
             info.appendChild(nameEl);
             info.appendChild(status);
 
@@ -527,12 +565,16 @@ export class FriendsWindow {
             return;
         }
 
-        await this.users?.api?.sendFriendRequest?.(key);
-        // sendFriendRequest notifies on its own when the peer is unreachable,
-        // so only confirm what actually went out.
-        const sent = (this.users?.api?.getFriendRequests?.()?.outgoing || [])
-            .some((request) => request.publicKey === key);
-        if (sent) this.ui?.api?.showNotification?.(`Friend request sent to ${label}`, 2500);
+        const result = await this.users?.api?.sendFriendRequest?.(key);
+        if (result === 'sent') {
+            this.ui?.api?.showNotification?.(`Friend request sent to ${label}`, 2500);
+        } else if (result === 'queued') {
+            // A pasted key is usually somebody who is not on the network right
+            // now. Say so, rather than reporting a send that did not happen.
+            this.ui?.api?.showNotification?.(
+                `${label} is not online — the request will be sent when they are`, 3500
+            );
+        }
         this._renderAll();
     }
 

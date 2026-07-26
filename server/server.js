@@ -3174,6 +3174,17 @@ async function startServerLocked(preferredPort, DATA_DIR, staticDir, releaseData
                                 const isLocal = Array.from(clients.values()).some(c => c.id === msg.payload.id);
                                 if (isLocal) return;
 
+                                // A relayed proof is a bearer credential: it is
+                                // not bound to the link that carried it, so a
+                                // mesh participant replaying a captured one
+                                // could otherwise re-announce a peer id it does
+                                // not own and take over its route. A live entry
+                                // is therefore only updated by the link that
+                                // owns it. When that link dies, peer-disconnected
+                                // drops its entries, and the id is free again.
+                                const held = remotePeers.get(msg.payload.id);
+                                if (held && held.via !== info?.peerId) return;
+
                                 // Everything in this payload is a claim by
                                 // whoever sent it; the mesh is open to any LAN
                                 // host. Recompute the one field that grants
@@ -3298,6 +3309,30 @@ async function startServerLocked(preferredPort, DATA_DIR, staticDir, releaseData
                     );
                     const user = { ...msg.payload };
                     delete user.publicKeyVerified;
+
+                    // A client that is already identified is re-proving, not
+                    // joining. Mesh announcements carry the stored proof, and a
+                    // relayed proof expires — so without this, any session
+                    // older than RELAYED_PROOF_MAX_AGE_MS would be announced to
+                    // a newly joined server with a proof that server rejects,
+                    // silently dropping a legitimate peer to unverified and
+                    // disabling its key-addressed routing. Refresh quietly: no
+                    // second welcome, no local re-announce, but do re-announce
+                    // to the mesh so the fresh proof propagates.
+                    const identified = clients.get(ws);
+                    if (identified) {
+                        identified.user = user;
+                        identified.publicKeyVerified = publicKeyVerified;
+                        identified.identifyProof = publicKeyVerified ? msg.proof : null;
+                        if (identified.discoverable !== false && p2pManager) {
+                            p2pManager.broadcastToMesh({
+                                type: 'peer-joined',
+                                payload: describeClientForMesh(identified)
+                            });
+                        }
+                        return;
+                    }
+
                     // Use discoverable from payload if provided, default to true
                     const clientDiscoverable = user.discoverable !== undefined
                         ? user.discoverable

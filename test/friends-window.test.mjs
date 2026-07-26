@@ -363,6 +363,156 @@ test('friend events are received even though core.users loads before core.networ
         'destroy releases the module-load hook');
 });
 
+test('the window binds its roster sources once core.network arrives', (t) => {
+    // core.ui initializes before core.network and core.presence, so binding
+    // only in init() subscribed to nothing on a cold boot and an open window
+    // never noticed a peer joining or leaving.
+    const previousDocument = globalThis.document;
+    const previousWindow = globalThis.window;
+    const doc = new Doc();
+    globalThis.document = doc;
+    globalThis.window = { innerWidth: 1280, innerHeight: 720 };
+
+    const netListeners = new Map();
+    const net = {
+        api: {
+            getPeers: () => [],
+            on(event, cb) {
+                if (!netListeners.has(event)) netListeners.set(event, new Set());
+                netListeners.get(event).add(cb);
+            },
+            off(event, cb) { netListeners.get(event)?.delete(cb); }
+        }
+    };
+    const present = {};
+    const moduleListeners = new Map();
+    const grid = {
+        modules: {
+            get: (id) => present[id] || null,
+            on(event, handler) {
+                if (!moduleListeners.has(event)) moduleListeners.set(event, new Set());
+                moduleListeners.get(event).add(handler);
+            },
+            off(event, handler) { moduleListeners.get(event)?.delete(handler); },
+            emit(event, payload) {
+                for (const handler of moduleListeners.get(event) || []) handler(payload);
+            }
+        }
+    };
+
+    const view = new FriendsWindow(grid);
+    t.after(() => {
+        view.destroy();
+        if (previousDocument === undefined) delete globalThis.document;
+        else globalThis.document = previousDocument;
+        if (previousWindow === undefined) delete globalThis.window;
+        else globalThis.window = previousWindow;
+    });
+
+    // core.network does not exist yet, exactly as on a cold boot.
+    view.init({ registerKind() {}, unregisterKind() {}, windows: new Set() });
+    assert.equal(netListeners.size, 0);
+
+    present['core.network'] = net;
+    grid.modules.emit('module:loaded', { id: 'core.network' });
+
+    assert.equal(netListeners.get('peer-joined')?.size, 1);
+    assert.equal(netListeners.get('peer-left')?.size, 1);
+
+    // A later load must not stack duplicates.
+    grid.modules.emit('module:loaded', { id: 'core.network' });
+    assert.equal(netListeners.get('peer-joined').size, 1);
+
+    view.destroy();
+    assert.equal(netListeners.get('peer-joined').size, 0);
+});
+
+test('the selected tab is written into the params reconstruction reads', (t) => {
+    // WindowManager serializes `kind` + `params` when a window is placed into
+    // 3D space. Keeping the tab only in the DOM meant a placed copy came back
+    // on whatever tab it was first opened with.
+    const { view, open } = harness(t, { blocked: ['blocked-key'] });
+    const { root, options } = open();
+
+    assert.equal(options.params.tab, 'friends', 'the initial tab is recorded');
+
+    [...root.find('friends-tab')].find((b) => b.textContent.startsWith('Blocked')).onclick();
+    assert.equal(root.dataset.tab, 'blocked');
+    assert.equal(options.params.tab, 'blocked', 'clicking a tab updates the serialized params');
+
+    options.setTab('requests');
+    assert.equal(options.params.tab, 'requests', 'setTab updates them too');
+
+    // A re-render driven from outside must not lose the association.
+    view._onRosterChanged();
+    assert.equal(options.params.tab, 'requests');
+
+    // Rebuilding from those params restores the tab.
+    const rebuilt = view._buildOptions({ ...options.params });
+    assert.equal(rebuilt.content.dataset.tab, 'requests');
+});
+
+test('a request for someone offline is queued and sent when they appear', async () => {
+    const stored = {};
+    const netListeners = new Map();
+    let peers = [];
+    const sent = [];
+    const network = {
+        api: {
+            getPeerByPublicKey: (key) => peers.find((p) => p.publicKey === key) || null,
+            sendFriendEvent: async (peerId, payload) => { sent.push([peerId, payload.event]); },
+            on(event, cb) {
+                if (!netListeners.has(event)) netListeners.set(event, new Set());
+                netListeners.get(event).add(cb);
+            },
+            off(event, cb) { netListeners.get(event)?.delete(cb); }
+        }
+    };
+    const modules = {
+        get: (id) => {
+            if (id === 'core.storage') {
+                return {
+                    api: {
+                        getUserSettings: async () => ({}),
+                        setUserSetting: async (key, value) => { stored[key] = value; }
+                    }
+                };
+            }
+            return id === 'core.network' ? network : null;
+        },
+        on() {}, off() {}, emit() {}
+    };
+
+    const friends = new FriendsManager({ modules });
+    await friends.init();
+
+    // Nobody on the network: the paste-a-key case the UI advertises.
+    assert.equal(await friends.sendFriendRequest('absent-key', 'hello'), 'queued');
+    assert.deepEqual(sent, [], 'nothing could be delivered yet');
+    assert.equal(friends.getFriendRequests().outgoing[0].undelivered, true);
+    assert.deepEqual(stored.friendRequests.pending, { 'absent-key': 'hello' },
+        'the queue survives a restart');
+
+    // They show up.
+    peers = [{ id: 'peer-1', publicKey: 'absent-key' }];
+    for (const cb of netListeners.get('peer-joined')) cb({ publicKey: 'absent-key' });
+    await new Promise((resolve) => setTimeout(resolve, 10));
+
+    assert.deepEqual(sent, [['peer-1', 'request']], 'the queued request goes out');
+    assert.equal(friends.getFriendRequests().outgoing[0].undelivered, false);
+    assert.deepEqual(stored.friendRequests.pending, {});
+
+    // Someone already reachable is delivered immediately.
+    peers.push({ id: 'peer-2', publicKey: 'present-key' });
+    assert.equal(await friends.sendFriendRequest('present-key'), 'sent');
+    assert.deepEqual(sent.at(-1), ['peer-2', 'request']);
+
+    // Withdrawing drops the queued send too.
+    await friends.sendFriendRequest('gone-key');
+    assert.equal(friends.cancelFriendRequest('gone-key'), true);
+    assert.equal(friends.pendingRequestMessages.has('gone-key'), false);
+});
+
 test('cancelling a sent request drops it without touching incoming ones', async () => {
     const stored = {};
     const grid = {
