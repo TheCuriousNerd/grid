@@ -33,6 +33,12 @@ const CORE_SPACE_OWNER = 'core.spaces';
 const SPACE_DEFINITION_ID_RE = /^[a-z0-9](?:[a-z0-9._:-]{0,127})$/;
 const WORLD_SNAPSHOT_REPLACED = 'world-snapshot-replaced';
 const WORLD_REVISIONS_KEY = 'worldRevisions:v2';
+// 'unstable' grades the health of a socket that is still open (latency, jitter,
+// or loss past a threshold) — it is not a connectivity state. Packet loss is
+// counted cumulatively per socket, so one lost probe holds a session over the
+// 5% line for ~95s; reading that as a disconnect emptied every remote layer
+// catalog, and the flap back to 'connected' re-requested them from every peer.
+const LIVE_NETWORK_STATUSES = new Set(['connected', 'unstable']);
 const WORLD_REPLACEMENT_MAX_AGE_MS = 5 * 60 * 1000;
 const WORLD_REPLACEMENT_MAX_FUTURE_MS = 60 * 1000;
 const REMOTE_REQUEST_TIMEOUT_MS = 10000;
@@ -166,6 +172,8 @@ export class SpaceManager {
         // Catalogs are ephemeral navigation data, never persistence authority.
         this.networkLayerCatalogs = new Map();
         this._networkLayerCatalogRequestedAt = new Map();
+        // Last connectivity state seen, so a health flap is not read as a drop.
+        this._networkWasLive = false;
 
         // Shared plaza content, replicated peer-to-peer. Every node persists
         // this (even while not in the plaza) so the plaza only "goes down"
@@ -4766,7 +4774,7 @@ export class SpaceManager {
 
     refreshNetworkLayers({ force = false } = {}) {
         const network = this.grid.modules.get('core.network');
-        if (network?.api?.getConnectionStatus?.() !== 'connected') return 0;
+        if (!LIVE_NETWORK_STATUSES.has(network?.api?.getConnectionStatus?.())) return 0;
 
         const peers = (network.api.getPeers?.() || []).filter(
             (peer) => typeof peer?.publicKey === 'string' && peer.publicKey && peer.id
@@ -4921,19 +4929,37 @@ export class SpaceManager {
         this.grid.modules.emit('network-layers:changed', { ownerPublicKey, disconnected: true });
     }
 
+    // Only a real change in connectivity is acted on. A socket flapping between
+    // 'connected' and 'unstable' as latency crosses a threshold is still the
+    // same live session, and re-requesting every peer's catalog on each flip
+    // would put a request storm on exactly the link that is already struggling.
     _onNetworkStatusChanged({ status } = {}) {
-        if (status === 'connected') {
-            const requested = this.refreshNetworkLayers();
-            this.grid.modules.emit('network-layers:changed', {
-                connected: true,
-                requested
-            });
+        const live = LIVE_NETWORK_STATUSES.has(status);
+        const wasLive = this._networkWasLive;
+        this._networkWasLive = live;
+
+        if (!live) {
+            // A real drop: the peers behind these catalogs are gone.
+            if (!wasLive) return;
+            this.networkLayerCatalogs.clear();
+            this._networkLayerCatalogRequestedAt.clear();
+            this.grid.modules.emit('network-layers:changed', { disconnected: true });
             return;
         }
 
-        this.networkLayerCatalogs.clear();
-        this._networkLayerCatalogRequestedAt.clear();
-        this.grid.modules.emit('network-layers:changed', { disconnected: true });
+        // Degrading is not an event to act on — the socket is open and the
+        // catalogs still describe reachable peers, so they stay put.
+        if (status === 'unstable') return;
+
+        // Healthy again (or newly connected): re-request. The request throttle
+        // is deliberately left intact, so a link flapping across the health
+        // threshold cannot turn into a request storm on the very link that is
+        // already struggling.
+        const requested = this.refreshNetworkLayers();
+        this.grid.modules.emit('network-layers:changed', {
+            connected: true,
+            requested
+        });
     }
 
     _schedulePlazaPersist() {
