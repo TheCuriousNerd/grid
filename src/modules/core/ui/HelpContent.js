@@ -504,7 +504,9 @@ const BUILT_IN_HELP_PAGES = [
                     stay off unless explicitly allowed.</li>
                 <li><strong>Motion, structure &amp; navigation</strong> — Transform Animator, Parent / Attachment,
                     Collider / Walkable Surface, and Portal / Spawn Point. These can animate transforms, make one
-                    object follow another, add Walk Mode floors or walls, and teleport the local user.</li>
+                    object follow another, add Walk Mode floors or walls, and teleport the local user. A portal can
+                    target a specific user's layer; a blank owner means the portal object's owner, and the normal
+                    layer permissions still decide whether entry succeeds.</li>
                 <li><strong>Interaction &amp; logic</strong> — Interaction Settings, Trigger / Actions, Trigger Volume,
                     Timer / Sequence, State Machine, and Behavior. Combine them to react to clicks, messages, or
                     entering a volume and then run ordered no-code component actions.</li>
