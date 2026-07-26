@@ -1,3 +1,11 @@
+// Physical name of a profile-scoped document. The profile gate writes a couple
+// of these before core.storage exists, so the convention lives here rather than
+// inside the manager instance where only a live session could reach it.
+export function profileScopedFile(profileId, filename) {
+    const id = String(profileId || '').replace(/[^a-zA-Z0-9]/g, '');
+    return id ? `profile_${id}_${filename}` : filename;
+}
+
 export class StorageManager {
     constructor(namespace = 'grid', profileSession = null, profileManager = null) {
         const params = new URLSearchParams(window.location.search);
@@ -42,7 +50,7 @@ export class StorageManager {
 
     _physicalFilename(filename) {
         if (!this.filePrefix || this._isMachineFile(filename)) return filename;
-        return `${this.filePrefix}${filename}`;
+        return profileScopedFile(this.profileSessionId, filename);
     }
 
     // --- Preference Storage (localStorage) ---

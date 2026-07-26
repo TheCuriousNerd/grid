@@ -712,7 +712,8 @@ const BUILT_IN_HELP_PAGES = [
         title: 'Profiles, Passwords & Recovery',
         blurb: 'Understand local identities, password scope, locking, and encrypted backups.',
         keywords: ['profile', 'identity', 'password', 'guest', 'full profile', 'security', 'vault',
-            'backup', 'import', 'recovery', 'lock', 'switch', 'argon2', 'encryption'],
+            'backup', 'import', 'recovery', 'lock', 'switch', 'argon2', 'encryption', 'discoverable',
+            'launch', 'command line', 'flag', 'kiosk'],
         html: `
             <p>Grid profiles are identities stored on this machine, not hosted accounts. A
             <strong>full profile</strong> must be unlocked before Grid starts its world and network. A
@@ -726,6 +727,16 @@ const BUILT_IN_HELP_PAGES = [
                     change a password, or export an encrypted identity backup.</li>
                 <li>Import a backup from the profile picker before Grid starts.</li>
             </ul>
+            <h3>Discoverability starts at the picker</h3>
+            <p>The <strong>Discoverable</strong> switch in the corner of the picker decides whether the profile
+            you are about to open is announced to the local network the moment it connects. It shows what that
+            profile saved last time, so a session you hid stays hidden the next time you launch, and the Network
+            panel (<kbd>N</kbd>) changes the same setting once you are inside.</p>
+            <h3>Launching straight into a guest</h3>
+            <p>The desktop app accepts <code>--guest</code> to open the guest profile without showing the
+            picker, and <code>--discoverable=off</code> (or <code>--hidden</code>) / <code>--discoverable</code>
+            to decide how that session starts. Switching or locking the profile always returns to the picker,
+            even in a window launched this way.</p>
             <h3>What the password protects</h3>
             <p>The password derives a key that encrypts and authenticates the profile's private signing key.
             It does <strong>not</strong> encrypt worlds, messages, inventory records, preferences, cached
@@ -803,6 +814,9 @@ const BUILT_IN_HELP_PAGES = [
             <p><strong>Discoverable</strong> controls whether the server advertises you and includes ordinary
             peers in the roster. Turning it off does not disconnect the backend. The Network status widget offers
             the same retry and diagnostics shortcuts at a glance.</p>
+            <p>The setting is remembered per profile, so the state you leave is the state you come back to. The
+            profile picker's corner switch sets it before a session connects, which is the only way to enter
+            hidden from the first frame.</p>
             <p class="help-note">Voice media uses direct WebRTC connections where possible. Ordinary world,
             presence, and chat traffic uses WebSocket routing and may cross the server mesh.</p>
         `
