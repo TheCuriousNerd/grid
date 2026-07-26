@@ -2617,6 +2617,11 @@ export class CyberdeckWindow {
         });
         pane.addEventListener('drop', (event) => {
             if (!isNativeFileDrag(event) && !isGridFileDrag(event)) return;
+            event.preventDefault();
+            event.stopPropagation();
+            // A drop normally has no following dragleave. Clear the overlay
+            // before parsing so a rejected protected payload cannot strand it.
+            setDropHover(false);
             // Keep snapshots synchronous and before any promise is created:
             // Chromium protects native entries and custom drag payloads after
             // this dispatch.
@@ -2629,27 +2634,14 @@ export class CyberdeckWindow {
                 this._notify(`Module import rejected: ${error.message}`, 5000);
                 return;
             }
-            event.preventDefault();
-            event.stopPropagation();
-            setDropHover(false);
             if (snapshot?.kind === 'inventory' || snapshot?.kind === 'local') {
                 void this._stageGridModuleImport(snapshot);
             } else {
                 void this._stageNativeModuleImport(snapshot);
             }
         });
-        pane.addEventListener('grid:entity-drop', (event) => {
-            // A core:module chip dropped on the nested list is handled there
-            // first. Do not reinterpret its bubbling event as a file import.
-            if (event.defaultPrevented) return;
-            const entityIds = Array.from(event.detail?.entityIds || []);
-            if (!entityIds.length) return;
-            event.preventDefault();
-            event.detail.preserveEntities?.(entityIds);
-            event.detail.respondWith?.(
-                this._stageGridModuleImport({ kind: 'world', entityIds })
-            );
-        });
+        pane.addEventListener('grid:entity-drop',
+            (event) => this._onModuleFileDrop(event));
 
         const dropNotice = document.createElement('div');
         dropNotice.className = 'cyb-mod-drop-notice';
@@ -2856,8 +2848,14 @@ export class CyberdeckWindow {
         // value declares the accepted entity types).
         const list = document.createElement('div');
         list.className = 'cyb-mod-list';
-        list.dataset.gridEntityDrop = 'core:module';
-        list.addEventListener('grid:entity-drop', (e) => this._onChipDrop(e));
+        // Keep file acceptance on the nested list as well as the pane. World
+        // drop targeting stops at the closest marked element, and its custom
+        // event does not bubble, so this target must route both accepted types.
+        list.dataset.gridEntityDrop = 'core:module core:file';
+        list.addEventListener('grid:entity-drop', (event) => {
+            this._onChipDrop(event);
+            this._onModuleFileDrop(event);
+        });
 
         // A row is "disabled" when paused right now or flagged to be
         // skipped at launch; an ACTIVE row with the flag stays in the
@@ -2895,7 +2893,12 @@ export class CyberdeckWindow {
         // Visible orderable sequence: keyboard reorder swaps against THESE
         // neighbors (the full installed array may hold hidden disabled
         // entries between them).
-        const orderableIds = externalRows.filter((row) => row.installed).map((row) => row.id);
+        // Resolve the sequence at keypress time so filtering cannot leave a
+        // hidden module acting as the visible row's keyboard neighbor.
+        const orderableIds = () =>
+            [...externalSection.querySelectorAll('.cyb-mod-row-orderable')]
+                .filter((element) => !element.hidden)
+                .map((element) => element.dataset.moduleId);
         for (const row of externalRows) {
             externalSection.appendChild(this._buildModuleRow(row, {
                 section: 'external',
@@ -3179,6 +3182,7 @@ export class CyberdeckWindow {
         const el = document.createElement('div');
         el.className = 'cyb-mod-row';
         el.draggable = true;
+        el.dataset.moduleId = row.id;
         el.dataset.searchText = [
             row.id,
             row.manifest?.name,
@@ -3479,7 +3483,9 @@ export class CyberdeckWindow {
                 // Move relative to the VISIBLE neighbor — swapping raw
                 // installed-array indices would trade places with hidden
                 // disabled entries and look like a dead keypress.
-                const visible = options.orderableIds || [];
+                const visible = typeof options.orderableIds === 'function'
+                    ? options.orderableIds()
+                    : (options.orderableIds || []);
                 const index = visible.indexOf(row.id);
                 const neighbor = e.key === 'ArrowUp'
                     ? visible[index - 1] : visible[index + 1];
@@ -3872,6 +3878,22 @@ export class CyberdeckWindow {
             }
             this._notify(`Reclaimed ${chips.length} module chip${chips.length === 1 ? '' : 's'}`);
         })());
+    }
+
+    // A world file released on either the pane or its nested list is copied
+    // into the review flow. The closest DOM target receives a non-bubbling
+    // event, so both targets share this handler explicitly.
+    _onModuleFileDrop(event) {
+        if (event.defaultPrevented) return;
+        const entities = this.grid.modules.get('core.entities');
+        const entityIds = Array.from(event.detail?.entityIds || [])
+            .filter((id) => entities?.api?.get?.(id)?.type === 'core:file');
+        if (!entityIds.length) return;
+        event.preventDefault();
+        event.detail.preserveEntities?.(entityIds);
+        event.detail.respondWith?.(
+            this._stageGridModuleImport({ kind: 'world', entityIds })
+        );
     }
 
     // --- Shared helpers ---
