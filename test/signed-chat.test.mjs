@@ -19,6 +19,38 @@ function eventBusApi(extra = {}) {
     };
 }
 
+test('chat history bottom tracking drives the jump-to-latest control', async () => {
+    const panel = new ChatPanel({ modules: { get: () => null } });
+    const messages = {
+        scrollHeight: 900,
+        clientHeight: 300,
+        scrollTop: 0
+    };
+    const jumpToLatest = { hidden: true };
+
+    panel._syncJumpToLatest(messages, jumpToLatest);
+    assert.equal(jumpToLatest.hidden, false,
+        'the control appears when the reader is away from the latest message');
+
+    messages.scrollTop = 576;
+    panel._syncJumpToLatest(messages, jumpToLatest);
+    assert.equal(jumpToLatest.hidden, true,
+        'the control disappears within the bottom threshold');
+
+    messages.scrollTop = 120;
+    panel._scrollMessagesToBottom(messages, jumpToLatest);
+    assert.equal(messages.scrollTop, 900);
+    assert.equal(jumpToLatest.hidden, true);
+
+    messages.scrollHeight = 0;
+    messages.scrollTop = 0;
+    panel._scrollMessagesToBottom(messages, jumpToLatest, { defer: true });
+    messages.scrollHeight = 1200;
+    await Promise.resolve();
+    assert.equal(messages.scrollTop, 1200,
+        'opening a detached window retries after its message list has layout');
+});
+
 test('chat tabs normalize layer, party, and whisper targets and persist unique tabs', () => {
     assert.equal(getLayerChatRoomId('OWNER-KEY', -1), 'layer--1');
     assert.equal(getLayerChatRoomId('OWNER-KEY', 3), 'layer-owner-key-3');
