@@ -3340,6 +3340,14 @@ test('parent rows collapse and restore their full descendant subtree per Objects
     assert.deepEqual(rowIds(first), ['parent', 'sibling']);
     assert.match(first.querySelector('.objects-menu-summary-count').textContent, /1 selected/,
         'a selected hidden child stays represented in the hierarchy summary');
+    const list = first.querySelector('.objects-menu-list');
+    list.dispatch('contextmenu', { clientX: 4, clientY: 5, target: list });
+    const collapsedMenu = harness.contextMenus.at(-1).items;
+    assert.equal(collapsedMenu[0].header, '1 selected');
+    assert.equal(collapsedMenu.find((item) => item.label === 'Deselect All').disabled, false,
+        'the empty-list menu can clear a selection hidden by a collapsed parent');
+    collapsedMenu.find((item) => item.label === 'Deselect All').action();
+    assert.deepEqual([...harness.menu._localSelection.keys()], []);
     assert.deepEqual(rowIds(second), ['parent', 'child', 'grandchild', 'sibling'],
         'another Objects window keeps its own expansion state');
     const collapsedParent = first.querySelectorAll('.objects-menu-row')

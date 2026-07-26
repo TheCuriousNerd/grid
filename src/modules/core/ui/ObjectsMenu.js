@@ -2160,16 +2160,27 @@ export class ObjectsMenu {
         const count = root?.querySelector?.('.objects-menu-summary-count');
         if (!count) return;
         const base = count.dataset?.listSummary ?? count.textContent ?? '';
-        const selection = this._selectionMap();
         const listedIds = root?._objectsMenuState?.listedEntityIds;
         let selected = selectedCount;
         if (listedIds instanceof Set) {
-            selected = [...listedIds].filter((id) => selection.has(id)).length;
+            selected = this._selectedListedIds(root).length;
         } else if (selected === null) {
+            const selection = this._selectionMap();
             selected = [...(root.querySelectorAll?.('.objects-menu-row') || [])]
                 .filter((row) => selection.has(String(row.dataset?.entityId))).length
         }
         count.textContent = selected ? `${base} · ${selected} selected` : base;
+    }
+
+    _selectedListedIds(root) {
+        const selection = this._selectionMap();
+        const listedIds = root?._objectsMenuState?.listedEntityIds;
+        const candidates = listedIds instanceof Set
+            ? [...listedIds]
+            : [...(root?.querySelectorAll?.('.objects-menu-row') || [])]
+                .map((row) => row.dataset?.entityId)
+                .filter(Boolean);
+        return candidates.map(String).filter((id) => selection.has(id));
     }
 
     // Every selectable row currently listed, in display order — the run a
@@ -2740,10 +2751,10 @@ export class ObjectsMenu {
         if (!ui?.api?.showContextMenu) return;
         const selectableIds = this._selectableRowIds(root);
         const selectable = selectableIds.length;
-        // Count only what this list shows: the shared selection can also hold
-        // objects that the current filter or category set hides.
-        const selection = this._selectionMap();
-        const selected = selectableIds.filter((id) => selection.has(id)).length;
+        // A collapsed descendant is still part of this filtered list and can
+        // remain selected even though it has no rendered row. Keep Deselect
+        // All aligned with the summary while Select All stays visible-row-only.
+        const selected = this._selectedListedIds(root).length;
         ui.api.showContextMenu(event.clientX, event.clientY, [
             { header: selected ? `${selected} selected` : 'Object list' },
             {
