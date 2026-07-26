@@ -3,6 +3,10 @@ import test from 'node:test';
 
 import { WidgetManager } from '../src/modules/core/ui/WidgetManager.js';
 import {
+    CHAT_TOGGLE_WIDGET_ID,
+    ChatPanel
+} from '../src/modules/core/ui/ChatPanel.js';
+import {
     PTT_WIDGET_ID,
     PushToTalkWidget
 } from '../src/modules/core/ui/PushToTalkWidget.js';
@@ -278,6 +282,7 @@ function harness(t, {
     const moduleListeners = new Map();
     const frames = [];
 
+    let manager;
     const grid = {
         moduleId: 'core.ui',
         modules: {
@@ -300,7 +305,7 @@ function harness(t, {
                     return { api: { getBindings: () => bindings.map((b) => ({ ...b })) } };
                 }
                 if (id === 'core.ui') {
-                    return { api: {
+                    return { widgetManager: manager, api: {
                         showContextMenu: (x, y, items, context) =>
                             contextMenus.push({ x, y, items, context }),
                         hideContextMenu() {},
@@ -322,7 +327,7 @@ function harness(t, {
 
     const root = document.createElement('div');
     document.body.appendChild(root);
-    const manager = new WidgetManager(grid, { root });
+    manager = new WidgetManager(grid, { root });
     manager.init();
     // The widget layer fills the viewport in a real DOM; without a rect here
     // every free position clamps to the origin.
@@ -358,11 +363,17 @@ function harness(t, {
         hidePage: () => {
             document.visibilityState = 'hidden';
             document.dispatch('visibilitychange');
+        },
+        resize: (width, height) => {
+            globalThis.window.innerWidth = width;
+            globalThis.window.innerHeight = height;
+            manager.layer._rect = { left: 0, top: 0, width, height };
+            for (const fn of [...(windowListeners.get('resize') || [])]) fn({});
         }
     };
 }
 
-test('the button is a bare circle that spawns above the chat bubble', (t) => {
+test('the button is a bare circle in the slot above the chat bubble', (t) => {
     const h = harness(t);
     const handle = h.handle();
 
@@ -377,6 +388,8 @@ test('the button is a bare circle that spawns above the chat bubble', (t) => {
     // Chat's toggle is 48px at right/bottom 20; this sits one gap above it.
     assert.equal(handle.x, 1200 - 20 - 48);
     assert.equal(handle.y, 800 - 20 - 48 - 10 - 48);
+    assert.deepEqual(handle.cornerSlot,
+        { corner: 'bottom-right', axis: 'vertical', index: 1 });
 
     assert.equal(handle.configurable, true, 'so Settings → Widgets can turn it off');
     assert.equal(handle.visible, true);
@@ -388,6 +401,93 @@ test('a saved position wins over the spawn spot', (t) => {
     });
     assert.equal(h.handle().x, 120);
     assert.equal(h.handle().y, 64);
+});
+
+test('corner slots can form an L and remain attached through viewport resizes', (t) => {
+    const h = harness(t);
+    const circle = () => ({
+        chrome: 'bare',
+        content: h.document.createElement('button'),
+        width: 48,
+        cornerSnapping: { size: 48, gap: 10, edge: 20, snapDistance: 80 }
+    });
+    const chat = h.manager.create({
+        id: 'test:chat',
+        owner: 'test.ui',
+        ...circle(),
+        cornerSlot: { corner: 'bottom-right', axis: 'vertical', index: 0 }
+    });
+    const third = h.manager.create({ id: 'test:third', owner: 'test.ui', ...circle() });
+    const fourth = h.manager.create({ id: 'test:fourth', owner: 'test.ui', ...circle() });
+
+    third.setPosition(1075, 730);
+    assert.equal(third.snapToCorner({ distance: 80 }), true);
+    assert.deepEqual(chat.cornerSlot,
+        { corner: 'bottom-right', axis: 'vertical', index: 0 });
+    assert.deepEqual(h.handle().cornerSlot,
+        { corner: 'bottom-right', axis: 'vertical', index: 1 });
+    assert.deepEqual(third.cornerSlot,
+        { corner: 'bottom-right', axis: 'horizontal', index: 1 });
+    assert.deepEqual(
+        [chat.x, chat.y, h.handle().x, h.handle().y, third.x, third.y],
+        [1132, 732, 1132, 674, 1074, 732],
+        'the occupied corner grows inward as a vertical-plus-horizontal L'
+    );
+
+    fourth.setPosition(1072, 731);
+    assert.equal(fourth.snapToCorner({ distance: 80 }), true);
+    assert.deepEqual(fourth.cornerSlot,
+        { corner: 'bottom-right', axis: 'horizontal', index: 2 },
+        'dropping into an occupied row takes the next inward slot');
+
+    h.resize(900, 600);
+    assert.deepEqual(
+        [chat.x, chat.y, h.handle().x, h.handle().y, third.x, third.y, fourth.x, fourth.y],
+        [832, 532, 832, 474, 774, 532, 716, 532],
+        'every occupied slot follows the same corner after resize'
+    );
+
+    third.setPosition(22, 18);
+    assert.equal(third.snapToCorner({ distance: 80 }), true);
+    assert.deepEqual(third.cornerSlot,
+        { corner: 'top-left', axis: 'vertical', index: 0 });
+    assert.deepEqual([third.x, third.y], [20, 20]);
+});
+
+test('the chat bubble is a draggable corner widget and a drag does not open chat', (t) => {
+    const h = harness(t);
+    const panel = new ChatPanel(h.grid);
+    let opened = 0;
+    panel.open = () => { opened += 1; };
+    panel._injectStyles();
+    panel._buildToggle();
+    t.after(() => {
+        panel._detachToggleDragListeners();
+        panel._disposeToggleKind?.();
+        h.document.getElementById('chat-panel-styles')?.remove();
+    });
+
+    const chat = h.manager.get(CHAT_TOGGLE_WIDGET_ID);
+    assert.ok(chat);
+    assert.deepEqual(chat.cornerSlot,
+        { corner: 'bottom-right', axis: 'vertical', index: 0 });
+    assert.deepEqual([chat.x, chat.y], [1132, 732]);
+
+    chat.el._rect = { left: 1132, top: 732, width: 48, height: 48 };
+    panel.toggleButton.dispatch('mousedown', { clientX: 1132, clientY: 732 });
+    h.move(22, 18);
+    h.release();
+    panel.toggleButton.dispatch('click');
+
+    assert.equal(opened, 0, 'the click synthesized after a drag is consumed');
+    assert.deepEqual(chat.cornerSlot,
+        { corner: 'top-left', axis: 'vertical', index: 0 });
+    assert.deepEqual([chat.x, chat.y], [20, 20]);
+
+    panel.toggleButton.dispatch('mousedown', { clientX: 44, clientY: 44 });
+    h.release();
+    panel.toggleButton.dispatch('click');
+    assert.equal(opened, 1, 'a press without movement still opens chat');
 });
 
 test('holding the circle talks and releasing stops, in push-to-talk', async (t) => {
