@@ -365,7 +365,11 @@ test('page links Grid will not hand on are refused rather than followed', () => 
             'data:text/html,<b>hi</b>',
             'file:///etc/passwd',
             '/modules/other.js',
-            '#help/Not A Page'
+            '#help/Not A Page',
+            // Present but empty: an empty href resolves to the current
+            // document, so following it would reload Grid.
+            '',
+            '   '
         ]) {
             const click = clickOn(pageAnchor(href));
             assert.equal(menu._handlePageLink(root, click.event), false, href);
@@ -374,12 +378,18 @@ test('page links Grid will not hand on are refused rather than followed', () => 
         const explicit = clickOn(pageAnchor(null, { dataset: { helpPage: 'Not A Page' } }));
         assert.equal(menu._handlePageLink(root, explicit.event), false);
         assert.equal(explicit.state.prevented, 1);
+
+        // No href at all is not a link: a builder may own the click itself, so
+        // Help neither consumes the event nor warns about it.
+        const inert = clickOn(pageAnchor(null));
+        assert.equal(menu._handlePageLink(root, inert.event), false);
+        assert.equal(inert.state.prevented, 0);
     } finally {
         console.warn = originalWarn;
     }
 
     assert.deepEqual(opened, []);
-    assert.equal(warnings.length, 6);
+    assert.equal(warnings.length, 8);
     assert.deepEqual(root._help.tabs[0], { history: ['ext.demo:manual'], pos: 0 });
 });
 

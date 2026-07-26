@@ -441,8 +441,14 @@ export class HelpMenu {
                 : { kind: 'refused', href: explicit };
         }
 
-        const href = (link.getAttribute?.('href') || '').trim();
-        if (!href) return null;
+        // An anchor with no href at all is not a link — a builder may be using
+        // it as its own click target, so it stays unclaimed. An href that is
+        // present but empty IS a link: it resolves to the current document, so
+        // following it would reload Grid.
+        const rawHref = link.getAttribute?.('href');
+        if (rawHref === null || rawHref === undefined) return null;
+        const href = String(rawHref).trim();
+        if (!href) return { kind: 'refused', href: rawHref };
 
         if (href.startsWith('#help/')) {
             let pageId = null;
