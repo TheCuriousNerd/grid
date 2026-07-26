@@ -1084,7 +1084,7 @@ export class CyberdeckWindow {
         };
         return this.windowManager.create({
             ...this._buildOptions(params),
-            x: Math.max(20, Math.round(window.innerWidth / 2 - 210)),
+            x: Math.max(20, Math.round(window.innerWidth / 2 - 260)),
             y: 90,
             kind: 'cyberdeck',
             params
@@ -1107,6 +1107,8 @@ export class CyberdeckWindow {
             tab: params.tab || 'profile',
             dataTab: params.dataTab || 'overview',
             settingsTab: params.settingsTab || 'general',
+            moduleCoreExpanded: false,
+            moduleFilter: '',
             privateTabs
         };
         // Read-only peer adoptions never rewrite the serialized owner view.
@@ -1126,10 +1128,10 @@ export class CyberdeckWindow {
                 root.querySelector('.file-data-manager')?._disposeFileDataView?.();
                 root.querySelector('.cyb-settings')?._disposeSettingsView?.();
             },
-            // Wide enough that all five tabs sit on one row; below this the
-            // strip scrolls rather than clipping the last one.
-            width: 460,
-            height: 500,
+            // The default gives content-heavy panes useful working room while
+            // the minimum still lets a user keep a compact deck.
+            width: 520,
+            height: 560,
             minWidth: 340,
             minHeight: 360
         };
@@ -2485,26 +2487,17 @@ export class CyberdeckWindow {
     _renderModuleImportControls(pane) {
         const importBox = document.createElement('section');
         importBox.className = 'cyb-mod-import';
-        importBox.setAttribute('aria-label', 'Import a module file or folder');
+        importBox.setAttribute('aria-label', 'Add a module');
 
         const dropZone = document.createElement('div');
         dropZone.className = 'cyb-mod-import-zone';
-        dropZone.tabIndex = 0;
-        dropZone.setAttribute('role', 'button');
-        dropZone.setAttribute('aria-label',
-            'Drop a self-contained Grid module file or folder');
 
         const title = document.createElement('strong');
-        title.textContent = 'Drop a module file or folder';
+        title.textContent = 'Drop a module anywhere in this tab';
         const detail = document.createElement('span');
         detail.textContent =
-            '.js/.mjs · folder with module.js, index.js, or addon.json · .grid-module.json';
-        const safety = document.createElement('span');
-        safety.className = 'cyb-mod-import-safety';
-        safety.textContent =
-            'Drop from the space, Inventory, or your computer. Nothing runs until you choose Install.';
-        dropZone.append(title, detail, safety);
-        dropZone.dataset.gridEntityDrop = 'core:file';
+            '.js/.mjs, folder, or .grid-module.json · always reviewed before install';
+        dropZone.append(title, detail);
 
         const fileInput = document.createElement('input');
         fileInput.type = 'file';
@@ -2524,17 +2517,67 @@ export class CyberdeckWindow {
         const fileButton = document.createElement('button');
         fileButton.type = 'button';
         fileButton.className = 'cyb-btn';
-        fileButton.textContent = 'Import file…';
+        fileButton.textContent = 'File…';
         fileButton.title = 'Choose a .js/.mjs module or .grid-module.json descriptor';
         fileButton.onclick = () => fileInput.click();
 
         const folderButton = document.createElement('button');
         folderButton.type = 'button';
         folderButton.className = 'cyb-btn';
-        folderButton.textContent = 'Import folder…';
+        folderButton.textContent = 'Folder…';
         folderButton.title = 'Choose a folder with one self-contained Grid module entry';
         folderButton.onclick = () => folderInput.click();
-        controls.append(fileButton, folderButton);
+
+        const urlButton = document.createElement('button');
+        urlButton.type = 'button';
+        urlButton.className = 'cyb-btn';
+        urlButton.textContent = 'URL…';
+        urlButton.title = 'Install a module that Grid can fetch again at every launch';
+        urlButton.setAttribute('aria-expanded', 'false');
+
+        const urlBar = document.createElement('div');
+        urlBar.className = 'cyb-mod-urlbar';
+        urlBar.hidden = true;
+        const urlInput = document.createElement('input');
+        urlInput.className = 'cyb-input cyb-mod-url';
+        urlInput.type = 'text';
+        urlInput.placeholder = 'Module URL (e.g. /modules/hello-grid.js)';
+        const installBtn = document.createElement('button');
+        installBtn.type = 'button';
+        installBtn.className = 'cyb-btn';
+        installBtn.textContent = 'Install URL';
+        installBtn.title = 'Load the module now and fetch it again on every boot';
+        installBtn.onclick = async () => {
+            const url = urlInput.value.trim();
+            if (!url) return;
+            installBtn.disabled = true;
+            try {
+                const resolved = new URL(url, window.location.origin).href;
+                const module = await this.grid.modules.install(resolved);
+                this._notify(module ? 'Module installed' : 'Module load was vetoed');
+            } catch (error) {
+                this._notify(`Install failed: ${error.message}`, 4000);
+            } finally {
+                installBtn.disabled = false;
+                this._refreshAll();
+            }
+        };
+        urlInput.addEventListener('keydown', (event) => {
+            event.stopPropagation();
+            if (event.key === 'Enter') installBtn.click();
+            if (event.key === 'Escape') {
+                urlBar.hidden = true;
+                urlButton.setAttribute('aria-expanded', 'false');
+                urlButton.focus();
+            }
+        });
+        urlButton.onclick = () => {
+            urlBar.hidden = !urlBar.hidden;
+            urlButton.setAttribute('aria-expanded', String(!urlBar.hidden));
+            if (!urlBar.hidden) urlInput.focus();
+        };
+        urlBar.append(urlInput, installBtn);
+        controls.append(fileButton, folderButton, urlButton);
 
         const stageInput = (input) => {
             const files = Array.from(input.files || []);
@@ -2551,20 +2594,28 @@ export class CyberdeckWindow {
             const types = transferTypes(event.dataTransfer);
             return types.includes(INVENTORY_FILE_MIME) || types.includes(LOCAL_FILE_MIME);
         };
+        // The entire pane is the file target. Row/chip drags use a different
+        // MIME type, so their reorder and world-placement behavior remains
+        // independent from module-file import.
+        pane.dataset.gridEntityDrop = 'core:file';
+        const setDropHover = (hovering) => {
+            if (hovering) pane.classList.add('cyb-mod-import-hover');
+            else pane.classList.remove('cyb-mod-import-hover');
+        };
         for (const type of ['dragenter', 'dragover']) {
-            dropZone.addEventListener(type, (event) => {
+            pane.addEventListener(type, (event) => {
                 if (!isNativeFileDrag(event) && !isGridFileDrag(event)) return;
                 event.preventDefault();
                 event.stopPropagation();
                 event.dataTransfer.dropEffect = 'copy';
-                dropZone.classList.add('cyb-mod-import-hover');
+                setDropHover(true);
             });
         }
-        dropZone.addEventListener('dragleave', (event) => {
-            if (event.relatedTarget && dropZone.contains(event.relatedTarget)) return;
-            dropZone.classList.remove('cyb-mod-import-hover');
+        pane.addEventListener('dragleave', (event) => {
+            if (event.relatedTarget && pane.contains(event.relatedTarget)) return;
+            setDropHover(false);
         });
-        dropZone.addEventListener('drop', (event) => {
+        pane.addEventListener('drop', (event) => {
             if (!isNativeFileDrag(event) && !isGridFileDrag(event)) return;
             // Keep snapshots synchronous and before any promise is created:
             // Chromium protects native entries and custom drag payloads after
@@ -2580,14 +2631,17 @@ export class CyberdeckWindow {
             }
             event.preventDefault();
             event.stopPropagation();
-            dropZone.classList.remove('cyb-mod-import-hover');
+            setDropHover(false);
             if (snapshot?.kind === 'inventory' || snapshot?.kind === 'local') {
                 void this._stageGridModuleImport(snapshot);
             } else {
                 void this._stageNativeModuleImport(snapshot);
             }
         });
-        dropZone.addEventListener('grid:entity-drop', (event) => {
+        pane.addEventListener('grid:entity-drop', (event) => {
+            // A core:module chip dropped on the nested list is handled there
+            // first. Do not reinterpret its bubbling event as a file import.
+            if (event.defaultPrevented) return;
             const entityIds = Array.from(event.detail?.entityIds || []);
             if (!entityIds.length) return;
             event.preventDefault();
@@ -2596,15 +2650,15 @@ export class CyberdeckWindow {
                 this._stageGridModuleImport({ kind: 'world', entityIds })
             );
         });
-        dropZone.addEventListener('keydown', (event) => {
-            if (!['Enter', ' '].includes(event.key)) return;
-            event.preventDefault();
-            event.stopPropagation();
-            fileInput.click();
-        });
 
-        importBox.append(dropZone, controls, fileInput, folderInput);
+        const dropNotice = document.createElement('div');
+        dropNotice.className = 'cyb-mod-drop-notice';
+        dropNotice.textContent = 'Drop to review this module';
+        dropNotice.setAttribute('aria-hidden', 'true');
+
+        importBox.append(dropZone, controls, urlBar, fileInput, folderInput);
         pane.appendChild(importBox);
+        pane.appendChild(dropNotice);
     }
 
     _buildModuleReviewPrompt(candidate, close) {
@@ -2737,43 +2791,6 @@ export class CyberdeckWindow {
 
     _renderModulesPane(pane) {
         pane.classList.add('cyb-pane-modules');
-
-        // Install bar.
-        const bar = document.createElement('div');
-        bar.className = 'cyb-mod-bar';
-
-        const urlInput = document.createElement('input');
-        urlInput.className = 'cyb-input cyb-mod-url';
-        urlInput.type = 'text';
-        urlInput.placeholder = 'Module URL (e.g. /modules/hello-grid.js)';
-        urlInput.addEventListener('keydown', (e) => {
-            e.stopPropagation();
-            if (e.key === 'Enter') installBtn.click();
-            if (e.key === 'Escape') urlInput.blur();
-        });
-
-        const installBtn = document.createElement('button');
-        installBtn.className = 'cyb-btn';
-        installBtn.textContent = '+ Install';
-        installBtn.title = 'Load the module now and on every boot';
-        installBtn.onclick = async () => {
-            const url = urlInput.value.trim();
-            if (!url) return;
-            installBtn.disabled = true;
-            try {
-                const resolved = new URL(url, window.location.origin).href;
-                const module = await this.grid.modules.install(resolved);
-                this._notify(module ? 'Module installed' : 'Module load was vetoed');
-            } catch (e) {
-                this._notify(`Install failed: ${e.message}`, 4000);
-            } finally {
-                installBtn.disabled = false;
-                this._refreshAll();
-            }
-        };
-
-        bar.append(urlInput, installBtn);
-        pane.appendChild(bar);
         this._renderModuleImportControls(pane);
 
         const rows = this._moduleRows();
@@ -2789,18 +2806,25 @@ export class CyberdeckWindow {
         const sortable = violations.some(
             (violation) => violation.kind === 'dependency' || violation.kind === 'loadAfter');
 
-        // Toolbar: safe mode + auto-sort.
+        // One compact row handles navigation and maintenance. URL install is
+        // intentionally secondary inside the add strip above.
         const toolbar = document.createElement('div');
         toolbar.className = 'cyb-mod-toolbar';
 
+        const filterInput = document.createElement('input');
+        filterInput.type = 'search';
+        filterInput.className = 'cyb-input cyb-mod-filter';
+        filterInput.placeholder = 'Filter modules…';
+        filterInput.setAttribute('aria-label', 'Filter modules');
+
         const safeBtn = document.createElement('button');
-        safeBtn.className = 'cyb-btn';
+        safeBtn.className = 'cyb-btn cyb-mod-safe';
         safeBtn.textContent = '🛟 Safe mode';
         safeBtn.title = 'Unload every external module now, skip them all at the next launch, and re-enable every core module';
         safeBtn.onclick = () => this._confirmSafeMode(safeBtn);
 
         const sortBtn = document.createElement('button');
-        sortBtn.className = 'cyb-btn' + (sortable ? ' cyb-btn-warn' : '');
+        sortBtn.className = 'cyb-btn cyb-mod-sort' + (sortable ? ' cyb-btn-warn' : '');
         sortBtn.textContent = '⇅ Auto-sort';
         sortBtn.title = 'Order external modules so anything they depend on loads first (applies at the next launch)';
         sortBtn.onclick = () => this._moduleOp(async () => {
@@ -2814,7 +2838,7 @@ export class CyberdeckWindow {
             }
         });
 
-        toolbar.append(safeBtn, sortBtn);
+        toolbar.append(filterInput, sortBtn, safeBtn);
         pane.appendChild(toolbar);
 
         if (violations.length) {
@@ -2854,20 +2878,17 @@ export class CyberdeckWindow {
             return el;
         };
 
-        list.appendChild(sectionTitle('Core',
-            'Core load order is fixed by the engine and cannot be changed.'));
-        const coreSection = document.createElement('div');
-        coreSection.className = 'cyb-mod-core';
-        for (const row of coreRows) {
-            coreSection.appendChild(this._buildModuleRow(row, {
-                section: 'core',
-                helpPages: helpPagesByOwner.get(row.id),
-                violations: violationsById.get(row.id)
-            }));
-        }
-        list.appendChild(coreSection);
+        const rootEl = pane.closest?.('.cyb-root') || null;
+        const rootState = rootEl?._cyb || null;
+        filterInput.value = rootState?.moduleFilter || '';
 
-        list.appendChild(sectionTitle('External — load order',
+        // Put the modules people installed first. They are the primary
+        // management task, while the engine's long built-in list is reference
+        // material and starts collapsed below the actionable sections.
+        const externalGroup = document.createElement('section');
+        externalGroup.className = 'cyb-mod-section-group cyb-mod-external-group';
+        externalGroup.appendChild(sectionTitle(
+            `Installed (${externalRows.length}) — load order`,
             'Drag rows (or focus ⠿ and use Arrow Up/Down) to reorder; the order applies at the next launch.'));
         const externalSection = document.createElement('div');
         externalSection.className = 'cyb-mod-externals';
@@ -2875,7 +2896,6 @@ export class CyberdeckWindow {
         // neighbors (the full installed array may hold hidden disabled
         // entries between them).
         const orderableIds = externalRows.filter((row) => row.installed).map((row) => row.id);
-        const rootEl = pane.closest?.('.cyb-root') || null;
         for (const row of externalRows) {
             externalSection.appendChild(this._buildModuleRow(row, {
                 section: 'external',
@@ -2890,9 +2910,12 @@ export class CyberdeckWindow {
             externalSection.appendChild(this._sectionEmpty('No external modules enabled.'));
         }
         this._makeEnabledDropTarget(externalSection);
-        list.appendChild(externalSection);
+        externalGroup.appendChild(externalSection);
+        list.appendChild(externalGroup);
 
-        list.appendChild(sectionTitle('Disabled',
+        const disabledGroup = document.createElement('section');
+        disabledGroup.className = 'cyb-mod-section-group cyb-mod-disabled-group';
+        disabledGroup.appendChild(sectionTitle(`Disabled (${disabledRows.length})`,
             'Disabled external modules are skipped at launch; disabled core modules load paused. Essential core modules cannot be disabled persistently.'));
         const disabledSection = document.createElement('div');
         disabledSection.className = 'cyb-mod-disabled';
@@ -2907,13 +2930,76 @@ export class CyberdeckWindow {
             disabledSection.appendChild(this._sectionEmpty('Drag a module here to disable it.'));
         }
         this._makeDisabledDropTarget(disabledSection);
-        list.appendChild(disabledSection);
+        disabledGroup.appendChild(disabledSection);
+        list.appendChild(disabledGroup);
+
+        const coreDetails = document.createElement('details');
+        coreDetails.className = 'cyb-mod-core-group';
+        coreDetails.open = rootState?.moduleCoreExpanded === true;
+        const coreSummary = document.createElement('summary');
+        coreSummary.className = 'cyb-mod-section-title cyb-mod-core-summary';
+        coreSummary.textContent = `Core (${coreRows.length}) — built in`;
+        coreSummary.title =
+            'Core load order is fixed by the engine. Expand to inspect or reload built-in modules.';
+        coreDetails.appendChild(coreSummary);
+        const coreSection = document.createElement('div');
+        coreSection.className = 'cyb-mod-core';
+        for (const row of coreRows) {
+            coreSection.appendChild(this._buildModuleRow(row, {
+                section: 'core',
+                helpPages: helpPagesByOwner.get(row.id),
+                violations: violationsById.get(row.id)
+            }));
+        }
+        coreDetails.appendChild(coreSection);
+        coreDetails.addEventListener('toggle', () => {
+            // Search may temporarily expand Core to reveal a match; only a
+            // deliberate disclosure change is remembered across live refreshes.
+            if (rootState && !filterInput.value.trim()) {
+                rootState.moduleCoreExpanded = coreDetails.open;
+            }
+        });
+        list.appendChild(coreDetails);
+
+        const searchEmpty = this._sectionEmpty('No modules match that filter.');
+        searchEmpty.classList.add('cyb-mod-search-empty');
+        searchEmpty.hidden = true;
+        list.appendChild(searchEmpty);
 
         pane.appendChild(list);
 
+        const applyFilter = () => {
+            const query = filterInput.value.trim().toLowerCase();
+            if (rootState) rootState.moduleFilter = filterInput.value;
+            let matched = 0;
+            for (const row of list.querySelectorAll('.cyb-mod-row')) {
+                row.hidden = !!query && !row.dataset.searchText?.includes(query);
+                if (!row.hidden) matched++;
+            }
+            const hasVisibleRow = (section) =>
+                [...section.querySelectorAll('.cyb-mod-row')].some((row) => !row.hidden);
+            externalGroup.hidden = !!query && !hasVisibleRow(externalSection);
+            disabledGroup.hidden = !!query && !hasVisibleRow(disabledSection);
+            const coreHasMatch = hasVisibleRow(coreSection);
+            coreDetails.hidden = !!query && !coreHasMatch;
+            coreDetails.open = query
+                ? coreHasMatch
+                : rootState?.moduleCoreExpanded === true;
+            searchEmpty.hidden = !query || matched > 0;
+        };
+        filterInput.addEventListener('input', applyFilter);
+        filterInput.addEventListener('keydown', (event) => {
+            event.stopPropagation();
+            if (event.key !== 'Escape' || !filterInput.value) return;
+            filterInput.value = '';
+            applyFilter();
+        });
+        applyFilter();
+
         const hint = document.createElement('div');
         hint.className = 'cyb-hint';
-        hint.textContent = `${rows.length} modules · order and disables apply at the next launch · drag a row into the space to inspect it as an object.`;
+        hint.textContent =
+            `${rows.length} total · drag a row into the space to inspect it as an object.`;
         pane.appendChild(hint);
     }
 
@@ -3093,6 +3179,13 @@ export class CyberdeckWindow {
         const el = document.createElement('div');
         el.className = 'cyb-mod-row';
         el.draggable = true;
+        el.dataset.searchText = [
+            row.id,
+            row.manifest?.name,
+            row.manifest?.version,
+            row.source,
+            row.state
+        ].filter(Boolean).join(' ').toLowerCase();
 
         el.addEventListener('dragstart', (e) => {
             // Sweep any stale drag record (a source destroyed mid-drag never
@@ -3880,7 +3973,13 @@ export class CyberdeckWindow {
             }
             .cyb-pane::-webkit-scrollbar { width: 5px; }
             .cyb-pane::-webkit-scrollbar-thumb { background: #555; border-radius: 3px; }
-            .cyb-pane-modules { display: flex; flex-direction: column; overflow: hidden; }
+            .cyb-pane-modules {
+                position: relative;
+                display: flex;
+                flex-direction: column;
+                overflow: hidden;
+                border-radius: 8px;
+            }
 
             .cyb-header {
                 display: flex;
@@ -4292,55 +4391,69 @@ export class CyberdeckWindow {
             }
 
             /* Modules tab */
-            .cyb-mod-bar {
-                display: flex;
-                gap: 6px;
-                flex-shrink: 0;
-                margin-bottom: 8px;
-            }
-            .cyb-mod-url { flex: 1; min-width: 0; }
             .cyb-mod-import {
-                display: grid;
-                grid-template-columns: minmax(0, 1fr) auto;
-                align-items: stretch;
+                display: flex;
+                align-items: center;
+                flex-wrap: wrap;
                 gap: 6px;
                 flex-shrink: 0;
-                margin-bottom: 8px;
+                margin: 1px 1px 6px;
             }
             .cyb-mod-import-zone {
                 display: flex;
                 flex-direction: column;
                 justify-content: center;
-                gap: 2px;
+                flex: 1 1 220px;
+                gap: 1px;
                 min-width: 0;
-                padding: 7px 9px;
+                min-height: 34px;
+                box-sizing: border-box;
+                padding: 5px 8px;
                 border: 1px dashed rgba(129,140,248,0.5);
                 border-radius: 7px;
                 background: rgba(99,102,241,0.06);
                 color: rgba(255,255,255,0.62);
                 font-size: 10px;
-                line-height: 1.35;
+                line-height: 1.25;
                 cursor: copy;
             }
             .cyb-mod-import-zone strong {
                 color: #e0e7ff;
                 font-size: 11px;
             }
-            .cyb-mod-import-zone:focus-visible,
-            .cyb-mod-import-hover {
-                outline: 2px solid #818cf8;
-                outline-offset: 1px;
-                background: rgba(99,102,241,0.16);
-            }
-            .cyb-mod-import-safety { color: #a7f3d0; }
             .cyb-mod-import-buttons {
                 display: flex;
-                flex-direction: column;
-                gap: 5px;
+                gap: 4px;
+                flex: 0 0 auto;
             }
-            .cyb-mod-import-buttons .cyb-btn {
-                flex: 1;
-                white-space: nowrap;
+            .cyb-mod-urlbar {
+                display: flex;
+                flex: 1 0 100%;
+                gap: 6px;
+            }
+            .cyb-mod-urlbar[hidden] { display: none; }
+            .cyb-mod-url { flex: 1; min-width: 0; }
+            .cyb-mod-drop-notice {
+                display: none;
+                position: absolute;
+                inset: 6px;
+                z-index: 20;
+                align-items: center;
+                justify-content: center;
+                pointer-events: none;
+                border: 2px dashed #a5b4fc;
+                border-radius: 9px;
+                background: rgba(17,18,27,0.92);
+                color: #e0e7ff;
+                font-size: 14px;
+                font-weight: 700;
+                letter-spacing: 0.01em;
+            }
+            .cyb-pane-modules.cyb-mod-import-hover .cyb-mod-drop-notice {
+                display: flex;
+            }
+            .cyb-pane-modules.cyb-mod-import-hover {
+                background: rgba(99,102,241,0.08);
             }
             .cyb-mod-review {
                 display: flex;
@@ -4446,6 +4559,11 @@ export class CyberdeckWindow {
                 cursor: grab;
                 user-select: none;
             }
+            .cyb-mod-row[hidden],
+            .cyb-mod-section-group[hidden],
+            .cyb-mod-core-group[hidden] {
+                display: none !important;
+            }
             .cyb-mod-row:hover {
                 background: rgba(99,102,241,0.1);
                 border-color: rgba(99,102,241,0.4);
@@ -4504,10 +4622,13 @@ export class CyberdeckWindow {
             }
             .cyb-mod-toolbar {
                 display: flex;
+                align-items: center;
+                flex-wrap: wrap;
                 gap: 6px;
                 flex-shrink: 0;
-                margin-bottom: 8px;
+                margin-bottom: 6px;
             }
+            .cyb-mod-filter { flex: 1 1 150px; min-width: 110px; }
             .cyb-btn-warn {
                 border-color: rgba(245,158,11,0.55);
                 color: #fbbf24;
@@ -4531,6 +4652,27 @@ export class CyberdeckWindow {
                 margin: 8px 2px 2px;
                 flex-shrink: 0;
             }
+            .cyb-mod-section-group,
+            .cyb-mod-core-group {
+                flex-shrink: 0;
+            }
+            .cyb-mod-core-group {
+                margin: 4px 0 0;
+            }
+            .cyb-mod-core-summary {
+                cursor: pointer;
+                padding: 6px 7px;
+                margin: 0 2px;
+                border-radius: 6px;
+                background: rgba(255,255,255,0.025);
+            }
+            .cyb-mod-core-summary::marker { color: #a5b4fc; }
+            .cyb-mod-core-summary:hover,
+            .cyb-mod-core-summary:focus-visible {
+                background: rgba(99,102,241,0.1);
+                color: #c7d2fe;
+                outline: none;
+            }
             .cyb-mod-core, .cyb-mod-externals, .cyb-mod-disabled {
                 display: flex;
                 flex-direction: column;
@@ -4553,6 +4695,10 @@ export class CyberdeckWindow {
                 font-size: 11px;
                 color: rgba(255,255,255,0.35);
                 padding: 6px 8px;
+            }
+            .cyb-mod-search-empty {
+                padding: 18px 8px;
+                text-align: center;
             }
             .cyb-mod-drag-source { opacity: 0.5; }
             .cyb-mod-row.cyb-drop-before { box-shadow: inset 0 3px 0 #818cf8; }
