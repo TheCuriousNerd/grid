@@ -118,6 +118,14 @@ export class SpaceManager {
         // Personal layer order drives both Space Map presentation and the
         // renderer priority applied to overlapping layer objects.
         this.layerOrder = [];
+        // A composition may include personal layers and ephemeral network
+        // runtimes at the same time. Remote owners can reuse the same numeric
+        // layer ids, so every loaded network layer receives a private negative
+        // runtime id while its stable identity remains owner + layer id.
+        this.remoteLayerRuntimes = new Map();
+        this.remoteEntityIdMaps = new Map();
+        this.overlayOrder = [];
+        this._nextRemoteRuntimeId = VISITING_LAYER;
         // Safe boot suppresses persisted background selections without erasing
         // them. A user can still explicitly start an individual layer during
         // that recovery session.
@@ -241,6 +249,18 @@ export class SpaceManager {
             this.layerOrder = Array.isArray(previousState.layerOrder)
                 ? [...previousState.layerOrder]
                 : [];
+            this.remoteLayerRuntimes = previousState.remoteLayerRuntimes instanceof Map
+                ? new Map(previousState.remoteLayerRuntimes)
+                : new Map();
+            this.remoteEntityIdMaps = previousState.remoteEntityIdMaps instanceof Map
+                ? new Map(previousState.remoteEntityIdMaps)
+                : new Map();
+            this.overlayOrder = Array.isArray(previousState.overlayOrder)
+                ? [...previousState.overlayOrder]
+                : [];
+            this._nextRemoteRuntimeId = Number.isSafeInteger(previousState.nextRemoteRuntimeId)
+                ? previousState.nextRemoteRuntimeId
+                : VISITING_LAYER;
             this._backgroundRuntimeSuppressed = previousState.backgroundRuntimeSuppressed === true;
             this._sessionBackgroundLayers = previousState.sessionBackgroundLayers instanceof Set
                 ? new Set(previousState.sessionBackgroundLayers)
@@ -293,8 +313,25 @@ export class SpaceManager {
             await this._loadWorldSaves();
             this._ensureDefaultLayers();
         }
+        if (this.context.type === 'visiting' && this.activeLayer <= VISITING_LAYER) {
+            const info = this.layerInfo.get(this.activeLayer) || {};
+            if (!this.remoteLayerRuntimes.has(this.activeLayer)) {
+                this.remoteLayerRuntimes.set(this.activeLayer, {
+                    runtimeLayerId: this.activeLayer,
+                    ownerPublicKey: this.context.owner,
+                    ownerName: info.ownerName || null,
+                    layerId: this.context.targetLayer ?? 0,
+                    name: info.name || `Remote Layer ${this.context.targetLayer ?? 0}`,
+                    accessLevel: info.accessLevel ?? 1
+                });
+            }
+            if (!this.remoteEntityIdMaps.has(this.activeLayer)) {
+                this.remoteEntityIdMaps.set(this.activeLayer, this.remoteEntityIdMap);
+            }
+        }
         this._reconcileLayerOrder();
         this._reconcileOverlayLayers();
+        this._reconcileOverlayOrder();
         this._setupSpaceRegistrationLifecycle();
         this._setupEntityTracking();
         this._setupNetworkListeners();
@@ -310,8 +347,14 @@ export class SpaceManager {
         this._applyAllLayerRenderOrder();
         this._refreshAllLayerVisibility();
         const retriedPendingVisitorSpawn = this._refreshPendingEntityVisibility();
-        if (previousState && this.context.type === 'visiting' && !retriedPendingVisitorSpawn) {
-            queueMicrotask(() => this._resyncVisitingLayer());
+        if (previousState && this.remoteLayerRuntimes.size) {
+            queueMicrotask(() => this._refreshRemoteLayerRuntimes(null, {
+                excludeRuntimeLayerId: retriedPendingVisitorSpawn
+                    ? this.activeLayer
+                    : null
+            }).catch((error) => {
+                console.error('[Spaces] Failed to refresh remote layers after reload:', error);
+            }));
         }
     }
 
@@ -324,6 +367,10 @@ export class SpaceManager {
             backgroundLoadedLayers: this.backgroundLoadedLayers,
             overlayLayers: this.overlayLayers,
             layerOrder: this.layerOrder,
+            remoteLayerRuntimes: this.remoteLayerRuntimes,
+            remoteEntityIdMaps: this.remoteEntityIdMaps,
+            overlayOrder: this.overlayOrder,
+            nextRemoteRuntimeId: this._nextRemoteRuntimeId,
             backgroundRuntimeSuppressed: this._backgroundRuntimeSuppressed,
             sessionBackgroundLayers: this._sessionBackgroundLayers,
             pendingLocalEntities: this.pendingLocalEntities,
@@ -465,26 +512,250 @@ export class SpaceManager {
     }
 
     _reconcileOverlayLayers() {
-        const knownLayers = new Set(
+        if (!(this.overlayLayers instanceof Set)) this.overlayLayers = new Set();
+        if (!(this.remoteLayerRuntimes instanceof Map)) {
+            this.remoteLayerRuntimes = new Map();
+        }
+        const knownPersonalLayers = new Set(
             [...this.layerInfo.keys()].filter((id) => id >= 0)
         );
         this.overlayLayers = new Set(
             [...this.overlayLayers]
                 .map(Number)
                 .filter((id) => Number.isSafeInteger(id)
-                    && id >= 0
-                    && knownLayers.has(id)
-                    && this.backgroundLoadedLayers.has(id))
+                    && id !== this.activeLayer
+                    && (id >= 0
+                        ? knownPersonalLayers.has(id)
+                            && this.backgroundLoadedLayers.has(id)
+                        : this.remoteLayerRuntimes.has(id)
+                            && this.layerEntities.has(id)))
         );
         return this.overlayLayers;
     }
 
+    _reconcileOverlayOrder() {
+        if (!(this.overlayLayers instanceof Set)) this.overlayLayers = new Set();
+        if (!Array.isArray(this.overlayOrder)) this.overlayOrder = [];
+        const overlays = new Set(this.overlayLayers);
+        const normalized = [];
+        for (const rawId of this.overlayOrder || []) {
+            const id = Number(rawId);
+            if (!overlays.has(id) || normalized.includes(id)) continue;
+            normalized.push(id);
+        }
+        const personalOrder = this._reconcileLayerOrder();
+        for (const id of personalOrder) {
+            if (overlays.has(id) && !normalized.includes(id)) normalized.push(id);
+        }
+        for (const id of overlays) {
+            if (!normalized.includes(id)) normalized.push(id);
+        }
+        this.overlayOrder = normalized;
+        return normalized;
+    }
+
     _isLayerVisible(layerId) {
         return layerId === this.activeLayer
-            || (this.context.type === 'personal' && this.overlayLayers.has(layerId));
+            || (this.context?.type !== 'plaza'
+                && this.overlayLayers?.has?.(layerId) === true);
+    }
+
+    _networkLayerKey(ownerPublicKey, layerId) {
+        return `network:${ownerPublicKey || ''}:${Number(layerId)}`;
+    }
+
+    _compositionKeyForRuntime(layerId) {
+        if (layerId === PLAZA_LAYER) return 'plaza';
+        if (layerId >= 0) return `local:${layerId}`;
+        const remote = this.remoteLayerRuntimes?.get?.(layerId);
+        return remote
+            ? this._networkLayerKey(remote.ownerPublicKey, remote.layerId)
+            : `runtime:${layerId}`;
+    }
+
+    _findRemoteLayerRuntime(ownerPublicKey, layerId) {
+        const requestedId = Number(layerId);
+        for (const [runtimeLayerId, remote] of this.remoteLayerRuntimes || []) {
+            if (remote.ownerPublicKey === ownerPublicKey
+                && remote.layerId === requestedId) return runtimeLayerId;
+        }
+        if (this.context?.type === 'visiting'
+            && this.context.owner === ownerPublicKey
+            && Number(this.context.targetLayer ?? 0) === requestedId
+            && Number.isSafeInteger(this.activeLayer)
+            && this.activeLayer <= VISITING_LAYER) {
+            return this.activeLayer;
+        }
+        return null;
+    }
+
+    _allocateRemoteRuntimeId() {
+        let candidate = Math.min(this._nextRemoteRuntimeId, VISITING_LAYER);
+        while (candidate === PLAZA_LAYER
+            || this.layerEntities.has(candidate)
+            || this.remoteLayerRuntimes.has(candidate)) {
+            candidate--;
+        }
+        this._nextRemoteRuntimeId = candidate - 1;
+        return candidate;
+    }
+
+    _remoteIdMapForRuntime(runtimeLayerId) {
+        if (!(this.remoteEntityIdMaps instanceof Map)) {
+            this.remoteEntityIdMaps = new Map();
+        }
+        const mapped = this.remoteEntityIdMaps.get(runtimeLayerId);
+        if (mapped instanceof Map) return mapped;
+        if (runtimeLayerId === this.activeLayer && this.remoteEntityIdMap instanceof Map) {
+            this.remoteEntityIdMaps.set(runtimeLayerId, this.remoteEntityIdMap);
+            return this.remoteEntityIdMap;
+        }
+        const created = new Map();
+        this.remoteEntityIdMaps.set(runtimeLayerId, created);
+        return created;
+    }
+
+    getRemoteWireEntityId(runtimeLayerId, localEntityId) {
+        const idMap = this._remoteIdMapForRuntime(Number(runtimeLayerId));
+        for (const [wireId, localId] of idMap) {
+            if (String(localId) === String(localEntityId)) return wireId;
+        }
+        return null;
+    }
+
+    getLayerContext(layerId = this.activeLayer) {
+        const id = Number(layerId);
+        if (id === PLAZA_LAYER) {
+            return { type: 'plaza', owner: null, targetLayer: PLAZA_LAYER };
+        }
+        if (id >= 0) {
+            return {
+                type: 'personal',
+                owner: this.layerInfo.get(id)?.owner || null,
+                targetLayer: id
+            };
+        }
+        const remote = this.remoteLayerRuntimes?.get?.(id);
+        if (remote) return {
+            type: 'visiting',
+            owner: remote.ownerPublicKey,
+            targetLayer: remote.layerId
+        };
+        if (id === this.activeLayer && this.context?.type === 'visiting') {
+            return { ...this.context };
+        }
+        return null;
+    }
+
+    listLayerComposition() {
+        const runtimeIds = [
+            this.activeLayer,
+            ...this._reconcileOverlayOrder()
+        ].filter((id, index, all) =>
+            Number.isSafeInteger(id) && all.indexOf(id) === index);
+        const priorities = new Map(
+            runtimeIds.map((id, index) => [id, runtimeIds.length - index])
+        );
+        return runtimeIds.map((runtimeLayerId) => {
+            if (runtimeLayerId === PLAZA_LAYER) {
+                return {
+                    key: 'plaza',
+                    runtimeLayerId,
+                    source: 'plaza',
+                    id: PLAZA_LAYER,
+                    name: 'Public Plaza',
+                    ownerPublicKey: null,
+                    ownerName: null,
+                    active: runtimeLayerId === this.activeLayer,
+                    overlay: this.overlayLayers?.has?.(runtimeLayerId) === true,
+                    priority: priorities.get(runtimeLayerId) || 0
+                };
+            }
+            if (runtimeLayerId >= 0) {
+                const info = this.layerInfo.get(runtimeLayerId);
+                if (!info) return null;
+                return {
+                    key: this._compositionKeyForRuntime(runtimeLayerId),
+                    runtimeLayerId,
+                    source: 'local',
+                    id: runtimeLayerId,
+                    name: info.name || `Layer ${runtimeLayerId}`,
+                    ownerPublicKey: info.owner || null,
+                    ownerName: 'You',
+                    active: runtimeLayerId === this.activeLayer,
+                    overlay: this.overlayLayers?.has?.(runtimeLayerId) === true,
+                    priority: priorities.get(runtimeLayerId) || 0
+                };
+            }
+            const remote = this.remoteLayerRuntimes?.get?.(runtimeLayerId)
+                || (runtimeLayerId === this.activeLayer
+                    && this.context?.type === 'visiting'
+                    ? {
+                        ownerPublicKey: this.context.owner,
+                        ownerName: this.layerInfo.get(runtimeLayerId)?.ownerName,
+                        layerId: this.context.targetLayer ?? 0,
+                        name: this.layerInfo.get(runtimeLayerId)?.name,
+                        accessLevel: this.layerInfo.get(runtimeLayerId)?.accessLevel
+                    }
+                    : null);
+            if (!remote) return null;
+            return {
+                key: this._compositionKeyForRuntime(runtimeLayerId),
+                runtimeLayerId,
+                source: 'network',
+                id: remote.layerId,
+                name: remote.name || `Layer ${remote.layerId}`,
+                ownerPublicKey: remote.ownerPublicKey,
+                ownerName: remote.ownerName || 'Unknown User',
+                accessLevel: remote.accessLevel ?? 1,
+                active: runtimeLayerId === this.activeLayer,
+                overlay: this.overlayLayers?.has?.(runtimeLayerId) === true,
+                priority: priorities.get(runtimeLayerId) || 0
+            };
+        }).filter(Boolean);
+    }
+
+    reorderLayerComposition(orderedRuntimeLayerIds) {
+        if (!Array.isArray(orderedRuntimeLayerIds)) return false;
+        const overlays = new Set(this.overlayLayers);
+        const requested = [];
+        for (const rawId of orderedRuntimeLayerIds) {
+            const id = Number(rawId);
+            if (!overlays.has(id) || requested.includes(id)) continue;
+            requested.push(id);
+        }
+        if (!requested.length && overlays.size) return false;
+        this.overlayOrder = [
+            ...requested,
+            ...this._reconcileOverlayOrder().filter((id) => !requested.includes(id))
+        ];
+        const personalComposition = [
+            ...(this.activeLayer >= 0 ? [this.activeLayer] : []),
+            ...this.overlayOrder.filter((id) => id >= 0)
+        ];
+        if (personalComposition.length) {
+            const currentPersonalOrder = this._reconcileLayerOrder();
+            this.layerOrder = [
+                ...personalComposition,
+                ...currentPersonalOrder.filter(
+                    (id) => !personalComposition.includes(id)
+                )
+            ];
+        }
+        this._applyAllLayerRenderOrder();
+        this.grid.modules.emit('layer:reordered', {
+            composition: this.listLayerComposition()
+        });
+        this._schedulePersist();
+        return true;
     }
 
     _getLayerPriority(layerId) {
+        const composition = this.listLayerComposition();
+        const compositionIndex = composition.findIndex(
+            (layer) => layer.runtimeLayerId === Number(layerId)
+        );
+        if (compositionIndex >= 0) return composition.length - compositionIndex;
         const order = this._reconcileLayerOrder();
         const index = order.indexOf(Number(layerId));
         return index < 0 ? 0 : order.length - index;
@@ -534,7 +805,7 @@ export class SpaceManager {
 
     _applyAllLayerRenderOrder() {
         for (const layerId of this.layerEntities.keys()) {
-            if (layerId >= 0) this._applyLayerRenderOrder(layerId);
+            this._applyLayerRenderOrder(layerId);
         }
     }
 
@@ -747,18 +1018,16 @@ export class SpaceManager {
     }
 
     // Component presentation runtimes need the layer-level equivalent of
-    // getVisibleEntityIds(): the active layer plus personal layers explicitly
-    // shown as overlays. This remains narrower than getLoadedLayerIds(), so a
+    // getVisibleEntityIds(): the active layer plus explicitly shown local or
+    // network overlays. This remains narrower than getLoadedLayerIds(), so a
     // retained-but-hidden layer only runs components that opt into background
     // execution.
     getVisibleLayerIds() {
         const visible = new Set();
         if (Number.isSafeInteger(this.activeLayer)) visible.add(this.activeLayer);
-        if (this.context.type === 'personal') {
-            for (const layerId of this.overlayLayers) {
-                if (this._isLayerVisible(layerId) && this.layerEntities.has(layerId)) {
-                    visible.add(layerId);
-                }
+        for (const layerId of this.overlayLayers) {
+            if (this._isLayerVisible(layerId) && this.layerEntities.has(layerId)) {
+                visible.add(layerId);
             }
         }
         return [...visible];
@@ -925,9 +1194,9 @@ export class SpaceManager {
             return true;
         }
 
-        // VISITING_LAYER is reused for every remote owner. If the user moved
-        // away during a long ingest, keep the ready file hidden until that
-        // exact remote context is active again.
+        // A remote layer can move between primary and overlay roles during a
+        // long ingest. Keep the ready file hidden until that exact remote
+        // context is primary again, because only the primary layer is editable.
         if (pending.context.type === 'visiting' && !this._pendingContextIsActive(pending)) {
             pending.ready = true;
             this._setEntityLayerVisibility(entity, false);
@@ -1044,10 +1313,14 @@ export class SpaceManager {
 
     _pendingContextIsVisible(pending) {
         if (this._pendingContextIsActive(pending)) return true;
-        return this.context.type === 'personal'
-            && pending?.context?.type === 'personal'
-            && pending.layerId >= 0
-            && this.overlayLayers.has(pending.layerId);
+        if (!pending || !this.overlayLayers.has(pending.layerId)) return false;
+        if (this.context.type === 'plaza') return false;
+        const layerContext = this.getLayerContext(pending.layerId);
+        return !!layerContext
+            && layerContext.type === pending.context?.type
+            && (layerContext.type !== 'visiting'
+                || (layerContext.owner === pending.context.owner
+                    && layerContext.targetLayer === pending.context.targetLayer));
     }
 
     _refreshPendingEntityVisibility() {
@@ -1883,6 +2156,10 @@ export class SpaceManager {
         this.layers.delete(layer);
         if (layer < 0) {
             this.layerInfo.delete(layer);
+            this.overlayLayers.delete(layer);
+            this.overlayOrder = this.overlayOrder.filter((id) => id !== layer);
+            this.remoteLayerRuntimes.delete(layer);
+            this.remoteEntityIdMaps.delete(layer);
         }
 
         if (layer >= 0) {
@@ -2007,17 +2284,20 @@ export class SpaceManager {
         if (!Number.isSafeInteger(id)
             || id < 0
             || !this.layerInfo.has(id)
-            || id === this.activeLayer) return false;
+            || id === this.activeLayer
+            || (enabled === true && this.context?.type === 'plaza')) return false;
 
         if (enabled) {
             if (!await this.loadLayerRuntime(id)) return false;
             this.overlayLayers.add(id);
+            if (!this.overlayOrder.includes(id)) this.overlayOrder.push(id);
             this._setLayerVisibility(id, true);
-            this._applyLayerRenderOrder(id);
         } else {
             if (!this.overlayLayers.delete(id)) return true;
+            this.overlayOrder = this.overlayOrder.filter((candidate) => candidate !== id);
             this._setLayerVisibility(id, false);
         }
+        this._applyAllLayerRenderOrder();
         this.grid.modules.emit('layer:overlay-changed', {
             layerId: id,
             overlay: enabled === true
@@ -2027,6 +2307,132 @@ export class SpaceManager {
         // while the layer was shown, so reassert the layer-owned visibility
         // after every listener has reconciled.
         this._reassertHiddenLayerVisibility();
+        this._schedulePersist();
+        return true;
+    }
+
+    async setNetworkLayerOverlay(ownerPublicKey, layerId, enabled) {
+        const remoteLayerId = Number(layerId);
+        if (typeof ownerPublicKey !== 'string' || !ownerPublicKey
+            || !Number.isSafeInteger(remoteLayerId)
+            || remoteLayerId < 0
+            || (enabled === true && this.context?.type === 'plaza')) return false;
+
+        const existingRuntime = this._findRemoteLayerRuntime(
+            ownerPublicKey,
+            remoteLayerId
+        );
+        if (enabled !== true) {
+            if (existingRuntime === null) return true;
+            if (existingRuntime === this.activeLayer) return false;
+            const wasOverlay = this.overlayLayers.delete(existingRuntime);
+            this.overlayOrder = this.overlayOrder.filter((id) => id !== existingRuntime);
+            await this._queueRemoteLayerWork(
+                () => this.unloadLayer(existingRuntime)
+            );
+            this._applyAllLayerRenderOrder();
+            if (wasOverlay) {
+                this.grid.modules.emit('layer:overlay-changed', {
+                    layerId: existingRuntime,
+                    ownerPublicKey,
+                    remoteLayerId,
+                    overlay: false
+                });
+            }
+            this._reassertHiddenLayerVisibility();
+            return true;
+        }
+
+        if (existingRuntime !== null) {
+            if (existingRuntime === this.activeLayer) return false;
+            this.overlayLayers.add(existingRuntime);
+            if (!this.overlayOrder.includes(existingRuntime)) {
+                this.overlayOrder.push(existingRuntime);
+            }
+            this._setLayerVisibility(existingRuntime, true);
+            this._applyAllLayerRenderOrder();
+            this.grid.modules.emit('layer:overlay-changed', {
+                layerId: existingRuntime,
+                ownerPublicKey,
+                remoteLayerId,
+                overlay: true
+            });
+            return true;
+        }
+
+        return await this._enterRemoteLayer(ownerPublicKey, remoteLayerId, {
+            asOverlay: true
+        });
+    }
+
+    async activateLayerComposition(runtimeLayerId) {
+        const targetLayer = Number(runtimeLayerId);
+        if (!Number.isSafeInteger(targetLayer)
+            || targetLayer === this.activeLayer
+            || !this.overlayLayers.has(targetLayer)
+            || !this.layerEntities.has(targetLayer)) return false;
+
+        const targetContext = this.getLayerContext(targetLayer);
+        if (!targetContext || targetContext.type === 'plaza') return false;
+
+        const previousLayer = this.activeLayer;
+        const previousContext = { ...this.context };
+        const targetIndex = this._reconcileOverlayOrder().indexOf(targetLayer);
+        await this._notifySpaceLeave(previousLayer, previousContext);
+
+        // Switching the primary layer is a role swap. The old primary remains
+        // visible at the promoted layer's former place in the stack.
+        if (previousLayer >= 0) {
+            this.backgroundLoadedLayers.add(previousLayer);
+            this._sessionBackgroundLayers.add(previousLayer);
+            this._stagePersistedLayerSnapshot(previousLayer);
+        }
+        const keepPrevious = previousLayer !== PLAZA_LAYER
+            && this.layerEntities.has(previousLayer);
+        if (keepPrevious) this.overlayLayers.add(previousLayer);
+
+        this.overlayLayers.delete(targetLayer);
+        this.overlayOrder = this.overlayOrder.filter((id) =>
+            id !== targetLayer && id !== previousLayer);
+        if (keepPrevious) {
+            const insertionIndex = targetIndex < 0
+                ? this.overlayOrder.length
+                : Math.min(targetIndex, this.overlayOrder.length);
+            this.overlayOrder.splice(insertionIndex, 0, previousLayer);
+        }
+
+        this.activeLayer = targetLayer;
+        this.context = targetContext;
+        if (targetContext.type === 'visiting') {
+            this.remoteEntityIdMap = this._remoteIdMapForRuntime(targetLayer);
+        }
+
+        if (previousLayer === PLAZA_LAYER) {
+            await this.unloadLayer(PLAZA_LAYER);
+        }
+        this._refreshAllLayerVisibility();
+        this._refreshPendingEntityVisibility();
+        this._applyAllLayerRenderOrder();
+        this.grid.modules.emit('context:changed', this.context);
+        this.grid.modules.emit('layer:changed', {
+            from: previousLayer,
+            to: targetLayer,
+            spaceId: this.layers.get(targetLayer)
+        });
+        this.grid.modules.emit('layer:overlay-changed', {
+            layerId: targetLayer,
+            overlay: false,
+            promoted: true
+        });
+        if (keepPrevious) {
+            this.grid.modules.emit('layer:overlay-changed', {
+                layerId: previousLayer,
+                overlay: true,
+                demoted: true
+            });
+        }
+        this._reassertHiddenLayerVisibility();
+        await this._notifySpaceEnter(targetLayer, this.context);
         this._schedulePersist();
         return true;
     }
@@ -2061,6 +2467,9 @@ export class SpaceManager {
 
     async switchLayer(layerId) {
         if (this.activeLayer === layerId) return;
+        if (this.overlayLayers.has(Number(layerId))) {
+            return await this.activateLayerComposition(Number(layerId));
+        }
 
         console.log(`Switching to layer ${layerId}`);
         const previousLayer = this.activeLayer;
@@ -2216,9 +2625,27 @@ export class SpaceManager {
         return await this.loadPlaza();
     }
 
-    // Enter another user's layer
+    // Enter another user's layer. If that layer is already part of the visible
+    // composition, promoting it preserves the other layers instead of
+    // needlessly fetching and rebuilding the same remote snapshot.
     async enterUserLayer(publicKey, layerId = 0) {
-        console.log(`[Spaces] Attempting to enter ${publicKey.slice(0, 8)}...'s layer ${layerId}`);
+        const existingRuntime = this._findRemoteLayerRuntime(publicKey, layerId);
+        if (existingRuntime !== null
+            && existingRuntime !== this.activeLayer
+            && this.overlayLayers.has(existingRuntime)) {
+            return await this.activateLayerComposition(existingRuntime);
+        }
+        return await this._enterRemoteLayer(publicKey, layerId, {
+            runtimeLayerId: existingRuntime
+        });
+    }
+
+    async _enterRemoteLayer(publicKey, layerId = 0, {
+        asOverlay = false,
+        runtimeLayerId = null
+    } = {}) {
+        console.log(`[Spaces] Attempting to ${asOverlay ? 'overlay' : 'enter'} `
+            + `${publicKey.slice(0, 8)}...'s layer ${layerId}`);
 
         if (this._pendingLayerEntry) {
             console.warn('[Spaces] A layer sync is already in progress');
@@ -2233,7 +2660,7 @@ export class SpaceManager {
         }
 
         const network = this.grid.modules.get('core.network');
-        if (!network?.api?.sendToPublicKey) {
+        if (!network?.api?.sendToPublicKey && !network?.api?.sendSignedToPublicKey) {
             console.warn('[Spaces] Network module not available for remote layer sync');
             const ui = this.grid.modules.get('core.ui');
             ui?.api?.showNotification?.('Layer sync is unavailable right now', 2500);
@@ -2319,11 +2746,25 @@ export class SpaceManager {
                     return false;
                 }
 
+                const targetRuntimeLayer = Number.isSafeInteger(runtimeLayerId)
+                    ? runtimeLayerId
+                    : this._findRemoteLayerRuntime(publicKey, layerId)
+                        ?? this._allocateRemoteRuntimeId();
+                const targetWasLoaded = this.remoteLayerRuntimes.has(targetRuntimeLayer)
+                    || this.layerEntities.has(targetRuntimeLayer);
+                const targetIdMap = this._remoteIdMapForRuntime(targetRuntimeLayer);
                 const remapped = this._remapRemoteSnapshot(
                     response.snapshot || { entities: [] },
-                    { lenient: true }
+                    {
+                        lenient: true,
+                        runtimeLayerId: targetRuntimeLayer,
+                        idMap: targetIdMap
+                    }
                 );
                 if (!remapped) {
+                    if (!targetWasLoaded) {
+                        this.remoteEntityIdMaps.delete(targetRuntimeLayer);
+                    }
                     console.warn('[Spaces] Ignoring malformed remote layer snapshot');
                     return false;
                 }
@@ -2334,8 +2775,11 @@ export class SpaceManager {
                     version: WORLD_SNAPSHOT_VERSION,
                     components: remapped.snapshot.components,
                     entities: remapped.snapshot.entities
-                }, VISITING_LAYER, { lenient: true });
+                }, targetRuntimeLayer, { lenient: true });
                 if (!normalized) {
+                    if (!targetWasLoaded) {
+                        this.remoteEntityIdMaps.delete(targetRuntimeLayer);
+                    }
                     console.warn('[Spaces] Ignoring incompatible remote layer snapshot');
                     return false;
                 }
@@ -2345,13 +2789,15 @@ export class SpaceManager {
                 // passed all non-destructive validation.
                 const previousActiveLayer = this.activeLayer;
                 const previousContext = { ...this.context };
-                await this._notifySpaceLeave(previousActiveLayer, previousContext);
-                if (previousActiveLayer >= 0) {
-                    this._stagePersistedLayerSnapshot(previousActiveLayer);
-                    await this._persistState();
+                if (!asOverlay) {
+                    await this._notifySpaceLeave(previousActiveLayer, previousContext);
+                    if (previousActiveLayer >= 0) {
+                        this._stagePersistedLayerSnapshot(previousActiveLayer);
+                        await this._persistState();
+                    }
+                    this._setLayerVisibility(previousActiveLayer, false);
+                    this.activeLayer = targetRuntimeLayer;
                 }
-                this._setLayerVisibility(previousActiveLayer, false);
-                this.activeLayer = VISITING_LAYER;
                 if (skippedEntities) {
                     this.grid.modules.get('core.ui')?.api?.showNotification?.(
                         `${skippedEntities} object${skippedEntities === 1 ? '' : 's'} in this layer `
@@ -2359,24 +2805,33 @@ export class SpaceManager {
                         4000
                     );
                 }
-                const replaced = await this._replaceLayerTransaction(normalized, VISITING_LAYER, {
-                    persist: false,
-                    reason: 'remote-layer-sync',
-                    // A normal re-entry/resync is not a destructive user
-                    // replacement. Keep locally prepared visitor additions so
-                    // they can retry after the fresh owner snapshot lands.
-                    invalidatePending: false
-                });
+                const replaced = await this._replaceLayerTransaction(
+                    normalized,
+                    targetRuntimeLayer,
+                    {
+                        persist: false,
+                        reason: 'remote-layer-sync',
+                        // A normal re-entry/resync is not a destructive user
+                        // replacement. Keep locally prepared visitor additions so
+                        // they can retry after the fresh owner snapshot lands.
+                        invalidatePending: false
+                    }
+                );
                 if (!replaced) {
-                    this.activeLayer = previousActiveLayer;
-                    this.context = previousContext;
-                    this._setLayerVisibility(previousActiveLayer, true);
-                    this._refreshPendingEntityVisibility();
-                    await this._notifySpaceEnter(previousActiveLayer, previousContext);
+                    if (!asOverlay) {
+                        this.activeLayer = previousActiveLayer;
+                        this.context = previousContext;
+                        this._setLayerVisibility(previousActiveLayer, true);
+                        this._refreshPendingEntityVisibility();
+                        await this._notifySpaceEnter(previousActiveLayer, previousContext);
+                    }
+                    if (!targetWasLoaded) {
+                        await this.unloadLayer(targetRuntimeLayer);
+                    }
                     return false;
                 }
 
-                if (previousActiveLayer !== VISITING_LAYER) {
+                if (!asOverlay && previousActiveLayer !== targetRuntimeLayer) {
                     if (previousActiveLayer >= 0) {
                         // Keep the personal runtime authoritative until the
                         // remote snapshot has been constructed successfully.
@@ -2394,7 +2849,7 @@ export class SpaceManager {
                             // memory; a later queued-write failure leaves its
                             // complete staged snapshot. Roll back either form.
                             try {
-                                await this.unloadLayer(VISITING_LAYER);
+                                await this.unloadLayer(targetRuntimeLayer);
                             } catch (rollbackError) {
                                 console.error('[Spaces] Failed to discard remote entry after release error:', rollbackError);
                             }
@@ -2426,29 +2881,55 @@ export class SpaceManager {
                 }
 
                 const spaceId = remapped.snapshot.spaceId || null;
-                this.layers.set(VISITING_LAYER, spaceId);
-                this.layerInfo.set(VISITING_LAYER, {
-                    id: VISITING_LAYER,
-                    name: `Remote Layer ${layerId}`,
-                    owner: publicKey,
-                    spaceId,
-                    created: Date.now()
-                });
-                this.remoteEntityIdMap = remapped.idMap;
-
-                this.context = {
-                    type: 'visiting',
-                    owner: publicKey,
-                    targetLayer: layerId
-                };
-                this._refreshAllLayerVisibility();
-                // The owner's signed response is the authority for visibility-
-                // based access (public/friends) that has no durable grant.
+                const catalogLayer = this.listNetworkLayers().find((candidate) =>
+                    candidate.ownerPublicKey === publicKey
+                    && candidate.id === Number(layerId));
                 const accessLevel = Number.isInteger(response.accessLevel)
                     && response.accessLevel >= 1
                     && response.accessLevel <= 3
                     ? response.accessLevel
-                    : 1;
+                    : catalogLayer?.accessLevel ?? 1;
+                const remoteDescriptor = {
+                    runtimeLayerId: targetRuntimeLayer,
+                    ownerPublicKey: publicKey,
+                    ownerName: catalogLayer?.ownerName || null,
+                    layerId: Number(layerId),
+                    name: catalogLayer?.name || `Remote Layer ${layerId}`,
+                    accessLevel
+                };
+                this.remoteLayerRuntimes.set(targetRuntimeLayer, remoteDescriptor);
+                this.remoteEntityIdMaps.set(targetRuntimeLayer, remapped.idMap);
+                this.layers.set(targetRuntimeLayer, spaceId);
+                this.layerInfo.set(targetRuntimeLayer, {
+                    id: targetRuntimeLayer,
+                    name: remoteDescriptor.name,
+                    owner: publicKey,
+                    ownerName: remoteDescriptor.ownerName,
+                    remoteLayerId: Number(layerId),
+                    accessLevel,
+                    spaceId,
+                    created: Date.now()
+                });
+                if (asOverlay) {
+                    this.overlayLayers.add(targetRuntimeLayer);
+                    if (!this.overlayOrder.includes(targetRuntimeLayer)) {
+                        this.overlayOrder.push(targetRuntimeLayer);
+                    }
+                } else {
+                    this.overlayLayers.delete(targetRuntimeLayer);
+                    this.overlayOrder = this.overlayOrder.filter(
+                        (candidate) => candidate !== targetRuntimeLayer
+                    );
+                    this.remoteEntityIdMap = remapped.idMap;
+                    this.context = {
+                        type: 'visiting',
+                        owner: publicKey,
+                        targetLayer: Number(layerId)
+                    };
+                }
+                this._refreshAllLayerVisibility();
+                // The owner's signed response is the authority for visibility-
+                // based access (public/friends) that has no durable grant.
                 permissions?.api?.recordRemoteAccess?.(publicKey, layerId, accessLevel);
                 this._refreshPendingEntityVisibility();
                 // A fresh, request-bound owner signature makes this snapshot
@@ -2468,13 +2949,23 @@ export class SpaceManager {
                     }
                 }
 
-                this.grid.modules.emit('context:changed', this.context);
                 this._reassertHiddenLayerVisibility();
-                await this._notifySpaceEnter(VISITING_LAYER, this.context);
-                this.grid.modules.emit('layer:visiting', {
-                    owner: publicKey,
-                    layerId
-                });
+                if (asOverlay) {
+                    this._applyAllLayerRenderOrder();
+                    this.grid.modules.emit('layer:overlay-changed', {
+                        layerId: targetRuntimeLayer,
+                        ownerPublicKey: publicKey,
+                        remoteLayerId: Number(layerId),
+                        overlay: true
+                    });
+                } else {
+                    this.grid.modules.emit('context:changed', this.context);
+                    await this._notifySpaceEnter(targetRuntimeLayer, this.context);
+                    this.grid.modules.emit('layer:visiting', {
+                        owner: publicKey,
+                        layerId
+                    });
+                }
 
                 return true;
             }));
@@ -2483,7 +2974,9 @@ export class SpaceManager {
             finishEntry();
             // Start the mandatory follow-up before completion waiters resume,
             // so Save cannot slip between a stale baseline and its resync.
-            if (needsResync) this._resyncVisitingLayer();
+            if (needsResync) {
+                this._resyncRemoteLayer(publicKey, Number(layerId));
+            }
         }
     }
 
@@ -2492,6 +2985,9 @@ export class SpaceManager {
         console.log(`[Spaces] Loading personal layer ${layerId}...`);
 
         const previousActiveLayer = this.activeLayer;
+        if (this.overlayLayers.has(Number(layerId))) {
+            return await this.activateLayerComposition(Number(layerId));
+        }
         const wasOverlay = this.overlayLayers.delete(layerId);
         if (previousActiveLayer === layerId && this.layerEntities.has(layerId)) {
             this._setLayerVisibility(layerId, true);
@@ -3125,6 +3621,9 @@ export class SpaceManager {
         const revision = delta?.revision;
         const currentRevision = this._getWorldRevision(delta?.ownerPublicKey, layerId);
         const now = Date.now();
+        const targetRuntime = delta?.context === 'layer'
+            ? this._resolveRemoteDeltaLayer(delta)
+            : null;
 
         if (message?.verified !== true
             || delta?.context !== 'layer'
@@ -3139,24 +3638,28 @@ export class SpaceManager {
             console.warn('[Spaces] Ignoring unauthenticated or stale personal-layer delta');
             return false;
         }
+        if (targetRuntime === null) return false;
 
         // Ordinary deltas must be contiguous. A gap proves that a prior delta
         // or full replacement was missed, so applying atop the stale world
         // would corrupt it; request a fresh signed snapshot instead.
         if (revision !== currentRevision + 1) {
             console.warn('[Spaces] Personal-layer revision gap; requesting a fresh snapshot');
-            this._resyncVisitingLayer();
+            if (targetRuntime === this.activeLayer) this._resyncVisitingLayer();
+            else this._resyncRemoteLayer(delta.ownerPublicKey, layerId);
             return false;
         }
 
-        const localDelta = this._remapRemoteDelta(delta);
+        const localDelta = this._remapRemoteDelta(delta, targetRuntime);
         if (!localDelta) {
-            this._resyncVisitingLayer();
+            if (targetRuntime === this.activeLayer) this._resyncVisitingLayer();
+            else this._resyncRemoteLayer(delta.ownerPublicKey, layerId);
             return false;
         }
         const applied = await this._applyRemoteEntityDelta(localDelta);
         if (!applied) {
-            this._resyncVisitingLayer();
+            if (targetRuntime === this.activeLayer) this._resyncVisitingLayer();
+            else this._resyncRemoteLayer(delta.ownerPublicKey, layerId);
             return false;
         }
         this._recordWorldRevision(delta.ownerPublicKey, layerId, revision);
@@ -3213,32 +3716,48 @@ export class SpaceManager {
         if (!identityValid || revision <= currentRevision || !fresh) {
             console.warn('[Spaces] Ignoring unauthenticated or stale world replacement');
             if (identityValid && revision > currentRevision && !fresh) {
-                this._resyncVisitingLayer();
+                const targetRuntime = this._findRemoteLayerRuntime(
+                    payload.ownerPublicKey,
+                    layerId
+                );
+                if (targetRuntime === this.activeLayer) this._resyncVisitingLayer();
+                else if (targetRuntime !== null) {
+                    this._resyncRemoteLayer(payload.ownerPublicKey, layerId);
+                }
             }
             return false;
         }
 
-        if (this.context.type !== 'visiting'
-            || this.context.owner !== payload.ownerPublicKey
-            || (this.context.targetLayer ?? 0) !== layerId) {
-            return false;
-        }
+        const targetRuntime = this._findRemoteLayerRuntime(
+            payload.ownerPublicKey,
+            layerId
+        );
+        if (targetRuntime === null) return false;
 
-        const remapped = this._remapRemoteSnapshot(payload.snapshot, { lenient: true });
+        const remapped = this._remapRemoteSnapshot(payload.snapshot, {
+            lenient: true,
+            runtimeLayerId: targetRuntime,
+            idMap: this._remoteIdMapForRuntime(targetRuntime)
+        });
         const snapshot = remapped
-            ? this._normalizeWorldSnapshot(remapped.snapshot, VISITING_LAYER, { lenient: true })
+            ? this._normalizeWorldSnapshot(remapped.snapshot, targetRuntime, { lenient: true })
             : null;
         if (!snapshot) {
             console.warn('[Spaces] Ignoring malformed remote world replacement');
             return false;
         }
 
-        const replaced = await this._replaceLayerTransaction(snapshot, VISITING_LAYER, {
+        const replaced = await this._replaceLayerTransaction(snapshot, targetRuntime, {
             persist: false,
             reason: 'remote-world-save'
         });
         if (replaced) {
-            this.remoteEntityIdMap = remapped.idMap;
+            this.remoteEntityIdMaps.set(targetRuntime, remapped.idMap);
+            if (targetRuntime === this.activeLayer) {
+                this.remoteEntityIdMap = remapped.idMap;
+            }
+            const remote = this.remoteLayerRuntimes.get(targetRuntime);
+            if (remote) this.remoteLayerRuntimes.set(targetRuntime, { ...remote });
             this._recordWorldRevision(payload.ownerPublicKey, layerId, revision);
             this.grid.modules.emit('world-save:restored', {
                 id: null,
@@ -3256,12 +3775,10 @@ export class SpaceManager {
         }
 
         if (delta.context === 'layer') {
-            const sameOwner = this.context.owner === delta.ownerPublicKey;
-            const sameLayer = this.context.targetLayer === (delta.layerId ?? 0);
-            if (this.context.type === 'visiting' && sameOwner && sameLayer) {
-                return VISITING_LAYER;
-            }
-            return null;
+            return this._findRemoteLayerRuntime(
+                delta.ownerPublicKey,
+                delta.layerId ?? 0
+            );
         }
 
         return null;
@@ -3441,7 +3958,14 @@ export class SpaceManager {
         // IDs (including exact nested references in spawned entity data) back
         // to the owner's wire IDs before asking the owner to apply the edit.
         const localToRemoteIds = new Map();
-        for (const [remoteId, localId] of this.remoteEntityIdMap) {
+        const runtimeLayerId = this._findRemoteLayerRuntime(
+            context.owner,
+            context.targetLayer
+        );
+        const remoteIdMap = runtimeLayerId === null
+            ? this.remoteEntityIdMap
+            : this._remoteIdMapForRuntime(runtimeLayerId);
+        for (const [remoteId, localId] of remoteIdMap) {
             localToRemoteIds.set(localId, remoteId);
         }
         const wirePayload = this._remapDeepIds(payload, localToRemoteIds);
@@ -4144,47 +4668,54 @@ export class SpaceManager {
     // visiting: an entity with no usable id, or a duplicate of one already
     // seen, would otherwise reject the layer here and never reach the lenient
     // path below.
-    _remapRemoteSnapshot(rawSnapshot, { lenient = false } = {}) {
+    _remapRemoteSnapshot(rawSnapshot, {
+        lenient = false,
+        runtimeLayerId = this.activeLayer,
+        idMap = null
+    } = {}) {
         if (!rawSnapshot || !Array.isArray(rawSnapshot.entities)) return null;
 
         const entitiesModule = this.grid.modules.get('core.entities');
         if (!entitiesModule?.api?.get) return null;
-        const targetIds = this.layerEntities.get(VISITING_LAYER) || new Set();
-        const idMap = new Map();
+        const targetIds = this.layerEntities.get(runtimeLayerId) || new Set();
+        const previousIdMap = idMap instanceof Map
+            ? idMap
+            : this._remoteIdMapForRuntime(runtimeLayerId);
+        const nextIdMap = new Map();
         const usedLocalIds = new Set();
         const usable = [];
         let skipped = 0;
 
         for (const raw of rawSnapshot.entities) {
             const remoteId = raw?.id || raw?.data?.id;
-            if (typeof remoteId !== 'string' || !remoteId || idMap.has(remoteId)) {
+            if (typeof remoteId !== 'string' || !remoteId || nextIdMap.has(remoteId)) {
                 if (!lenient) return null;
                 skipped++;
                 continue;
             }
 
-            let localId = this.remoteEntityIdMap.get(remoteId) || remoteId;
+            let localId = previousIdMap.get(remoteId) || remoteId;
             const live = entitiesModule.api.get(localId);
             if ((live && !targetIds.has(localId)) || usedLocalIds.has(localId)) {
                 do {
                     localId = crypto.randomUUID();
                 } while (entitiesModule.api.get(localId) || usedLocalIds.has(localId));
             }
-            idMap.set(remoteId, localId);
+            nextIdMap.set(remoteId, localId);
             usedLocalIds.add(localId);
             usable.push(raw);
         }
 
         this._lastRemapSkipped = skipped;
         return {
-            idMap,
+            idMap: nextIdMap,
             snapshot: {
                 ...rawSnapshot,
-                components: this._remapDeepIds(rawSnapshot.components || [], idMap),
+                components: this._remapDeepIds(rawSnapshot.components || [], nextIdMap),
                 entities: usable.map((raw) => {
                     const remoteId = raw.id || raw.data.id;
-                    const localId = idMap.get(remoteId);
-                    const data = this._remapDeepIds(raw.data || {}, idMap);
+                    const localId = nextIdMap.get(remoteId);
+                    const data = this._remapDeepIds(raw.data || {}, nextIdMap);
                     data.id = localId;
                     return { ...raw, id: localId, data };
                 })
@@ -4192,41 +4723,42 @@ export class SpaceManager {
         };
     }
 
-    _remapRemoteDelta(delta) {
+    _remapRemoteDelta(delta, runtimeLayerId = this.activeLayer) {
         const remapped = { ...delta };
         const entitiesModule = this.grid.modules.get('core.entities');
         if (!entitiesModule?.api?.get) return null;
+        const idMap = this._remoteIdMapForRuntime(runtimeLayerId);
 
         if (delta.action === 'spawn') {
             const remoteId = delta.entity?.id || delta.entity?.data?.id;
             if (typeof remoteId !== 'string' || !remoteId) return null;
-            let localId = this.remoteEntityIdMap.get(remoteId);
+            let localId = idMap.get(remoteId);
             if (!localId) {
                 localId = remoteId;
-                const targetIds = this.layerEntities.get(VISITING_LAYER) || new Set();
+                const targetIds = this.layerEntities.get(runtimeLayerId) || new Set();
                 if (entitiesModule.api.get(localId) && !targetIds.has(localId)) {
                     do {
                         localId = crypto.randomUUID();
                     } while (entitiesModule.api.get(localId));
                 }
-                this.remoteEntityIdMap.set(remoteId, localId);
+                idMap.set(remoteId, localId);
             }
-            const data = this._remapDeepIds(delta.entity?.data || {}, this.remoteEntityIdMap);
+            const data = this._remapDeepIds(delta.entity?.data || {}, idMap);
             data.id = localId;
             remapped.entity = { ...delta.entity, id: localId, data };
         } else if (delta.action === 'remove' || delta.action === 'move') {
-            const localId = this.remoteEntityIdMap.get(delta.entityId);
+            const localId = idMap.get(delta.entityId);
             if (!localId) return null;
             remapped.entityId = localId;
             if (delta.action === 'move' && delta.properties) {
                 remapped.properties = this._remapDeepIds(
                     delta.properties,
-                    this.remoteEntityIdMap
+                    idMap
                 );
             }
         } else if (delta.action === 'space-components') {
             if (!Array.isArray(delta.components)) return null;
-            remapped.components = this._remapDeepIds(delta.components, this.remoteEntityIdMap);
+            remapped.components = this._remapDeepIds(delta.components, idMap);
         }
 
         return remapped;
@@ -4829,13 +5361,22 @@ export class SpaceManager {
             const peer = peersByKey.get(ownerPublicKey);
             if (!peer || !Array.isArray(catalog?.layers)) continue;
             for (const layer of catalog.layers) {
+                const runtimeLayerId = this._findRemoteLayerRuntime(
+                    ownerPublicKey,
+                    layer.id
+                );
                 result.push({
                     ownerPublicKey,
                     ownerName: peer.name || catalog.ownerName || 'Unknown User',
                     peerId: peer.id || catalog.peerId || null,
                     id: layer.id,
                     name: layer.name,
-                    accessLevel: layer.accessLevel
+                    accessLevel: layer.accessLevel,
+                    runtimeLayerId,
+                    active: runtimeLayerId !== null
+                        && runtimeLayerId === this.activeLayer,
+                    overlay: runtimeLayerId !== null
+                        && this.overlayLayers.has(runtimeLayerId)
                 });
             }
         }
@@ -4989,9 +5530,15 @@ export class SpaceManager {
         // A fresh peer may hold newer plaza state (e.g. we were offline).
         if (this.context.type === 'plaza') {
             this._requestPlazaSync();
-        } else if (this.context.type === 'visiting'
-            && peer?.publicKey === this.context.owner) {
-            if (!this._retryPendingVisitingEntities()) this._resyncVisitingLayer();
+        }
+        if (peer?.publicKey) {
+            if (this.context.type === 'visiting'
+                && peer.publicKey === this.context.owner) {
+                this._retryPendingVisitingEntities();
+            }
+            this._refreshRemoteLayerRuntimes(peer.publicKey).catch((error) => {
+                console.error('[Spaces] Failed to refresh reconnected network layers:', error);
+            });
         }
     }
 
@@ -5112,35 +5659,83 @@ export class SpaceManager {
 
     _onNetworkConnected() {
         this.refreshNetworkLayers({ force: true });
-        if (!this._retryPendingVisitingEntities()) this._resyncVisitingLayer();
+        const retriedPending = this._retryPendingVisitingEntities();
+        this._refreshRemoteLayerRuntimes(null, {
+            excludeRuntimeLayerId: retriedPending ? this.activeLayer : null
+        }).catch((error) => {
+            console.error('[Spaces] Failed to refresh the remote overlay composition:', error);
+        });
+        if (!retriedPending && !this.remoteLayerRuntimes.size) {
+            this._resyncVisitingLayer();
+        }
     }
 
     _resyncVisitingLayer() {
-        if (!this._acceptingWorldSaveOperations || this.context.type !== 'visiting') return;
+        if (this.context.type !== 'visiting') return;
+        return this._resyncRemoteLayer(
+            this.context.owner,
+            this.context.targetLayer ?? 0
+        );
+    }
+
+    _resyncRemoteLayer(owner, layerId) {
+        if (!this._acceptingWorldSaveOperations || !owner) return;
+        const runtimeLayerId = this._findRemoteLayerRuntime(owner, layerId);
+        if (runtimeLayerId === null && this.context.type !== 'visiting') return;
         if (this._pendingLayerEntry) {
             this._pendingLayerEntry.needsResync = true;
             return;
         }
         if (this._resyncPromise) {
-            this._resyncRequested = true;
+            this._resyncRequested = { owner, layerId: Number(layerId) };
             return this._resyncPromise;
         }
 
-        const owner = this.context.owner;
-        const layerId = this.context.targetLayer ?? 0;
-        this._resyncPromise = this.enterUserLayer(owner, layerId)
+        const asOverlay = runtimeLayerId !== null
+            && runtimeLayerId !== this.activeLayer;
+        this._resyncPromise = this._enterRemoteLayer(owner, layerId, {
+            asOverlay,
+            runtimeLayerId
+        })
             .catch((e) => {
-                console.error('[Spaces] Failed to resync visiting layer:', e);
+                console.error('[Spaces] Failed to resync remote layer:', e);
                 return false;
             })
             .finally(() => {
                 this._resyncPromise = null;
                 if (this._resyncRequested) {
+                    const requested = this._resyncRequested;
                     this._resyncRequested = false;
-                    queueMicrotask(() => this._resyncVisitingLayer());
+                    queueMicrotask(() => this._resyncRemoteLayer(
+                        requested.owner,
+                        requested.layerId
+                    ));
                 }
             });
         return this._resyncPromise;
+    }
+
+    async _refreshRemoteLayerRuntimes(ownerPublicKey = null, {
+        excludeRuntimeLayerId = null
+    } = {}) {
+        const targets = [...this.remoteLayerRuntimes.entries()]
+            .filter(([, remote]) => !ownerPublicKey
+                || remote.ownerPublicKey === ownerPublicKey)
+            .filter(([runtimeLayerId]) =>
+                runtimeLayerId !== excludeRuntimeLayerId)
+            .map(([runtimeLayerId, remote]) => ({
+                runtimeLayerId,
+                owner: remote.ownerPublicKey,
+                layerId: remote.layerId,
+                asOverlay: runtimeLayerId !== this.activeLayer
+            }));
+        for (const target of targets) {
+            await this._enterRemoteLayer(target.owner, target.layerId, {
+                asOverlay: target.asOverlay,
+                runtimeLayerId: target.runtimeLayerId
+            });
+        }
+        return targets.length;
     }
 
     // Eject a visitor from one of our layers without changing their permissions.
@@ -5210,25 +5805,28 @@ export class SpaceManager {
     _onLayerKick(data) {
         const layerId = data?.layerId ?? 0;
 
-        // Only honor kicks from the owner of the layer we are actually visiting.
+        // Only honor kicks from the authenticated owner of a layer currently
+        // present in our active composition.
         const network = this.grid.modules.get('core.network');
         const senderKey = network?.api?.getPeerById?.(data?.fromPeerId)?.publicKey;
         if (!senderKey || senderKey !== data?.ownerPublicKey) return;
-
-        if (this.context.type !== 'visiting'
-            || this.context.owner !== senderKey
-            || (this.context.targetLayer ?? 0) !== layerId) {
-            return;
-        }
+        const runtimeLayerId = this._findRemoteLayerRuntime(senderKey, layerId);
+        if (runtimeLayerId === null) return;
 
         this.grid.modules.get('core.permissions')?.api
             ?.clearRemoteAccess?.(senderKey, layerId);
 
         const ui = this.grid.modules.get('core.ui');
         ui?.api?.showNotification?.('You were removed from this layer by its owner', 3000);
-        this.returnToPlaza().catch((e) => {
-            console.error('[Spaces] Failed to return to plaza after kick:', e);
-        });
+        if (runtimeLayerId === this.activeLayer) {
+            this.returnToPlaza().catch((e) => {
+                console.error('[Spaces] Failed to return to plaza after kick:', e);
+            });
+        } else {
+            this.setNetworkLayerOverlay(senderKey, layerId, false).catch((e) => {
+                console.error('[Spaces] Failed to remove kicked overlay:', e);
+            });
+        }
     }
 
     _waitForLayerResponse(requestId, expectedOwner) {

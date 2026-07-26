@@ -753,7 +753,9 @@ test('Space Map separates loaded composition from layer loading controls', async
 test('Space Map Map tab separates local layers from accessible network layers', async (t) => {
     const { document } = installFakeDOM(t);
     const visits = [];
+    const overlays = [];
     const refreshes = [];
+    let context = { type: 'visiting', owner: 'bob-key', targetLayer: 4 };
     const localLayers = [{
         id: 0,
         name: 'Home',
@@ -786,9 +788,10 @@ test('Space Map Map tab separates local layers from accessible network layers', 
         manager: { loadPersonalLayer: async () => true, loadPlaza: async () => true },
         api: {
             getActiveLayer: () => -2,
-            getContext: () => ({ type: 'visiting', owner: 'bob-key', targetLayer: 4 }),
+            getContext: () => context,
             getSpaceComponents: () => [],
             listLayers: () => localLayers,
+            listLayerComposition: () => [],
             listNetworkLayers: () => networkLayers,
             refreshNetworkLayers(options = {}) {
                 refreshes.push(options);
@@ -796,6 +799,10 @@ test('Space Map Map tab separates local layers from accessible network layers', 
             },
             async enterUserLayer(ownerPublicKey, layerId) {
                 visits.push({ ownerPublicKey, layerId });
+                return true;
+            },
+            async setNetworkLayerOverlay(ownerPublicKey, layerId, enabled) {
+                overlays.push({ ownerPublicKey, layerId, enabled });
                 return true;
             }
         }
@@ -853,8 +860,163 @@ test('Space Map Map tab separates local layers from accessible network layers', 
     const buttons = findAllByTag(networkRoot, 'button');
     await buttons.find((button) => button.textContent === 'Visit').onclick();
     assert.deepEqual(visits, [{ ownerPublicKey: 'alice-key', layerId: 2 }]);
+    await buttons.find((button) => button.textContent === 'Overlay').onclick();
+    assert.deepEqual(overlays, [{
+        ownerPublicKey: 'alice-key',
+        layerId: 2,
+        enabled: true
+    }]);
     buttons.find((button) => button.textContent === 'Refresh').onclick();
     assert.deepEqual(refreshes, [{}, { force: true }]);
+
+    context = { type: 'plaza', owner: null, targetLayer: -1 };
+    const plazaLocalRoot = document.createElement('div');
+    spaceMap._renderMapTab(plazaLocalRoot, spaces);
+    const localOverlay = findAllByTag(plazaLocalRoot, 'button')
+        .find((button) => button.textContent === 'Overlay');
+    assert.equal(localOverlay.disabled, true);
+
+    const plazaNetworkRoot = document.createElement('div');
+    plazaNetworkRoot.dataset.mapSource = 'network';
+    spaceMap._renderMapTab(plazaNetworkRoot, spaces);
+    await new Promise((resolve) => setImmediate(resolve));
+    const plazaNetworkOverlays = findAllByTag(plazaNetworkRoot, 'button')
+        .filter((button) => button.textContent === 'Overlay');
+    assert.equal(plazaNetworkOverlays.length, 2);
+    assert.equal(plazaNetworkOverlays.every((button) => button.disabled), true,
+        'Plaza disables overlay actions that cannot produce visible composition layers');
+});
+
+test('Space Map shows Overlays only for an active composition and manages mixed layers', async (t) => {
+    const { document } = installFakeDOM(t);
+    const activations = [];
+    const localOverlays = [];
+    const networkOverlays = [];
+    const reorderings = [];
+    let composition = [
+        {
+            key: 'local:0',
+            runtimeLayerId: 0,
+            source: 'local',
+            id: 0,
+            name: 'Home',
+            ownerName: 'You',
+            active: true,
+            overlay: false,
+            priority: 3
+        },
+        {
+            key: 'network:alice-key:2',
+            runtimeLayerId: -2,
+            source: 'network',
+            id: 2,
+            name: 'Workshop',
+            ownerPublicKey: 'alice-key',
+            ownerName: 'Alice',
+            active: false,
+            overlay: true,
+            priority: 2
+        },
+        {
+            key: 'local:3',
+            runtimeLayerId: 3,
+            source: 'local',
+            id: 3,
+            name: 'Reference',
+            ownerName: 'You',
+            active: false,
+            overlay: true,
+            priority: 1
+        }
+    ];
+    const spaces = {
+        manager: { loadPersonalLayer: async () => true, loadPlaza: async () => true },
+        api: {
+            getActiveLayer: () => 0,
+            getContext: () => ({ type: 'personal' }),
+            getSpaceComponents: () => [],
+            listLayers: () => [],
+            listLayerComposition: () => composition,
+            async activateLayerComposition(runtimeLayerId) {
+                activations.push(runtimeLayerId);
+                return true;
+            },
+            async setLayerOverlay(layerId, enabled) {
+                localOverlays.push({ layerId, enabled });
+                return true;
+            },
+            async setNetworkLayerOverlay(ownerPublicKey, layerId, enabled) {
+                networkOverlays.push({ ownerPublicKey, layerId, enabled });
+                return true;
+            },
+            reorderLayerComposition(runtimeLayerIds) {
+                reorderings.push(runtimeLayerIds);
+                return true;
+            }
+        }
+    };
+    const modules = new Map([
+        ['core.spaces', spaces],
+        ['core.ui', { api: {
+            getWidget: () => null,
+            showNotification() {}
+        } }]
+    ]);
+    const grid = { modules: { get: (id) => modules.get(id) || null } };
+    const spaceMap = new SpaceMap(grid, { registerKind() {} });
+    spaceMap._refreshAll = () => {};
+
+    const root = document.createElement('div');
+    root.dataset.mapSource = 'overlays';
+    spaceMap._renderMapTab(root, spaces);
+    assert.deepEqual(
+        findAllByClass(root, 'sm-map-tab').map((tab) => tab.textContent),
+        ['Local', 'Network', 'Overlays']
+    );
+    const rows = findAllByClass(root, 'sm-layer-item');
+    assert.deepEqual(
+        rows.map((row) => Number(row.dataset.compositionLayerId)),
+        [0, -2, 3]
+    );
+    assert.equal(rows[0].draggable, false);
+    assert.equal(rows[1].draggable, true);
+
+    await findAllByTag(rows[1], 'button')
+        .find((button) => button.textContent === 'Switch').onclick();
+    assert.deepEqual(activations, [-2]);
+    await findAllByTag(rows[1], 'button')
+        .find((button) => button.textContent === 'Turn Off').onclick();
+    assert.deepEqual(networkOverlays, [{
+        ownerPublicKey: 'alice-key',
+        layerId: 2,
+        enabled: false
+    }]);
+    await findAllByTag(rows[2], 'button')
+        .find((button) => button.textContent === 'Turn Off').onclick();
+    assert.deepEqual(localOverlays, [{ layerId: 3, enabled: false }]);
+
+    const dragData = new Map();
+    rows[2].listeners.get('dragstart')[0]({
+        dataTransfer: {
+            effectAllowed: 'none',
+            setData(type, value) { dragData.set(type, value); }
+        }
+    });
+    rows[1].listeners.get('drop')[0]({
+        preventDefault() {},
+        dataTransfer: { getData: (type) => dragData.get(type) }
+    });
+    assert.deepEqual(reorderings, [[3, -2]]);
+
+    composition = [composition[0]];
+    const localOnlyRoot = document.createElement('div');
+    localOnlyRoot.dataset.mapSource = 'overlays';
+    spaceMap._renderMapTab(localOnlyRoot, spaces);
+    assert.equal(localOnlyRoot.dataset.mapSource, 'local');
+    assert.deepEqual(
+        findAllByClass(localOnlyRoot, 'sm-map-tab').map((tab) => tab.textContent),
+        ['Local', 'Network']
+    );
 });
 
 test('each Space Map save row can overwrite that save with the current world', async (t) => {
@@ -1316,4 +1478,3 @@ test('Space Map spawn lookup survives the production browser transform', async (
     assert.equal(component.id, 'layer-spawn');
     assert.equal(component.layerId, 7);
 });
-
