@@ -12,7 +12,7 @@ import {
 } from './browser-panels.js';
 import { createBrowsedSessionHardener } from './browser-session.js';
 import { openExternalBrowser, setupExternalBrowserWindows } from './browser-windows.js';
-import { launchQueryParams, parseLaunchFlags } from './launch-flags.js';
+import { launchQueryParams, parseLaunchFlags, spendLaunchFlags } from './launch-flags.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -27,9 +27,12 @@ const dataDir = path.join(userDataPath, 'grid_data');
 
 console.log(`Data directory: ${dataDir} (dev local: ${isDevLocalData})`);
 
-const launchFlags = parseLaunchFlags(process.argv);
+let launchFlags = parseLaunchFlags(process.argv);
 if (launchFlags.guest || launchFlags.discoverable !== null) {
     console.log(`Launch flags: guest=${launchFlags.guest}, discoverable=${launchFlags.discoverable ?? 'profile default'}`);
+}
+for (const ignored of launchFlags.ignored) {
+    console.warn(`Ignored launch flag with an unreadable value: ${ignored}`);
 }
 
 let serverPort = 312;
@@ -301,6 +304,7 @@ const createWindow = () => {
         serverPort: String(serverPort),
         ...launchQueryParams(launchFlags)
     });
+    launchFlags = spendLaunchFlags(launchFlags);
     const targetUrl = isViteRendererDev
         ? `http://localhost:5173/?${query}`
         : `http://localhost:${serverPort}/index.html?${query}`;

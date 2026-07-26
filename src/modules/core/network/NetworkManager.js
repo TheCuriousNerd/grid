@@ -1880,15 +1880,23 @@ export class NetworkManager {
     // Load discoverable preference from grid_data
     async _loadDiscoverableSetting() {
         const storage = this.grid.modules.get('core.storage');
-        if (!storage?.api?.getUserSettings) return null;
+        if (!storage?.api?.readUserSettings) return null;
 
         try {
-            const settings = await storage.api.getUserSettings();
+            const { settings, failed } = await storage.api.readUserSettings();
+            // Settings that did not load are not permission to announce this
+            // session. A profile that stored "hidden" — or was launched with
+            // --hidden, which the picker refuses to enter without saving —
+            // must not come back discoverable because storage hiccuped.
+            if (failed) {
+                console.warn('[Network] Stored settings unavailable; staying hidden this session');
+                return false;
+            }
             return settings.discoverable;
         } catch (e) {
             console.error('[Network] Failed to load discoverable setting:', e);
+            return false;
         }
-        return null;
     }
 
     // Save blocked peers to grid_data

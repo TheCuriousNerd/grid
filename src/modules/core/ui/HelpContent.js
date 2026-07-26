@@ -827,9 +827,10 @@ const BUILT_IN_HELP_PAGES = [
             <p><strong>Discoverable</strong> controls whether the server advertises you and includes ordinary
             peers in the roster. Turning it off does not disconnect the backend. The Network status widget offers
             the same retry and diagnostics shortcuts at a glance.</p>
-            <p>The setting is remembered per profile, so the state you leave is the state you come back to. The
-            profile picker's corner switch sets it before a session connects, which is the only way to enter
-            hidden from the first frame.</p>
+            <p>The setting is remembered per profile, so the state you leave is the state you come back to.
+            Starting hidden has to be decided before the session connects: the profile picker's corner switch
+            does that, as does launching with <code>--discoverable=off</code>. See <strong>Profiles, Passwords
+            &amp; Recovery</strong>.</p>
             <h3>Finding people on the same network</h3>
             <p>Each machine runs its own Grid server. They announce themselves to the local network by UDP
             broadcast on port <strong>31200</strong>, then link to each other over TCP on the Grid server port
@@ -887,8 +888,9 @@ const BUILT_IN_HELP_PAGES = [
             leaving out anyone who is already a friend, already asked, blocked, or you. The key field takes a
             pasted public key for somebody who is not currently visible — that request is held and sent the
             moment they next appear, so it survives a restart.</p>
-            <p class="help-note">Nobody appearing under Nearby? See
-            <strong>Network, Peers &amp; Diagnostics</strong> for local-network discovery and firewalls.</p>
+            <p class="help-note">Nobody appearing under Nearby? Check that you are <strong>Discoverable</strong>
+            (<kbd>N</kbd>), then see <strong>Network, Peers &amp; Diagnostics</strong> for local-network
+            discovery and firewalls.</p>
             <h3>Parties (<kbd>P</kbd>)</h3>
             <p>Form a party to stick together as a group — the party list keeps your group visible on screen
             and party chat is available as a chat tab. A friend's <strong>DM</strong> action opens their
@@ -1105,7 +1107,7 @@ const HELP_PAGE_METADATA = {
     },
     'profiles-security': {
         section: 'Connect & Protect', order: 200,
-        related: ['cyberdeck', 'about', 'social']
+        related: ['cyberdeck', 'network', 'about', 'social']
     },
     'sharing-privacy': {
         section: 'Connect & Protect', order: 210,
@@ -1113,7 +1115,7 @@ const HELP_PAGE_METADATA = {
     },
     network: {
         section: 'Connect & Protect', order: 220,
-        related: ['social', 'voice', 'widgets']
+        related: ['social', 'voice', 'widgets', 'profiles-security']
     },
     social: {
         section: 'Connect & Protect', order: 230,

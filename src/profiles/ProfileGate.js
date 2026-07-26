@@ -122,12 +122,14 @@ export class ProfileGate {
             : 'Hidden on entry. Turn on to be discoverable.');
     }
 
-    // Follows the profile the current view would open. A stale read from an
-    // earlier view must never repaint a later one, hence the request token.
-    _syncDiscoverTarget(profileId = null) {
+    // Follows the profile the current view would open, and falls back to Grid's
+    // default when that view opens a profile with no stored preference. A stale
+    // read from an earlier view must never repaint a later one, hence the
+    // request token.
+    _syncDiscoverTarget(target = {}) {
         const token = ++this._discoverRequest;
         if (this._discoverableTouched) return Promise.resolve();
-        return Promise.resolve(this.manager?.readStartupDiscoverable?.(profileId))
+        return Promise.resolve(this.manager?.readStartupDiscoverable?.(target))
             .catch(() => null)
             .then((saved) => {
                 if (token !== this._discoverRequest || this._discoverableTouched) return;
@@ -139,7 +141,7 @@ export class ProfileGate {
         this._resetPanel();
         this._heading('Choose a profile', 'Unlock a local identity, or enter as a guest without a password.');
         this._renderNotice();
-        this._syncDiscoverTarget(this.manager?.getLastUsedProfileId?.() || null);
+        this._syncDiscoverTarget({ profileId: this.manager?.getLastUsedProfileId?.() || null });
         const status = this._status(message, message ? 'success' : 'error');
 
         const profiles = [...this.manager.getProfiles()].sort((a, b) =>
@@ -172,6 +174,11 @@ export class ProfileGate {
             used.className = 'profile-card-used';
             used.textContent = profile.lastUsed ? this._formatWhen(profile.lastUsed) : 'Not used yet';
             button.append(text, used);
+            // A guest card enters straight from here, so the switch has to
+            // describe that profile before the click rather than after it. A
+            // password card reaches its own view, which syncs there anyway.
+            button.onpointerenter = () => this._syncDiscoverTarget({ profileId: profile.id });
+            button.onfocus = () => this._syncDiscoverTarget({ profileId: profile.id });
             button.onclick = profile.guest
                 ? () => this._run(button, status, null, async () => {
                     const session = await this.manager.unlockGuestProfile(profile.id);
@@ -201,6 +208,10 @@ export class ProfileGate {
             ? null
             : this._button('Continue as Guest', 'secondary');
         if (guest) {
+            // This button only exists when there is no guest profile yet, so
+            // the session it starts begins at Grid's default.
+            guest.onpointerenter = () => this._syncDiscoverTarget();
+            guest.onfocus = () => this._syncDiscoverTarget();
             guest.onclick = () => this._run(guest, status, 'Entering…', async () => {
                 const session = await this.manager.enterGuestProfile();
                 this._finish(session);
@@ -223,7 +234,7 @@ export class ProfileGate {
         this._resetPanel();
         this._backButton(() => this._renderPicker());
         this._heading(profile.name, `Unlock identity ${this._fingerprint(profile.publicKey)}`);
-        this._syncDiscoverTarget(profile.id);
+        this._syncDiscoverTarget({ profileId: profile.id });
         const form = this.document.createElement('form');
         form.className = 'profile-form';
         const password = this._input('Password', 'password', 'Profile password');
@@ -254,7 +265,9 @@ export class ProfileGate {
             'This password encrypts the signing identity stored on this machine.'
         );
         this._renderNotice();
-        this._syncDiscoverTarget(null);
+        // A profile that does not exist yet has nothing stored, so the switch
+        // shows the default this creation will actually connect with.
+        this._syncDiscoverTarget();
         const form = this.document.createElement('form');
         form.className = 'profile-form';
         const name = this._input('Display name', 'text', 'How others will see you');
@@ -310,7 +323,9 @@ export class ProfileGate {
         this._resetPanel();
         if (this.manager.getProfiles().length) this._backButton(() => this._renderPicker());
         this._heading('Secure your existing profile', 'Keep the same public identity and personal world, but move the private key into an encrypted vault.');
-        this._syncDiscoverTarget(null);
+        // Securing keeps the settings this install already wrote, including
+        // whatever it last chose here.
+        this._syncDiscoverTarget({ legacy: true });
 
         const summary = this.document.createElement('div');
         summary.className = 'profile-legacy-summary';

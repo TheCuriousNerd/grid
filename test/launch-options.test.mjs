@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { launchQueryParams, parseLaunchFlags } from '../electron/launch-flags.js';
+import { launchQueryParams, parseLaunchFlags, spendLaunchFlags } from '../electron/launch-flags.js';
 import { LAUNCH_PARAMS, parseLaunchOptions, stripLaunchParams } from '../src/core/launchOptions.js';
 
 test('boot parameters accept the spellings a launcher is likely to use', () => {
@@ -33,12 +33,12 @@ test('stripping launch parameters leaves the rest of the URL intact', () => {
 test('Electron flags map onto the same boot parameters', () => {
     const flags = (...args) => parseLaunchFlags(['/path/to/electron', 'electron/main.js', ...args]);
 
-    assert.deepEqual(flags('--guest'), { guest: true, discoverable: null });
-    assert.deepEqual(flags('--guest', '--discoverable=off'), { guest: true, discoverable: false });
-    assert.deepEqual(flags('--hidden'), { guest: false, discoverable: false });
-    assert.deepEqual(flags('--no-discoverable'), { guest: false, discoverable: false });
-    assert.deepEqual(flags('--discoverable'), { guest: false, discoverable: true });
-    assert.deepEqual(flags('--remote-debugging-port=9222'), { guest: false, discoverable: null });
+    assert.deepEqual(flags('--guest'), { guest: true, discoverable: null, ignored: [] });
+    assert.deepEqual(flags('--guest', '--discoverable=off'), { guest: true, discoverable: false, ignored: [] });
+    assert.deepEqual(flags('--hidden'), { guest: false, discoverable: false, ignored: [] });
+    assert.deepEqual(flags('--no-discoverable'), { guest: false, discoverable: false, ignored: [] });
+    assert.deepEqual(flags('--discoverable'), { guest: false, discoverable: true, ignored: [] });
+    assert.deepEqual(flags('--remote-debugging-port=9222'), { guest: false, discoverable: null, ignored: [] });
 
     assert.deepEqual(launchQueryParams(flags('--guest', '--hidden')), { guest: '1', discoverable: '0' });
     assert.deepEqual(launchQueryParams(flags('--guest', '--discoverable')), { guest: '1', discoverable: '1' });
@@ -47,10 +47,41 @@ test('Electron flags map onto the same boot parameters', () => {
     // A packaged launch has no script path in argv.
     assert.deepEqual(parseLaunchFlags(['/Applications/Grid.app/Contents/MacOS/Grid', '--guest']), {
         guest: true,
-        discoverable: null
+        discoverable: null,
+        ignored: []
     });
 
     // What Electron sends becomes what the renderer reads.
     const query = new URLSearchParams({ serverPort: '312', ...launchQueryParams(flags('--guest', '--hidden')) });
     assert.deepEqual(parseLaunchOptions(`?${query}`), { guest: true, discoverable: false });
+});
+
+test('an unreadable flag value is ignored on the Electron side too', () => {
+    const flags = (...args) => parseLaunchFlags(['/path/to/electron', 'electron/main.js', ...args]);
+
+    // Guessing here is what the renderer refuses to do; the CLI must not be the
+    // hole that bypasses the picker or announces a session by accident.
+    assert.deepEqual(flags('--guest=maybe'), { guest: false, discoverable: null, ignored: ['--guest=maybe'] });
+    assert.deepEqual(flags('--discoverable=maybe'), {
+        guest: false,
+        discoverable: null,
+        ignored: ['--discoverable=maybe']
+    });
+    assert.deepEqual(flags('--guest=no', '--discoverable=YES'), {
+        guest: false,
+        discoverable: true,
+        ignored: []
+    });
+    assert.deepEqual(launchQueryParams(flags('--guest=maybe')), {});
+});
+
+test('the flags open the first window and no later one', () => {
+    const launched = parseLaunchFlags(['/path/to/electron', 'electron/main.js', '--guest', '--hidden']);
+
+    // The first window carries them, and its own URL keeps them across a
+    // reload. A window opened after the user left that session must not.
+    assert.deepEqual(launchQueryParams(launched), { guest: '1', discoverable: '0' });
+    assert.deepEqual(launchQueryParams(spendLaunchFlags(launched)), {});
+    assert.deepEqual(spendLaunchFlags(launched), { guest: false, discoverable: null, ignored: [] });
+    assert.deepEqual(spendLaunchFlags(spendLaunchFlags(launched)), { guest: false, discoverable: null, ignored: [] });
 });

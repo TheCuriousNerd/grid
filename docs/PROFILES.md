@@ -23,10 +23,14 @@ DEV_LOCAL_DATA=true node_modules/.bin/electron electron/main.js --guest --discov
 ```
 
 A value that is neither an on- nor an off-spelling is ignored rather than
-guessed, so a typo cannot announce a session that asked to stay hidden. Switch
-Profile, Make New Profile, and Lock Profile strip both parameters, so leaving a
-session always reaches the picker even in a window launched straight into a
-guest.
+guessed, so a typo cannot announce a session that asked to stay hidden.
+
+The flags describe the launch, not every window. They open the first window and
+stay in its URL, so an ordinary reload still honors them, while Switch Profile,
+Make New Profile, and Lock Profile drop them — leaving a session always reaches
+the picker, even in a window launched straight into a guest. A window opened
+later, which on macOS happens when the app is reactivated after its last window
+closed, starts at the picker too.
 
 ## Discoverability before unlock
 
@@ -37,15 +41,20 @@ state it last left. Two places set it:
 - The **Discoverable** switch in the corner of the profile picker. Untouched, it
   shows what the profile the current view would open saved last time. Touched,
   it stages that choice for whichever profile is actually entered — the picker
-  never writes to a profile that is not opened. This is the only way to enter
-  hidden from the first frame.
+  never writes to a profile that is not opened. With the launch flags above, it
+  is the only way to start a session hidden.
 - **Network panel → Discoverable** (`N`), or `net discoverable on|off`, once a
   session is running.
 
 A launch flag overrides the stored value for the profile it opens and is saved
-there, so the next launch without flags keeps that state. When the hidden
-setting cannot be written, Grid refuses to enter the profile rather than
-connecting more visibly than asked; the opposite direction only warns.
+there, so the next launch without flags keeps that state.
+
+Hidden fails closed at every step. When the hidden setting cannot be written,
+Grid refuses to enter the profile rather than connecting more visibly than
+asked, and when the settings document cannot be read back at connect time,
+`core.network` identifies as hidden instead of falling back to the discoverable
+default. The opposite direction only warns, because the Network panel can
+restore discoverability from inside the session.
 
 ## Where profile data lives
 
@@ -104,11 +113,11 @@ platform equivalent) when the whole data directory needs protection.
 ## Switching, locking, and migration
 
 The Escape menu owns session actions and nothing else: **Switch Profile**,
-**Make New Profile**, and **Lock Profile**. Settings, keybinds, widgets, and
-module settings live in the Cyberdeck (`C`). All three session actions drop the
-launch parameters described above. Leaving a profile unloads modules in reverse
-order so spaces and message history flush before the in-memory signing identity
-is dropped, then reloads the profile picker.
+**Make New Profile**, and **Lock Profile** — all three also strip the launch
+parameters described above. Settings, keybinds, widgets, and module settings
+live in the Cyberdeck (`C`). Leaving a profile unloads modules in reverse order
+so spaces and message history flush before the in-memory signing identity is
+dropped, then reloads the profile picker.
 
 An installation with the older plaintext localStorage identity gets a one-time
 **Secure existing legacy profile** path. Grid writes and verifies the encrypted
