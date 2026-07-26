@@ -166,6 +166,14 @@ export class TouchControls {
             // canvas sequence rather than opening whatever the second world
             // tap happens to land on.
             this.lastTap = null;
+            // This may also be a second finger landing on UI while the first
+            // is still a tap-eligible world gesture. The UI touch is not ours
+            // to claim, but its arrival still turns the interaction into
+            // multi-touch intent; otherwise lifting the first finger would
+            // replay an unintended world click behind the UI.
+            for (const gesture of this.gestures.values()) {
+                gesture.tapEligible = false;
+            }
             return;
         }
         const width = this.view?.innerWidth || 0;

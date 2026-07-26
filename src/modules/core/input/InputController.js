@@ -567,10 +567,20 @@ export class InputController {
         // left/right as the thumb wobbles. Routed through setActionState so a
         // stick that is not pushing left does not release a held A key.
         const component = 0.1;
-        this.setActionState('right', this.moveAxis.x > component);
-        this.setActionState('left', this.moveAxis.x < -component);
-        this.setActionState('forward', this.moveAxis.y > component);
-        this.setActionState('backward', this.moveAxis.y < -component);
+        const absoluteX = Math.abs(this.moveAxis.x);
+        const absoluteY = Math.abs(this.moveAxis.y);
+        // The dominant nonzero component must always be represented through
+        // getKeys(), even at low throttle just outside the radial deadzone.
+        // Secondary components still need to clear the threshold so ordinary
+        // thumb wobble does not flicker a perpendicular direction.
+        const horizontalActive = absoluteX > 0 &&
+            (absoluteX >= absoluteY || absoluteX > component);
+        const verticalActive = absoluteY > 0 &&
+            (absoluteY >= absoluteX || absoluteY > component);
+        this.setActionState('right', horizontalActive && this.moveAxis.x > 0);
+        this.setActionState('left', horizontalActive && this.moveAxis.x < 0);
+        this.setActionState('forward', verticalActive && this.moveAxis.y > 0);
+        this.setActionState('backward', verticalActive && this.moveAxis.y < 0);
     }
 
     getMoveAxis() {
