@@ -47,11 +47,11 @@ function buildControlsPage(grid) {
         rotateLeft: 'Rotate camera left',
         rotateRight: 'Rotate camera right',
         toggleHelp: 'Help window (this one)',
-        toggleMainMenu: 'Main menu',
+        toggleMainMenu: 'Profile menu (switch, create, lock)',
         toggleSpaceMap: 'Space map',
         toggleObjectsMenu: 'Objects menu',
         toggleInventory: 'Inventory window',
-        toggleCyberdeck: 'Cyberdeck (profile, avatar, modules, data)',
+        toggleCyberdeck: 'Cyberdeck (profile, avatar, settings, modules, data)',
         toggleFriends: 'Friends list',
         toggleParty: 'Party list',
         toggleNetworkPanel: 'Network panel',
@@ -112,8 +112,8 @@ function buildControlsPage(grid) {
             <tr><td class="help-keys-cell"><kbd>Double click</kbd></td><td>Free-look mode on empty space (pointer lock — <kbd>ESC</kbd> exits)</td></tr>
         </table>
         <p class="help-note">This list is live: it shows your current layout, including any keys you have
-        rebound. To change a binding, open the main menu (<kbd>ESC</kbd>) and go to the
-        <strong>Keybinds</strong> tab — see the “Custom Keybindings” help page.</p>
+        rebound. To change a binding, open the Cyberdeck (<kbd>C</kbd>) and go to
+        <strong>Settings → General → Keybinds</strong> — see the “Custom Keybindings” help page.</p>
     `;
     el.appendChild(mouse);
 
@@ -137,9 +137,9 @@ const BUILT_IN_HELP_PAGES = [
                     <kbd>SPACE</kbd> to fly up, <kbd>Z</kbd> to fly down,
                     and hold <kbd>L-SHIFT</kbd> to sprint. Double-tap <kbd>SPACE</kbd> to switch to
                     Walk Mode, where a single press jumps. Hold the right mouse button and drag to look around.</li>
-                <li><strong>Open the main menu</strong> — press <kbd>ESC</kbd> for spaces, settings, keybinds,
-                    and profile switching, locking, or creation.
-                    Press <kbd>C</kbd> for your profile, avatar, camera, modules, and local data.</li>
+                <li><strong>Open the profile menu</strong> — press <kbd>ESC</kbd> to switch, create, or lock
+                    a profile. Press <kbd>C</kbd> for your Cyberdeck: profile, avatar, camera, settings,
+                    keybinds, widgets, modules, and local data.</li>
                 <li><strong>Explore spaces</strong> — press <kbd>M</kbd> to open the Space Map and hop between
                     your layers or visit the public Plaza.</li>
                 <li><strong>Go somewhere or spawn something</strong> — right-click empty ground to teleport there,
@@ -159,7 +159,8 @@ const BUILT_IN_HELP_PAGES = [
         blurb: 'Every key and mouse control, live from your current layout.',
         keywords: ['keys', 'keyboard', 'mouse', 'shortcuts', 'hotkeys', 'bindings', 'wasd'],
         searchText: 'Keyboard and mouse controls. Move forward backward strafe left right walk jump gravity fly up down '
-            + 'sprint rotate camera. Main menu space map objects menu inventory cyberdeck friends list network panel console '
+            + 'sprint rotate camera. Profile menu space map objects menu inventory cyberdeck settings keybinds rebind widgets '
+            + 'module settings friends list network panel console '
             + 'help window. Left click select interact, right drag look around, right click context menu, '
             + 'double Jump Fly Up toggles walk fly, double click free look pointer lock.',
         build: buildControlsPage
@@ -233,9 +234,10 @@ const BUILT_IN_HELP_PAGES = [
             </ul>
             <p>Placed windows keep their scrolling and resize handle. They cannot be minimized until they
             are brought back to the desktop.</p>
-            <h3>Main menu</h3>
-            <p>Press <kbd>ESC</kbd> to open the main menu for spaces, keybinds, and settings. Personal details,
-            camera controls, modules, and data management live in the Cyberdeck (<kbd>C</kbd>).</p>
+            <h3>Profile menu</h3>
+            <p>Press <kbd>ESC</kbd> to switch, create, or lock a profile — that is all it holds. Settings,
+            keybinds, widgets, module settings, personal details, camera controls, modules, and data
+            management all live in the Cyberdeck (<kbd>C</kbd>).</p>
             <h3>Default window shortcuts</h3>
             <table class="help-table">
                 <tr><td class="help-keys-cell"><kbd>H</kbd></td><td>Help (this window)</td></tr>
@@ -265,7 +267,7 @@ const BUILT_IN_HELP_PAGES = [
             <ul>
                 <li><strong>Drag the header</strong> to undock a widget and place it freely on screen.</li>
                 <li><strong>Right-click</strong> a draggable widget to lock or unlock its movement.</li>
-                <li>Open <strong><kbd>ESC</kbd> → Settings → Widgets</strong> to show or hide configurable
+                <li>Open <strong><kbd>C</kbd> → Settings → Widgets</strong> to show or hide configurable
                     widgets and dock them at the top or bottom, aligned left, center, or right.</li>
                 <li>Use a widget's own header controls to collapse or dismiss it when those actions are available.</li>
             </ul>
@@ -288,10 +290,11 @@ const BUILT_IN_HELP_PAGES = [
         id: 'cyberdeck',
         icon: '🖥️',
         title: 'Cyberdeck',
-        blurb: 'Your profile, avatar, camera, live modules, and local data controls.',
+        blurb: 'Your profile, avatar, camera, settings, keybinds, live modules, and local data.',
         keywords: ['cyberdeck', 'profile', 'avatar', 'camera', 'fov', 'field of view', 'first person',
             'third person', 'walk mode', 'fly mode', 'module manager', 'install', 'reload', 'data',
-            'storage', 'transfer'],
+            'storage', 'transfer', 'settings', 'preferences', 'keybinds', 'rebind', 'widgets',
+            'module settings', 'startup', 'plaza'],
         html: `
             <p>Press <kbd>C</kbd> to open your <strong>Cyberdeck</strong>. It collects the controls and
             information tied to your identity and this device.</p>
@@ -310,6 +313,11 @@ const BUILT_IN_HELP_PAGES = [
                     in both Fly and Walk Mode and reset to 0. Disc changes are
                     part of your public presence, so other people in the space
                     see the same design.</li>
+                <li><strong>Settings</strong> — everything the <kbd>ESC</kbd> menu used to hold, in three
+                    sub-tabs. <strong>General</strong> covers controls, visual effects, selection colors,
+                    placement, inventory, object deletion, which space Grid starts in, and the keybind editor.
+                    <strong>Widgets</strong> shows, hides, and docks managed screen widgets.
+                    <strong>Module Settings</strong> collects the settings installed modules contribute.</li>
                 <li><strong>Modules</strong> — inspect live module state; enable, disable, reload, install, or
                     uninstall external modules. Drag a file or folder onto this tab to review its client entry
                     before install, and export portable source from external-module rows. Drag a module row into
@@ -367,9 +375,10 @@ const BUILT_IN_HELP_PAGES = [
             <p>When visiting another user, the Space Map shows their layers with your access level for
             each — from <em>Viewer</em> (look but don't touch) through <em>Editor</em> and <em>Admin</em>
             to <em>Owner</em>. Locked layers need the owner to grant you access.</p>
-            <p class="help-note">You can choose whether Grid starts in the Plaza or in your home layer from
-            the main menu (<kbd>ESC</kbd>). Under <strong>Settings → Widgets</strong>, you can also show,
-            hide, or reposition managed widgets such as the minimap and FPS counter.</p>
+            <p class="help-note">You can choose whether Grid starts in the Plaza or in your home layer under
+            <strong><kbd>C</kbd> → Settings → General → Startup Space</strong>. Under
+            <strong><kbd>C</kbd> → Settings → Widgets</strong>, you can also show, hide, or reposition managed
+            widgets such as the minimap and FPS counter.</p>
         `
     },
     {
@@ -426,7 +435,7 @@ const BUILT_IN_HELP_PAGES = [
                     <strong>Edit → Clone</strong>, or hold <kbd>ALT</kbd> while dragging to pull off a copy.</li>
                 <li><strong>Delete</strong> — press <kbd>DELETE</kbd> to remove the selected object or group.
                     Single- and multi-object confirmation warnings are configured separately under
-                    <strong>ESC → Settings → Object Deletion</strong>; group confirmation is on by default.</li>
+                    <strong>C → Settings → General → Object Deletion</strong>; group confirmation is on by default.</li>
                 <li><strong>Lock drag movement</strong> — use <strong>Edit → Lock Drag Movement</strong>
                     or the <strong>Lock movement</strong> toggle beside <strong>Hide object</strong> at the top
                     of an object’s Properties window to prevent accidental dragging.
@@ -550,7 +559,8 @@ const BUILT_IN_HELP_PAGES = [
             <p>New images and videos start without a bezel. Enable <strong>Bezel</strong> in Properties when you
             want the surrounding frame.</p>
             <p>New images and PDFs stand upright and face you. To place them face-up instead, enable
-            <strong>Spawn images and PDFs flat</strong> under <strong>Settings → Placement</strong>.</p>
+            <strong>Spawn images and PDFs flat</strong> under
+            <strong>Cyberdeck → Settings → General → Placement</strong>.</p>
             <p>Video autoplay makes one playback attempt when the object appears. Browser policy may block
             unmuted autoplay; if that happens, press Play. Models support GLB/GLTF, OBJ, STL, PLY, and FBX,
             with source up-axis and show-model controls in Properties. The model viewer also has an Auto-spin toggle.</p>
@@ -628,7 +638,7 @@ const BUILT_IN_HELP_PAGES = [
                 <li>Hold <kbd>ALT</kbd> while dropping to place a <strong>copy</strong> and keep the item
                     stored — handy for reusable copies.</li>
                 <li>Prefer copying as the default? Turn on <strong>“Copy items on drag out”</strong> in
-                    Settings (<kbd>ESC</kbd>) — then a normal drag places a copy and <kbd>ALT</kbd>-drag
+                    <kbd>C</kbd> → Settings → General → Inventory — then a normal drag places a copy and <kbd>ALT</kbd>-drag
                     moves the item out.</li>
                 <li><strong>Place in World</strong> in the right-click menu always moves the item out.</li>
                 <li><strong>Properties</strong> in a stored file's right-click menu sets optional spawn
@@ -893,7 +903,8 @@ const BUILT_IN_HELP_PAGES = [
             changed, and any action you do not want a key for can be left unbound.</p>
             <h3>How to rebind</h3>
             <ol>
-                <li>Press <kbd>ESC</kbd> to open the main menu and go to the <strong>Keybinds</strong> tab.</li>
+                <li>Press <kbd>C</kbd> to open the Cyberdeck and go to
+                    <strong>Settings → General → Keybinds</strong>.</li>
                 <li>Click the key slot next to the action you want to change.</li>
                 <li>Press the new key. Press <kbd>ESC</kbd> instead to cancel, or <kbd>Backspace</kbd> to
                     clear the slot.</li>
@@ -910,9 +921,11 @@ const BUILT_IN_HELP_PAGES = [
                     and you are told what it was unbound from.</li>
                 <li>Your layout is <strong>saved automatically</strong> and restored next time you start
                     Grid, including the actions you left unbound.</li>
-                <li>The action that opens this menu always keeps at least one key — it is the only way back
-                    into the Keybinds tab.</li>
-                <li><strong>Reset to Defaults</strong> in the Keybinds tab restores the original layout and
+                <li>Two actions always keep at least one key: <em>toggleCyberdeck</em>, because the
+                    Cyberdeck is the only way back into the Keybinds list, and <em>toggleMainMenu</em>,
+                    because the <kbd>ESC</kbd> menu is the only way to switch, create, or lock a
+                    profile.</li>
+                <li><strong>Reset to Defaults</strong> above the Keybinds list restores the original layout and
                     brings back every cleared key.</li>
             </ul>
             <p class="help-note">This help window is the action called <em>toggleHelp</em> in the Keybinds list.</p>

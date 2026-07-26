@@ -28,7 +28,7 @@ export const CAMERA_EFFECT_PRESETS = Object.freeze([
 const CAMERA_EFFECT_PRESET_IDS = new Set(CAMERA_EFFECT_PRESETS.map(({ value }) => value));
 const MAX_SHADER_ERROR_MESSAGE = 2000;
 export const CUSTOM_CAMERA_SHADER_DISABLED_MESSAGE =
-    'This custom camera shader is blocked by your local settings. Enable Custom shaders in Settings > Visual Effects to run this authored GLSL.';
+    'This custom camera shader is blocked by your local settings. Enable Custom shaders in Cyberdeck (C) > Settings > General > Visual Effects to run this authored GLSL.';
 
 const FULLSCREEN_VERTEX_SHADER = /* glsl */`
     varying vec2 vUv;
