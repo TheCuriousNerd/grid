@@ -1407,12 +1407,22 @@ test('a tab context menu can mute, move and close the tab', async (t) => {
     });
     await settle();
 
-    const strip = content.children[0].children[0];
+    const chrome = content.children[0];
+    const strip = chrome.children[0];
     const chips = () => strip.children.filter((node) => node.getAttribute('role') === 'tab');
     const labels = () => chips().map((chip) => chip.children[0].title);
 
+    // A later tab in a horizontally scrolled, narrow strip still opens its
+    // fixed-width menu wholly inside the browser chrome.
+    chrome.clientWidth = 260;
+    strip.offsetLeft = 6;
+    strip.scrollLeft = 240;
+    chips()[1].offsetLeft = 400;
     await chips()[1].fire('contextmenu');
-    assert.ok(content.find((node) => node.getAttribute('aria-label') === 'Tab options'));
+    const menu = content.find((node) => node.getAttribute('aria-label') === 'Tab options');
+    assert.ok(menu);
+    assert.equal(menu.style.left, '46px');
+    assert.equal(menu.style.maxWidth, 'calc(100% - 8px)');
     await content.find((node) => node.textContent === 'Mute tab').fire('click');
     assert.deepEqual(bridge.calls.commands.at(-1),
         { surfaceId: 'surface-2', action: 'set-muted', payload: { muted: true } });
