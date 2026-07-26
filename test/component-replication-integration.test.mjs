@@ -107,7 +107,7 @@ test('network adapter accepts only verified peer-bound signed messages and has n
     assert.equal(listeners.has('component-runtime-v1'), false);
 });
 
-test('replication interest includes verified visitors of owned visible overlay layers', () => {
+test('replication interest follows each visible local or network layer context', () => {
     const owner = { id: 'owner-peer', publicKey: 'owner-key' };
     const visitorA = { id: 'visitor-a-peer', publicKey: 'visitor-a-key' };
     const visitorB = { id: 'visitor-b-peer', publicKey: 'visitor-b-key' };
@@ -144,7 +144,17 @@ test('replication interest includes verified visitors of owned visible overlay l
         ['core.spaces', { api: {
             getContext: () => context,
             getActiveLayer: () => context.targetLayer,
-            getVisibleLayerIds: () => [...visibleLayerIds]
+            getVisibleLayerIds: () => [...visibleLayerIds],
+            listLayerComposition: () => [{
+                source: 'network',
+                ownerPublicKey: 'owner-key',
+                id: 2,
+                runtimeLayerId: -2,
+                overlay: true
+            }],
+            getLayerContext: (layerId) => layerId === -2
+                ? { type: 'visiting', owner: 'owner-key', targetLayer: 2 }
+                : context
         } }],
         ['core.permissions', { api: {
             canUserVisitLayer: (publicKey) => allowedVisitors.has(publicKey)
@@ -161,6 +171,10 @@ test('replication interest includes verified visitors of owned visible overlay l
     assert.deepEqual(adapter.listInterestedPeers({
         layerOwner: 'local-key', layerId: 1
     }), [{ peerId: 'visitor-b-peer', publicKey: 'visitor-b-key' }]);
+    assert.deepEqual(adapter.listInterestedPeers({
+        layerOwner: 'owner-key', layerId: 2
+    }), [{ peerId: 'owner-peer', publicKey: 'owner-key' }],
+        'a network overlay resolves interest from its own runtime context');
 
     allowedVisitors.delete('visitor-b-key');
     assert.deepEqual(adapter.listInterestedPeers({

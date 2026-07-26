@@ -2270,6 +2270,10 @@ test('loaded layer overlays stay visually ordered without joining the active edi
     assert.equal(harness.entities.get('overlay-cube').mesh.visible, false);
     assert.equal(await harness.manager.setLayerOverlay(overlayLayer, true), true);
     assert.equal(harness.entities.get('overlay-cube').mesh.visible, true);
+    assert.ok(
+        activeEntity.mesh.renderOrder > harness.entities.get('overlay-cube').mesh.renderOrder,
+        'enabling the first overlay immediately reapplies current-layer-first render priority'
+    );
     assert.equal(harness.manager.getActiveEntityIds().has('overlay-cube'), false,
         'overlay objects stay outside active-layer picking and editing');
     assert.equal(harness.manager.getVisibleEntityIds().has('overlay-cube'), true,
@@ -2507,6 +2511,39 @@ test('network layers join one live composition and can trade the primary role', 
         harness.manager.listLayerComposition().some((layer) => layer.id === 7),
         false
     );
+});
+
+test('Plaza rejects new local and network overlays that it cannot render', async () => {
+    const harness = createHarness({
+        context: { type: 'plaza', owner: null, targetLayer: PLAZA_LAYER },
+        activeLayer: PLAZA_LAYER
+    });
+    const localLayer = PERSONAL_LAYER + 1;
+    harness.manager.layerInfo.set(localLayer, {
+        id: localLayer,
+        name: 'Local reference',
+        owner: OWNER_KEY,
+        spaceId: 'home',
+        created: 12346
+    });
+    harness.manager.layers.set(localLayer, 'home');
+    harness.manager.layerEntities.set(localLayer, new Set());
+    harness.manager.backgroundLoadedLayers.add(localLayer);
+
+    let networkRequests = 0;
+    harness.networkApi.sendToPublicKey = () => {
+        networkRequests++;
+        return true;
+    };
+
+    assert.equal(await harness.manager.setLayerOverlay(localLayer, true), false);
+    assert.equal(harness.manager.overlayLayers.has(localLayer), false);
+    assert.equal(
+        await harness.manager.setNetworkLayerOverlay(OWNER_KEY, 7, true),
+        false
+    );
+    assert.equal(networkRequests, 0,
+        'a rejected Plaza overlay does not request a remote snapshot');
 });
 
 test('engine startup restores marked background layers after the active layer is stable', async () => {

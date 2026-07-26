@@ -539,7 +539,10 @@ export class SpaceMap {
                 const overlayBtn = document.createElement('button');
                 overlayBtn.className = `sm-btn sm-overlay-btn ${layer.overlay ? 'active' : ''}`;
                 overlayBtn.textContent = layer.overlay ? 'Overlay On' : 'Overlay';
-                overlayBtn.title = layer.overlay
+                overlayBtn.disabled = inPlaza && !layer.overlay;
+                overlayBtn.title = inPlaza && !layer.overlay
+                    ? 'Enter a personal or network layer before adding overlays'
+                    : layer.overlay
                     ? 'Hide this layer overlay but keep its runtime loaded'
                     : 'Show this loaded layer over the active layer';
                 overlayBtn.setAttribute('aria-pressed', layer.overlay ? 'true' : 'false');
@@ -670,7 +673,10 @@ export class SpaceMap {
                 overlay.className = `sm-btn sm-overlay-btn ${layer.overlay ? 'active' : ''}`;
                 overlay.type = 'button';
                 overlay.textContent = layer.overlay ? 'Overlay On' : 'Overlay';
-                overlay.title = layer.overlay
+                overlay.disabled = context.type === 'plaza' && !layer.overlay;
+                overlay.title = context.type === 'plaza' && !layer.overlay
+                    ? 'Enter a personal or network layer before adding overlays'
+                    : layer.overlay
                     ? 'Remove this network layer from the active overlay composition'
                     : 'Show this network layer over the current layer';
                 overlay.setAttribute('aria-pressed', layer.overlay ? 'true' : 'false');

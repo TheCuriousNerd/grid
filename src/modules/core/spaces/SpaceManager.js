@@ -2284,19 +2284,20 @@ export class SpaceManager {
         if (!Number.isSafeInteger(id)
             || id < 0
             || !this.layerInfo.has(id)
-            || id === this.activeLayer) return false;
+            || id === this.activeLayer
+            || (enabled === true && this.context?.type === 'plaza')) return false;
 
         if (enabled) {
             if (!await this.loadLayerRuntime(id)) return false;
             this.overlayLayers.add(id);
             if (!this.overlayOrder.includes(id)) this.overlayOrder.push(id);
             this._setLayerVisibility(id, true);
-            this._applyLayerRenderOrder(id);
         } else {
             if (!this.overlayLayers.delete(id)) return true;
             this.overlayOrder = this.overlayOrder.filter((candidate) => candidate !== id);
             this._setLayerVisibility(id, false);
         }
+        this._applyAllLayerRenderOrder();
         this.grid.modules.emit('layer:overlay-changed', {
             layerId: id,
             overlay: enabled === true
@@ -2313,7 +2314,9 @@ export class SpaceManager {
     async setNetworkLayerOverlay(ownerPublicKey, layerId, enabled) {
         const remoteLayerId = Number(layerId);
         if (typeof ownerPublicKey !== 'string' || !ownerPublicKey
-            || !Number.isSafeInteger(remoteLayerId) || remoteLayerId < 0) return false;
+            || !Number.isSafeInteger(remoteLayerId)
+            || remoteLayerId < 0
+            || (enabled === true && this.context?.type === 'plaza')) return false;
 
         const existingRuntime = this._findRemoteLayerRuntime(
             ownerPublicKey,
@@ -2327,6 +2330,7 @@ export class SpaceManager {
             await this._queueRemoteLayerWork(
                 () => this.unloadLayer(existingRuntime)
             );
+            this._applyAllLayerRenderOrder();
             if (wasOverlay) {
                 this.grid.modules.emit('layer:overlay-changed', {
                     layerId: existingRuntime,
@@ -2346,7 +2350,7 @@ export class SpaceManager {
                 this.overlayOrder.push(existingRuntime);
             }
             this._setLayerVisibility(existingRuntime, true);
-            this._applyLayerRenderOrder(existingRuntime);
+            this._applyAllLayerRenderOrder();
             this.grid.modules.emit('layer:overlay-changed', {
                 layerId: existingRuntime,
                 ownerPublicKey,
