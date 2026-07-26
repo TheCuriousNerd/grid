@@ -28,7 +28,7 @@ guessed, so a typo cannot announce a session that asked to stay hidden.
 The flags describe the launch, not every window. They open the first window; a
 window opened later — which on macOS happens when the app is reactivated after
 its last one closed — starts at the picker, as does the window that Switch
-Profile, Make New Profile, or Lock Profile reloads.
+Profile, Make New Profile, Lock Profile, or Delete Profile reloads.
 
 Within that first window the two parameters differ. `guest` stays in the URL,
 because it names the profile the window opens and a reload should open it again.
@@ -117,11 +117,15 @@ platform equivalent) when the whole data directory needs protection.
 ## Switching, locking, and migration
 
 The Escape menu owns session actions and nothing else: **Switch Profile**,
-**Make New Profile**, and **Lock Profile** — all three also strip the launch
-parameters described above. Settings, keybinds, widgets, and module settings
-live in the Cyberdeck (`C`). Leaving a profile unloads modules in reverse order
-so spaces and message history flush before the in-memory signing identity is
-dropped, then reloads the profile picker.
+**Make New Profile**, **Lock Profile**, and **Delete Profile**. Deletion requires
+typing the active display name exactly and then choosing **Yes, delete profile**.
+It removes the local identity vault, profile-scoped documents, and that
+profile's browser preferences; machine-wide Plaza state and shared
+content-addressed blobs are not directly deleted. All four actions strip the
+launch parameters described above. Settings, keybinds, widgets, and module
+settings live in the Cyberdeck (`C`). Leaving or deleting a profile unloads
+modules in reverse order so spaces and message history flush before the
+in-memory signing identity is dropped, then reloads the profile picker.
 
 An installation with the older plaintext localStorage identity gets a one-time
 **Secure existing legacy profile** path. Grid writes and verifies the encrypted

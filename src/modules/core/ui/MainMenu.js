@@ -53,6 +53,7 @@ export class MainMenu {
                 this._syncProfileName();
             } else {
                 this.container.classList.remove('visible');
+                this._hideDeleteConfirmation();
             }
         }
     }
@@ -104,18 +105,91 @@ export class MainMenu {
         const actions = [
             ['Switch Profile', 'switch'],
             ['Make New Profile', 'create'],
-            ['Lock Profile', 'lock']
+            ['Lock Profile', 'lock'],
+            ['Delete Profile', 'delete']
         ];
         for (const [text, action] of actions) {
             const button = document.createElement('button');
             button.type = 'button';
-            button.className = 'mm-profile-action' + (action === 'lock' ? ' danger' : '');
+            button.className = 'mm-profile-action' + (action === 'delete' ? ' danger' : '');
             button.textContent = text;
             button.dataset.profileAction = action;
-            button.onclick = () => this._handleProfileAction(action);
+            button.onclick = action === 'delete'
+                ? () => this._showDeleteConfirmation()
+                : () => this._handleProfileAction(action);
             section.appendChild(button);
         }
+        section.appendChild(this._createDeleteConfirmation());
         return section;
+    }
+
+    _createDeleteConfirmation() {
+        const confirmation = document.createElement('div');
+        confirmation.className = 'mm-delete-confirmation';
+        confirmation.hidden = true;
+
+        const warning = document.createElement('p');
+        warning.className = 'mm-delete-warning';
+        const warningLead = document.createElement('span');
+        warningLead.textContent = 'This permanently deletes the local identity, worlds, settings, and profile records. Type ';
+        const expected = document.createElement('strong');
+        expected.className = 'mm-delete-profile-name';
+        const warningTail = document.createElement('span');
+        warningTail.textContent = ' to confirm.';
+        warning.append(warningLead, expected, warningTail);
+
+        const input = document.createElement('input');
+        input.type = 'text';
+        input.className = 'mm-delete-input';
+        input.dataset.profileDeleteName = '';
+        input.autocomplete = 'off';
+        input.spellcheck = false;
+        input.setAttribute('aria-label', 'Type your display name to confirm profile deletion');
+
+        const controls = document.createElement('div');
+        controls.className = 'mm-delete-controls';
+        const no = document.createElement('button');
+        no.type = 'button';
+        no.className = 'mm-delete-no';
+        no.textContent = 'No';
+        no.onclick = () => this._hideDeleteConfirmation();
+        const yes = document.createElement('button');
+        yes.type = 'button';
+        yes.className = 'mm-delete-yes danger';
+        yes.textContent = 'Yes, delete profile';
+        yes.disabled = true;
+        yes.onclick = () => this._confirmProfileDeletion();
+        input.oninput = () => {
+            yes.disabled = input.value !== confirmation.dataset.expectedName;
+        };
+        controls.append(no, yes);
+        confirmation.append(warning, input, controls);
+        return confirmation;
+    }
+
+    _showDeleteConfirmation() {
+        const confirmation = this.container?.querySelector?.('.mm-delete-confirmation');
+        if (!confirmation) return;
+        const expectedName = String(
+            this.grid.profileManager?.getSession?.()?.profile?.name || ''
+        );
+        confirmation.dataset.expectedName = expectedName;
+        const name = confirmation.querySelector('.mm-delete-profile-name');
+        if (name) name.textContent = expectedName;
+        const input = confirmation.querySelector('.mm-delete-input');
+        if (input) input.value = '';
+        const yes = confirmation.querySelector('.mm-delete-yes');
+        if (yes) yes.disabled = true;
+        confirmation.hidden = false;
+        queueMicrotask(() => input?.focus?.());
+    }
+
+    _hideDeleteConfirmation() {
+        const confirmation = this.container?.querySelector?.('.mm-delete-confirmation');
+        if (!confirmation) return;
+        confirmation.hidden = true;
+        const input = confirmation.querySelector('.mm-delete-input');
+        if (input) input.value = '';
     }
 
     // The menu still owns no settings of its own; this is a jump link into
@@ -163,14 +237,7 @@ export class MainMenu {
         const manager = this.grid.profileManager;
         if (!manager?.exitSession) return;
 
-        const files = this.grid.modules.get('core.files')?.manager;
-        const activeTransfers = [...(files?.transfers?.values?.() || [])]
-            .filter((transfer) => [
-                'starting', 'preparing', 'queued', 'downloading', 'transferring', 'verifying'
-            ].includes(transfer.state));
-        if (activeTransfers.length && !globalThis.confirm?.(
-            `${activeTransfers.length} file transfer${activeTransfers.length === 1 ? ' is' : 's are'} still active. Leave this profile anyway?`
-        )) return;
+        if (!this._confirmActiveTransfers('Leave this profile anyway?')) return;
 
         for (const button of this.container?.querySelectorAll?.('[data-profile-action]') || []) {
             button.disabled = true;
@@ -185,6 +252,46 @@ export class MainMenu {
                 button.disabled = false;
             }
             this.ui?.api?.showNotification?.('Could not close the profile session', 3500);
+        }
+    }
+
+    _confirmActiveTransfers(question) {
+        const files = this.grid.modules.get('core.files')?.manager;
+        const activeTransfers = [...(files?.transfers?.values?.() || [])]
+            .filter((transfer) => [
+                'starting', 'preparing', 'queued', 'downloading', 'transferring', 'verifying'
+            ].includes(transfer.state));
+        return !activeTransfers.length || !!globalThis.confirm?.(
+            `${activeTransfers.length} file transfer${activeTransfers.length === 1 ? ' is' : 's are'} still active. ${question}`
+        );
+    }
+
+    async _confirmProfileDeletion() {
+        const manager = this.grid.profileManager;
+        const confirmation = this.container?.querySelector?.('.mm-delete-confirmation');
+        const input = confirmation?.querySelector?.('.mm-delete-input');
+        const yes = confirmation?.querySelector?.('.mm-delete-yes');
+        if (!manager?.deleteCurrentProfile || !input || !yes ||
+            input.value !== confirmation.dataset.expectedName) return;
+        if (!this._confirmActiveTransfers('Delete this profile anyway?')) return;
+
+        for (const button of this.container?.querySelectorAll?.('button') || []) {
+            button.disabled = true;
+        }
+        yes.textContent = 'Deleting profile…';
+        try {
+            await manager.deleteCurrentProfile(input.value);
+        } catch (error) {
+            console.error('[Profiles] Could not delete the active profile:', error);
+            for (const button of this.container?.querySelectorAll?.('[data-profile-action]') || []) {
+                button.disabled = false;
+            }
+            const no = confirmation.querySelector('.mm-delete-no');
+            if (no) no.disabled = false;
+            yes.disabled = input.value !== confirmation.dataset.expectedName;
+            yes.textContent = 'Yes, delete profile';
+            this.ui?.api?.showNotification?.(
+                error?.message || 'Could not delete the profile', 4500);
         }
     }
 
@@ -273,6 +380,52 @@ export class MainMenu {
                 color: #ffcccc;
             }
             .mm-profile-action.danger:hover { background: rgba(200, 50, 50, 0.4); }
+
+            .mm-delete-confirmation {
+                margin-top: 5px;
+                padding: 12px;
+                border: 1px solid rgba(239, 68, 68, 0.45);
+                border-radius: 8px;
+                background: rgba(127, 29, 29, 0.16);
+            }
+            .mm-delete-confirmation[hidden] { display: none; }
+            .mm-delete-warning {
+                margin: 0 0 10px;
+                color: rgba(255,255,255,0.72);
+                font-size: 11px;
+                line-height: 1.5;
+            }
+            .mm-delete-warning strong {
+                color: #fecaca;
+                overflow-wrap: anywhere;
+            }
+            .mm-delete-input {
+                box-sizing: border-box;
+                width: 100%;
+                padding: 8px 9px;
+                border: 1px solid rgba(255,255,255,0.25);
+                border-radius: 6px;
+                outline: none;
+                background: rgba(0,0,0,0.28);
+                color: #fff;
+                font: inherit;
+                font-size: 12px;
+            }
+            .mm-delete-input:focus {
+                border-color: rgba(248, 113, 113, 0.85);
+                box-shadow: 0 0 0 2px rgba(248, 113, 113, 0.16);
+            }
+            .mm-delete-controls {
+                display: flex;
+                justify-content: flex-end;
+                gap: 7px;
+                margin-top: 9px;
+            }
+            .mm-delete-controls button {
+                padding: 7px 9px;
+                font-size: 11px;
+                font-family: inherit;
+            }
 
             .mm-settings-shortcut {
                 width: 100%;

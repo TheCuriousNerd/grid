@@ -159,6 +159,26 @@ export class HttpProfileTransport {
         }
         return result;
     }
+
+    async listFiles() {
+        const response = await fetch(`${this.apiBase}/list`);
+        if (!response.ok) throw new Error(`Profile storage returned ${response.status}`);
+        const files = await response.json();
+        if (!Array.isArray(files)) throw new Error('Profile storage returned an invalid file list');
+        return files;
+    }
+
+    async deleteFile(filename) {
+        const response = await fetch(`${this.apiBase}/file/${encodeURIComponent(filename)}`, {
+            method: 'DELETE'
+        });
+        if (response.status === 404) return { success: true, deleted: false };
+        const result = await response.json().catch(() => ({}));
+        if (!response.ok || result.error) {
+            throw new Error(result.error || `Profile storage returned ${response.status}`);
+        }
+        return result;
+    }
 }
 
 export class ProfileManager {
@@ -659,11 +679,98 @@ export class ProfileManager {
         return true;
     }
 
+    async deleteCurrentProfile(confirmationName) {
+        if (!this.session) throw new Error('No profile is unlocked');
+        const expectedName = String(this.session.profile?.name || '');
+        if (String(confirmationName ?? '') !== expectedName) {
+            throw new Error(`Type "${expectedName}" exactly to delete this profile`);
+        }
+
+        const profileId = this.session.profileId;
+        const descriptor = this.index.profiles.find((profile) => profile.id === profileId);
+        if (!descriptor) throw new Error('The active profile is not in the local profile index');
+        if (!this.transport?.listFiles || !this.transport?.deleteFile) {
+            throw new Error('Profile storage does not support profile deletion');
+        }
+
+        await this.#vaultWriteQueue;
+        // Verify the storage enumeration path before shutting down a healthy
+        // session. Shutdown then flushes every module-owned document; the
+        // second listing below is the authoritative deletion set.
+        await this.transport.listFiles();
+        if (globalThis.window?.grid?.shutdown) {
+            await globalThis.window.grid.shutdown();
+        }
+        const files = await this.transport.listFiles();
+        const id = profileFileId(profileId);
+        const documentPrefix = `profile_${id}_`;
+        const vaultFile = profileFile(profileId);
+        const targets = new Set(files.filter((filename) =>
+            filename === vaultFile || filename.startsWith(documentPrefix)));
+        // A concurrently removed vault is harmless, and an incomplete list
+        // must never be allowed to leave the identity behind.
+        targets.add(vaultFile);
+
+        const nextProfiles = this.index.profiles.filter((profile) => profile.id !== profileId);
+        const nextIndex = {
+            version: INDEX_VERSION,
+            lastUsedId: nextProfiles
+                .slice()
+                .sort((a, b) => (b.lastUsed || 0) - (a.lastUsed || 0))[0]?.id || null,
+            profiles: nextProfiles
+        };
+        // Remove the picker entry first. From this commit onward the deleted
+        // identity cannot be selected again even if a best-effort cleanup of
+        // an already-orphaned document is interrupted.
+        await this.transport.save(INDEX_FILE, nextIndex);
+        this.index = nextIndex;
+
+        const cleanupFailures = [];
+        for (const filename of targets) {
+            try {
+                await this.transport.deleteFile(filename);
+            } catch (error) {
+                cleanupFailures.push({ filename, error });
+            }
+        }
+        this._clearProfilePreferences(profileId);
+        this._clearSession();
+        this._navigateToPicker();
+
+        if (cleanupFailures.length) {
+            console.warn(
+                `[Profiles] Deleted the profile but could not remove ${cleanupFailures.length} orphaned document(s):`,
+                cleanupFailures
+            );
+        }
+        return {
+            profileId,
+            deletedFiles: targets.size - cleanupFailures.length,
+            cleanupFailures: cleanupFailures.length
+        };
+    }
+
     async exitSession(action = 'switch') {
         await this.#vaultWriteQueue;
         if (globalThis.window?.grid?.shutdown) {
             await globalThis.window.grid.shutdown();
         }
+        this._clearSession();
+        this._navigateToPicker(action);
+    }
+
+    _clearProfilePreferences(profileId) {
+        if (!this.storage) return;
+        const prefix = `grid-profile-${profileFileId(profileId)}:`;
+        const keys = [];
+        for (let i = 0; i < this.storage.length; i++) {
+            const key = this.storage.key(i);
+            if (typeof key === 'string' && key.startsWith(prefix)) keys.push(key);
+        }
+        for (const key of keys) this.storage.removeItem(key);
+    }
+
+    _clearSession() {
         this.session = null;
         this.#vaultKey = null;
         this.#vaultPayload = null;
@@ -672,7 +779,9 @@ export class ProfileManager {
             globalThis.window.gridProfileSession = null;
             globalThis.window.grid = null;
         }
+    }
 
+    _navigateToPicker(action = 'switch') {
         const url = new URL(this.location.href);
         url.searchParams.delete('profileAction');
         // Leaving a profile must always land on the picker, even in a window

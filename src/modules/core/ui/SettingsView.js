@@ -39,9 +39,9 @@ import {
 // Two bindings may never be cleared away, because each one is the door to a
 // surface nothing else opens directly. The Cyberdeck holds this editor, so
 // clearing its last key leaves only the Escape menu's Settings shortcut between
-// you and the editor; the Escape menu is the only caller of
-// profileManager.exitSession, so clearing its last key takes switch, create,
-// and lock with it. (A cleared action still keeps a rebindable row here, so
+// you and the editor; the Escape menu is the only caller of the profile
+// session actions, so clearing its last key takes switch, create, lock, and
+// delete with it. (A cleared action still keeps a rebindable row here, so
 // neither is unrecoverable — but silently losing a surface is not something to
 // let a keystroke do.)
 export const DECK_TOGGLE_ACTION = 'toggleCyberdeck';
@@ -49,7 +49,7 @@ export const MENU_TOGGLE_ACTION = 'toggleMainMenu';
 
 const PROTECTED_ACTIONS = new Map([
     [DECK_TOGGLE_ACTION, 'it is how you reopen the Cyberdeck, where keybinds live'],
-    [MENU_TOGGLE_ACTION, 'it is the only way to switch, create, or lock a profile']
+    [MENU_TOGGLE_ACTION, 'it is the only way to switch, create, lock, or delete a profile']
 ]);
 
 const SETTINGS_TABS = [
