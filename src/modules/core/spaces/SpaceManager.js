@@ -2324,15 +2324,18 @@ export class SpaceManager {
                     console.warn('[Spaces] Ignoring malformed remote layer snapshot');
                     return false;
                 }
+                // Visiting: keep what can be shown rather than refusing the
+                // whole layer over one object this client has no module for.
                 const normalized = this._normalizeWorldSnapshot({
                     version: WORLD_SNAPSHOT_VERSION,
                     components: remapped.snapshot.components,
                     entities: remapped.snapshot.entities
-                }, VISITING_LAYER);
+                }, VISITING_LAYER, { lenient: true });
                 if (!normalized) {
                     console.warn('[Spaces] Ignoring incompatible remote layer snapshot');
                     return false;
                 }
+                const skippedEntities = this._lastSnapshotSkipped;
 
                 // Hide the current context only after the signed snapshot has
                 // passed all non-destructive validation.
@@ -2345,6 +2348,13 @@ export class SpaceManager {
                 }
                 this._setLayerVisibility(previousActiveLayer, false);
                 this.activeLayer = VISITING_LAYER;
+                if (skippedEntities) {
+                    this.grid.modules.get('core.ui')?.api?.showNotification?.(
+                        `${skippedEntities} object${skippedEntities === 1 ? '' : 's'} in this layer `
+                        + 'could not be shown — you may be missing a module they need',
+                        4000
+                    );
+                }
                 const replaced = await this._replaceLayerTransaction(normalized, VISITING_LAYER, {
                     persist: false,
                     reason: 'remote-layer-sync',
@@ -3212,7 +3222,7 @@ export class SpaceManager {
 
         const remapped = this._remapRemoteSnapshot(payload.snapshot);
         const snapshot = remapped
-            ? this._normalizeWorldSnapshot(remapped.snapshot, VISITING_LAYER)
+            ? this._normalizeWorldSnapshot(remapped.snapshot, VISITING_LAYER, { lenient: true })
             : null;
         if (!snapshot) {
             console.warn('[Spaces] Ignoring malformed remote world replacement');
@@ -4205,10 +4215,24 @@ export class SpaceManager {
         return remapped;
     }
 
-    // Validate before removing anything. In addition to malformed entries,
-    // reject unavailable module types and IDs owned by avatars/other layers;
-    // entities.spawn otherwise replaces its Map entry for a duplicate ID.
-    _normalizeWorldSnapshot(rawSnapshot, targetLayerId) {
+    // Validate before removing anything, and drop what cannot be represented
+    // rather than the world it came in. An entity is skipped when it is
+    // malformed, is an avatar or otherwise transient, names a type this client
+    // has no module for, or would collide with a live local entity outside the
+    // target layer — entities.spawn replaces its Map entry for a duplicate ID,
+    // so importing one would clobber local state.
+    //
+    // Rejecting the whole snapshot for any one of those made a peer's world
+    // unreachable because of a single object: one entity from a module they
+    // have and you do not is enough, and it lands hardest on the layer someone
+    // has actually built in.
+    //
+    // So `lenient` is for visiting somebody else's layer, where a partial view
+    // beats no view and nothing of yours is at stake. Loading your OWN saves
+    // and layers stays strict on purpose: dropping an entity there and then
+    // persisting the result would delete it from your world for good, which is
+    // exactly what refusing to load a layer with unavailable modules prevents.
+    _normalizeWorldSnapshot(rawSnapshot, targetLayerId, { lenient = false } = {}) {
         if (!rawSnapshot || rawSnapshot.version !== WORLD_SNAPSHOT_VERSION
             || !Array.isArray(rawSnapshot.entities)) {
             return null;
@@ -4221,31 +4245,64 @@ export class SpaceManager {
         const targetIds = this.layerEntities.get(targetLayerId) || new Set();
         const seen = new Set();
         const entities = [];
+        const skipped = { malformed: 0, transient: 0, unknownType: 0, duplicateId: 0, idInUse: 0 };
+        const unknownTypes = new Set();
 
-        try {
-            for (const raw of rawSnapshot.entities) {
+        for (const raw of rawSnapshot.entities) {
+            try {
                 if (!raw || typeof raw.type !== 'string'
                     || !raw.data || typeof raw.data !== 'object' || Array.isArray(raw.data)) {
-                    return null;
+                    if (!lenient) return null;
+                    skipped.malformed++;
+                    continue;
                 }
-                if (raw.type === 'core:avatar' || raw.data.transient) return null;
-                if (!registeredTypes.has(raw.type)) return null;
+                if (raw.type === 'core:avatar' || raw.data.transient) {
+                    if (!lenient) return null;
+                    skipped.transient++;
+                    continue;
+                }
+                if (!registeredTypes.has(raw.type)) {
+                    if (!lenient) return null;
+                    skipped.unknownType++;
+                    unknownTypes.add(raw.type);
+                    continue;
+                }
 
                 const id = raw.id || raw.data.id;
-                if (typeof id !== 'string' || !id || seen.has(id)) return null;
-                seen.add(id);
+                if (typeof id !== 'string' || !id || seen.has(id)) {
+                    if (!lenient) return null;
+                    skipped.duplicateId++;
+                    continue;
+                }
 
                 const live = entitiesModule.api.get(id);
-                if (live && !targetIds.has(id)) return null;
+                if (live && !targetIds.has(id)) {
+                    if (!lenient) return null;
+                    skipped.idInUse++;
+                    continue;
+                }
 
                 const data = this._cloneJSON(raw.data);
                 data.id = id;
+                seen.add(id);
                 entities.push({ id, type: raw.type, data });
+            } catch (e) {
+                if (!lenient) return null;
+                skipped.malformed++;
             }
-        } catch (e) {
-            return null;
         }
 
+        const skippedTotal = Object.values(skipped).reduce((sum, count) => sum + count, 0);
+        if (skippedTotal) {
+            console.warn(
+                `[Spaces] Skipped ${skippedTotal} of ${rawSnapshot.entities.length} entities in a world snapshot`,
+                { ...skipped, ...(unknownTypes.size ? { types: [...unknownTypes] } : {}) }
+            );
+        }
+
+        // Off the returned object: this snapshot gets persisted, and a
+        // diagnostic counter has no business in a saved world.
+        this._lastSnapshotSkipped = skippedTotal;
         const components = this._cloneComponentRecords(rawSnapshot.components, []);
         return { version: WORLD_SNAPSHOT_VERSION, components, entities };
     }
