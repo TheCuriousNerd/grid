@@ -303,10 +303,25 @@ ui.openHelpPage(pageId, { newTab: true });
 `registerHelpPage()` accepts exactly one of `html` or `build`. Common metadata is
 `icon`, `blurb`, `section`, `order`, `keywords`, `related`, and `listed`;
 `listed: false` keeps a linked subpage off the Home index while leaving it
-searchable. Normal links to `#help/<page-id>` navigate inside Help. Middle-click,
-Cmd/Ctrl-click, Shift-click, or `target="_blank"` opens another Help tab. Links
-may target a temporarily missing module page; Help preserves that id and makes
-the page available again if its owner is reinstalled.
+searchable. A module's listed pages also get a 📖 button on its
+**Cyberdeck → Modules** row, so its manual is reachable from where the module is
+managed.
+
+#### Linking
+
+Help claims every link a page renders, so a page never navigates Grid's own
+window:
+
+| Href | What happens |
+| --- | --- |
+| `#help/<page-id>` | Navigates Help — a built-in page, one of your own, or another module's. Middle-click, Cmd/Ctrl-click, Shift-click, or `target="_blank"` opens another Help tab. |
+| `#section-id` | Scrolls to that `id` inside the page being read (resolved within the page, so ids cannot collide with Grid's own DOM). |
+| `http:`, `https:`, `mailto:` | Handed to Grid's managed browser (`core.browser`), or reported to the reader when no surface can take it. |
+| anything else | Refused, with a console warning — `javascript:`, `data:`, `file:`, and relative paths included. |
+
+`data-help-page="<page-id>"` on any element works like the `#help/` form, for
+pages built as DOM. Links may target a temporarily missing module page; Help
+preserves that id and makes the page available again if its owner is reinstalled.
 
 A `build` function must synchronously return a fresh DOM node or
 `{ content, dispose }`. It receives only a narrow
