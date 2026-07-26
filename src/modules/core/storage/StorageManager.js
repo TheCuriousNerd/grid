@@ -1,3 +1,10 @@
+// Inventory, object templates and world saves are stored one document per user
+// identity, with the owner's public key in the filename. InventoryManager,
+// ObjectTemplateManager and SpaceManager all build that suffix the same way:
+// the first 16 alphanumeric characters of the public key, or 'default' when no
+// identity was loaded at save time.
+const IDENTITY_SCOPED_DOCUMENT = /^(?:inventory|object_templates|world_saves)_([A-Za-z0-9]*)\.json$/;
+
 export class StorageManager {
     constructor(namespace = 'grid', profileSession = null, profileManager = null) {
         const params = new URLSearchParams(window.location.search);
@@ -159,6 +166,20 @@ export class StorageManager {
             && !this._isMachineFile(filename);
     }
 
+    // The identity a per-identity document belongs to, or null when the document
+    // is not scoped to one (space state, user settings, chat rooms).
+    _identityScopeOf(filename) {
+        const match = typeof filename === 'string'
+            ? IDENTITY_SCOPED_DOCUMENT.exec(filename)
+            : null;
+        return match ? match[1] : null;
+    }
+
+    _currentIdentityScope() {
+        const key = this.profileSession?.profile?.publicKey || '';
+        return key.replace(/[^a-zA-Z0-9]/g, '').slice(0, 16) || null;
+    }
+
     async completeLegacyFileMigration() {
         if (!this.filePrefix || !this.legacyFiles) return true;
         const files = await this._listPhysicalFiles();
@@ -166,7 +187,20 @@ export class StorageManager {
 
         const physicalFiles = new Set(files);
         const legacyDocuments = files.filter((filename) => this._isLegacyProfileDocument(filename));
+        const currentScope = this._currentIdentityScope();
+        const foreign = [];
         for (const filename of legacyDocuments) {
+            // A stash belonging to another identity must not be swept up here.
+            // Claiming it would file that data under this profile's prefix,
+            // where its rightful owner can never read it and this profile never
+            // looks for it, so leave it at the data root for the owner's own
+            // migration to pick up.
+            const scope = this._identityScopeOf(filename);
+            if (scope !== null && scope !== currentScope) {
+                foreign.push(filename);
+                continue;
+            }
+
             const scoped = this._physicalFilename(filename);
             if (!physicalFiles.has(scoped)) {
                 const legacy = await this._readPhysicalFile(filename);
@@ -182,6 +216,12 @@ export class StorageManager {
 
             const removed = await this._deletePhysicalFile(filename);
             if (removed?.error) return false;
+        }
+
+        if (foreign.length) {
+            console.warn(
+                `[Storage] Left ${foreign.length} legacy document(s) belonging to other identities in place:`,
+                foreign);
         }
 
         if (this.profileManager?.completeLegacyFileMigration) {
