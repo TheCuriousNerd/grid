@@ -129,6 +129,78 @@ test('a mesh peer that stops answering pings has its link dropped', async (t) =>
     assert.deepEqual(events, ['heartbeat-remote:200']);
 });
 
+test('the waiting side eventually dials when the other never reaches it', () => {
+    // Only one side of a pair owns the dial. If that side cannot reach us at
+    // all — a Windows firewall with no inbound rule is the case in the wild —
+    // waiting for it means never linking, so after a grace period the other
+    // side dials instead.
+    const dialed = [];
+    const state = {
+        // Larger composed id, so this side is NOT the one that normally dials.
+        machineId: 'zzz-local',
+        serverPort: 100,
+        peers: new Map(),
+        _connectToPeer(address, port, machineId, options) {
+            dialed.push({ peer: `${machineId}:${port}`, force: options?.force === true });
+        },
+        _redialIfLinkLost: P2PManager.prototype._redialIfLinkLost
+    };
+    const record = {
+        address: '192.168.1.50',
+        info: { machineId: 'aaa-remote', serverPort: 200 },
+        // Down since long enough that the grace period has passed.
+        downSince: Date.now() - 60_000
+    };
+
+    state._redialIfLinkLost(record);
+    assert.deepEqual(dialed, [{ peer: 'aaa-remote:200', force: true }],
+        'the waiting side dials with force once the other side has had its chance');
+
+    // Inside the grace period it still defers.
+    dialed.length = 0;
+    state._redialIfLinkLost({
+        address: '192.168.1.51',
+        info: { machineId: 'aaa-other', serverPort: 200 },
+        downSince: Date.now()
+    });
+    assert.deepEqual(dialed, [{ peer: 'aaa-other:200', force: false }],
+        'before the grace period expires the dial is left to the owning side');
+});
+
+test('an established link is not dropped for a racing one', () => {
+    // Both sides can dial now, so two sockets can race for one peer.
+    const manager = new P2PManager('local', 100, null);
+    const socket = (readyState) => ({
+        readyState,
+        closed: false,
+        terminated: false,
+        listeners: {},
+        on(event, cb) { this.listeners[event] = cb; },
+        close() { this.closed = true; },
+        terminate() { this.terminated = true; },
+        send() {}
+    });
+
+    const established = socket(1); // OPEN
+    manager._handlePeerSocket(established, '192.168.1.50', 200, 'remote');
+    assert.equal(manager.peers.get('remote:200').ws, established);
+
+    const latecomer = socket(0); // CONNECTING
+    manager._handlePeerSocket(latecomer, '192.168.1.50', 200, 'remote');
+    assert.equal(manager.peers.get('remote:200').ws, established,
+        'a working link is kept');
+    assert.equal(latecomer.closed, true, 'the racing socket is dropped');
+
+    // A merely pending socket has proved nothing and gives way.
+    manager.peers.get('remote:200').ws.readyState = 0;
+    const connected = socket(1);
+    manager._handlePeerSocket(connected, '192.168.1.50', 200, 'remote');
+    assert.equal(manager.peers.get('remote:200').ws, connected);
+    assert.equal(established.terminated, true);
+
+    manager.stop();
+});
+
 test('a live link is not re-dialed, and the retry logs once per outage', () => {
     const dialed = [];
     // The real implementation, run against a hand-built state so the socket
