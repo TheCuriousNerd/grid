@@ -2629,14 +2629,20 @@ function settingsHarness(t, {
     const stored = { ...settings };
     let startup = startupPreference;
 
-    const inputApi = {
-        getBindings: () => bindings.map((binding) => ({ ...binding })),
-        getActions: () => actions ?? [...new Set(bindings.map(({ action }) => action))],
-        removeBinding(key) { bindingCalls.push({ op: 'remove', key }); },
-        addBinding(key, action) { bindingCalls.push({ op: 'add', key, action }); return null; },
-        rebindKey(from, to) { bindingCalls.push({ op: 'rebind', from, to }); return null; },
-        resetBindings() { bindingCalls.push({ op: 'reset' }); }
+    // Untagged by default so assertions stay literal; a test that cares which
+    // instance was written to swaps in a tagged one.
+    const makeInputApi = (tag = null) => {
+        const record = (entry) => bindingCalls.push(tag ? { ...entry, tag } : entry);
+        return {
+            getBindings: () => bindings.map((binding) => ({ ...binding })),
+            getActions: () => actions ?? [...new Set(bindings.map(({ action }) => action))],
+            removeBinding(key) { record({ op: 'remove', key }); },
+            addBinding(key, action) { record({ op: 'add', key, action }); return null; },
+            rebindKey(from, to) { record({ op: 'rebind', from, to }); return null; },
+            resetBindings() { record({ op: 'reset' }); }
+        };
     };
+    let inputApi = makeInputApi();
 
     const grid = {
         modules: {
@@ -2682,6 +2688,9 @@ function settingsHarness(t, {
     return {
         grid, document, writes, events, widgetCalls, bindingCalls, notifications,
         inputApi,
+        // Stand in for a core.input hot reload: modules.get returns the new
+        // instance from here on, exactly as it would after a swap.
+        swapInput: (tag) => { inputApi = makeInputApi(tag); },
         getStartup: () => startup
     };
 }
@@ -2866,6 +2875,69 @@ test('Only one keybind slot is armed at a time across every open deck', (t) => {
         code: 'KeyJ', preventDefault() {}, stopPropagation() {}
     });
     assert.deepEqual(harness.bindingCalls, [{ op: 'rebind', from: 'KeyC', to: 'KeyJ' }]);
+});
+
+test('An armed keybind slot writes to core.input as it is when the key lands', (t) => {
+    const harness = settingsHarness(t, {
+        bindings: [
+            { key: 'KeyC', action: 'toggleCyberdeck' },
+            { key: 'KeyH', action: 'toggleHelp' }
+        ]
+    });
+    const listeners = [];
+    const previousWindow = globalThis.window;
+    globalThis.window = {
+        addEventListener: (type, fn) => listeners.push({ type, fn }),
+        removeEventListener: (type, fn) => {
+            const index = listeners.findIndex((entry) => entry.fn === fn);
+            if (index >= 0) listeners.splice(index, 1);
+        }
+    };
+    t.after(() => {
+        if (previousWindow === undefined) delete globalThis.window;
+        else globalThis.window = previousWindow;
+    });
+
+    const section = createKeybindSection(harness.grid);
+    // Arm the toggleHelp slot, then hot-swap core.input underneath it. The
+    // deck deliberately defers its refresh while a capture is live, so the
+    // armed closure outlives the module it was opened against.
+    section.querySelectorAll('.cyb-keybind-item')[1]
+        .querySelectorAll('.cyb-keybind-key')[0].onclick();
+    harness.swapInput('reloaded');
+
+    listeners[0].fn({ code: 'KeyN', preventDefault() {}, stopPropagation() {} });
+    assert.deepEqual(harness.bindingCalls,
+        [{ op: 'rebind', from: 'KeyH', to: 'KeyN', tag: 'reloaded' }],
+        'the rebind lands on the live module, not the disposed one');
+});
+
+test('An armed keybind slot gives up quietly if core.input goes away', (t) => {
+    const harness = settingsHarness(t, {
+        bindings: [{ key: 'KeyH', action: 'toggleHelp' }]
+    });
+    const listeners = [];
+    const previousWindow = globalThis.window;
+    globalThis.window = {
+        addEventListener: (type, fn) => listeners.push({ type, fn }),
+        removeEventListener: (type, fn) => {
+            const index = listeners.findIndex((entry) => entry.fn === fn);
+            if (index >= 0) listeners.splice(index, 1);
+        }
+    };
+    t.after(() => {
+        if (previousWindow === undefined) delete globalThis.window;
+        else globalThis.window = previousWindow;
+    });
+
+    const section = createKeybindSection(harness.grid);
+    section.querySelectorAll('.cyb-keybind-key')[0].onclick();
+    harness.grid.modules.get = () => null; // core.input unloaded mid-capture
+
+    assert.doesNotThrow(() =>
+        listeners[0].fn({ code: 'KeyN', preventDefault() {}, stopPropagation() {} }));
+    assert.deepEqual(harness.bindingCalls, []);
+    assert.equal(listeners.length, 0, 'and the capture releases its listener');
 });
 
 test('Cyberdeck Settings keybinds list actions the user cleared completely', (t) => {
