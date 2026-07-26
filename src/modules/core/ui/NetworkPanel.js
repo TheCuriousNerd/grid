@@ -407,8 +407,8 @@ export class NetworkPanel {
         this.updateStatusWidget();
     }
 
-    // Visibility follows the 'showNetworkWidget' user setting (Settings →
-    // Widgets, default on): applied once at boot, then live on toggle.
+    // Visibility follows the 'showNetworkWidget' user setting (Cyberdeck →
+    // Settings → Widgets, default on): applied once at boot, then live on toggle.
     _applyWidgetSetting() {
         const storage = this.grid.modules.get('core.storage');
         storage?.api?.getUserSettings?.().then((settings) => {
@@ -508,8 +508,7 @@ export class NetworkPanel {
     // --- Shared helpers ---
 
     toggleFriends() {
-        const ui = this.grid.modules.get('core.ui');
-        if (!ui?.api?.toggleWidget?.('core.ui:friends')) ui?.friendsList?.toggle();
+        this.grid.modules.get('core.ui')?.friendsWindow?.toggle();
     }
 
     toggleParty() {

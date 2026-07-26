@@ -347,6 +347,17 @@ context rather than core.ui's scoped grid and must return fresh DOM. Foreign
 pages survive a core.ui reload, disappear on owner unload, and may remain in a
 Help tab history as an unavailable page until their module returns.
 
+User settings live in the Cyberdeck, not the Escape menu. The deck's Settings
+tab (`ui/SettingsView.js`) holds three sub-tabs — General (the keybind editor
+plus controls, visual effects, selection colors, placement, inventory, object
+deletion, and the startup space), Widgets, and Module Settings — and the
+selected sub-tab round-trips through the window's `settingsTab` param like
+`dataTab` does. Modules contribute their own section with
+`core.ui.api.registerSettingsSection(section, { owner: grid.moduleId })`, which
+follows the same owner/disposer/hot-reload contract as the Help registry and
+stores no values of its own. The Escape menu (`ui/MainMenu.js`) owns only the
+profile session panel; add settings to the deck rather than growing it back.
+
 ## Files, Media, Models, and PDF
 
 File entities synchronize metadata manifests; bytes are keyed by SHA-256, stored locally, transferred in chunks, verified, and re-seeded by downloaders. Never embed large file bytes in entity snapshots.
@@ -474,7 +485,7 @@ Bindings are user-rebindable; register actions through `core.input` rather than 
 
 - W/A/S/D: move; Space: up; Z: down; Left Shift: sprint
 - Q/E: rotate; right-drag: look
-- Escape: main menu/cancel active interaction; profile switch, create, and lock live in the menu
+- Escape: profile menu/cancel active interaction; profile switch, create, and lock are all it holds
 - M: Space Map; O: Objects; I: Inventory; C: Cyberdeck; F: Friends; P: Party; N: Network;
   H: Help; B: Browser; backquote: console
 - Inside a focused browser panel the page owns single keys, so those toggles are

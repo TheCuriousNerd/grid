@@ -1,0 +1,836 @@
+/**
+ * SettingsView - the Cyberdeck's Settings tab.
+ *
+ * Three sub-tabs behind one serializable id, mirroring the Data tab's shell in
+ * FileDataView:
+ *   general — every core preference (controls, visual effects, selection
+ *             colors, placement, inventory, deletion, startup space) plus the
+ *             keybind editor
+ *   widgets — visibility and placement for managed screen widgets
+ *   modules — settings contributed by installed modules through
+ *             core.ui's registerSettingsSection
+ *
+ * These surfaces used to live in the Escape menu, which now owns nothing but
+ * the profile session.
+ */
+
+import { formatKeyName } from './HelpContent.js';
+import {
+    DEFAULT_SELECTION_DRAG_COLOR,
+    DEFAULT_SELECTION_HIGHLIGHT_COLOR,
+    SELECTION_DRAG_COLOR_SETTING,
+    SELECTION_HIGHLIGHT_COLOR_SETTING,
+    normalizeSelectionColor
+} from './SelectionAppearance.js';
+import {
+    CONFIRM_GROUP_OBJECT_DELETE_SETTING,
+    CONFIRM_SINGLE_OBJECT_DELETE_SETTING,
+    DEFAULT_CONFIRM_GROUP_OBJECT_DELETE,
+    DEFAULT_CONFIRM_SINGLE_OBJECT_DELETE
+} from './DeletionPreferences.js';
+
+// Two bindings may never be cleared away, because each one is the door to a
+// surface nothing else opens directly. The Cyberdeck holds this editor, so
+// clearing its last key leaves only the Escape menu's Settings shortcut between
+// you and the editor; the Escape menu is the only caller of
+// profileManager.exitSession, so clearing its last key takes switch, create,
+// and lock with it. (A cleared action still keeps a rebindable row here, so
+// neither is unrecoverable — but silently losing a surface is not something to
+// let a keystroke do.)
+export const DECK_TOGGLE_ACTION = 'toggleCyberdeck';
+export const MENU_TOGGLE_ACTION = 'toggleMainMenu';
+
+const PROTECTED_ACTIONS = new Map([
+    [DECK_TOGGLE_ACTION, 'it is how you reopen the Cyberdeck, where keybinds live'],
+    [MENU_TOGGLE_ACTION, 'it is the only way to switch, create, or lock a profile']
+]);
+
+const SETTINGS_TABS = [
+    ['general', 'General'],
+    ['widgets', 'Widgets'],
+    ['modules', 'Module Settings']
+];
+
+const WIDGET_PLACEMENTS = [
+    'top-left', 'top-center', 'top-right',
+    'bottom-left', 'bottom-center', 'bottom-right'
+];
+
+// Only one keybind slot may be armed at a time across every open deck (the
+// desktop copy, placed copies, a second window). Each capture listens on
+// window in the capture phase, and sibling listeners on the SAME node all run
+// regardless of stopPropagation — so without this, one keystroke would be
+// consumed by every armed slot and rebind several actions at once. Arming a
+// slot cancels whichever slot was armed before it.
+let activeCapture = null;
+
+/** Build the self-only Cyberdeck Settings pane and its serializable sub-tab shell. */
+export function createSettingsView(grid, {
+    initialTab = 'general',
+    onTabChange = null,
+    onCaptureChange = null,
+    notify = null
+} = {}) {
+    ensureSettingsStyles();
+    const root = document.createElement('div');
+    root.className = 'cyb-settings';
+    let current = SETTINGS_TABS.some(([id]) => id === initialTab) ? initialTab : 'general';
+    let pane = null;
+
+    const strip = document.createElement('div');
+    strip.className = 'cyb-subtabs';
+    strip.setAttribute('role', 'tablist');
+    strip.setAttribute('aria-label', 'Settings views');
+    const body = document.createElement('div');
+    body.className = 'cyb-subtab-body';
+    const buttons = new Map();
+
+    const render = (id) => {
+        current = SETTINGS_TABS.some(([tabId]) => tabId === id) ? id : 'general';
+        for (const [tabId, tabButton] of buttons) {
+            const active = tabId === current;
+            tabButton.className = 'cyb-subtab' + (active ? ' active' : '');
+            tabButton.setAttribute('aria-selected', String(active));
+            tabButton.tabIndex = active ? 0 : -1;
+        }
+        // A pending key capture belongs to the pane being replaced; leaving its
+        // window listener attached would rebind on the next keystroke from a
+        // sub-tab the user already left.
+        pane?._dispose?.();
+        body.innerHTML = '';
+        pane = current === 'widgets' ? createWidgetsPane(grid)
+            : current === 'modules' ? createModuleSettingsPane(grid, { notify })
+                : createGeneralPane(grid, { notify, onCaptureChange });
+        body.appendChild(pane);
+        root._settingsReady = pane._ready || Promise.resolve();
+        onTabChange?.(current);
+    };
+
+    for (const [id, label] of SETTINGS_TABS) {
+        const tab = document.createElement('button');
+        tab.type = 'button';
+        tab.className = 'cyb-subtab';
+        tab.setAttribute('role', 'tab');
+        tab.textContent = label;
+        tab.addEventListener('click', () => render(id));
+        tab.addEventListener('keydown', (event) => {
+            if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+            event.preventDefault();
+            const index = SETTINGS_TABS.findIndex(([tabId]) => tabId === id);
+            const nextIndex = event.key === 'Home' ? 0
+                : event.key === 'End' ? SETTINGS_TABS.length - 1
+                    : (index + (event.key === 'ArrowRight' ? 1 : -1) + SETTINGS_TABS.length)
+                        % SETTINGS_TABS.length;
+            const nextId = SETTINGS_TABS[nextIndex][0];
+            render(nextId);
+            buttons.get(nextId)?.focus();
+        });
+        buttons.set(id, tab);
+        strip.appendChild(tab);
+    }
+
+    root.append(strip, body);
+    root._disposeSettingsView = () => pane?._dispose?.();
+    render(current);
+    return root;
+}
+
+// --- General: preferences + keybinds ---
+
+/**
+ * Every preference that belongs to this device, then the keybind editor.
+ * Settings are read once per render; each control writes through
+ * core.storage and announces itself on the shared settings:changed event.
+ */
+export function createGeneralPane(grid, { notify = null, onCaptureChange = null } = {}) {
+    const pane = document.createElement('div');
+    pane.className = 'cyb-settings-pane';
+    // Assigned by the async fill below; read at call time so a dispose that
+    // lands before the settings load still reaches the keybind listener.
+    pane._dispose = () => pane._disposeKeybinds?.();
+    pane._ready = fillGeneralPane(grid, pane, { notify, onCaptureChange });
+    return pane;
+}
+
+async function fillGeneralPane(grid, pane, { notify, onCaptureChange }) {
+    const settings = await grid.modules.get('core.storage')?.api?.getUserSettings?.() || {};
+    // Writes resolve the module at click time: these listeners outlive a
+    // core.storage hot reload, and a captured module would write into the
+    // dead instance.
+    const write = (key, value) =>
+        grid.modules.get('core.storage')?.api?.setUserSetting?.(key, value);
+
+    const makeSection = (heading) => {
+        const section = document.createElement('div');
+        section.className = 'cyb-settings-section';
+        const label = document.createElement('div');
+        label.className = 'cyb-settings-heading';
+        label.textContent = heading;
+        section.appendChild(label);
+        pane.appendChild(section);
+        return section;
+    };
+
+    // Toggle rows: label + description + checkbox, persisted to user settings;
+    // listeners react live via the settings:changed event.
+    const toggleRow = (section, key, label, description, { defaultValue = true } = {}) => {
+        const row = settingRow(label, description);
+        const box = document.createElement('input');
+        box.type = 'checkbox';
+        box.checked = Object.prototype.hasOwnProperty.call(settings, key)
+            ? settings[key] === true
+            : defaultValue;
+        box.addEventListener('change', async () => {
+            await write(key, box.checked);
+            grid.modules.emit('settings:changed', { key, value: box.checked });
+        });
+        row.append(box);
+        section.appendChild(row);
+        return box;
+    };
+
+    const colorRow = (section, key, label, description, defaultValue) => {
+        const row = settingRow(label, description, 'label');
+        const picker = document.createElement('input');
+        picker.type = 'color';
+        picker.value = normalizeSelectionColor(settings[key], defaultValue);
+        picker.title = label;
+        picker.className = 'cyb-settings-color';
+        picker.setAttribute('aria-label', label);
+        picker.addEventListener('input', () => {
+            // Live preview while dragging; only change commits the value.
+            grid.modules.emit('settings:changed', {
+                key,
+                value: normalizeSelectionColor(picker.value, defaultValue)
+            });
+        });
+        picker.addEventListener('change', async () => {
+            const value = normalizeSelectionColor(picker.value, defaultValue);
+            picker.value = value;
+            await write(key, value);
+            grid.modules.emit('settings:changed', { key, value });
+        });
+        row.append(picker);
+        section.appendChild(row);
+        return picker;
+    };
+
+    const controls = makeSection('Controls');
+    toggleRow(
+        controls,
+        'doubleClickMouseLook',
+        'Double-click mouse look',
+        'Double-click empty space to lock the mouse and steer the camera; Esc or double-click again to release.'
+    );
+
+    const visualEffects = makeSection('Visual Effects');
+    toggleRow(
+        visualEffects,
+        'allowSpaceCameraEffects',
+        'Space camera effects',
+        'Allow the active space to color and stylize the 3D world. Grid windows and controls remain unaffected.'
+    );
+    toggleRow(
+        visualEffects,
+        'allowAuthoredCameras',
+        'Authored cameras',
+        'Allow trusted spaces to switch from your navigation view to timeline and automatic cameras on this device.',
+        { defaultValue: false }
+    );
+    toggleRow(
+        visualEffects,
+        'allowCustomShaders',
+        'Custom shaders',
+        'Allow spaces to run authored material and camera GLSL on this device. Keep this off unless you trust the space.',
+        { defaultValue: false }
+    );
+
+    const selectionAppearance = makeSection('Selection Appearance');
+    colorRow(
+        selectionAppearance,
+        SELECTION_DRAG_COLOR_SETTING,
+        'Box selection drag',
+        'Color of the marquee drawn while selecting objects by dragging.',
+        DEFAULT_SELECTION_DRAG_COLOR
+    );
+    colorRow(
+        selectionAppearance,
+        SELECTION_HIGHLIGHT_COLOR_SETTING,
+        'Selected object outline',
+        'Color used to highlight selected and hovered objects.',
+        DEFAULT_SELECTION_HIGHLIGHT_COLOR
+    );
+
+    const placement = makeSection('Placement');
+    toggleRow(
+        placement,
+        'spawnImagesAndPdfsFlat',
+        'Spawn images and PDFs flat',
+        'Lay newly placed images and PDFs face-up instead of standing them upright toward you.'
+    );
+
+    const inventory = makeSection('Inventory');
+    toggleRow(
+        inventory,
+        'inventoryCopyOnDragOut',
+        'Copy items on drag out',
+        'Dragging an item into the world places a copy and keeps it stored; hold Alt to move it out. When off, dragging moves the item and Alt places a copy.'
+    );
+
+    const deletion = makeSection('Object Deletion');
+    toggleRow(
+        deletion,
+        CONFIRM_SINGLE_OBJECT_DELETE_SETTING,
+        'Confirm deleting one object',
+        'Ask before deleting a single selected object or using its Delete menu action.',
+        { defaultValue: DEFAULT_CONFIRM_SINGLE_OBJECT_DELETE }
+    );
+    toggleRow(
+        deletion,
+        CONFIRM_GROUP_OBJECT_DELETE_SETTING,
+        'Confirm deleting multiple objects',
+        'Ask before deleting a group of selected objects.',
+        { defaultValue: DEFAULT_CONFIRM_GROUP_OBJECT_DELETE }
+    );
+
+    appendStartupSpaceSection(grid, makeSection('Startup Space'));
+
+    const keybinds = createKeybindSection(grid, { notify, onCaptureChange });
+    pane._disposeKeybinds = () => keybinds._dispose?.();
+    pane.appendChild(keybinds);
+}
+
+/** Label + description + control, the shape every settings row shares. */
+function settingRow(label, description, tag = 'div') {
+    const row = document.createElement(tag);
+    row.className = 'cyb-settings-row';
+
+    const text = document.createElement('div');
+    text.className = 'cyb-settings-row-text';
+    const name = document.createElement('div');
+    name.textContent = label;
+    text.appendChild(name);
+    if (description) {
+        const desc = document.createElement('div');
+        desc.className = 'cyb-settings-description';
+        desc.textContent = description;
+        text.appendChild(desc);
+    }
+
+    row.appendChild(text);
+    return row;
+}
+
+// Where Grid loads at launch. Layer switching itself stays in the Space Map,
+// which is the only surface that can show what the layers actually are.
+function appendStartupSpaceSection(grid, section) {
+    const spaces = grid.modules.get('core.spaces');
+    const row = settingRow(
+        'Start in the Plaza',
+        'Load the public Plaza at launch instead of your home layer. Switch spaces at any time from the Space Map (M).'
+    );
+    const box = document.createElement('input');
+    box.type = 'checkbox';
+    box.className = 'cyb-startup-plaza-toggle';
+    box.disabled = true; // enabled once the stored preference is known
+    row.append(box);
+    section.appendChild(row);
+
+    if (!spaces?.api?.getStartupPreference) {
+        box.title = 'The spaces module is unavailable';
+        return;
+    }
+
+    Promise.resolve(spaces.api.getStartupPreference()).then((preference) => {
+        box.checked = preference === 'plaza';
+        box.disabled = false;
+        box.addEventListener('change', () => {
+            // Read the module live: this listener outlives a spaces hot reload.
+            grid.modules.get('core.spaces')?.api?.setStartupPreference?.(
+                box.checked ? 'plaza' : 'layer0');
+        });
+    }).catch(() => {
+        box.title = 'Could not read your startup preference';
+    });
+}
+
+// --- General: keybinds ---
+
+/**
+ * The keybind editor. Rebuilt in place on every change so the two key slots
+ * per action always match the live bindings, and so an action whose last key
+ * was cleared keeps its row.
+ */
+export function createKeybindSection(grid, { notify = null, onCaptureChange = null } = {}) {
+    const section = document.createElement('div');
+    section.className = 'cyb-settings-section cyb-keybinds';
+    let captureHandler = null;
+    let restoreSlot = null;
+
+    const say = (message, duration) => {
+        if (notify) notify(message, duration);
+        else grid.modules.get('core.ui')?.api?.showNotification?.(message, duration);
+    };
+
+    // A capture owns the next keystroke and the DOM it will write back into,
+    // so the deck holds its periodic re-render until the capture resolves.
+    const cancelCapture = () => {
+        if (activeCapture === cancelCapture) activeCapture = null;
+        if (!captureHandler) return;
+        globalThis.window?.removeEventListener?.('keydown', captureHandler, true);
+        captureHandler = null;
+        const restore = restoreSlot;
+        restoreSlot = null;
+        restore?.();
+        onCaptureChange?.(false);
+    };
+
+    // Wait for the next keypress and apply it to the clicked slot:
+    // filled slot -> rebind (Backspace clears it), empty slot -> add binding.
+    const beginKeyCapture = (row, slotEl, oldCode, action) => {
+        cancelCapture();
+        // Disarm a slot armed in any other deck, and let it repaint its label.
+        activeCapture?.();
+
+        if (!grid.modules.get('core.input')?.api?.rebindKey) return;
+
+        const labelEl = slotEl.querySelector('.cyb-keybind-label') || slotEl;
+        const restoreLabel = labelEl.textContent;
+        labelEl.textContent = 'Press a key…';
+        row.classList.add('cyb-keybind-listening');
+        // Whoever cancels this capture — Escape here, or another slot being
+        // armed anywhere — puts the slot back the way it looked.
+        restoreSlot = () => {
+            labelEl.textContent = restoreLabel;
+            row.classList.remove('cyb-keybind-listening');
+        };
+
+        captureHandler = (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+
+            if (e.code === 'Escape') {
+                cancelCapture();
+                return;
+            }
+
+            // An armed slot is a long-lived closure — the deck even defers its
+            // refresh to keep one alive — so core.input may have hot-swapped
+            // since the slot was clicked. The keystroke goes to the live
+            // module; the one captured at arm time is disposed, and writing to
+            // it would drop the rebind on the floor.
+            const input = grid.modules.get('core.input');
+            if (!input?.api?.rebindKey) {
+                cancelCapture();
+                render();
+                return;
+            }
+
+            if (e.code === 'Backspace') {
+                cancelCapture();
+                if (oldCode) {
+                    const remaining = input.api.getBindings()
+                        .filter(({ action: bound }) => bound === action).length;
+                    clearKeybind(oldCode, action, remaining);
+                }
+                return;
+            }
+
+            // Past this point the slot is replaced by a re-render, so the
+            // restore would only fight it.
+            restoreSlot = null;
+            cancelCapture();
+
+            // Stealing a protected action's last key strands it the same way
+            // clearing would, so it is refused for the same reason.
+            const stranded = wouldStrandProtectedAction(input, e.code, action);
+            if (stranded) {
+                say(`${formatKeyName(e.code)} is the last key for "${stranded}" — give that action another key first`,
+                    3500);
+                render();
+                return;
+            }
+
+            const displaced = oldCode
+                ? input.api.rebindKey(oldCode, e.code)
+                : input.api.addBinding(e.code, action);
+            if (displaced) {
+                say(`${formatKeyName(e.code)} was unbound from "${displaced}"`, 3000);
+            }
+            render(); // re-render with the new layout
+        };
+
+        // Capture phase so the pressed key doesn't also trigger its action.
+        globalThis.window?.addEventListener?.('keydown', captureHandler, true);
+        activeCapture = cancelCapture;
+        onCaptureChange?.(true);
+    };
+
+    const clearKeybind = (code, action, boundKeyCount) => {
+        cancelCapture();
+
+        const input = grid.modules.get('core.input');
+        if (!input?.api?.removeBinding) return;
+
+        const isLastKey = boundKeyCount <= 1;
+        if (isLastKey && PROTECTED_ACTIONS.has(action)) {
+            say(`"${action}" needs at least one key — ${PROTECTED_ACTIONS.get(action)}`, 3500);
+            render();
+            return;
+        }
+
+        input.api.removeBinding(code);
+        if (isLastKey) say(`"${action}" is now unbound`, 2500);
+        render(); // re-render with the new layout
+    };
+
+    // One key slot: click it to (re)bind, or press its ✕ to clear that key on
+    // the spot. The ✕ is the only clear that does not require guessing that
+    // Backspace does something while a capture is listening.
+    const buildSlot = (row, code, action, boundKeyCount) => {
+        const slot = document.createElement('span');
+        slot.className = 'cyb-keybind-key' + (code ? '' : ' cyb-keybind-empty');
+        slot.onclick = () => beginKeyCapture(row, slot, code, action);
+
+        const label = document.createElement('span');
+        label.className = 'cyb-keybind-label';
+        label.textContent = code ? formatKeyName(code) : '+';
+        slot.appendChild(label);
+
+        if (!code) return slot;
+
+        const clear = document.createElement('button');
+        clear.type = 'button';
+        clear.className = 'cyb-keybind-clear';
+        clear.textContent = '✕';
+        clear.title = `Clear ${formatKeyName(code)} from "${action}"`;
+        clear.setAttribute('aria-label', clear.title);
+        clear.onclick = (event) => {
+            event.stopPropagation();
+            clearKeybind(code, action, boundKeyCount);
+        };
+        slot.appendChild(clear);
+        return slot;
+    };
+
+    function render() {
+        cancelCapture();
+        section.innerHTML = '';
+
+        const heading = document.createElement('div');
+        heading.className = 'cyb-settings-heading';
+        heading.textContent = 'Keybinds';
+        section.appendChild(heading);
+
+        const input = grid.modules.get('core.input');
+        if (!input?.api?.getBindings) {
+            const error = document.createElement('div');
+            error.className = 'cyb-settings-description';
+            error.textContent = 'Input module not available';
+            section.appendChild(error);
+            return;
+        }
+
+        const desc = document.createElement('div');
+        desc.className = 'cyb-settings-description';
+        desc.textContent = 'Click a slot, then press the new key. Esc cancels, Backspace clears. '
+            + 'Use ✕ to clear a key and leave the action unbound.';
+        section.appendChild(desc);
+
+        if (input.api.resetBindings) {
+            const resetBtn = document.createElement('button');
+            resetBtn.type = 'button';
+            resetBtn.className = 'cyb-btn cyb-btn-small cyb-keybind-reset';
+            resetBtn.textContent = 'Reset to Defaults';
+            resetBtn.onclick = () => {
+                input.api.resetBindings();
+                say('Keybindings reset to defaults', 2500);
+                render();
+            };
+            section.appendChild(resetBtn);
+        }
+
+        const list = document.createElement('div');
+        list.className = 'cyb-keybind-list';
+
+        // One row per action, with two key slots (primary + alternate) so
+        // multiple keys for the same action don't render as duplicate lines.
+        const byAction = new Map();
+        // Actions the user emptied have no bindings left to derive a row from,
+        // so start from the registry — otherwise clearing an action's last key
+        // deletes its row and nothing but Reset to Defaults can bring it back.
+        (input.api.getActions?.() || []).forEach((action) => byAction.set(action, []));
+        for (const { key, action } of input.api.getBindings()) {
+            if (!byAction.has(action)) byAction.set(action, []);
+            byAction.get(action).push(key);
+        }
+
+        if (byAction.size === 0) {
+            const empty = document.createElement('div');
+            empty.className = 'cyb-mod-empty';
+            empty.textContent = 'No keybindings registered';
+            list.appendChild(empty);
+        }
+
+        for (const [action, keys] of byAction) {
+            const row = document.createElement('div');
+            row.className = 'cyb-keybind-item';
+
+            const slotCount = Math.max(2, keys.length);
+            for (let i = 0; i < slotCount; i++) {
+                row.appendChild(buildSlot(row, keys[i] || null, action, keys.length));
+            }
+
+            const actionEl = document.createElement('span');
+            actionEl.className = 'cyb-keybind-action';
+            actionEl.textContent = action;
+            if (keys.length === 0) {
+                const note = document.createElement('span');
+                note.className = 'cyb-keybind-note';
+                note.textContent = 'unbound';
+                actionEl.appendChild(note);
+            }
+            row.appendChild(actionEl);
+
+            list.appendChild(row);
+        }
+
+        section.appendChild(list);
+    }
+
+    section._dispose = cancelCapture;
+    render();
+    return section;
+}
+
+// The protected action that binding `code` to `action` would leave with no
+// keys at all, or null when nothing gets stranded. Taking a protected action's
+// only key would make the surface that could undo it unreachable.
+export function wouldStrandProtectedAction(input, code, action) {
+    const bindings = input.api.getBindings();
+    const owner = bindings.find(({ key }) => key === code)?.action;
+    if (!owner || owner === action || !PROTECTED_ACTIONS.has(owner)) return null;
+    const remaining = bindings.filter(({ action: bound }) => bound === owner).length;
+    return remaining <= 1 ? owner : null;
+}
+
+// --- Widgets ---
+
+/** Visibility and screen placement for every configurable managed widget. */
+export function createWidgetsPane(grid) {
+    const pane = document.createElement('div');
+    pane.className = 'cyb-settings-pane';
+
+    const section = document.createElement('div');
+    section.className = 'cyb-settings-section';
+    const heading = document.createElement('div');
+    heading.className = 'cyb-settings-heading';
+    heading.textContent = 'Screen Widgets';
+    section.appendChild(heading);
+
+    const ui = grid.modules.get('core.ui')?.api;
+    const widgets = (ui?.listWidgets?.() || [])
+        .filter((widget) => widget.configurable)
+        .sort((a, b) => a.label.localeCompare(b.label));
+
+    if (!widgets.length) {
+        const empty = document.createElement('div');
+        empty.className = 'cyb-mod-empty';
+        empty.textContent = 'No configurable widgets are available.';
+        section.appendChild(empty);
+    }
+
+    for (const widget of widgets) {
+        const row = settingRow(widget.label, widget.description || 'Managed screen widget');
+
+        const placement = document.createElement('select');
+        placement.className = 'cyb-settings-select';
+        placement.title = `Placement for ${widget.label}`;
+        placement.setAttribute('aria-label', `Placement for ${widget.label}`);
+        for (const value of WIDGET_PLACEMENTS) {
+            const option = document.createElement('option');
+            option.value = value;
+            option.textContent = value.replace('-', ' ');
+            option.selected = value === widget.placement;
+            placement.appendChild(option);
+        }
+        placement.addEventListener('change', () => {
+            grid.modules.get('core.ui')?.api?.setWidgetPlacement?.(widget.id, placement.value);
+        });
+
+        const box = document.createElement('input');
+        box.type = 'checkbox';
+        box.checked = widget.visible;
+        box.title = `Show ${widget.label}`;
+        box.setAttribute('aria-label', `Show ${widget.label}`);
+        // Kept in sync in place by the deck, so toggling a widget from the
+        // Space Map or a hotkey updates every open copy of this pane.
+        box.className = 'cyb-widget-visibility-toggle';
+        box.dataset.widgetId = widget.id;
+        box.addEventListener('change', () => {
+            grid.modules.get('core.ui')?.api?.setWidgetVisible?.(widget.id, box.checked);
+        });
+
+        row.append(placement, box);
+        section.appendChild(row);
+    }
+
+    pane.appendChild(section);
+
+    const hint = document.createElement('div');
+    hint.className = 'cyb-hint';
+    hint.textContent = 'Drag a visible widget by its grip to place it freely; placement returns it to a screen corner.';
+    pane.appendChild(hint);
+    return pane;
+}
+
+// --- Module settings ---
+
+/** Settings contributed by installed modules, one section per registration. */
+export function createModuleSettingsPane(grid, { notify = null } = {}) {
+    const pane = document.createElement('div');
+    pane.className = 'cyb-settings-pane';
+    // This pane is rebuilt on every deck refresh, so anything a section set up
+    // has to come back down with it.
+    const disposers = [];
+    pane._dispose = () => {
+        while (disposers.length) disposers.pop()();
+    };
+
+    const registry = grid.modules.get('core.ui')?.settingsRegistry || null;
+    const sections = registry?.listSections?.() || [];
+
+    if (!sections.length) {
+        const empty = document.createElement('div');
+        empty.className = 'cyb-mod-empty';
+        empty.textContent = 'No installed module has added settings.';
+        pane.appendChild(empty);
+
+        const hint = document.createElement('div');
+        hint.className = 'cyb-hint';
+        hint.textContent = 'Modules register their own settings here; install one from the Modules tab.';
+        pane.appendChild(hint);
+        return pane;
+    }
+
+    for (const section of sections) {
+        const block = document.createElement('div');
+        block.className = 'cyb-settings-section';
+
+        const heading = document.createElement('div');
+        heading.className = 'cyb-settings-heading';
+        heading.textContent = `${section.icon} ${section.label}`;
+        block.appendChild(heading);
+
+        // Attribution is visible text, not a tooltip: a section chooses its own
+        // icon and label, so this line is the only thing that keeps a module
+        // from dressing its controls up as Grid's own.
+        const owner = document.createElement('div');
+        owner.className = 'cyb-settings-owner';
+        owner.textContent = `Provided by ${section.owner}`;
+        block.appendChild(owner);
+
+        if (section.description) {
+            const desc = document.createElement('div');
+            desc.className = 'cyb-settings-description';
+            desc.textContent = section.description;
+            block.appendChild(desc);
+        }
+
+        const body = document.createElement('div');
+        body.className = 'cyb-settings-module-body';
+        body.dataset.settingsSection = section.id;
+        const dispose = registry.renderSection(section.id, body, { notify });
+        if (dispose) disposers.push(dispose);
+        block.appendChild(body);
+
+        pane.appendChild(block);
+    }
+
+    return pane;
+}
+
+// --- Styles ---
+
+export function ensureSettingsStyles() {
+    if (document.getElementById('cyberdeck-settings-styles')) return;
+    const style = document.createElement('style');
+    style.id = 'cyberdeck-settings-styles';
+    style.textContent = `
+        .cyb-settings { display:flex;flex-direction:column;gap:10px;min-width:0; }
+        .cyb-subtabs { display:flex;gap:4px;overflow-x:auto;scrollbar-width:thin;flex-shrink:0; }
+        .cyb-subtab {
+            flex:1 0 auto;background:#202331;color:#94a3b8;border:1px solid #343849;
+            border-radius:5px;padding:6px 8px;font:inherit;font-size:12px;cursor:pointer;
+        }
+        .cyb-subtab.active { color:#fff;background:rgba(99,102,241,.28);border-color:#6366f1; }
+        .cyb-subtab-body { min-width:0; }
+
+        .cyb-settings-pane { display:flex;flex-direction:column;gap:18px; }
+        .cyb-settings-section { display:flex;flex-direction:column;gap:8px; }
+        .cyb-settings-heading {
+            font-size:11px;text-transform:uppercase;letter-spacing:1.2px;
+            color:rgba(255,255,255,0.4);
+        }
+        .cyb-settings-row {
+            display:flex;align-items:center;justify-content:space-between;gap:10px;
+            padding:10px 12px;background:rgba(0,0,0,0.3);border-radius:8px;
+            border:1px solid transparent;
+        }
+        .cyb-settings-row-text { min-width:0;flex:1; }
+        .cyb-settings-description {
+            font-size:11px;line-height:1.45;color:rgba(255,255,255,0.55);margin-top:2px;
+        }
+        .cyb-settings-owner {
+            font-size:10px;color:rgba(255,255,255,0.35);letter-spacing:0.03em;
+        }
+        .cyb-settings-row input[type="checkbox"] { cursor:pointer;flex:0 0 auto; }
+        .cyb-settings-row input[type="checkbox"]:disabled { cursor:default;opacity:0.4; }
+        .cyb-settings-color {
+            width:40px;height:28px;flex:0 0 auto;padding:2px;cursor:pointer;
+            border:1px solid rgba(255,255,255,0.2);border-radius:6px;
+            background:rgba(255,255,255,0.08);
+        }
+        .cyb-settings-select {
+            background:#171923;color:#eee;border:1px solid #3f3f46;border-radius:6px;
+            padding:5px;font:inherit;font-size:11px;flex:0 0 auto;cursor:pointer;
+        }
+        .cyb-settings-module-body { display:flex;flex-direction:column;gap:8px;min-width:0; }
+
+        .cyb-keybind-list { display:flex;flex-direction:column;gap:6px; }
+        .cyb-keybind-reset { align-self:flex-start; }
+        .cyb-keybind-item {
+            display:flex;align-items:center;gap:10px;padding:7px 10px;
+            background:rgba(0,0,0,0.3);border-radius:8px;
+        }
+        .cyb-keybind-key {
+            display:inline-flex;align-items:center;justify-content:center;gap:5px;
+            background:rgba(255,255,255,0.1);border:1px solid rgba(255,255,255,0.2);
+            padding:4px 9px;border-radius:6px;font-family:monospace;font-weight:600;
+            font-size:12px;min-width:52px;cursor:pointer;
+        }
+        .cyb-keybind-key:hover { border-color:rgba(99,102,241,0.6); }
+        .cyb-keybind-empty { opacity:0.4;border-style:dashed; }
+        .cyb-keybind-clear {
+            border:none;background:none;padding:0;margin:0;color:inherit;font:inherit;
+            font-size:10px;line-height:1;opacity:0.35;cursor:pointer;
+        }
+        .cyb-keybind-clear:hover, .cyb-keybind-clear:focus-visible { opacity:1;color:#ff6b6b; }
+        .cyb-keybind-action {
+            color:rgba(255,255,255,0.7);font-size:12px;overflow:hidden;
+            text-overflow:ellipsis;white-space:nowrap;
+        }
+        .cyb-keybind-note {
+            margin-left:7px;font-size:10px;text-transform:uppercase;letter-spacing:1px;opacity:0.4;
+        }
+        .cyb-keybind-listening .cyb-keybind-key {
+            border-color:#6366f1;color:#a5b4fc;background:rgba(99,102,241,0.15);
+        }
+        .cyb-keybind-listening .cyb-keybind-clear { display:none; }
+    `;
+    document.head.appendChild(style);
+}
+
+export function removeSettingsStyles() {
+    document.getElementById('cyberdeck-settings-styles')?.remove();
+}

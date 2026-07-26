@@ -217,6 +217,38 @@ The Worker independently enforces a step limit, while host message traces cap
 event recursion. Graphs therefore cannot use cycles as an implicit unbounded
 loop; repeating work must use a quota-owned timer or update event.
 
+### The visual graph editor
+
+The Behavior card's "Visual graph" property opens a node editor window
+(`VisualGraphEditorWindow`, window kind `visual-graph-editor`) instead of a raw
+JSON field; "Edit as JSON" remains available on the card for hand authoring.
+The editor is a frontend for the same serialized format:
+
+- The palette is derived from the ABI operation list in
+  `VisualGraphModel.js`. Every command/query node shows the exact grant the
+  Worker will demand, missing grants surface as warnings, and the inspector
+  can enable them through the ordinary permission-checked component write.
+- Diagnostics come from `validateCreatorGraph` plus editor-level checks
+  (unreachable nodes, events with no next step, empty required arguments),
+  each mapped back to its node.
+- Node arguments edit as typed fields (component pickers, transform patches,
+  timer options) or as `{ from: event | variables | storage, path }` bindings —
+  the same value resolution the graph runner performs.
+- A recipe gallery inserts small validated starter graphs (door swing, toggle
+  signal, presence audio, heartbeat timer, follow player, …).
+- Apply writes `visualGraph` through `setComponentProperties`, clearing
+  `behaviorType`/`scriptAsset` so the component keeps exactly one execution
+  mode; applying an empty canvas clears the graph. Applying with zero local
+  changes is disabled.
+
+Editor layout is stored as `node.ui = { x, y }` (and optional top-level
+`comments`), which the validator clones through and the Worker ignores. Layout
+therefore changes the canonical graph serialization and its content hash:
+moving a node restarts the runtime like any other authored graph edit, but
+persisted creator storage carries across because storage identity survives a
+content-hash change with its data intact. Breakpoints, stepping, and live wire
+values need Worker instrumentation and stay out of v1.
+
 ## Deliberate limits
 
 Creator Runtime v1 is local execution. It does not assign multiplayer authority,

@@ -102,9 +102,10 @@ application data directory.
 
 ## Controls
 
-Bindings are editable in **Escape menu → Keybinds**. Click a slot to rebind it,
-or press its **✕** to clear that key; a cleared action stays listed as unbound
-and stays that way across restarts until you bind it again or reset to defaults.
+Bindings are editable in **Cyberdeck (`C`) → Settings → General → Keybinds**.
+Click a slot to rebind it, or press its **✕** to clear that key; a cleared action
+stays listed as unbound and stays that way across restarts until you bind it
+again or reset to defaults.
 Defaults include:
 
 | Input | Action |

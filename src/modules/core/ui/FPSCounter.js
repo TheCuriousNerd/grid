@@ -6,7 +6,7 @@ const SAMPLE_INTERVAL = 0.5;
 /**
  * Lightweight frame-rate widget driven by a context-owned animation-frame
  * loop. It does no sampling work while hidden and resets before each newly
- * visible sample so time spent in Settings or a background tab is not counted.
+ * visible sample so time spent hidden or in a background tab is not counted.
  */
 export class FPSCounter {
     constructor(grid, widgetManager, ctx) {

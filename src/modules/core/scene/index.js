@@ -1365,7 +1365,8 @@ export default {
 
         // Free look: double-click on empty space locks the pointer and the
         // mouse steers the camera until the lock ends (Esc / dblclick).
-        // Toggleable in Settings (doubleClickMouseLook).
+        // Toggleable in Cyberdeck → Settings → General → Controls
+        // (doubleClickMouseLook).
         this.freeLookActive = false;
         this._freeLookRequested = false;
         this.freeLookDelta = { x: 0, y: 0 };

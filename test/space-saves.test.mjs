@@ -485,25 +485,31 @@ test('network layer catalogs expose only requester-accessible layers and require
     ]);
 });
 
-test('network layer catalogs refresh when connection health recovers', () => {
+test('network layer catalogs survive a health dip and refresh when it recovers', () => {
     const harness = createHarness({ currentUserKey: VISITOR_KEY });
     const ownerPeer = harness.networkApi.getPeerById('owner-peer');
     harness.networkApi.getPeers = () => [ownerPeer];
+    harness.networkApi.getConnectionStatus = () => 'connected';
+    harness.manager._onNetworkStatusChanged({ status: 'connected' });
     harness.manager.networkLayerCatalogs.set(OWNER_KEY, {
         ownerName: 'Alice',
         peerId: ownerPeer.id,
         layers: [{ id: PERSONAL_LAYER, name: 'Owned Layer', accessLevel: 1 }],
         receivedAt: Date.now()
     });
-    harness.manager._networkLayerCatalogRequestedAt.set(OWNER_KEY, Date.now());
+    // Requested long enough ago that the throttle no longer covers it.
+    harness.manager._networkLayerCatalogRequestedAt.set(OWNER_KEY, Date.now() - 60_000);
+    harness.directMessages.length = 0;
 
+    // 'unstable' grades a socket that is still open. The peers behind these
+    // catalogs remain reachable, so nothing may be discarded — wiping here
+    // emptied Enter Layer and the Space Map on any Wi-Fi hiccup.
     harness.networkApi.getConnectionStatus = () => 'unstable';
     harness.manager._onNetworkStatusChanged({ status: 'unstable' });
 
-    assert.equal(harness.manager.networkLayerCatalogs.size, 0);
-    assert.equal(harness.manager._networkLayerCatalogRequestedAt.size, 0,
-        'an unstable connection must release the request throttle');
-    assert.deepEqual(harness.events.at(-1), {
+    assert.equal(harness.manager.networkLayerCatalogs.size, 1,
+        'a degraded socket is not a disconnect');
+    assert.notDeepEqual(harness.events.at(-1), {
         event: 'network-layers:changed',
         payload: { disconnected: true }
     });
@@ -517,10 +523,44 @@ test('network layer catalogs refresh when connection health recovers', () => {
             type: 'space-layer-catalog-request',
             ownerPublicKey: OWNER_KEY
         }
-    }]);
+    }], 'recovering health re-requests the catalog');
     assert.deepEqual(harness.events.at(-1), {
         event: 'network-layers:changed',
         payload: { connected: true, requested: 1 }
+    });
+});
+
+test('a flapping health grade cannot become a catalog request storm', () => {
+    const harness = createHarness({ currentUserKey: VISITOR_KEY });
+    const ownerPeer = harness.networkApi.getPeerById('owner-peer');
+    harness.networkApi.getPeers = () => [ownerPeer];
+    harness.networkApi.getConnectionStatus = () => 'connected';
+    harness.manager._onNetworkStatusChanged({ status: 'connected' });
+    harness.directMessages.length = 0;
+
+    // Packet loss is cumulative per socket, so one lost probe can hold a
+    // session over the threshold and flip it repeatedly. The request throttle
+    // must survive that, or every flip re-requests from every peer.
+    for (let i = 0; i < 10; i++) {
+        harness.networkApi.getConnectionStatus = () => 'unstable';
+        harness.manager._onNetworkStatusChanged({ status: 'unstable' });
+        harness.networkApi.getConnectionStatus = () => 'connected';
+        harness.manager._onNetworkStatusChanged({ status: 'connected' });
+    }
+
+    // The loop is synchronous and finishes well inside the throttle window, so
+    // the initial request (cleared above) covers every one of these flips.
+    assert.equal(harness.directMessages.length, 0,
+        'ten health flips must not produce ten rounds of catalog requests');
+
+    // A real disconnect still clears everything.
+    harness.networkApi.getConnectionStatus = () => 'disconnected';
+    harness.manager._onNetworkStatusChanged({ status: 'disconnected' });
+    assert.equal(harness.manager.networkLayerCatalogs.size, 0);
+    assert.equal(harness.manager._networkLayerCatalogRequestedAt.size, 0);
+    assert.deepEqual(harness.events.at(-1), {
+        event: 'network-layers:changed',
+        payload: { disconnected: true }
     });
 });
 
@@ -3714,6 +3754,82 @@ test('network quiescence waits for async verified typed listeners', async () => 
     releaseListener();
     await quiesce;
     assert.equal(quiesced, true);
+});
+
+test('visiting a peer keeps the objects it can show and drops the rest', () => {
+    // One entity of a type this client has no module for used to reject the
+    // entire snapshot, which made a peer's layer unreachable because of a
+    // single object — and it lands hardest on whichever layer they have
+    // actually built in.
+    const harness = createHarness({ currentUserKey: VISITOR_KEY });
+    const raw = {
+        version: 1,
+        components: [],
+        entities: [
+            { id: 'shown', type: 'core:cube', data: { id: 'shown' } },
+            { id: 'exotic', type: 'addon:not-installed-here', data: { id: 'exotic' } },
+            { id: 'avatar', type: 'core:avatar', data: { id: 'avatar' } },
+            { id: 'also-shown', type: 'core:cube', data: { id: 'also-shown' } }
+        ]
+    };
+
+    const visiting = harness.manager._normalizeWorldSnapshot(raw, -2, { lenient: true });
+    assert.ok(visiting, 'a peer layer is not refused over objects it cannot show');
+    assert.deepEqual(visiting.entities.map((e) => e.id), ['shown', 'also-shown']);
+    assert.equal(harness.manager._lastSnapshotSkipped, 2);
+
+    // Reported out of band: this snapshot gets persisted, and a diagnostic
+    // counter has no business in a saved world.
+    assert.ok(!('skipped' in visiting));
+});
+
+test('id problems are skipped during remapping, not fatal to the layer', () => {
+    // Remapping runs before normalization, so leniency has to reach it too —
+    // otherwise an entity with no usable id still rejects the whole layer
+    // before the lenient normalize path is ever consulted.
+    const harness = createHarness({ currentUserKey: VISITOR_KEY });
+    const raw = {
+        version: 1,
+        components: [],
+        entities: [
+            { id: 'good', type: 'core:cube', data: { id: 'good' } },
+            { type: 'core:cube', data: {} },                        // no id at all
+            { id: 'good', type: 'core:cube', data: { id: 'good' } }, // duplicate
+            { id: 'other', type: 'core:cube', data: { id: 'other' } }
+        ]
+    };
+
+    const visiting = harness.manager._remapRemoteSnapshot(raw, { lenient: true });
+    assert.ok(visiting, 'a peer layer is not refused over unusable ids');
+    assert.equal(visiting.snapshot.entities.length, 2);
+    assert.equal(harness.manager._lastRemapSkipped, 2);
+
+    // Own-world loads still refuse the whole thing rather than dropping data.
+    assert.equal(harness.manager._remapRemoteSnapshot(raw), null);
+});
+
+test('loading your own world stays strict, so nothing is silently deleted', () => {
+    // Dropping an entity here and then persisting the result would remove it
+    // from the user's own world permanently — which is exactly what refusing
+    // to load a layer with unavailable modules prevents.
+    const harness = createHarness();
+    const raw = {
+        version: 1,
+        components: [],
+        entities: [
+            { id: 'keep', type: 'core:cube', data: { id: 'keep' } },
+            { id: 'exotic', type: 'addon:module-not-loaded-yet', data: { id: 'exotic' } }
+        ]
+    };
+
+    assert.equal(harness.manager._normalizeWorldSnapshot(raw, 0), null,
+        'an own-world load with unavailable modules must still be refused whole');
+
+    const clean = harness.manager._normalizeWorldSnapshot({
+        ...raw,
+        entities: [raw.entities[0]]
+    }, 0);
+    assert.deepEqual(clean.entities.map((e) => e.id), ['keep']);
 });
 
 test('remote world replacement applies only when signed by the owner being visited', async (t) => {

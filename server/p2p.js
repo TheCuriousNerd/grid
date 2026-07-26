@@ -8,6 +8,18 @@ import path from 'path';
 
 const BROADCAST_PORT = 31200;
 const BROADCAST_INTERVAL = 2000;
+// Mesh links must be probed here, not by the main server's sweep: that sweep
+// walks wss.clients, which only ever holds the sockets a peer dialed INTO us.
+// The socket we dialed OUT is tracked solely in this.peers, so nothing else
+// can tell that it died. Without this, a link lost without a FIN/RST — a
+// sleeping laptop, a dropped Wi-Fi link — stays readyState OPEN on the dialing
+// side forever, so the roster keeps a peer that can no longer be reached and
+// the prune sweep never re-dials it.
+const HEARTBEAT_INTERVAL = 10000;
+// How long the side that does not own the dial waits before dialing anyway.
+// Long enough that the normal handshake always wins the race, short enough that
+// a one-way inbound block does not leave two machines permanently unlinked.
+const FALLBACK_DIAL_AFTER_MS = 20000;
 const SEEN_MESSAGE_TTL = 60000;
 const SEEN_MESSAGE_CAP = 10000;
 // Matches the main server: a 4 MiB file chunk is ~5.34 MiB after base64 plus
@@ -39,6 +51,7 @@ export class P2PManager extends EventEmitter {
         this.broadcastInterval = null;
         this.pruneInterval = null;
         this.presenceInterval = null;
+        this.heartbeatInterval = null;
         this.fsWatcher = null;
         this.presenceFile = null;
         this._exitHandler = null;
@@ -71,6 +84,27 @@ export class P2PManager extends EventEmitter {
         }
         this._setupFileDiscovery();
         this._startPruning();
+        this._startHeartbeat();
+    }
+
+    // Drop a mesh link whose peer stopped answering. The close handler removes
+    // it from this.peers, which lets the prune sweep dial it again.
+    _startHeartbeat() {
+        this.heartbeatInterval = setInterval(() => {
+            for (const [peerId, peer] of this.peers) {
+                const ws = peer.ws;
+                if (ws.readyState !== WebSocket.OPEN) continue;
+                if (ws._meshAlive === false) {
+                    console.log(`[P2P] Peer ${peerId} stopped answering, dropping link`);
+                    try { ws.terminate(); } catch {
+                        try { ws.close(); } catch { /* already gone */ }
+                    }
+                    continue;
+                }
+                ws._meshAlive = false;
+                try { ws.ping(); } catch { /* socket is on its way out */ }
+            }
+        }, HEARTBEAT_INTERVAL);
     }
 
     _setupFileDiscovery() {
@@ -220,7 +254,17 @@ export class P2PManager extends EventEmitter {
                     this.knownServers.delete(key);
                     // We might also want to close the WS connection if it's still open,
                     // but usually WS close event handles that.
+                    continue;
                 }
+
+                // A server is dialed on the beacon that first introduces it;
+                // later beacons only refresh lastSeen. Without this retry a
+                // link that fails to open, or drops while both machines stay
+                // up and keep broadcasting, is never rebuilt — the two
+                // machines stop seeing each other until one restarts.
+                // _connectToPeer is a no-op when a link is already live or
+                // pending, or when the peer is the side that should dial.
+                this._redialIfLinkLost(record);
             }
 
             for (const [id, expiresAt] of this.seenMessages) {
@@ -229,12 +273,44 @@ export class P2PManager extends EventEmitter {
         }, 5000);
     }
 
+    // Re-dial a still-broadcasting server whose mesh link is gone. Logging is
+    // limited to the first attempt per peer so an unreachable machine (a
+    // firewall prompt nobody answered) cannot fill the log at the sweep rate.
+    _redialIfLinkLost(record) {
+        const { machineId, serverPort } = record.info || {};
+        if (!machineId || !serverPort) return;
+
+        const peerId = `${machineId}:${serverPort}`;
+        const existing = this.peers.get(peerId);
+        if (existing && (existing.ws.readyState === WebSocket.OPEN
+            || existing.ws.readyState === WebSocket.CONNECTING)) {
+            record.redialing = false;
+            record.downSince = null;
+            return;
+        }
+
+        // Only one side of a pair dials (see _connectToPeer), so the other
+        // normally just waits. But if that side cannot reach us at all, waiting
+        // never ends — so after a grace period, dial anyway.
+        const weDial = `${machineId}:${serverPort}` > `${this.machineId}:${this.serverPort}`;
+        if (!record.downSince) record.downSince = Date.now();
+        const force = !weDial && Date.now() - record.downSince >= FALLBACK_DIAL_AFTER_MS;
+
+        if (!record.redialing && (weDial || force)) {
+            record.redialing = true;
+            console.log(force
+                ? `[P2P] ${peerId} has not dialed us; connecting from this side instead`
+                : `[P2P] Mesh link to ${peerId} is down, retrying`);
+        }
+        this._connectToPeer(record.address, serverPort, machineId, { force });
+    }
+
     stop() {
         if (this._stopped) return;
         this._stopped = true;
         this._started = false;
 
-        for (const name of ['presenceInterval', 'broadcastInterval', 'pruneInterval']) {
+        for (const name of ['presenceInterval', 'broadcastInterval', 'pruneInterval', 'heartbeatInterval']) {
             if (this[name]) clearInterval(this[name]);
             this[name] = null;
         }
@@ -277,7 +353,7 @@ export class P2PManager extends EventEmitter {
         return true;
     }
 
-    _connectToPeer(address, port, remoteMachineId) {
+    _connectToPeer(address, port, remoteMachineId, { force = false } = {}) {
         // Deterministic Connection Strategy:
         // Only connect if remoteMachineId > localId OR (remoteMachineId == localId && remotePort > localPort)
         // This prevents double connections (A->B and B->A).
@@ -286,7 +362,11 @@ export class P2PManager extends EventEmitter {
         const remoteIdComposed = `${remoteMachineId}:${port}`;
         const localIdComposed = `${this.machineId}:${this.serverPort}`;
 
-        if (remoteIdComposed <= localIdComposed) {
+        // `force` is the escape hatch for a one-way block: if the side that owns
+        // the dial cannot reach us (a Windows firewall with no inbound rule, for
+        // instance) then waiting for it means never linking at all, even though
+        // a dial in the other direction would connect fine.
+        if (!force && remoteIdComposed <= localIdComposed) {
             // Let the other side initiate the connection
             return;
         }
@@ -340,6 +420,21 @@ export class P2PManager extends EventEmitter {
     _handlePeerSocket(ws, address, port, remoteMachineId) {
         const peerId = `${remoteMachineId}:${port}`; // Unique ID for this peer connection
 
+        // Both sides may now dial (see the `force` path in _connectToPeer), so
+        // two sockets can race for one peer. An established link always wins:
+        // dropping it for a newcomer would break a working mesh, while a socket
+        // that is merely pending has proved nothing yet and is replaced.
+        const current = this.peers.get(peerId);
+        if (current && current.ws !== ws) {
+            if (current.ws.readyState === WebSocket.OPEN) {
+                try { ws.close(); } catch { /* nothing to close yet */ }
+                return;
+            }
+            try { current.ws.terminate(); } catch {
+                try { current.ws.close(); } catch { /* already gone */ }
+            }
+        }
+
         const peerRecord = {
             ws,
             machineId: remoteMachineId,
@@ -348,6 +443,11 @@ export class P2PManager extends EventEmitter {
             queue: []
         };
         this.peers.set(peerId, peerRecord);
+
+        // Own flag, so this sweep and the main server's (which also pings the
+        // mesh sockets dialed into us) cannot clear each other's evidence.
+        ws._meshAlive = true;
+        ws.on('pong', () => { ws._meshAlive = true; });
 
         ws.on('open', () => {
             console.log(`[P2P] Connected to ${peerId}`);
