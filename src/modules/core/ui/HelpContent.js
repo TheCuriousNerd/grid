@@ -52,7 +52,7 @@ function buildControlsPage(grid) {
         toggleObjectsMenu: 'Objects menu',
         toggleInventory: 'Inventory window',
         toggleCyberdeck: 'Cyberdeck (profile, avatar, settings, modules, data)',
-        toggleFriends: 'Friends list',
+        toggleFriends: 'Friends window (list, requests, blocked)',
         toggleParty: 'Party list',
         toggleNetworkPanel: 'Network panel',
         toggleConsole: 'Console'

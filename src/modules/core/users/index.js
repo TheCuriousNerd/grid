@@ -14,7 +14,7 @@ export default {
 
         // Hot reload: profile and friends re-load from storage above; the
         // in-memory bits — remote user roster and listeners other modules
-        // registered on our emitters (e.g. FriendsList) — are carried.
+        // registered on our emitters (e.g. FriendsWindow) — are carried.
         const previous = ctx?.previousState;
         if (previous) {
             if (previous.remoteUsers) this.manager.remoteUsers = previous.remoteUsers;
@@ -41,6 +41,7 @@ export default {
         this.api.sendFriendRequest = this.api.sendFriendRequest.bind(this);
         this.api.acceptFriendRequest = this.api.acceptFriendRequest.bind(this);
         this.api.rejectFriendRequest = this.api.rejectFriendRequest.bind(this);
+        this.api.cancelFriendRequest = this.api.cancelFriendRequest.bind(this);
         this.api.removeFriend = this.api.removeFriend.bind(this);
         this.api.blockUser = this.api.blockUser.bind(this);
         this.api.unblockUser = this.api.unblockUser.bind(this);
@@ -140,6 +141,10 @@ export default {
 
         rejectFriendRequest(publicKey) {
             return this.friends.rejectFriendRequest(publicKey);
+        },
+
+        cancelFriendRequest(publicKey) {
+            return this.friends.cancelFriendRequest(publicKey);
         },
 
         async removeFriend(publicKey) {
