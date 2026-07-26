@@ -922,9 +922,11 @@ const BUILT_IN_HELP_PAGES = [
                 <li>Your layout is <strong>saved automatically</strong> and restored next time you start
                     Grid, including the actions you left unbound.</li>
                 <li>Two actions always keep at least one key: <em>toggleCyberdeck</em>, because the
-                    Cyberdeck is the only way back into the Keybinds list, and <em>toggleMainMenu</em>,
+                    Cyberdeck holds the Keybinds list, and <em>toggleMainMenu</em>,
                     because the <kbd>ESC</kbd> menu is the only way to switch, create, or lock a
-                    profile.</li>
+                    profile. If you do lose your way back, the <kbd>ESC</kbd> menu's
+                    <strong>Open Settings</strong> button opens the Cyberdeck on its Settings
+                    tab.</li>
                 <li><strong>Reset to Defaults</strong> above the Keybinds list restores the original layout and
                     brings back every cleared key.</li>
             </ul>
