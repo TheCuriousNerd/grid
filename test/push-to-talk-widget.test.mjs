@@ -454,6 +454,35 @@ test('corner slots can form an L and remain attached through viewport resizes', 
     assert.deepEqual([third.x, third.y], [20, 20]);
 });
 
+test('corner occupancy accounts for controls with different geometry', (t) => {
+    const h = harness(t);
+    const large = h.manager.create({
+        id: 'test:large-circle',
+        owner: 'test.ui',
+        chrome: 'bare',
+        content: h.document.createElement('button'),
+        width: 64,
+        cornerSnapping: { size: 64, gap: 10, edge: 20, snapDistance: 80 },
+        cornerSlot: { corner: 'top-left', axis: 'vertical', index: 0 }
+    });
+    const small = h.manager.create({
+        id: 'test:small-circle',
+        owner: 'test.ui',
+        chrome: 'bare',
+        content: h.document.createElement('button'),
+        width: 48,
+        cornerSnapping: { size: 48, gap: 10, edge: 20, snapDistance: 80 }
+    });
+
+    assert.deepEqual([large.x, large.y], [20, 20]);
+    small.setPosition(20, 78);
+    assert.equal(small.snapToCorner({ distance: 80 }), true);
+    assert.deepEqual(small.cornerSlot,
+        { corner: 'top-left', axis: 'vertical', index: 2 },
+        'the first nominal slot is skipped because it overlaps the 64px base control');
+    assert.deepEqual([small.x, small.y], [20, 136]);
+});
+
 test('the chat bubble is a draggable corner widget and a drag does not open chat', (t) => {
     const h = harness(t);
     const panel = new ChatPanel(h.grid);

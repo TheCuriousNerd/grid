@@ -899,9 +899,18 @@ export class WidgetManager {
 
     _isCornerSlotOccupied(widget, slot) {
         const key = this._cornerSlotKey(slot);
+        const candidateBounds = this._cornerSlotBounds(widget, slot);
         for (const other of this.widgets.values()) {
             if (other === widget || !other.cornerSlot) continue;
             if (this._cornerSlotKey(other.cornerSlot) === key) return true;
+            const otherBounds = this._cornerSlotBounds(other, other.cornerSlot);
+            if (candidateBounds && otherBounds
+                && candidateBounds.left < otherBounds.right
+                && candidateBounds.right > otherBounds.left
+                && candidateBounds.top < otherBounds.bottom
+                && candidateBounds.bottom > otherBounds.top) {
+                return true;
+            }
         }
         return false;
     }
@@ -928,6 +937,18 @@ export class WidgetManager {
             y: baseY + (next.axis === 'vertical'
                 ? (bottom ? -1 : 1) * config.step * next.index
                 : 0)
+        };
+    }
+
+    _cornerSlotBounds(widget, slot) {
+        const position = this._cornerSlotPosition(widget, slot);
+        if (!position) return null;
+        const { size } = this._cornerConfig(widget);
+        return {
+            left: position.x,
+            top: position.y,
+            right: position.x + size,
+            bottom: position.y + size
         };
     }
 
