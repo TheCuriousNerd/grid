@@ -768,7 +768,8 @@ const BUILT_IN_HELP_PAGES = [
         title: 'Network, Peers & Diagnostics',
         blurb: 'Inspect the backend connection, nearby peers, latency, and diagnostics.',
         keywords: ['network', 'websocket', 'connection', 'peer', 'discoverable', 'latency', 'jitter',
-            'packet loss', 'ping', 'diagnostics', 'retry', 'recent connections', 'server', 'status'],
+            'packet loss', 'ping', 'diagnostics', 'retry', 'recent connections', 'server', 'status',
+            'traffic', 'bandwidth', 'clock', 'sync', 'probe', 'blocked', 'events', 'log', 'export'],
         html: `
             <p>After profile unlock, Grid connects to its configured backend for shared world state, chat,
             presence, file transfer coordination, and signaling. Press <kbd>N</kbd> to inspect connection health,
@@ -777,8 +778,27 @@ const BUILT_IN_HELP_PAGES = [
             <ul>
                 <li>Review connection state, latency, jitter, packet loss, and reconnect status.</li>
                 <li>Ping a peer, enter one of their available layers, or retry a failed connection.</li>
-                <li>Open diagnostics to inspect and export the current session's metrics and event log.</li>
+                <li>Open <strong>Diagnostics</strong> for the full picture.</li>
             </ul>
+            <h3>Diagnostics window</h3>
+            <p>Six panes over the same live connection. Every pane keeps working while the window is placed
+            into 3D space, and the selected pane is remembered across a reload.</p>
+            <ul>
+                <li><strong>Overview</strong> — connection state, headline metrics, a latency history graph,
+                    and pass/warn/fail health checks that name the threshold each one grades against.</li>
+                <li><strong>Link</strong> — probe statistics (median, p95, min/max, jitter, loss), the resolved
+                    endpoint and socket state, backoff, and a manual <strong>Probe now</strong>.</li>
+                <li><strong>Peers</strong> — connected peers with their identity, verification, and voice
+                    quality, plus blocked identities and remembered recent connections.</li>
+                <li><strong>Traffic</strong> — frames and bytes in each direction, broken down by message type,
+                    with resettable counters.</li>
+                <li><strong>Clock</strong> — server-clock synchronization, its offset and best round trip, and
+                    the recent samples behind them.</li>
+                <li><strong>Events</strong> — the network event log, filterable by group and free text.</li>
+            </ul>
+            <p><strong>Copy report</strong> puts a plain-text summary on the clipboard and
+            <strong>Export JSON</strong> writes the whole snapshot — metrics, samples, peers, and events — to a
+            file worth attaching to a bug report.</p>
             <h3>Discoverability is not offline mode</h3>
             <p><strong>Discoverable</strong> controls whether the server advertises you and includes ordinary
             peers in the roster. Turning it off does not disconnect the backend. The Network status widget offers
