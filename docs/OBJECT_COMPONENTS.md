@@ -383,8 +383,35 @@ unload and carries still-live foreign registrations across a core.components
 reload.
 Legacy `handleEvent` delivery remains immediate for compatibility and does not
 silently change semantics. Per-instance, per-type, per-space, and global CPU,
-declared or runtime-reported GPU-unit, scheduled-event, and queue budgets
-throttle scheduled work and eventually disable a repeatedly offending task.
+declared or runtime-reported GPU-unit, scheduled-event, and queue budgets bound
+scheduled work.
+
+Only the **per-instance** budget measures a task's own appetite. Type, space and
+global are pools shared with every other component in the scene, and being
+refused a share of one says nothing about the task that was refused, so the two
+outcomes are deliberately different:
+
+- **Refused by a shared pool: deferred.** No strike, no disable. The task keeps
+  its queued events and is paid the time it missed on its next run, so a
+  postponed animation advances at the right speed instead of running slowly.
+  Every phase without dependency edges rotates where it starts serving each
+  frame, so an oversubscribed layer runs *everything* at a reduced rate rather
+  than running part of it at full rate and starving a fixed tail forever. Watch
+  `budgets.deferredLastFrame` in the profiler snapshot for this.
+- **Over its own instance budget: struck.** Strikes must be consecutive within
+  `strikeDecayFrames` and still disable a task at `disableAfter`, which is what
+  contains a genuine runaway. That disable is probation rather than a verdict:
+  the task keeps its subscriptions and is re-admitted after `probationFrames`
+  with an exponential backoff and per-task jitter, up to `maxProbations`. That
+  run is un-estimated and its measurement *replaces* `profile.averageMs`
+  rather than blending into it — a blended run barely moves an average built
+  over many frames, so the stale figure would reject the task again without
+  executing it and burn the remaining probations on evidence it never
+  gathered. A task that keeps overrunning still converges to off.
+
+A disable from a **fault** (a throwing runtime) or an explicit `setEnabled`
+still aborts the task's signal and clears its queue, and only an explicit
+disable survives a hot reload.
 
 `components.api.getComponentProfile(id)` and
 `getComponentProfilerSnapshot()` expose phase/type/space/instance timings,
@@ -506,11 +533,14 @@ multiplayer property-patch path. The serialized flag for the Y axis is `rotate`,
 which predates the X and Z toggles (`rotateX`, `rotateZ`), so existing spaces,
 prefabs, and patches load unchanged.
 
-Ambient rotation is presentation state, like bobbing: it turns the rendered mesh
-without touching the serialized rotation, so a spinning object never drifts its
-saved transform, and Parent / Attachment can spin a parented object inside its
-attachment frame. Both are suspended while a transform gizmo owns the mesh so the
-gizmo's write-back cannot absorb the offset into the real transform.
+Ambient rotation and bobbing are both presentation state: they move the rendered
+mesh without touching the serialized transform, so an animated object never
+drifts its saved pose. Parent / Attachment resolves them as offsets inside the
+attachment frame at every level of the chain, so a parented object keeps
+spinning and hovering no matter how deeply it is nested, and a spinning or
+bobbing parent carries its descendants with it. Both are suspended while a
+transform gizmo owns the mesh so the gizmo's write-back cannot absorb the offset
+into the real transform.
 
 ### Object Movement Lock
 

@@ -1,6 +1,8 @@
+import { focusWithoutScrolling } from './ScrollPreservation.js';
+
 /**
  * ContextMenu - A reusable context menu component
- * 
+ *
  * Displays a dropdown menu at cursor position with customizable items.
  * Dismisses on click-away or Escape key.
  */
@@ -477,9 +479,10 @@ export class ContextMenu {
 
         const returnFocus = this.returnFocus;
         this.returnFocus = null;
-        if (returnFocus?.isConnected && typeof returnFocus.focus === 'function') {
-            returnFocus.focus();
-        }
+        // A menu is often dismissed long after it opened, and the list behind
+        // it may have been scrolled in the meantime. Handing focus back must
+        // not drag that list back to the row the menu was opened from.
+        if (returnFocus?.isConnected) focusWithoutScrolling(returnFocus);
 
         if (this.onDismiss) {
             this.onDismiss();

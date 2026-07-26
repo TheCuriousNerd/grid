@@ -211,7 +211,12 @@ export class ComponentProfilerWindow {
             `frame ${count(snapshot.frame?.frameId)}`,
             `${count(snapshot.instances?.length)} instances`,
             `${number(snapshot.budgets?.usage?.global?.cpuMs)} ms CPU`,
-            `${count(snapshot.eventQueues?.queued)} queued events`
+            `${count(snapshot.eventQueues?.queued)} queued events`,
+            // An oversubscribed layer now runs everything at a reduced rate
+            // rather than switching part of it off, so say so — otherwise the
+            // only symptom is that the scene feels sluggish for no visible
+            // reason.
+            `${count(snapshot.budgets?.deferredLastFrame)} deferred`
         ].join(' · ');
 
         const phaseRows = Object.values(snapshot.phases || {}).map((phase) => `

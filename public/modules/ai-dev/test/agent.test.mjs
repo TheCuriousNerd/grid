@@ -16,10 +16,12 @@ import {
     normalizeNotification
 } from '../server/index.js';
 import {
+    AI_DEV_DEFAULT_PERMISSION_CONFIG,
     AI_DEV_PERMISSION_CONFIG,
     AI_DEV_PERMISSION_PROFILE,
     CodexAppServerAdapter,
-    GRID_SPACE_DYNAMIC_TOOLS
+    GRID_SPACE_DYNAMIC_TOOLS,
+    codexAppServerArgs
 } from '../server/CodexAppServerAdapter.js';
 import { startServer } from '../../../../server/server.js';
 
@@ -52,13 +54,13 @@ async function createSignedProof(data, identity = null) {
 }
 
 class AgentClient {
-    constructor(url, origin = 'http://localhost:5173') {
+    constructor(url, origin = 'http://localhost:5173', identity = null) {
         this.url = url;
         this.origin = origin;
         this.socket = null;
         this.messages = [];
         this.counter = 1;
-        this.identity = createIdentity();
+        this.identity = identity || createIdentity();
     }
 
     async open() {
@@ -90,7 +92,12 @@ class AgentClient {
         }
         const challengeMessage = await this.waitFor((message) => message.type === 'session/challenge');
         await this.sendSignedConnect(challengeMessage.payload);
-        const pairing = await this.waitFor((message) => message.type === 'session/pairing-required');
+        const response = await this.waitFor((message) =>
+            message.type === 'session/ready' ||
+            message.type === 'session/pairing-required'
+        );
+        if (response.type === 'session/ready') return response;
+        const pairing = response;
         const nextChallenge = await this.waitFor((message) =>
             message.type === 'session/challenge' &&
             message.payload?.challengeId !== challengeMessage.payload?.challengeId);
@@ -197,6 +204,15 @@ test('Codex adapter uses a process-local restricted-read permission profile', as
     assert.match(AI_DEV_PERMISSION_CONFIG, /":minimal"="read"/);
     assert.match(AI_DEV_PERMISSION_CONFIG, /":workspace_roots"/);
     assert.match(AI_DEV_PERMISSION_CONFIG, /network=\{enabled=false\}/);
+    assert.equal(
+        AI_DEV_DEFAULT_PERMISSION_CONFIG,
+        `default_permissions="${AI_DEV_PERMISSION_PROFILE}"`
+    );
+    assert.deepEqual(codexAppServerArgs(), [
+        '-c', AI_DEV_PERMISSION_CONFIG,
+        '-c', AI_DEV_DEFAULT_PERMISSION_CONFIG,
+        'app-server', '--stdio'
+    ]);
 
     const adapter = new CodexAppServerAdapter();
     adapter.permissionProfileId = AI_DEV_PERMISSION_PROFILE;
@@ -206,6 +222,9 @@ test('Codex adapter uses a process-local restricted-read permission profile', as
         if (method === 'thread/start') {
             return { thread: { id: 'thread-1' }, model: 'test-model' };
         }
+        if (method === 'thread/resume') {
+            return { thread: { id: params.threadId }, model: 'test-model' };
+        }
         if (method === 'turn/start') {
             return { turn: { id: 'turn-1', status: 'inProgress' } };
         }
@@ -214,6 +233,11 @@ test('Codex adapter uses a process-local restricted-read permission profile', as
     };
 
     await adapter.startThread({ cwd: '/tmp/isolated-grid-module', mode: 'module' });
+    await adapter.resumeThread({
+        threadId: 'thread-1',
+        cwd: '/tmp/isolated-grid-module',
+        mode: 'module'
+    });
     await adapter.startTurn({
         threadId: 'thread-1',
         prompt: 'Build a module',
@@ -235,6 +259,7 @@ test('Codex adapter uses a process-local restricted-read permission profile', as
     await adapter.closeThread('thread-1');
 
     const threadStart = requests.find((entry) => entry.method === 'thread/start').params;
+    const threadResume = requests.find((entry) => entry.method === 'thread/resume').params;
     const turnStart = requests.find((entry) => entry.method === 'turn/start').params;
     for (const params of [threadStart, turnStart]) {
         assert.equal(params.permissions, AI_DEV_PERMISSION_PROFILE);
@@ -242,7 +267,11 @@ test('Codex adapter uses a process-local restricted-read permission profile', as
         assert.equal(params.sandboxPolicy, undefined);
     }
     assert.deepEqual(threadStart.runtimeWorkspaceRoots, ['/tmp/isolated-grid-module']);
+    assert.equal(threadStart.ephemeral, false);
     assert.deepEqual(threadStart.dynamicTools, GRID_SPACE_DYNAMIC_TOOLS);
+    assert.equal(threadResume.threadId, 'thread-1');
+    assert.equal(threadResume.excludeTurns, true);
+    assert.deepEqual(threadResume.runtimeWorkspaceRoots, ['/tmp/isolated-grid-module']);
     assert.deepEqual(turnStart.runtimeWorkspaceRoots, [
         '/tmp/isolated-grid-module', '/tmp/ai-dev-imports'
     ]);
@@ -747,6 +776,203 @@ test('concurrent thread starts cannot bypass the per-session cap', async () => {
         const replacement = await host._startThread(session, { mode: 'module' });
         assert.ok(replacement.threadId);
         assert.equal(session.threads.size, 6);
+    } finally {
+        await host.close();
+        await fs.rm(dataDir, { recursive: true, force: true });
+    }
+});
+
+test('AI Dev resumes profile threads after host restart and clears them only on factory reset', async () => {
+    const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'grid-ai-dev-durable-threads-'));
+    const ownerPublicKey = `04${'ab'.repeat(64)}`;
+    let firstHost = new AgentHost({ dataDir, enabled: true, adapterName: 'mock' });
+    const firstSession = createHostSession(firstHost, 'first-session');
+    Object.assign(firstSession, {
+        ownerPublicKey,
+        profileId: 'profile-durable',
+        workspaceKey: 'durable-workspace',
+        deferredThreads: [],
+        attachments: new Map(),
+        limits: { ...DEFAULT_AI_DEV_LIMITS }
+    });
+    let secondHost = null;
+    try {
+        const started = await firstHost._startThread(firstSession, { mode: 'module' });
+        firstHost._appendEvent(firstHost.threads.get(started.threadId), {
+            kind: 'user-message',
+            text: 'Keep this after restart'
+        });
+        firstHost._persistThreadStateNow();
+        await firstHost.close();
+        firstHost = null;
+
+        secondHost = new AgentHost({ dataDir, enabled: true, adapterName: 'mock' });
+        const secondSession = createHostSession(secondHost, 'second-session');
+        Object.assign(secondSession, {
+            ownerPublicKey,
+            profileId: 'profile-durable',
+            workspaceKey: 'durable-workspace',
+            deferredThreads: [],
+            attachments: new Map(),
+            limits: { ...DEFAULT_AI_DEV_LIMITS }
+        });
+        await secondHost._restoreSessionThreads(secondSession, fakeSocket());
+
+        assert.deepEqual([...secondSession.threads], [started.threadId]);
+        const restored = secondHost.threads.get(started.threadId);
+        assert.ok(restored);
+        assert.ok(restored.events.some((event) =>
+            event.kind === 'user-message' && event.text === 'Keep this after restart'));
+        assert.equal(secondHost.persistedProfiles.has(ownerPublicKey), true);
+
+        secondSession.deferredThreads.push({
+            id: 'mock-deferred-thread',
+            mode: 'module',
+            model: 'mock-codex',
+            effort: 'medium',
+            createdAt: Date.now(),
+            events: []
+        });
+        secondHost.authorizedProfiles.add(ownerPublicKey);
+        const clearSocket = fakeSocket();
+        clearSocket.aiSession = secondSession;
+        secondSession.sockets.add(clearSocket);
+        await secondHost._handleMessage(clearSocket, {
+            type: 'data/clear',
+            requestId: 'clear-data'
+        });
+        const cleared = clearSocket.sent.find((message) =>
+            message.type === 'request/result' && message.requestId === 'clear-data'
+        )?.value;
+        assert.equal(cleared.deletedThreads, 2);
+        assert.equal(secondSession.threads.size, 0);
+        assert.equal(secondHost.persistedProfiles.has(ownerPublicKey), false);
+        assert.equal(secondHost.authorizedProfiles.has(ownerPublicKey), false);
+        assert.equal(secondHost.sessions.has(secondSession.id), false);
+        assert.equal(clearSocket.aiSession, null);
+        assert.equal(clearSocket.readyState, 3);
+        const saved = JSON.parse(await fs.readFile(
+            path.join(dataDir, '.addons', 'ai-dev', 'threads.json'),
+            'utf8'
+        ));
+        assert.deepEqual(saved.profiles, []);
+        await assert.rejects(
+            fs.stat(path.join(dataDir, '.addons', 'ai-dev', 'workspaces', 'durable-workspace')),
+            { code: 'ENOENT' }
+        );
+    } finally {
+        await firstHost?.close();
+        await secondHost?.close();
+        await fs.rm(dataDir, { recursive: true, force: true });
+    }
+});
+
+test('AI Dev shares one durable capability session across same-profile connections', async () => {
+    const previousAdapter = process.env.GRID_AI_DEV_ADAPTER;
+    process.env.GRID_AI_DEV_ADAPTER = 'mock';
+    const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'grid-ai-dev-same-profile-'));
+    const identity = createIdentity();
+    let started = await startServer(44720, dataDir);
+    const first = new AgentClient(
+        `ws://127.0.0.1:${started.port}/api/addons/ai-dev`,
+        'http://localhost:5173',
+        identity
+    );
+    const second = new AgentClient(
+        `ws://127.0.0.1:${started.port}/api/addons/ai-dev`,
+        'http://127.0.0.1:5173',
+        identity
+    );
+    let restarted = null;
+    let third = null;
+    try {
+        await first.open();
+        const firstReady = await first.connect();
+        const firstThread = await first.request('thread/start', { mode: 'module' });
+        assert.equal(firstThread.ok, true);
+
+        await second.open();
+        const secondReady = await second.connect();
+        assert.equal(secondReady.payload.sessionId, firstReady.payload.sessionId);
+        assert.equal(secondReady.payload.sessionSecret, firstReady.payload.sessionSecret);
+        assert.deepEqual(secondReady.payload.threads.map((thread) => thread.threadId), [
+            firstThread.value.threadId
+        ]);
+
+        const secondThread = await second.request('thread/start', { mode: 'module' });
+        assert.equal(secondThread.ok, true);
+        await Promise.all([first.close(), second.close()]);
+        await closeStarted(started);
+        started = null;
+
+        restarted = await startServer(44720, dataDir);
+        third = new AgentClient(
+            `ws://127.0.0.1:${restarted.port}/api/addons/ai-dev`,
+            'http://localhost:5173',
+            identity
+        );
+        await third.open();
+        const restored = await third.connect();
+        assert.deepEqual(
+            restored.payload.threads.map((thread) => thread.threadId).sort(),
+            [firstThread.value.threadId, secondThread.value.threadId].sort()
+        );
+
+        const cleared = await third.request('data/clear');
+        assert.equal(cleared.ok, true);
+        assert.equal(cleared.value.deletedThreads, 2);
+        const saved = JSON.parse(await fs.readFile(
+            path.join(dataDir, '.addons', 'ai-dev', 'threads.json'),
+            'utf8'
+        ));
+        assert.deepEqual(saved.profiles, []);
+    } finally {
+        await Promise.allSettled([first.close(), second.close(), third?.close()]);
+        if (started) await closeStarted(started);
+        if (restarted) await closeStarted(restarted);
+        await fs.rm(dataDir, { recursive: true, force: true });
+        if (previousAdapter === undefined) delete process.env.GRID_AI_DEV_ADAPTER;
+        else process.env.GRID_AI_DEV_ADAPTER = previousAdapter;
+    }
+});
+
+test('AI Dev factory reset keeps its index when Codex cannot delete a saved thread', async () => {
+    const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'grid-ai-dev-reset-failure-'));
+    const ownerPublicKey = `04${'cd'.repeat(64)}`;
+    const host = new AgentHost({ dataDir, enabled: true, adapterName: 'mock' });
+    const session = createHostSession(host, 'reset-failure-session');
+    Object.assign(session, {
+        ownerPublicKey,
+        profileId: 'profile-reset-failure',
+        workspaceKey: 'reset-failure-workspace',
+        deferredThreads: [],
+        attachments: new Map(),
+        limits: { ...DEFAULT_AI_DEV_LIMITS }
+    });
+    try {
+        const started = await host._startThread(session, { mode: 'module' });
+        host.authorizedProfiles.add(ownerPublicKey);
+        const adapter = await host._getAdapter();
+        adapter.deleteThread = async () => {
+            throw new Error('simulated Codex delete failure');
+        };
+
+        await assert.rejects(
+            host._clearProfileData(session),
+            /Could not delete 1 saved Codex thread/
+        );
+
+        assert.equal(session.threads.has(started.threadId), true);
+        assert.equal(host.threads.has(started.threadId), true);
+        assert.equal(host.persistedProfiles.has(ownerPublicKey), true);
+        assert.equal(host.authorizedProfiles.has(ownerPublicKey), true);
+        const saved = JSON.parse(await fs.readFile(
+            path.join(dataDir, '.addons', 'ai-dev', 'threads.json'),
+            'utf8'
+        ));
+        assert.deepEqual(saved.profiles[0].threads.map((thread) => thread.id), [
+            started.threadId
+        ]);
     } finally {
         await host.close();
         await fs.rm(dataDir, { recursive: true, force: true });

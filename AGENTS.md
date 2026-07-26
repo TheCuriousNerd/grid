@@ -11,12 +11,60 @@ newest majors, and 43 is the newest. It is also the last major that publishes
 Windows 32-bit binaries — Electron 44 removes `ia32`, so `build:win` must lose its
 32-bit target before that bump. Electron 43 requires macOS 12 or later.
 
-Two properties of the browser panel are empirical findings about Electron rather
-than documented contracts, and both must be re-measured on every Electron bump
-(they were re-verified on 43): the `webPreferences.partition` rewrite inside
-`will-attach-webview` binding a guest to the rewritten session, and Electron's
-own webview implementation calling `attachShadow` in the main world — which is
-the only reason `src/core/guestIsolation.js` exists.
+Several properties of the browser panel are empirical findings about Electron
+rather than documented contracts, and every one must be re-measured on each
+Electron bump (all were verified on 43):
+
+- The `webPreferences.partition` rewrite inside `will-attach-webview` binds a
+  guest to the rewritten session.
+- Electron's own webview implementation calls `attachShadow` in the main world —
+  the only reason `src/core/guestIsolation.js` exists.
+- A guest's HTML full screen promotes Electron's internal `<iframe>` into the
+  embedder document's top layer at the viewport box, and **nothing contains it**:
+  transform, will-change, `contain:layout`, `contain:layout paint`,
+  `contain:strict`, filter, perspective and backdrop-filter on an ancestor were
+  all measured escaping to the viewport, and author `!important` loses to the UA
+  rule. `document.exitFullscreen()` in the embedder also ends the guest's full
+  screen, so the embedder cannot opt out while the guest stays in. This is why
+  `electron/browser-fullscreen.js` answers the Fullscreen API inside the guest
+  instead, and why the panel — not Chromium — decides what full screen fills.
+- `Page.addScriptToEvaluateOnNewDocument` over a guest's own debugger reaches
+  every frame (top document, same-origin subframe and `about:blank` subframe all
+  ran it once), while `session.registerPreloadScript({type:'frame'})` reached
+  only the top document without `nodeIntegrationInSubFrames`. Video players live
+  in subframes, so that difference chooses the injection mechanism.
+  `webContents.debugger.attach()` also works while `--remote-debugging-port` is
+  in use.
+- Hiding a tab's host div with `display:none` keeps its guest alive with no
+  re-attach: the document keeps its identity, timers keep running and
+  requestAnimationFrame pauses. That is what makes a panel's background tabs
+  cheap and is why they are mounted guests rather than saved URLs. The same
+  property is why B hides a browser panel (`minimize`, which sets `hidden` on the
+  window element) instead of closing it — closing destroys the element, and a
+  guest belongs to its element.
+- User activation is PER FRAME, and a video player usually sits in a subframe. A
+  full screen that propagates up from the clicked frame therefore looks
+  gesture-less to the top frame, which is why the panel's watcher reports from
+  every frame rather than only the top one. Entering a real full screen also
+  CONSUMES the activation, so the native `<video controls>` path always arrives
+  with none left and Chromium's own grant stands in for it.
+- A window cannot be dragged from inside its own body once a guest is in it. A
+  press on an overlay of the panel's own IS delivered — the handler runs — and then
+  every move goes to the guest, so the window never follows: true for mouse and
+  pointer events, with and without `setPointerCapture`, and whether or not the
+  overlay overlaps the guest. What decides it is CLEARANCE from the guest: pressing
+  6px above its top edge loses the drag, 9px keeps it, and the window's own title
+  bar sits 16px clear. So a full-screen page is inset below the title bar rather
+  than covering it, and `beginWindowDrag` in WindowManager stays reachable only
+  from the header.
+- A guest cannot survive its element MOVING in the DOM, and the state-preserving
+  move does not help: re-measured on Chromium 150 with both `appendChild` and
+  `Element.prototype.moveBefore`, a fresh guest attached and the document was new
+  (identity changed, scroll lost) in both cases. So placing a panel in the world
+  or retracting it reloads the page — exactly one load per transition, measured —
+  and that is a limit rather than a bug to fix. Scroll position is reported from
+  the isolated world and restored after the reload, which is the part of "where I
+  was" that can be recovered.
 
 ## Sources of Truth
 
@@ -25,7 +73,9 @@ the only reason `src/core/guestIsolation.js` exists.
 - `docs/MODULE_SYSTEM.md` is the larger module specification and contains aspirational behavior as well as implemented behavior.
 - `docs/PERMISSIONS.md` and `docs/EXTENSION_API.md` now separate current runtime
   behavior from the larger historical design. Do not treat their planned
-  capability catalog or top-level `grid.*` facades as implemented APIs.
+  capability catalog or historical multi-backend `grid.*` facades as
+  implemented APIs. The current scoped `grid.storage` module-data namespace is
+  the documented exception.
 - Do not commit `grid_data/`; it contains per-install identities, spaces, permissions, and blobs.
 
 ## Commands
@@ -182,6 +232,9 @@ Supported lifecycle hooks are:
 - `onSpaceEnter(space)` / `onSpaceLeave(space)`
 
 The `grid` supplied to a module is scoped. `grid.modules.on()` registrations are owned by that module; `grid.hooks` is owner-scoped; `grid.moduleId` identifies the owner. `window.grid` remains the raw engine.
+`grid.storage` is a profile-local namespace owned by `grid.moduleId`; reload,
+disable, unload, uninstall, and reinstall preserve it until the user explicitly
+clears the module's related data.
 
 ### Hot-reload rules
 
@@ -198,6 +251,10 @@ Every new or changed module must survive its own reload and reloads of its depen
    component/behavior definitions, commands, keybindings, network listeners,
    window kinds, widget kinds, and Help pages already use this pattern.
 8. Never make an irreversible global patch. Store and restore the original value on unload.
+9. Put module-owned profile data in `grid.storage`, not an unscoped
+   `core.storage` key. Uninstall must not erase it. Modules with additional
+   server-side state declare `dataLifecycle: true` and implement
+   `onClearData(grid)` for the explicit Cyberdeck factory-reset path.
 
 The manager serializes lifecycle work at frame boundaries, rolls back failed reloads, validates manifest dependencies, and disables a module after five consecutive `onUpdate` failures. Lifecycle events include `module:loaded`, `module:before-unload`, `module:unloaded`, `module:reloaded`, `module:enabled`, `module:disabled`, `module:error`, and `modules:ready`.
 
@@ -292,6 +349,66 @@ Help tab history as an unavailable page until their module returns.
 ## Files, Media, Models, and PDF
 
 File entities synchronize metadata manifests; bytes are keyed by SHA-256, stored locally, transferred in chunks, verified, and re-seeded by downloaders. Never embed large file bytes in entity snapshots.
+
+Joining a space is expected to bring its content with it, and every downloader
+is also a seed. These rules hold together and should not be relaxed one at a
+time:
+
+- The default data policy auto-downloads remote files (`autoDownload: 'always'`),
+  bounded by `remoteCacheCapBytes` and `cleanupAfterDays`. Remote placeholders
+  stay visible either way; Cyberdeck → Data still offers Never/Small.
+- A download asks candidates in likelihood order — the recorded uploader, the
+  host of the space being visited, then peers `core.presence` reports as
+  colocated — capped at `MAX_PROVIDER_CANDIDATES`. One aggregate download opens
+  up to `MAX_ACTIVE_SWARM_PROVIDERS` authenticated provider sessions (and never
+  more sessions than chunks), assigns a different missing chunk to every ready
+  peer, and keeps only one chunk in flight per peer. A decline, timeout, or send
+  failure retires that session and reassigns its chunk without failing healthy
+  sessions. Every session writes through the aggregate's one durable partial
+  token, so pause/cancel/finalize still owns exactly one hash-level lifecycle.
+  Only peers with a **complete verified blob** seed today; uploading a partial
+  download would require independently verifiable piece hashes and a partial
+  read API. A provider the user has **blocked** ends the request outright: a
+  stand-in must never route around a block, so every in-flight check tests the
+  recorded uploader, the peer actually sending, and completed contributors
+  (`_transferIsBlocked`). Recheck it after each await that precedes publishing
+  bytes — the durable chunk write and the finalize step both have one.
+- An offline provider — or one that answers "try again shortly" — is parked in
+  `_providerWaits` and retried rather than failing permanently. Waits remember
+  the recorded uploader separately from the peers left to try, survive a
+  `core.files` reload, hold until the bytes actually arrive (a signed request
+  is not proof of delivery), and give up after `MAX_PROVIDER_WAIT_ATTEMPTS`
+  until a roster change makes them interesting again. The retry sweep starts no
+  more than `MAX_CONCURRENT_AUTO_DOWNLOADS` at a time and is re-driven whenever
+  a transfer ends: a provider serves only `MAX_ACTIVE_UPLOADS_PER_PEER` at
+  once, so a host reconnecting to a room full of parked downloads must drain
+  them, not stampede and collect "upload limit reached" for most of the room.
+  The auto-download drain and the parked-wait sweep share one
+  `_activeTransferCount()`, which scans `transfersByHash` rather than
+  `transfers`: a request reserves its hash as `starting` and only registers
+  after awaiting storage and admission, so two drains reading `transfers`
+  would each admit one more and overshoot the limit together. A `starting`
+  reservation is also what `destroy()` must retire and `onUnload` must carry —
+  `updateVisualState` writes into `entity.data`, which outlives the module, so
+  an abandoned reservation otherwise leaves a file showing progress forever.
+- On the provider side there are two ways to be allowed to serve a hash, and
+  both exclude `assetReference` manifests — component and module JSON is
+  collaborator editable, so those still need the manifest owner's signed,
+  space-bound capability:
+  - **Owner of the layer.** Any non-`assetReference` hash present in a personal
+    layer you own goes to a requester who passed `canUserVisitLayer`. They
+    already receive that layer's whole snapshot on entry, so this widens the
+    route, not the audience.
+  - **Re-seeding (`_mayReseedInSpace`).** A peer holding the bytes may serve
+    them when the requested binding is the space it is *currently* in, the
+    requester is colocated per `core.presence`
+    (`isColocated(key, { requireActivity: true })` — an unplaceable peer counts
+    as absent), and the hash is live content of that space. Deliberate
+    consequence: an owner can no longer withdraw bytes from a peer still in the
+    room, which is inherent to re-seeding.
+
+  Plaza content re-seeds under the same rule; forging a *manifest* to claim
+  ownership of someone's hash remains strictly owner-signed.
 
 `FileEntity` supports images, video, audio, documents, code/text, archives, and GLB/GLTF/OBJ/STL/PLY/FBX models. Model parsing is asynchronous, so keep the placeholder and failure fallback valid. Media elements are lazy, and spatial audio uses the listener exposed by `core.audio`.
 

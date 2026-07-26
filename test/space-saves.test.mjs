@@ -3130,6 +3130,37 @@ test('shared visual toggles travel with transform property patches', async () =>
     assert.equal(modelUpdates, 1);
 });
 
+test('clearing bob on a parented object leaves its rendered pose to the attachment', async () => {
+    const harness = createHarness();
+    // A parented object's authored position is meaningless on its own — the
+    // attachment chain supplies the rendered pose.
+    const child = makeEntity('bob-parented-child', 'core:cube', {
+        bob: true,
+        position: { x: 200, y: 200, z: 200 },
+        components: [{
+            id: 'attachment-bob-parented-child',
+            type: 'parent-attachment',
+            enabled: true,
+            properties: { parentObjectId: 'bob-parent', localX: 1 }
+        }]
+    });
+    child.mesh = { visible: true, position: { x: 4, y: 1, z: 0, copy(v) { Object.assign(this, v); } } };
+    harness.addEntity(child);
+
+    await harness.manager._applyDeltaLive({
+        action: 'move',
+        entityId: child.id,
+        properties: { bob: false }
+    }, PERSONAL_LAYER);
+
+    assert.equal(child.data.bob, false);
+    assert.deepEqual(
+        { x: child.mesh.position.x, y: child.mesh.position.y, z: child.mesh.position.z },
+        { x: 4, y: 1, z: 0 },
+        'the patch never teleports a parented mesh to its authored coordinates'
+    );
+});
+
 test('property overrides sync implicit defaults without changing local entity data', () => {
     const harness = createHarness();
     const cube = makeEntity('implicit-toggle-cube', 'core:cube');

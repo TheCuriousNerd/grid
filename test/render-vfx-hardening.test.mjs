@@ -336,6 +336,75 @@ test('authored VFX renderer modes create and update distinct bounded Three.js ou
     manager.destroy();
 });
 
+function vfxComponent(id, emitters, budgets = null) {
+    return {
+        id,
+        properties: {
+            asset: { emitters, ...(budgets ? { budgets } : {}) },
+            pointSize: 0.1,
+            collision: false
+        }
+    };
+}
+
+test('VFX reserves the particle capacity it allocates, not the authored ceiling', () => {
+    const manager = new RenderFeatureManager();
+    const camera = new THREE.PerspectiveCamera(60, 1, 0.1, 1000);
+    const emitters = [
+        { id: 'sprite', enabled: false, rate: 0, maxParticles: 64, renderer: { type: 'sprite' } },
+        { id: 'mesh', enabled: false, rate: 0, maxParticles: 32, renderer: { type: 'mesh' } }
+    ];
+
+    const allocated = new VFXGraphComponentRuntime(componentContext(
+        new THREE.Group(), manager, vfxComponent('vfx-allocated', emitters), camera));
+    allocated.start();
+    // The authored ceiling defaults to 4096; the outputs only hold 64 + 32.
+    assert.equal(allocated.feature.getStatus().cost.particles, 96);
+    assert.equal(allocated.feature.getStatus().active, true);
+
+    const capped = new VFXGraphComponentRuntime(componentContext(
+        new THREE.Group(), manager, vfxComponent('vfx-capped', emitters, { particles: 40 }), camera));
+    capped.start();
+    // A tighter authored budget still clamps: the runtime caps live particles
+    // across the whole effect, so the reservation cannot exceed it either.
+    assert.equal(capped.feature.getStatus().cost.particles, 40);
+
+    allocated.destroy();
+    capped.destroy();
+    manager.destroy();
+});
+
+test('budget-refused VFX effects resume once another effect releases capacity', () => {
+    const manager = new RenderFeatureManager({ limits: { particles: 512 } });
+    const camera = new THREE.PerspectiveCamera(60, 1, 0.1, 1000);
+    const emitters = [{
+        id: 'sprite', enabled: false, rate: 0, maxParticles: 256, renderer: { type: 'sprite' }
+    }];
+    const runtimes = ['vfx-a', 'vfx-b', 'vfx-c'].map((id) => {
+        const runtime = new VFXGraphComponentRuntime(componentContext(
+            new THREE.Group(), manager, vfxComponent(id, emitters), camera));
+        runtime.start();
+        return runtime;
+    });
+    const [first, , refused] = runtimes;
+
+    assert.deepEqual(runtimes.map((runtime) => runtime.feature.getStatus().reason),
+        ['active', 'active', 'budget']);
+    assert.equal(refused.rendererOutputs.get('sprite').root.visible, false);
+    assert.equal(refused.rendererOutputs.get('sprite').visibleByBudget, false);
+    assert.equal(manager.getDiagnostics().usage.particles, 512);
+
+    first.destroy();
+
+    assert.equal(refused.feature.getStatus().active, true);
+    assert.equal(refused.feature.getStatus().reason, 'active');
+    assert.equal(refused.rendererOutputs.get('sprite').root.visible, true);
+    assert.equal(refused.rendererOutputs.get('sprite').visibleByBudget, true);
+
+    for (const runtime of runtimes.slice(1)) runtime.destroy();
+    manager.destroy();
+});
+
 test('overlaid VFX stays live without emitting inactive-layer component messages', () => {
     const manager = new RenderFeatureManager();
     const camera = new THREE.PerspectiveCamera(60, 1, 0.1, 1000);

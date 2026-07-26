@@ -206,14 +206,18 @@ export class PresenceManager {
 
     // True when a remote user's reported activity places them in the same
     // space we are currently in (same plaza, or same owner+layer).
-    _isColocated(presence) {
+    //
+    // `requireActivity` drops the older-client benefit of the doubt. Avatar
+    // visibility prefers showing a peer it cannot place; a caller deciding
+    // whether to hand that peer bytes must not.
+    _isColocated(presence, { requireActivity = false } = {}) {
         const spaces = this.grid.modules.get('core.spaces');
         const local = spaces?.api?.getContext?.();
-        if (!local) return true;
+        if (!local) return !requireActivity;
 
         const activity = presence?.activity;
         // Peers that don't report where they are stay visible (older clients).
-        if (!activity?.context) return true;
+        if (!activity?.context) return !requireActivity;
 
         const remoteLayer = activity.layerId ?? 0;
 
@@ -239,7 +243,24 @@ export class PresenceManager {
                 && sameLayer;
         }
 
-        return true;
+        return !requireActivity;
+    }
+
+    // Public colocation surface. `core.files` uses it to decide which peers may
+    // be asked for a hash, and which requester may be handed one.
+    isColocated(publicKey, options = {}) {
+        if (typeof publicKey !== 'string' || !publicKey) return false;
+        const presence = this.remotePresences.get(publicKey);
+        if (!presence) return false;
+        return this._isColocated(presence, options);
+    }
+
+    getColocatedPublicKeys(options = {}) {
+        const keys = [];
+        for (const [publicKey, presence] of this.remotePresences) {
+            if (this._isColocated(presence, options)) keys.push(publicKey);
+        }
+        return keys;
     }
 
     _refreshAvatarVisibility() {
@@ -751,20 +772,18 @@ export class PresenceManager {
 
         if (!ui?.api?.showContextMenu || !network?.api?.buildPeerContextMenu) return;
 
-        const { publicKey, presence, entity, source } = hit;
+        const { publicKey, presence, entity } = hit;
         const name = presence?.name || 'Unknown User';
 
         // Use the centralized peer context menu builder (includes layer permissions)
         const peer = { publicKey, name };
         const result = network.api.buildPeerContextMenu(peer);
 
-        if (source === 'objects-menu') {
-            result.menuItems.splice(1, 0, {
-                label: 'Go To',
-                icon: '➜',
-                action: () => ui.api.goToEntity?.(entity.id)
-            });
-        }
+        result.menuItems.splice(2, 0, {
+            label: 'Go To',
+            icon: '➜',
+            action: () => this.grid.modules.get('core.ui')?.api?.goToEntity?.(entity.id)
+        });
 
         ui.api.showContextMenu(x, y, result.menuItems, { publicKey, presence });
     }

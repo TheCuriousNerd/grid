@@ -10,6 +10,7 @@ const TRANSFER_CHUNK_BYTES = 4 * 1024 * 1024;
 // silent peer to hold renderer/provider state forever.
 const TRANSFER_TIMEOUT_MS = 5 * 60 * 1000;
 const TRANSFER_PROGRESS_EVENT_MS = 100;
+const COMPETING_PARTIAL_POLL_MS = 250;
 // Match the provider's per-peer upload bound so a normal queue from one owner
 // does not turn the third item into a busy/rate-limit failure.
 const MAX_CONCURRENT_AUTO_DOWNLOADS = 2;
@@ -22,13 +23,33 @@ const MAX_ACTIVE_UPLOADS_PER_PEER = 2;
 const UPLOAD_REAUTHORIZE_MS = 5000;
 const FILE_FETCH_RATE_WINDOW_MS = 10000;
 const MAX_FILE_FETCH_REQUESTS_PER_WINDOW = 12;
+// A download whose provider is not connected is parked here instead of being a
+// dead end, and retried when that identity appears in the roster. Bounded so a
+// long session in a heavily populated space cannot grow it without limit.
+const MAX_PROVIDER_WAITS = 256;
+// Retries a parked download makes on its own before it waits for a roster
+// change instead. Stops a peer that always declines from becoming a loop.
+const MAX_PROVIDER_WAIT_ATTEMPTS = 4;
+// One missing file may be chased across this many peers before it is reported
+// unavailable, so a crowded space cannot turn a single download into a storm.
+const MAX_PROVIDER_CANDIDATES = 6;
+// One file may pull disjoint chunks from this many complete seeders at once.
+// Keep this below the candidate cap and small enough that a popular file does
+// not reserve every provider upload slot in the room.
+const MAX_ACTIVE_SWARM_PROVIDERS = 3;
 const FILE_DATA_POLICY_KEY = 'fileDataPolicy:v1';
 const FILE_TRANSFER_METRICS_KEY = 'fileTransferMetrics:v1';
 const MIB = 1024 * 1024;
 const GIB = 1024 * MIB;
 const MISSING_FILE_SEARCH_POLL_MS = 750;
 const MAX_CLEANUP_DAYS = 36500;
-const MAX_MODEL_PREVIEW_BYTES = 512 * MIB;
+// Preview byte ceilings are deliberately generous — the machine that has to
+// parse the file is the one choosing the number — while still bounding what a
+// restored or synced policy can ask this renderer to load.
+const MAX_PREVIEW_BYTES = 5 * GIB;
+const MAX_PREVIEW_VERTICES = 64_000_000;
+const MIN_PREVIEW_DIMENSION = 64;
+const MAX_PREVIEW_DIMENSION = 16384;
 const DIRECT_LOCAL_OPEN_URL_MIN_BYTES = 256 * MIB;
 const ASSET_REFERENCE_PRIVATE_KEYS = new Set([
     'blob', 'entry', 'file', 'controller', 'preparedStorage', 'spawnPromise',
@@ -54,14 +75,28 @@ export function isGridInternalDrag(event) {
 }
 
 export const DEFAULT_FILE_DATA_POLICY = Object.freeze({
-    autoDownload: 'never', // never | small | always
+    // Joining a space is expected to bring its content with it: a visitor who
+    // sees a room full of placeholders has no way to know anything is missing.
+    // 'always' is bounded by remoteCacheCapBytes and cleaned up by
+    // cleanupAfterDays, and remains switchable in Cyberdeck → Data.
+    autoDownload: 'always', // never | small | always
     autoDownloadMaxBytes: 25 * MIB,
     remoteCacheCapBytes: 5 * GIB,
     cleanupAfterDays: 30,
     // Source-byte ceiling for automatic in-world 3D model parsing. Model
     // parsers can expand files several-fold in renderer and GPU memory, so
-    // keep the default conservative while allowing a local user override.
-    modelPreviewMaxBytes: 16 * MIB,
+    // the default stays well under the 5 GiB a user may configure.
+    modelPreviewMaxBytes: 50 * MIB,
+    // Geometry budget for the same automatic previews. A small source file can
+    // still decompress into tens of millions of vertices, so bytes alone do
+    // not bound what a preview costs to draw.
+    modelPreviewMaxVertices: 2_000_000,
+    // Source-byte ceiling for in-world image/texture previews, plus the pixel
+    // ceilings the decoded image is resampled to before upload. Animated
+    // formats re-upload their texture every frame, so they get a lower one.
+    imagePreviewMaxBytes: 128 * MIB,
+    imagePreviewMaxDimension: 2048,
+    animatedImagePreviewMaxDimension: 1024,
     // Referencing avoids a second managed copy, but the original path must
     // remain readable and unchanged. Keep the durable-copy behavior as the
     // default. Folder imports cannot safely carry native path authority across
@@ -81,6 +116,12 @@ function safeNonNegativeInteger(value, fallback, max = Number.MAX_SAFE_INTEGER) 
     return Number.isFinite(number) && number >= 0
         ? Math.min(max, Math.floor(number))
         : fallback;
+}
+
+function boundedDimension(value, fallback) {
+    const number = Number(value);
+    if (!Number.isFinite(number) || number <= 0) return fallback;
+    return Math.min(MAX_PREVIEW_DIMENSION, Math.max(MIN_PREVIEW_DIMENSION, Math.floor(number)));
 }
 
 function optionalFileSize(value) {
@@ -117,7 +158,21 @@ export function normalizeFileDataPolicy(value = {}) {
         modelPreviewMaxBytes: safeNonNegativeInteger(
             value?.modelPreviewMaxBytes,
             DEFAULT_FILE_DATA_POLICY.modelPreviewMaxBytes,
-            MAX_MODEL_PREVIEW_BYTES),
+            MAX_PREVIEW_BYTES),
+        modelPreviewMaxVertices: safeNonNegativeInteger(
+            value?.modelPreviewMaxVertices,
+            DEFAULT_FILE_DATA_POLICY.modelPreviewMaxVertices,
+            MAX_PREVIEW_VERTICES),
+        imagePreviewMaxBytes: safeNonNegativeInteger(
+            value?.imagePreviewMaxBytes,
+            DEFAULT_FILE_DATA_POLICY.imagePreviewMaxBytes,
+            MAX_PREVIEW_BYTES),
+        imagePreviewMaxDimension: boundedDimension(
+            value?.imagePreviewMaxDimension,
+            DEFAULT_FILE_DATA_POLICY.imagePreviewMaxDimension),
+        animatedImagePreviewMaxDimension: boundedDimension(
+            value?.animatedImagePreviewMaxDimension,
+            DEFAULT_FILE_DATA_POLICY.animatedImagePreviewMaxDimension),
         referenceLargeLocalFiles: value?.referenceLargeLocalFiles === true,
         localReferenceThresholdBytes: safeNonNegativeInteger(
             value?.localReferenceThresholdBytes,
@@ -130,7 +185,8 @@ export class FileManager {
         this.files = new Map(); // fileId -> file metadata
         this.assetReferences = new Map(); // stable component referenceId -> serializable manifest
         this.blobsByHash = new Map(); // hash -> Blob (local provider store + download cache)
-        this.transfers = new Map(); // requestId -> transfer state
+        this.transfers = new Map(); // aggregate requestId -> transfer state
+        this.transferSessions = new Map(); // provider requestId -> provider session
         this.transfersByHash = new Map(); // hash -> current/recent transfer state
         this.persistedPartialsByHash = new Map(); // hash -> compact server status after restart/reload
         this.activeUploads = new Map(); // requestId -> provider-side cancellation state
@@ -140,6 +196,7 @@ export class FileManager {
         this._localIngestDraining = false;
         this.autoDownloadQueue = new Map(); // fileId -> compact queued transfer state
         this._autoDownloadDraining = false;
+        this._providerWaits = new Map(); // hash -> download parked until a provider connects
         this.eventListeners = new Map();
         this.policy = { ...DEFAULT_FILE_DATA_POLICY };
         this.metrics = {
@@ -444,6 +501,7 @@ export class FileManager {
             this._disposePendingDirectorySpawns();
         }
         this.autoDownloadQueue.clear();
+        this._providerWaits.clear();
         if (this._dropHandlers) {
             for (const [event, handler] of Object.entries(this._dropHandlers)) {
                 document.removeEventListener(event, handler);
@@ -457,13 +515,34 @@ export class FileManager {
                 network.api.off(event, handler);
             }
         }
+        if (network?.api?.off && this._rosterHandlers) {
+            for (const [event, handler] of Object.entries(this._rosterHandlers)) {
+                network.api.off(event, handler);
+            }
+        }
         this._transferHandlers = null;
+        this._rosterHandlers = null;
 
         clearTimeout(this.gcTimer);
         // Fail in-flight downloads properly so their file entities don't
         // stay stuck showing transfer progress.
         for (const requestId of [...this.transfers.keys()]) {
             this._failTransfer(requestId, 'files module unloaded', null, { quiet: true });
+        }
+        this.transferSessions.clear();
+        // A request that is still awaiting storage or admission exists only as
+        // a `starting` reservation, so the loop above cannot see it — but its
+        // entities are already showing progress, and updateVisualState writes
+        // that into entity.data, which survives this module. Put them back.
+        for (const [hash, starting] of this.transfersByHash) {
+            if (starting?.state !== 'starting') continue;
+            starting.state = 'cancelled';
+            starting.updatedAt = Date.now();
+            this.transfersByHash.delete(hash);
+            for (const id of starting.fileIds || [starting.fileId]) {
+                this.grid.modules.get('core.entities')?.api?.get?.(id)
+                    ?.updateVisualState?.('remote');
+            }
         }
         for (const upload of this.activeUploads.values()) {
             upload.cancelled = true;
@@ -2000,7 +2079,6 @@ export class FileManager {
                 chunkSize: TRANSFER_CHUNK_BYTES,
                 haveRanges,
                 servedSet: new Set(),
-                nextSeq: this._findNextMissingUploadSeq(haveRanges, new Set(), 0, total),
                 remainingByteBudget: Math.max(
                     0,
                     size - this._byteCountForChunkRanges(
@@ -2030,7 +2108,8 @@ export class FileManager {
             if (!upload || upload.cancelled || upload.inFlight ||
                 fromPeerId !== upload.fromPeerId ||
                 !Number.isSafeInteger(seq) || seq < 0 || seq >= upload.total ||
-                seq !== upload.nextSeq || upload.servedSet.has(seq)) return;
+                this._rangeContains(upload.haveRanges, seq) ||
+                upload.servedSet.has(seq)) return;
 
             // Blocking is immediate. Space/manifest authorization is refreshed
             // frequently during long transfers so a revoked visit or removed
@@ -2079,11 +2158,6 @@ export class FileManager {
                 upload.servedSet.add(seq);
                 upload.remainingByteBudget = Math.max(
                     0, upload.remainingByteBudget - bytes.byteLength);
-                upload.nextSeq = this._findNextMissingUploadSeq(
-                    upload.haveRanges,
-                    upload.servedSet,
-                    seq + 1,
-                    upload.total);
                 this._recordTransferBytes('upload', bytes.byteLength, encoded.length);
             } catch (error) {
                 if (!upload.cancelled) {
@@ -2113,106 +2187,52 @@ export class FileManager {
         this._transferHandlers['file-fetch-response'] = async (data) => {
             const message = this._unwrapSignedTransferMessage(data);
             const payload = message.payload;
-            const transfer = this.transfers.get(payload.requestId);
-            if (!transfer) return;
+            const session = this._providerSessionForRequest(payload.requestId);
+            const transfer = session?.transfer;
+            if (!transfer || !session) return;
             if (!this._isAuthenticatedTransferPeer(
-                message, transfer.provider, transfer.providerPeerId)) return;
+                message, session.provider, session.providerPeerId)) return;
+            if (this._recordedProviderIsBlocked(transfer)) {
+                this._failTransfer(transfer.requestId, 'provider is blocked');
+                return;
+            }
+            if (this._isBlockedTransferPeer(message.fromPeerId, message.signer)) {
+                await this._retireProviderSession(
+                    transfer, session, 'provider is blocked', { replenish: true });
+                return;
+            }
             if (!payload.ok) {
-                this._failTransfer(payload.requestId, payload.reason || 'provider declined', null, {
-                    quiet: transfer.automatic
-                });
+                const reason = payload.reason || 'provider declined';
+                await this._retireProviderSession(
+                    transfer, session, reason, { replenish: true });
                 return;
             }
-            // A signed response can be replayed by the transport. Only the
-            // first successful manifest may enter the async admission path.
-            if (transfer.state !== 'queued' || transfer.responsePending) return;
-            transfer.responsePending = true;
-
-            const size = Number(payload.size);
-            const total = Number(payload.total);
-            const chunkSize = Number(payload.chunkSize) || TRANSFER_CHUNK_BYTES;
-            const expectedTotal = Math.max(1, Math.ceil(size / chunkSize));
-            if (!Number.isSafeInteger(total) || total !== expectedTotal ||
-                chunkSize !== TRANSFER_CHUNK_BYTES ||
-                !Number.isFinite(size) || size < 0) {
-                this._failTransfer(payload.requestId, 'invalid transfer manifest');
-                return;
-            }
-
-            if (transfer.hadPartial && (
-                transfer.total !== total ||
-                transfer.size !== size ||
-                transfer.chunkSize !== chunkSize
-            )) {
-                const deletePartial = this.grid.modules.get('core.storage')?.api?.deletePartial;
-                if (deletePartial) {
-                    const deleted = await deletePartial(transfer.hash, transfer.partialSession);
-                    if (!deleted) {
-                        this._failTransfer(payload.requestId, 'failed to discard incompatible partial file');
-                        return;
-                    }
-                }
-                if (this.transfers.get(payload.requestId) !== transfer ||
-                    transfer.state !== 'queued') return;
-                transfer.receivedSet.clear();
-                transfer.completedRanges = [];
-                transfer.receivedBytes = 0;
-                transfer.hadPartial = false;
-                transfer.partialSession = crypto.randomUUID();
-            }
-
-            const policyResult = await this._allowRemoteDownload(
-                Math.max(0, size - transfer.receivedBytes),
-                { automatic: transfer.automatic, fileSize: size, keepHash: transfer.hash });
-            if (this.transfers.get(payload.requestId) !== transfer ||
-                transfer.state !== 'queued') {
-                if (policyResult.ok) await this._releaseDownloadReservation(transfer.hash);
-                return;
-            }
-            if (!policyResult.ok) {
-                void this._sendSignedTransferMessage(transfer, {
-                    type: 'file-fetch-cancel', requestId: transfer.requestId
-                });
-                this._failTransfer(payload.requestId, policyResult.message, transfer, {
-                    quiet: transfer.automatic
-                });
-                return;
-            }
-
-            transfer.total = total;
-            transfer.size = size;
-            transfer.chunkSize = chunkSize;
-            transfer.availableChunks = total;
-            transfer.availableRanges = total > 0 ? [[0, total - 1]] : [];
-            transfer.providerPeerId = message.fromPeerId;
-            transfer.responsePending = false;
-            transfer.state = 'downloading';
-            this._applyAuthoritativeSize(transfer.hash, size, transfer.fileIds);
-            this._emitTransferProgress(transfer, true);
-            if (transfer.receivedSet.size >= total) {
-                this._completeTransfer(payload.requestId).catch((error) =>
-                    this._failTransfer(payload.requestId, error?.message || 'failed to finalize file'));
-            } else {
-                this._requestNextChunk(transfer);
-            }
+            await this._queueProviderManifest(transfer, session, payload);
         };
 
         this._transferHandlers['file-fetch-chunk'] = async (data) => {
             const message = this._unwrapSignedTransferMessage(data);
             const payload = message.payload;
-            const transfer = this.transfers.get(payload?.requestId);
-            if (!transfer || transfer.state !== 'downloading') return;
+            const session = this._providerSessionForRequest(payload?.requestId);
+            const transfer = session?.transfer;
+            if (!transfer || !session || transfer.state !== 'downloading') return;
             if (!this._isAuthenticatedTransferPeer(
-                message, transfer.provider, transfer.providerPeerId)) return;
-            if (this._isBlockedTransferPeer(message.fromPeerId, message.signer)) {
+                message, session.provider, session.providerPeerId)) return;
+            if (this._recordedProviderIsBlocked(transfer)) {
                 this._failTransfer(transfer.requestId, 'provider is blocked');
                 return;
             }
+            if (this._isBlockedTransferPeer(message.fromPeerId, message.signer)) {
+                await this._retireProviderSession(
+                    transfer, session, 'provider is blocked', { replenish: true });
+                return;
+            }
             const seq = Number(payload.seq);
+            const requestedSeq = session.legacy ? transfer.requestedSeq : session.requestedSeq;
             if (!Number.isSafeInteger(seq) || seq < 0 ||
                 (transfer.total && seq >= transfer.total) || transfer.receivedSet.has(seq) ||
-                (transfer.requestedSeq !== null && seq !== transfer.requestedSeq)) return;
-            transfer.requestedSeq = null;
+                requestedSeq === null || seq !== requestedSeq ||
+                (!session.legacy && transfer.inFlightSeqs?.get(seq) !== session.requestId)) return;
 
             const total = transfer.total || Number(payload.total);
             const chunkSize = transfer.chunkSize || Number(payload.chunkSize) || TRANSFER_CHUNK_BYTES;
@@ -2220,38 +2240,103 @@ export class FileManager {
                 ? 0
                 : Math.min(chunkSize, Math.max(0, transfer.size - seq * chunkSize));
             if (!this._isExpectedBase64Chunk(payload.data, expected)) {
-                this._failTransfer(payload.requestId, `invalid chunk ${seq}`);
+                await this._retireProviderSession(
+                    transfer, session, `invalid chunk ${seq}`, { replenish: true });
                 return;
             }
             let bytes;
             try {
                 bytes = this._base64ToBytes(payload.data);
             } catch {
-                this._failTransfer(payload.requestId, `invalid chunk ${seq}`);
+                await this._retireProviderSession(
+                    transfer, session, `invalid chunk ${seq}`, { replenish: true });
                 return;
             }
             if (bytes.byteLength !== expected) {
-                this._failTransfer(payload.requestId, `invalid chunk ${seq}`);
+                await this._retireProviderSession(
+                    transfer, session, `invalid chunk ${seq}`, { replenish: true });
                 return;
             }
-
             const storage = this.grid.modules.get('core.storage');
             if (storage?.api?.savePartialChunk) {
-                const saved = await storage.api.savePartialChunk(transfer.hash, seq, bytes, {
-                    total,
-                    size: transfer.size,
-                    chunkSize,
-                    session: transfer.partialSession,
-                    origin: 'remote',
-                    spaceKey: transfer.spaceKey
-                }, null, transfer.controller?.signal);
+                const save = () => storage.api.savePartialChunk(
+                    transfer.hash,
+                    seq,
+                    bytes,
+                    {
+                        total,
+                        size: transfer.size,
+                        chunkSize,
+                        session: transfer.partialSession,
+                        origin: 'remote',
+                        spaceKey: transfer.spaceKey
+                    },
+                    null,
+                    transfer.controller?.signal
+                );
+                let saved = await save();
+                if (saved?.status === 409 &&
+                    this._providerSessionIsActive(transfer, session) &&
+                    transfer.state === 'downloading') {
+                    // Two renderers sharing one local backend can both observe
+                    // "no partial" before either writes chunk zero. The first
+                    // write establishes the durable session. The loser must not
+                    // adopt that cancellable token: it observes the winner until
+                    // the blob is published or the partial is released.
+                    const partial = await storage.api.getPartial?.(transfer.hash);
+                    const compatible = partial &&
+                        partial.total === total &&
+                        partial.size === transfer.size &&
+                        partial.chunkSize === chunkSize &&
+                        typeof partial.session === 'string' &&
+                        partial.session !== transfer.partialSession;
+                    if (compatible &&
+                        this._providerSessionIsActive(transfer, session) &&
+                        transfer.state === 'downloading') {
+                        // A different renderer owns the durable partial. Stop
+                        // every seeder before observing it so this aggregate
+                        // cannot keep producing losing writes in parallel.
+                        void this._cancelAllProviderSessions(transfer);
+                        const outcome = await this._observeCompetingPartial(
+                            transfer,
+                            { total, size: transfer.size, chunkSize },
+                            partial
+                        );
+                        if (outcome === 'available') {
+                            try {
+                                await this._completeTransfer(transfer.requestId, {
+                                    alreadyStored: true
+                                });
+                            } catch (error) {
+                                this._failTransfer(
+                                    transfer.requestId,
+                                    error?.message || 'failed to use completed local file'
+                                );
+                            }
+                            return;
+                        }
+                        if (outcome === 'released') {
+                            await this._restartTransferAfterCompetingPartial(transfer);
+                            return;
+                        }
+                        if (outcome === 'conflict') {
+                            this._failTransfer(
+                                transfer.requestId,
+                                'local partial metadata changed during download');
+                            return;
+                        }
+                        if (outcome === 'retired') return;
+                    }
+                }
                 if (!saved || saved.error) {
                     // A pause/cancel/failure may have replaced this transfer
                     // while the durable write was pending. Do not mutate the
                     // retired object or fail a newer transfer for the hash.
-                    if (this.transfers.get(payload.requestId) === transfer &&
+                    if (this._providerSessionIsActive(transfer, session) &&
                         transfer.state === 'downloading') {
-                        this._failTransfer(payload.requestId, saved?.error || `failed to store chunk ${seq}`);
+                        this._failTransfer(
+                            transfer.requestId,
+                            saved?.error || `failed to store chunk ${seq}`);
                     }
                     return;
                 }
@@ -2259,41 +2344,100 @@ export class FileManager {
                 transfer.chunks[seq] = bytes;
             }
 
-            if (this.transfers.get(payload.requestId) !== transfer ||
+            if (!this._providerSessionIsActive(transfer, session) ||
                 transfer.state !== 'downloading') return;
+            // The durable write is the one long await in this path, and on the
+            // final chunk the next step publishes the file. A block applied
+            // during that gap has to land before the bytes become readable.
+            if (this._transferIsBlocked(transfer, message)) {
+                this._failTransfer(transfer.requestId, 'provider is blocked');
+                return;
+            }
 
+            clearTimeout(session.timer);
+            session.timer = null;
+            transfer.inFlightSeqs?.delete(seq);
+            session.requestedSeq = null;
+            session.state = 'ready';
+            if (session.requestId === transfer.requestId || session.legacy) {
+                transfer.requestedSeq = null;
+            }
             transfer.receivedSet.add(seq);
             transfer.completedRanges = this._addSeqToRanges(transfer.completedRanges, seq);
             transfer.receivedBytes += bytes.byteLength;
+            session.contributedBytes = (session.contributedBytes || 0) + bytes.byteLength;
+            transfer.contributorProviders?.add(session.provider);
+            transfer.provider = session.provider;
+            transfer.providerPeerId = session.providerPeerId;
             await this._setDownloadReservation(
                 transfer.hash,
                 Math.max(0, transfer.size - transfer.receivedBytes));
-            if (this.transfers.get(payload.requestId) !== transfer ||
+            if (this.transfers.get(transfer.requestId) !== transfer ||
                 transfer.state !== 'downloading') return;
             transfer.updatedAt = Date.now();
             this._recordTransferBytes('download', bytes.byteLength, String(payload.data || '').length);
-            this._armTransferTimeout(transfer);
 
             const entity = this.grid.modules.get('core.entities')?.api?.get?.(transfer.fileId);
             entity?.setTransferProgress?.(transfer.receivedSet.size / (transfer.total || total || 1));
             this._emitTransferProgress(transfer);
 
             if (transfer.total && transfer.receivedSet.size >= transfer.total) {
-                this._completeTransfer(payload.requestId).catch((error) => {
+                this._completeTransfer(transfer.requestId).catch((error) => {
                     console.error('[Files] Failed to finalize transfer:', error);
-                    this._failTransfer(payload.requestId, error?.message || 'failed to finalize file');
+                    this._failTransfer(
+                        transfer.requestId,
+                        error?.message || 'failed to finalize file');
                 });
             } else {
-                this._requestNextChunk(transfer);
+                this._scheduleTransferChunks(transfer);
+                void this._fillProviderSlots(transfer);
+            }
+        };
+
+        // A download parked on an offline provider resumes by itself as soon as
+        // that identity joins the roster, so entering a room before the host's
+        // client is visible is a delay rather than a permanent failure. These
+        // are foreign-emitter registrations and are removed explicitly in
+        // destroy(); the module context does not track them.
+        this._rosterHandlers = {
+            'peer-joined': (peer) => {
+                for (const transfer of this.transfers.values()) {
+                    if (!['queued', 'downloading'].includes(transfer.state)) continue;
+                    const candidates = this._transferProviderCandidates(
+                        transfer.recordedProvider);
+                    if (peer?.publicKey && candidates.includes(peer.publicKey)) {
+                        if (!transfer.remainingProviders?.includes(peer.publicKey) &&
+                            !transfer.failedProviders?.has(peer.publicKey)) {
+                            transfer.remainingProviders?.push(peer.publicKey);
+                        }
+                        void this._fillProviderSlots(transfer);
+                    }
+                }
+                void this._retryProviderWaits(peer?.publicKey || null);
+            },
+            connected: () => {
+                for (const transfer of this.transfers.values()) {
+                    if (['queued', 'downloading'].includes(transfer.state)) {
+                        void this._fillProviderSlots(transfer);
+                    }
+                }
+                void this._retryProviderWaits(null);
             }
         };
 
         for (const [event, handler] of Object.entries(this._transferHandlers)) {
             network.api.on(event, handler);
         }
+        for (const [event, handler] of Object.entries(this._rosterHandlers)) {
+            network.api.on(event, handler);
+        }
     }
 
     async requestTransfer(fileId, providerPublicKey = null, options = {}) {
+        // A retry sweep or auto-download drain can still be mid-await when the
+        // module unloads. Starting a transfer here would arm timers and network
+        // handlers on a manager that is already gone.
+        if (this._destroyed) return { ok: false, reason: 'unloaded' };
         const ui = this.grid.modules.get('core.ui');
         const network = this.grid.modules.get('core.network');
         const entity = this.grid.modules.get('core.entities')?.api?.get?.(fileId);
@@ -2343,7 +2487,10 @@ export class FileManager {
         };
         this.transfersByHash.set(hash, starting);
         entity?.updateVisualState?.('transferring');
-        const startIsActive = () => this.transfersByHash.get(hash) === starting &&
+        // An unload during any of the awaits below retires this start: the
+        // manager is gone, so nothing may register handlers or arm timers on it.
+        const startIsActive = () => !this._destroyed &&
+            this.transfersByHash.get(hash) === starting &&
             starting.state === 'starting';
         const updateStartingVisualState = (state) => {
             for (const id of starting.fileIds) {
@@ -2365,6 +2512,7 @@ export class FileManager {
             starting.state = 'available';
             starting.receivedBytes = starting.size;
             starting.updatedAt = Date.now();
+            this._providerWaits.delete(hash);
             updateStartingVisualState('local');
             this._emit('transfer-complete', this._snapshotTransfer(starting));
             return { ok: true, requestId: starting.requestId, cached: true };
@@ -2432,31 +2580,65 @@ export class FileManager {
             return { ok: false, reason: policyResult.reason };
         }
 
-        const providerPeer = provider
-            ? network?.api?.getPeerByPublicKey?.(provider)
-            : null;
+        // The recorded uploader is the preferred source, but it is only one of
+        // the peers holding this content: a file placed by a visitor who has
+        // since left, or a space restored from a save another identity authored,
+        // still lives in the host's layer. Walk the candidates in preference
+        // order rather than dead-ending on the first one that is offline.
+        // Blocking that uploader still blocks the file — a stand-in must never
+        // become a way around the block.
+        const isBlocked = (key) => this._isBlockedTransferPeer(
+            network?.api?.getPeerByPublicKey?.(key)?.id || null, key);
+        const blocked = !!provider && isBlocked(provider);
+        // `options.providers` carries the peers a previous attempt has not tried
+        // yet, so walking the list never restarts from a peer that just declined.
+        const candidates = blocked
+            ? []
+            : (Array.isArray(options?.providers)
+                ? options.providers
+                : this._transferProviderCandidates(provider)
+            ).filter((key) => typeof key === 'string' && key && !isBlocked(key));
+        const reachable = candidates
+            .map((key) => ({ key, peer: network?.api?.getPeerByPublicKey?.(key) }))
+            .filter(({ key, peer }) => !!peer?.id && peer.publicKey === key);
+        const swarmWidth = this._swarmWidthForSize(
+            finiteNonNegative(partial?.size, size),
+            Number.isSafeInteger(partial?.total) ? partial.total : null);
+        const selected = reachable.slice(0, swarmWidth);
+        const selectedKeys = new Set(selected.map(({ key }) => key));
+        const lastSelectedIndex = selected.reduce(
+            (last, { key }) => Math.max(last, candidates.indexOf(key)),
+            -1);
+        const providerPeer = selected[0]?.peer || null;
+        const sourceProvider = selected[0]?.key || provider;
         const sourceSpace = this._getTransferSpaceBinding();
-        if (!sourceSpace || !network?.api?.sendSignedToPeer || !providerPeer?.id ||
-            providerPeer.publicKey !== provider ||
-            this._isBlockedTransferPeer(providerPeer.id, provider)) {
+        if (!sourceSpace || !network?.api?.sendSignedToPeer || !providerPeer) {
             await this._releaseDownloadReservation(hash);
             if (!startIsActive()) return { ok: false, reason: 'cancelled' };
             starting.state = 'unavailable';
-            starting.error = this._isBlockedTransferPeer(providerPeer?.id, provider)
-                ? 'provider-blocked'
-                : 'provider-unreachable';
+            starting.error = blocked ? 'provider-blocked' : 'provider-unreachable';
             starting.updatedAt = Date.now();
             updateStartingVisualState('unavailable');
+            // A provider that is merely offline is a wait, not a failure: park
+            // the request so it resumes by itself once that identity connects.
+            if (!blocked && sourceSpace) {
+                this._recordProviderWait(
+                    hash, starting.fileIds, provider, candidates, automatic);
+            }
             if (!automatic) ui?.api?.showNotification?.(
-                starting.error === 'provider-blocked'
+                blocked
                     ? 'File provider is blocked'
-                    : 'File provider is not reachable', 3000);
+                    : 'File provider is offline — Grid will retry when they reconnect', 3000);
             this._emit('transfer-unavailable', {
                 ...this._snapshotTransfer(starting),
                 reason: starting.error
             });
             return { ok: false, reason: starting.error };
         }
+        // The wait deliberately stays until the bytes actually arrive.
+        // `sendSignedToPeer` resolves as soon as the payload is signed, even
+        // when the socket underneath has already closed, so clearing it here
+        // would strand a download whose request was never delivered.
 
         const completedRanges = this._normalizeRanges(
             partial?.completedRanges,
@@ -2468,12 +2650,23 @@ export class FileManager {
             fileId,
             fileIds: [...starting.fileIds],
             hash,
-            provider,
+            provider: sourceProvider,
+            // Every later retry starts from the manifest owner again, so a peer
+            // that only stood in for an offline uploader is never remembered as
+            // this file's owner.
+            recordedProvider: provider,
+            candidateProviders: [...candidates],
+            remainingProviders: candidates
+                .slice(lastSelectedIndex + 1)
+                .filter((key) => !selectedKeys.has(key)),
             providerPeerId: providerPeer.id,
             sourceSpace,
             automatic,
             state: 'queued',
             error: null,
+            lastProviderError: null,
+            retryableProviderError: null,
+            hasUnreachableProviders: false,
             receivedSet,
             completedRanges,
             receivedBytes: finiteNonNegative(partial?.receivedBytes, 0),
@@ -2486,6 +2679,15 @@ export class FileManager {
             hadPartial: receivedSet.size > 0,
             requestedSeq: null,
             nextSeqHint: 0,
+            inFlightSeqs: new Map(),
+            providerSessions: new Map(),
+            contributorProviders: new Set(),
+            // Candidates skipped before the last selected reachable peer were
+            // already known offline for this attempt. Do not loop back to them
+            // after a later peer gives an authoritative decline.
+            failedProviders: new Set(
+                candidates.slice(0, lastSelectedIndex)
+                    .filter((key) => !selectedKeys.has(key))),
             spaceKey: this._getCurrentSpaceKey(),
             startedAt: starting.startedAt,
             updatedAt: Date.now(),
@@ -2498,33 +2700,32 @@ export class FileManager {
         // Register before sending: same-process providers can respond quickly.
         this.transfers.set(requestId, transfer);
         this.transfersByHash.set(hash, transfer);
-        let sent = false;
-        try {
-            sent = await network.api.sendSignedToPeer(providerPeer.id, 'file-fetch-request', {
-                requestId,
-                hash,
-                haveRanges: completedRanges,
-                space: sourceSpace
-            });
-        } catch (error) {
-            console.warn('[Files] Failed to sign file request:', error);
-        }
-        const requestIsActive = this.transfers.get(requestId) === transfer &&
+        const started = await Promise.all(selected.map(({ key, peer }, index) =>
+            this._startProviderSession(transfer, key, peer, {
+                requestId: index === 0 ? requestId : crypto.randomUUID(),
+                deferTerminal: true
+            })));
+        const requestIsActive = !this._destroyed &&
+            this.transfers.get(requestId) === transfer &&
             this.transfersByHash.get(hash) === transfer &&
             transfer.recoveredByLocalSearch !== true;
         if (!requestIsActive) {
+            // A same-process provider can decline or even finish a tiny file
+            // before the signed send Promise resumes here. The request still
+            // started successfully; its terminal event carries the outcome.
+            if (started.some(Boolean) && !this._destroyed &&
+                transfer.recoveredByLocalSearch !== true &&
+                ['failed', 'available'].includes(transfer.state)) {
+                return { ok: true, requestId };
+            }
             // Recovery or cancellation can retire this transfer while the
             // signed handshake is awaiting the network module. If the request
             // did reach the provider, cancel it again now that ordering is
             // known; never re-arm a retired transfer or its unavailable state.
-            if (sent) {
-                void this._sendSignedTransferMessage(transfer, {
-                    type: 'file-fetch-cancel', requestId: transfer.requestId
-                });
-            }
+            if (started.some(Boolean)) void this._cancelAllProviderSessions(transfer);
             return { ok: false, reason: 'cancelled' };
         }
-        if (!sent) {
+        if (!started.some(Boolean)) {
             this._failTransfer(requestId, 'provider is offline', transfer, { quiet: automatic });
             this._emit('transfer-unavailable', {
                 ...this._snapshotTransfer(transfer),
@@ -2532,8 +2733,13 @@ export class FileManager {
             });
             return { ok: false, reason: 'provider-offline' };
         }
+        if (transfer.providerSessions.size === 0) {
+            // A signed request was delivered and its response is already
+            // retiring the session. Let that response publish the terminal
+            // event instead of rewriting it as a local send failure.
+            return { ok: true, requestId };
+        }
 
-        this._armTransferTimeout(transfer);
         entity?.updateVisualState?.('transferring');
         this._emit('transfer-started', this._snapshotTransfer(transfer));
         return { ok: true, requestId };
@@ -2603,9 +2809,7 @@ export class FileManager {
         transfer.state = 'paused';
         transfer.updatedAt = Date.now();
         this.transfers.delete(transfer.requestId);
-        await this._sendSignedTransferMessage(transfer, {
-            type: 'file-fetch-cancel', requestId: transfer.requestId
-        });
+        await this._cancelAllProviderSessions(transfer);
         await this._releaseDownloadReservation(transfer.hash);
         this._compactTransferState(transfer);
         for (const id of transfer.fileIds || [fileId]) {
@@ -2624,10 +2828,16 @@ export class FileManager {
             return await this.requestTransfer(fileId);
         }
         if (!['paused', 'failed', 'blocked'].includes(transfer.state)) return false;
-        return await this.requestTransfer(fileId, transfer.provider, { userInitiated: true });
+        return await this.requestTransfer(
+            fileId,
+            transfer.recordedProvider || transfer.provider,
+            { userInitiated: true });
     }
 
     async cancelTransfer(fileId) {
+        const cancelledHash = this.grid.modules.get('core.entities')?.api?.get?.(fileId)?.data?.hash
+            || this.files.get(fileId)?.hash;
+        if (cancelledHash) this._providerWaits.delete(cancelledHash);
         const ingest = this.localIngests.get(fileId);
         if (ingest) {
             const fileData = this.files.get(fileId);
@@ -2689,9 +2899,7 @@ export class FileManager {
         transfer.updatedAt = Date.now();
         this.transfers.delete(transfer.requestId);
         this.transfersByHash.delete(transfer.hash);
-        await this._sendSignedTransferMessage(transfer, {
-            type: 'file-fetch-cancel', requestId: transfer.requestId
-        });
+        await this._cancelAllProviderSessions(transfer);
         const storage = this.grid.modules.get('core.storage');
         let partialSession = transfer.partialSession;
         if (!partialSession) {
@@ -2767,9 +2975,10 @@ export class FileManager {
         this._autoDownloadDraining = true;
         try {
             while (!this._destroyed && this.autoDownloadQueue.size > 0) {
-                const active = [...this.transfers.values()].filter((transfer) =>
-                    transfer.automatic && ['queued', 'downloading', 'verifying'].includes(transfer.state)).length;
-                if (active >= MAX_CONCURRENT_AUTO_DOWNLOADS) break;
+                // Shared with the parked-wait sweep. The provider's per-peer
+                // upload limit does not care which queue a download came from,
+                // so both must read one count or they overshoot it together.
+                if (this._activeTransferCount() >= MAX_CONCURRENT_AUTO_DOWNLOADS) break;
                 const [fileId, queued] = this.autoDownloadQueue.entries().next().value;
                 this.autoDownloadQueue.delete(fileId);
                 await this.requestTransfer(fileId, queued.provider, { automatic: true });
@@ -2779,29 +2988,124 @@ export class FileManager {
         }
     }
 
-    async _completeTransfer(requestId) {
+    async _observeCompetingPartial(transfer, expected, initialPartial) {
+        const storage = this.grid.modules.get('core.storage');
+        let partial = initialPartial;
+        let progressMarker = null;
+        const active = () => !this._destroyed &&
+            this.transfers.get(transfer.requestId) === transfer &&
+            transfer.state === 'downloading' &&
+            !transfer.controller?.signal?.aborted;
+        const compatible = (candidate) => candidate &&
+            candidate.total === expected.total &&
+            candidate.size === expected.size &&
+            candidate.chunkSize === expected.chunkSize &&
+            typeof candidate.session === 'string';
+
+        while (active()) {
+            if (await this.hasBlobFor(transfer.hash)) {
+                return active() ? 'available' : 'retired';
+            }
+            if (!active()) return 'retired';
+
+            partial = await storage?.api?.getPartial?.(transfer.hash);
+            if (!active()) return 'retired';
+            if (!partial) {
+                // Finalize renames the partial before the blob probe can observe
+                // it. Close that narrow gap before deciding the owner cancelled.
+                if (await this.hasBlobFor(transfer.hash)) {
+                    return active() ? 'available' : 'retired';
+                }
+                return active() ? 'released' : 'retired';
+            }
+            if (!compatible(partial)) return 'conflict';
+            if (partial.session === transfer.partialSession) return 'released';
+
+            const nextMarker = `${partial.session}:${partial.updatedAt || 0}:` +
+                `${partial.receivedBytes || 0}`;
+            if (nextMarker !== progressMarker) {
+                progressMarker = nextMarker;
+                transfer.updatedAt = Date.now();
+                this._armTransferTimeout(transfer);
+            }
+
+            await new Promise((resolve) => {
+                const signal = transfer.controller?.signal;
+                let timer = null;
+                const finish = () => {
+                    clearTimeout(timer);
+                    signal?.removeEventListener?.('abort', finish);
+                    resolve();
+                };
+                timer = setTimeout(finish, COMPETING_PARTIAL_POLL_MS);
+                signal?.addEventListener?.('abort', finish, { once: true });
+            });
+        }
+        return 'retired';
+    }
+
+    async _restartTransferAfterCompetingPartial(transfer) {
+        if (this.transfers.get(transfer.requestId) !== transfer ||
+            transfer.state !== 'downloading') return false;
+
+        clearTimeout(transfer.timer);
+        transfer.timer = null;
+        await this._cancelAllProviderSessions(transfer);
+        if (this.transfers.get(transfer.requestId) !== transfer ||
+            transfer.state !== 'downloading') return false;
+
+        transfer.controller?.abort?.();
+        transfer.state = 'superseded';
+        transfer.updatedAt = Date.now();
+        this.transfers.delete(transfer.requestId);
+        if (this.transfersByHash.get(transfer.hash) === transfer) {
+            this.transfersByHash.delete(transfer.hash);
+        }
+        await this._releaseDownloadReservation(transfer.hash);
+        this._compactTransferState(transfer);
+        if (this._destroyed) return false;
+
+        const providers = [
+            transfer.provider,
+            ...(Array.isArray(transfer.candidateProviders) ? transfer.candidateProviders : []),
+            ...(Array.isArray(transfer.remainingProviders) ? transfer.remainingProviders : [])
+        ].filter((value, index, values) =>
+            typeof value === 'string' && value && values.indexOf(value) === index);
+        return await this.requestTransfer(
+            transfer.fileId,
+            transfer.recordedProvider || transfer.provider,
+            { automatic: transfer.automatic, providers }
+        );
+    }
+
+    async _completeTransfer(requestId, { alreadyStored = false } = {}) {
         const transfer = this.transfers.get(requestId);
         if (!transfer || transfer.state === 'verifying' || transfer.state === 'available') return;
         clearTimeout(transfer.timer);
         transfer.timer = null;
         transfer.state = 'verifying';
         transfer.updatedAt = Date.now();
-        await this._sendSignedTransferMessage(transfer, {
-            type: 'file-fetch-cancel', requestId: transfer.requestId
-        });
+        await this._cancelAllProviderSessions(transfer);
         if (this.transfers.get(requestId) !== transfer || transfer.state !== 'verifying') return;
+        // Last gate before the bytes are committed and readable.
+        if (this._transferIsBlocked(transfer)) {
+            this._failTransfer(requestId, 'provider is blocked');
+            return;
+        }
         this._emitTransferProgress(transfer, true);
 
         const storage = this.grid.modules.get('core.storage');
-        let stored = false;
-        if (storage?.api?.finalizePartial) {
+        let stored = alreadyStored && await this.hasBlobFor(transfer.hash);
+        if (alreadyStored && !stored) {
+            throw new Error('completed local file is no longer available');
+        } else if (!alreadyStored && storage?.api?.finalizePartial) {
             const result = await storage.api.finalizePartial(transfer.hash, {
                 origin: 'remote', spaceKey: transfer.spaceKey,
                 session: transfer.partialSession
             }, transfer.controller?.signal);
             stored = result === true || result?.success === true || result?.ok === true;
             if (!stored) throw new Error(result?.error || 'hash verification failed');
-        } else {
+        } else if (!alreadyStored) {
             const buffer = new Uint8Array(transfer.size || 0);
             let offset = 0;
             for (let seq = 0; seq < transfer.total; seq++) {
@@ -2838,7 +3142,12 @@ export class FileManager {
         transfer.availableRanges = transfer.completedRanges;
         transfer.receivedSet = null;
         transfer.chunks = null;
+        transfer.inFlightSeqs?.clear?.();
+        transfer.providerSessions?.clear?.();
+        transfer.manifestTail = null;
+        transfer.fillProviderPromise = null;
         this.persistedPartialsByHash.delete(transfer.hash);
+        this._providerWaits.delete(transfer.hash);
         await this._releaseDownloadReservation(transfer.hash);
 
         // A directory child has a stable manifest cid in the Data window but
@@ -2867,7 +3176,8 @@ export class FileManager {
                 size: transfer.size,
                 mimeType,
                 hash: transfer.hash,
-                owner: entity?.data?.owner || existing.owner || transfer.provider || null
+                owner: entity?.data?.owner || existing.owner ||
+                    transfer.recordedProvider || transfer.provider || null
             });
             if (entity?.data) entity.data.size = transfer.size;
             entity?.updateVisualState?.('local');
@@ -2882,6 +3192,8 @@ export class FileManager {
         this._emit('transfer-complete', snapshot);
         this._trimTransferHistory();
         void this._drainAutoDownloadQueue();
+        // A slot just freed: let the next parked download take it.
+        void this._retryProviderWaits();
     }
 
     _failTransfer(requestId, reason, transferOverride = null, options = {}) {
@@ -2890,9 +3202,7 @@ export class FileManager {
         clearTimeout(transfer.timer);
         transfer.timer = null;
         transfer.controller?.abort?.();
-        void this._sendSignedTransferMessage(transfer, {
-            type: 'file-fetch-cancel', requestId: transfer.requestId
-        });
+        void this._cancelAllProviderSessions(transfer);
         this.transfers.delete(requestId);
         void this._releaseDownloadReservation(transfer.hash);
         transfer.state = 'failed';
@@ -2907,9 +3217,41 @@ export class FileManager {
             this.grid.modules.get('core.ui')?.api?.showNotification?.(
                 `File download failed: ${reason}`, 3000);
         }
+        // "Try again shortly" is what a provider says when its upload slots are
+        // full, which is exactly what a room full of parked downloads provokes
+        // when a host reconnects. Park those again so they drain as the
+        // provider frees capacity instead of turning into permanent
+        // placeholders.
+        if (!this._destroyed && this._isRetryableTransferFailure(reason)) {
+            this._recordProviderWait(
+                transfer.hash,
+                transfer.fileIds || [transfer.fileId],
+                transfer.recordedProvider || transfer.provider,
+                [
+                    transfer.provider,
+                    ...(transfer.candidateProviders || []),
+                    ...(transfer.remainingProviders || [])
+                ],
+                transfer.automatic);
+        }
         this._emit('transfer-failed', this._snapshotTransfer(transfer));
         this._trimTransferHistory();
         void this._drainAutoDownloadQueue();
+        void this._retryProviderWaits();
+    }
+
+    // Failures that say "this peer cannot serve you right now" rather than
+    // "this content is not coming".
+    _isRetryableTransferFailure(reason) {
+        const text = String(reason || '').toLowerCase();
+        return [
+            'upload limit reached',
+            'too many file requests',
+            'provider is offline',
+            'requester is offline',
+            'transfer timed out',
+            'provider did not respond'
+        ].some((phrase) => text.includes(phrase));
     }
 
     _trimTransferHistory(limit = 256) {
@@ -2925,8 +3267,28 @@ export class FileManager {
 
     _armTransferTimeout(transfer) {
         clearTimeout(transfer.timer);
-        transfer.timer = setTimeout(() =>
-            this._failTransfer(transfer.requestId, 'transfer timed out'), TRANSFER_TIMEOUT_MS);
+        transfer.timer = setTimeout(async () => {
+            // A peer that went quiet before sending anything is indistinguishable
+            // from one that cannot serve the file. Try the next holder before
+            // giving up; a stalled mid-download stays a failure so its durable
+            // partial is reported rather than silently re-raced.
+            if (transfer.state === 'queued' &&
+                await this._advanceToNextProvider(transfer, 'provider did not respond')) return;
+            this._failTransfer(transfer.requestId, 'transfer timed out');
+        }, TRANSFER_TIMEOUT_MS);
+    }
+
+    _armProviderSessionTimeout(transfer, session) {
+        clearTimeout(session?.timer);
+        if (!this._providerSessionIsActive(transfer, session) ||
+            !['queued', 'downloading'].includes(transfer.state)) return;
+        session.timer = setTimeout(() => {
+            const reason = session.state === 'queued'
+                ? 'provider did not respond'
+                : 'transfer timed out';
+            void this._retireProviderSession(
+                transfer, session, reason, { replenish: true });
+        }, TRANSFER_TIMEOUT_MS);
     }
 
     _armUploadTimeout(upload) {
@@ -2993,6 +3355,29 @@ export class FileManager {
             !!peer.publicKey && peer.publicKey === message.signer;
     }
 
+    // Blocking is checked against the peer actually sending as well as the
+    // uploader whose file this is. A stand-in serving on behalf of an offline
+    // uploader must stop the moment either identity is blocked, otherwise
+    // blocking someone mid-transfer would still deliver their file.
+    _recordedProviderIsBlocked(transfer) {
+        const recorded = transfer?.recordedProvider || transfer?.provider;
+        return !!recorded && this._isBlockedTransferPeer(null, recorded);
+    }
+
+    _transferIsBlocked(transfer, message = null) {
+        if (message &&
+            this._isBlockedTransferPeer(message.fromPeerId, message.signer)) return true;
+        if (this._recordedProviderIsBlocked(transfer)) return true;
+        for (const session of this._activeProviderSessions(transfer)) {
+            if (this._isBlockedTransferPeer(
+                session.providerPeerId, session.provider)) return true;
+        }
+        for (const provider of transfer?.contributorProviders || []) {
+            if (this._isBlockedTransferPeer(null, provider)) return true;
+        }
+        return false;
+    }
+
     _isBlockedTransferPeer(peerId, publicKey) {
         const blockedUsers = this.grid.modules.get('core.users')?.api?.getBlockedUsers?.() || [];
         if (blockedUsers.includes(publicKey) || blockedUsers.includes(peerId)) return true;
@@ -3029,13 +3414,19 @@ export class FileManager {
         return true;
     }
 
-    async _isHashSharedInCurrentSpace(hash, providerPublicKey = null, spaceBinding = null) {
+    async _isHashSharedInCurrentSpace(
+        hash,
+        providerPublicKey = null,
+        spaceBinding = null,
+        { authoritative = false } = {}
+    ) {
         if (!this._isValidHash(hash)) return false;
         const activeIds = this.grid.modules.get('core.spaces')?.api?.getActiveEntityIds?.();
         if (!(activeIds instanceof Set)) return false;
         for (const manifest of this._collectCurrentSpaceFileManifests()) {
             if (manifest?.hash !== hash || manifest?.preparing === true ||
-                (providerPublicKey && manifest.owner !== providerPublicKey)) continue;
+                (providerPublicKey && !authoritative &&
+                    manifest.owner !== providerPublicKey)) continue;
             // Object/space component JSON is editable by collaborators. Never
             // treat its serialized owner field as proof that the provider
             // intentionally shared a private hash; require the existing signed,
@@ -3148,11 +3539,20 @@ export class FileManager {
         manifests,
         hash,
         providerPublicKey,
-        spaceBinding
+        spaceBinding,
+        { authoritative = false } = {}
     ) {
         for (const manifest of manifests || []) {
-            if (manifest?.owner !== providerPublicKey) continue;
+            // `authoritative` means this is our own personal layer and the
+            // caller has already confirmed the requester may visit it. Such a
+            // requester receives the whole layer snapshot on entry — names,
+            // sizes, and hashes included — so re-seeding a file another user
+            // placed there widens the route, not the audience. Component and
+            // module assets stay owner-signed: that JSON is collaborator
+            // editable, which is exactly what the capability defends against.
+            if (!authoritative && manifest?.owner !== providerPublicKey) continue;
             if (manifest.assetReference !== true) return true;
+            if (manifest?.owner !== providerPublicKey) continue;
             if (await this._verifyShareCapability(
                 manifest, hash, providerPublicKey, spaceBinding)) return true;
         }
@@ -3170,6 +3570,547 @@ export class FileManager {
         return { type: 'personal', ownerPublicKey, layerId };
     }
 
+    // Peers worth asking for a hash, most likely to hold it first: the manifest
+    // owner uploaded it; the host of the space we are standing in serves that
+    // space's content; anyone else in this space may have downloaded it already
+    // and can re-seed it. Bounded so one missing file cannot fan out into a
+    // request storm across a crowded space.
+    _transferProviderCandidates(recordedProvider) {
+        const candidates = [];
+        const self = this.grid.modules.get('core.users')?.api?.getCurrentUser?.()?.publicKey;
+        const push = (key) => {
+            if (typeof key !== 'string' || !key || key === self) return;
+            if (!candidates.includes(key)) candidates.push(key);
+        };
+        push(recordedProvider);
+        const context = this.grid.modules.get('core.spaces')?.api?.getContext?.();
+        if (context?.type === 'visiting') push(context.owner);
+        const colocated = this.grid.modules.get('core.presence')
+            ?.api?.getColocatedPublicKeys?.({ requireActivity: true }) || [];
+        for (const key of colocated) {
+            if (candidates.length >= MAX_PROVIDER_CANDIDATES) break;
+            push(key);
+        }
+        return candidates.slice(0, MAX_PROVIDER_CANDIDATES);
+    }
+
+    _swarmWidthForSize(size, total = null) {
+        // Synchronized entity metadata is only a hint: it may overstate the
+        // blob that a provider actually has. Until either a durable partial or
+        // the first authenticated provider manifest supplies `total`, reserve
+        // only one upload slot. The accepted manifest re-enters
+        // _fillProviderSlots() and widens the swarm against its authoritative
+        // chunk count.
+        const chunkCount = Number.isSafeInteger(total) && total > 0 ? total : 1;
+        return Math.max(1, Math.min(MAX_ACTIVE_SWARM_PROVIDERS, chunkCount));
+    }
+
+    _providerSessionForRequest(requestId) {
+        const session = this.transferSessions.get(requestId);
+        if (session) return session;
+        // Compact unit fixtures and reload-era records predate provider
+        // sessions. Treat their one request as a legacy session so malformed
+        // payload and recovery paths retain the same fail-closed behavior.
+        const transfer = this.transfers.get(requestId);
+        if (!transfer) return null;
+        return {
+            legacy: true,
+            transfer,
+            requestId,
+            provider: transfer.provider,
+            providerPeerId: transfer.providerPeerId,
+            requestedSeq: transfer.requestedSeq,
+            state: transfer.state
+        };
+    }
+
+    _providerSessionIsActive(transfer, session) {
+        if (!transfer || !session ||
+            this.transfers.get(transfer.requestId) !== transfer) return false;
+        if (session.legacy) return true;
+        return transfer.providerSessions?.get(session.requestId) === session &&
+            this.transferSessions.get(session.requestId) === session;
+    }
+
+    _activeProviderSessions(transfer) {
+        return [...(transfer?.providerSessions?.values?.() || [])]
+            .filter((session) =>
+                this.transferSessions.get(session.requestId) === session &&
+                !['failed', 'cancelled'].includes(session.state));
+    }
+
+    async _startProviderSession(transfer, provider, peer, {
+        requestId = crypto.randomUUID(),
+        deferTerminal = false
+    } = {}) {
+        if (!this._providerSessionIsActive(transfer, {
+            legacy: true,
+            transfer
+        }) || !provider || !peer?.id || peer.publicKey !== provider) return false;
+        if (this._recordedProviderIsBlocked(transfer) ||
+            this._isBlockedTransferPeer(peer.id, provider)) return false;
+        if (this._activeProviderSessions(transfer).some(
+            (session) => session.provider === provider)) return false;
+
+        const session = {
+            transfer,
+            requestId,
+            provider,
+            providerPeerId: peer.id,
+            state: 'queued',
+            requestedSeq: null,
+            contributedBytes: 0,
+            startedAt: Date.now(),
+            updatedAt: Date.now(),
+            timer: null
+        };
+        transfer.providerSessions.set(requestId, session);
+        this.transferSessions.set(requestId, session);
+        if (transfer.providerSessions.size === 1) {
+            transfer.provider = provider;
+            transfer.providerPeerId = peer.id;
+        }
+
+        let sent = false;
+        try {
+            sent = await this.grid.modules.get('core.network')?.api?.sendSignedToPeer?.(
+                peer.id,
+                'file-fetch-request',
+                {
+                    requestId,
+                    hash: transfer.hash,
+                    haveRanges: transfer.completedRanges || [],
+                    space: transfer.sourceSpace
+                }
+            );
+        } catch (error) {
+            console.warn('[Files] Failed to sign file request:', error);
+        }
+
+        if (!this._providerSessionIsActive(transfer, session)) {
+            if (sent) {
+                void this._sendSignedTransferPayload(peer.id, 'file-fetch-cancel', { requestId });
+            }
+            return !!sent;
+        }
+        if (!sent) {
+            clearTimeout(session.timer);
+            transfer.providerSessions.delete(requestId);
+            this.transferSessions.delete(requestId);
+            transfer.failedProviders?.add(provider);
+            transfer.lastProviderError = 'provider is offline';
+            // Do not let a later, authoritative decline from another seeder
+            // erase this reconnect path. Exhaustion prefers the remembered
+            // retryable condition and parks the aggregate for a roster-driven
+            // retry.
+            transfer.retryableProviderError = 'provider is offline';
+            if (!deferTerminal) await this._handleProviderExhaustion(transfer);
+            return false;
+        }
+
+        this._armProviderSessionTimeout(transfer, session);
+        return true;
+    }
+
+    _queueProviderManifest(transfer, session, payload) {
+        const previous = transfer.manifestTail || Promise.resolve();
+        const pending = previous
+            .catch(() => {})
+            .then(() => this._acceptProviderManifest(transfer, session, payload));
+        transfer.manifestTail = pending;
+        return pending;
+    }
+
+    async _acceptProviderManifest(transfer, session, payload) {
+        if (!this._providerSessionIsActive(transfer, session) ||
+            !['queued', 'downloading'].includes(transfer.state)) return;
+
+        const size = Number(payload.size);
+        const total = Number(payload.total);
+        const chunkSize = Number(payload.chunkSize) || TRANSFER_CHUNK_BYTES;
+        const expectedTotal = Math.max(1, Math.ceil(size / chunkSize));
+        if (!Number.isSafeInteger(total) || total !== expectedTotal ||
+            chunkSize !== TRANSFER_CHUNK_BYTES ||
+            !Number.isFinite(size) || size < 0) {
+            await this._retireProviderSession(
+                transfer, session, 'invalid transfer manifest', { replenish: true });
+            return;
+        }
+
+        if (transfer.state === 'queued') {
+            if (transfer.hadPartial && (
+                transfer.total !== total ||
+                transfer.size !== size ||
+                transfer.chunkSize !== chunkSize
+            )) {
+                const deletePartial = this.grid.modules.get('core.storage')?.api?.deletePartial;
+                if (deletePartial) {
+                    const deleted = await deletePartial(transfer.hash, transfer.partialSession);
+                    if (!deleted) {
+                        this._failTransfer(
+                            transfer.requestId,
+                            'failed to discard incompatible partial file');
+                        return;
+                    }
+                }
+                if (this.transfers.get(transfer.requestId) !== transfer ||
+                    transfer.state !== 'queued') return;
+                transfer.receivedSet.clear();
+                transfer.completedRanges = [];
+                transfer.receivedBytes = 0;
+                transfer.hadPartial = false;
+                transfer.partialSession = crypto.randomUUID();
+                transfer.total = total;
+                transfer.size = size;
+                transfer.chunkSize = chunkSize;
+                await this._restartProviderSessionsAfterPartialReset(transfer);
+                return;
+            }
+
+            const policyResult = await this._allowRemoteDownload(
+                Math.max(0, size - transfer.receivedBytes),
+                { automatic: transfer.automatic, fileSize: size, keepHash: transfer.hash });
+            if (this.transfers.get(transfer.requestId) !== transfer ||
+                transfer.state !== 'queued') {
+                if (policyResult.ok) await this._releaseDownloadReservation(transfer.hash);
+                return;
+            }
+            if (!policyResult.ok) {
+                this._failTransfer(
+                    transfer.requestId,
+                    policyResult.message,
+                    transfer,
+                    { quiet: transfer.automatic });
+                return;
+            }
+
+            transfer.total = total;
+            transfer.size = size;
+            transfer.chunkSize = chunkSize;
+            transfer.availableChunks = total;
+            transfer.availableRanges = total > 0 ? [[0, total - 1]] : [];
+            transfer.state = 'downloading';
+            this._applyAuthoritativeSize(transfer.hash, size, transfer.fileIds);
+            this._emitTransferProgress(transfer, true);
+        } else if (
+            transfer.total !== total ||
+            transfer.size !== size ||
+            transfer.chunkSize !== chunkSize
+        ) {
+            await this._retireProviderSession(
+                transfer, session, 'provider manifest does not match the active transfer',
+                { replenish: true });
+            return;
+        }
+
+        if (!this._providerSessionIsActive(transfer, session) ||
+            transfer.state !== 'downloading') return;
+        clearTimeout(session.timer);
+        session.timer = null;
+        session.state = 'ready';
+        session.updatedAt = Date.now();
+        transfer.provider = session.provider;
+        transfer.providerPeerId = session.providerPeerId;
+
+        if (transfer.receivedSet.size >= total) {
+            this._completeTransfer(transfer.requestId).catch((error) =>
+                this._failTransfer(
+                    transfer.requestId,
+                    error?.message || 'failed to finalize file'));
+            return;
+        }
+        this._scheduleTransferChunks(transfer);
+        void this._fillProviderSlots(transfer);
+    }
+
+    async _restartProviderSessionsAfterPartialReset(transfer) {
+        const providers = [
+            ...this._activeProviderSessions(transfer).map((session) => session.provider),
+            ...(transfer.remainingProviders || []),
+            ...(transfer.candidateProviders || [])
+        ].filter((value, index, values) =>
+            typeof value === 'string' && value && values.indexOf(value) === index);
+        void this._cancelAllProviderSessions(transfer);
+        transfer.failedProviders?.clear();
+        transfer.lastProviderError = null;
+        transfer.retryableProviderError = null;
+        transfer.remainingProviders = providers;
+        transfer.inFlightSeqs?.clear();
+        transfer.requestedSeq = null;
+        await this._fillProviderSlots(transfer);
+        await this._handleProviderExhaustion(transfer);
+    }
+
+    async _retireProviderSession(transfer, session, reason, {
+        replenish = false,
+        markFailed = true,
+        sendCancel = true
+    } = {}) {
+        if (!transfer || !session) return false;
+        if (session.legacy) {
+            this._failTransfer(transfer.requestId, reason, transfer, {
+                quiet: transfer.automatic
+            });
+            return true;
+        }
+        if (!this._providerSessionIsActive(transfer, session)) return false;
+
+        clearTimeout(session.timer);
+        session.timer = null;
+        session.state = 'failed';
+        session.updatedAt = Date.now();
+        if (session.requestedSeq !== null) {
+            transfer.inFlightSeqs?.delete(session.requestedSeq);
+            session.requestedSeq = null;
+        }
+        if (session.requestId === transfer.requestId) transfer.requestedSeq = null;
+        transfer.providerSessions.delete(session.requestId);
+        this.transferSessions.delete(session.requestId);
+        if (markFailed) transfer.failedProviders?.add(session.provider);
+        transfer.lastProviderError = reason;
+        if (this._isRetryableTransferFailure(reason)) {
+            transfer.retryableProviderError = reason;
+        }
+        if (sendCancel) {
+            void this._sendSignedTransferPayload(
+                session.providerPeerId,
+                'file-fetch-cancel',
+                { requestId: session.requestId });
+        }
+
+        if (!['queued', 'downloading'].includes(transfer.state) ||
+            this.transfers.get(transfer.requestId) !== transfer) return true;
+        if (transfer.state === 'downloading') this._scheduleTransferChunks(transfer);
+        if (replenish) await this._fillProviderSlots(transfer);
+        await this._handleProviderExhaustion(transfer);
+        return true;
+    }
+
+    async _fillProviderSlots(transfer) {
+        if (!transfer || !['queued', 'downloading'].includes(transfer.state) ||
+            this.transfers.get(transfer.requestId) !== transfer) return 0;
+        if (this._recordedProviderIsBlocked(transfer)) {
+            this._failTransfer(transfer.requestId, 'provider is blocked');
+            return 0;
+        }
+        if (transfer.fillProviderPromise) return await transfer.fillProviderPromise;
+
+        const fill = async () => {
+            const refreshed = this._transferProviderCandidates(transfer.recordedProvider);
+            transfer.candidateProviders ||= [];
+            transfer.remainingProviders ||= [];
+            for (const key of refreshed) {
+                const peer = this.grid.modules.get('core.network')
+                    ?.api?.getPeerByPublicKey?.(key);
+                if (this._isBlockedTransferPeer(peer?.id || null, key)) {
+                    transfer.failedProviders?.add(key);
+                    continue;
+                }
+                if (!transfer.candidateProviders.includes(key)) {
+                    transfer.candidateProviders.push(key);
+                }
+                const active = this._activeProviderSessions(transfer)
+                    .some((session) => session.provider === key);
+                if (!active && !transfer.failedProviders?.has(key) &&
+                    !transfer.remainingProviders.includes(key)) {
+                    transfer.remainingProviders.push(key);
+                }
+            }
+
+            const target = this._swarmWidthForSize(transfer.size, transfer.total);
+            let started = 0;
+            while (this._activeProviderSessions(transfer).length < target) {
+                const network = this.grid.modules.get('core.network')?.api;
+                const index = transfer.remainingProviders.findIndex((key) => {
+                    if (transfer.failedProviders?.has(key)) return false;
+                    const peer = network?.getPeerByPublicKey?.(key);
+                    return !!peer?.id && peer.publicKey === key &&
+                        !this._isBlockedTransferPeer(peer.id, key);
+                });
+                if (index < 0) break;
+                const [provider] = transfer.remainingProviders.splice(index, 1);
+                const peer = network.getPeerByPublicKey(provider);
+                if (await this._startProviderSession(
+                    transfer, provider, peer, { deferTerminal: true })) {
+                    started++;
+                }
+                if (this.transfers.get(transfer.requestId) !== transfer ||
+                    !['queued', 'downloading'].includes(transfer.state)) break;
+            }
+            transfer.hasUnreachableProviders = transfer.remainingProviders.some((key) => {
+                if (transfer.failedProviders?.has(key)) return false;
+                const peer = this.grid.modules.get('core.network')?.api?.getPeerByPublicKey?.(key);
+                return !peer?.id || peer.publicKey !== key;
+            });
+            return started;
+        };
+        transfer.fillProviderPromise = fill();
+        try {
+            return await transfer.fillProviderPromise;
+        } finally {
+            transfer.fillProviderPromise = null;
+        }
+    }
+
+    async _handleProviderExhaustion(transfer) {
+        if (!transfer || !['queued', 'downloading'].includes(transfer.state) ||
+            this.transfers.get(transfer.requestId) !== transfer ||
+            this._activeProviderSessions(transfer).length > 0) return false;
+        const reason = transfer.hasUnreachableProviders
+            ? 'provider is offline'
+            : (transfer.retryableProviderError ||
+                transfer.lastProviderError ||
+                'content not available on any peer');
+        this._failTransfer(transfer.requestId, reason, transfer, {
+            quiet: transfer.automatic
+        });
+        return true;
+    }
+
+    _cancelAllProviderSessions(transfer) {
+        const pending = [];
+        for (const session of this._activeProviderSessions(transfer)) {
+            clearTimeout(session.timer);
+            session.timer = null;
+            session.state = 'cancelled';
+            if (session.requestedSeq !== null) {
+                transfer.inFlightSeqs?.delete(session.requestedSeq);
+                session.requestedSeq = null;
+            }
+            transfer.providerSessions.delete(session.requestId);
+            this.transferSessions.delete(session.requestId);
+            pending.push(this._sendSignedTransferPayload(
+                session.providerPeerId,
+                'file-fetch-cancel',
+                { requestId: session.requestId }));
+        }
+        transfer.requestedSeq = null;
+        return Promise.allSettled(pending);
+    }
+
+    // A provider that cannot serve the hash is not the end of the download:
+    // retire this attempt and ask the next peer that might hold it.
+    async _advanceToNextProvider(transfer, reason) {
+        const session = this._activeProviderSessions(transfer)[0];
+        if (!session || this._destroyed) return false;
+        console.warn(`[Files] ${reason}; replacing a peer serving ${transfer.hash.slice(0, 8)}`);
+        await this._retireProviderSession(
+            transfer, session, reason, { replenish: true });
+        return this.transfers.get(transfer.requestId) === transfer &&
+            ['queued', 'downloading'].includes(transfer.state);
+    }
+
+    _recordProviderWait(hash, fileIds, recordedProvider, providers, automatic) {
+        if (!this._isValidHash(hash)) return;
+        const existing = this._providerWaits.get(hash);
+        const ids = new Set([...(existing?.fileIds || []), ...(fileIds || [])]);
+        if (!existing && this._providerWaits.size >= MAX_PROVIDER_WAITS) {
+            // Oldest first: a wait nobody has looked at for the longest is the
+            // least likely to still matter to the user.
+            const oldest = [...this._providerWaits.entries()]
+                .sort((a, b) => (a[1].updatedAt || 0) - (b[1].updatedAt || 0))[0];
+            if (oldest) this._providerWaits.delete(oldest[0]);
+        }
+        this._providerWaits.set(hash, {
+            hash,
+            fileIds: [...ids],
+            // The manifest owner is remembered separately: a walk can park with
+            // only the peers it had left to try, and the retry must still start
+            // from the uploader rather than from whoever was next in that list.
+            recordedProvider: recordedProvider || existing?.recordedProvider || null,
+            providers: [...new Set([
+                recordedProvider,
+                ...(providers || []),
+                ...(existing?.providers || [])
+            ])].filter((key) => typeof key === 'string' && key),
+            // Only a wait whose every attempt was automatic retries quietly; a
+            // deliberate Download makes the retry user-initiated so its outcome
+            // is reported the way the user expects.
+            automatic: automatic === true && (existing ? existing.automatic : true),
+            // A wait that keeps being turned away stops retrying itself and
+            // waits for a fresh roster event, so a peer that always declines
+            // cannot become a retry loop.
+            attempts: existing?.attempts || 0,
+            updatedAt: Date.now()
+        });
+    }
+
+    // Every download that is holding, or about to hold, one of the provider's
+    // upload slots. `transfersByHash` is the right map to scan rather than
+    // `transfers`: a request reserves its hash there as `starting` and then
+    // awaits storage and admission before it registers, and two drains running
+    // back to back would each read a stale count and admit one more.
+    _activeTransferCount() {
+        let active = 0;
+        for (const transfer of this.transfersByHash.values()) {
+            if (['starting', 'queued', 'downloading', 'verifying'].includes(transfer.state)) {
+                active++;
+            }
+        }
+        return active;
+    }
+
+    // Retry parked downloads once a provider identity appears in the roster.
+    // `publicKey` is null for a fresh connection or a freed transfer slot,
+    // where every parked wait is worth re-examining.
+    async _retryProviderWaits(publicKey = null) {
+        if (this._destroyed || this._providerWaits.size === 0) return;
+        if (this._retryingProviderWaits) return;
+        const network = this.grid.modules.get('core.network');
+        if (!network?.api?.getPeerByPublicKey) return;
+        this._retryingProviderWaits = true;
+        try {
+            for (const [hash, wait] of [...this._providerWaits]) {
+                if (this._destroyed) return;
+                if (this._providerWaits.get(hash) !== wait) continue;
+                const providers = this._transferProviderCandidates(wait.recordedProvider);
+                for (const key of wait.providers) {
+                    if (!providers.includes(key)) providers.push(key);
+                }
+                const named = !!publicKey && providers.includes(publicKey);
+                const reachable = publicKey
+                    ? named
+                    : providers.some((key) => {
+                        const peer = network.api.getPeerByPublicKey(key);
+                        return !!peer?.id && peer.publicKey === key;
+                    });
+                if (!reachable) continue;
+                // A provider that has just appeared is new information, so it
+                // earns this wait a fresh set of attempts.
+                if (named) wait.attempts = 0;
+                if (wait.attempts >= MAX_PROVIDER_WAIT_ATTEMPTS) continue;
+                const active = this.transfersByHash.get(hash);
+                if (active && ['starting', 'queued', 'downloading', 'verifying'].includes(active.state)) {
+                    continue;
+                }
+                // A provider serves only MAX_ACTIVE_UPLOADS_PER_PEER transfers
+                // at once, so starting every parked download the moment a host
+                // reconnects turns most of a room into 'upload limit reached'.
+                // Leave the rest parked; each finished transfer re-runs this
+                // sweep, which drains them at the rate the provider accepts.
+                if (this._activeTransferCount() >= MAX_CONCURRENT_AUTO_DOWNLOADS) return;
+                const fileId = wait.fileIds.find((id) =>
+                    this.grid.modules.get('core.entities')?.api?.get?.(id) || this.files.has(id))
+                    || wait.fileIds[0];
+                if (!fileId) {
+                    this._providerWaits.delete(hash);
+                    continue;
+                }
+                if (await this.hasBlobFor(hash)) {
+                    this._providerWaits.delete(hash);
+                    continue;
+                }
+                if (this._destroyed) return;
+                wait.attempts++;
+                await this.requestTransfer(fileId, wait.recordedProvider || null, {
+                    automatic: wait.automatic
+                });
+            }
+        } finally {
+            this._retryingProviderWaits = false;
+        }
+    }
+
     _getTransferSpaceBinding() {
         const spaces = this.grid.modules.get('core.spaces')?.api;
         const context = spaces?.getContext?.();
@@ -3182,6 +4123,44 @@ export class FileManager {
         return this._normalizeTransferSpaceBinding({
             type: 'personal', ownerPublicKey, layerId
         });
+    }
+
+    // Content-addressed storage means every downloader is also a seed. A peer
+    // that is standing in the same space as the requester may serve a plain
+    // file hash that space contains, so a room's content survives its uploader
+    // going offline instead of becoming unreachable.
+    //
+    // Three conditions, each closing a different hole:
+    //   * the requested space binding must be the space we are actually in, so
+    //     a hash cannot be pulled out of a room we merely visited once;
+    //   * the requester must report standing in it too, checked strictly so an
+    //     unplaceable peer counts as absent rather than present;
+    //   * the hash must appear in that space's live content as a plain file.
+    //     Component and module assets are excluded here exactly as they are
+    //     everywhere else — that JSON is collaborator editable, so only the
+    //     manifest owner's signed capability may release those.
+    //
+    // Deliberate consequence: once a peer has the bytes, the layer owner can no
+    // longer withdraw them from someone still in the room. That is inherent to
+    // re-seeding — the peer already holds the file — and matches how the rest
+    // of the space content behaves.
+    async _mayReseedInSpace(hash, requesterPublicKey, spaceBinding) {
+        if (!this._isValidHash(hash) || !requesterPublicKey || !spaceBinding) return false;
+        const context = this.grid.modules.get('core.spaces')?.api?.getContext?.();
+        if (!context) return false;
+        const here = spaceBinding.type === 'plaza'
+            ? context.type === 'plaza'
+            : context.type === 'visiting' &&
+                context.owner === spaceBinding.ownerPublicKey &&
+                (context.targetLayer ?? 0) === spaceBinding.layerId;
+        if (!here) return false;
+        const colocated = this.grid.modules.get('core.presence')
+            ?.api?.isColocated?.(requesterPublicKey, { requireActivity: true });
+        if (colocated !== true) return false;
+        if (!(await this.hasBlobFor(hash))) return false;
+        return this._collectCurrentSpaceFileManifests().some((manifest) =>
+            manifest?.hash === hash && manifest?.preparing !== true &&
+            manifest?.assetReference !== true);
     }
 
     async _authorizeUploadHash(hash, requesterPublicKey, spaceBinding) {
@@ -3205,12 +4184,15 @@ export class FileManager {
                         spacesModule?.manager?.plazaState?.components, hash)
                 ];
             return await this._manifestsAuthorizeShare(
-                manifests, hash, providerPublicKey, spaceBinding);
+                manifests, hash, providerPublicKey, spaceBinding)
+                || await this._mayReseedInSpace(hash, requesterPublicKey, spaceBinding);
         }
 
         // A provider may intentionally put its own file into another user's
         // layer. In that case it is not authoritative for the layer, so only
-        // its own signed, space-bound capability can authorize serving bytes.
+        // its own signed, space-bound capability can authorize serving bytes —
+        // or the re-seeding rule below, which requires standing in that space
+        // rather than owning the content.
         if (spaceBinding.ownerPublicKey !== providerPublicKey) {
             const manifests = [
                 ...this._collectCurrentSpaceFileManifests()
@@ -3219,7 +4201,8 @@ export class FileManager {
                     .filter((manifest) => manifest?.hash === hash)
             ];
             return await this._manifestsAuthorizeShare(
-                manifests, hash, providerPublicKey, spaceBinding);
+                manifests, hash, providerPublicKey, spaceBinding)
+                || await this._mayReseedInSpace(hash, requesterPublicKey, spaceBinding);
         }
 
         // We are authoritative only for our own personal layers. Apply the
@@ -3237,11 +4220,15 @@ export class FileManager {
         }
         if (!allowed) return false;
 
+        // We own this layer and the requester is allowed into it, so we are the
+        // authority for what it contains — including a file some other visitor
+        // placed here and whose uploader may now be offline.
+        const authoritative = true;
         const layerId = spaceBinding.layerId;
         if (context?.type === 'personal' &&
             (context.targetLayer ?? spaces?.getActiveLayer?.()) === layerId &&
             await this._isHashSharedInCurrentSpace(
-                hash, providerPublicKey, spaceBinding)) {
+                hash, providerPublicKey, spaceBinding, { authoritative })) {
             return true;
         }
 
@@ -3260,7 +4247,7 @@ export class FileManager {
             manifests.push(...this._findComponentDefinitionManifests(
                 manager.layerComponents?.get?.(layerId), hash));
             return await this._personalLayerManifestsAuthorizeShare(
-                manifests, hash, providerPublicKey, spaceBinding);
+                manifests, hash, providerPublicKey, spaceBinding, { authoritative });
         }
 
         let snapshot = manager?.persistedState?.layers?.[layerId] ||
@@ -3281,7 +4268,7 @@ export class FileManager {
             ...this._findComponentDefinitionManifests(snapshot.components, hash)
         ];
         return await this._personalLayerManifestsAuthorizeShare(
-            manifests, hash, providerPublicKey, spaceBinding);
+            manifests, hash, providerPublicKey, spaceBinding, { authoritative });
     }
 
     _chunkByteLength(seq, total, chunkSize, size) {
@@ -3334,30 +4321,78 @@ export class FileManager {
         return true;
     }
 
-    _requestNextChunk(transfer) {
-        if (!transfer || transfer.state !== 'downloading' || transfer.requestedSeq !== null) return false;
-        let seq = Math.max(0, transfer.nextSeqHint || 0);
-        while (seq < transfer.total && transfer.receivedSet.has(seq)) seq++;
-        if (seq >= transfer.total) {
+    _nextUnassignedChunk(transfer) {
+        if (!transfer?.total) return null;
+        const start = Math.max(0, Math.min(
+            transfer.total - 1,
+            Number.isSafeInteger(transfer.nextSeqHint) ? transfer.nextSeqHint : 0));
+        const available = (seq) =>
+            !transfer.receivedSet.has(seq) && !transfer.inFlightSeqs?.has(seq);
+        for (let seq = start; seq < transfer.total; seq++) {
+            if (available(seq)) return seq;
+        }
+        for (let seq = 0; seq < start; seq++) {
+            if (available(seq)) return seq;
+        }
+        return null;
+    }
+
+    _sendProviderSessionMessage(session, payload) {
+        const network = this.grid.modules.get('core.network')?.api;
+        if (!network?.sendMessage || !session?.providerPeerId) return false;
+        // Chunk requests stay unsigned for throughput, but only after a signed
+        // handshake has bound this unguessable requestId to this exact peer.
+        network.sendMessage(session.providerPeerId, payload);
+        return true;
+    }
+
+    _scheduleTransferChunks(transfer) {
+        if (!transfer || transfer.state !== 'downloading' ||
+            this.transfers.get(transfer.requestId) !== transfer) return false;
+        let scheduled = false;
+        for (const session of this._activeProviderSessions(transfer)) {
+            if (session.state !== 'ready' || session.requestedSeq !== null) continue;
+            const seq = this._nextUnassignedChunk(transfer);
+            if (seq === null) break;
+            session.requestedSeq = seq;
+            session.updatedAt = Date.now();
+            transfer.inFlightSeqs.set(seq, session.requestId);
+            transfer.nextSeqHint = (seq + 1) % Math.max(1, transfer.total);
+            if (session.requestId === transfer.requestId) {
+                transfer.requestedSeq = seq;
+            }
+            transfer.updatedAt = Date.now();
+            const sent = this._sendProviderSessionMessage(session, {
+                type: 'file-fetch-chunk-request',
+                requestId: session.requestId,
+                seq
+            });
+            if (!sent) {
+                transfer.inFlightSeqs.delete(seq);
+                session.requestedSeq = null;
+                if (session.requestId === transfer.requestId) transfer.requestedSeq = null;
+                void this._retireProviderSession(
+                    transfer, session, 'provider is offline', { replenish: true });
+                continue;
+            }
+            session.state = 'downloading';
+            this._armProviderSessionTimeout(transfer, session);
+            scheduled = true;
+        }
+
+        if (transfer.receivedSet.size >= transfer.total) {
             this._completeTransfer(transfer.requestId).catch((error) =>
-                this._failTransfer(transfer.requestId, error?.message || 'failed to finalize file'));
+                this._failTransfer(
+                    transfer.requestId,
+                    error?.message || 'failed to finalize file'));
             return true;
         }
-        transfer.nextSeqHint = seq;
-        transfer.requestedSeq = seq;
-        transfer.updatedAt = Date.now();
-        const sent = this._sendTransferMessage(transfer, {
-            type: 'file-fetch-chunk-request',
-            requestId: transfer.requestId,
-            seq
-        });
-        if (!sent) {
-            transfer.requestedSeq = null;
-            this._failTransfer(transfer.requestId, 'provider is offline');
-            return false;
-        }
-        this._armTransferTimeout(transfer);
-        return true;
+        return scheduled;
+    }
+
+    // Compatibility for the pre-swarm internal helper name.
+    _requestNextChunk(transfer) {
+        return this._scheduleTransferChunks(transfer);
     }
 
     _emitTransferProgress(transfer, force = false) {
@@ -3382,6 +4417,11 @@ export class FileManager {
             : finiteNonNegative(transfer.receivedBytes, 0);
         const elapsed = Math.max(0.001, (Date.now() - (transfer.startedAt || Date.now())) / 1000);
         const rate = bytesReceived / elapsed;
+        const activeProviders = this._activeProviderSessions(transfer)
+            .map((session) => session.provider);
+        const contributors = [...(transfer.contributorProviders || [])];
+        const providers = [...new Set([...contributors, ...activeProviders])]
+            .filter((provider) => typeof provider === 'string' && provider);
         return {
             fileId: transfer.fileId,
             fileIds: [...(transfer.fileIds || [transfer.fileId])],
@@ -3390,6 +4430,9 @@ export class FileManager {
             state: transfer.state,
             error: transfer.error || null,
             provider: transfer.provider || null,
+            providers,
+            activeProviderCount: activeProviders.length,
+            contributorCount: contributors.length,
             bytesReceived,
             totalBytes,
             completedChunks,
@@ -3664,6 +4707,10 @@ export class FileManager {
         transfer.receivedSet = null;
         transfer.chunks = null;
         transfer.requestedSeq = null;
+        transfer.inFlightSeqs?.clear?.();
+        transfer.providerSessions?.clear?.();
+        transfer.manifestTail = null;
+        transfer.fillProviderPromise = null;
     }
 
     _setToRanges(values) {
@@ -3827,6 +4874,21 @@ export class FileManager {
         return this.policy.modelPreviewMaxBytes;
     }
 
+    /**
+     * Every automatic-preview budget in one snapshot. Preview loaders read
+     * this instead of the raw policy so a stored value that predates a knob
+     * still resolves to that knob's default.
+     */
+    getPreviewLimits() {
+        return {
+            modelMaxBytes: this.policy.modelPreviewMaxBytes,
+            modelMaxVertices: this.policy.modelPreviewMaxVertices,
+            imageMaxBytes: this.policy.imagePreviewMaxBytes,
+            imageMaxDimension: this.policy.imagePreviewMaxDimension,
+            animatedImageMaxDimension: this.policy.animatedImagePreviewMaxDimension
+        };
+    }
+
     async setDownloadCachePolicy(policy, { enforceCap = true } = {}) {
         const previous = this.policy;
         this.policy = normalizeFileDataPolicy({ ...previous, ...policy });
@@ -3847,6 +4909,9 @@ export class FileManager {
                 queued.state = 'cancelled';
             }
             this.autoDownloadQueue.clear();
+            for (const [hash, wait] of [...this._providerWaits]) {
+                if (wait.automatic) this._providerWaits.delete(hash);
+            }
             const automaticStarts = [...this.transfersByHash.values()]
                 .filter((transfer) => transfer.automatic &&
                     ['starting', 'queued', 'downloading', 'verifying'].includes(transfer.state));
@@ -3856,16 +4921,39 @@ export class FileManager {
         }
         this.grid.modules.get('core.storage')?.api?.set?.(FILE_DATA_POLICY_KEY, this.policy);
         this._emit('policy-changed', { ...this.policy });
-        if (this.policy.modelPreviewMaxBytes !== previous.modelPreviewMaxBytes) {
-            for (const entity of this.grid.modules.get('core.entities')?.api?.getAll?.() || []) {
-                if (entity?.type !== 'core:file' || !entity.modelGroup ||
-                    typeof entity.applyModelPreviewLimit !== 'function') continue;
-                Promise.resolve(entity.applyModelPreviewLimit(this.policy.modelPreviewMaxBytes))
+        this._refreshPreviewsForPolicyChange(previous);
+        return { ...this.policy };
+    }
+
+    /**
+     * Re-apply preview budgets to already-spawned file objects. Model and
+     * image previews are refreshed independently so raising one budget does
+     * not tear down and reload the other kind's textures.
+     */
+    _refreshPreviewsForPolicyChange(previous = {}) {
+        const limits = this.getPreviewLimits();
+        const modelChanged = this.policy.modelPreviewMaxBytes !== previous.modelPreviewMaxBytes
+            || this.policy.modelPreviewMaxVertices !== previous.modelPreviewMaxVertices;
+        const imageChanged = this.policy.imagePreviewMaxBytes !== previous.imagePreviewMaxBytes
+            || this.policy.imagePreviewMaxDimension !== previous.imagePreviewMaxDimension
+            || this.policy.animatedImagePreviewMaxDimension
+                !== previous.animatedImagePreviewMaxDimension;
+        if (!modelChanged && !imageChanged) return;
+        for (const entity of this.grid.modules.get('core.entities')?.api?.getAll?.() || []) {
+            if (entity?.type !== 'core:file') continue;
+            if (modelChanged && entity.modelGroup
+                && typeof entity.applyModelPreviewLimit === 'function') {
+                Promise.resolve(entity.applyModelPreviewLimit(limits.modelMaxBytes))
                     .catch((error) => console.warn(
                         `[Files] Could not refresh model preview for ${entity.id}:`, error));
             }
+            if (imageChanged && entity.imagePlane
+                && typeof entity.applyImagePreviewLimit === 'function') {
+                Promise.resolve(entity.applyImagePreviewLimit(limits))
+                    .catch((error) => console.warn(
+                        `[Files] Could not refresh image preview for ${entity.id}:`, error));
+            }
         }
-        return { ...this.policy };
     }
 
     async getDataUsageSnapshot() {
@@ -4217,11 +5305,7 @@ export class FileManager {
             if (this.transfers.get(transfer.requestId) === transfer) {
                 this.transfers.delete(transfer.requestId);
             }
-            if (transfer.providerPeerId && transfer.requestId) {
-                void this._sendSignedTransferMessage(transfer, {
-                    type: 'file-fetch-cancel', requestId: transfer.requestId
-                });
-            }
+            void this._cancelAllProviderSessions(transfer);
             void this._releaseDownloadReservation(hash);
             this._compactTransferState(transfer);
         }

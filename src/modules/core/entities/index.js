@@ -9,6 +9,10 @@ import {
     resolveEntityTarget
 } from '../console/CommandUtils.js';
 
+// An entity whose update throws this many frames in a row is parked, matching
+// the threshold ModuleManager applies to a module's onUpdate.
+const MAX_CONSECUTIVE_ENTITY_UPDATE_ERRORS = 5;
+
 /**
  * Default upright rotation for a newly-authored object, with its local +Z
  * front aimed toward the user. Persisted, replicated, and deliberately
@@ -254,8 +258,32 @@ export default {
 
     onUpdate(deltaTime) {
         for (const entity of this.entities.values()) {
-            if (entity.onUpdate) {
+            if (!entity.onUpdate || entity._updateFaulted) continue;
+            // Contain each object at its own boundary. Entity subclasses come
+            // from installed modules as well as core, and an unguarded loop
+            // lets one bad object cost every object after it in this Map its
+            // frame — and after five such frames ModuleManager disables
+            // core.entities outright, stopping every spinner in the world
+            // while the module's API keeps answering as if nothing is wrong.
+            try {
                 entity.onUpdate(deltaTime);
+                // A throw while a dependency is briefly missing mid-reload is
+                // transient. Only a entity that cannot get through a frame
+                // repeatedly is parked, on the same consecutive-failure terms
+                // ModuleManager applies to modules — and unlike a module, an
+                // entity survives its module's reload, so parking one on a
+                // single bad frame would strand it until it is respawned.
+                if (entity._updateFailures) entity._updateFailures = 0;
+            } catch (error) {
+                const count = (entity._updateFailures || 0) + 1;
+                entity._updateFailures = count;
+                if (count >= MAX_CONSECUTIVE_ENTITY_UPDATE_ERRORS) entity._updateFaulted = true;
+                console.error(
+                    `[Entities] Error in '${entity.id}' (${entity.type}) update ` +
+                    `(${count}/${MAX_CONSECUTIVE_ENTITY_UPDATE_ERRORS})` +
+                    `${entity._updateFaulted ? ' — paused' : ''}:`,
+                    error
+                );
             }
         }
     },

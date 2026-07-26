@@ -1,5 +1,89 @@
 import { ScopedHooks } from './HookRegistry.js';
 
+const MODULE_DATA_KEY_PREFIX = 'moduleData:v1:';
+
+function cloneModuleData(value) {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return {};
+    try {
+        return JSON.parse(JSON.stringify(value));
+    } catch {
+        return {};
+    }
+}
+
+/**
+ * Profile-local persistent data owned by exactly one module id.
+ *
+ * Unload, uninstall, reload, and reinstall deliberately leave this namespace
+ * alone. ModuleManager.clearRelatedData() is the explicit factory-reset path.
+ */
+export class ScopedModuleStorage {
+    constructor(manager, moduleId) {
+        this.manager = manager;
+        this.moduleId = moduleId;
+        this.storageKey = `${MODULE_DATA_KEY_PREFIX}${moduleId}`;
+    }
+
+    _storage() {
+        return this.manager.get('core.storage')?.api || null;
+    }
+
+    _read() {
+        return cloneModuleData(this._storage()?.get?.(this.storageKey, {}));
+    }
+
+    get(key, fallback = null) {
+        if (typeof key !== 'string' || !key) {
+            throw new TypeError('Module storage keys must be non-empty strings');
+        }
+        const data = this._read();
+        return Object.prototype.hasOwnProperty.call(data, key) ? data[key] : fallback;
+    }
+
+    set(key, value) {
+        if (typeof key !== 'string' || !key) {
+            throw new TypeError('Module storage keys must be non-empty strings');
+        }
+        const storage = this._storage();
+        if (!storage?.set) throw new Error('Profile storage is unavailable');
+        const data = this._read();
+        data[key] = value;
+        if (storage.set(this.storageKey, data) === false) {
+            throw new Error(`Could not persist data for '${this.moduleId}'`);
+        }
+        return value;
+    }
+
+    remove(key) {
+        if (typeof key !== 'string' || !key) {
+            throw new TypeError('Module storage keys must be non-empty strings');
+        }
+        const storage = this._storage();
+        if (!storage?.set || !storage?.remove) throw new Error('Profile storage is unavailable');
+        const data = this._read();
+        if (!Object.prototype.hasOwnProperty.call(data, key)) return false;
+        delete data[key];
+        if (Object.keys(data).length === 0) {
+            storage.remove(this.storageKey);
+        } else if (storage.set(this.storageKey, data) === false) {
+            throw new Error(`Could not persist data for '${this.moduleId}'`);
+        }
+        return true;
+    }
+
+    clear() {
+        const storage = this._storage();
+        if (!storage?.remove) throw new Error('Profile storage is unavailable');
+        const hadData = Object.keys(this._read()).length > 0;
+        storage.remove(this.storageKey);
+        return hadData;
+    }
+
+    hasData() {
+        return Object.keys(this._read()).length > 0;
+    }
+}
+
 // Everything a module registers while it runs — bus listeners, DOM
 // listeners, timers, arbitrary disposables — is recorded here so
 // unloadModule can tear it all down without the module having to
@@ -25,6 +109,7 @@ export class ModuleContext {
         this._abortController = new AbortController();
 
         this.hooks = new ScopedHooks(manager.hooks, moduleId);
+        this.storage = new ScopedModuleStorage(manager, moduleId);
     }
 
     // Aborted when the module unloads. Pass to fetch() and long-running
@@ -189,6 +274,8 @@ export class ScopedModules {
     install(url) { return this._manager.install(url); }
     installFromCode(code, options) { return this._manager.installFromCode(code, options); }
     uninstall(id) { return this._manager.uninstall(id); }
+    clearRelatedData(id) { return this._manager.clearRelatedData(id); }
+    hasRelatedData(id) { return this._manager.hasRelatedData(id); }
     loadFromURL(url, options) { return this._manager.loadFromURL(url, options); }
     loadFromCode(code, options) { return this._manager.loadFromCode(code, options); }
     loadOrReloadFromCode(code, options) {
@@ -216,6 +303,7 @@ export function createScopedGrid(engine, manager, context) {
         profileManager: engine.profileManager,
         modules: scopedModules,
         hooks: context.hooks,
+        storage: context.storage,
         ctx: context,
         moduleId: context.moduleId,
     };

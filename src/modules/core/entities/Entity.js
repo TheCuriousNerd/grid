@@ -5,6 +5,11 @@ export const DEFAULT_OBJECT_ROTATION_SPEED = 60;
 export const MAX_OBJECT_ROTATION_SPEED = 1440;
 const PERSISTENCE_TRANSFORM_OVERRIDE = Symbol.for('grid.entity.persistenceTransformOverride');
 
+// Bobbing: a subtle vertical hover. Phase advances in radians per second and
+// the amplitude is in world units.
+const BOB_SPEED = 1.5;
+const BOB_AMPLITUDE = 0.02;
+
 // Per-axis continuous rotation. `rotate` predates the X and Z toggles and keeps
 // its original meaning (the Y axis) so existing spaces, prefabs and property
 // patches load unchanged.
@@ -13,6 +18,8 @@ export const OBJECT_ROTATION_AXIS_FLAGS = Object.freeze({
     y: 'rotate',
     z: 'rotateZ'
 });
+
+const SPIN_AXES = Object.freeze(['x', 'y', 'z']);
 
 export function normalizeObjectRotationSpeed(value) {
     const numeric = Number(value);
@@ -115,15 +122,63 @@ export function getEntityPresentationSpin(entity) {
     return spin;
 }
 
+/**
+ * The live vertical hover produced by the Bob toggle, in world units, or 0
+ * when the object is not bobbing. Presentation state on the same terms as
+ * getEntityPresentationSpin: it never reaches the serialized position, and
+ * whichever runtime owns the mesh this frame is responsible for applying it.
+ */
+export function getEntityPresentationBob(entity) {
+    if (!entity || entity._suspendAmbientMotion === true) return 0;
+    const offset = Number(entity._ambientBob);
+    return Number.isFinite(offset) ? offset : 0;
+}
+
+/**
+ * How long an attachment runtime's last write keeps it the pose owner. Long
+ * enough that an oversubscribed scheduler running it at a reduced rate still
+ * holds the claim, short enough that a runtime which actually stopped hands
+ * the mesh back within a blink.
+ */
+const PARENT_ATTACHMENT_CLAIM_MS = 500;
+
+function nowMs() {
+    return globalThis.performance?.now?.() ?? Date.now();
+}
+
+/**
+ * Called by the Parent / Attachment runtime on every frame it writes the mesh.
+ * Owning the pose is something a runtime demonstrates by doing the work, not
+ * something the authored record asserts on its behalf.
+ */
+export function claimParentAttachmentPose(entity) {
+    if (entity) entity._parentAttachmentClaimedAt = nowMs();
+}
+
+export function releaseParentAttachmentPose(entity) {
+    if (entity) entity._parentAttachmentClaimedAt = null;
+}
+
 function parentAttachmentOwnsMeshTransform(entity) {
     if (entity?._suspendParentAttachment === true) return false;
     const components = entity?.data?.components;
     if (!Array.isArray(components)) return false;
-    return components.some((component) =>
+    const authored = components.some((component) =>
         component?.type === 'parent-attachment'
         && component.enabled !== false
         && component.properties
     );
+    if (!authored) return false;
+    // An authored component is not a running one. If its runtime never
+    // started, was disabled, or the scheduler stopped calling it, nothing
+    // else writes this mesh — so the base entity takes the pose back rather
+    // than leaving the object frozen with its Spinner still ticking.
+    // Strictly a number: a released claim is null, and `Number(null)` is 0,
+    // which reads as a fresh claim while the clock is still under half a
+    // second old.
+    const claimedAt = entity._parentAttachmentClaimedAt;
+    return typeof claimedAt === 'number' && Number.isFinite(claimedAt)
+        && nowMs() - claimedAt < PARENT_ATTACHMENT_CLAIM_MS;
 }
 
 export class Entity {
@@ -250,9 +305,18 @@ export class Entity {
      */
     _advanceAmbientSpin(deltaTime) {
         const tumble = this.data?.animate === true;
-        const axes = ['x', 'y', 'z'].filter((axis) =>
-            this.data?.[OBJECT_ROTATION_AXIS_FLAGS[axis]] === true);
-        if (!tumble && !axes.length) {
+        // This runs for every object on every frame, so the far more common
+        // idle case allocates nothing. The axis list used to be rebuilt by
+        // filter() before the early return, which at a few thousand objects
+        // is hundreds of thousands of throwaway arrays a second.
+        let rotating = false;
+        for (let index = 0; index < SPIN_AXES.length; index++) {
+            if (this.data?.[OBJECT_ROTATION_AXIS_FLAGS[SPIN_AXES[index]]] === true) {
+                rotating = true;
+                break;
+            }
+        }
+        if (!tumble && !rotating) {
             this._ambientSpin = null;
             return null;
         }
@@ -272,21 +336,42 @@ export class Entity {
         const step = THREE.MathUtils.degToRad(
             normalizeObjectRotationSpeed(this.data.rotationSpeed)
         ) * elapsed;
-        for (const axis of axes) spin[axis] += step;
         // A full turn is the identity, so wrapping keeps a long session from
         // losing angular precision to an ever-growing phase.
         const turn = Math.PI * 2;
-        for (const axis of ['x', 'y', 'z']) spin[axis] %= turn;
+        for (let index = 0; index < SPIN_AXES.length; index++) {
+            const axis = SPIN_AXES[index];
+            if (this.data?.[OBJECT_ROTATION_AXIS_FLAGS[axis]] === true) spin[axis] += step;
+            spin[axis] %= turn;
+        }
         return spin;
+    }
+
+    /**
+     * Advance the bob phase for the Bob toggle. Like the ambient spin this is
+     * visual-only, so a parented object can hover inside its attachment frame
+     * without drifting its saved position.
+     */
+    _advanceAmbientBob(deltaTime) {
+        if (this.data?.bob !== true) {
+            this._ambientBob = 0;
+            return 0;
+        }
+        const elapsed = Math.max(0, finiteTransformNumber(deltaTime, 0));
+        // A full cycle is the identity, so wrapping keeps a long session from
+        // losing precision to an ever-growing phase.
+        this._bobPhase = ((this._bobPhase || 0) + elapsed * BOB_SPEED) % (Math.PI * 2);
+        this._ambientBob = Math.sin(this._bobPhase) * BOB_AMPLITUDE;
+        return this._ambientBob;
     }
 
     onUpdate(deltaTime) {
         // Ambient motion is suspended while a transform gizmo is attached so the
         // gizmo's mesh write-back can't absorb a spin or bob offset into the
         // real transform.
-        const spin = this._suspendAmbientMotion === true
-            ? null
-            : this._advanceAmbientSpin(deltaTime);
+        const suspended = this._suspendAmbientMotion === true;
+        const spin = suspended ? null : this._advanceAmbientSpin(deltaTime);
+        const bob = suspended ? 0 : this._advanceAmbientBob(deltaTime);
 
         // Sync the serialized fallback transform unless Parent / Attachment
         // owns the visual pose. Module reloads can change update order, so the
@@ -306,18 +391,15 @@ export class Entity {
                 // Post-multiplying turns the object around its own axes, so a
                 // non-uniformly scaled object spins rigidly instead of shearing.
                 if (spin) {
+                    this._spinQuaternion ??= new THREE.Quaternion();
                     this.mesh.quaternion.multiply(
-                        new THREE.Quaternion().setFromEuler(spin));
+                        this._spinQuaternion.setFromEuler(spin));
                 }
-            }
-
-            // Bobbing: subtle vertical hover, toggleable per object in the
-            // Properties panel (data.bob). Visual-only — the entity's real
-            // position is untouched.
-            if (!attachmentOwnsTransform && this.data.bob
-                && this._suspendAmbientMotion !== true) {
-                this._bobPhase = (this._bobPhase || 0) + deltaTime * 1.5;
-                this.mesh.position.y += Math.sin(this._bobPhase) * 0.02;
+                // Bobbing is toggleable per object in the Properties panel
+                // (data.bob). Visual-only — the entity's real position is
+                // untouched. Parent / Attachment applies it in the chain
+                // instead whenever it owns the pose.
+                if (bob) this.mesh.position.y += bob;
             }
 
             // Keep the name tag pinned below the object regardless of the

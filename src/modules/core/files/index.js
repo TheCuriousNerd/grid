@@ -53,11 +53,13 @@ const FILE_VISUAL_METHODS = [
     'onHoverEnd',
     '_reloadImagePreview',
     '_loadImagePreview',
+    '_imagePreviewCurrent',
     '_createAnimatedWorldTexture',
     '_mountAnimatedImageSource',
     '_updateAnimatedImageTexture',
     '_decodeAnimatedImageFrame',
-    '_disposeImagePreview'
+    '_disposeImagePreview',
+    'applyImagePreviewLimit'
 ];
 
 const MODEL_PREVIEW_METHODS = [
@@ -185,6 +187,12 @@ export default {
                     updatedAt: Date.now()
                 });
             }
+            // A download waiting for its provider to come online must outlive
+            // a core.files reload, or reloading silently strands it.
+            for (const wait of previous.providerWaits || []) {
+                if (!wait?.hash) continue;
+                this.manager._providerWaits.set(wait.hash, { ...wait });
+            }
         }
         await this.manager.init();
         this.missingFilesWindow = new MissingFilesWindow(grid);
@@ -288,6 +296,7 @@ export default {
         this.api.clearOldRemoteData = this.api.clearOldRemoteData.bind(this);
         this.api.getDownloadCachePolicy = this.api.getDownloadCachePolicy.bind(this);
         this.api.getModelPreviewLimitBytes = this.api.getModelPreviewLimitBytes.bind(this);
+        this.api.getPreviewLimits = this.api.getPreviewLimits.bind(this);
         this.api.setDownloadCachePolicy = this.api.setDownloadCachePolicy.bind(this);
         this.api.applyAnimationLoop = this.api.applyAnimationLoop.bind(this);
         this.api.applyAutoplay = this.api.applyAutoplay.bind(this);
@@ -310,11 +319,21 @@ export default {
                 pendingDirectorySpawns: this.manager.pendingDirectorySpawns,
                 autoDownloadQueue: [...this.manager.autoDownloadQueue.values()]
                     .map((queued) => ({ ...queued })),
-                resumeTransfers: [...this.manager.transfers.values()]
-                    .filter((transfer) => ['queued', 'downloading', 'verifying'].includes(transfer.state))
+                providerWaits: [...this.manager._providerWaits.values()]
+                    .map((wait) => ({ ...wait })),
+                // `starting` records live only in transfersByHash: the request
+                // reserved its hash and is still awaiting storage or admission.
+                // They resume like any other in-flight transfer.
+                resumeTransfers: [
+                    ...this.manager.transfers.values(),
+                    ...[...this.manager.transfersByHash.values()]
+                        .filter((transfer) => transfer.state === 'starting')
+                ]
+                    .filter((transfer) => ['starting', 'queued', 'downloading', 'verifying']
+                        .includes(transfer.state))
                     .map((transfer) => ({
                         fileId: transfer.fileId,
-                        provider: transfer.provider,
+                        provider: transfer.recordedProvider || transfer.provider,
                         automatic: transfer.automatic === true
                     }))
             }
@@ -475,6 +494,10 @@ export default {
 
         getModelPreviewLimitBytes() {
             return this.manager.getModelPreviewLimitBytes();
+        },
+
+        getPreviewLimits() {
+            return this.manager.getPreviewLimits();
         },
 
         async setDownloadCachePolicy(policy, options = {}) {

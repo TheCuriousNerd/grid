@@ -4,6 +4,7 @@ import {
     resolveAttachmentWorldMatrix
 } from '../components/builtins/ParentAttachmentComponent.js';
 import { SelectionBoxHelper } from './SelectionBoxHelper.js';
+import { captureScrollOffsets, focusWithoutScrolling } from './ScrollPreservation.js';
 import {
     DEFAULT_SELECTION_HIGHLIGHT_COLOR,
     SELECTION_HIGHLIGHT_COLOR_SETTING,
@@ -1464,6 +1465,10 @@ export class ObjectsMenu {
         const activeFocus = this._captureListFocus(list, document.activeElement);
         const contextMenu = this.grid.modules.get('core.ui')?.contextMenu;
         const returnFocus = this._captureListFocus(list, contextMenu?.returnFocus);
+        // Every refresh rebuilds the rows, so the list has to be put back where
+        // the user left it: emptying it drops the scroll offset, and focus is
+        // reattached below to a row that may now be off screen.
+        const restoreScroll = captureScrollOffsets(list);
         this._clearHoverHighlight();
         list.innerHTML = '';
         const query = root._objectsMenuState?.query || '';
@@ -1495,6 +1500,7 @@ export class ObjectsMenu {
 
         if (filtered.length === 0) {
             this._renderEmptyState(list, current.length === 0, !!query);
+            restoreScroll();
             return;
         }
 
@@ -1502,6 +1508,7 @@ export class ObjectsMenu {
             list.appendChild(this._buildEntityRow(entity, root, depth, parentId));
         }
         this._updateSelectionSummary(root);
+        restoreScroll();
         this._restoreListFocus(list, activeFocus, true);
         if (contextMenu && returnFocus) {
             contextMenu.returnFocus = this._restoreListFocus(list, returnFocus, false);
@@ -1539,7 +1546,9 @@ export class ObjectsMenu {
             target = [...row.querySelectorAll('.objects-menu-tag')]
                 .find((chip) => chip.textContent === descriptor.tag);
         }
-        if (focus) target?.focus?.();
+        // Reattaching focus after a rebuild is bookkeeping, not navigation, so
+        // it must not scroll the row it lands on back into view.
+        if (focus) focusWithoutScrolling(target);
         return target || null;
     }
 
@@ -2093,6 +2102,13 @@ export class ObjectsMenu {
     // and Ctrl/Cmd+Shift+A clears it. Text fields keep their own select-all.
     _handleListShortcut(event, root) {
         if (isTextEntryTarget(event?.target)) return false;
+        if (event?.key === 'Delete' || event?.code === 'Delete') {
+            const interactions = this._worldInteractions();
+            if (!interactions?._onDeleteSelection || !this._selectionMap().size) return false;
+            event.preventDefault?.();
+            interactions._onDeleteSelection(event);
+            return true;
+        }
         if (isDeselectAllShortcut(event)) {
             event.preventDefault?.();
             this._clearRowSelection(root);

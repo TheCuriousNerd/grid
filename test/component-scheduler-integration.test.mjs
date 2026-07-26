@@ -1,9 +1,13 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import * as THREE from 'three';
 
 import { ModuleManager } from '../src/core/ModuleManager.js';
 import { ComponentRegistry } from '../src/modules/core/components/ComponentRegistry.js';
 import { ComponentRuntimeManager } from '../src/modules/core/components/ComponentRuntimeManager.js';
+import {
+    createParentAttachmentComponentDefinition
+} from '../src/modules/core/components/builtins/ParentAttachmentComponent.js';
 import CoreScene from '../src/modules/core/scene/index.js';
 
 function waitForAsyncWork(turns = 8) {
@@ -247,6 +251,87 @@ test('object runtimes in one active layer share the same space budget', async ()
     const snapshot = harness.manager.getProfilerSnapshot();
     assert.deepEqual(snapshot.spaces.map((space) => space.id), ['7']);
     assert.equal(snapshot.instances.filter((entry) => entry.status === 'throttled').length, 1);
+    harness.manager.destroy();
+});
+
+test('wide and deep attachment subtrees remain atomic when component CPU is exhausted', async () => {
+    const registry = new ComponentRegistry();
+    registry.register(createParentAttachmentComponentDefinition());
+    const harness = createHarness(registry, { activeLayer: 7 });
+    const makeObject = (id, parentObjectId = null, localX = 0) => ({
+        id,
+        visible: true,
+        position: new THREE.Vector3(),
+        rotation: new THREE.Euler(),
+        scale: new THREE.Vector3(1, 1, 1),
+        mesh: new THREE.Object3D(),
+        data: {
+            components: parentObjectId ? [component(
+                registry,
+                'parent-attachment',
+                `attachment-${id}`,
+                { parentObjectId, localX }
+            )] : []
+        }
+    });
+
+    const root = makeObject('hierarchy-root');
+    const wide = Array.from({ length: 48 }, (_, index) =>
+        makeObject(`wide-${String(index).padStart(2, '0')}`, root.id, index + 1));
+    const chain = [makeObject('chain-00', root.id, 100)];
+    for (let index = 1; index < 48; index++) {
+        chain.push(makeObject(
+            `chain-${String(index).padStart(2, '0')}`,
+            chain[index - 1].id,
+            1
+        ));
+    }
+    const all = [root, ...wide, ...chain];
+    for (const object of all) {
+        harness.entities.set(object.id, object);
+        harness.manager.attachObject(object);
+    }
+    await waitForAsyncWork();
+
+    // No ordinary budgeted task could run under these limits. Attachment
+    // transforms are structural, so every descendant must still update.
+    for (const scope of ['instance', 'type', 'space', 'global']) {
+        harness.manager.scheduler.budgets[scope].cpuMs = 0;
+    }
+    root.position.x = 10;
+    for (let frame = 0; frame < 3; frame++) {
+        harness.manager.runScheduledFrame(1 / 60);
+    }
+
+    for (let index = 0; index < wide.length; index++) {
+        assert.ok(Math.abs(wide[index].mesh.position.x - (11 + index)) < 1e-9,
+            `wide child ${index} follows the moved root`);
+    }
+    for (let index = 0; index < chain.length; index++) {
+        assert.ok(Math.abs(chain[index].mesh.position.x - (110 + index)) < 1e-9,
+            `deep child ${index} follows the moved root`);
+    }
+
+    // A selected intermediate parent is materialized in world space during a
+    // gesture. Everything below that sub-parent must follow it just as though
+    // the root of the whole graph were being moved.
+    const subParentIndex = 20;
+    const subParent = chain[subParentIndex];
+    subParent._suspendParentAttachment = true;
+    subParent.position.set(500, 0, 0);
+    subParent.mesh.position.copy(subParent.position);
+    harness.manager.runScheduledFrame(1 / 60);
+    for (let index = subParentIndex + 1; index < chain.length; index++) {
+        assert.ok(Math.abs(
+            chain[index].mesh.position.x - (500 + index - subParentIndex)
+        ) < 1e-9, `deep child ${index} follows the moved sub-parent`);
+    }
+
+    const profiles = harness.manager.getProfilerSnapshot().instances
+        .filter((entry) => entry.type === 'parent-attachment');
+    assert.equal(profiles.length, wide.length + chain.length);
+    assert.equal(profiles.every((entry) => !entry.disabled), true,
+        'shared budget pressure never permanently disables part of the hierarchy');
     harness.manager.destroy();
 });
 

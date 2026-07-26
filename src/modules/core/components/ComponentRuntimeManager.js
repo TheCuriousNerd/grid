@@ -1,5 +1,8 @@
 import { cloneJSON, createStableId } from './ComponentRegistry.js';
-import { ComponentScheduler } from './ComponentScheduler.js';
+import {
+    ComponentScheduler,
+    REQUIRED_COMPONENT_CPU
+} from './ComponentScheduler.js';
 import { AnimationBindingManager } from './AnimationBindingManager.js';
 import { RuntimeAuthorityPolicy } from './ComponentReplicationContract.js';
 import {
@@ -131,7 +134,13 @@ export class ComponentRuntimeManager {
         this.componentIndex = new Map();
         this.updating = new Set();
         this.activeMessages = new Set();
+        // Scheduler options are injectable so a harness can supply a controlled
+        // clock or budgets. The manager's own resolvers are applied last and are
+        // never overridable. Production passes nothing and gets the defaults.
         this.scheduler = new ComponentScheduler({
+            ...(options.scheduler && typeof options.scheduler === 'object'
+                ? options.scheduler
+                : {}),
             visibilityResolver: (task) => this._isScheduledRecordVisible(task.instanceId),
             distanceResolver: (task) => this._scheduledRecordDistance(task.instanceId)
         });
@@ -243,10 +252,14 @@ export class ComponentRuntimeManager {
         return String(host?.target?.id ?? 'active');
     }
 
-    attachObject(object) {
+    /**
+     * `loadedIds` lets a caller that already resolved the loaded entity set
+     * reuse it. SpaceManager rebuilds that Set on every call, so resolving it
+     * per object made a space load quadratic in its entity count.
+     */
+    attachObject(object, { loadedIds = this._loadedEntityIds() } = {}) {
         if (!object?.id || this._destroyed) return null;
         const spaces = this.grid.modules.get('core.spaces')?.api;
-        const loadedIds = this._loadedEntityIds();
         if (loadedIds instanceof Set && !loadedIds.has(object.id)) {
             this.detachObject(object.id);
             return null;
@@ -874,6 +887,8 @@ export class ComponentRuntimeManager {
                 id: localId,
                 taskId: entry.taskId || localIds.get(localId),
                 phase,
+                [REQUIRED_COMPONENT_CPU]:
+                    record.component?.type === 'parent-attachment',
                 before: mapDependency(entry.before),
                 after: mapDependency(entry.after),
                 continuous: entry.continuous === true,
@@ -1617,8 +1632,14 @@ export class ComponentRuntimeManager {
     }
 
     _syncSchedulerProfiles() {
-        const profiles = new Map((this.scheduler.getProfilerSnapshot()?.instances || [])
-            .map((entry) => [entry.id, entry]));
+        // Runs on every rendered frame, so it reads the cheap status map
+        // rather than the full profiler snapshot, which deep-clones an entry
+        // per component and made this cost grow with the object count.
+        this._schedulerStatuses = this.scheduler.getInstanceStatuses
+            ? this.scheduler.getInstanceStatuses(this._schedulerStatuses || new Map())
+            : new Map((this.scheduler.getProfilerSnapshot()?.instances || [])
+                .map((entry) => [entry.id, entry]));
+        const profiles = this._schedulerStatuses;
         for (const record of this.componentIndex.values()) {
             if (!record.scheduleHandle) continue;
             const profile = profiles.get(record.component?.id);
@@ -1631,7 +1652,8 @@ export class ComponentRuntimeManager {
                 };
                 record.scheduledFailure = { ...status, generation: record.generation };
                 record.status = status;
-            } else if (profile?.status === 'ready' && record.scheduledFailure) {
+            } else if (profile && profile.status !== 'error' && profile.status !== 'disabled'
+                && record.scheduledFailure) {
                 const scheduledFailure = record.scheduledFailure;
                 record.scheduledFailure = null;
                 if (scheduledFailure.generation === record.generation
@@ -2590,7 +2612,7 @@ export class ComponentRuntimeManager {
         const entities = this.grid.modules.get('core.entities');
         for (const id of loadedIds) {
             const object = entities?.api?.get?.(id);
-            if (object) this.attachObject(object);
+            if (object) this.attachObject(object, { loadedIds });
         }
     }
 

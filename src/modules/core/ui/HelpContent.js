@@ -269,6 +269,13 @@ const BUILT_IN_HELP_PAGES = [
                     widgets and dock them at the top or bottom, aligned left, center, or right.</li>
                 <li>Use a widget's own header controls to collapse or dismiss it when those actions are available.</li>
             </ul>
+            <h3>Minimap markers</h3>
+            <ul>
+                <li><strong>Point at a marker</strong> to see that object's name, what it is, and how far away it is.</li>
+                <li><strong>Right-click a marker</strong> for the same menu that object, file, or person gives you
+                    in the world, plus <strong>Go To</strong> for travelling there.</li>
+                <li>Right-clicking empty map space still opens the widget's own movement menu.</li>
+            </ul>
             <h3>Saved per profile</h3>
             <p>Visibility, collapse state, dock, free position, and movement lock are saved for the active
             profile. Hiding or removing a live widget does not erase that saved layout, so recreating the same
@@ -417,6 +424,9 @@ const BUILT_IN_HELP_PAGES = [
                     members of the group.</li>
                 <li><strong>Duplicate</strong> — press <kbd>Ctrl</kbd>/<kbd>Cmd</kbd>+<kbd>D</kbd>, choose
                     <strong>Edit → Clone</strong>, or hold <kbd>ALT</kbd> while dragging to pull off a copy.</li>
+                <li><strong>Delete</strong> — press <kbd>DELETE</kbd> to remove the selected object or group.
+                    Single- and multi-object confirmation warnings are configured separately under
+                    <strong>ESC → Settings → Object Deletion</strong>; group confirmation is on by default.</li>
                 <li><strong>Lock drag movement</strong> — use <strong>Edit → Lock Drag Movement</strong>
                     or the <strong>Lock movement</strong> toggle beside <strong>Hide object</strong> at the top
                     of an object’s Properties window to prevent accidental dragging.
@@ -555,8 +565,10 @@ const BUILT_IN_HELP_PAGES = [
             <p>Your Cyberdeck has a private <strong>Data</strong> tab for upload/download usage, current-space
             files, automatic download rules, the remote-cache cap, and clearing old remote data. Other users
             viewing your Cyberdeck never see these local metrics or settings.</p>
-            <p><strong>Data → Previews</strong> controls the largest 3D model file Grid will automatically parse
-            in-world. Higher limits can use several times more renderer and GPU memory.</p>
+            <p><strong>Data → Previews</strong> controls what Grid renders automatically: the largest 3D model
+            file it will parse in-world (up to 5 GiB) and the vertex budget that model may use, plus the largest
+            image file it will decode and the texture resolution still and animated pictures are resampled to.
+            Higher limits can use several times more renderer and GPU memory.</p>
             <p>In the desktop app, <strong>Data → Storage Rules</strong> can reference a large local file dropped
             directly into Grid instead of making a second managed copy. This still reads the whole file once
             to calculate its content hash. During a folder import, each file at or above the reference threshold
