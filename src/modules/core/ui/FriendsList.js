@@ -216,7 +216,8 @@ export class FriendsList {
             statusDot.className = `status-dot status-${availability}`;
 
             const label = document.createElement('span');
-            label.textContent = friend.alias || presence.name || friend.publicKey?.slice(0, 8) || 'Friend';
+            label.textContent = friend.alias || presence.name || friend.name
+                || friend.publicKey?.slice(0, 8) || 'Friend';
 
             name.appendChild(statusDot);
             name.appendChild(label);
@@ -284,7 +285,8 @@ export class FriendsList {
 
     _dmFriend(friend) {
         if (!friend?.publicKey) return;
-        const title = friend.alias || friend.presence?.name || friend.publicKey.slice(0, 8);
+        const title = friend.alias || friend.presence?.name || friend.name
+            || friend.publicKey.slice(0, 8);
         const opened = this.ui?.api?.openChat?.({
             type: 'dm',
             publicKey: friend.publicKey,

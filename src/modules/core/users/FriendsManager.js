@@ -160,10 +160,18 @@ export class FriendsManager {
     }
 
     getFriends() {
-        return Array.from(this.friends.values()).map(friend => ({
-            ...friend,
-            presence: this.presenceSnapshots.get(friend.publicKey) || null
-        }));
+        // A stored friend is only {publicKey, status, added}; the snapshot
+        // that carried their name is gone once they disconnect. Fall back to
+        // the durable known-peer directory so an offline friend still has one.
+        return Array.from(this.friends.values()).map(friend => {
+            const known = this.users?.api?.getKnownPeer?.(friend.publicKey) || null;
+            return {
+                ...friend,
+                name: friend.name || known?.name || null,
+                lastSeen: friend.lastSeen || known?.lastSeen || null,
+                presence: this.presenceSnapshots.get(friend.publicKey) || null
+            };
+        });
     }
 
     isFriend(publicKey) {

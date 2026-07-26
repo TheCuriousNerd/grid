@@ -1,9 +1,20 @@
 export class UserManager {
+    // Directory cap. Eviction is oldest-seen-first and never drops a friend,
+    // so a long-lived install keeps the people it actually knows.
+    static KNOWN_PEER_LIMIT = 250;
+    static KNOWN_PEER_WRITE_DELAY = 500;
+
     constructor(grid) {
         this.grid = grid;
         this.profile = null;
         this.remoteUsers = new Map(); // userId -> user profile
+        this.knownPeers = new Map(); // publicKey -> { name, color, lastSeen }
         this.eventListeners = new Map(); // event -> Set<callback>
+
+        // Nothing may be written back before the stored directory has been
+        // read, or the first peer we meet would replace every earlier one.
+        this._knownPeersLoaded = false;
+        this._knownPeersWrite = null;
     }
 
     async init() {
@@ -42,6 +53,18 @@ export class UserManager {
             if (storage) {
                 storage.api.set('userProfile', this.profile);
             }
+        }
+
+        await this._loadKnownPeers();
+    }
+
+    destroy() {
+        // Flush rather than drop: a rename learned in the last half second is
+        // exactly the name an offline peer will be listed under next session.
+        if (this._knownPeersWrite) {
+            clearTimeout(this._knownPeersWrite);
+            this._knownPeersWrite = null;
+            this._writeKnownPeers();
         }
     }
 
@@ -91,6 +114,115 @@ export class UserManager {
         return this.profile;
     }
 
+    // --- Known-peer directory ---
+    //
+    // The remote-user roster is a LIVE view: removeRemoteUser drops a peer the
+    // moment it disconnects, and presence snapshots die with the connection.
+    // Nothing else survives a restart either — a persisted friend record is
+    // only {publicKey, status, added}, with no name in it. So every surface
+    // that names a peer who is not connected right now (layer access rules,
+    // object access rules, the friends list) had nothing left to print but the
+    // raw public key. This directory is the durable answer: the last display
+    // name and color we ever saw for a public key.
+
+    async _loadKnownPeers() {
+        const storage = this.grid.modules.get('core.storage');
+        if (!storage?.api?.getUserSettings) return;
+        try {
+            const settings = await storage.api.getUserSettings();
+            for (const record of settings?.knownPeers || []) {
+                if (!record?.publicKey) continue;
+                this.knownPeers.set(record.publicKey, {
+                    publicKey: record.publicKey,
+                    name: record.name || '',
+                    color: record.color || null,
+                    lastSeen: record.lastSeen || 0
+                });
+            }
+            this._knownPeersLoaded = true;
+        } catch (e) {
+            console.error('[Users] Failed to load known peers:', e);
+        }
+    }
+
+    // Records what we currently know about a peer. Safe to call on every
+    // presence tick: a write is only queued when the stored identity actually
+    // changes, because user settings are a serialized file write.
+    rememberPeer(record = {}) {
+        const publicKey = record.publicKey;
+        if (!publicKey || publicKey === this.profile?.publicKey) return null;
+
+        const name = typeof record.name === 'string' ? record.name.trim() : '';
+        const known = this.knownPeers.get(publicKey);
+        const next = {
+            publicKey,
+            name: name || known?.name || '',
+            color: record.color || known?.color || null,
+            lastSeen: Date.now()
+        };
+        this.knownPeers.set(publicKey, next);
+
+        if (!known || known.name !== next.name || known.color !== next.color) {
+            this._persistKnownPeers();
+        }
+        return next;
+    }
+
+    getKnownPeer(publicKey) {
+        return (publicKey && this.knownPeers.get(publicKey)) || null;
+    }
+
+    getKnownPeers() {
+        return Array.from(this.knownPeers.values());
+    }
+
+    forgetPeer(publicKey) {
+        if (!publicKey || !this.knownPeers.delete(publicKey)) return false;
+        this._persistKnownPeers();
+        return true;
+    }
+
+    _pruneKnownPeers() {
+        if (this.knownPeers.size <= UserManager.KNOWN_PEER_LIMIT) return;
+        const users = this.grid.modules.get('core.users');
+        const evictable = Array.from(this.knownPeers.values())
+            .filter((record) => !users?.api?.isFriend?.(record.publicKey))
+            .sort((left, right) => (left.lastSeen || 0) - (right.lastSeen || 0));
+        let excess = this.knownPeers.size - UserManager.KNOWN_PEER_LIMIT;
+        for (const record of evictable) {
+            if (excess <= 0) break;
+            this.knownPeers.delete(record.publicKey);
+            excess--;
+        }
+    }
+
+    _persistKnownPeers() {
+        if (!this._knownPeersLoaded) return;
+        if (this._knownPeersWrite) return;
+        // A room full of peers announces itself all at once; coalesce that
+        // burst into one settings write.
+        this._knownPeersWrite = setTimeout(() => {
+            this._knownPeersWrite = null;
+            this._writeKnownPeers();
+        }, UserManager.KNOWN_PEER_WRITE_DELAY);
+    }
+
+    _writeKnownPeers() {
+        if (!this._knownPeersLoaded) return;
+        const storage = this.grid.modules.get('core.storage');
+        if (!storage?.api?.setUserSetting) return;
+        this._pruneKnownPeers();
+        try {
+            const result = storage.api.setUserSetting(
+                'knownPeers', Array.from(this.knownPeers.values()));
+            result?.catch?.((e) => {
+                console.error('[Users] Failed to persist known peers:', e);
+            });
+        } catch (e) {
+            console.error('[Users] Failed to persist known peers:', e);
+        }
+    }
+
     // Remote user management
     addRemoteUser(user) {
         if (!user || !user.id) return;
@@ -99,6 +231,7 @@ export class UserManager {
             ...user,
             lastSeen: Date.now()
         });
+        this.rememberPeer(user);
         if (isNew) {
             this._emit('user-joined', user);
         } else {
