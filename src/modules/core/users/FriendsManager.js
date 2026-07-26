@@ -27,28 +27,41 @@ export class FriendsManager {
 
         await this._loadState();
 
-        if (this.network?.api?.on) {
-            this.network.api.on('friend-event', this._handleFriendEvent);
-        }
+        // core.users loads before core.network and core.presence, so neither
+        // exists yet on a cold start and subscribing here alone silently binds
+        // nothing — which left incoming friend requests and friend presence
+        // updates unreachable. Bind now for the hot-reload case, and again as
+        // each source module arrives. Both emitters keep listeners in a Set
+        // keyed by reference, so re-binding the same handler is a no-op.
+        this._bindSources();
+        this._onModuleLoaded = ({ id }) => {
+            if (id === 'core.network' || id === 'core.presence') this._bindSources();
+        };
+        this.grid.modules.on?.('module:loaded', this._onModuleLoaded);
+    }
 
-        if (this.presence?.api?.on) {
-            this.presence.api.on('presence-update', this._handlePresenceChange);
-            this.presence.api.on('user-enter', this._handlePresenceChange);
-            this.presence.api.on('user-leave', this._onUserLeave);
-            this.presence.api.on('status-change', this._handlePresenceChange);
-        }
+    _bindSources() {
+        this.network?.api?.on?.('friend-event', this._handleFriendEvent);
+
+        const presence = this.presence?.api;
+        presence?.on?.('presence-update', this._handlePresenceChange);
+        presence?.on?.('user-enter', this._handlePresenceChange);
+        presence?.on?.('user-leave', this._onUserLeave);
+        presence?.on?.('status-change', this._handlePresenceChange);
     }
 
     destroy() {
-        if (this.network?.api?.off) {
-            this.network.api.off('friend-event', this._handleFriendEvent);
+        if (this._onModuleLoaded) {
+            this.grid.modules.off?.('module:loaded', this._onModuleLoaded);
+            this._onModuleLoaded = null;
         }
-        if (this.presence?.api?.off) {
-            this.presence.api.off('presence-update', this._handlePresenceChange);
-            this.presence.api.off('user-enter', this._handlePresenceChange);
-            this.presence.api.off('status-change', this._handlePresenceChange);
-            this.presence.api.off('user-leave', this._onUserLeave);
-        }
+        this.network?.api?.off?.('friend-event', this._handleFriendEvent);
+
+        const presence = this.presence?.api;
+        presence?.off?.('presence-update', this._handlePresenceChange);
+        presence?.off?.('user-enter', this._handlePresenceChange);
+        presence?.off?.('status-change', this._handlePresenceChange);
+        presence?.off?.('user-leave', this._onUserLeave);
         this.eventListeners.clear();
     }
 
@@ -108,6 +121,15 @@ export class FriendsManager {
         this.incomingRequests.delete(fromPublicKey);
         this._emit('request-rejected', { publicKey: fromPublicKey });
         this._persist();
+    }
+
+    // Withdraw a request we sent. Local only: the far side may already have
+    // seen it, and there is no retraction event for a request in the protocol.
+    cancelFriendRequest(targetPublicKey) {
+        if (!this.outgoingRequests.delete(targetPublicKey)) return false;
+        this._emit('request-cancelled', { publicKey: targetPublicKey });
+        this._persist();
+        return true;
     }
 
     blockUser(publicKey) {
