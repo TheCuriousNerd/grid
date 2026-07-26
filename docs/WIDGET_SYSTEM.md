@@ -104,11 +104,11 @@ singletons by default, so omitting `id` uses the kind as the instance id.
 | `owner` | `null` | Owning module id; external modules should pass `grid.moduleId`. |
 | `replace` | `false` | Allow replacing a kind registered by another owner. |
 | `label` | `null` | User-facing name and default title. |
-| `description` | `''` | Description shown in Settings. |
+| `description` | `''` | Description shown in Cyberdeck → Settings → Widgets. |
 | `defaultPlacement` | `top-right` | Initial placement for new users. |
 | `defaultVisible` | `true` | Initial visibility. |
 | `defaultCollapsed` | `false` | Initial collapsed state. |
-| `configurable` | `true` | Include the instance in Settings > Widgets. |
+| `configurable` | `true` | Include the instance in Cyberdeck → Settings → Widgets. |
 | `singleton` | `true` | Use the kind as the default instance id. |
 
 A builder or `createWidget()` override may supply:
@@ -175,7 +175,8 @@ screen coordinates.
 
 Dragging a widget header moves it out of its placement region and stores a
 free `x`/`y` position. The manager clamps free positions to the viewport,
-including after a resize. Selecting a placement in Settings, or calling
+including after a resize. Selecting a placement in Cyberdeck → Settings →
+Widgets, or calling
 `setPlacement()`, docks the widget back into that region and clears its free
 coordinates. Buttons and form controls in the header do not start a drag.
 
@@ -189,7 +190,8 @@ coordinates, and movement lock state by stable instance id in
 profile-namespaced local storage under `widgetLayout:v1`.
 Saved state wins over kind defaults and creation overrides. Removing an
 instance leaves this preference intact so recreating the same id restores its
-layout. Configurable live widgets appear automatically in Settings > Widgets.
+layout. Configurable live widgets appear automatically in
+Cyberdeck → Settings → Widgets.
 
 ## Ownership and hot reload
 
