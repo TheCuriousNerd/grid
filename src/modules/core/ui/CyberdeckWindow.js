@@ -1034,7 +1034,12 @@ export class CyberdeckWindow {
         const desktopWin = [...this.windowManager.windows].find(
             (w) => w.kind === 'cyberdeck' && !w.entityId && w.params?.user === myKey);
         if (desktopWin) {
-            desktopWin.close();
+            // A minimized deck is still in windows and still matches here, so
+            // closing it outright would discard a window the user only parked
+            // in the dock. Toggling it brings it back instead — the same shape
+            // every other kind toggle uses (help, inventory, space map).
+            if (desktopWin.minimized) desktopWin.activate();
+            else desktopWin.close();
             return;
         }
         this.open();
