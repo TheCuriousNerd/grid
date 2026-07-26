@@ -475,6 +475,21 @@ test('signed targeted messages cover the sender clock id and verified events add
     assert.equal(Number.isFinite(signedInput.timestamp), true);
     assert.equal(directMessage.peerId, 'peer-1');
 
+    manager.peers = [{ id: 'stale-peer-id', publicKey: 'peer-key' }];
+    let keyAddressedMessage = null;
+    manager.sendMessage = (peerId, data, options) => {
+        keyAddressedMessage = { peerId, data, options };
+    };
+    await manager.sendSignedToPublicKey(
+        'peer-key',
+        'space-layer-request',
+        { requestId: 'request-1' }
+    );
+    assert.equal(keyAddressedMessage.peerId, 'stale-peer-id');
+    assert.equal(keyAddressedMessage.options.targetPublicKey, 'peer-key');
+    assert.equal(keyAddressedMessage.data.signed, true);
+    assert.equal(keyAddressedMessage.data.data.type, 'space-layer-request');
+
     manager.peers = [{ id: 'peer-1', publicKey: 'peer-key' }];
     let typedEvent = null;
     manager.on('component-runtime-v1', (event) => { typedEvent = event; });
@@ -504,6 +519,43 @@ test('signed targeted messages cover the sender clock id and verified events add
     assert.equal(typedEvent.receiverClockId, 'clock-server-local');
     assert.equal(typedEvent.verified, true);
     assert.equal(typedEvent.signer, 'peer-key');
+});
+
+test('layer menu preserves the spaces failure notice and only announces completed entry', async () => {
+    const notifications = [];
+    let enterResult = false;
+    const grid = {
+        modules: {
+            get(id) {
+                if (id === 'core.ui') {
+                    return { api: { showNotification: (message) => notifications.push(message) } };
+                }
+                if (id === 'core.spaces') {
+                    return { api: { enterUserLayer: async () => enterResult } };
+                }
+                if (id === 'core.presence') {
+                    return {
+                        api: {
+                            getPresence: () => ({
+                                layers: [{ id: 0, name: 'Home' }]
+                            })
+                        }
+                    };
+                }
+                return null;
+            }
+        }
+    };
+    const manager = new NetworkManager(grid);
+    const [home] = manager._buildEnterLayerSubmenu('owner-key');
+
+    await home.action();
+    assert.deepEqual(notifications, [],
+        'a failed entry keeps the detailed notification emitted by SpaceManager visible');
+
+    enterResult = true;
+    await home.action();
+    assert.deepEqual(notifications, ['Entered Home']);
 });
 
 test('network clock falls back when its last valid sample is stale', () => {

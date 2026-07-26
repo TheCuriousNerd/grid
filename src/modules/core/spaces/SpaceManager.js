@@ -2208,14 +2208,37 @@ export class SpaceManager {
             resolveEntryCompletion();
         };
         this._pendingLayerEntry = entry;
-        const sent = network.api.sendToPublicKey(publicKey, {
-            type: 'space-layer-request',
+        const requestPayload = {
             requestId,
             ownerPublicKey: publicKey,
             layerId
-        });
+        };
+        // Register the waiter before sending. A colocated peer can answer within
+        // the same turn, especially in tests or over a loopback server.
+        const responsePromise = this._waitForLayerResponse(requestId, publicKey);
+        let sent;
+        try {
+            sent = network.api.sendSignedToPublicKey
+                ? await network.api.sendSignedToPublicKey(
+                    publicKey,
+                    'space-layer-request',
+                    requestPayload
+                )
+                : network.api.sendToPublicKey(publicKey, {
+                    type: 'space-layer-request',
+                    ...requestPayload
+                });
+        } catch (error) {
+            this._cancelLayerResponse(requestId);
+            finishEntry();
+            console.error('[Spaces] Failed to send layer request:', error);
+            const ui = this.grid.modules.get('core.ui');
+            ui?.api?.showNotification?.('Layer request could not be sent', 2500);
+            return false;
+        }
 
         if (!sent) {
+            this._cancelLayerResponse(requestId);
             finishEntry();
             const ui = this.grid.modules.get('core.ui');
             ui?.api?.showNotification?.('User is not reachable', 2500);
@@ -2224,7 +2247,7 @@ export class SpaceManager {
 
         let response;
         try {
-            response = await this._waitForLayerResponse(requestId, publicKey);
+            response = await responsePromise;
         } catch (e) {
             finishEntry();
             const ui = this.grid.modules.get('core.ui');
@@ -4879,6 +4902,15 @@ export class SpaceManager {
         });
     }
 
+    _cancelLayerResponse(requestId) {
+        const pending = this.pendingLayerRequests.get(requestId);
+        if (!pending) return false;
+        clearTimeout(pending.timer);
+        this.pendingLayerRequests.delete(requestId);
+        pending.resolve(null);
+        return true;
+    }
+
     _onLayerResponse(message) {
         const data = message?.payload;
         const requestId = data?.requestId;
@@ -4895,7 +4927,7 @@ export class SpaceManager {
             || !message.signer
             || message.signer !== pending.expectedOwner
             || data.ownerPublicKey !== pending.expectedOwner
-            || senderPublicKey !== message.signer
+            || (senderPublicKey && senderPublicKey !== message.signer)
             || !Number.isFinite(signedAt)
             || signedAt < now - WORLD_REPLACEMENT_MAX_AGE_MS
             || signedAt > now + WORLD_REPLACEMENT_MAX_FUTURE_MS) {
@@ -4915,8 +4947,11 @@ export class SpaceManager {
     }
 
     async _onLayerRequest(data) {
-        const requestId = data?.requestId;
-        const layerId = data?.layerId ?? 0;
+        const payload = data?.payload && data?.type === 'space-layer-request'
+            ? data.payload
+            : data;
+        const requestId = payload?.requestId;
+        const layerId = payload?.layerId ?? 0;
         const fromPeerId = data?.fromPeerId;
         if (!requestId || !fromPeerId) return;
 
@@ -4933,13 +4968,32 @@ export class SpaceManager {
         const currentUser = users?.api?.getCurrentUser?.();
 
         // Ignore requests that target a different owner key.
-        if (data.ownerPublicKey && currentUser?.publicKey && data.ownerPublicKey !== currentUser.publicKey) {
+        if (payload.ownerPublicKey
+            && currentUser?.publicKey
+            && payload.ownerPublicKey !== currentUser.publicKey) {
             return;
         }
 
         const network = this.grid.modules.get('core.network');
         const requesterPeer = network?.api?.getPeerById?.(fromPeerId);
-        const requesterPublicKey = requesterPeer?.publicKey || null;
+        const requesterPublicKey = data?.verified === true && data?.signer
+            ? data.signer
+            : requesterPeer?.publicKey || null;
+
+        const sendResponse = async (responsePayload) => {
+            if (requesterPublicKey && network?.api?.sendSignedToPublicKey) {
+                return await network.api.sendSignedToPublicKey(
+                    requesterPublicKey,
+                    'space-layer-response',
+                    responsePayload
+                );
+            }
+            return await network?.api?.sendSignedToPeer?.(
+                fromPeerId,
+                'space-layer-response',
+                responsePayload
+            );
+        };
 
         const permissions = this.grid.modules.get('core.permissions');
         let allowed = !!requesterPublicKey;
@@ -4951,7 +5005,7 @@ export class SpaceManager {
         }
 
         if (!allowed) {
-            await network?.api?.sendSignedToPeer?.(fromPeerId, 'space-layer-response', {
+            await sendResponse({
                 requestId,
                 ownerPublicKey: currentUser?.publicKey || null,
                 layerId,
@@ -4962,7 +5016,7 @@ export class SpaceManager {
 
         const snapshot = this._snapshotLayer(layerId);
         const accessLevel = permissions?.api?.getLevel?.(requesterPublicKey, layerId) ?? 1;
-        await network?.api?.sendSignedToPeer?.(fromPeerId, 'space-layer-response', {
+        await sendResponse({
             requestId,
             ownerPublicKey: currentUser?.publicKey || null,
             layerId,

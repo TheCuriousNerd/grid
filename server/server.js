@@ -2888,7 +2888,34 @@ async function startServerLocked(preferredPort, DATA_DIR, staticDir, releaseData
     // peer-joined/peer-left events. Included in the welcome peer list so
     // late-joining clients see cross-server peers. Each entry remembers which
     // mesh link it came from so the roster can be cleaned when that link dies.
-    const remotePeers = new Map(); // peerId -> { payload, via }
+    const remotePeers = new Map(); // peerId -> { payload, via, seenAt }
+
+    // Public keys are stable across renderer reconnects; server-assigned peer
+    // ids are not. Key-addressed actions therefore resolve the newest live
+    // session at the final routing boundary instead of trusting a possibly
+    // stale id captured by the sender's roster.
+    const findLocalTarget = (targetId, targetPublicKey) => {
+        const local = Array.from(clients.values());
+        if (targetPublicKey) {
+            const byKey = local
+                .filter((client) => client.user?.publicKey === targetPublicKey)
+                .at(-1);
+            if (byKey) return byKey;
+        }
+        return targetId ? local.find((client) => client.id === targetId) || null : null;
+    };
+
+    const findRemoteTarget = (targetId, targetPublicKey) => {
+        if (targetPublicKey) {
+            let newest = null;
+            for (const entry of remotePeers.values()) {
+                if (entry.payload?.publicKey !== targetPublicKey) continue;
+                if (!newest || entry.seenAt >= newest.seenAt) newest = entry;
+            }
+            if (newest) return newest;
+        }
+        return targetId ? remotePeers.get(targetId) || null : null;
+    };
 
     const tryListen = (port) => {
         return new Promise((resolve, reject) => {
@@ -3008,14 +3035,24 @@ async function startServerLocked(preferredPort, DATA_DIR, staticDir, releaseData
 
                         p2pManager.on('message', (msg, info) => {
                             // Targeted messages: deliver to the local client only.
-                            if (msg.type === 'direct-message' && msg.targetId) {
-                                const target = Array.from(clients.values()).find(c => c.id === msg.targetId);
+                            // The public-key fallback survives a renderer reconnect
+                            // between roster discovery and delivery.
+                            if ((msg.type === 'direct-message' || msg.type === 'ping')
+                                && (msg.targetId || msg.targetPublicKey)) {
+                                const target = findLocalTarget(msg.targetId, msg.targetPublicKey);
                                 if (target) {
-                                    target.ws.send(JSON.stringify({
-                                        type: 'direct-message',
-                                        from: msg.from,
-                                        data: msg.data
-                                    }));
+                                    target.ws.send(JSON.stringify(msg.type === 'ping'
+                                        ? {
+                                            type: 'ping',
+                                            from: msg.from,
+                                            fromName: msg.fromName,
+                                            fromPublicKey: msg.fromPublicKey
+                                        }
+                                        : {
+                                            type: 'direct-message',
+                                            from: msg.from,
+                                            data: msg.data
+                                        }));
                                 }
                                 return;
                             }
@@ -3026,7 +3063,11 @@ async function startServerLocked(preferredPort, DATA_DIR, staticDir, releaseData
                                 // must not enter the remote roster.
                                 const isLocal = Array.from(clients.values()).some(c => c.id === msg.payload.id);
                                 if (isLocal) return;
-                                remotePeers.set(msg.payload.id, { payload: msg.payload, via: info?.peerId });
+                                remotePeers.set(msg.payload.id, {
+                                    payload: msg.payload,
+                                    via: info?.peerId,
+                                    seenAt: Date.now()
+                                });
                             } else if (msg.type === 'peer-left' && msg.payload?.id) {
                                 remotePeers.delete(msg.payload.id);
                             }
@@ -3206,13 +3247,29 @@ async function startServerLocked(preferredPort, DATA_DIR, staticDir, releaseData
                         }
                     }
                 } else if (msg.type === 'ping') {
-                    if (msg.targetId) {
-                        const target = Array.from(clients.values()).find(c => c.id === msg.targetId);
+                    if (msg.targetId || msg.targetPublicKey) {
+                        const target = findLocalTarget(msg.targetId, msg.targetPublicKey);
+                        const sender = clients.get(ws);
                         if (target) {
                             target.ws.send(JSON.stringify({
                                 type: 'ping',
-                                from: clientId
+                                from: clientId,
+                                fromName: sender?.user?.name || null,
+                                fromPublicKey: sender?.user?.publicKey || null
                             }));
+                        } else if (p2pManager) {
+                            const remote = findRemoteTarget(msg.targetId, msg.targetPublicKey);
+                            const meshMessage = {
+                                type: 'ping',
+                                targetId: remote?.payload?.id || msg.targetId,
+                                targetPublicKey: msg.targetPublicKey || remote?.payload?.publicKey || null,
+                                from: clientId,
+                                fromName: sender?.user?.name || null,
+                                fromPublicKey: sender?.user?.publicKey || null
+                            };
+                            const routed = !!remote?.via
+                                && p2pManager.sendToPeer(remote.via, meshMessage);
+                            if (!routed) p2pManager.broadcastToMesh(meshMessage);
                         }
                     }
                 } else if (msg.type === 'latency-ping') {
@@ -3227,8 +3284,8 @@ async function startServerLocked(preferredPort, DATA_DIR, staticDir, releaseData
                     }));
                 } else if (msg.type === 'direct-message') {
                     // Send message to specific peer
-                    if (msg.targetId) {
-                        const target = Array.from(clients.values()).find(c => c.id === msg.targetId);
+                    if (msg.targetId || msg.targetPublicKey) {
+                        const target = findLocalTarget(msg.targetId, msg.targetPublicKey);
                         if (target) {
                             target.ws.send(JSON.stringify({
                                 type: 'direct-message',
@@ -3239,13 +3296,15 @@ async function startServerLocked(preferredPort, DATA_DIR, staticDir, releaseData
                             // Target is not local. Prefer the server link that
                             // announced this peer; flooding is only a fallback
                             // for an incomplete/stale roster route.
+                            const remote = findRemoteTarget(msg.targetId, msg.targetPublicKey);
                             const meshMessage = {
                                 type: 'direct-message',
-                                targetId: msg.targetId,
+                                targetId: remote?.payload?.id || msg.targetId,
+                                targetPublicKey: msg.targetPublicKey || remote?.payload?.publicKey || null,
                                 from: clientId,
                                 data: msg.data
                             };
-                            const route = remotePeers.get(msg.targetId)?.via;
+                            const route = remote?.via;
                             const directType = msg.data?.type || msg.data?.data?.type || '';
                             const isFileTransfer = typeof directType === 'string' &&
                                 directType.startsWith('file-fetch-');
