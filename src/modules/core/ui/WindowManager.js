@@ -36,6 +36,21 @@ const WORLD_SURFACE_COMPOSITING_OPAQUE_PUNCH = 'opaque-punch';
 // Matches the .grid-window chrome's border-radius so the punch-through
 // silhouette follows the frame's rounded corners.
 const PLACED_WINDOW_CORNER_RADIUS_PIXELS = 6;
+const REFUSE_WINDOW_DUPLICATION = () => null;
+
+function isPlainParamsObject(value) {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+    const prototype = Object.getPrototypeOf(value);
+    return prototype === Object.prototype || prototype === null;
+}
+
+function haveSameSerializedParams(left, right) {
+    try {
+        return JSON.stringify(left ?? null) === JSON.stringify(right ?? null);
+    } catch {
+        return false;
+    }
+}
 
 function finiteDimension(...values) {
     for (const value of values) {
@@ -230,6 +245,12 @@ export class WindowManager {
         // placements instead keep reconstruction data in profile-scoped
         // storage keyed by entity id; peers receive only a generic anchor.
         this.kinds = new Map();
+        // Some public window params name a live resource rather than passive
+        // presentation state. Those kinds can provide a copy transform so the
+        // generic entity duplicator does not alias one resource from two
+        // anchors. Kept separate so `kinds` remains the long-standing
+        // kind -> builder registry used by reload state and tests.
+        this.kindDuplicateParams = new Map();
         this.privatePlacementRecords = new Map();
         this._placing = false; // suppress self-adoption during _toggle3D
 
@@ -305,10 +326,20 @@ export class WindowManager {
     // previousKinds: window-kind registry carried across a ui hot reload,
     // so kinds registered by OTHER modules (e.g. core.network's panels)
     // survive; this module's own components re-register theirs fresh.
-    init(previousKinds = null) {
+    init(previousKinds = null, previousKindDuplicateParams = null) {
         if (previousKinds) {
             for (const [kind, builder] of previousKinds) {
                 this.kinds.set(kind, builder);
+            }
+        }
+        if (previousKindDuplicateParams) {
+            for (const [kind, duplicateParams] of previousKindDuplicateParams) {
+                // Keep fail-closed tombstones even while their producer is
+                // unloaded. Placed anchors outlive kind builders, and copying
+                // one during that gap must not alias a live session/resource.
+                if (typeof duplicateParams === 'function') {
+                    this.kindDuplicateParams.set(kind, duplicateParams);
+                }
             }
         }
 
@@ -443,10 +474,34 @@ export class WindowManager {
         this.styleEl?.remove();
         this.styleEl = null;
         this.kinds.clear();
+        this.kindDuplicateParams.clear();
     }
 
-    registerKind(kind, builder) {
+    registerKind(kind, builder, options = null) {
+        let duplicateParams = null;
+        let invalidDuplicateParams = false;
+        // The historical API accepted only kind+builder, so tolerate null and
+        // unrelated legacy extra arguments. Once an options object explicitly
+        // names a policy, though, an invalid value must refuse duplication
+        // instead of silently restoring the unsafe copy-by-alias behavior.
+        if (options && (typeof options === 'object' || typeof options === 'function')) {
+            try {
+                duplicateParams = options.duplicateParams;
+                invalidDuplicateParams = duplicateParams != null
+                    && typeof duplicateParams !== 'function';
+            } catch {
+                invalidDuplicateParams = true;
+            }
+        }
+
         this.kinds.set(kind, builder);
+        if (typeof duplicateParams === 'function') {
+            this.kindDuplicateParams.set(kind, duplicateParams);
+        } else if (invalidDuplicateParams) {
+            this.kindDuplicateParams.set(kind, REFUSE_WINDOW_DUPLICATION);
+        } else {
+            this.kindDuplicateParams.delete(kind);
+        }
 
         // Adopt placed window entities of this kind that have no live view
         // yet — after the registering module hot-reloads, the entities are
@@ -471,12 +526,44 @@ export class WindowManager {
             const manager = this.grid.modules.get('core.ui')?.windowManager || this;
             if (manager.kinds.get(kind) !== builder) return;
             manager.kinds.delete(kind);
+            if (manager.kindDuplicateParams.has(kind)) {
+                manager.kindDuplicateParams.set(kind, REFUSE_WINDOW_DUPLICATION);
+            }
             for (const win of [...manager.windows]) {
                 if (win.kind !== kind) continue;
                 if (win.entityId) manager._detach(win);
                 else manager._discard(win);
             }
         };
+    }
+
+    /**
+     * Return replacement params for a newly duplicated public window anchor.
+     * `undefined` means the kind has no special policy; `null` vetoes a copy.
+     * A registered policy must return JSON-serializable object params so a
+     * module cannot accidentally put live DOM/session state on the entity.
+     */
+    duplicateWindowParams(kind, params, context = {}) {
+        const duplicateParams = this.kindDuplicateParams.get(kind);
+        if (!duplicateParams) return undefined;
+        let replacement;
+        try {
+            replacement = duplicateParams(params, context);
+            // This duplication seam is deliberately synchronous. Treat a
+            // thenable as an invalid policy result, and observe native Promise
+            // rejection so a mistaken async callback cannot become an
+            // unrelated unhandled-rejection failure later.
+            if (replacement && typeof replacement.then === 'function') {
+                Promise.resolve(replacement).catch(() => {});
+                return null;
+            }
+            if (!isPlainParamsObject(replacement)) return null;
+            const serialized = JSON.stringify(replacement);
+            const parsed = JSON.parse(serialized);
+            return isPlainParamsObject(parsed) ? parsed : null;
+        } catch {
+            return null;
+        }
     }
 
     // A core:window entity appeared (persistence reload or a peer placed
@@ -505,6 +592,45 @@ export class WindowManager {
         const params = privatePlacement ? privateRecord?.params : entity.data?.params;
         const builder = this.kinds.get(kind);
         if (!builder) return; // unknown content: placeholder panel stays
+        const storedWidth = Number(entity.data?.width);
+        const storedHeight = Number(entity.data?.height);
+
+        // Deleting/retracting an owned public anchor returns its live window to
+        // the desktop. Undo may then respawn that exact entity id. Reattach the
+        // existing window so live producer state (notably a browser guest) is
+        // not stranded in a stale desktop copy while a blank second view is
+        // built for the restored anchor.
+        const returningWindow = !privatePlacement && ownsEntity
+            ? [...this.windows].find((win) => (
+                !win.entityId
+                && win.ownsEntity
+                && win.lastEntityId === entity.id
+                && win.kind === kind
+                && haveSameSerializedParams(win.params, params)
+            ))
+            : null;
+        if (returningWindow) {
+            returningWindow.params = params;
+            // This bypasses the ordinary place button, so normalize the same
+            // desktop-only state that _toggle3D normally clears. The restored
+            // public anchor is authoritative even if the returned window was
+            // temporarily marked private on the desktop.
+            if (returningWindow.minimized) {
+                this._restoreMinimized(returningWindow, { focus: false });
+            }
+            if (returningWindow.preMaximize !== null) {
+                this._toggleMaximize(returningWindow, { maximized: false });
+            }
+            returningWindow.setPrivatePlacement(false);
+            if (Number.isFinite(storedWidth) && storedWidth > 0) {
+                returningWindow.el.style.width = `${storedWidth}px`;
+            }
+            if (Number.isFinite(storedHeight) && storedHeight > 0) {
+                returningWindow.el.style.height = `${storedHeight}px`;
+            }
+            this._attachTo3D(returningWindow, entity);
+            return;
+        }
 
         const options = builder(params || {}, { entity, adopting: true });
         if (!options) {
@@ -525,8 +651,6 @@ export class WindowManager {
         // reload, a core.ui hot reload, or a kind re-registration would silently
         // snap every resized window back to its builder's default. A legacy
         // anchor from before sizes were committed simply has neither field.
-        const storedWidth = Number(entity.data?.width);
-        const storedHeight = Number(entity.data?.height);
         const win = this.create({
             ...options,
             ...(Number.isFinite(storedWidth) && storedWidth > 0 ? { width: storedWidth } : {}),
@@ -2019,6 +2143,7 @@ export class WindowManager {
             placeable: isPlaceable,
             privatePlacement: isPrivatePlacement,
             entityId: null,
+            lastEntityId: null,
             ownsEntity: false,
             cssObj: null,
             prev2D: null,
@@ -2928,6 +3053,7 @@ export class WindowManager {
 
         this._ensureCss3d();
         win.entityId = entity.id;
+        win.lastEntityId = entity.id;
         win.prev2D = { left: win.el.style.left, top: win.el.style.top };
         // Screen-position offsets would displace the element inside the 3D
         // transform space; CSS3DObject positions it via transform alone.
@@ -3111,6 +3237,7 @@ export class WindowManager {
         }
         this._removePlacedWindowPunch(win);
         win.placedWindowBaseVisible = null;
+        win.lastEntityId = win.entityId;
         win.entityId = null;
 
         document.body.appendChild(win.el);

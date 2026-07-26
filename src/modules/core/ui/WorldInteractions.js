@@ -1339,6 +1339,18 @@ export class WorldInteractions {
                 ?.cloneComponents?.(data.components) || data.components;
             this._remapDirectComponentObjectIds(data.components, entityIdMap);
         }
+        if (entity.type === 'core:window' && data.private !== true) {
+            const duplicatedParams = this.windowManager?.duplicateWindowParams?.(
+                data.kind,
+                data.params,
+                { entity }
+            );
+            // A kind may refuse duplication when it cannot safely mint an
+            // independent resource. Never fall back to the source params in
+            // that case: aliasing a live session is the unsafe outcome.
+            if (duplicatedParams === null) return null;
+            if (duplicatedParams !== undefined) data.params = duplicatedParams;
+        }
         data.position = {
             x: entity.position.x + offset.x,
             y: entity.position.y + offset.y,
@@ -1401,7 +1413,7 @@ export class WorldInteractions {
         const plannedRecords = targets.map((target) => ({
             source: target,
             data: this._cloneData(target, offset, plannedIdBySource)
-        }));
+        })).filter(({ data }) => data !== null);
         const componentIdBySourceId = new Map();
         for (const { source, data } of plannedRecords) {
             const sourceComponents = source.data?.components || [];

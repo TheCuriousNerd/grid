@@ -234,6 +234,41 @@ test('active effects use RenderPass, ShaderPass, and OutputPass with live unifor
     assert.deepEqual(statuses.at(-1), { state: 'ready', message: '' });
 });
 
+test('camera effects advance locally while the shared presentation clock is unavailable', () => {
+    let sharedTime = null;
+    const { manager } = createHarness({
+        getSharedTimeSeconds: () => sharedTime
+    });
+    assert.equal(manager.apply(Symbol('shared clock fallback'), {
+        preset: 'scanlines',
+        intensity: 1
+    }), true);
+
+    assert.equal(manager.render(0.25), true);
+    assert.equal(manager.effectPass.uniforms.uTime.value, 0.25);
+    assert.equal(manager.effectPass.uniforms.uFrame.value, 1);
+
+    sharedTime = undefined;
+    assert.equal(manager.render(0.5), true);
+    assert.equal(manager.effectPass.uniforms.uTime.value, 0.75);
+    assert.equal(manager.effectPass.uniforms.uFrame.value, 2);
+
+    sharedTime = 0;
+    assert.equal(manager.render(0.1), true);
+    assert.equal(manager.effectPass.uniforms.uTime.value, 0);
+    assert.equal(manager.effectPass.uniforms.uFrame.value, 0);
+
+    sharedTime = 12;
+    assert.equal(manager.render(0.1), true);
+    assert.equal(manager.effectPass.uniforms.uTime.value, 12);
+    assert.equal(manager.effectPass.uniforms.uFrame.value, 720);
+
+    sharedTime = null;
+    assert.equal(manager.render(0.25), true);
+    assert.equal(manager.effectPass.uniforms.uTime.value, 12.25);
+    assert.equal(manager.effectPass.uniforms.uFrame.value, 721);
+});
+
 test('owner tokens protect replacements from stale reset and local opt-out is live', () => {
     const { manager, renderer } = createHarness();
     const oldOwner = Symbol('old');

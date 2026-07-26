@@ -1063,6 +1063,25 @@ test('a shared panel is ephemeral and exposes separate sharing and control toggl
     assert.deepEqual(controlStates, [true]);
     assert.equal(control.textContent, 'Control');
 
+    assert.equal(content._gridBrowserPanel.setSharingState({
+        shareEnabled: false,
+        allowControl: true
+    }), true);
+    assert.equal(content._gridBrowserPanel.shareEnabled, false);
+    assert.equal(content._gridBrowserPanel.allowControl, false,
+        'a paused restore cannot retain remote control');
+    assert.equal(sharing.textContent, 'Paused');
+    assert.equal(control.textContent, 'View');
+
+    assert.equal(content._gridBrowserPanel.setSharingState({
+        shareEnabled: true,
+        allowControl: true
+    }), true);
+    assert.equal(content._gridBrowserPanel.shareEnabled, true);
+    assert.equal(content._gridBrowserPanel.allowControl, true);
+    assert.equal(sharing.textContent, 'LIVE');
+    assert.equal(control.textContent, 'Control');
+
     await content._gridBrowserPanel.release();
     assert.equal(activeSurfaces.at(-1), null);
 });
