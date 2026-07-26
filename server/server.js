@@ -18,6 +18,46 @@ const DATA_DIR_LOCK_INITIALIZATION_GRACE_MS = 30_000;
 const HTTP_HEADERS_TIMEOUT_MS = 60_000;
 const HTTP_REQUEST_INACTIVITY_TIMEOUT_MS = 2 * 60_000;
 const HTTP_STANDARD_REQUEST_TIMEOUT_MS = 5 * 60_000;
+const IDENTIFY_CHALLENGE_BYTES = 32;
+
+function isHexBytes(value, byteLength) {
+    return typeof value === 'string'
+        && value.length === byteLength * 2
+        && /^[0-9a-f]+$/i.test(value);
+}
+
+async function verifyIdentifyProof(proof, challenge, payload) {
+    const signer = proof?.signer;
+    const signature = proof?.signature;
+    const signedData = proof?.data;
+    if (!isHexBytes(challenge, IDENTIFY_CHALLENGE_BYTES)
+        || !isHexBytes(signer, 65)
+        || !isHexBytes(signature, 64)
+        || signedData?.type !== 'identify'
+        || signedData.challenge !== challenge
+        || signedData.payload?.publicKey !== signer
+        || JSON.stringify(signedData.payload) !== JSON.stringify(payload)) {
+        return false;
+    }
+
+    try {
+        const publicKey = await crypto.webcrypto.subtle.importKey(
+            'raw',
+            Buffer.from(signer, 'hex'),
+            { name: 'ECDSA', namedCurve: 'P-256' },
+            false,
+            ['verify']
+        );
+        return await crypto.webcrypto.subtle.verify(
+            { name: 'ECDSA', hash: 'SHA-256' },
+            publicKey,
+            Buffer.from(signature, 'hex'),
+            new TextEncoder().encode(JSON.stringify(signedData))
+        );
+    } catch {
+        return false;
+    }
+}
 
 function resolveDataDirectory(customDataDir) {
     let dataDir = customDataDir || path.join(process.cwd(), 'grid_data');
@@ -2889,32 +2929,44 @@ async function startServerLocked(preferredPort, DATA_DIR, staticDir, releaseData
     // late-joining clients see cross-server peers. Each entry remembers which
     // mesh link it came from so the roster can be cleaned when that link dies.
     const remotePeers = new Map(); // peerId -> { payload, via, seenAt }
+    const describeClient = (client) => ({
+        ...client.user,
+        id: client.id,
+        publicKeyVerified: client.publicKeyVerified === true
+    });
 
     // Public keys are stable across renderer reconnects; server-assigned peer
-    // ids are not. Key-addressed actions therefore resolve the newest live
-    // session at the final routing boundary instead of trusting a possibly
-    // stale id captured by the sender's roster.
+    // ids are not. Exact live ids remain authoritative. A key can recover a
+    // stale route only after that connection proves it controls the key.
     const findLocalTarget = (targetId, targetPublicKey) => {
         const local = Array.from(clients.values());
+        const byId = targetId
+            ? local.find((client) => client.id === targetId) || null
+            : null;
+        if (byId) return byId;
         if (targetPublicKey) {
             const byKey = local
-                .filter((client) => client.user?.publicKey === targetPublicKey)
+                .filter((client) => client.publicKeyVerified === true
+                    && client.user?.publicKey === targetPublicKey)
                 .at(-1);
             if (byKey) return byKey;
         }
-        return targetId ? local.find((client) => client.id === targetId) || null : null;
+        return null;
     };
 
     const findRemoteTarget = (targetId, targetPublicKey) => {
+        const byId = targetId ? remotePeers.get(targetId) || null : null;
+        if (byId) return byId;
         if (targetPublicKey) {
             let newest = null;
             for (const entry of remotePeers.values()) {
-                if (entry.payload?.publicKey !== targetPublicKey) continue;
+                if (entry.payload?.publicKeyVerified !== true
+                    || entry.payload?.publicKey !== targetPublicKey) continue;
                 if (!newest || entry.seenAt >= newest.seenAt) newest = entry;
             }
             if (newest) return newest;
         }
-        return targetId ? remotePeers.get(targetId) || null : null;
+        return null;
     };
 
     const tryListen = (port) => {
@@ -3099,7 +3151,7 @@ async function startServerLocked(preferredPort, DATA_DIR, staticDir, releaseData
                                 .forEach(c => {
                                     p2pManager.broadcastToMesh({
                                         type: 'peer-joined',
-                                        payload: { ...c.user, id: c.id }
+                                        payload: describeClient(c)
                                     });
                                 });
                         });
@@ -3140,7 +3192,7 @@ async function startServerLocked(preferredPort, DATA_DIR, staticDir, releaseData
             console.warn(`[WebSocket] Client ${clientId} error:`, error.message);
         });
 
-        ws.on('message', (data) => {
+        ws.on('message', async (data) => {
             const serverReceivedAt = Date.now();
             try {
                 const msg = JSON.parse(data);
@@ -3155,14 +3207,22 @@ async function startServerLocked(preferredPort, DATA_DIR, staticDir, releaseData
                         ws.close(1008, 'Invalid identify payload');
                         return;
                     }
+                    const publicKeyVerified = await verifyIdentifyProof(
+                        msg.proof,
+                        ws.identifyChallenge,
+                        msg.payload
+                    );
+                    const user = { ...msg.payload };
+                    delete user.publicKeyVerified;
                     // Use discoverable from payload if provided, default to true
-                    const clientDiscoverable = msg.payload.discoverable !== undefined
-                        ? msg.payload.discoverable
+                    const clientDiscoverable = user.discoverable !== undefined
+                        ? user.discoverable
                         : true;
 
                     clients.set(ws, {
                         id: clientId,
-                        user: msg.payload,
+                        user,
+                        publicKeyVerified,
                         discoverable: clientDiscoverable,
                         ws
                     });
@@ -3173,7 +3233,7 @@ async function startServerLocked(preferredPort, DATA_DIR, staticDir, releaseData
                     if (clientDiscoverable !== false) {
                         peerList = Array.from(clients.values())
                             .filter(c => c.ws !== ws && c.discoverable !== false)
-                            .map(c => ({ ...c.user, id: c.id }));
+                            .map(describeClient);
 
                         // Include users connected to other servers on the mesh.
                         peerList = peerList.concat(Array.from(remotePeers.values(), e => e.payload));
@@ -3194,7 +3254,7 @@ async function startServerLocked(preferredPort, DATA_DIR, staticDir, releaseData
                         // identify payload, so peer ids match message 'from' fields.
                         connectionBroadcast({
                             type: 'peer-joined',
-                            payload: { ...msg.payload, id: clientId }
+                            payload: describeClient(client)
                         }, ws, false);
                     }
                 } else if (msg.type === 'visibility') {
@@ -3230,7 +3290,7 @@ async function startServerLocked(preferredPort, DATA_DIR, staticDir, releaseData
                                 console.log(`[Server] ${clientId} becoming visible, broadcasting peer-joined to others`);
                                 connectionBroadcast({
                                     type: 'peer-joined',
-                                    payload: { ...client.user, id: client.id }
+                                    payload: describeClient(client)
                                 }, ws, false);
                             }
 
@@ -3241,7 +3301,7 @@ async function startServerLocked(preferredPort, DATA_DIR, staticDir, releaseData
                                 .forEach(c => {
                                     ws.send(JSON.stringify({
                                         type: 'peer-joined',
-                                        payload: { ...c.user, id: c.id }
+                                        payload: describeClient(c)
                                     }));
                                 });
                         }
@@ -3391,6 +3451,12 @@ async function startServerLocked(preferredPort, DATA_DIR, staticDir, releaseData
                 }
             }
         });
+
+        ws.identifyChallenge = crypto.randomBytes(IDENTIFY_CHALLENGE_BYTES).toString('hex');
+        ws.send(JSON.stringify({
+            type: 'identify-challenge',
+            payload: { challenge: ws.identifyChallenge }
+        }));
     });
 
     const interval = setInterval(() => {

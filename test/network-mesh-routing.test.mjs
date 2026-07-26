@@ -3,11 +3,16 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { webcrypto } from 'node:crypto';
 import { WebSocket } from 'ws';
 
 import { startServer } from '../server/server.js';
 
 const WAIT_TIMEOUT_MS = 8_000;
+
+function toHex(value) {
+    return Array.from(new Uint8Array(value), (byte) => byte.toString(16).padStart(2, '0')).join('');
+}
 
 async function waitFor(predicate, message, timeoutMs = WAIT_TIMEOUT_MS) {
     const startedAt = Date.now();
@@ -20,16 +25,28 @@ async function waitFor(predicate, message, timeoutMs = WAIT_TIMEOUT_MS) {
 }
 
 class MeshClient {
-    constructor(name, publicKey, url) {
+    constructor(name, url, { authenticate = true, claimPublicKey = null } = {}) {
         this.name = name;
-        this.publicKey = publicKey;
+        this.publicKey = claimPublicKey;
         this.url = url;
+        this.authenticate = authenticate;
+        this.keyPair = null;
         this.ws = null;
         this.messages = [];
         this.id = null;
     }
 
     async connect() {
+        if (this.authenticate) {
+            this.keyPair = await webcrypto.subtle.generateKey(
+                { name: 'ECDSA', namedCurve: 'P-256' },
+                true,
+                ['sign', 'verify']
+            );
+            this.publicKey = toHex(
+                await webcrypto.subtle.exportKey('raw', this.keyPair.publicKey)
+            );
+        }
         this.ws = new WebSocket(this.url);
         this.ws.on('message', (raw) => {
             try {
@@ -42,14 +59,35 @@ class MeshClient {
             this.ws.once('open', resolve);
             this.ws.once('error', reject);
         });
-        this.send({
+        const challengeMessage = await this.waitFor((message) =>
+            message.type === 'identify-challenge'
+        );
+        const payload = {
+            name: this.name,
+            publicKey: this.publicKey,
+            discoverable: true
+        };
+        const identify = {
             type: 'identify',
-            payload: {
-                name: this.name,
-                publicKey: this.publicKey,
-                discoverable: true
-            }
-        });
+            payload
+        };
+        if (this.authenticate) {
+            const signedData = {
+                type: 'identify',
+                challenge: challengeMessage.payload.challenge,
+                payload
+            };
+            identify.proof = {
+                data: signedData,
+                signature: toHex(await webcrypto.subtle.sign(
+                    { name: 'ECDSA', hash: 'SHA-256' },
+                    this.keyPair.privateKey,
+                    new TextEncoder().encode(JSON.stringify(signedData))
+                )),
+                signer: this.publicKey
+            };
+        }
+        this.send(identify);
         const welcome = await this.waitFor((message) => message.type === 'welcome');
         this.id = welcome.payload.id;
         return welcome;
@@ -98,8 +136,9 @@ test('LAN mesh routes pings and stale-id layer messages by stable public key', a
     let serverB = null;
     let visitor = null;
     let owner = null;
+    let impostor = null;
     t.after(async () => {
-        await Promise.allSettled([visitor?.close(), owner?.close()]);
+        await Promise.allSettled([visitor?.close(), owner?.close(), impostor?.close()]);
         await Promise.allSettled([closeServer(serverA), closeServer(serverB)]);
         await fs.rm(root, { recursive: true, force: true });
         if (previousNoUdp === undefined) delete process.env.GRID_P2P_NO_UDP;
@@ -126,12 +165,10 @@ test('LAN mesh routes pings and stale-id layer messages by stable public key', a
 
     visitor = new MeshClient(
         'Mesh Visitor',
-        'mesh-visitor-public-key',
         `ws://127.0.0.1:${serverA.port}`
     );
     owner = new MeshClient(
         'Mesh Owner',
-        'mesh-owner-public-key',
         `ws://127.0.0.1:${serverB.port}`
     );
     await visitor.connect();
@@ -147,6 +184,16 @@ test('LAN mesh routes pings and stale-id layer messages by stable public key', a
         || (message.type === 'peer-joined' && message.payload?.publicKey === visitor.publicKey)
     );
 
+    impostor = new MeshClient(
+        'Unverified Impostor',
+        `ws://127.0.0.1:${serverB.port}`,
+        { authenticate: false, claimPublicKey: owner.publicKey }
+    );
+    await impostor.connect();
+    await visitor.waitFor((message) =>
+        message.type === 'peer-joined' && message.payload?.id === impostor.id
+    );
+
     visitor.send({
         type: 'ping',
         targetId: 'stale-owner-peer-id',
@@ -157,6 +204,35 @@ test('LAN mesh routes pings and stale-id layer messages by stable public key', a
     );
     assert.equal(ping.fromName, visitor.name);
     assert.equal(ping.fromPublicKey, visitor.publicKey);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.equal(
+        impostor.messages.some((message) => message.type === 'ping'),
+        false,
+        'an unverified connection claiming the owner key must not intercept fallback routing'
+    );
+
+    visitor.send({
+        type: 'direct-message',
+        targetId: owner.id,
+        targetPublicKey: owner.publicKey,
+        data: {
+            type: 'space-layer-request',
+            requestId: 'exact-id-layer-request'
+        }
+    });
+    await owner.waitFor((message) =>
+        message.type === 'direct-message'
+        && message.data?.requestId === 'exact-id-layer-request'
+    );
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.equal(
+        impostor.messages.some((message) =>
+            message.type === 'direct-message'
+            && message.data?.requestId === 'exact-id-layer-request'
+        ),
+        false,
+        'a valid exact peer id must win over a duplicate public-key claim'
+    );
 
     visitor.send({
         type: 'direct-message',

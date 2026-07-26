@@ -440,6 +440,58 @@ test('network clock samples reset instead of blending when the server clock id c
     assert.equal(manager.getNetworkClockId(), null);
 });
 
+test('server identify challenges bind the advertised profile to a signed nonce', async () => {
+    const challenge = 'ab'.repeat(32);
+    let signedData = null;
+    let identifyMessage = null;
+    const manager = new NetworkManager({
+        modules: {
+            get(id) {
+                if (id === 'core.users') {
+                    return { api: { getCurrentUser: () => ({ name: 'Alice', status: 'Online' }) } };
+                }
+                if (id === 'core.crypto') {
+                    return {
+                        api: {
+                            getPublicKey: () => 'alice-public-key',
+                            async sign(data) {
+                                signedData = structuredClone(data);
+                                return {
+                                    data,
+                                    signature: 'identify-signature',
+                                    signer: 'alice-public-key'
+                                };
+                            }
+                        }
+                    };
+                }
+                return null;
+            }
+        }
+    });
+    manager.send = (message) => { identifyMessage = message; };
+
+    await manager._handleMessage({
+        type: 'identify-challenge',
+        payload: { challenge }
+    });
+
+    assert.deepEqual(signedData, {
+        type: 'identify',
+        challenge,
+        payload: {
+            name: 'Alice',
+            status: 'Online',
+            publicKey: 'alice-public-key',
+            discoverable: true
+        }
+    });
+    assert.equal(identifyMessage.type, 'identify');
+    assert.deepEqual(identifyMessage.payload, signedData.payload);
+    assert.equal(identifyMessage.proof.signer, 'alice-public-key');
+    assert.equal(identifyMessage.proof.signature, 'identify-signature');
+});
+
 test('signed targeted messages cover the sender clock id and verified events add trusted receipt metadata', async () => {
     let signedInput = null;
     let directMessage = null;
