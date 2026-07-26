@@ -3000,6 +3000,45 @@ test('sorting is stable and deterministic by name or type in both directions', (
     );
 });
 
+test('sort direction is directly toggleable from the Objects toolbar', (t) => {
+    const entities = [
+        makeEntity('alpha', 'core:cube', { name: 'Alpha' }),
+        makeEntity('beta', 'core:cube', { name: 'Beta' })
+    ];
+    const harness = createHarness(t, {
+        entities,
+        activeIds: entities.map((entity) => entity.id)
+    });
+    const root = harness.menu._buildOptions().content;
+    harness.document.body.appendChild(root);
+    const direction = root.querySelector('.objects-menu-sort-direction-button');
+
+    assert.equal(direction.textContent, '↑');
+    assert.equal(direction.dataset.direction, 'asc');
+    assert.equal(direction.getAttribute('aria-label'), 'Sort direction: ascending');
+    assert.deepEqual(
+        root.querySelectorAll('.objects-menu-row').map((row) => row.dataset.entityId),
+        ['alpha', 'beta']
+    );
+
+    direction.dispatch('click');
+    assert.equal(harness.menu.preferences.sortDirection, 'desc');
+    assert.equal(direction.textContent, '↓');
+    assert.equal(direction.dataset.direction, 'desc');
+    assert.equal(direction.getAttribute('aria-label'), 'Sort direction: descending');
+    assert.deepEqual(
+        root.querySelectorAll('.objects-menu-row').map((row) => row.dataset.entityId),
+        ['beta', 'alpha']
+    );
+    assert.equal(harness.storageWrites.at(-1).value.sortDirection, 'desc');
+
+    root.querySelector('.objects-menu-view-button').dispatch('click');
+    harness.contextMenus.at(-1).items.find((item) => item.label === 'Manual order').action();
+    assert.equal(direction.disabled, true);
+    assert.equal(direction.getAttribute('aria-label'),
+        'Sort direction unavailable for manual order');
+});
+
 test('file-size sorting is numeric, preserves zero, and keeps unknown sizes last', () => {
     const entities = [
         makeEntity('unknown-file', 'core:file', { name: 'Alpha unknown' }),

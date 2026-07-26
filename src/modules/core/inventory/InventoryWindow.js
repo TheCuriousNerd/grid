@@ -793,6 +793,7 @@ export class InventoryWindow {
         root._localState = {
             query: '',
             sortBy: 'name',
+            sortDirection: 'asc',
             view: 'list',
             rows: [],
             // Selected content hashes plus the Shift-range anchor. Hashes
@@ -836,6 +837,15 @@ export class InventoryWindow {
             this._renderLocalFiles(root);
         });
 
+        const direction = document.createElement('button');
+        direction.type = 'button';
+        direction.className = 'ginv-btn ginv-sort-direction';
+        direction.addEventListener('click', () => {
+            root._localState.sortDirection =
+                root._localState.sortDirection === 'asc' ? 'desc' : 'asc';
+            this._renderLocalFiles(root);
+        });
+
         const refresh = document.createElement('button');
         refresh.type = 'button';
         refresh.className = 'ginv-btn';
@@ -853,7 +863,7 @@ export class InventoryWindow {
             root._localState.view = root._localState.view === 'grid' ? 'list' : 'grid';
             this._renderLocalFiles(root);
         });
-        toolbar.append(sort, view, search, refresh);
+        toolbar.append(sort, direction, view, search, refresh);
         pane.appendChild(toolbar);
 
         const summary = document.createElement('div');
@@ -882,7 +892,7 @@ export class InventoryWindow {
         });
         pane.appendChild(list);
         root._localList = list;
-        root._localToolbar = { search, sort, view, refresh };
+        root._localToolbar = { search, sort, direction, view, refresh };
         this._renderLocalFiles(root);
         return pane;
     }
@@ -1130,23 +1140,39 @@ export class InventoryWindow {
             view.title = gridView ? 'Switch to list view' : 'Switch to grid view';
             view.setAttribute('aria-label', view.title);
         }
+        const direction = root._localToolbar?.direction;
+        if (direction) {
+            const ascending = state.sortDirection !== 'desc';
+            direction.textContent = ascending ? '↑' : '↓';
+            direction.title = ascending
+                ? 'Ascending — click to sort descending'
+                : 'Descending — click to sort ascending';
+            direction.setAttribute('aria-label',
+                `Sort direction: ${ascending ? 'ascending' : 'descending'}`);
+            direction.dataset.direction = ascending ? 'asc' : 'desc';
+        }
         const rows = state.rows.filter((file) => {
             if (!query) return true;
             return [file.name, file.hash, ...(file.aliases || [])]
                 .some((value) => String(value || '').toLocaleLowerCase().includes(query));
         });
         const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
+        const directionMultiplier = state.sortDirection === 'desc' ? -1 : 1;
         rows.sort((a, b) => {
-            if (state.sortBy === 'size') return (b.size || 0) - (a.size || 0) || collator.compare(a.name, b.name);
+            let comparison = 0;
+            if (state.sortBy === 'size') {
+                comparison = (a.size || 0) - (b.size || 0);
+            }
             if (state.sortBy === 'recent') {
-                return (b.lastAccessAt || 0) - (a.lastAccessAt || 0) || collator.compare(a.name, b.name);
+                comparison = (a.lastAccessAt || 0) - (b.lastAccessAt || 0);
             }
             if (state.sortBy === 'storage') {
                 const left = localStorageTag(a)?.label || 'Stored';
                 const right = localStorageTag(b)?.label || 'Stored';
-                return collator.compare(left, right) || collator.compare(a.name, b.name);
+                comparison = collator.compare(left, right);
             }
-            return collator.compare(a.name, b.name);
+            if (!comparison) comparison = collator.compare(a.name, b.name);
+            return comparison * directionMultiplier;
         });
 
         list.replaceChildren();
