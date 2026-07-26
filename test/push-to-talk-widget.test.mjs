@@ -1,0 +1,567 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+
+import { WidgetManager } from '../src/modules/core/ui/WidgetManager.js';
+import {
+    PTT_WIDGET_ID,
+    PushToTalkWidget
+} from '../src/modules/core/ui/PushToTalkWidget.js';
+
+const WIDGET_LAYOUT_KEY = 'widgetLayout:v1';
+const flush = () => new Promise((resolve) => setImmediate(resolve));
+
+class FakeClassList {
+    constructor(element) {
+        this.element = element;
+    }
+
+    _tokens() {
+        return new Set(this.element.className.split(/\s+/).filter(Boolean));
+    }
+
+    _write(tokens) {
+        this.element.className = [...tokens].join(' ');
+    }
+
+    add(...names) {
+        const tokens = this._tokens();
+        names.forEach((name) => tokens.add(name));
+        this._write(tokens);
+    }
+
+    remove(...names) {
+        const tokens = this._tokens();
+        names.forEach((name) => tokens.delete(name));
+        this._write(tokens);
+    }
+
+    contains(name) {
+        return this._tokens().has(name);
+    }
+
+    toggle(name, force) {
+        const tokens = this._tokens();
+        const on = force === undefined ? !tokens.has(name) : !!force;
+        if (on) tokens.add(name);
+        else tokens.delete(name);
+        this._write(tokens);
+        return on;
+    }
+}
+
+class FakeElement {
+    constructor(tagName) {
+        this.nodeType = 1;
+        this.tagName = tagName.toUpperCase();
+        this.parentNode = null;
+        this.children = [];
+        this.listeners = new Map();
+        this.attributes = new Map();
+        this.dataset = {};
+        this.className = '';
+        this.classList = new FakeClassList(this);
+        this.id = '';
+        this.hidden = false;
+        this.disabled = false;
+        this.title = '';
+        this.textContent = '';
+        this.innerHTML = '';
+        this.properties = new Map();
+        this.style = {
+            setProperty: (name, value) => this.properties.set(name, value),
+            getPropertyValue: (name) => this.properties.get(name) ?? ''
+        };
+    }
+
+    append(...nodes) {
+        nodes.forEach((node) => this.appendChild(node));
+    }
+
+    appendChild(node) {
+        if (node.parentNode) node.parentNode.removeChild(node);
+        this.children.push(node);
+        node.parentNode = this;
+        return node;
+    }
+
+    removeChild(node) {
+        const index = this.children.indexOf(node);
+        if (index >= 0) this.children.splice(index, 1);
+        node.parentNode = null;
+        return node;
+    }
+
+    replaceChildren(...nodes) {
+        for (const child of this.children) child.parentNode = null;
+        this.children = [];
+        this.append(...nodes);
+    }
+
+    remove() {
+        this.parentNode?.removeChild(this);
+    }
+
+    contains(node) {
+        return this === node || this.children.some((child) => child.contains?.(node));
+    }
+
+    closest(selector) {
+        let node = this;
+        while (node) {
+            if (selector.split(',').some((part) => {
+                const one = part.trim();
+                if (one.startsWith('#')) return node.id === one.slice(1);
+                if (one.startsWith('.')) return node.classList.contains(one.slice(1));
+                return node.tagName === one.toUpperCase();
+            })) return node;
+            node = node.parentNode;
+        }
+        return null;
+    }
+
+    setAttribute(name, value) {
+        this.attributes.set(name, String(value));
+    }
+
+    getAttribute(name) {
+        return this.attributes.get(name) ?? null;
+    }
+
+    addEventListener(type, listener) {
+        if (!this.listeners.has(type)) this.listeners.set(type, []);
+        this.listeners.get(type).push(listener);
+    }
+
+    dispatch(type, overrides = {}) {
+        const event = {
+            button: 0,
+            code: '',
+            clientX: 0,
+            clientY: 0,
+            repeat: false,
+            target: this,
+            preventDefault() {},
+            stopPropagation() {},
+            ...overrides
+        };
+        for (const listener of this.listeners.get(type) || []) listener(event);
+        return event;
+    }
+
+    getBoundingClientRect() {
+        return this._rect || { left: 0, top: 0, width: 48, height: 48 };
+    }
+}
+
+class FakeDocument {
+    constructor() {
+        this.head = new FakeElement('head');
+        this.body = new FakeElement('body');
+    }
+
+    createElement(tagName) {
+        return new FakeElement(tagName);
+    }
+
+    createTextNode(text) {
+        const node = new FakeElement('#text');
+        node.nodeType = 3;
+        node.textContent = String(text);
+        return node;
+    }
+
+    getElementById(id) {
+        const find = (node) => {
+            if (node.id === id) return node;
+            for (const child of node.children || []) {
+                const match = find(child);
+                if (match) return match;
+            }
+            return null;
+        };
+        return find(this.head) || find(this.body);
+    }
+}
+
+// Mirrors the contract VoiceManager exposes through core.voice, including
+// push-to-talk gating, so the widget is exercised against real semantics.
+function fakeVoice({ enabled = false } = {}) {
+    const listeners = new Map();
+    const calls = [];
+    const state = { enabled, muted: false, held: false, speaking: false, mode: 'voice-activity' };
+    const emit = (event, payload = {}) => {
+        for (const cb of listeners.get(event) || []) cb(payload);
+    };
+    const api = {
+        state,
+        calls,
+        enableMicrophone: async () => {
+            calls.push('enable');
+            if (state.failEnable) throw new Error(state.failEnable);
+            state.enabled = true;
+            emit('microphone-enabled');
+            return {};
+        },
+        disableMicrophone: () => { state.enabled = false; emit('microphone-disabled'); },
+        isEnabled: () => state.enabled,
+        isMuted: () => state.muted,
+        isSpeaking: () => state.speaking && api.isTransmitting(),
+        getAudioLevel: () => state.level || 0,
+        mute: () => { state.muted = true; emit('muted'); },
+        unmute: () => { state.muted = false; emit('unmuted'); },
+        setPushToTalkActive: (active) => {
+            const held = active === true;
+            if (held === state.held) return api.isTransmitting();
+            state.held = held;
+            calls.push(held ? 'ptt-down' : 'ptt-up');
+            emit(held ? 'push-to-talk-start' : 'push-to-talk-stop');
+            return api.isTransmitting();
+        },
+        getTransmitMode: () => state.mode,
+        setTransmitMode: (mode) => { state.mode = mode; emit('transmit-mode-changed', { mode }); },
+        isTransmitting: () => {
+            if (!state.enabled || state.muted) return false;
+            return state.mode !== 'push-to-talk' || state.held;
+        },
+        on: (event, cb) => {
+            if (!listeners.has(event)) listeners.set(event, new Set());
+            listeners.get(event).add(cb);
+        },
+        off: (event, cb) => listeners.get(event)?.delete(cb)
+    };
+    return api;
+}
+
+function harness(t, {
+    layout = {},
+    settings = {},
+    voice = fakeVoice(),
+    bindings = []
+} = {}) {
+    const previousDocument = globalThis.document;
+    const previousWindow = globalThis.window;
+    const document = new FakeDocument();
+    globalThis.document = document;
+    const windowListeners = new Map();
+    globalThis.window = {
+        innerWidth: 1200,
+        innerHeight: 800,
+        addEventListener: (type, fn) => {
+            if (!windowListeners.has(type)) windowListeners.set(type, new Set());
+            windowListeners.get(type).add(fn);
+        },
+        removeEventListener: (type, fn) => windowListeners.get(type)?.delete(fn)
+    };
+
+    // A box, so a test can swap in a late-arriving core.voice.
+    const voiceRef = { api: voice };
+    const store = new Map([[WIDGET_LAYOUT_KEY, structuredClone(layout)]]);
+    const stored = { ...settings };
+    const writes = [];
+    const notifications = [];
+    const contextMenus = [];
+    const moduleListeners = new Map();
+    const frames = [];
+
+    const grid = {
+        moduleId: 'core.ui',
+        modules: {
+            get(id) {
+                if (id === 'core.storage') {
+                    return { api: {
+                        get: (key, fallback) =>
+                            store.has(key) ? structuredClone(store.get(key)) : fallback,
+                        set: (key, value) => store.set(key, structuredClone(value)),
+                        getUserSettings: async () => ({ ...stored }),
+                        setUserSetting: async (key, value) => {
+                            writes.push({ key, value });
+                            stored[key] = value;
+                            return true;
+                        }
+                    } };
+                }
+                if (id === 'core.voice') return voiceRef.api ? { api: voiceRef.api } : null;
+                if (id === 'core.input') {
+                    return { api: { getBindings: () => bindings.map((b) => ({ ...b })) } };
+                }
+                if (id === 'core.ui') {
+                    return { api: {
+                        showContextMenu: (x, y, items, context) =>
+                            contextMenus.push({ x, y, items, context }),
+                        hideContextMenu() {},
+                        showNotification: (text) => notifications.push(text)
+                    } };
+                }
+                return null;
+            },
+            on(event, listener) {
+                if (!moduleListeners.has(event)) moduleListeners.set(event, new Set());
+                moduleListeners.get(event).add(listener);
+            },
+            off(event, listener) { moduleListeners.get(event)?.delete(listener); },
+            emit(event, payload) {
+                for (const listener of [...(moduleListeners.get(event) || [])]) listener(payload);
+            }
+        }
+    };
+
+    const root = document.createElement('div');
+    document.body.appendChild(root);
+    const manager = new WidgetManager(grid, { root });
+    manager.init();
+    // The widget layer fills the viewport in a real DOM; without a rect here
+    // every free position clamps to the origin.
+    manager.layer._rect = { left: 0, top: 0, width: 1200, height: 800 };
+    const ctx = { requestAnimationFrame: (cb) => { frames.push(cb); return frames.length; } };
+    const widget = new PushToTalkWidget(grid, manager, ctx);
+    widget.init();
+
+    t.after(() => {
+        widget.destroy();
+        manager.destroy();
+        if (previousDocument === undefined) delete globalThis.document;
+        else globalThis.document = previousDocument;
+        if (previousWindow === undefined) delete globalThis.window;
+        else globalThis.window = previousWindow;
+    });
+
+    return {
+        grid, document, manager, widget, voice, voiceRef, writes, notifications, contextMenus,
+        frames, store, windowListeners,
+        handle: () => manager.get(PTT_WIDGET_ID),
+        button: () => widget.button,
+        press: (overrides = {}) => widget.button.dispatch('mousedown', overrides),
+        move: (x, y) => {
+            for (const fn of windowListeners.get('mousemove') || []) fn({ clientX: x, clientY: y });
+        },
+        release: () => {
+            for (const fn of [...(windowListeners.get('mouseup') || [])]) fn({});
+        }
+    };
+}
+
+test('the button is a bare circle that spawns above the chat bubble', (t) => {
+    const h = harness(t);
+    const handle = h.handle();
+
+    assert.ok(handle, 'the widget exists as soon as core.ui loads');
+    assert.equal(handle.el.classList.contains('grid-widget--bare'), true);
+    // No title bar means nothing to collapse or dismiss from, which is the
+    // whole point: hiding it is a right-click or a Settings toggle.
+    assert.equal(handle.el.children.includes(handle.header), false);
+    assert.equal(handle.dragSurface, handle.body, 'a bare widget drags by its body');
+    assert.equal(handle.body.children[0], h.button());
+
+    // Chat's toggle is 48px at right/bottom 20; this sits one gap above it.
+    assert.equal(handle.x, 1200 - 20 - 48);
+    assert.equal(handle.y, 800 - 20 - 48 - 10 - 48);
+
+    assert.equal(handle.configurable, true, 'so Settings → Widgets can turn it off');
+    assert.equal(handle.visible, true);
+});
+
+test('a saved position wins over the spawn spot', (t) => {
+    const h = harness(t, {
+        layout: { [PTT_WIDGET_ID]: { visible: true, placement: 'bottom-right', x: 120, y: 64 } }
+    });
+    assert.equal(h.handle().x, 120);
+    assert.equal(h.handle().y, 64);
+});
+
+test('holding the circle talks and releasing stops, in push-to-talk', async (t) => {
+    const voice = fakeVoice({ enabled: true });
+    voice.state.mode = 'push-to-talk';
+    const h = harness(t, { settings: { voiceTransmitMode: 'push-to-talk' }, voice });
+    await flush();
+
+    assert.equal(h.widget.mode, 'push-to-talk', 'the stored mode is read at startup');
+    assert.equal(voice.isTransmitting(), false, 'nothing is sent until it is held');
+
+    h.press();
+    await flush();
+    assert.equal(voice.state.held, true);
+    assert.equal(voice.isTransmitting(), true);
+    assert.equal(h.button().classList.contains('grid-ptt--live'), true, 'and it lights up');
+
+    h.release();
+    assert.equal(voice.state.held, false);
+    assert.equal(h.button().classList.contains('grid-ptt--live'), false);
+    assert.deepEqual(voice.calls, ['ptt-down', 'ptt-up']);
+});
+
+test('a press that turns into a drag moves the button instead of talking', async (t) => {
+    const voice = fakeVoice({ enabled: true });
+    voice.state.mode = 'push-to-talk';
+    const h = harness(t, { settings: { voiceTransmitMode: 'push-to-talk' }, voice });
+    await flush();
+
+    // Press exactly on the button's own top-left, so the drag offset is zero
+    // and the moved position is the pointer position.
+    h.handle().el._rect = { left: 500, top: 500, width: 48, height: 48 };
+    h.press({ clientX: 500, clientY: 500 });
+    await flush();
+    assert.equal(voice.state.held, true);
+
+    // Under the threshold this is still a hold, not a move.
+    h.move(502, 501);
+    assert.equal(voice.state.held, true);
+    assert.equal(h.handle().x, 1200 - 20 - 48, 'and the button has not moved');
+
+    h.move(400, 300);
+    assert.equal(voice.state.held, false, 'moving the button is not talking through it');
+    assert.equal(h.handle().x, 400);
+    assert.equal(h.handle().y, 300);
+
+    h.release();
+    assert.deepEqual(h.store.get('widgetLayout:v1')[PTT_WIDGET_ID].x, 400,
+        'the new spot is written once, at the end of the gesture');
+});
+
+test('in voice activation the circle is a mute button', async (t) => {
+    const voice = fakeVoice({ enabled: true });
+    const h = harness(t, { voice });
+    await flush();
+
+    assert.equal(h.button().classList.contains('grid-ptt--live'), false,
+        'an open microphone that is not being spoken into stays unlit');
+    assert.equal(h.button().classList.contains('grid-ptt--open'), true);
+
+    h.press();
+    await flush();
+    h.release();
+    assert.equal(voice.isMuted(), true);
+    assert.equal(h.button().classList.contains('grid-ptt--muted'), true);
+
+    h.press();
+    await flush();
+    h.release();
+    assert.equal(voice.isMuted(), false);
+
+    // Speaking is what lights it up when the gate is always open.
+    voice.state.speaking = true;
+    h.grid.modules.emit('settings:changed', {});
+    h.widget._render();
+    assert.equal(h.button().classList.contains('grid-ptt--live'), true);
+});
+
+test('the first press turns the microphone on', async (t) => {
+    const voice = fakeVoice({ enabled: false });
+    const h = harness(t, { voice });
+    await flush();
+
+    assert.equal(h.button().classList.contains('grid-ptt--off'), true);
+    h.press();
+    await flush();
+    h.release();
+
+    assert.equal(voice.isEnabled(), true);
+    assert.equal(h.button().classList.contains('grid-ptt--off'), false);
+});
+
+test('a microphone Grid is refused says so rather than looking on', async (t) => {
+    const voice = fakeVoice({ enabled: false });
+    voice.state.failEnable = 'Permission denied';
+    const h = harness(t, { voice });
+    await flush();
+
+    h.press();
+    await flush();
+    h.release();
+    assert.equal(voice.isEnabled(), false);
+    assert.match(h.notifications.at(-1), /Permission denied/);
+    assert.equal(h.button().classList.contains('grid-ptt--off'), true);
+});
+
+test('right-clicking swaps mode, hides the button, and keeps the movement lock', async (t) => {
+    const h = harness(t);
+    await flush();
+
+    h.handle().el.dispatch('contextmenu', { clientX: 40, clientY: 60 });
+    const items = h.contextMenus.at(-1).items;
+    assert.deepEqual(items.map((item) => item.label ?? '—'),
+        ['Switch to push to talk', 'Hide this button', '—', 'Lock widget movement'],
+        'the widget owns the menu, and the manager still contributes its own');
+
+    await items[0].action();
+    assert.deepEqual(h.writes, [{ key: 'voiceTransmitMode', value: 'push-to-talk' }],
+        'the swap is stored, so Settings → Sound and core.voice both follow');
+    assert.equal(h.widget.mode, 'push-to-talk');
+    assert.match(h.notifications.at(-1), /bind a key in Settings/,
+        'switching with no key bound points at the alternative');
+
+    h.handle().el.dispatch('contextmenu', { clientX: 40, clientY: 60 });
+    assert.equal(h.contextMenus.at(-1).items[0].label, 'Switch to voice activation');
+
+    h.contextMenus.at(-1).items[1].action();
+    assert.equal(h.handle().visible, false, 'and it can close itself without a title bar');
+});
+
+test('the button picks up core.voice when it loads after core.ui', async (t) => {
+    // Boot order: core.ui is up well before core.voice, so the first bind
+    // finds nothing at all.
+    const h = harness(t, { voice: null });
+    await flush();
+    assert.equal(h.button().disabled, true);
+    assert.match(h.button().title, /unavailable/);
+
+    const voice = fakeVoice({ enabled: true });
+    h.voiceRef.api = voice;
+    h.grid.modules.emit('module:loaded', { id: 'core.voice' });
+
+    assert.equal(h.button().disabled, false);
+    assert.equal(h.button().classList.contains('grid-ptt--open'), true);
+
+    // And the freshly bound handlers are live, not a second stale set.
+    voice.mute();
+    assert.equal(h.button().classList.contains('grid-ptt--muted'), true);
+});
+
+test('a mode chosen anywhere else reaches the button', async (t) => {
+    const voice = fakeVoice({ enabled: true });
+    const h = harness(t, { voice });
+    await flush();
+    assert.equal(h.button().dataset.mode, 'voice-activity');
+
+    // Settings → Sound writes the preference and announces it.
+    h.grid.modules.emit('settings:changed', { key: 'voiceTransmitMode', value: 'push-to-talk' });
+    assert.equal(h.button().dataset.mode, 'push-to-talk');
+
+    // And core.voice announcing it directly does the same.
+    voice.setTransmitMode('voice-activity');
+    assert.equal(h.button().dataset.mode, 'voice-activity');
+});
+
+test('hiding the button while it is held closes the microphone', async (t) => {
+    const voice = fakeVoice({ enabled: true });
+    voice.state.mode = 'push-to-talk';
+    const h = harness(t, { settings: { voiceTransmitMode: 'push-to-talk' }, voice });
+    await flush();
+
+    h.press();
+    await flush();
+    assert.equal(voice.state.held, true);
+
+    h.manager.setVisible(PTT_WIDGET_ID, false);
+    assert.equal(voice.state.held, false,
+        'a button that is no longer on screen can never report its own release');
+});
+
+test('the ring follows the live level only while something is being sent', async (t) => {
+    const voice = fakeVoice({ enabled: true });
+    voice.state.mode = 'push-to-talk';
+    const h = harness(t, { settings: { voiceTransmitMode: 'push-to-talk' }, voice });
+    await flush();
+
+    const before = h.frames.length;
+    h.widget._render();
+    assert.equal(h.frames.length, before, 'an idle button schedules no frames at all');
+
+    h.press();
+    await flush();
+    voice.state.level = 0.2;
+    h.frames.at(-1)();
+    assert.equal(h.button().style.getPropertyValue('--ptt-level'), '0.700');
+
+    h.release();
+    assert.equal(h.button().style.getPropertyValue('--ptt-level'), '0');
+});

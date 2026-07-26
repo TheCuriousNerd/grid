@@ -1,20 +1,27 @@
 /**
  * SettingsView - the Cyberdeck's Settings tab.
  *
- * Three sub-tabs behind one serializable id, mirroring the Data tab's shell in
+ * Five sub-tabs behind one serializable id, mirroring the Data tab's shell in
  * FileDataView:
- *   general — every core preference (controls, visual effects, selection
- *             colors, placement, inventory, deletion, startup space) plus the
- *             keybind editor
- *   widgets — visibility and placement for managed screen widgets
- *   modules — settings contributed by installed modules through
- *             core.ui's registerSettingsSection
+ *   general  — every core preference (controls, visual effects, selection
+ *              colors, placement, inventory, deletion, startup space)
+ *   keybinds — the key layout, one row per action
+ *   sound    — output levels, audio devices, and how the microphone transmits
+ *   widgets  — visibility and placement for managed screen widgets
+ *   modules  — settings contributed by installed modules through
+ *              core.ui's registerSettingsSection
+ *
+ * Keybinds used to be the tail of General, which meant scrolling past every
+ * preference to reach the one surface people open Settings for most. It is its
+ * own tab now; the ids here are what a placed deck serializes, so an older
+ * window that remembers 'general' still opens on a tab that exists.
  *
  * These surfaces used to live in the Escape menu, which now owns nothing but
  * the profile session.
  */
 
 import { formatKeyName } from './HelpContent.js';
+import { createSoundPane } from './SoundSettings.js';
 import {
     DEFAULT_SELECTION_DRAG_COLOR,
     DEFAULT_SELECTION_HIGHLIGHT_COLOR,
@@ -47,6 +54,8 @@ const PROTECTED_ACTIONS = new Map([
 
 const SETTINGS_TABS = [
     ['general', 'General'],
+    ['keybinds', 'Keybinds'],
+    ['sound', 'Sound'],
     ['widgets', 'Widgets'],
     ['modules', 'Module Settings']
 ];
@@ -98,9 +107,11 @@ export function createSettingsView(grid, {
         // sub-tab the user already left.
         pane?._dispose?.();
         body.innerHTML = '';
-        pane = current === 'widgets' ? createWidgetsPane(grid)
-            : current === 'modules' ? createModuleSettingsPane(grid, { notify })
-                : createGeneralPane(grid, { notify, onCaptureChange });
+        pane = current === 'keybinds' ? createKeybindsPane(grid, { notify, onCaptureChange })
+            : current === 'sound' ? createSoundPane(grid, { notify })
+                : current === 'widgets' ? createWidgetsPane(grid)
+                    : current === 'modules' ? createModuleSettingsPane(grid, { notify })
+                        : createGeneralPane(grid, { notify });
         body.appendChild(pane);
         root._settingsReady = pane._ready || Promise.resolve();
         onTabChange?.(current);
@@ -135,24 +146,21 @@ export function createSettingsView(grid, {
     return root;
 }
 
-// --- General: preferences + keybinds ---
+// --- General: preferences ---
 
 /**
- * Every preference that belongs to this device, then the keybind editor.
- * Settings are read once per render; each control writes through
- * core.storage and announces itself on the shared settings:changed event.
+ * Every preference that belongs to this device. Settings are read once per
+ * render; each control writes through core.storage and announces itself on the
+ * shared settings:changed event.
  */
-export function createGeneralPane(grid, { notify = null, onCaptureChange = null } = {}) {
+export function createGeneralPane(grid, { notify = null } = {}) {
     const pane = document.createElement('div');
     pane.className = 'cyb-settings-pane';
-    // Assigned by the async fill below; read at call time so a dispose that
-    // lands before the settings load still reaches the keybind listener.
-    pane._dispose = () => pane._disposeKeybinds?.();
-    pane._ready = fillGeneralPane(grid, pane, { notify, onCaptureChange });
+    pane._ready = fillGeneralPane(grid, pane, { notify });
     return pane;
 }
 
-async function fillGeneralPane(grid, pane, { notify, onCaptureChange }) {
+async function fillGeneralPane(grid, pane, { notify }) {
     const settings = await grid.modules.get('core.storage')?.api?.getUserSettings?.() || {};
     // Writes resolve the module at click time: these listeners outlive a
     // core.storage hot reload, and a captured module would write into the
@@ -294,10 +302,6 @@ async function fillGeneralPane(grid, pane, { notify, onCaptureChange }) {
     );
 
     appendStartupSpaceSection(grid, makeSection('Startup Space'));
-
-    const keybinds = createKeybindSection(grid, { notify, onCaptureChange });
-    pane._disposeKeybinds = () => keybinds._dispose?.();
-    pane.appendChild(keybinds);
 }
 
 /** Label + description + control, the shape every settings row shares. */
@@ -354,7 +358,19 @@ function appendStartupSpaceSection(grid, section) {
     });
 }
 
-// --- General: keybinds ---
+// --- Keybinds ---
+
+/** The keybind editor as its own sub-tab. */
+export function createKeybindsPane(grid, { notify = null, onCaptureChange = null } = {}) {
+    const pane = document.createElement('div');
+    pane.className = 'cyb-settings-pane';
+    const keybinds = createKeybindSection(grid, { notify, onCaptureChange });
+    // A pending capture holds a window listener; the pane is what the sub-tab
+    // shell disposes when it swaps panes or the deck closes.
+    pane._dispose = () => keybinds._dispose?.();
+    pane.appendChild(keybinds);
+    return pane;
+}
 
 /**
  * The keybind editor. Rebuilt in place on every change so the two key slots
@@ -796,6 +812,14 @@ export function ensureSettingsStyles() {
             padding:5px;font:inherit;font-size:11px;flex:0 0 auto;cursor:pointer;
         }
         .cyb-settings-module-body { display:flex;flex-direction:column;gap:8px;min-width:0; }
+
+        .cyb-sound-slider { flex:0 0 auto;width:130px;max-width:45%;cursor:pointer;accent-color:#6366f1; }
+        .cyb-sound-level {
+            flex:0 0 auto;min-width:38px;text-align:right;font-size:11px;
+            font-variant-numeric:tabular-nums;color:rgba(255,255,255,0.7);
+        }
+        .cyb-sound-device { max-width:52%; }
+        .cyb-sound-ptt-key[hidden] { display:none; }
 
         .cyb-keybind-list { display:flex;flex-direction:column;gap:6px; }
         .cyb-keybind-reset { align-self:flex-start; }

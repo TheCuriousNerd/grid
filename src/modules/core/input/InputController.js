@@ -99,8 +99,23 @@ export class InputController {
         // default key straight back and the clear would look like a reset.
         this.unboundActions = new Set();
 
+        // Actions registered without a default key. Nothing binds them, so
+        // they would be invisible to the keybind editor and unreachable
+        // forever; this is what gives push-to-talk a row to be bound from.
+        // Unlike unboundActions these are not a user decision, so they are
+        // never persisted and a reset to defaults leaves them alone.
+        this.keylessActions = new Set();
+
         // Listeners: action -> Set of callbacks
         this.listeners = new Map();
+        // Release listeners: action -> Set of callbacks, fired on keyup and
+        // whenever held state is dropped. Hold-to-do-something actions need
+        // the end of the press as much as the start, and a press that is
+        // never reported as finished (focus left, module unloaded) would
+        // leave the thing it opened open.
+        this.releaseListeners = new Map();
+        // Actions currently held down, so a release fires exactly once.
+        this.heldActions = new Set();
         // Observers for keydowns deliberately withheld from world actions.
         // This lets gesture owners invalidate partial gestures without
         // accidentally activating their normal action while UI has focus.
@@ -150,6 +165,7 @@ export class InputController {
             this._windowHandlers = null;
         }
         this.listeners.clear();
+        this.releaseListeners.clear();
         this.suppressedKeyDownListeners.clear();
         this.rightClickListeners?.clear();
     }
@@ -162,7 +178,10 @@ export class InputController {
             defaultBindings: new Map(this.defaultBindings),
             customized: this.customized,
             unboundActions: new Set(this.unboundActions),
+            keylessActions: new Set(this.keylessActions),
             listeners: new Map([...this.listeners].map(([action, set]) => [action, new Set(set)])),
+            releaseListeners: new Map(
+                [...this.releaseListeners].map(([action, set]) => [action, new Set(set)])),
             suppressedKeyDownListeners: new Set(this.suppressedKeyDownListeners),
             rightClickListeners: this.rightClickListeners ? new Set(this.rightClickListeners) : null,
         };
@@ -174,7 +193,12 @@ export class InputController {
         if (state.defaultBindings) this.defaultBindings = new Map(state.defaultBindings);
         if (typeof state.customized === 'boolean') this.customized = state.customized;
         if (state.unboundActions) this.unboundActions = new Set(state.unboundActions);
+        if (state.keylessActions) this.keylessActions = new Set(state.keylessActions);
         if (state.listeners) this.listeners = new Map([...state.listeners].map(([action, set]) => [action, new Set(set)]));
+        if (state.releaseListeners) {
+            this.releaseListeners = new Map(
+                [...state.releaseListeners].map(([action, set]) => [action, new Set(set)]));
+        }
         if (state.suppressedKeyDownListeners) {
             this.suppressedKeyDownListeners = new Set(state.suppressedKeyDownListeners);
         }
@@ -208,6 +232,15 @@ export class InputController {
         this.bindings.delete(code);
     }
 
+    // Declare an action that ships with no key at all. It shows up in the
+    // keybind editor like any other, so the user can give it one; until then
+    // nothing triggers it.
+    registerAction(action) {
+        if (typeof action !== 'string' || !action) return false;
+        this.keylessActions.add(action);
+        return true;
+    }
+
     // Replace the layout with a user-saved map of code -> action, plus the
     // actions that layout deliberately leaves with no keys at all.
     applySavedBindings(map, unboundActions = []) {
@@ -228,6 +261,7 @@ export class InputController {
         if (displaced) this._markUnboundIfLastKey(displaced);
 
         if (displaced && displaced in this.keys) this.keys[displaced] = false;
+        if (displaced) this._emitRelease(displaced);
         return displaced === action ? null : displaced;
     }
 
@@ -240,6 +274,9 @@ export class InputController {
         this.customized = true;
         this._markUnboundIfLastKey(action);
         if (action in this.keys) this.keys[action] = false;
+        // The keyup for a key that is no longer bound resolves to nothing, so
+        // a rebind under a held key is the last chance to end the press.
+        this._emitRelease(action);
     }
 
     // Drop every key for an action at once, leaving it deliberately unbound.
@@ -252,6 +289,7 @@ export class InputController {
         this.customized = true;
         this.unboundActions.add(action);
         if (action in this.keys) this.keys[action] = false;
+        this._emitRelease(action);
     }
 
     // An action with no keys left is only "unbound" if the user emptied it;
@@ -282,6 +320,8 @@ export class InputController {
         // Release any held state so keys don't stick through a rebind.
         if (action in this.keys) this.keys[action] = false;
         if (displaced && displaced in this.keys) this.keys[displaced] = false;
+        this._emitRelease(action);
+        if (displaced) this._emitRelease(displaced);
 
         return displaced === action ? null : displaced;
     }
@@ -293,6 +333,7 @@ export class InputController {
         for (const key of Object.keys(this.keys)) {
             this.keys[key] = false;
         }
+        for (const action of [...this.heldActions]) this._emitRelease(action);
     }
 
     getBindings() {
@@ -312,6 +353,7 @@ export class InputController {
         };
         // Registration order first so the list stays stable as keys move.
         for (const action of this.defaultBindings.values()) add(action);
+        for (const action of this.keylessActions) add(action);
         for (const action of this.bindings.values()) add(action);
         for (const action of this.unboundActions) add(action);
         return actions;
@@ -331,6 +373,29 @@ export class InputController {
     off(action, callback) {
         if (this.listeners.has(action)) {
             this.listeners.get(action).delete(callback);
+        }
+    }
+
+    onRelease(action, callback) {
+        if (typeof callback !== 'function') return;
+        if (!this.releaseListeners.has(action)) {
+            this.releaseListeners.set(action, new Set());
+        }
+        this.releaseListeners.get(action).add(callback);
+    }
+
+    offRelease(action, callback) {
+        this.releaseListeners.get(action)?.delete(callback);
+    }
+
+    _emitRelease(action, event = null) {
+        if (!this.heldActions.delete(action)) return;
+        for (const callback of this.releaseListeners.get(action) || []) {
+            try {
+                callback(event);
+            } catch (error) {
+                console.error(`[Input] Error in release listener for '${action}':`, error);
+            }
         }
     }
 
@@ -395,6 +460,10 @@ export class InputController {
 
     _releaseAllInputState() {
         for (const key of Object.keys(this.keys)) this.keys[key] = false;
+        // Losing focus mid-press is exactly when a hold-to-do-something action
+        // must be told the press ended: nothing else will ever report the
+        // keyup, and the thing it opened would stay open.
+        for (const action of [...this.heldActions]) this._emitRelease(action);
         this.isRightMouseDown = false;
         this.mouseDelta.x = 0;
         this.mouseDelta.y = 0;
@@ -430,6 +499,7 @@ export class InputController {
             if (action in this.keys) {
                 this.keys[action] = true;
             }
+            this.heldActions.add(action);
 
             // Trigger listeners
             const callbacks = this.listeners.get(action);
@@ -454,6 +524,7 @@ export class InputController {
             if (action in this.keys) {
                 this.keys[action] = false;
             }
+            this._emitRelease(action, event);
         }
     }
 

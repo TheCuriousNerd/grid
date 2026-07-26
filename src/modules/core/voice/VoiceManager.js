@@ -1,12 +1,22 @@
+import {
+    AUDIO_INPUT_DEVICE_SETTING,
+    AUDIO_OUTPUT_DEVICE_SETTING,
+    PUSH_TO_TALK_MODE,
+    VOICE_TRANSMIT_MODE_SETTING,
+    normalizeDeviceId,
+    normalizeTransmitMode,
+    voiceOutputLevel
+} from '../../../core/soundPreferences.js';
+
 /**
  * VoiceManager - WebRTC voice chat with spatial audio
  *
  * Features:
- * - Microphone capture with echo cancellation
- * - Voice Activity Detection (VAD)
+ * - Microphone capture with echo cancellation, on a chosen input device
+ * - Voice Activity Detection (VAD), or push-to-talk
  * - WebRTC peer connections for audio streaming
  * - Spatial audio positioning at avatar locations
- * - Mute/unmute controls
+ * - Mute/unmute controls, and a device-wide voice level
  */
 export class VoiceManager {
     constructor(grid) {
@@ -30,6 +40,22 @@ export class VoiceManager {
         this.peerQuality = new Map(); // peerId -> { quality, metrics }
         this.lastStatsPoll = 0;
         this.statsIntervalMs = 2000;
+
+        // How the microphone opens: always (voice activity) or only while the
+        // push-to-talk key is held. Push-to-talk gates the track's `enabled`
+        // flag rather than the capture itself — reopening getUserMedia on
+        // every keypress would cost hundreds of milliseconds of the first word
+        // and re-prompt on some platforms.
+        this.transmitMode = 'voice-activity';
+        this.pushToTalkHeld = false;
+
+        // Devices and levels from Settings → Sound. An empty id means the
+        // system default.
+        this.inputDeviceId = '';
+        this.outputDeviceId = '';
+        this.outputSinkApplied = false;
+        this.outputVolume = 1;
+        this.restartingCapture = null;
 
         // VAD settings
         this.vadThreshold = 0.02;
@@ -85,6 +111,21 @@ export class VoiceManager {
         }
     }
 
+    // Open the capture device the user chose, or the system default. An
+    // `exact` device id is what makes the choice stick — a bare id is only a
+    // preference and Chromium silently falls back — so a device that has been
+    // unplugged fails loudly enough to report instead of quietly recording
+    // from somewhere else.
+    _openMicrophone() {
+        const audio = {
+            echoCancellation: true,
+            noiseSuppression: true,
+            autoGainControl: true
+        };
+        if (this.inputDeviceId) audio.deviceId = { exact: this.inputDeviceId };
+        return navigator.mediaDevices.getUserMedia({ audio });
+    }
+
     // Enable microphone
     async enableMicrophone() {
         if (this.localStream) {
@@ -93,18 +134,15 @@ export class VoiceManager {
         }
 
         try {
-            this.localStream = await navigator.mediaDevices.getUserMedia({
-                audio: {
-                    echoCancellation: true,
-                    noiseSuppression: true,
-                    autoGainControl: true
-                }
-            });
+            this.localStream = await this._openMicrophone();
 
             // Set up VAD
             this._setupVAD();
 
             this.enabled = true;
+            // Push-to-talk starts closed: the mic is live but no track leaves
+            // until the key is held.
+            this._applyTransmitState();
             this._emit('microphone-enabled');
 
             console.log('[Voice] Microphone enabled');
@@ -123,14 +161,12 @@ export class VoiceManager {
             this.localStream = null;
         }
 
-        if (this.vadAnimationFrame) {
-            cancelAnimationFrame(this.vadAnimationFrame);
-            this.vadAnimationFrame = null;
-        }
+        this._teardownVAD();
 
         this.enabled = false;
         this.speaking = false;
         this.audioLevel = 0;
+        this.pushToTalkHeld = false;
 
         this._updatePresenceSpeaking(false, 0);
         this._emit('microphone-disabled');
@@ -140,22 +176,14 @@ export class VoiceManager {
 
     // Mute/unmute
     mute() {
-        if (this.localStream) {
-            this.localStream.getAudioTracks().forEach(track => {
-                track.enabled = false;
-            });
-        }
         this.muted = true;
+        this._applyTransmitState();
         this._emit('muted');
     }
 
     unmute() {
-        if (this.localStream) {
-            this.localStream.getAudioTracks().forEach(track => {
-                track.enabled = true;
-            });
-        }
         this.muted = false;
+        this._applyTransmitState();
         this._emit('unmuted');
     }
 
@@ -166,6 +194,174 @@ export class VoiceManager {
             this.mute();
         }
         return this.muted;
+    }
+
+    // --- Transmission mode ---
+
+    setTransmitMode(mode) {
+        const next = normalizeTransmitMode(mode);
+        if (next === this.transmitMode) return next;
+        this.transmitMode = next;
+        // Leaving push-to-talk with the key still down would strand the hold.
+        if (next !== PUSH_TO_TALK_MODE) this.pushToTalkHeld = false;
+        this._applyTransmitState();
+        this._emit('transmit-mode-changed', { mode: next });
+        return next;
+    }
+
+    getTransmitMode() {
+        return this.transmitMode;
+    }
+
+    /** Called from the push-to-talk keybind's press and release. */
+    setPushToTalkActive(active) {
+        const held = active === true;
+        if (held === this.pushToTalkHeld) return this.isTransmitting();
+        this.pushToTalkHeld = held;
+        // Held state is tracked in either mode so switching to push-to-talk
+        // with the key already down does not need a fresh press.
+        if (this.transmitMode === PUSH_TO_TALK_MODE) {
+            this._applyTransmitState();
+            this._emit(held ? 'push-to-talk-start' : 'push-to-talk-stop');
+        }
+        return this.isTransmitting();
+    }
+
+    /** Whether anything the microphone hears is currently leaving this device. */
+    isTransmitting() {
+        if (!this.enabled || this.muted) return false;
+        return this.transmitMode !== PUSH_TO_TALK_MODE || this.pushToTalkHeld;
+    }
+
+    // The single place track.enabled is decided. Mute, push-to-talk, and a
+    // capture restart all funnel through here so no two of them can disagree
+    // about whether the microphone is open.
+    _applyTransmitState() {
+        const live = this.isTransmitting();
+        this.localStream?.getAudioTracks?.().forEach((track) => {
+            track.enabled = live;
+        });
+        if (!live && this.speaking) {
+            this.speaking = false;
+            this._updatePresenceSpeaking(false, this.audioLevel);
+            this._emit('speaking-stop');
+        }
+        return live;
+    }
+
+    // --- Devices and levels ---
+
+    /** Apply the device's stored sound preferences (Settings → Sound). */
+    applySoundPreferences(preferences = {}) {
+        this.setMasterVolume(voiceOutputLevel(preferences));
+        this.setTransmitMode(preferences[VOICE_TRANSMIT_MODE_SETTING]);
+        void this.setOutputDevice(preferences[AUDIO_OUTPUT_DEVICE_SETTING]);
+        return this.setInputDevice(preferences[AUDIO_INPUT_DEVICE_SETTING]);
+    }
+
+    /**
+     * Choose the capture device. A live microphone is moved onto the new
+     * device in place: the tracks already negotiated with every peer are
+     * replaced rather than renegotiated, so switching headsets mid-call does
+     * not drop the call.
+     */
+    async setInputDevice(deviceId = '') {
+        const next = normalizeDeviceId(deviceId);
+        if (next === this.inputDeviceId) return false;
+        this.inputDeviceId = next;
+        if (!this.localStream) return true;
+        await this._restartCapture();
+        return true;
+    }
+
+    async _restartCapture() {
+        // Two changes in quick succession (a device pick, then another) must
+        // not both open a stream and leave one orphaned.
+        if (this.restartingCapture) await this.restartingCapture.catch(() => {});
+        const attempt = (async () => {
+            const previous = this.localStream;
+            if (!previous) return false;
+            let stream;
+            try {
+                stream = await this._openMicrophone();
+            } catch (error) {
+                console.error('[Voice] Could not switch microphone:', error);
+                this._emit('microphone-error', { error: error?.message || String(error) });
+                return false;
+            }
+            if (this.localStream !== previous) {
+                // The microphone was turned off while we were opening this one.
+                stream.getTracks().forEach((track) => track.stop());
+                return false;
+            }
+
+            this.localStream = stream;
+            const [track] = stream.getAudioTracks();
+            for (const pc of this.peerConnections.values()) {
+                for (const sender of pc.getSenders()) {
+                    if (sender.track?.kind !== 'audio') continue;
+                    try {
+                        await sender.replaceTrack(track);
+                    } catch (error) {
+                        console.warn('[Voice] Could not move a call to the new microphone:', error);
+                    }
+                }
+            }
+            previous.getTracks().forEach((old) => old.stop());
+            this._teardownVAD();
+            this._setupVAD();
+            this._applyTransmitState();
+            this._emit('microphone-changed', { deviceId: this.inputDeviceId });
+            return true;
+        })();
+        this.restartingCapture = attempt;
+        try {
+            return await attempt;
+        } finally {
+            if (this.restartingCapture === attempt) this.restartingCapture = null;
+        }
+    }
+
+    /**
+     * Send what you hear to a specific output device. Both halves need it: the
+     * spatial graph runs through the AudioContext, while each peer keeps an
+     * <audio> element of its own.
+     */
+    async setOutputDevice(deviceId = '') {
+        const next = normalizeDeviceId(deviceId);
+        // Dragging a level slider re-announces every sound setting on each
+        // frame, and setSinkId is a real device switch, not a no-op.
+        if (next === this.outputDeviceId && this.outputSinkApplied) return true;
+        this.outputDeviceId = next;
+        this.outputSinkApplied = true;
+        const pending = [this._applyContextSink()];
+        for (const remote of this.remoteStreams.values()) {
+            pending.push(this._applyElementSink(remote.audio));
+        }
+        await Promise.all(pending);
+        return true;
+    }
+
+    async _applyContextSink() {
+        if (typeof this.audioContext?.setSinkId !== 'function') return false;
+        try {
+            await this.audioContext.setSinkId(this.outputDeviceId);
+            return true;
+        } catch (error) {
+            console.warn('[Voice] Could not switch the voice output device:', error);
+            return false;
+        }
+    }
+
+    async _applyElementSink(audio) {
+        if (typeof audio?.setSinkId !== 'function') return false;
+        try {
+            await audio.setSinkId(this.outputDeviceId);
+            return true;
+        } catch (error) {
+            console.warn('[Voice] Could not switch a call to the chosen speakers:', error);
+            return false;
+        }
     }
 
     // Voice Activity Detection
@@ -188,6 +384,23 @@ export class VoiceManager {
 
         // Start VAD loop
         this._vadLoop();
+    }
+
+    _teardownVAD() {
+        if (this.vadAnimationFrame) {
+            cancelAnimationFrame(this.vadAnimationFrame);
+            this.vadAnimationFrame = null;
+        }
+        // The source node holds the old stream alive; a capture restart that
+        // left it connected would stack one analyser per device change.
+        try {
+            this.mediaStreamSource?.disconnect();
+        } catch {
+            // Already torn down with its context.
+        }
+        this.mediaStreamSource = null;
+        this.analyser = null;
+        this.vadHistory = [];
     }
 
     _vadLoop() {
@@ -214,9 +427,11 @@ export class VoiceManager {
         // Update audio level
         this.audioLevel = smoothedLevel;
 
-        // Detect speaking
+        // Detect speaking. Push-to-talk means a level above the threshold is
+        // not the same as being heard, so the gate is the same one the tracks
+        // answer to.
         const wasSpeaking = this.speaking;
-        this.speaking = smoothedLevel > this.vadThreshold && !this.muted;
+        this.speaking = smoothedLevel > this.vadThreshold && this.isTransmitting();
 
         // Emit events on state change
         if (this.speaking !== wasSpeaking) {
@@ -278,8 +493,10 @@ export class VoiceManager {
     async endCall(peerId) {
         this._cleanupPeerConnection(peerId);
 
-        const network = this.grid.modules.get('core.network');
-        network.api.sendMessage(peerId, {
+        // Hanging up is also the teardown path, and core.network may already
+        // be gone by the time it runs — the call is over either way, so a
+        // missing module must not turn it into a rejection.
+        this.grid.modules.get('core.network')?.api?.sendMessage?.(peerId, {
             type: 'voice-end'
         });
 
@@ -305,8 +522,7 @@ export class VoiceManager {
         // Handle ICE candidates
         pc.onicecandidate = (event) => {
             if (event.candidate) {
-                const network = this.grid.modules.get('core.network');
-                network.api.sendMessage(peerId, {
+                this.grid.modules.get('core.network')?.api?.sendMessage?.(peerId, {
                     type: 'voice-ice',
                     candidate: event.candidate
                 });
@@ -412,8 +628,12 @@ export class VoiceManager {
                 remote.audio.pause();
                 remote.audio.srcObject = null;
             }
-            if (remote.panner) {
-                remote.panner.disconnect();
+            for (const node of [remote.source, remote.panner, remote.gain]) {
+                try {
+                    node?.disconnect();
+                } catch {
+                    // The context may already be closed.
+                }
             }
             this.remoteStreams.delete(peerId);
         }
@@ -429,9 +649,12 @@ export class VoiceManager {
         audio.srcObject = stream;
         audio.autoplay = true;
 
-        // Create spatial audio nodes
+        // Create spatial audio nodes. The gain after the panner is what the
+        // voice level actually moves — the element's own `volume` only covers
+        // the element half of the path, and the spatial half would stay loud.
         const source = this.audioContext.createMediaStreamSource(stream);
         const panner = this.audioContext.createPanner();
+        const gain = this.audioContext.createGain();
 
         // Configure panner for 3D audio
         panner.panningModel = 'HRTF';
@@ -445,15 +668,21 @@ export class VoiceManager {
 
         // Connect nodes
         source.connect(panner);
-        panner.connect(this.audioContext.destination);
+        panner.connect(gain);
+        gain.connect(this.audioContext.destination);
 
-        // Store reference
+        // Store reference. `volume` is this peer's own level; the device-wide
+        // voice level multiplies it.
         this.remoteStreams.set(peerId, {
             stream,
             audio,
             source,
-            panner
+            panner,
+            gain,
+            volume: 1
         });
+        this._applyRemoteVolume(peerId);
+        void this._applyElementSink(audio);
 
         // Initial position update
         this._updateSpatialPosition(peerId);
@@ -533,15 +762,29 @@ export class VoiceManager {
     // Volume control
     setVolume(peerId, volume) {
         const remote = this.remoteStreams.get(peerId);
-        if (remote?.audio) {
-            remote.audio.volume = Math.max(0, Math.min(1, volume));
-        }
+        if (!remote) return;
+        remote.volume = Math.max(0, Math.min(1, Number(volume) || 0));
+        this._applyRemoteVolume(peerId);
     }
 
+    // The device's voice level, from Settings → Sound. Multiplies whatever
+    // each peer was individually set to.
     setMasterVolume(volume) {
-        for (const [peerId] of this.remoteStreams) {
-            this.setVolume(peerId, volume);
-        }
+        const level = Number(volume);
+        this.outputVolume = Number.isFinite(level) ? Math.max(0, Math.min(1, level)) : 1;
+        for (const peerId of this.remoteStreams.keys()) this._applyRemoteVolume(peerId);
+        return this.outputVolume;
+    }
+
+    _applyRemoteVolume(peerId) {
+        const remote = this.remoteStreams.get(peerId);
+        if (!remote) return 0;
+        const level = Math.max(0, Math.min(1, remote.volume ?? 1)) * this.outputVolume;
+        // Both halves of the path, because either one alone leaves the other
+        // playing at full level.
+        if (remote.gain) remote.gain.gain.value = level;
+        if (remote.audio) remote.audio.volume = level;
+        return level;
     }
 
     // Getters
