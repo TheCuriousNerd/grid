@@ -1,3 +1,5 @@
+const LAST_SEEN_CHECKPOINT_MS = 60_000;
+
 export class FriendsManager {
     // Live module lookups (never cached): hot-swapped modules are always current.
     get storage() { return this.grid.modules.get('core.storage'); }
@@ -20,6 +22,7 @@ export class FriendsManager {
 
         this.eventListeners = new Map();
         this.statusNotifications = new Map();
+        this._lastPresencePersistAt = 0;
 
         this._handleFriendEvent = this._handleFriendEvent.bind(this);
         this._onPeerJoined = () => { void this._flushPendingRequests(); };
@@ -387,12 +390,22 @@ export class FriendsManager {
             // StorageManager queue; later readers (including the Cyberdeck's
             // General and Sound panes) then sit behind that write backlog and
             // appear empty. The live snapshot and lastSeen still update on
-            // every packet, while durable state only changes when something a
-            // restarted roster can actually show changes. A user-leave reports
-            // offline, so the final lastSeen is saved at that boundary too.
+            // every packet. Durable state changes immediately at roster
+            // boundaries and otherwise checkpoints at a bounded interval, so
+            // an exit without a user-leave cannot leave lastSeen arbitrarily
+            // stale.
             const activityChanged =
                 JSON.stringify(prevActivity) !== JSON.stringify(friend.activity);
-            if (prevStatus !== status || activityChanged) this._persist();
+            const now = Date.now();
+            const rosterChanged = prevStatus !== status || activityChanged;
+            const checkpointDue =
+                now - this._lastPresencePersistAt >= LAST_SEEN_CHECKPOINT_MS;
+            if (rosterChanged || checkpointDue) {
+                // Advance before enqueueing: rapid packets received while the
+                // write is pending must not schedule duplicate checkpoints.
+                this._lastPresencePersistAt = now;
+                this._persist();
+            }
         }
     }
 

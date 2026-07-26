@@ -550,7 +550,7 @@ test('cancelling a sent request drops it without touching incoming ones', async 
         'withdrawing a sent request must leave incoming ones alone');
 });
 
-test('friend presence ticks do not flood the user-settings queue', async () => {
+test('friend presence ticks use bounded lastSeen checkpoints without flooding settings', async () => {
     const writes = [];
     const grid = {
         modules: {
@@ -606,11 +606,32 @@ test('friend presence ticks do not flood the user-settings queue', async () => {
     assert.equal(friends.friends.get('friend-key').lastSeen, 30,
         'the in-memory roster still tracks the newest packet');
 
+    friends._lastPresencePersistAt = 0;
+    friends._handlePresenceChange({
+        publicKey: 'friend-key',
+        availability: 'online',
+        activity: { label: 'Layer 0' },
+        lastUpdate: 31
+    });
+    friends._handlePresenceChange({
+        publicKey: 'friend-key',
+        availability: 'online',
+        activity: { label: 'Layer 0' },
+        lastUpdate: 32
+    });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(writes.map(({ key }) => key),
+        ['friends', 'friendRequests', 'blockedUsers'],
+        'an unchanged roster periodically checkpoints the latest lastSeen once');
+    assert.equal(writes[0].value[0].lastSeen, 32,
+        'the checkpoint durably captures the newest lastSeen available to its queued write');
+
+    writes.length = 0;
     friends._handlePresenceChange({
         publicKey: 'friend-key',
         availability: 'away',
         activity: { label: 'Layer 0' },
-        lastUpdate: 31
+        lastUpdate: 33
     });
     await new Promise((resolve) => setImmediate(resolve));
     assert.deepEqual(writes.map(({ key }) => key),
