@@ -157,6 +157,26 @@ test('throttle is continuous across the deadzone edge', () => {
     assert.equal(controller.getMoveAxis().y, 1);
 });
 
+test('low-throttle movement is visible through getKeys without diagonal wobble', () => {
+    const controller = withFakeWindow(() => new InputController());
+
+    // A raw 20% push remaps below the old 0.1 component threshold, but the
+    // player is moving and the documented boolean surface must say so.
+    controller.setMoveAxis(0, 0.2);
+    assert.ok(controller.getMoveAxis().y > 0);
+    assert.equal(controller.keys.forward, true);
+
+    // At low throttle, keep the dominant direction and filter the smaller
+    // perpendicular component as normal thumb wobble.
+    controller.setMoveAxis(0.16, 0.2);
+    assert.equal(controller.keys.forward, true);
+    assert.equal(controller.keys.right, false);
+
+    controller.setMoveAxis(-0.2, 0);
+    assert.equal(controller.keys.left, true);
+    assert.equal(controller.keys.forward, false);
+});
+
 test('the controller clamps external analog vectors to the unit disc', () => {
     const controller = withFakeWindow(() => new InputController());
 
@@ -421,6 +441,38 @@ test('a UI touch between world taps breaks the double-tap sequence', () => {
         'click'
     ]);
     assert.deepEqual(dispatched.map((event) => event.detail), [1, 1, 1, 1, 1, 1]);
+});
+
+test('a second finger on UI cancels a pending world tap', () => {
+    const dispatched = [];
+    const worldCanvas = {
+        tagName: 'CANVAS',
+        dispatchEvent(event) {
+            dispatched.push(event);
+            return true;
+        }
+    };
+    const { document } = setup({
+        canvasRef: worldCanvas,
+        createMouseEvent: (type, init) => ({ type, ...init })
+    });
+    const worldFinger = point(1, 620, 280);
+    const uiFinger = point(2, 300, 200);
+
+    document.dispatch('touchstart', {
+        ...touchEvent(worldCanvas, worldFinger),
+        touches: [worldFinger]
+    });
+    document.dispatch('touchstart', {
+        ...touchEvent({ tagName: 'BUTTON' }, uiFinger),
+        touches: [worldFinger, uiFinger]
+    });
+    document.dispatch('touchend', {
+        ...touchEvent(worldCanvas, worldFinger),
+        touches: [uiFinger]
+    });
+
+    assert.deepEqual(dispatched, []);
 });
 
 test('a world drag or canceled touch never clicks on release', () => {
