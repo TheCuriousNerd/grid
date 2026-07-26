@@ -181,6 +181,7 @@ export function normalizeSharedBrowserInput(value) {
     const key = typeof value.key === 'string' ? value.key.slice(0, 64) : '';
     const code = typeof value.code === 'string' ? value.code.slice(0, 64) : '';
     if (!key && !code) return null;
+    if (key.includes('\0') || code.includes('\0')) return null;
     return {
         type,
         key,
