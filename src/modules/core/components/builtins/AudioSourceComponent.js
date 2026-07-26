@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { applyMediaElementVolume } from '../../../../core/mediaVolume.js';
 import {
     createWireSphereGizmo,
     disposeComponentGizmo,
@@ -565,7 +566,9 @@ export class AudioSourceComponentRuntime {
                     : 1);
             }
         } else {
-            this.media.element.volume = Math.min(1, volume);
+            // No audio graph to sit under, so the device's Sound level has to
+            // be folded into the element itself.
+            applyMediaElementVolume(this.media.element, Math.min(1, volume));
         }
     }
 

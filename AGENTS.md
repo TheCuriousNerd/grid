@@ -106,6 +106,7 @@ npm run test:rendering # Audio mixer, rendering/VFX, shader assets, World UI
 npm run test:physics    # Spatial queries, fixed physics, controllers, component adapters
 npm run test:navigation # Navigation mesh, agents, perception, behavior trees
 npm run test:input      # Input controller
+npm run test:voice      # Voice transmission modes, devices, and levels
 npm run test:profiles   # Profile vault and signed chat
 npm run test:prefabs    # Prefabs and legacy Object Template compatibility
 npm run test:templates  # Compatibility alias for existing automation

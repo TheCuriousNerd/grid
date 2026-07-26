@@ -39,6 +39,13 @@ export class AudioManager {
         this.listenerPolicy = 'local-navigation-camera';
         this.defaultVoiceLimit = this.mixer.limits.maxVoices;
         this.spatialPolicyListeners = new Set();
+        // The device's own level, from Settings → Sound. Deliberately not part
+        // of the mixer bus graph: a space owns that graph through
+        // applyConfiguration, and a space must never be able to turn the
+        // user's volume back up. The listener gain sits downstream of every
+        // bus, so this is the last thing that touches the signal.
+        this.outputVolume = 1;
+        this.outputDeviceId = '';
         this.destroyed = false;
     }
 
@@ -56,6 +63,35 @@ export class AudioManager {
             if (!camera && this.isSpatialAudioEnabled()) {
                 console.warn('core.scene not found or camera missing, audio might not work correctly');
             }
+        }
+    }
+
+    /** Set the device output level (0..1) applied after the whole mixer. */
+    setOutputVolume(value) {
+        const level = Number(value);
+        this.outputVolume = Number.isFinite(level) ? Math.min(1, Math.max(0, level)) : 1;
+        this.listener?.setMasterVolume?.(this.outputVolume);
+        return this.outputVolume;
+    }
+
+    /**
+     * Send the whole audio graph to a specific output device. Chromium only
+     * grew AudioContext.setSinkId recently and browsers outside Electron may
+     * not have it at all, so an unavailable sink is reported rather than
+     * thrown — the user keeps their system default and the setting is inert.
+     */
+    async setOutputDevice(deviceId = '') {
+        const next = typeof deviceId === 'string' ? deviceId : '';
+        const context = this.listener?.context;
+        if (typeof context?.setSinkId !== 'function') return false;
+        if (next === this.outputDeviceId) return true;
+        try {
+            await context.setSinkId(next);
+            this.outputDeviceId = next;
+            return true;
+        } catch (error) {
+            console.warn('[Audio] Could not switch the output device:', error);
+            return false;
         }
     }
 
