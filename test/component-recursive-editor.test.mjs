@@ -342,3 +342,43 @@ test('schema and editor read-only state disable every nested mutation', (t) => {
     buttonWithText(topLevel, '+ Add item').dispatch('click');
     assert.deepEqual(changes, []);
 });
+
+test('curve key row edits and removes the selected key, not its neighbor', (t) => {
+    installDOM(t);
+    const editor = createEditor();
+    const selectionKey = 'component-1:sizeOverLife';
+    editor._curveSelections.set(selectionKey, 1);
+    const keys = [{ t: 0, v: 0 }, { t: 0.5, v: 5 }, { t: 1, v: 10 }];
+    const changes = [];
+    const control = editor._buildCurveControl(
+        keys,
+        { label: 'Size over lifetime', minValue: 0, maxValue: 100 },
+        (next) => changes.push(next),
+        { selectionKey }
+    );
+    const label = control.querySelectorAll('.ce-curve-key-label')[0];
+    assert.equal(label.textContent, 'Key 2/3');
+
+    // The numeric value input commits to the selected key and clamps to the
+    // schema range.
+    const valueInput = control.querySelectorAll('.ce-curve-number')[1];
+    valueInput.value = '250';
+    valueInput.dispatch('change');
+    assert.equal(changes.length, 1);
+    assert.deepEqual(changes[0].map((key) => key.v), [0, 100, 10]);
+
+    // Every commit rebuilds the control; Remove must delete the key the row
+    // displays, not the neighbor the selection falls back to afterwards.
+    const rebuilt = editor._buildCurveControl(
+        changes[0],
+        { label: 'Size over lifetime', minValue: 0, maxValue: 100 },
+        (next) => changes.push(next),
+        { selectionKey }
+    );
+    buttonWithText(rebuilt, 'Remove').dispatch('click');
+    assert.equal(changes.length, 2);
+    assert.deepEqual(changes[1].map((key) => key.v), [0, 10],
+        'the selected middle key must be the one removed');
+    assert.equal(editor._curveSelections.get(selectionKey), 0,
+        'selection falls back to the previous key');
+});
