@@ -239,33 +239,45 @@ export function buildSparkline(samples = [], {
 
     const x = (index) => padding + index * step;
     const y = (value) => padding + innerHeight - ((value - min) / span) * innerHeight;
+    const at = (value) => value.toFixed(2);
+    const baseline = at(height - padding);
 
+    // Contiguous runs of measured probes. A lost probe ENDS the run it
+    // interrupts, so neither the stroke nor the filled area spans it — one
+    // area closed across every segment would imply measurements that were
+    // never taken.
     const segments = [];
     const gaps = [];
-    let open = false;
+    let current = null;
     readings.forEach((value, index) => {
         if (value === null) {
-            gaps.push(Number(x(index).toFixed(2)));
-            open = false;
+            gaps.push(Number(at(x(index))));
+            current = null;
             return;
         }
-        segments.push(`${open ? 'L' : 'M'}${x(index).toFixed(2)},${y(value).toFixed(2)}`);
-        open = true;
+        if (!current) segments.push(current = []);
+        current.push({ x: x(index), y: y(value) });
     });
 
     // A single reading has no line to draw; widen it into a flat baseline so
     // the pane shows something rather than an empty box.
-    if (finite.length === 1 && segments.length === 1) {
-        segments.push(`L${(width - padding).toFixed(2)},${y(finite[0]).toFixed(2)}`);
+    if (readings.length === 1) {
+        segments[0].push({ x: width - padding, y: segments[0][0].y });
     }
 
-    const path = segments.join(' ');
-    const firstDrawn = readings.findIndex((value) => value !== null);
-    const lastDrawn = readings.length - 1 - [...readings].reverse().findIndex((value) => value !== null);
-    const area = path
-        ? `${path} L${x(lastDrawn).toFixed(2)},${(height - padding).toFixed(2)} `
-            + `L${x(firstDrawn).toFixed(2)},${(height - padding).toFixed(2)} Z`
-        : '';
+    const path = segments.map((points) => {
+        const head = `M${at(points[0].x)},${at(points[0].y)}`;
+        // A lone reading between two lost probes has no line either; the
+        // zero-length segment renders as a dot under the round line cap.
+        if (points.length === 1) return `${head} L${at(points[0].x)},${at(points[0].y)}`;
+        return `${head} ${points.slice(1).map((p) => `L${at(p.x)},${at(p.y)}`).join(' ')}`;
+    }).join(' ');
+
+    const area = segments.map((points) => (
+        `M${at(points[0].x)},${baseline} `
+        + points.map((p) => `L${at(p.x)},${at(p.y)}`).join(' ')
+        + ` L${at(points[points.length - 1].x)},${baseline} Z`
+    )).join(' ');
 
     return { path, area, gaps, min, max };
 }

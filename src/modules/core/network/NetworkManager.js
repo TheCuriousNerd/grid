@@ -1206,8 +1206,11 @@ export class NetworkManager {
     }
 
     // Send one probe outside the sampling interval (diagnostics "Probe now").
+    // Reads OPEN off globalThis like retryConnection() reads CLOSED, so a
+    // mocked socket stays usable where there is no WebSocket constructor.
     probeNow() {
-        if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return false;
+        const openState = globalThis.WebSocket?.OPEN ?? 1;
+        if (!this.ws || this.ws.readyState !== openState) return false;
         this._sendLatencyPing();
         return true;
     }

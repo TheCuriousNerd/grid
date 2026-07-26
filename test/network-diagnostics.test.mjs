@@ -321,16 +321,45 @@ test('the sparkline breaks the line at lost probes instead of interpolating', ()
     assert.equal(spark.gaps.length, 1);
     // Two move commands: the gap starts a new subpath rather than joining across.
     assert.equal(spark.path.match(/M/g).length, 2);
-    assert.ok(spark.area.endsWith('Z'));
+
+    // The FILL must break at the gap too. One area closed across both
+    // segments would shade the lost-probe interval, implying a measurement
+    // that was never taken.
+    assert.equal(spark.area.match(/M/g).length, 2);
+    assert.equal(spark.area.match(/Z/g).length, 2);
+    // Each closed shape spans only its own segment: the first ends at the
+    // left-hand sample, never carrying across to the right-hand one.
+    const [firstArea, secondArea] = spark.area.split('Z').slice(0, 2).map((part) => part.trim());
+    assert.ok(firstArea.startsWith('M5.00,45.00'), firstArea);
+    assert.ok(firstArea.endsWith('L5.00,45.00'), firstArea);
+    assert.ok(secondArea.startsWith('M95.00,45.00'), secondArea);
+
+    // The same, with runs of several probes either side of the gap: the
+    // left-hand shape must not reach any x belonging to the right-hand run.
+    const runs = buildSparkline(
+        [{ ms: 10 }, { ms: 20 }, { ms: null }, { ms: 30 }, { ms: 40 }],
+        { width: 100, height: 50, padding: 5 }
+    );
+    const [leftArea, rightArea] = runs.area.split('Z').slice(0, 2).map((part) => part.trim());
+    assert.ok(!leftArea.includes('72.50') && !leftArea.includes('95.00'), leftArea);
+    assert.ok(leftArea.endsWith('L27.50,45.00'), leftArea);
+    assert.ok(rightArea.startsWith('M72.50,45.00'), rightArea);
+    assert.ok(rightArea.endsWith('L95.00,45.00'), rightArea);
 
     // Every probe lost: nothing to draw, and the caller gets an empty path.
     assert.deepEqual(buildSparkline([{ ms: null }]), { path: '', area: '', gaps: [], min: null, max: null });
     assert.deepEqual(buildSparkline([]).path, '');
 
+    // A lone reading between two lost probes still renders, as a dot.
+    const isolated = buildSparkline([{ ms: null }, { ms: 12 }, { ms: null }], { width: 100, height: 50, padding: 5 });
+    assert.equal(isolated.path, 'M50.00,45.00 L50.00,45.00');
+    assert.equal(isolated.gaps.length, 2);
+
     // A single reading is widened into a flat baseline so the pane is not blank.
     const single = buildSparkline([{ ms: 25 }], { width: 100, height: 50, padding: 5 });
     assert.equal(single.min, 25);
     assert.ok(single.path.includes('L95.00'));
+    assert.equal(single.area.match(/Z/g).length, 1);
 });
 
 test('the copyable report covers every pane and survives an empty session', () => {
