@@ -13,6 +13,7 @@ import {
 import { collectComponentSchemaAssets } from './ComponentSchema.js';
 import { ComponentProfilerWindow } from './ComponentProfilerWindow.js';
 import { ComponentListWindow } from './ComponentListWindow.js';
+import { VisualGraphEditorWindow } from './VisualGraphEditorWindow.js';
 import { BehaviorRegistry } from './BehaviorRegistry.js';
 import {
     ComponentRuntimeManager,
@@ -546,6 +547,8 @@ export default {
             previous.componentListState
         );
         this.componentListWindow.init();
+        this.visualGraphEditor = new VisualGraphEditorWindow(grid);
+        this.visualGraphEditor.init();
 
         grid.modules.on('entity:spawned', ({ entity, componentRuntimeDeferred }) => {
             if (componentRuntimeDeferred || entity?._deferComponentRuntime) return;
@@ -738,6 +741,7 @@ export default {
             if (id === 'core.ui') {
                 this.profilerWindow?.init?.();
                 this.componentListWindow?.init?.();
+                this.visualGraphEditor?.init?.();
             }
             if (id === 'core.spaces') {
                 this.runtime?.syncActiveObjects();
@@ -781,6 +785,8 @@ export default {
             : null;
         this.componentListWindow?.destroy?.();
         this.componentListWindow = null;
+        this.visualGraphEditor?.destroy?.();
+        this.visualGraphEditor = null;
         this.profilerWindow?.destroy?.();
         this.profilerWindow = null;
         await this._replicationUpdate?.catch?.(() => {});
@@ -2024,6 +2030,13 @@ export default {
 
         openComponentList() {
             return this.componentListWindow?.open?.() || null;
+        },
+
+        // Open the node-based editor for a Behavior component's visual graph.
+        openVisualGraphEditor(rawTarget, componentId) {
+            const target = normalizeTarget(rawTarget, this.grid);
+            if (!target || !componentId) return null;
+            return this.visualGraphEditor?.open?.(target, componentId) || null;
         },
 
         getComponentScheduleStatus(componentId) {
