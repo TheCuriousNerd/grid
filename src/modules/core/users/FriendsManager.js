@@ -372,6 +372,7 @@ export class FriendsManager {
         const status = presence.availability || presence.status || 'online';
         if (friend) {
             const prevStatus = friend.status;
+            const prevActivity = friend.activity || null;
             friend.status = status;
             friend.activity = presence.activity || null;
             friend.lastSeen = presence.lastUpdate || Date.now();
@@ -381,7 +382,17 @@ export class FriendsManager {
             if (prevStatus && prevStatus !== status) {
                 this._notifyStatusChange(presence);
             }
-            this._persist();
+            // `presence-update` arrives on every remote movement tick. Persisting
+            // three user-settings keys for every packet grows an unbounded
+            // StorageManager queue; later readers (including the Cyberdeck's
+            // General and Sound panes) then sit behind that write backlog and
+            // appear empty. The live snapshot and lastSeen still update on
+            // every packet, while durable state only changes when something a
+            // restarted roster can actually show changes. A user-leave reports
+            // offline, so the final lastSeen is saved at that boundary too.
+            const activityChanged =
+                JSON.stringify(prevActivity) !== JSON.stringify(friend.activity);
+            if (prevStatus !== status || activityChanged) this._persist();
         }
     }
 

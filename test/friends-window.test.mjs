@@ -549,3 +549,71 @@ test('cancelling a sent request drops it without touching incoming ones', async 
     assert.equal(friends.getFriendRequests().incoming.length, 1,
         'withdrawing a sent request must leave incoming ones alone');
 });
+
+test('friend presence ticks do not flood the user-settings queue', async () => {
+    const writes = [];
+    const grid = {
+        modules: {
+            get: (id) => (id === 'core.storage'
+                ? {
+                    api: {
+                        getUserSettings: async () => ({
+                            friends: [{
+                                publicKey: 'friend-key',
+                                status: 'offline',
+                                activity: null,
+                                lastSeen: 1
+                            }]
+                        }),
+                        setUserSetting: async (key, value) => {
+                            writes.push({ key, value });
+                            return true;
+                        }
+                    }
+                }
+                : null),
+            on() {},
+            off() {},
+            emit() {}
+        }
+    };
+    const friends = new FriendsManager(grid);
+    await friends.init();
+
+    friends._handlePresenceChange({
+        publicKey: 'friend-key',
+        availability: 'online',
+        activity: { label: 'Layer 0' },
+        lastUpdate: 10
+    });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(writes.map(({ key }) => key),
+        ['friends', 'friendRequests', 'blockedUsers'],
+        'the transition online is durable');
+
+    writes.length = 0;
+    for (let tick = 11; tick <= 30; tick++) {
+        friends._handlePresenceChange({
+            publicKey: 'friend-key',
+            availability: 'online',
+            activity: { label: 'Layer 0' },
+            lastUpdate: tick
+        });
+    }
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(writes, [],
+        'movement ticks with the same roster state never enqueue settings writes');
+    assert.equal(friends.friends.get('friend-key').lastSeen, 30,
+        'the in-memory roster still tracks the newest packet');
+
+    friends._handlePresenceChange({
+        publicKey: 'friend-key',
+        availability: 'away',
+        activity: { label: 'Layer 0' },
+        lastUpdate: 31
+    });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(writes.map(({ key }) => key),
+        ['friends', 'friendRequests', 'blockedUsers'],
+        'a real status transition still persists');
+});
