@@ -545,20 +545,25 @@ function argIsEmpty(value) {
         || (typeof value === 'string' && !value.trim());
 }
 
-const INTERACT_AFFORDANCE_TYPES = new Set(['interaction', 'trigger', 'portal-spawn']);
-
 /**
  * Events that only fire when a sibling component provides the affordance.
  * `hostComponents` (when supplied) lets the editor warn about graphs that
- * would silently never run — the runtime gates interact delivery on an
- * Interaction/Trigger/Portal component, and enter/exit on a Trigger Volume.
+ * would silently never run. The matcher mirrors
+ * `ComponentRuntimeManager.resolveObjectInteraction`: a Trigger counts only
+ * when its event is 'interact' and a Portal only when it activates on
+ * interact. (Owner-only Trigger audiences depend on who is looking and are
+ * deliberately not modeled here.) Enter/exit come only from a Trigger Volume.
  */
 function eventAffordanceIssue(eventName, hostComponents) {
     if (!Array.isArray(hostComponents)) return null;
     const has = (matcher) => hostComponents.some((component) =>
         component && component.enabled !== false && matcher(component));
     if (eventName === 'interact'
-        && !has((component) => INTERACT_AFFORDANCE_TYPES.has(component.type))) {
+        && !has((component) => component.type === 'interaction'
+            || (component.type === 'trigger'
+                && (component.properties?.event || 'interact') === 'interact')
+            || (component.type === 'portal-spawn'
+                && component.properties?.activateOnInteract !== false))) {
         return 'Interact only fires with an Interaction, Trigger, or Portal component on this object';
     }
     if ((eventName === 'enter' || eventName === 'exit')

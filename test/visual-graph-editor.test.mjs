@@ -22,7 +22,10 @@ import {
     writeVisualGraphNodeArgs
 } from '../src/modules/core/components/VisualGraphModel.js';
 import {
-    ensureVisualGraphLayout
+    ensureVisualGraphLayout,
+    VisualGraphEditorWindow,
+    VisualGraphSession,
+    visualGraphSessionKey
 } from '../src/modules/core/components/VisualGraphEditorWindow.js';
 import {
     createBehaviorComponentDefinition
@@ -220,6 +223,31 @@ test('event nodes warn when the host lacks the delivering component', () => {
         issue.message.includes('Interaction, Trigger, or Portal')),
         'a disabled affordance must not count');
 
+    // The matcher mirrors resolveObjectInteraction's settings, not just the
+    // component types: a non-interact Trigger and a Portal that does not
+    // activate on interact deliver nothing.
+    const wrongSettings = analyzeVisualGraph(graph, {
+        grants: [],
+        hostComponents: [
+            { type: 'trigger', properties: { event: 'enter' } },
+            { type: 'portal-spawn', properties: { activateOnInteract: false } }
+        ]
+    });
+    assert.ok((wrongSettings.nodeIssues.get('on-interact') || []).some((issue) =>
+        issue.message.includes('Interaction, Trigger, or Portal')),
+        'misconfigured affordances must still warn');
+    for (const hostComponents of [
+        [{ type: 'trigger' }],
+        [{ type: 'trigger', properties: { event: 'interact' } }],
+        [{ type: 'portal-spawn' }],
+        [{ type: 'portal-spawn', properties: {} }]
+    ]) {
+        const delivering = analyzeVisualGraph(graph, { grants: [], hostComponents });
+        assert.ok(!(delivering.nodeIssues.get('on-interact') || []).some((issue) =>
+            issue.message.includes('Interaction, Trigger, or Portal')),
+            `${JSON.stringify(hostComponents)} delivers interact`);
+    }
+
     // Without host knowledge (spaces, tests) no affordance warnings appear.
     const unknownHost = analyzeVisualGraph(graph, { grants: [] });
     assert.ok(!(unknownHost.nodeIssues.get('on-interact') || []).some((issue) =>
@@ -323,6 +351,96 @@ test('empty and fresh graphs behave', () => {
     const analysis = analyzeVisualGraph(graph, { grants: [] });
     assert.equal(analysis.valid, true);
     assert.equal(analysis.nodeCount, 0);
+});
+
+test('editor sessions carry across a reload as consumable state, never via close()', () => {
+    const grid = { modules: { get: () => null, on: () => {}, off: () => {} } };
+    const first = new VisualGraphEditorWindow(grid);
+    const dirtyGraph = graphWith([
+        { id: 'on-start', type: 'event', event: 'start', next: null, ui: { x: 40, y: 60 } }
+    ]);
+    const session = {
+        destroyed: false,
+        root: { isConnected: true },
+        owner: first,
+        target: { kind: 'object', id: 'entity-1' },
+        componentId: 'component-1',
+        working: dirtyGraph,
+        dirty: true,
+        pan: { x: -30, y: -12 },
+        selectedId: 'on-start',
+        exportCarriedState: VisualGraphSession.prototype.exportCarriedState,
+        destroy() {
+            this.destroyed = true;
+            this.owner.sessions.delete(this);
+        }
+    };
+    first.sessions.add(session);
+    const closed = [];
+    const desktopWindow = {
+        kind: 'visual-graph-editor',
+        params: { targetKind: 'object', targetId: 'entity-1', componentId: 'component-1' },
+        entityId: null,
+        close: () => closed.push('closed')
+    };
+    first.windowManager = { windows: new Set([desktopWindow]) };
+
+    const exported = first.exportSessions();
+    assert.equal(exported.length, 1);
+    assert.equal(exported[0].dirty, true);
+    assert.equal(exported[0].placed, false);
+    assert.deepEqual(exported[0].params,
+        { targetKind: 'object', targetId: 'entity-1', componentId: 'component-1' });
+    assert.deepEqual(exported[0].working, dirtyGraph);
+
+    first.destroy({ reloading: true });
+    assert.deepEqual(closed, [],
+        'lifecycle teardown must never close windows (a placed close retracts its entity)');
+    assert.equal(session.destroyed, true, 'the old session itself is torn down');
+
+    // The replacement instance consumes the carried state when the session
+    // for the same component is rebuilt.
+    const second = new VisualGraphEditorWindow(grid);
+    second.restoreSessions(exported);
+    const key = visualGraphSessionKey(exported[0].params);
+    assert.ok(second._carriedState.has(key));
+    const rebuilt = {
+        owner: second,
+        target: { kind: 'object', id: 'entity-1' },
+        componentId: 'component-1',
+        working: emptyVisualGraph(),
+        dirty: false,
+        pan: { x: 0, y: 0 },
+        selectedId: null,
+        _carryKey: VisualGraphSession.prototype._carryKey,
+        _consumeCarriedState: VisualGraphSession.prototype._consumeCarriedState
+    };
+    assert.equal(rebuilt._consumeCarriedState(), true);
+    assert.equal(rebuilt.dirty, true, 'unsaved edits survive the reload');
+    assert.equal(rebuilt.working.nodes.length, 1);
+    assert.deepEqual(rebuilt.pan, { x: -30, y: -12 });
+    assert.equal(rebuilt.selectedId, 'on-start');
+    assert.equal(second._carriedState.has(key), false, 'carry is consumed exactly once');
+
+    // A clean session restores view state but keeps the fresh component load.
+    second.restoreSessions([{ ...exported[0], dirty: false }]);
+    const clean = {
+        ...rebuilt,
+        working: emptyVisualGraph(),
+        dirty: false,
+        pan: { x: 0, y: 0 },
+        selectedId: null
+    };
+    assert.equal(clean._consumeCarriedState(), true);
+    assert.equal(clean.dirty, false);
+    assert.equal(clean.working.nodes.length, 0, 'clean sessions reload from the component');
+
+    // Dead or disconnected sessions are not exported.
+    const third = new VisualGraphEditorWindow(grid);
+    third.windowManager = { windows: new Set() };
+    third.sessions.add({ destroyed: true, root: { isConnected: true } });
+    third.sessions.add({ destroyed: false, root: { isConnected: false } });
+    assert.deepEqual(third.exportSessions(), []);
 });
 
 test('the Behavior component exposes the visual graph editor control', () => {
