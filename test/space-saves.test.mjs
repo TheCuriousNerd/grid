@@ -3783,6 +3783,31 @@ test('visiting a peer keeps the objects it can show and drops the rest', () => {
     assert.ok(!('skipped' in visiting));
 });
 
+test('id problems are skipped during remapping, not fatal to the layer', () => {
+    // Remapping runs before normalization, so leniency has to reach it too —
+    // otherwise an entity with no usable id still rejects the whole layer
+    // before the lenient normalize path is ever consulted.
+    const harness = createHarness({ currentUserKey: VISITOR_KEY });
+    const raw = {
+        version: 1,
+        components: [],
+        entities: [
+            { id: 'good', type: 'core:cube', data: { id: 'good' } },
+            { type: 'core:cube', data: {} },                        // no id at all
+            { id: 'good', type: 'core:cube', data: { id: 'good' } }, // duplicate
+            { id: 'other', type: 'core:cube', data: { id: 'other' } }
+        ]
+    };
+
+    const visiting = harness.manager._remapRemoteSnapshot(raw, { lenient: true });
+    assert.ok(visiting, 'a peer layer is not refused over unusable ids');
+    assert.equal(visiting.snapshot.entities.length, 2);
+    assert.equal(harness.manager._lastRemapSkipped, 2);
+
+    // Own-world loads still refuse the whole thing rather than dropping data.
+    assert.equal(harness.manager._remapRemoteSnapshot(raw), null);
+});
+
 test('loading your own world stays strict, so nothing is silently deleted', () => {
     // Dropping an entity here and then persisting the result would remove it
     // from the user's own world permanently — which is exactly what refusing

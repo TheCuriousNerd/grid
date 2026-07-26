@@ -2319,11 +2319,15 @@ export class SpaceManager {
                     return false;
                 }
 
-                const remapped = this._remapRemoteSnapshot(response.snapshot || { entities: [] });
+                const remapped = this._remapRemoteSnapshot(
+                    response.snapshot || { entities: [] },
+                    { lenient: true }
+                );
                 if (!remapped) {
                     console.warn('[Spaces] Ignoring malformed remote layer snapshot');
                     return false;
                 }
+                const remapSkipped = this._lastRemapSkipped;
                 // Visiting: keep what can be shown rather than refusing the
                 // whole layer over one object this client has no module for.
                 const normalized = this._normalizeWorldSnapshot({
@@ -2335,7 +2339,7 @@ export class SpaceManager {
                     console.warn('[Spaces] Ignoring incompatible remote layer snapshot');
                     return false;
                 }
-                const skippedEntities = this._lastSnapshotSkipped;
+                const skippedEntities = remapSkipped + this._lastSnapshotSkipped;
 
                 // Hide the current context only after the signed snapshot has
                 // passed all non-destructive validation.
@@ -3220,7 +3224,7 @@ export class SpaceManager {
             return false;
         }
 
-        const remapped = this._remapRemoteSnapshot(payload.snapshot);
+        const remapped = this._remapRemoteSnapshot(payload.snapshot, { lenient: true });
         const snapshot = remapped
             ? this._normalizeWorldSnapshot(remapped.snapshot, VISITING_LAYER, { lenient: true })
             : null;
@@ -4135,7 +4139,12 @@ export class SpaceManager {
     // (default-space ids are intentionally deterministic). Keep the owner's
     // ids on the wire, but assign collision-free local ids for the visiting
     // layer and remap exact nested references consistently.
-    _remapRemoteSnapshot(rawSnapshot) {
+    //
+    // Remapping runs before normalization, so it has to be lenient too when
+    // visiting: an entity with no usable id, or a duplicate of one already
+    // seen, would otherwise reject the layer here and never reach the lenient
+    // path below.
+    _remapRemoteSnapshot(rawSnapshot, { lenient = false } = {}) {
         if (!rawSnapshot || !Array.isArray(rawSnapshot.entities)) return null;
 
         const entitiesModule = this.grid.modules.get('core.entities');
@@ -4143,10 +4152,16 @@ export class SpaceManager {
         const targetIds = this.layerEntities.get(VISITING_LAYER) || new Set();
         const idMap = new Map();
         const usedLocalIds = new Set();
+        const usable = [];
+        let skipped = 0;
 
         for (const raw of rawSnapshot.entities) {
             const remoteId = raw?.id || raw?.data?.id;
-            if (typeof remoteId !== 'string' || !remoteId || idMap.has(remoteId)) return null;
+            if (typeof remoteId !== 'string' || !remoteId || idMap.has(remoteId)) {
+                if (!lenient) return null;
+                skipped++;
+                continue;
+            }
 
             let localId = this.remoteEntityIdMap.get(remoteId) || remoteId;
             const live = entitiesModule.api.get(localId);
@@ -4157,14 +4172,16 @@ export class SpaceManager {
             }
             idMap.set(remoteId, localId);
             usedLocalIds.add(localId);
+            usable.push(raw);
         }
 
+        this._lastRemapSkipped = skipped;
         return {
             idMap,
             snapshot: {
                 ...rawSnapshot,
                 components: this._remapDeepIds(rawSnapshot.components || [], idMap),
-                entities: rawSnapshot.entities.map((raw) => {
+                entities: usable.map((raw) => {
                     const remoteId = raw.id || raw.data.id;
                     const localId = idMap.get(remoteId);
                     const data = this._remapDeepIds(raw.data || {}, idMap);

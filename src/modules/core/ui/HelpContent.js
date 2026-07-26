@@ -779,7 +779,10 @@ const BUILT_IN_HELP_PAGES = [
         blurb: 'Inspect the backend connection, nearby peers, latency, and diagnostics.',
         keywords: ['network', 'websocket', 'connection', 'peer', 'discoverable', 'latency', 'jitter',
             'packet loss', 'ping', 'diagnostics', 'retry', 'recent connections', 'server', 'status',
-            'traffic', 'bandwidth', 'clock', 'sync', 'probe', 'blocked', 'events', 'log', 'export'],
+            'traffic', 'bandwidth', 'clock', 'sync', 'probe', 'blocked', 'events', 'log', 'export',
+            'firewall', 'windows', 'macos', 'administrator', 'admin', 'elevated', 'lan', 'local network',
+            'discovery', 'broadcast', 'port', '31200', '312', 'netsh', 'defender', 'not showing up',
+            'cannot see', 'no peers', 'unreachable'],
         html: `
             <p>After profile unlock, Grid connects to its configured backend for shared world state, chat,
             presence, file transfer coordination, and signaling. Press <kbd>N</kbd> to inspect connection health,
@@ -813,6 +816,31 @@ const BUILT_IN_HELP_PAGES = [
             <p><strong>Discoverable</strong> controls whether the server advertises you and includes ordinary
             peers in the roster. Turning it off does not disconnect the backend. The Network status widget offers
             the same retry and diagnostics shortcuts at a glance.</p>
+            <h3>Finding people on the same network</h3>
+            <p>Each machine runs its own Grid server. They announce themselves to the local network by UDP
+            broadcast on port <strong>31200</strong>, then link to each other over TCP on the Grid server port
+            (<strong>312</strong> by default). Everything else — the peer roster, chat, presence, file transfer —
+            rides those server-to-server links.</p>
+            <p>Both steps need to arrive, so a peer that never appears is usually a firewall dropping
+            <em>incoming</em> connections on one machine. The symptom is one-sided or total: you may see them
+            while they cannot see you, or neither of you appears to the other. Grid retries and, if the machine
+            that would normally dial cannot get through, tries the connection from the other side instead — but
+            no application can grant itself an inbound firewall rule.</p>
+            <h3>Allowing Grid through a firewall</h3>
+            <p><strong>Windows.</strong> The first time Grid listens, Windows offers a Defender Firewall prompt;
+            accepting it needs an administrator. If it was dismissed, the allowance never got created and Grid
+            only discovers peers while run as administrator — which is worth fixing rather than living with.
+            Add the rule once from an <em>administrator</em> PowerShell or Command Prompt, substituting the real
+            path to the executable:</p>
+            <pre><code>netsh advfirewall firewall add rule name="Grid" dir=in action=allow program="C:\\Path\\To\\Grid.exe" enable=yes profile=private</code></pre>
+            <p><code>profile=private</code> keeps the allowance to networks marked private — home and office
+            rather than public Wi-Fi. Check that the network is actually classified private, or the rule will
+            not apply. After adding it, run Grid normally; administrator is no longer needed.</p>
+            <p><strong>macOS.</strong> Allow incoming connections when prompted, or add Grid under
+            <strong>System Settings → Network → Firewall → Options</strong>.</p>
+            <p class="help-note">A rule like this makes Grid reachable to other machines on that network. Add it
+            only on networks you trust, and prefer the program-scoped rule above to opening ports outright.
+            Running Grid as administrator is not a substitute — it grants far more than the mesh needs.</p>
             <p class="help-note">Voice media uses direct WebRTC connections where possible. Ordinary world,
             presence, and chat traffic uses WebSocket routing and may cross the server mesh.</p>
         `
@@ -822,7 +850,9 @@ const BUILT_IN_HELP_PAGES = [
         icon: '💬',
         title: 'Chat, Friends & Presence',
         blurb: 'Chatting, the friends list, parties, and seeing who is around.',
-        keywords: ['chat', 'message', 'friend', 'friends', 'party', 'presence', 'avatar', 'network', 'people', 'online'],
+        keywords: ['chat', 'message', 'friend', 'friends', 'party', 'presence', 'avatar', 'network', 'people',
+            'online', 'add friend', 'remove friend', 'friend request', 'block', 'blocked', 'unblock',
+            'public key', 'nearby', 'whisper', 'dm'],
         html: `
             <h3>Presence</h3>
             <p>Other users in your space appear as avatars that move in real time. Their name follows
@@ -833,10 +863,22 @@ const BUILT_IN_HELP_PAGES = [
             drag tabs to reorder them, and right-click a message author for user actions. Type in the
             message box and press <kbd>ENTER</kbd>. Your open tabs, their order, and drafts are saved to
             the current profile.</p>
-            <h3>Friends (<kbd>F</kbd>) and parties (<kbd>P</kbd>)</h3>
-            <p>The friends list shows people you have connected with. Form a party to stick together as a
-            group — the party list keeps your group visible on screen and party chat is available as a
-            chat tab. A friend's <strong>DM</strong> action opens their direct-message tab.</p>
+            <h3>Friends (<kbd>F</kbd>)</h3>
+            <p>The friends window has three tabs. <strong>Friends</strong> lists the people you have added,
+            with their status and per-friend actions — join, invite, DM, voice, share, and remove.
+            <strong>Requests</strong> holds incoming requests to accept, reject, or block, and requests you
+            have sent, which you can withdraw. <strong>Blocked</strong> lists everyone you have blocked, with
+            their full public key, and unblocks them.</p>
+            <p>Add someone two ways. <strong>Nearby</strong> offers people already discovered on your network,
+            leaving out anyone who is already a friend, already asked, blocked, or you. The key field takes a
+            pasted public key for somebody who is not currently visible — that request is held and sent the
+            moment they next appear, so it survives a restart.</p>
+            <p class="help-note">Nobody appearing under Nearby? See
+            <strong>Network, Peers &amp; Diagnostics</strong> for local-network discovery and firewalls.</p>
+            <h3>Parties (<kbd>P</kbd>)</h3>
+            <p>Form a party to stick together as a group — the party list keeps your group visible on screen
+            and party chat is available as a chat tab. A friend's <strong>DM</strong> action opens their
+            direct-message tab.</p>
             <h3>Network panel (<kbd>N</kbd>)</h3>
             <p>Shows your connection status. Direct and room chat messages are cryptographically signed with
             the unlocked identity key and retain their signature with local history.</p>
