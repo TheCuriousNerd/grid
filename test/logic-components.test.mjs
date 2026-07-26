@@ -55,6 +55,7 @@ function createHarness(registry, behaviorRegistry = { get: () => null }) {
         loadedEntities: null
     };
     let walkMode = true;
+    let sharedTime = null;
     let runtime;
     const grid = {
         modules: {
@@ -86,6 +87,15 @@ function createHarness(registry, behaviorRegistry = { get: () => null }) {
     };
     const module = {
         api: {
+            getSharedPresentationTime() {
+                return {
+                    time: Number(sharedTime) || 0,
+                    synchronized: Number.isFinite(sharedTime),
+                    source: Number.isFinite(sharedTime)
+                        ? 'replicated-authority'
+                        : 'local-fallback'
+                };
+            },
             setComponentEnabled(target, componentId, enabled) {
                 const component = entities.get(target.id)?.data.components
                     .find((candidate) => candidate.id === componentId);
@@ -113,7 +123,8 @@ function createHarness(registry, behaviorRegistry = { get: () => null }) {
     });
     return {
         runtime, entities, emitted, commits, pose, layers,
-        setWalkMode(value) { walkMode = value; }
+        setWalkMode(value) { walkMode = value; },
+        setSharedTime(value) { sharedTime = value; }
     };
 }
 
@@ -1331,6 +1342,63 @@ test('starter Spin behavior uses the narrow transform capability and restores au
     await waitForAsyncWork();
     assert.equal(object.rotation.y, 0);
     harness.runtime.destroy();
+});
+
+test('starter periodic behaviors use one shared phase despite different render deltas', async () => {
+    const makePeer = async () => {
+        const registry = new ComponentRegistry();
+        registry.register(createBehaviorComponentDefinition());
+        const behaviors = new BehaviorRegistry();
+        for (const definition of STARTER_BEHAVIORS) {
+            behaviors.register(definition, { owner: 'core.components' });
+        }
+        const harness = createHarness(registry, behaviors);
+        const mesh = new THREE.Object3D();
+        const object = {
+            id: `periodic-${Math.random()}`,
+            position: mesh.position.clone(),
+            rotation: mesh.rotation.clone(),
+            scale: mesh.scale.clone(),
+            mesh,
+            data: { components: [
+                registry.create('behavior', {
+                    behaviorType: 'spin',
+                    properties: { axis: 'y', degreesPerSecond: 30 }
+                }, { id: `spin-${Math.random()}`, targetKind: 'object' }),
+                registry.create('behavior', {
+                    behaviorType: 'hover-bob',
+                    properties: {
+                        axis: 'y',
+                        amplitude: 2,
+                        cyclesPerSecond: 0.25,
+                        phaseDegrees: 0
+                    }
+                }, { id: `hover-${Math.random()}`, targetKind: 'object' })
+            ] }
+        };
+        harness.entities.set(object.id, object);
+        harness.runtime.attachObject(object);
+        await waitForAsyncWork();
+        return { harness, object };
+    };
+
+    const first = await makePeer();
+    const second = await makePeer();
+    first.harness.setSharedTime(42.25);
+    second.harness.setSharedTime(42.25);
+    first.harness.runtime.update(1 / 30);
+    second.harness.runtime.update(1 / 144);
+    assert.ok(Math.abs(first.object.rotation.y - second.object.rotation.y) < 1e-12);
+    assert.ok(Math.abs(first.object.position.y - second.object.position.y) < 1e-12);
+
+    first.harness.setSharedTime(43);
+    second.harness.setSharedTime(43);
+    first.harness.runtime.update(0);
+    second.harness.runtime.update(1);
+    assert.ok(Math.abs(first.object.rotation.y - second.object.rotation.y) < 1e-12);
+    assert.ok(Math.abs(first.object.position.y - second.object.position.y) < 1e-12);
+    first.harness.runtime.destroy();
+    second.harness.runtime.destroy();
 });
 
 test('multiple presentation behaviors share one authored persistence base', async () => {

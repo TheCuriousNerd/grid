@@ -1010,6 +1010,63 @@ test('a panel opens with tabs, and each tab is its own guest', async (t) => {
     await content._gridBrowserPanel.release();
 });
 
+test('a shared panel is ephemeral and exposes separate sharing and control toggles', async (t) => {
+    const { grid } = createStorageGrid();
+    globalThis.grid = grid;
+    t.after(() => { delete globalThis.grid; });
+    const doc = createPanelDocument();
+    const bridge = createPanelBridge();
+    const shareStates = [];
+    const controlStates = [];
+    const activeSurfaces = [];
+    const content = buildBrowserGuestContent(
+        { url: 'https://shared.example/?private=owner-only' },
+        doc,
+        bridge,
+        {
+            shared: true,
+            shareId: 'share_1234567890abcdef',
+            shareGeneration: 'generation_1234567890abcdef',
+            onShareEnabledChanged: async (enabled) => {
+                shareStates.push(enabled);
+                return true;
+            },
+            onControlChanged: async (enabled) => {
+                controlStates.push(enabled);
+                return true;
+            },
+            onActiveSurface: (surfaceId) => activeSurfaces.push(surfaceId)
+        }
+    );
+    await settle();
+
+    assert.deepEqual(bridge.calls.created, [{
+        url: 'https://shared.example/?private=owner-only',
+        persist: false,
+        shared: true,
+        shareId: 'share_1234567890abcdef',
+        shareGeneration: 'generation_1234567890abcdef'
+    }]);
+    assert.deepEqual(activeSurfaces, ['surface-1']);
+    assert.equal(content.button('Stay signed in on this panel').style.display, 'none');
+    assert.equal(content.button('Open in a desktop browser window').style.display, 'none');
+
+    const sharing = content.button('Live browser sharing is on — click to pause');
+    await sharing.fire('click');
+    assert.deepEqual(shareStates, [false]);
+    assert.equal(sharing.textContent, 'Paused');
+    await sharing.fire('click');
+    assert.deepEqual(shareStates, [false, true]);
+
+    const control = content.button('View only — click to allow remote control');
+    await control.fire('click');
+    assert.deepEqual(controlStates, [true]);
+    assert.equal(control.textContent, 'Control');
+
+    await content._gridBrowserPanel.release();
+    assert.equal(activeSurfaces.at(-1), null);
+});
+
 test('a panel restores the pages it had open instead of a blank address bar', async (t) => {
     const { grid } = createStorageGrid();
     globalThis.grid = grid;

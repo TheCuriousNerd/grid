@@ -314,6 +314,9 @@ test('contract exposes six modes, safe defaults, and strict definition validatio
             }
         }
     }), /Only predicted-presentation/);
+    assert.throws(() => normalizeComponentReplicationDefinition({
+        replication: { runtime: { isActive: true } }
+    }), /isActive must be a function/);
 });
 
 test('simulation identity is stable, owner-wire based, and collision safe', () => {
@@ -340,14 +343,14 @@ test('subsystem policy enables tested shared playback and authored Prefab paths'
     assert.equal(SUBSYSTEM_REPLICATION_POLICIES['transform-animator'].mode,
         ReplicationMode.PREDICTED_PRESENTATION);
     assert.equal(SUBSYSTEM_REPLICATION_POLICIES['transform-animator'].enabled, true);
-    for (const name of ['timelines', 'model-animation', 'audio-source']) {
+    for (const name of [
+        'timelines', 'model-animation', 'audio-source', 'physics', 'particles', 'media-audio'
+    ]) {
         assert.equal(SUBSYSTEM_REPLICATION_POLICIES[name].mode,
             ReplicationMode.AUTHORITATIVE_STATE);
         assert.equal(SUBSYSTEM_REPLICATION_POLICIES[name].enabled, true);
     }
-    for (const name of [
-        'physics', 'ai', 'particles', 'creator-runtime', 'media-audio'
-    ]) {
+    for (const name of ['ai', 'creator-runtime']) {
         assert.equal(SUBSYSTEM_REPLICATION_POLICIES[name].mode, ReplicationMode.LOCAL_ONLY);
         assert.equal(SUBSYSTEM_REPLICATION_POLICIES[name].enabled, false);
     }
@@ -583,6 +586,159 @@ test('periodic authority baselines recover late join and reconnect without a new
         're-established interest receives current state without another mutation');
     assert.equal(authority.manager.getDiagnostics(identity()).revision, 1,
         'catch-up snapshots do not manufacture persistent runtime revisions');
+
+    authority.manager.destroy();
+    follower.manager.destroy();
+});
+
+test('inactive shared runtimes suppress baseline traffic and resume convergence when active', async () => {
+    const network = createNetwork({ now: 1_000 });
+    const authority = network.add('a', 'key-a');
+    const follower = network.add('b', 'key-b');
+    const definition = sharedDefinition();
+    definition.replication.runtime.isActive = (runtime) => runtime.active === true;
+    const authorityRuntime = { ...runtimeState(4), active: false };
+    const followerRuntime = { ...runtimeState(-1), active: false };
+    authority.manager.start();
+    follower.manager.start();
+    register(authority.manager, authorityRuntime, { acquire: true, definition });
+    register(follower.manager, followerRuntime, { definition });
+
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(network.take(), [],
+        'an inactive late follower does not request a baseline at registration');
+    await authority.manager._maintenance();
+    await follower.manager._maintenance();
+    assert.deepEqual(network.take(), [],
+        'inactive authority and follower maintenance consume no wire budget');
+
+    followerRuntime.active = true;
+    await follower.manager._maintenance();
+    const inactiveAuthorityRequest = network.take()[0];
+    assert.equal(inactiveAuthorityRequest?.packet?.payload?.name,
+        INTERNAL_BASELINE_REQUEST_COMMAND);
+    assert.equal(await network.deliver(inactiveAuthorityRequest), false,
+        'an inactive authority does not capture or answer a baseline request');
+    assert.deepEqual(network.take(), []);
+
+    authorityRuntime.active = true;
+    network.clock.value += 1_001;
+    await follower.manager._maintenance();
+    const retry = network.take()[0];
+    assert.equal(retry?.packet?.payload?.name, INTERNAL_BASELINE_REQUEST_COMMAND);
+    assert.equal(await network.deliver(retry), true);
+    const baseline = network.take()[0];
+    assert.equal(baseline?.packet?.kind, ReplicationPacketKind.BASELINE);
+    assert.equal(await network.deliver(baseline), true);
+    assert.deepEqual(followerRuntime.state, { value: 4 },
+        'becoming active resumes ordinary baseline recovery');
+
+    authorityRuntime.active = false;
+    followerRuntime.active = false;
+    authorityRuntime.state = { value: 9 };
+    network.clock.value += 1_000;
+    await authority.manager._maintenance();
+    await follower.manager._maintenance();
+    assert.deepEqual(network.take(), [],
+        'a runtime that becomes inactive stops periodic publication');
+
+    authorityRuntime.active = true;
+    followerRuntime.active = true;
+    network.clock.value += 100;
+    await authority.manager._maintenance();
+    const resumed = network.take()[0];
+    assert.equal(resumed?.packet?.kind, ReplicationPacketKind.BASELINE);
+    assert.equal(await network.deliver(resumed), true);
+    assert.deepEqual(followerRuntime.state, { value: 9 },
+        'periodic publication resumes on the first eligible maintenance pass');
+
+    authority.manager.destroy();
+    follower.manager.destroy();
+});
+
+test('periodic interpolated snapshots use ordered deltas after the initial baseline', async () => {
+    const network = createNetwork({ autoDelivery: true, now: 1_000 });
+    const authority = network.add('a', 'key-a');
+    const follower = network.add('b', 'key-b');
+    const definition = sharedDefinition({ interpolationDelayMs: 100 });
+    definition.replication.runtime.reduceDelta = (_current, delta) => delta;
+    definition.replication.runtime.interpolateState = (from, to, alpha) => ({
+        value: from.value + (to.value - from.value) * alpha
+    });
+    const authorityRuntime = runtimeState(4);
+    const followerRuntime = runtimeState(-1);
+    register(authority.manager, authorityRuntime, { acquire: true, definition });
+    register(follower.manager, followerRuntime, { definition });
+
+    await authority.manager._maintenance();
+    assert.equal(network.take().at(-1)?.packet?.kind, ReplicationPacketKind.BASELINE);
+    assert.deepEqual(followerRuntime.state, { value: 4 });
+
+    authorityRuntime.state = { value: 9 };
+    network.clock.value += 100;
+    await authority.manager._maintenance();
+    assert.equal(network.take().at(-1)?.packet?.kind, ReplicationPacketKind.DELTA);
+    assert.deepEqual(followerRuntime.state, { value: 4 },
+        'an interpolation-buffered delta is not applied as a visible snap');
+
+    network.clock.value += 50;
+    await follower.manager.update();
+    assert.deepEqual(followerRuntime.state, { value: 6.5 });
+    assert.equal(followerRuntime.applied.at(-1).context.interpolated, true);
+
+    authority.manager.destroy();
+    follower.manager.destroy();
+});
+
+test('interpolation uses the local receipt timeline across server clock domains', async () => {
+    let authorityNow = 900_000;
+    let followerNow = 500_000;
+    let followerWallNow = 50_000;
+    const network = createNetwork({ now: followerWallNow });
+    const authority = network.add('a', 'key-a', {
+        networkNow: () => authorityNow,
+        getNetworkClockId: () => 'clock-server-a'
+    });
+    const follower = network.add('b', 'key-b', {
+        now: () => followerWallNow,
+        networkNow: () => followerNow,
+        getNetworkClockId: () => 'clock-server-b'
+    });
+    const definition = sharedDefinition({ interpolationDelayMs: 100 });
+    definition.replication.runtime.reduceDelta = (_current, delta) => delta;
+    definition.replication.runtime.interpolateState = (from, to, alpha) => ({
+        value: from.value + (to.value - from.value) * alpha
+    });
+    const authorityRuntime = runtimeState(0);
+    const followerRuntime = runtimeState(-1);
+    register(authority.manager, authorityRuntime, { acquire: true, definition });
+    register(follower.manager, followerRuntime, { definition });
+
+    await authority.manager.publishBaseline(identity(), { value: 0 });
+    const [baseline] = network.take();
+    assert.equal(await network.deliver(baseline, {
+        timestamp: authorityNow,
+        clockId: 'clock-server-a',
+        receivedAt: followerWallNow,
+        receiverClockId: 'clock-server-b'
+    }), true);
+
+    authorityNow += 100;
+    followerNow += 100;
+    followerWallNow += 100;
+    await authority.manager.publishDelta(identity(), { value: 10 });
+    const [delta] = network.take();
+    assert.equal(await network.deliver(delta, {
+        timestamp: authorityNow,
+        clockId: 'clock-server-a',
+        receivedAt: followerWallNow,
+        receiverClockId: 'clock-server-b'
+    }), true);
+
+    followerNow += 50;
+    await follower.manager.update();
+    assert.deepEqual(followerRuntime.state, { value: 5 },
+        'a 400-second server skew does not clamp interpolation to one endpoint');
 
     authority.manager.destroy();
     follower.manager.destroy();
@@ -896,6 +1052,67 @@ test('interest sets, state byte caps, and token buckets bound outbound work', as
     follower.manager.destroy();
 });
 
+test('per-peer instance budgets sustain a 10 Hz stream for three followers', async () => {
+    const network = createNetwork();
+    const authority = network.add('a', 'key-a');
+    const followers = [
+        network.add('b', 'key-b'),
+        network.add('c', 'key-c'),
+        network.add('d', 'key-d')
+    ];
+    network.setInterest('a', followers.map(({ peerId }) => peerId));
+    const definition = sharedDefinition({
+        budgets: {
+            maxMessagesPerSecond: 10,
+            messageBurst: 1,
+            maxBytesPerSecond: 64 * 1024,
+            byteBurst: 64 * 1024
+        }
+    });
+    register(authority.manager, runtimeState(), {
+        acquire: true,
+        definition
+    });
+
+    for (let tick = 0; tick < 30; tick++) {
+        if (tick > 0) network.clock.value += 100;
+        const result = await authority.manager.publishBaseline(
+            identity(),
+            { value: tick }
+        );
+        assert.equal(result.sent, 3, `all followers receive snapshot ${tick}`);
+    }
+    const perPeer = Object.fromEntries(followers.map(({ peerId }) => [
+        peerId,
+        network.sent.filter((message) => message.to === peerId).length
+    ]));
+    assert.deepEqual(perPeer, { b: 30, c: 30, d: 30 });
+    authority.manager.destroy();
+    for (const follower of followers) follower.manager.destroy();
+});
+
+test('expired peer streams and per-peer buckets are pruned after roster churn', async () => {
+    const network = createNetwork();
+    const authority = network.add('a', 'key-a');
+    const follower = network.add('b', 'key-b');
+    network.setInterest('a', ['b']);
+    register(authority.manager, runtimeState(), { acquire: true });
+    await authority.manager.publishBaseline(identity(), { value: 1 });
+    const record = authority.manager.getRecord(identity());
+    assert.equal(record.outgoingPeers.has('b'), true);
+    assert.equal([...authority.manager.buckets.keys()].some((key) =>
+        key.includes(':peer:b:')), true);
+
+    network.setInterest('a', []);
+    network.clock.value += authority.manager.limits.maxPacketAgeMs + 1;
+    await authority.manager.publishBaseline(identity(), { value: 2 });
+    assert.equal(record.outgoingPeers.has('b'), false);
+    assert.equal([...authority.manager.buckets.keys()].some((key) =>
+        key.includes(':peer:b:')), false);
+    authority.manager.destroy();
+    follower.manager.destroy();
+});
+
 test('predicted commands reconcile on authoritative rejection', async () => {
     const network = createNetwork({ autoDelivery: true });
     const authority = network.add('a', 'key-a');
@@ -998,6 +1215,7 @@ test('start and destroy own transport, timers, authority signals, and queues', (
     let subscribed = 0;
     let disposed = 0;
     let intervalCallback = null;
+    const intervalCadences = [];
     let cleared = null;
     const timerToken = { unref() {} };
     const manager = new ComponentReplicationManager({
@@ -1008,8 +1226,9 @@ test('start and destroy own transport, timers, authority signals, and queues', (
             subscribed += 1;
             return () => { disposed += 1; };
         },
-        setInterval(callback) {
+        setInterval(callback, intervalMs) {
             intervalCallback = callback;
+            intervalCadences.push(intervalMs);
             return timerToken;
         },
         clearInterval(token) {
@@ -1020,7 +1239,10 @@ test('start and destroy own transport, timers, authority signals, and queues', (
     assert.equal(manager.start(), true);
     assert.equal(subscribed, 1);
     assert.equal(typeof intervalCallback, 'function');
+    assert.deepEqual(intervalCadences, [1000]);
     register(manager, runtimeState(), { acquire: true });
+    assert.deepEqual(intervalCadences, [1000, 100],
+        'maintenance tightens to the fastest registered snapshot contract');
     const authoritySignal = manager.getRecord(identity()).authorityController.signal;
 
     assert.equal(manager.destroy(), true);

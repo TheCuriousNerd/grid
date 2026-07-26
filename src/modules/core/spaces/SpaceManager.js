@@ -2,7 +2,9 @@ import { normalizeAnimationSpeed } from '../files/FileTypeSupport.js';
 import { clampWindowPanelPixels } from '../entities/default/WindowEntity.js';
 import {
     getEntityPersistenceTransform,
+    normalizePresentationEpoch,
     normalizeObjectRotationSpeed,
+    PRESENTATION_EPOCH_FIELD,
     reconcileEntityPersistenceTransform
 } from '../entities/Entity.js';
 import { normalizeObjectMutationAccess } from '../permissions/PermissionManager.js';
@@ -3138,6 +3140,10 @@ export class SpaceManager {
         if (Object.prototype.hasOwnProperty.call(entity?.data || {}, 'rotationSpeed')) {
             patch.rotationSpeed = normalizeObjectRotationSpeed(entity.data.rotationSpeed);
         }
+        if (Object.prototype.hasOwnProperty.call(entity?.data || {}, PRESENTATION_EPOCH_FIELD)) {
+            const epoch = normalizePresentationEpoch(entity.data[PRESENTATION_EPOCH_FIELD]);
+            if (epoch !== null) patch[PRESENTATION_EPOCH_FIELD] = epoch;
+        }
         if (Object.prototype.hasOwnProperty.call(entity?.data || {}, 'movementLocked')) {
             patch.movementLocked = entity.data.movementLocked === true;
         }
@@ -3295,6 +3301,13 @@ export class SpaceManager {
             && Number.isFinite(Number(properties.rotationSpeed))) {
             entity.data.rotationSpeed = normalizeObjectRotationSpeed(properties.rotationSpeed);
             applied = true;
+        }
+        if (Object.prototype.hasOwnProperty.call(properties, PRESENTATION_EPOCH_FIELD)) {
+            const epoch = normalizePresentationEpoch(properties[PRESENTATION_EPOCH_FIELD]);
+            if (epoch !== null) {
+                entity.data[PRESENTATION_EPOCH_FIELD] = epoch;
+                applied = true;
+            }
         }
         if (Object.prototype.hasOwnProperty.call(properties, 'movementLocked')
             && typeof properties.movementLocked === 'boolean') {

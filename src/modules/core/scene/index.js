@@ -1025,7 +1025,15 @@ export default {
                 enabled: false,
                 width: window.innerWidth,
                 height: window.innerHeight,
-                pixelRatio: window.devicePixelRatio
+                pixelRatio: window.devicePixelRatio,
+                getSharedTimeSeconds: () => {
+                    const shared = this.grid.modules.get('core.components')?.api
+                        ?.getSharedPresentationTime?.();
+                    return shared?.synchronized === true
+                        && Number.isFinite(Number(shared.time))
+                        ? Number(shared.time)
+                        : null;
+                }
             }
         );
         let allowSpaceCameraEffects = true;

@@ -11,6 +11,17 @@ import {
     createWireSphereGizmo,
     disposeComponentGizmo
 } from '../ComponentGizmos.js';
+import {
+    createSharedPlaybackReplication,
+    createSharedPlaybackState,
+    reanchorSharedPlaybackDelta,
+    requestSharedPlaybackCommand,
+    resolveSharedPlaybackState,
+    sharedPlaybackDelta,
+    sharedPlaybackResolveNow,
+    sharedPlaybackSampleClock,
+    usesSharedPlayback
+} from '../SharedPlaybackReplication.js';
 
 export const MAX_PARTICLE_COUNT = 5000;
 export const COLOR_LUT_SIZE = 64;
@@ -22,6 +33,7 @@ const MAX_SCHEDULED_BURSTS_PER_FRAME = 16;
 const MAX_FIXED_STEPS_PER_FRAME = 30;
 const MAX_DISTANCE_PARTICLES_PER_FRAME = 512;
 const MAX_FIXED_MOTION_SEGMENTS = 256;
+const MAX_SHARED_PARTICLE_CATCHUP_SECONDS = MAX_PREWARM_STEPS * FIXED_SIMULATION_STEP;
 const DEFAULT_PARTICLE_SEED = 12345;
 const DEFAULT_START_COLOR = '#fff59d';
 const DEFAULT_END_COLOR = '#ff5722';
@@ -398,6 +410,15 @@ export class ParticleEffectsComponentRuntime {
         this._activeMotionEnd = new THREE.Vector3();
         this._fixedEmitterWorldPosition = new THREE.Vector3();
         this._lutSample = { r: 1, g: 1, b: 1, a: 1 };
+        this.sharedElapsed = 0;
+        this.sharedSimulatedElapsed = 0;
+        this.sharedCycle = 0;
+        this.transportRevision = 0;
+        this.lastSharedAction = { name: 'reset', args: {} };
+        this.lastSharedActionAt = 0;
+        this.replicationInitialized = false;
+        this.hasReplicatedState = false;
+        this.sharedClockTracker = {};
     }
 
     start() {
@@ -433,7 +454,7 @@ export class ParticleEffectsComponentRuntime {
         this._resetEmitterMotion(config);
         this._applyMaterialSettings(config);
         if (config.texture) void this._applyConfiguredTexture();
-        if (config.autoplay) this._beginEmission(config);
+        if (config.autoplay && !this.usesSharedPlayback()) this._beginEmission(config);
         this._setStatus();
     }
 
@@ -447,8 +468,15 @@ export class ParticleEffectsComponentRuntime {
         const previousProperties = previous?.properties || null;
         const properties = component?.properties || {};
         if (previousProperties?.autoplay !== properties.autoplay) {
-            if (properties.autoplay === true) this._beginEmission(config);
-            else this.emitting = false;
+            if (this.usesSharedPlayback()) {
+                if (this.context.replication?.isAuthority?.() === true) {
+                    void this.requestCommand(properties.autoplay === true ? 'start' : 'stop');
+                }
+            } else if (properties.autoplay === true) {
+                this._beginEmission(config);
+            } else {
+                this.emitting = false;
+            }
         }
         const previousSpace = previousProperties?.simulationSpace === 'world' ? 'world' : 'local';
         if (previousProperties && previousSpace !== config.simulationSpace) {
@@ -868,6 +896,309 @@ export class ParticleEffectsComponentRuntime {
         }
     }
 
+    usesSharedPlayback() {
+        return usesSharedPlayback(
+            this.context,
+            this.context.getComponent()?.properties?.syncPlayback !== false
+        );
+    }
+
+    async onReplicationRegistered({ restored = false } = {}) {
+        if (this.destroyed || this.replicationInitialized) return false;
+        this.replicationInitialized = true;
+        if (!this.usesSharedPlayback()) return true;
+        if (!this.context.replication.isAuthority()) {
+            if (!restored && !this.hasReplicatedState) {
+                this.context.setStatus('loading', 'Awaiting effects authority');
+            }
+            return true;
+        }
+        if (!restored && this._config?.autoplay) {
+            this._executeSharedActionLocal('start', {});
+            this.transportRevision++;
+            this.lastSharedAction = { name: 'start', args: {} };
+        }
+        await this.context.replication.publishBaseline(
+            this.captureReplicatedState(),
+            restored ? { preserveRevision: true } : {}
+        );
+        return true;
+    }
+
+    captureReplicatedState() {
+        const config = this._config || this._rebuildConfig();
+        const clock = sharedPlaybackSampleClock(this.context, this.sharedClockTracker);
+        return createSharedPlaybackState({
+            enabled: this.context.getComponent()?.properties?.syncPlayback !== false,
+            time: this.sharedElapsed,
+            playing: !this.paused,
+            rate: config.playbackSpeed,
+            cycle: this.sharedCycle,
+            transportRevision: this.transportRevision,
+            sampledAt: clock.now,
+            clockSynchronized: clock.synchronized,
+            clockId: clock.id,
+            phaseAge: clock.phaseAge,
+            emitting: this.emitting,
+            paused: this.paused,
+            seed: config.seed,
+            action: this.lastSharedAction.name,
+            actionArgs: { ...this.lastSharedAction.args },
+            actionAt: this.lastSharedActionAt,
+            checkpoint: {
+                version: 1,
+                at: this.sharedElapsed,
+                simulationAt: this.sharedSimulatedElapsed,
+                randomState: this._randomState >>> 0,
+                emissionAccumulator: this.emissionAccumulator,
+                distanceEmissionAccumulator: this.distanceEmissionAccumulator,
+                emissionElapsed: this._emissionElapsed,
+                delayRemaining: this._delayRemaining,
+                burstTimer: this._burstTimer,
+                fixedAccumulator: this._fixedAccumulator
+            }
+        });
+    }
+
+    _clearSharedParticles() {
+        while (this.particles.length) this.pool.push(this.particles.pop());
+        this.emissionAccumulator = 0;
+        this.distanceEmissionAccumulator = 0;
+        this._burstTimer = 0;
+        this._fixedAccumulator = 0;
+        this._clearFixedMotion();
+    }
+
+    _simulateSharedCatchup(seconds, config = this._config || this._rebuildConfig()) {
+        let remaining = Math.min(
+            MAX_SHARED_PARTICLE_CATCHUP_SECONDS,
+            Math.max(0, finiteNumber(seconds, 0))
+        );
+        let steps = 0;
+        if (config.simulationMode === 'fixed') {
+            this._fixedAccumulator = Math.min(
+                MAX_SHARED_PARTICLE_CATCHUP_SECONDS,
+                this._fixedAccumulator + remaining
+            );
+            while (this._fixedAccumulator + 1e-12 >= FIXED_SIMULATION_STEP
+                && steps < MAX_PREWARM_STEPS) {
+                this._step(FIXED_SIMULATION_STEP, config);
+                this.sharedSimulatedElapsed += FIXED_SIMULATION_STEP;
+                this._fixedAccumulator = Math.max(
+                    0,
+                    this._fixedAccumulator - FIXED_SIMULATION_STEP
+                );
+                steps++;
+            }
+            this._flushBuffers();
+            return steps;
+        }
+        while (remaining > 1e-12 && steps < MAX_PREWARM_STEPS) {
+            const delta = Math.min(FIXED_SIMULATION_STEP, remaining);
+            this._step(delta, config);
+            this.sharedSimulatedElapsed += delta;
+            remaining -= delta;
+            steps++;
+        }
+        this._flushBuffers();
+        return steps;
+    }
+
+    _restoreSharedCheckpoint(checkpoint) {
+        if (!checkpoint || checkpoint.version !== 1) return false;
+        this._randomState = Number(checkpoint.randomState) >>> 0;
+        this.emissionAccumulator = Math.max(0,
+            finiteNumber(checkpoint.emissionAccumulator, 0));
+        this.distanceEmissionAccumulator = Math.max(0,
+            finiteNumber(checkpoint.distanceEmissionAccumulator, 0));
+        this._emissionElapsed = Math.max(0,
+            finiteNumber(checkpoint.emissionElapsed, 0));
+        this._delayRemaining = Math.max(0,
+            finiteNumber(checkpoint.delayRemaining, 0));
+        this._burstTimer = Math.max(0, finiteNumber(checkpoint.burstTimer, 0));
+        this._fixedAccumulator = Math.max(0,
+            finiteNumber(checkpoint.fixedAccumulator, 0));
+        this.sharedSimulatedElapsed = Math.max(0,
+            finiteNumber(checkpoint.simulationAt, 0));
+        return true;
+    }
+
+    _replaySharedBurst(
+        state,
+        resolved,
+        config = this._config || this._rebuildConfig(),
+        { randomStateAfter = null } = {}
+    ) {
+        const actionAt = finiteNumber(state.actionAt, resolved.time, 0);
+        const age = Math.max(0, resolved.time - actionAt);
+        const maxLifetime = Math.max(
+            0.01,
+            config.lifetime * (1 + Math.max(0, config.lifetimeVariance))
+        );
+        if (age >= maxLifetime) return false;
+
+        // Render an isolated approximation of the still-live burst, then
+        // restore the caller-selected future generator. An action edge adopts
+        // the sampled post-burst checkpoint; an old late join preserves the
+        // post-checkpoint catch-up state.
+        const existing = this.particles;
+        const savedRandom = this._randomState;
+        const savedEmitting = this.emitting;
+        this.particles = [];
+        this._emit(
+            integer(state.actionArgs?.count, config.burstCount, 1, MAX_PARTICLE_COUNT),
+            config
+        );
+        const requestedRandom = Number(randomStateAfter);
+        const checkpointRandom = Number(state.checkpoint?.randomState);
+        const hasRequestedRandom = randomStateAfter !== null
+            && randomStateAfter !== undefined
+            && Number.isSafeInteger(requestedRandom)
+            && requestedRandom >= 0
+            && requestedRandom <= 0xffffffff;
+        const hasCheckpointRandom = Number.isSafeInteger(checkpointRandom)
+            && checkpointRandom >= 0
+            && checkpointRandom <= 0xffffffff;
+        this._randomState = hasRequestedRandom
+            ? requestedRandom >>> 0
+            : hasCheckpointRandom ? checkpointRandom >>> 0 : savedRandom;
+        if (age > 1e-12) {
+            this.emitting = false;
+            this._step(Math.min(age, maxLifetime), config);
+        }
+        const burst = this.particles;
+        this.particles = existing.concat(burst)
+            .slice(-Math.max(1, config.maxParticles));
+        this.emitting = savedEmitting;
+        return burst.length > 0;
+    }
+
+    _restoreSharedSnapshot(state, resolved) {
+        const config = this._config || this._rebuildConfig();
+        this._clearSharedParticles();
+        const checkpoint = state.checkpoint;
+        const replaySeconds = checkpoint
+            ? Math.max(0, finiteNumber(checkpoint.simulationAt, resolved.time))
+            : resolved.time;
+        // A short simulated history still fits the deterministic replay budget and
+        // reconstructs all live particles exactly. Older effects restore the
+        // compact generator checkpoint so future emissions align without an
+        // unbounded startup simulation.
+        const restoredCheckpoint = replaySeconds > MAX_SHARED_PARTICLE_CATCHUP_SECONDS
+            && this._restoreSharedCheckpoint(checkpoint);
+        if (!restoredCheckpoint) this._resetRandom(state.seed);
+        this.emitting = false;
+        this.paused = false;
+        this.sharedElapsed = restoredCheckpoint
+            ? Math.max(0, finiteNumber(checkpoint.at, 0))
+            : 0;
+        if (!restoredCheckpoint) this.sharedSimulatedElapsed = 0;
+        if (state.emitting) {
+            if (!restoredCheckpoint) this._beginEmission({ ...config, prewarm: false });
+            this.emitting = true;
+            this._simulateSharedCatchup(
+                restoredCheckpoint
+                    ? Math.max(0, resolved.time - this.sharedElapsed)
+                    : replaySeconds,
+                config
+            );
+        }
+        this.emitting = state.emitting;
+        this.paused = state.paused;
+        if (state.action === 'burst') {
+            // An old compact checkpoint already represents the authority just
+            // after the remembered burst. Catch-up from that checkpoint may
+            // consume more random values for continuous emission. The isolated
+            // visual burst must preserve that post-catch-up generator, not
+            // rewind it to the sampled checkpoint and emit the same values
+            // again on the next frame.
+            this._replaySharedBurst(state, resolved, config, {
+                randomStateAfter: restoredCheckpoint ? this._randomState : null
+            });
+        }
+        this.sharedElapsed = resolved.time;
+        this._flushBuffers();
+    }
+
+    applyReplicatedState(state) {
+        if (this.destroyed || !this.usesSharedPlayback() || state?.enabled !== true) return false;
+        if (!Number.isSafeInteger(state.transportRevision)
+            || state.transportRevision < this.transportRevision) return false;
+        const resolved = resolveSharedPlaybackState(state, {
+            now: sharedPlaybackResolveNow(this.context, state)
+        });
+        const first = !this.hasReplicatedState;
+        const changed = state.transportRevision > this.transportRevision;
+        if (first) {
+            this._restoreSharedSnapshot(state, resolved);
+        } else if (changed) {
+            if (state.action === 'burst') {
+                this._replaySharedBurst(state, resolved);
+            } else {
+                this._executeSharedActionLocal(state.action, state.actionArgs || {});
+            }
+            this.sharedElapsed = resolved.time;
+            this.emitting = state.emitting;
+            this.paused = state.paused;
+        } else {
+            const drift = resolved.time - this.sharedElapsed;
+            if (drift > 1e-3 && drift <= 0.5 && !this.paused) {
+                this._simulateSharedCatchup(drift);
+            } else if (Math.abs(drift) > 1) {
+                this._restoreSharedSnapshot(state, resolved);
+            }
+            this.sharedElapsed = resolved.time;
+            this.emitting = state.emitting;
+            this.paused = state.paused;
+        }
+        this.transportRevision = state.transportRevision;
+        this.sharedCycle = state.cycle;
+        this.lastSharedAction = {
+            name: state.action,
+            args: { ...(state.actionArgs || {}) }
+        };
+        this.lastSharedActionAt = finiteNumber(state.actionAt, resolved.time, 0);
+        this.hasReplicatedState = true;
+        reanchorSharedPlaybackDelta(this.context, this.sharedClockTracker);
+        this._setStatus();
+        return true;
+    }
+
+    validateReplicatedCommand(name, args = {}) {
+        if (!['start', 'stop', 'pause', 'resume', 'restart', 'burst', 'reset'].includes(name)) {
+            return false;
+        }
+        return name !== 'burst'
+            || args?.count === undefined
+            || (Number.isSafeInteger(args.count)
+                && args.count >= 1
+                && args.count <= MAX_PARTICLE_COUNT);
+    }
+
+    executeReplicatedCommand(name, args = {}) {
+        if (!this.validateReplicatedCommand(name, args)) return false;
+        const accepted = this._executeSharedActionLocal(name, args);
+        if (!accepted) return false;
+        this.transportRevision++;
+        if (name === 'restart' || name === 'reset') {
+            this.sharedCycle++;
+            this.sharedElapsed = 0;
+            this.sharedSimulatedElapsed = 0;
+        }
+        this.lastSharedAction = {
+            name,
+            args: name === 'burst'
+                ? { count: integer(args.count, this._config?.burstCount || 1, 1, MAX_PARTICLE_COUNT) }
+                : {}
+        };
+        this.lastSharedActionAt = this.sharedElapsed;
+        return true;
+    }
+
+    requestCommand(name, args = {}, source = null) {
+        return requestSharedPlaybackCommand(this, name, args, source);
+    }
+
     _beginEmission(config = this._config) {
         this.emitting = true;
         this.paused = false;
@@ -900,14 +1231,14 @@ export class ParticleEffectsComponentRuntime {
         this._flushBuffers();
     }
 
-    startEmission() {
+    _startEmissionLocal() {
         if (this.destroyed) return false;
         this._beginEmission(this._config || this._rebuildConfig());
         this._setStatus();
         return true;
     }
 
-    stopEmission() {
+    _stopEmissionLocal() {
         if (this.destroyed) return false;
         this.emitting = false;
         this.emissionAccumulator = 0;
@@ -918,14 +1249,14 @@ export class ParticleEffectsComponentRuntime {
         return true;
     }
 
-    pause() {
+    _pauseLocal() {
         if (this.destroyed) return false;
         this.paused = true;
         this._setStatus();
         return true;
     }
 
-    resume() {
+    _resumeLocal() {
         if (this.destroyed) return false;
         this.paused = false;
         // Paused frames keep rebasing the transform so movement while frozen
@@ -936,7 +1267,7 @@ export class ParticleEffectsComponentRuntime {
         return true;
     }
 
-    restartEmission() {
+    _restartEmissionLocal() {
         if (this.destroyed) return false;
         const config = this._config || this._rebuildConfig();
         while (this.particles.length) this.pool.push(this.particles.pop());
@@ -947,7 +1278,7 @@ export class ParticleEffectsComponentRuntime {
         return true;
     }
 
-    burst(args = {}) {
+    _burstLocal(args = {}) {
         if (this.destroyed) return false;
         const config = this._config || this._rebuildConfig();
         const count = integer(args.count, config.burstCount, 1, MAX_PARTICLE_COUNT);
@@ -956,7 +1287,7 @@ export class ParticleEffectsComponentRuntime {
         return true;
     }
 
-    reset() {
+    _resetLocal() {
         if (this.destroyed) return false;
         while (this.particles.length) this.pool.push(this.particles.pop());
         this.emissionAccumulator = 0;
@@ -969,19 +1300,66 @@ export class ParticleEffectsComponentRuntime {
         return true;
     }
 
+    _executeSharedActionLocal(name, args = {}) {
+        if (name === 'start') return this._startEmissionLocal();
+        if (name === 'stop') return this._stopEmissionLocal();
+        if (name === 'pause') return this._pauseLocal();
+        if (name === 'resume') return this._resumeLocal();
+        if (name === 'restart') return this._restartEmissionLocal();
+        if (name === 'burst') return this._burstLocal(args);
+        if (name === 'reset') return this._resetLocal();
+        return false;
+    }
+
+    startEmission(args = {}, source = null) {
+        return this.requestCommand('start', args, source);
+    }
+
+    stopEmission(args = {}, source = null) {
+        return this.requestCommand('stop', args, source);
+    }
+
+    pause(args = {}, source = null) {
+        return this.requestCommand('pause', args, source);
+    }
+
+    resume(args = {}, source = null) {
+        return this.requestCommand('resume', args, source);
+    }
+
+    restartEmission(args = {}, source = null) {
+        return this.requestCommand('restart', args, source);
+    }
+
+    burst(args = {}, source = null) {
+        return this.requestCommand('burst', args, source);
+    }
+
+    reset(args = {}, source = null) {
+        return this.requestCommand('reset', args, source);
+    }
+
     updateFrame(deltaTime) {
         if (this.destroyed || !this.points) return;
         this._syncParent();
         const config = this._config || this._rebuildConfig();
         const hasEmitterMotion = this._captureEmitterMotion(config);
         this._distanceParticlesRemainingThisFrame = MAX_DISTANCE_PARTICLES_PER_FRAME;
+        const shared = this.usesSharedPlayback();
+        const logicalFrameDelta = shared
+            ? Math.max(0, finiteNumber(
+                sharedPlaybackDelta(this.context, this.sharedClockTracker, deltaTime),
+                0
+            ))
+            : Math.max(0, finiteNumber(deltaTime, 0));
+        const frameDelta = Math.min(0.25, logicalFrameDelta);
         if (this.paused) return;
-        if (!this.emitting && this.particles.length === 0) return;
-        const frameDelta = finiteNumber(deltaTime, 0, 0, 0.25);
+        if (shared) this.sharedElapsed += logicalFrameDelta * config.playbackSpeed;
         const scaledDelta = Math.min(
             FIXED_SIMULATION_STEP * MAX_FIXED_STEPS_PER_FRAME,
             frameDelta * config.playbackSpeed
         );
+        if (!this.emitting && this.particles.length === 0) return;
         if (config.simulationMode === 'fixed') {
             const nextAccumulator = Math.min(
                 FIXED_SIMULATION_STEP * MAX_FIXED_STEPS_PER_FRAME,
@@ -1019,6 +1397,7 @@ export class ParticleEffectsComponentRuntime {
                     0,
                     this._fixedAccumulator - FIXED_SIMULATION_STEP
                 );
+                if (shared) this.sharedSimulatedElapsed += FIXED_SIMULATION_STEP;
                 steps++;
             }
         } else if (scaledDelta > 0) {
@@ -1034,6 +1413,7 @@ export class ParticleEffectsComponentRuntime {
                 );
             }
             this._step(scaledDelta, config);
+            if (shared) this.sharedSimulatedElapsed += scaledDelta;
         } else if (hasEmitterMotion && frameDelta <= 1e-12
             && config.playbackSpeed > 0 && this._distanceCurrentlyActive(config)) {
             this._emitDistancePath(
@@ -1533,8 +1913,8 @@ export class ParticleEffectsComponentRuntime {
 function runtimeAction(displayName, method) {
     return {
         displayName,
-        execute(runtime, args) {
-            return runtime[method](args);
+        execute(runtime, args, _context, source) {
+            return runtime[method](args, source);
         }
     };
 }
@@ -1553,6 +1933,7 @@ export function createParticleEffectsComponentDefinition() {
         allowMultiple: true,
         defaultProperties: {
             autoplay: true,
+            syncPlayback: true,
             seed: DEFAULT_PARTICLE_SEED,
             simulationMode: 'fixed',
             playbackSpeed: 1,
@@ -1608,6 +1989,11 @@ export function createParticleEffectsComponentDefinition() {
         },
         propertySchema: {
             autoplay: { type: 'boolean', label: 'Autoplay' },
+            syncPlayback: {
+                type: 'boolean',
+                label: 'Synchronize effect timing',
+                description: 'Shares start, stop, pause, restart, reset, and burst timing while each peer renders particles locally.'
+            },
             seed: {
                 type: 'integer', label: 'Random seed', min: 0, max: MAX_PARTICLE_SEED,
                 description: 'Makes particle variation reproducible. Restart the effect to replay this seed.'
@@ -1883,6 +2269,48 @@ export function createParticleEffectsComponentDefinition() {
             { type: 'button', action: 'resume', label: 'Resume simulation' },
             { type: 'button', action: 'burst', label: 'Burst now' }
         ],
+        replication: createSharedPlaybackReplication({
+            commands: ['start', 'stop', 'pause', 'resume', 'restart', 'burst', 'reset'],
+            snapshotHz: 2,
+            validateState: (state) => {
+                const checkpoint = state.checkpoint;
+                const checkpointNumbers = checkpoint && [
+                    checkpoint.at,
+                    checkpoint.simulationAt,
+                    checkpoint.emissionAccumulator,
+                    checkpoint.distanceEmissionAccumulator,
+                    checkpoint.emissionElapsed,
+                    checkpoint.delayRemaining,
+                    checkpoint.burstTimer,
+                    checkpoint.fixedAccumulator
+                ];
+                if (typeof state.emitting !== 'boolean'
+                    || typeof state.paused !== 'boolean'
+                    || !Number.isSafeInteger(state.seed)
+                    || state.seed < 0
+                    || state.seed > MAX_PARTICLE_SEED
+                    || !['start', 'stop', 'pause', 'resume', 'restart', 'burst', 'reset']
+                        .includes(state.action)
+                    || !state.actionArgs
+                    || typeof state.actionArgs !== 'object'
+                    || Array.isArray(state.actionArgs)
+                    || !Number.isFinite(state.actionAt)
+                    || state.actionAt < 0
+                    || state.actionAt > 365 * 24 * 60 * 60
+                    || !checkpoint
+                    || checkpoint.version !== 1
+                    || !Number.isSafeInteger(checkpoint.randomState)
+                    || checkpoint.randomState < 0
+                    || checkpoint.randomState > 0xffffffff
+                    || !checkpointNumbers.every((value) =>
+                        Number.isFinite(value) && value >= 0
+                        && value <= 365 * 24 * 60 * 60)) return false;
+                return state.action !== 'burst'
+                    || (Number.isSafeInteger(state.actionArgs.count)
+                        && state.actionArgs.count >= 1
+                        && state.actionArgs.count <= MAX_PARTICLE_COUNT);
+            }
+        }),
         createRuntime: (context) => new ParticleEffectsComponentRuntime(context)
     };
 }

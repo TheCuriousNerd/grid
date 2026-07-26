@@ -295,6 +295,8 @@ export class ComponentReplicationManager {
         this.started = false;
         this.transportDisposer = null;
         this.maintenanceTimer = null;
+        this.maintenanceIntervalMs = null;
+        this.maintenanceCursor = 0;
         this.commandSessionId = randomId(this.randomUUID, 'command-session');
         this.reloadState = new Map();
         for (const entry of Array.isArray(options.reloadState) ? options.reloadState : []) {
@@ -323,12 +325,44 @@ export class ComponentReplicationManager {
         this.started = true;
         this.globalDiagnostics.status = 'running';
         this._bindTransport();
-        if (this.setInterval) {
-            this.maintenanceTimer = this.setInterval(() => {
-                void this._maintenance().catch((error) => this._recordGlobalError(error));
-            }, 1000);
-            this.maintenanceTimer?.unref?.();
+        this._refreshMaintenanceTimer();
+        return true;
+    }
+
+    _maintenanceCadenceMs() {
+        let fastestSnapshotHz = 0;
+        for (const record of this.records.values()) {
+            if (!record.registered || !record.replication
+                || record.replication.runtime.mode === ReplicationMode.LOCAL_ONLY) continue;
+            fastestSnapshotHz = Math.max(
+                fastestSnapshotHz,
+                Number(record.replication.runtime.snapshotHz) || 0
+            );
         }
+        // Maintenance also owns expiry, prediction timeouts, and late-follower
+        // baseline retries, so retain the historical one-second heartbeat when
+        // there is no shared runtime. A registered runtime tightens that
+        // heartbeat to its declared snapshot cadence, bounded by the contract's
+        // 60 Hz ceiling.
+        return fastestSnapshotHz > 0
+            ? Math.max(1000 / 60, Math.min(1000, 1000 / fastestSnapshotHz))
+            : 1000;
+    }
+
+    _refreshMaintenanceTimer() {
+        if (!this.started || this.destroyed || !this.setInterval) return false;
+        const intervalMs = this._maintenanceCadenceMs();
+        if (this.maintenanceTimer !== null
+            && this.maintenanceIntervalMs === intervalMs) return false;
+        if (this.maintenanceTimer !== null) {
+            this.clearInterval?.(this.maintenanceTimer);
+            this.maintenanceTimer = null;
+        }
+        this.maintenanceIntervalMs = intervalMs;
+        this.maintenanceTimer = this.setInterval(() => {
+            void this._maintenance().catch((error) => this._recordGlobalError(error));
+        }, intervalMs);
+        this.maintenanceTimer?.unref?.();
         return true;
     }
 
@@ -378,7 +412,8 @@ export class ComponentReplicationManager {
         for (const record of this.records.values()) {
             if (!record.registered || !record.runtime
                 || record.role !== 'follower'
-                || record.replication?.runtime?.mode === ReplicationMode.LOCAL_ONLY) continue;
+                || record.replication?.runtime?.mode === ReplicationMode.LOCAL_ONLY
+                || !this._isRuntimeActive(record)) continue;
 
             // A network-module reload can assign either endpoint a new peer id
             // and clears the replacement manager's verified-signer cache. Keep
@@ -497,6 +532,7 @@ export class ComponentReplicationManager {
         record.lastSnapshotAt = -Infinity;
         record.snapshotPublishPending = false;
         this.records.set(key, record);
+        this._refreshMaintenanceTimer();
 
         if (options.acquire === true && replication.runtime.mode !== ReplicationMode.LOCAL_ONLY) {
             this.acquireAuthority(identity, {
@@ -516,6 +552,7 @@ export class ComponentReplicationManager {
                 if (this.started
                     && record.replication?.runtime?.mode !== ReplicationMode.LOCAL_ONLY
                     && record.role !== 'authority'
+                    && this._isRuntimeActive(record)
                     && record.incoming?.hasBaseline !== true) {
                     void this._requestBaseline(record).catch((error) =>
                         this._recordError(record, error, 'initial-baseline-request-failed'));
@@ -537,6 +574,7 @@ export class ComponentReplicationManager {
             live.authorityController?.abort?.('runtime-unregistered');
             live.diagnostics.status = 'definition-unavailable';
             live.diagnostics.updatedAt = this.now();
+            this._refreshMaintenanceTimer();
             return true;
         };
     }
@@ -599,6 +637,7 @@ export class ComponentReplicationManager {
                 revision: 0
             },
             outgoingPeers: new Map(),
+            fanoutCursor: 0,
             commandSequence: 0,
             outboundCommandTail: Promise.resolve(),
             incomingCommandSequences: new Map(),
@@ -627,6 +666,7 @@ export class ComponentReplicationManager {
         for (const bucketKey of [...this.buckets.keys()]) {
             if (bucketKey.includes(`:${key}:`)) this.buckets.delete(bucketKey);
         }
+        this._refreshMaintenanceTimer();
         return true;
     }
 
@@ -853,7 +893,7 @@ export class ComponentReplicationManager {
         }
         const peers = options.peerId
             ? [{ peerId: String(options.peerId), publicKey: options.peerPublicKey || null }]
-            : await this._interestedPeers(record);
+            : this._rotateFanout(record, await this._interestedPeers(record));
         const results = [];
         for (const peer of peers) {
             results.push(await this._sendAuthorityPacket(record, peer, ReplicationPacketKind.BASELINE, {
@@ -883,10 +923,11 @@ export class ComponentReplicationManager {
         await this._validateState(record, nextState, { kind: ReplicationPacketKind.DELTA });
         record.currentState = cloneValue(nextState, null);
         record.stateRevision = Math.max(record.stateRevision + 1, 1);
+        record.lastSnapshotAt = this.now();
         this._setTick(record, options.tick);
         const peers = options.peerId
             ? [{ peerId: String(options.peerId), publicKey: options.peerPublicKey || null }]
-            : await this._interestedPeers(record);
+            : this._rotateFanout(record, await this._interestedPeers(record));
         const results = [];
         for (const peer of peers) {
             const stream = this._peerStream(record, peer.peerId);
@@ -911,6 +952,21 @@ export class ComponentReplicationManager {
             }));
         }
         return this._publishResult(results, record);
+    }
+
+    async _publishPeriodicSnapshot(record) {
+        if (!this._isRuntimeActive(record)) return false;
+        const runtime = record.replication?.runtime;
+        if (record.currentState !== null
+            && runtime?.interpolationDelayMs > 0
+            && typeof runtime.reduceDelta === 'function'
+            && typeof runtime.interpolateState === 'function') {
+            const state = await this._captureState(record);
+            return await this.publishDelta(record.identity, state);
+        }
+        return await this.publishBaseline(record.identity, undefined, {
+            preserveRevision: true
+        });
     }
 
     publishEvent(rawIdentity, name, data = null, options = {}) {
@@ -1012,7 +1068,9 @@ export class ComponentReplicationManager {
             });
             const bytes = jsonBytes(packet);
             if (bytes > descriptor.maxBytes
-                || !this._consumeBudget(record, 'out', packet.kind, bytes)) {
+                || !this._consumeBudget(record, 'out', packet.kind, bytes, {
+                    peerId: resolvedPeer.peerId
+                })) {
                 await this._failPrediction(record, commandId, 'command-budget-exhausted');
                 this._drop(record, 'command-budget-exhausted', { bytes, commandName });
                 return { sent: false, commandId, predicted: !!prediction };
@@ -1232,7 +1290,7 @@ export class ComponentReplicationManager {
                 revision: packet.revision,
                 provenance
             });
-            this._queueInterpolation(record, state, packet);
+            this._queueInterpolation(record, state, packet, provenance);
             await this._reconcileAcknowledgedPredictions(
                 record,
                 packet.payload?.ackCommandIds,
@@ -1266,7 +1324,7 @@ export class ComponentReplicationManager {
             record.currentState = cloneValue(state, null);
             record.stateRevision = packet.revision;
             record.tick = Math.max(record.tick, packet.tick);
-            this._queueInterpolation(record, state, packet);
+            this._queueInterpolation(record, state, packet, provenance);
             if (record.replication.runtime.interpolationDelayMs === 0) {
                 await this._applyState(record, state, {
                     delta: true,
@@ -1357,6 +1415,13 @@ export class ComponentReplicationManager {
         this._rememberCommand(record, commandId);
 
         if (payload.name === INTERNAL_BASELINE_REQUEST_COMMAND) {
+            if (!this._isRuntimeActive(record)) {
+                this._drop(record, 'baseline-request-runtime-inactive', {
+                    peerId: provenance.peerId,
+                    signer: provenance.signer
+                });
+                return false;
+            }
             if (!await this._baselineRequestAllowed(record, provenance)) {
                 record.diagnostics.rejectedCommands += 1;
                 this._drop(record, 'baseline-request-not-interested', {
@@ -1568,7 +1633,7 @@ export class ComponentReplicationManager {
             channel: 'response'
         });
         const bytes = jsonBytes(packet);
-        if (!this._consumeBudget(record, 'out', packet.kind, bytes)) {
+        if (!this._consumeBudget(record, 'out', packet.kind, bytes, { peerId })) {
             this._drop(record, 'reject-budget-exhausted', { bytes });
             return false;
         }
@@ -1699,17 +1764,26 @@ export class ComponentReplicationManager {
         }
     }
 
-    _queueInterpolation(record, state, packet) {
+    _queueInterpolation(record, state, packet, provenance = null) {
         if (record.replication.runtime.interpolationDelayMs <= 0) return;
+        // `packet.sentAt` belongs to the authority backend's clock domain.
+        // It is comparable to this follower's network clock only when
+        // provenance established a matching domain. Mesh-routed packets use
+        // the trusted local receipt timeline instead so server wall-clock skew
+        // cannot freeze or snap interpolation.
+        const presentationAt = provenance?.freshnessSource === 'signed-clock'
+            ? Number(packet.sentAt)
+            : this.networkNow();
         record.interpolationBuffer.push({
             state: cloneValue(state, null),
             tick: packet.tick,
             revision: packet.revision,
             sentAt: packet.sentAt,
+            presentationAt,
             receivedAt: this.now()
         });
         record.interpolationBuffer.sort((left, right) =>
-            left.sentAt - right.sentAt || left.tick - right.tick);
+            left.presentationAt - right.presentationAt || left.tick - right.tick);
         while (record.interpolationBuffer.length > this.limits.maxInterpolationSamples) {
             record.interpolationBuffer.shift();
         }
@@ -1727,12 +1801,13 @@ export class ComponentReplicationManager {
                 || !record.interpolationBuffer.length) continue;
             const targetTime = now - record.replication.runtime.interpolationDelayMs;
             const samples = record.interpolationBuffer;
-            while (samples.length > 2 && samples[1].sentAt <= targetTime) samples.shift();
+            while (samples.length > 2 && samples[1].presentationAt <= targetTime) samples.shift();
             let from = samples[0];
             let to = samples[1] || from;
-            let alpha = to.sentAt === from.sentAt
+            let alpha = to.presentationAt === from.presentationAt
                 ? 1
-                : (targetTime - from.sentAt) / (to.sentAt - from.sentAt);
+                : (targetTime - from.presentationAt)
+                    / (to.presentationAt - from.presentationAt);
             alpha = Math.max(0, Math.min(1, alpha));
             const interpolate = record.replication.runtime.interpolateState;
             const state = interpolate
@@ -1876,6 +1951,7 @@ export class ComponentReplicationManager {
 
     async _requestBaseline(record, authorityPeerId = null) {
         return await this._enqueueCommandOperation(record, async () => {
+            if (!this._isRuntimeActive(record)) return false;
             const now = this.now();
             if (now - record.lastBaselineRequestAt
                 < this.limits.baselineRequestCooldownMs) return false;
@@ -1898,7 +1974,9 @@ export class ComponentReplicationManager {
                 commandSessionId: this.commandSessionId
             });
             const bytes = jsonBytes(packet);
-            if (!this._consumeBudget(record, 'out', packet.kind, bytes)) return false;
+            if (!this._consumeBudget(record, 'out', packet.kind, bytes, {
+                peerId: peer.peerId
+            })) return false;
             record.diagnostics.baselineRequests += 1;
             const sent = await this._sendPacket(record, peer, packet, bytes);
             if (sent) {
@@ -1924,6 +2002,27 @@ export class ComponentReplicationManager {
             signal: record.authorityController.signal
         });
         return cloneValue(state, null);
+    }
+
+    _isRuntimeActive(record) {
+        if (!record?.registered || !record.runtime
+            || record.replication?.runtime?.mode === ReplicationMode.LOCAL_ONLY) {
+            return false;
+        }
+        const hook = record.replication.runtime.isActive;
+        if (typeof hook !== 'function') return true;
+        try {
+            return hook(record.runtime, {
+                identity: record.identity,
+                role: record.role,
+                tick: record.tick,
+                revision: record.stateRevision,
+                signal: record.authorityController.signal
+            }) === true;
+        } catch (error) {
+            this._recordError(record, error, 'runtime-active-check-failed');
+            return false;
+        }
     }
 
     async _validateState(record, state, context) {
@@ -2018,7 +2117,9 @@ export class ComponentReplicationManager {
                 : payload.data;
         const payloadBytes = jsonBytes(boundedPayload);
         if (payloadBytes > maxPayloadBytes
-            || !this._consumeBudget(record, 'out', kind, bytes)) {
+            || !this._consumeBudget(record, 'out', kind, bytes, {
+                peerId: peer.peerId
+            })) {
             stream.sequence -= 1;
             this._drop(record, 'outbound-budget-exhausted', {
                 kind, bytes, payloadBytes, peerId: peer.peerId
@@ -2201,7 +2302,7 @@ export class ComponentReplicationManager {
         };
     }
 
-    _consumeBudget(record, direction, kind, bytes) {
+    _consumeBudget(record, direction, kind, bytes, options = {}) {
         if (!Number.isFinite(bytes) || bytes < 0) return false;
         const now = this.now();
         const instance = record?.replication?.runtime?.budgets || DEFAULT_REPLICATION_BUDGETS;
@@ -2222,7 +2323,15 @@ export class ComponentReplicationManager {
                 byteBurst: this.limits.spaceByteBurst
             },
             {
-                key: `${direction}:instance:${record.key}`,
+                // Outbound fanout is one logical stream per interested peer.
+                // Sharing one instance bucket across all destinations made the
+                // lexically later followers starve once a multi-peer stream
+                // exhausted its burst allowance.
+                key: `${direction}:instance:${record.key}${
+                    direction === 'out' && options.peerId
+                        ? `:peer:${String(options.peerId)}`
+                        : ''
+                }`,
                 messageRate: instance.maxMessagesPerSecond,
                 messageBurst: instance.messageBurst,
                 byteRate: instance.maxBytesPerSecond,
@@ -2260,8 +2369,30 @@ export class ComponentReplicationManager {
             if (!peer || peer.publicKey === this.getLocalPublicKey()) continue;
             peers.set(peer.peerId, peer);
         }
+        this._pruneExpiredOutboundPeers(record, new Set(peers.keys()));
         return [...peers.values()].sort((left, right) =>
             codeUnitCompare(left.peerId, right.peerId));
+    }
+
+    _pruneExpiredOutboundPeers(record, activePeerIds) {
+        const now = this.now();
+        for (const [peerId, stream] of record.outgoingPeers) {
+            if (activePeerIds.has(peerId)
+                || now - Number(stream.lastSeenAt || 0) <= this.limits.maxPacketAgeMs) {
+                continue;
+            }
+            record.outgoingPeers.delete(peerId);
+            const prefix = `out:instance:${record.key}:peer:${peerId}`;
+            this.buckets.delete(`${prefix}:messages`);
+            this.buckets.delete(`${prefix}:bytes`);
+        }
+    }
+
+    _rotateFanout(record, peers) {
+        if (!Array.isArray(peers) || peers.length < 2) return peers || [];
+        const start = Math.max(0, Number(record.fanoutCursor) || 0) % peers.length;
+        record.fanoutCursor = (start + 1) % peers.length;
+        return peers.slice(start).concat(peers.slice(0, start));
     }
 
     async _baselineRequestAllowed(record, provenance) {
@@ -2279,9 +2410,15 @@ export class ComponentReplicationManager {
     _peerStream(record, peerId) {
         let stream = record.outgoingPeers.get(peerId);
         if (!stream) {
-            stream = { sequence: 0, baselineSent: false, baselineRevision: 0 };
+            stream = {
+                sequence: 0,
+                baselineSent: false,
+                baselineRevision: 0,
+                lastSeenAt: this.now()
+            };
             record.outgoingPeers.set(peerId, stream);
         }
+        stream.lastSeenAt = this.now();
         return stream;
     }
 
@@ -2506,24 +2643,30 @@ export class ComponentReplicationManager {
         const now = this.now();
         const pendingSnapshots = [];
         this._pruneOpaque(now);
-        for (const record of this.records.values()) {
+        const records = [...this.records.values()];
+        const start = records.length
+            ? this.maintenanceCursor % records.length
+            : 0;
+        this.maintenanceCursor = records.length
+            ? (start + 1) % records.length
+            : 0;
+        const orderedRecords = records.slice(start).concat(records.slice(0, start));
+        for (const record of orderedRecords) {
+            const runtimeActive = this._isRuntimeActive(record);
             const snapshotHz = Number(record.replication?.runtime?.snapshotHz || 0);
             const snapshotInterval = snapshotHz > 0 ? 1000 / snapshotHz : Infinity;
-            if (record.registered && record.runtime && record.role === 'authority'
+            if (runtimeActive && record.role === 'authority'
                 && snapshotHz > 0 && !record.snapshotPublishPending
                 && now - record.lastSnapshotAt >= snapshotInterval) {
                 record.snapshotPublishPending = true;
-                const publish = this.publishBaseline(record.identity, undefined, {
-                    preserveRevision: true
-                }).catch((error) => {
+                const publish = this._publishPeriodicSnapshot(record).catch((error) => {
                     this._recordError(record, error, 'periodic-baseline-failed');
                 }).finally(() => {
                     record.snapshotPublishPending = false;
                 });
                 pendingSnapshots.push(publish);
             }
-            if (record.registered && record.runtime
-                && record.replication?.runtime?.mode !== ReplicationMode.LOCAL_ONLY
+            if (runtimeActive
                 && record.role !== 'authority'
                 && record.incoming?.hasBaseline !== true) {
                 pendingSnapshots.push(this._requestBaseline(record).catch((error) => {
@@ -2553,6 +2696,7 @@ export class ComponentReplicationManager {
             this.clearInterval?.(this.maintenanceTimer);
             this.maintenanceTimer = null;
         }
+        this.maintenanceIntervalMs = null;
         this.unbindTransport();
         for (const record of this.records.values()) {
             record.authorityController?.abort?.('component-replication-destroyed');

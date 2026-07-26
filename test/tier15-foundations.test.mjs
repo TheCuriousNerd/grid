@@ -272,5 +272,5 @@ test('Tier 15 component definitions register with bounded authored/runtime modes
         'post-process-stack', 'reflection-probe', 'render-visibility', 'vfx-graph', 'world-ui'
     ]);
     assert.equal(registry.get('world-ui').replication.runtime.mode, 'local-only');
-    assert.equal(registry.get('vfx-graph').replication.runtime.mode, 'local-only');
+    assert.equal(registry.get('vfx-graph').replication.runtime.mode, 'authoritative-state');
 });

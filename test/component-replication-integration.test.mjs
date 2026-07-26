@@ -4,7 +4,10 @@ import test from 'node:test';
 import { BehaviorRegistry } from '../src/modules/core/components/BehaviorRegistry.js';
 import { ComponentRegistry } from '../src/modules/core/components/ComponentRegistry.js';
 import { ComponentRuntimeManager } from '../src/modules/core/components/ComponentRuntimeManager.js';
-import { createComponentReplicationAdapter } from '../src/modules/core/components/index.js';
+import {
+    createComponentReplicationAdapter,
+    resolveCoreEntityReplicationIdentity
+} from '../src/modules/core/components/index.js';
 import {
     COMPONENT_REPLICATION_MESSAGE_TYPE,
     ComponentReplicationManager
@@ -116,6 +119,7 @@ test('replication interest follows each visible local or network layer context',
     const allowedVisitors = new Set(['visitor-a-key', 'visitor-b-key']);
     let context = { type: 'personal', owner: 'local-key', targetLayer: 2 };
     let visibleLayerIds = [2, 1];
+    const loadedPresentationClockLayers = new Set([1]);
     let blocked = [];
     const presences = [
         {
@@ -159,7 +163,14 @@ test('replication interest follows each visible local or network layer context',
         ['core.permissions', { api: {
             canUserVisitLayer: (publicKey) => allowedVisitors.has(publicKey)
         } }],
-        ['core.presence', { api: { getRemotePresences: () => presences } }]
+        ['core.presence', { api: { getRemotePresences: () => presences } }],
+        ['core.components', {
+            presentationClock: {
+                hasIdentity: (identity) =>
+                    identity?.componentId === 'core:shared-presentation-clock'
+                    && loadedPresentationClockLayers.has(Number(identity.layerId))
+            }
+        }]
     ]);
     const adapter = createComponentReplicationAdapter({
         modules: { get: (id) => modules.get(id), emit() {} }
@@ -186,6 +197,18 @@ test('replication interest follows each visible local or network layer context',
     assert.deepEqual(adapter.listInterestedPeers({
         layerOwner: 'local-key', layerId: 1
     }), [], 'a retained visitor is not interested once its layer is no longer visible');
+    assert.deepEqual(adapter.listInterestedPeers({
+        layerOwner: 'local-key',
+        layerId: 1,
+        componentId: 'core:shared-presentation-clock'
+    }), [{ peerId: 'visitor-b-peer', publicKey: 'visitor-b-key' }],
+        'a loaded layer clock remains routable to its authorized visitor while hidden');
+    loadedPresentationClockLayers.clear();
+    assert.deepEqual(adapter.listInterestedPeers({
+        layerOwner: 'local-key',
+        layerId: 1,
+        componentId: 'core:shared-presentation-clock'
+    }), [], 'a released layer cannot retain synthetic clock interest');
 
     verified.delete('visitor-a-key');
     assert.deepEqual(adapter.listInterestedPeers({
@@ -473,6 +496,75 @@ test('runtime manager owns animation bindings and replication registration throu
     assert.equal(manager.animationBindings, null);
 });
 
+test('media runtimes register replication while local asset hydration is still pending', async () => {
+    const registrations = [];
+    let finishStart;
+    let startFinished = false;
+    const startGate = new Promise((resolve) => {
+        finishStart = () => {
+            startFinished = true;
+            resolve();
+        };
+    });
+    const replication = {
+        registerRuntime(options) {
+            registrations.push(options);
+            return () => true;
+        }
+    };
+    const object = {
+        id: 'pending-media-object',
+        data: {
+            owner: 'layer-owner-key',
+            components: [{
+                id: 'pending-media-component',
+                type: 'pending-media-runtime',
+                version: 1,
+                enabled: true,
+                properties: { speed: 1 }
+            }]
+        }
+    };
+    const modules = new Map([
+        ['core.spaces', {
+            api: {
+                getActiveLayer: () => 3,
+                getActiveEntityIds: () => new Set([object.id]),
+                getContext: () => ({
+                    type: 'personal', owner: 'layer-owner-key', targetLayer: 3
+                }),
+                getLayerInfo: () => ({ owner: 'layer-owner-key' })
+            }
+        }],
+        ['core.entities', {
+            api: { get: (id) => id === object.id ? object : null }
+        }]
+    ]);
+    const grid = { modules: { get: (id) => modules.get(id), emit() {} } };
+    const registry = new ComponentRegistry();
+    registry.register(baseDefinition({
+        type: 'pending-media-runtime',
+        createRuntime: () => ({
+            registerReplicationBeforeStart: true,
+            start: () => startGate,
+            destroy() {}
+        })
+    }));
+    const manager = new ComponentRuntimeManager(
+        grid, registry, new BehaviorRegistry(), null, { replication });
+
+    manager.attachObject(object);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(startFinished, false);
+    assert.equal(registrations.length, 1,
+        'the logical runtime can receive transport state before bytes finish loading');
+    assert.equal(registrations[0].runtime.registerReplicationBeforeStart, true);
+
+    finishStart();
+    await new Promise((resolve) => setImmediate(resolve));
+    manager.destroy();
+});
+
 test('runtime manager auto-acquires fixed layer-owner authority only for the matching signer', async () => {
     const registrations = [];
     const replication = {
@@ -680,6 +772,364 @@ test('State Machine remote commands reuse object mutation permissions', async ()
     });
 });
 
+test('core file media resolves the authored layer wire identity and rejects Plaza', () => {
+    const object = { id: 'local-file-id', data: { owner: 'file-owner-key' } };
+    let context = { type: 'personal', owner: 'layer-owner-key', targetLayer: 3 };
+    let entityLayer = 3;
+    const spaces = {
+        manager: { remoteEntityIdMap: new Map([['wire-file-id', 'local-file-id']]) },
+        api: {
+            getContext: () => context,
+            getEntityLayerId: () => entityLayer,
+            getActiveLayer: () => entityLayer,
+            getLayerContext: () => context,
+            getLayerInfo: () => ({ owner: context.owner }),
+            getRemoteWireEntityId: () => context.type === 'visiting'
+                ? 'wire-file-id'
+                : null
+        }
+    };
+    const grid = {
+        modules: { get: (id) => id === 'core.spaces' ? spaces : null }
+    };
+
+    assert.deepEqual(resolveCoreEntityReplicationIdentity(
+        grid, object, 'core:file-media-playback'
+    ), {
+        version: 1,
+        layerOwner: 'layer-owner-key',
+        layerId: 3,
+        targetKind: 'object',
+        targetId: 'local-file-id',
+        componentId: 'core:file-media-playback'
+    });
+
+    context = {
+        type: 'visiting',
+        owner: 'remote-layer-owner-key',
+        targetLayer: 7
+    };
+    entityLayer = -2;
+    assert.deepEqual(resolveCoreEntityReplicationIdentity(
+        grid, object, 'core:file-media-playback'
+    ), {
+        version: 1,
+        layerOwner: 'remote-layer-owner-key',
+        layerId: 7,
+        targetKind: 'object',
+        targetId: 'wire-file-id',
+        componentId: 'core:file-media-playback'
+    });
+
+    context = { type: 'plaza' };
+    assert.equal(resolveCoreEntityReplicationIdentity(
+        grid, object, 'core:file-media-playback'
+    ), null);
+});
+
+test('transient directory media derives one wire identity from root and child ancestry', () => {
+    const makeClient = (suffix) => {
+        const root = {
+            id: `local-root-${suffix}`,
+            type: 'core:directory',
+            data: { owner: 'remote-layer-owner-key' }
+        };
+        const nested = {
+            id: `local-folder-${suffix}`,
+            type: 'core:directory',
+            data: {
+                transient: true,
+                parentDir: root.id,
+                childId: 'stable-folder-cid',
+                owner: 'remote-layer-owner-key'
+            }
+        };
+        const file = {
+            id: `local-file-${suffix}`,
+            type: 'core:file',
+            data: {
+                transient: true,
+                parentDir: nested.id,
+                childId: 'stable-file-cid',
+                owner: 'remote-layer-owner-key'
+            }
+        };
+        const entities = new Map([
+            [root.id, root],
+            [nested.id, nested],
+            [file.id, file]
+        ]);
+        const context = {
+            type: 'visiting',
+            owner: 'remote-layer-owner-key',
+            targetLayer: 7
+        };
+        const spaces = {
+            manager: {
+                remoteEntityIdMap: new Map([['wire-root-directory-id', root.id]])
+            },
+            api: {
+                getContext: () => context,
+                getEntityLayerId: (id) => id === root.id ? -2 : null,
+                getActiveLayer: () => -2,
+                getLayerContext: () => context,
+                getLayerInfo: () => ({ owner: context.owner }),
+                getRemoteWireEntityId: (_runtimeLayerId, id) =>
+                    id === root.id ? 'wire-root-directory-id' : null
+            }
+        };
+        const grid = {
+            modules: {
+                get(id) {
+                    if (id === 'core.entities') return { api: { get: (key) => entities.get(key) } };
+                    if (id === 'core.spaces') return spaces;
+                    return null;
+                }
+            }
+        };
+        return { grid, file };
+    };
+    const first = makeClient('a');
+    const second = makeClient('b');
+    const firstIdentity = resolveCoreEntityReplicationIdentity(
+        first.grid, first.file, 'core:file-media-playback');
+    const secondIdentity = resolveCoreEntityReplicationIdentity(
+        second.grid, second.file, 'core:file-media-playback');
+
+    assert.deepEqual(firstIdentity, secondIdentity);
+    assert.deepEqual(firstIdentity, {
+        version: 1,
+        layerOwner: 'remote-layer-owner-key',
+        layerId: 7,
+        targetKind: 'object',
+        targetId: 'wire-root-directory-id',
+        componentId:
+            'core:file-media-playback:directory-child:v1:' +
+            '17:stable-folder-cid15:stable-file-cid'
+    });
+});
+
+test('transient directory media identity fails closed for incomplete or cyclic ancestry', () => {
+    const root = {
+        id: 'root',
+        data: { owner: 'owner-key' }
+    };
+    const malformed = {
+        id: 'malformed-child',
+        data: {
+            transient: true,
+            parentDir: root.id,
+            owner: 'owner-key'
+        }
+    };
+    const cycleA = {
+        id: 'cycle-a',
+        data: {
+            transient: true,
+            parentDir: 'cycle-b',
+            childId: 'a',
+            owner: 'owner-key'
+        }
+    };
+    const cycleB = {
+        id: 'cycle-b',
+        data: {
+            transient: true,
+            parentDir: cycleA.id,
+            childId: 'b',
+            owner: 'owner-key'
+        }
+    };
+    const entities = new Map([
+        [root.id, root],
+        [malformed.id, malformed],
+        [cycleA.id, cycleA],
+        [cycleB.id, cycleB]
+    ]);
+    const spaces = {
+        api: {
+            getContext: () => ({ type: 'personal', owner: 'owner-key' }),
+            getEntityLayerId: () => 3,
+            getActiveLayer: () => 3,
+            getLayerContext: () => ({ type: 'personal', owner: 'owner-key' }),
+            getLayerInfo: () => ({ owner: 'owner-key' })
+        }
+    };
+    const grid = {
+        modules: {
+            get(id) {
+                if (id === 'core.entities') return { api: { get: (key) => entities.get(key) } };
+                if (id === 'core.spaces') return spaces;
+                return null;
+            }
+        }
+    };
+
+    assert.equal(resolveCoreEntityReplicationIdentity(
+        grid, malformed, 'core:file-media-playback'), null);
+    assert.equal(resolveCoreEntityReplicationIdentity(
+        grid, cycleA, 'core:file-media-playback'), null);
+
+    const validChild = {
+        id: 'untracked-child',
+        data: {
+            transient: true,
+            parentDir: root.id,
+            childId: 'valid-cid',
+            owner: 'owner-key'
+        }
+    };
+    entities.set(validChild.id, validChild);
+    spaces.api.getEntityLayerId = () => null;
+    assert.equal(resolveCoreEntityReplicationIdentity(
+        grid, validChild, 'core:file-media-playback'), null);
+});
+
+test('core file media transport is available to Viewers without entity mutation', async () => {
+    const identity = {
+        version: 1,
+        layerOwner: 'layer-owner-key',
+        layerId: 3,
+        targetKind: 'object',
+        targetId: 'file-object-1',
+        componentId: 'core:file-media-playback'
+    };
+    const object = {
+        id: identity.targetId,
+        data: {
+            owner: 'file-owner-key',
+            mutationAccess: { mode: 'specific', users: ['collaborator-key'] }
+        }
+    };
+    const key = [
+        identity.version,
+        identity.layerOwner,
+        identity.layerId,
+        identity.targetKind,
+        identity.targetId,
+        identity.componentId
+    ].join('\u0000');
+    const components = {
+        _externalReplicationRuntimes: new Map([[key, {
+            identity,
+            definition: { type: 'file-media-playback' },
+            host: { object }
+        }]])
+    };
+    const modules = new Map([
+        ['core.components', components],
+        ['core.permissions', {
+            api: {
+                canUser(signer, action, options) {
+                    return ['collaborator-key', 'viewer-key'].includes(signer)
+                        && action === 'entity:media-control'
+                        && options.targetOwnerId === object.data.owner
+                        && options.targetAccess === object.data.mutationAccess;
+                }
+            }
+        }]
+    ]);
+    const adapter = createComponentReplicationAdapter({
+        modules: { get: (id) => modules.get(id), emit() {} }
+    });
+
+    assert.equal(await adapter.validateCommandPermission({
+        identity,
+        signer: 'collaborator-key',
+        command: 'seek'
+    }), true);
+    assert.equal(await adapter.validateCommandPermission({
+        identity,
+        signer: 'viewer-key',
+        command: 'play'
+    }), true);
+    assert.equal(await adapter.validateCommandPermission({
+        identity,
+        signer: 'revoked-key',
+        command: 'play'
+    }), false);
+});
+
+test('built-in media uses Viewer transport permission while effects retain mutation permission', async () => {
+    const permittedTypes = [
+        'media-screen',
+        'audio-source',
+        'rigid-body',
+        'particle-effects',
+        'vfx-graph'
+    ];
+    const object = {
+        id: 'shared-effects-object',
+        data: {
+            owner: 'object-owner-key',
+            mutationAccess: { mode: 'specific', users: ['collaborator-key'] }
+        }
+    };
+    const permissionChecks = [];
+    const components = {
+        runtime: {
+            getRecord(componentId) {
+                const type = componentId.replace(/^component-/, '');
+                return permittedTypes.includes(type)
+                    ? { definition: { type }, host: { object } }
+                    : null;
+            },
+            getReplicationIdentity(componentId) {
+                const type = componentId.replace(/^component-/, '');
+                return permittedTypes.includes(type)
+                    ? {
+                        version: 1,
+                        layerOwner: 'layer-owner-key',
+                        layerId: 3,
+                        targetKind: 'object',
+                        targetId: object.id,
+                        componentId
+                    }
+                    : null;
+            }
+        }
+    };
+    const modules = new Map([
+        ['core.components', components],
+        ['core.permissions', {
+            api: {
+                canUser(signer, action, options) {
+                    permissionChecks.push({ signer, action, options });
+                    const permitted = action === 'entity:media-control'
+                        ? ['collaborator-key', 'viewer-key'].includes(signer)
+                        : action === 'entity:modify' && signer === 'collaborator-key';
+                    return permitted
+                        && options.targetOwnerId === object.data.owner
+                        && options.targetAccess === object.data.mutationAccess;
+                }
+            }
+        }]
+    ]);
+    const adapter = createComponentReplicationAdapter({
+        modules: { get: (id) => modules.get(id), emit() {} }
+    });
+
+    for (const type of permittedTypes) {
+        const identity = components.runtime.getReplicationIdentity(`component-${type}`);
+        const expectedAction = ['media-screen', 'audio-source'].includes(type)
+            ? 'entity:media-control'
+            : 'entity:modify';
+        assert.equal(await adapter.validateCommandPermission({
+            identity,
+            signer: 'collaborator-key',
+            command: 'test-command'
+        }), true, `${type} collaborator command is allowed`);
+        assert.equal(permissionChecks.at(-1).action, expectedAction);
+        assert.equal(await adapter.validateCommandPermission({
+            identity,
+            signer: 'viewer-key',
+            command: 'test-command'
+        }), expectedAction === 'entity:media-control',
+        `${type} viewer command follows its narrow transport permission`);
+    }
+    assert.equal(permissionChecks.length, permittedTypes.length * 2);
+});
+
 test('fixed-owner authority may advance its epoch without widening designated handoff', async () => {
     const identity = {
         version: 1,
@@ -727,6 +1177,51 @@ test('fixed-owner authority may advance its epoch without widening designated ha
     runtimeRecord.definition.replication.runtime.authority = 'designated';
     assert.equal(await adapter.validateAuthorityTransition(transition), false,
         'designated transitions still require a registered authority provider');
+});
+
+test('the synthetic shared presentation clock accepts only its layer owner epoch', async () => {
+    const identity = {
+        version: 1,
+        layerOwner: 'layer-owner-key',
+        layerId: 3,
+        targetKind: 'space',
+        targetId: '3',
+        componentId: 'core:shared-presentation-clock'
+    };
+    const modules = new Map([['core.components', {
+        presentationClock: {
+            identity: null,
+            getIdentity(candidate) {
+                return candidate?.layerOwner === identity.layerOwner
+                    && Number(candidate?.layerId) === identity.layerId
+                    && candidate?.targetKind === identity.targetKind
+                    && String(candidate?.targetId) === identity.targetId
+                    && candidate?.componentId === identity.componentId
+                    ? identity
+                    : null;
+            }
+        }
+    }]]);
+    const adapter = createComponentReplicationAdapter({
+        modules: { get: (id) => modules.get(id), emit() {} }
+    });
+    const transition = {
+        identity,
+        currentAuthority: 'layer-owner-key',
+        currentEpoch: 2,
+        packet: { authority: { publicKey: 'layer-owner-key', epoch: 3 } },
+        provenance: { signer: 'layer-owner-key' }
+    };
+
+    assert.equal(await adapter.validateAuthorityTransition(transition), true);
+    assert.equal(await adapter.validateAuthorityTransition({
+        ...transition,
+        provenance: { signer: 'visitor-key' }
+    }), false);
+    assert.equal(await adapter.validateAuthorityTransition({
+        ...transition,
+        identity: { ...identity, targetId: 'forged-layer' }
+    }), false);
 });
 
 test('State Machine follower actions fail closed without poisoning runtime status', async () => {

@@ -41,14 +41,24 @@ export const STARTER_BEHAVIORS = [
                 type: 'number', label: 'Speed (degrees/second)', min: -36000, max: 36000, step: 5
             }
         },
+        onCreate(api) {
+            api.runtimeState.base = vector(api.getObject()?.rotation);
+            api.runtimeState.elapsed = 0;
+        },
         onUpdate(api, deltaTime) {
-            const object = api.getObject();
-            if (!object) return;
             const properties = api.properties;
             const axis = axisOf(properties);
-            const rotation = vector(object.rotation);
+            const sharedTime = api.getSharedTimeSeconds?.();
+            if (!Number.isFinite(sharedTime)) {
+                api.runtimeState.elapsed += Math.max(0, finite(deltaTime, 0));
+            }
+            const phaseTime = Number.isFinite(sharedTime)
+                ? sharedTime
+                : api.runtimeState.elapsed;
+            const rotation = vector(api.runtimeState.base);
             rotation[axis] += finite(properties.degreesPerSecond, 60) * Math.PI / 180
-                * Math.max(0, finite(deltaTime, 0));
+                * phaseTime;
+            rotation[axis] %= Math.PI * 2;
             api.setObjectTransform({ rotation });
         }
     },
@@ -73,9 +83,15 @@ export const STARTER_BEHAVIORS = [
         },
         onUpdate(api, deltaTime) {
             const properties = api.properties;
-            api.runtimeState.elapsed += Math.max(0, finite(deltaTime, 0));
+            const sharedTime = api.getSharedTimeSeconds?.();
+            if (!Number.isFinite(sharedTime)) {
+                api.runtimeState.elapsed += Math.max(0, finite(deltaTime, 0));
+            }
+            const phaseTime = Number.isFinite(sharedTime)
+                ? sharedTime
+                : api.runtimeState.elapsed;
             const phase = finite(properties.phaseDegrees, 0) * Math.PI / 180
-                + api.runtimeState.elapsed * finite(properties.cyclesPerSecond, 0.5) * Math.PI * 2;
+                + phaseTime * finite(properties.cyclesPerSecond, 0.5) * Math.PI * 2;
             const position = vector(api.runtimeState.base);
             position[axisOf(properties)] += Math.sin(phase) * Math.max(0, finite(properties.amplitude, 0.25));
             api.setObjectTransform({ position });
@@ -161,8 +177,14 @@ export const STARTER_BEHAVIORS = [
             const end = vector(properties.pointB, { x: 5, y: 0, z: 0 });
             const length = Math.hypot(end.x - start.x, end.y - start.y, end.z - start.z);
             if (length < 1e-8) return;
-            const step = Math.max(0, finite(properties.speed, 1)) * Math.max(0, finite(deltaTime, 0));
-            api.runtimeState.phaseDistance += step;
+            const sharedTime = api.getSharedTimeSeconds?.();
+            const speed = Math.max(0, finite(properties.speed, 1));
+            if (Number.isFinite(sharedTime)) {
+                api.runtimeState.phaseDistance = sharedTime * speed;
+            } else {
+                const step = speed * Math.max(0, finite(deltaTime, 0));
+                api.runtimeState.phaseDistance += step;
+            }
             let distance;
             if (properties.pingPong === false) {
                 distance = ((api.runtimeState.phaseDistance % length) + length) % length;
