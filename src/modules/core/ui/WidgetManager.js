@@ -277,6 +277,7 @@ export class WidgetManager {
             collapsed: meta.defaultCollapsed ?? false,
             configurable: meta.configurable ?? true,
             singleton: meta.singleton ?? false,
+            chrome: 'full',
             collapsible: true,
             dismissible: true,
             draggable: true,
@@ -284,6 +285,15 @@ export class WidgetManager {
             order: 0,
             width: 320
         }, definition, options);
+        // A bare widget is its own content and nothing else: no title bar to
+        // collapse or dismiss from, and therefore no title bar to drag by
+        // either — the body becomes the drag surface. Its own right-click menu
+        // is where hiding it lives, which is why contextMenuItems exists.
+        const bare = merged.chrome === 'bare';
+        if (bare) {
+            merged.collapsible = false;
+            merged.dismissible = false;
+        }
 
         let id = merged.id;
         if (!id && kind && merged.singleton) id = kind;
@@ -377,7 +387,13 @@ export class WidgetManager {
         body.className = 'grid-widget__body';
         this._replaceContent(body, merged.content);
 
-        el.append(header, body);
+        if (bare) {
+            el.classList.add('grid-widget--bare');
+            el.append(body);
+        } else {
+            el.append(header, body);
+        }
+        const dragSurface = bare ? body : header;
 
         const handle = {
             id,
@@ -390,6 +406,7 @@ export class WidgetManager {
             el,
             header,
             body,
+            dragSurface,
             titleEl,
             subtitleEl,
             actionBar,
@@ -427,7 +444,7 @@ export class WidgetManager {
         this._renderActions(handle, merged.actions || []);
         collapseBtn.addEventListener('click', () => handle.setCollapsed(!handle.collapsed));
         dismissBtn.addEventListener('click', () => handle.hide());
-        header.addEventListener('mousedown', (event) => {
+        dragSurface.addEventListener('mousedown', (event) => {
             if (event.button !== 0 || handle.movementLocked || merged.draggable === false) return;
             if (event.target.closest?.('button, input, select, a, [data-no-widget-drag]')) return;
             event.preventDefault();
@@ -584,7 +601,8 @@ export class WidgetManager {
         widget.movementLocked = next;
         widget.el.classList.toggle('grid-widget--movement-locked', next);
         widget.el.dataset.movementLocked = next ? 'true' : 'false';
-        widget.header.title = next
+        const surface = widget.dragSurface || widget.header;
+        surface.title = next
             ? 'Widget movement locked. Right-click to unlock.'
             : 'Drag to move. Right-click for movement options.';
         if (persist) this._persist(widget);
@@ -782,13 +800,27 @@ export class WidgetManager {
 
     _showMovementMenu(widget, x, y) {
         const ui = this.grid.modules.get('core.ui');
-        ui?.api?.showContextMenu?.(x, y, [{
-            label: widget.movementLocked
-                ? 'Unlock widget movement'
-                : 'Lock widget movement',
-            icon: widget.movementLocked ? '🔓' : '🔒',
-            action: () => widget.setMovementLocked(!widget.movementLocked)
-        }], { widgetId: widget.id });
+        // A widget's own entries come first and are separated from the
+        // manager's: a bare widget has no chrome to hide itself from, so this
+        // menu is the only place its own commands can live.
+        let own = [];
+        try {
+            own = widget._options.contextMenuItems?.(widget) || [];
+        } catch (error) {
+            console.error(`[Widgets] Context menu failed for '${widget.id}':`, error);
+        }
+        const items = [
+            ...own,
+            ...(own.length ? [{ separator: true }] : []),
+            {
+                label: widget.movementLocked
+                    ? 'Unlock widget movement'
+                    : 'Lock widget movement',
+                icon: widget.movementLocked ? '🔓' : '🔒',
+                action: () => widget.setMovementLocked(!widget.movementLocked)
+            }
+        ];
+        ui?.api?.showContextMenu?.(x, y, items, { widgetId: widget.id });
     }
 
     _matchesDescriptor(widget, descriptor) {
@@ -926,6 +958,22 @@ export class WidgetManager {
             }
             .grid-widget[hidden], .grid-widget__body[hidden],
             .grid-widget__subtitle[hidden], .grid-widget__actions[hidden] { display: none !important; }
+
+            /* A bare widget draws itself; the shell contributes nothing but
+               placement, dragging, and the right-click menu. */
+            .grid-widget--bare {
+                overflow: visible;
+                background: none;
+                border: none;
+                border-radius: 0;
+                box-shadow: none;
+                backdrop-filter: none;
+            }
+            .grid-widget--bare .grid-widget__body {
+                max-height: none;
+                padding: 0;
+                overflow: visible;
+            }
 
             .grid-widget__header {
                 display: flex;

@@ -1,0 +1,395 @@
+/**
+ * SoundSettings - the Cyberdeck's Settings → Sound sub-tab.
+ *
+ * Two things live here: how loud everything you hear is, and how you talk.
+ * The levels are three scalars — master, everything-but-voice, and voice —
+ * because those are the three signal paths Grid can actually attenuate
+ * separately. Every one of them is applied by core.audio and core.voice off
+ * the shared settings:changed event, so a second open deck and a placed copy
+ * follow along without this pane knowing they exist.
+ *
+ * The push-to-talk key itself is NOT edited here. It is a keybind like any
+ * other and lives in Settings → Keybinds; this pane shows which key it is
+ * (or that it has none) so the mode is never on with no way to talk.
+ */
+
+import { formatKeyName } from './HelpContent.js';
+import {
+    AUDIO_INPUT_DEVICE_SETTING,
+    AUDIO_OUTPUT_DEVICE_SETTING,
+    MASTER_VOLUME_SETTING,
+    MEDIA_VOLUME_SETTING,
+    PUSH_TO_TALK_ACTION,
+    PUSH_TO_TALK_MODE,
+    VOICE_ACTIVITY_MODE,
+    VOICE_TRANSMIT_MODE_SETTING,
+    VOICE_VOLUME_SETTING,
+    normalizeDeviceId,
+    normalizeTransmitMode,
+    normalizeVolume
+} from '../../../core/soundPreferences.js';
+
+const SYSTEM_DEFAULT_LABEL = 'System default';
+
+/** Percent for people, 0..1 for storage. */
+export function volumeToPercent(value, fallback = 1) {
+    return Math.round(normalizeVolume(value, fallback) * 100);
+}
+
+export function percentToVolume(value) {
+    const percent = Number(value);
+    return Number.isFinite(percent) ? Math.min(1, Math.max(0, percent / 100)) : 1;
+}
+
+/**
+ * The devices worth offering, in the shape the selects want.
+ *
+ * Labels are empty until the page has been granted microphone access at least
+ * once — that is a privacy rule, not a failure — so an unlabelled device is
+ * given a positional name rather than shown as a blank row.
+ */
+export function describeDevices(devices = [], kind = 'audioinput') {
+    const matching = (Array.isArray(devices) ? devices : [])
+        .filter((device) => device?.kind === kind);
+    return matching.map((device, index) => ({
+        deviceId: String(device.deviceId || ''),
+        label: String(device.label || '').trim()
+            || (device.deviceId === 'default'
+                ? SYSTEM_DEFAULT_LABEL
+                : `${kind === 'audioinput' ? 'Microphone' : 'Speakers'} ${index + 1}`)
+    })).filter((device) => device.deviceId !== '');
+}
+
+/** The key bound to push-to-talk, or null when the user has not set one. */
+export function pushToTalkKeys(grid) {
+    const bindings = grid.modules.get('core.input')?.api?.getBindings?.() || [];
+    return bindings
+        .filter(({ action }) => action === PUSH_TO_TALK_ACTION)
+        .map(({ key }) => key);
+}
+
+export function createSoundPane(grid, { notify = null } = {}) {
+    const pane = document.createElement('div');
+    pane.className = 'cyb-settings-pane cyb-sound';
+    pane._ready = fillSoundPane(grid, pane, { notify });
+    return pane;
+}
+
+async function fillSoundPane(grid, pane, { notify }) {
+    const settings = await grid.modules.get('core.storage')?.api?.getUserSettings?.() || {};
+    // Resolved at call time: these listeners outlive a core.storage reload,
+    // and a captured module would write into the dead instance.
+    const write = (key, value) =>
+        grid.modules.get('core.storage')?.api?.setUserSetting?.(key, value);
+    const announce = (key, value) => grid.modules.emit('settings:changed', { key, value });
+    const say = (message, duration) => {
+        if (notify) notify(message, duration);
+        else grid.modules.get('core.ui')?.api?.showNotification?.(message, duration);
+    };
+
+    const makeSection = (heading) => {
+        const section = document.createElement('div');
+        section.className = 'cyb-settings-section';
+        const label = document.createElement('div');
+        label.className = 'cyb-settings-heading';
+        label.textContent = heading;
+        section.appendChild(label);
+        pane.appendChild(section);
+        return section;
+    };
+
+    // A level: slider plus a live percentage. `input` previews without
+    // writing (the same shape the colour pickers use), `change` commits.
+    const levelRow = (section, key, label, description) => {
+        const row = settingRow(label, description, 'label');
+        const value = document.createElement('span');
+        value.className = 'cyb-sound-level';
+
+        const slider = document.createElement('input');
+        slider.type = 'range';
+        slider.min = '0';
+        slider.max = '100';
+        slider.step = '1';
+        slider.className = 'cyb-sound-slider';
+        slider.dataset.settingKey = key;
+        slider.value = String(volumeToPercent(settings[key], 1));
+        slider.setAttribute('aria-label', label);
+        value.textContent = `${slider.value}%`;
+
+        slider.addEventListener('input', () => {
+            value.textContent = `${Math.round(Number(slider.value) || 0)}%`;
+            announce(key, percentToVolume(slider.value));
+        });
+        slider.addEventListener('change', async () => {
+            const level = percentToVolume(slider.value);
+            await write(key, level);
+            announce(key, level);
+        });
+
+        row.append(slider, value);
+        section.appendChild(row);
+        return slider;
+    };
+
+    const levels = makeSection('Volume');
+    levelRow(
+        levels,
+        MASTER_VOLUME_SETTING,
+        'Master',
+        'Everything Grid plays, including other people\'s voices.'
+    );
+    levelRow(
+        levels,
+        MEDIA_VOLUME_SETTING,
+        'Apps and media',
+        'World sounds, video and audio you place, and media screens. '
+        + 'Browser panels have no volume of their own — they go silent at zero '
+        + 'and are otherwise muted per tab from the panel.'
+    );
+    levelRow(
+        levels,
+        VOICE_VOLUME_SETTING,
+        'Voice chat',
+        'How loud other people are in a call. Your own microphone level is not affected.'
+    );
+
+    const devices = makeSection('Devices');
+    const inputSelect = deviceRow(
+        devices,
+        AUDIO_INPUT_DEVICE_SETTING,
+        'Microphone',
+        'Which device Grid records from. Changing this moves a call you are already in.'
+    );
+    const outputSelect = deviceRow(
+        devices,
+        AUDIO_OUTPUT_DEVICE_SETTING,
+        'Speakers',
+        'Which device Grid plays through.'
+    );
+    const devicesNote = document.createElement('div');
+    devicesNote.className = 'cyb-settings-description cyb-sound-devices-note';
+    devices.appendChild(devicesNote);
+
+    const voice = makeSection('Voice Chat');
+    const modeRow = settingRow(
+        'Transmission',
+        'Voice activated opens the microphone whenever you speak. '
+        + 'Push to talk only sends while you hold the key.',
+        'label'
+    );
+    const mode = document.createElement('select');
+    mode.className = 'cyb-settings-select cyb-sound-transmit-mode';
+    mode.setAttribute('aria-label', 'How your microphone transmits');
+    for (const [value, label] of [
+        [VOICE_ACTIVITY_MODE, 'Voice activated'],
+        [PUSH_TO_TALK_MODE, 'Push to talk']
+    ]) {
+        const option = document.createElement('option');
+        option.value = value;
+        option.textContent = label;
+        mode.appendChild(option);
+    }
+    mode.value = normalizeTransmitMode(settings[VOICE_TRANSMIT_MODE_SETTING]);
+    modeRow.append(mode);
+    voice.appendChild(modeRow);
+
+    // What the mode is worth right now. Push to talk with no key bound sends
+    // nothing at all, which is a silence with no visible cause unless it is
+    // said out loud here.
+    const keyNote = document.createElement('div');
+    keyNote.className = 'cyb-settings-description cyb-sound-ptt-key';
+    const describeKey = () => {
+        if (mode.value !== PUSH_TO_TALK_MODE) {
+            keyNote.textContent = '';
+            keyNote.hidden = true;
+            return;
+        }
+        keyNote.hidden = false;
+        const keys = pushToTalkKeys(grid);
+        keyNote.textContent = keys.length
+            ? `Hold ${keys.map(formatKeyName).join(' or ')}, or the round microphone button, to talk. `
+                + 'Change the key in Settings → Keybinds.'
+            : 'No push-to-talk key is set yet — hold the round microphone button to talk, '
+                + 'or bind "pushToTalk" in Settings → Keybinds.';
+    };
+    describeKey();
+    voice.appendChild(keyNote);
+
+    mode.addEventListener('change', async () => {
+        const value = normalizeTransmitMode(mode.value);
+        mode.value = value;
+        await write(VOICE_TRANSMIT_MODE_SETTING, value);
+        announce(VOICE_TRANSMIT_MODE_SETTING, value);
+        describeKey();
+        if (value === PUSH_TO_TALK_MODE && pushToTalkKeys(grid).length === 0) {
+            say('Push to talk: hold the round microphone button, or bind a key in Settings → Keybinds',
+                4500);
+        }
+    });
+
+    appendMicrophoneToggle(grid, voice, { say });
+
+    // Devices last: enumerating them is the only asynchronous part, and the
+    // rest of the pane should not wait behind a permission prompt.
+    await fillDeviceSelects(grid, {
+        inputSelect,
+        outputSelect,
+        devicesNote,
+        settings,
+        write,
+        announce
+    });
+}
+
+/** Label + description + control, matching every other settings row. */
+function settingRow(label, description, tag = 'div') {
+    const row = document.createElement(tag);
+    row.className = 'cyb-settings-row';
+
+    const text = document.createElement('div');
+    text.className = 'cyb-settings-row-text';
+    const name = document.createElement('div');
+    name.textContent = label;
+    text.appendChild(name);
+    if (description) {
+        const desc = document.createElement('div');
+        desc.className = 'cyb-settings-description';
+        desc.textContent = description;
+        text.appendChild(desc);
+    }
+
+    row.appendChild(text);
+    return row;
+}
+
+function deviceRow(section, key, label, description) {
+    const row = settingRow(label, description, 'label');
+    const select = document.createElement('select');
+    select.className = 'cyb-settings-select cyb-sound-device';
+    select.dataset.settingKey = key;
+    select.setAttribute('aria-label', label);
+    select.disabled = true; // enabled once the device list is known
+    const option = document.createElement('option');
+    option.value = '';
+    option.textContent = SYSTEM_DEFAULT_LABEL;
+    option.selected = true;
+    select.appendChild(option);
+    row.append(select);
+    section.appendChild(row);
+    return select;
+}
+
+async function fillDeviceSelects(grid, {
+    inputSelect,
+    outputSelect,
+    devicesNote,
+    settings,
+    write,
+    announce
+}) {
+    const media = globalThis.navigator?.mediaDevices;
+    const canSelectOutput =
+        grid.modules.get('core.audio')?.api?.canSelectOutputDevice?.() === true;
+
+    if (typeof media?.enumerateDevices !== 'function') {
+        devicesNote.textContent =
+            'This build cannot list audio devices, so Grid uses whatever the system picked.';
+        return;
+    }
+
+    let devices = [];
+    try {
+        devices = await media.enumerateDevices();
+    } catch (error) {
+        devicesNote.textContent = `Audio devices could not be listed: ${error?.message || error}`;
+        return;
+    }
+
+    const fill = (select, kind, key, enabled) => {
+        const stored = normalizeDeviceId(settings[key]);
+        const listed = describeDevices(devices, kind);
+        select.innerHTML = '';
+        const system = document.createElement('option');
+        system.value = '';
+        system.textContent = SYSTEM_DEFAULT_LABEL;
+        system.selected = stored === '';
+        select.appendChild(system);
+        for (const device of listed) {
+            const option = document.createElement('option');
+            option.value = device.deviceId;
+            option.textContent = device.label;
+            option.selected = device.deviceId === stored;
+            select.appendChild(option);
+        }
+        // A device that has been unplugged since it was chosen is no longer in
+        // the list; saying so beats silently showing "System default" while
+        // the stored id is still what everything tries to open.
+        if (stored && !listed.some((device) => device.deviceId === stored)) {
+            const missing = document.createElement('option');
+            missing.value = stored;
+            missing.textContent = 'Previously chosen device (not connected)';
+            missing.selected = true;
+            select.appendChild(missing);
+        }
+        select.value = stored;
+        select.disabled = !enabled;
+        select.addEventListener('change', async () => {
+            const value = normalizeDeviceId(select.value);
+            await write(key, value);
+            announce(key, value);
+        });
+        return listed;
+    };
+
+    const inputs = fill(inputSelect, 'audioinput', AUDIO_INPUT_DEVICE_SETTING, true);
+    fill(outputSelect, 'audiooutput', AUDIO_OUTPUT_DEVICE_SETTING, canSelectOutput);
+
+    const notes = [];
+    if (!canSelectOutput) {
+        notes.push('This build cannot choose an output device, so Grid follows the system default.');
+    }
+    // Device labels stay blank until the page has held a microphone once.
+    if (inputs.length > 0 && inputs.every((device) => !device.label.match(/[a-z]/i))) {
+        notes.push('Turn the microphone on once to see real device names.');
+    }
+    devicesNote.textContent = notes.join(' ');
+}
+
+/**
+ * The microphone's own on/off. Push to talk gates a microphone that is already
+ * open, so without this the mode has nothing to gate until a party or a call
+ * happens to turn it on.
+ */
+function appendMicrophoneToggle(grid, section, { say }) {
+    const row = settingRow(
+        'Microphone',
+        'Turn your microphone on to talk. Granting access is also what lets Grid '
+        + 'show real device names above.'
+    );
+    const box = document.createElement('input');
+    box.type = 'checkbox';
+    box.className = 'cyb-sound-mic-toggle';
+    const voice = grid.modules.get('core.voice');
+    box.checked = voice?.api?.isEnabled?.() === true;
+    box.disabled = !voice?.api?.enableMicrophone;
+    if (box.disabled) box.title = 'The voice module is unavailable';
+    row.append(box);
+    section.appendChild(row);
+
+    box.addEventListener('change', async () => {
+        // Read the module live: this listener outlives a core.voice reload.
+        const api = grid.modules.get('core.voice')?.api;
+        if (!api) return;
+        if (!box.checked) {
+            api.disableMicrophone?.();
+            return;
+        }
+        try {
+            await api.enableMicrophone?.();
+        } catch (error) {
+            box.checked = false;
+            say(`Microphone unavailable: ${error?.message || error}`, 4000);
+        }
+    });
+    return box;
+}

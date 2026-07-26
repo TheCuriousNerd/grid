@@ -44,11 +44,14 @@ export default {
         this.api.addBinding = this.api.addBinding.bind(this);
         this.api.removeBinding = this.api.removeBinding.bind(this);
         this.api.clearAction = this.api.clearAction.bind(this);
+        this.api.registerAction = this.api.registerAction.bind(this);
         this.api.getActions = this.api.getActions.bind(this);
         this.api.isActionUnbound = this.api.isActionUnbound.bind(this);
         this.api.resetBindings = this.api.resetBindings.bind(this);
         this.api.on = this.api.on.bind(this);
         this.api.off = this.api.off.bind(this);
+        this.api.onRelease = this.api.onRelease.bind(this);
+        this.api.offRelease = this.api.offRelease.bind(this);
         this.api.onSuppressedKeyDown = this.api.onSuppressedKeyDown.bind(this);
         this.api.offSuppressedKeyDown = this.api.offSuppressedKeyDown.bind(this);
         this.api.getBindings = this.api.getBindings.bind(this);
@@ -129,6 +132,12 @@ export default {
             this._saveBindings();
         },
 
+        // Declare an action that ships without a key. It gets a row in the
+        // keybind editor and stays inert until the user gives it one.
+        registerAction(action) {
+            return this.controller.registerAction(action);
+        },
+
         // Actions the editor should list, including ones the user emptied.
         getActions() {
             return this.controller.getActions();
@@ -150,6 +159,17 @@ export default {
 
         off(action, callback) {
             this.controller.off(action, callback);
+        },
+
+        // The end of a press, for actions that do something while held.
+        // Also fires when the window loses focus or the layout changes under
+        // a held key, so a hold can always be closed out.
+        onRelease(action, callback) {
+            this.controller.onRelease(action, callback);
+        },
+
+        offRelease(action, callback) {
+            this.controller.offRelease(action, callback);
         },
 
         onSuppressedKeyDown(callback) {
