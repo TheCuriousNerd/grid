@@ -789,3 +789,101 @@ test('a profile id that would collide with the unprefixed documents is rejected'
     const imported = await destination.importProfile(backup);
     assert.equal(imported.publicKey, original.profile.publicKey);
 });
+
+test('the staged setting is written once, so a creation cannot be refused after it commits', async () => {
+    const transport = new MemoryTransport();
+    const manager = makeManager(transport);
+    await manager._loadIndex();
+
+    const load = transport.load.bind(transport);
+    const settingsReads = [];
+    let failReadsAfter = Infinity;
+    transport.load = async (filename) => {
+        if (filename.endsWith('user_settings.json')) {
+            settingsReads.push(filename);
+            if (settingsReads.length > failReadsAfter) throw new Error('storage did not answer');
+        }
+        return await load(filename);
+    };
+
+    // _activate runs the same step again for the unlock paths. On a creation it
+    // must not read a second time: that read happens after the vault and index
+    // are durable, so failing it would refuse a session whose identity exists.
+    manager.setPendingDiscoverable(false);
+    failReadsAfter = 1;
+    const session = await manager.createProfile({ name: 'Once', password: 'once profile password' });
+    assert.equal(settingsReads.length, 1);
+    assert.equal(manager.getProfiles().length, 1);
+    assert.equal(settingsFor(transport, session.profileId).discoverable, false);
+    assert.equal(manager.getPendingDiscoverable(), null);
+});
+
+test('a profile id that reduces to another profile filename is rejected', async () => {
+    const transport = new MemoryTransport();
+    const source = makeManager(transport);
+    await source._loadIndex();
+    await source.createProfile({ name: 'Portable', password: 'portable profile password' });
+    const backup = await source.exportCurrentProfile();
+
+    const destination = makeManager(new MemoryTransport());
+    await destination._loadIndex();
+
+    // Every filename is built from the id with the dashes removed, so these
+    // three all reach the same documents as an id of `aaaaaaaa1`.
+    for (const id of ['--------', 'a-------', '-------a']) {
+        await assert.rejects(
+            destination.importProfile({ ...backup, profile: { ...backup.profile, id } }),
+            /damaged/,
+            `id ${id} should not be accepted`
+        );
+    }
+
+    const first = await destination.importProfile({
+        ...backup,
+        profile: { ...backup.profile, id: 'aaaaaaaa-1' }
+    });
+    assert.equal(destination.getProfiles().length, 1);
+    // A different id, the same filenames, and a different identity: importing
+    // it would overwrite the vault that is already there.
+    const other = await makeManager(new MemoryTransport());
+    await other._loadIndex();
+    await other.createProfile({ name: 'Other', password: 'other profile password' });
+    const otherBackup = await other.exportCurrentProfile();
+    await assert.rejects(
+        destination.importProfile({
+            ...otherBackup,
+            profile: { ...otherBackup.profile, id: 'aaaaaaaa1' }
+        }),
+        /already on this machine/
+    );
+    assert.equal(destination.getProfiles().length, 1);
+    assert.equal(destination.getProfiles()[0].id, first.id);
+});
+
+test('the discoverability parameter is spent once, so an in-session reload cannot re-apply it', async () => {
+    const transport = new MemoryTransport();
+    const replaced = [];
+    const manager = new ProfileManager({
+        transport,
+        storage: new MemoryStorage(),
+        kdf: TEST_KDF,
+        documentRef: null,
+        locationRef: {
+            search: '?serverPort=312&guest=1&discoverable=0',
+            href: 'http://localhost:312/index.html?serverPort=312&guest=1&discoverable=0'
+        },
+        historyRef: { replaceState: (_state, _title, url) => replaced.push(url) }
+    });
+    refuseGate(manager);
+
+    const session = await manager.start();
+    assert.equal(settingsFor(transport, session.profileId).discoverable, false);
+
+    // `guest` stays: it names the profile this window opens, and a reload
+    // should still open it. `discoverable` has been stored on that profile, and
+    // leaving it would overrule a later change from the Network panel.
+    const url = new URL(replaced.at(-1));
+    assert.equal(url.searchParams.get('guest'), '1');
+    assert.equal(url.searchParams.get('serverPort'), '312');
+    assert.equal(url.searchParams.get('discoverable'), null);
+});
