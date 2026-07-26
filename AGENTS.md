@@ -340,10 +340,20 @@ Preserve these CSS3D invariants introduced with the in-space viewer work:
 The Help window is a registry-backed manual. External modules register stable,
 owner-namespaced pages with `core.ui.api.registerHelpPage(page, {
 owner: grid.moduleId })`, pass the disposer to `ctx.use()`, and link between
-pages with `#help/<page-id>`. Page builders receive a narrow navigation/view
-context rather than core.ui's scoped grid and must return fresh DOM. Foreign
-pages survive a core.ui reload, disappear on owner unload, and may remain in a
-Help tab history as an unavailable page until their module returns.
+pages with `#help/<page-id>` — built-in pages and other modules' pages alike.
+Page builders receive a narrow navigation/view context rather than core.ui's
+scoped grid and must return fresh DOM. Foreign pages survive a core.ui reload,
+disappear on owner unload, and may remain in a Help tab history as an
+unavailable page until their module returns. A module with listed pages also
+gets a 📖 button on its Cyberdeck → Modules row.
+
+Help claims every link a page renders (`HelpMenu._helpLinkTarget`): `#help/<id>`
+navigates the manual, a bare `#section` scrolls inside the page being read, and
+http/https/mailto go through the shared outbound policy in
+`ui/OutboundLinks.js` — the same one previewed Markdown uses. Anything else is
+refused. Never let page markup reach the document's own navigation: the Electron
+main window installs no window-open handler, so an unclaimed `target="_blank"`
+spawns an unmanaged BrowserWindow and an unclaimed href replaces Grid itself.
 
 User settings live in the Cyberdeck, not the Escape menu. The deck's Settings
 tab (`ui/SettingsView.js`) holds three sub-tabs — General (the keybind editor
@@ -514,7 +524,7 @@ Choose tests based on the changed surface, and report what was not exercised.
 | Managed window | Desktop drag/resize/scroll/maximize, place in 3D, wheel, resize, retract, persistence reload; a resize must reach a second profile |
 | Browsed web content | `npm run test:browser`; the panel reload matrix below; right-click, full screen, zoom, and Ctrl/Cmd+Shift shortcuts in both a desktop and a placed panel |
 | Managed widget | `npm run test:widgets`; dock/free drag, movement lock, persistence, UI reload |
-| Help/manual page | `npm run test:help`; links/history/search, owner unload, UI reload, placed-window restore |
+| Help/manual page | `npm run test:help`; links/history/search, cross-module and outbound links, owner unload, UI reload, placed-window restore |
 | Files/models/media | Fresh local bytes, persisted blob restore, remote/transfer path, cleanup |
 | Components/Prefabs/VFX | `npm run test:components` and/or `npm run test:prefabs`; edit, persist/reload, duplicate, sync, cleanup |
 | Runtime replication | `npm run test:replication`; two profiles, reconnect/late join, authority transfer, rejection and budget diagnostics |
