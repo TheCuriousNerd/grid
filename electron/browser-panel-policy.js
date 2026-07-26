@@ -167,9 +167,14 @@ export function recordHistory(record, url) {
     return record;
 }
 
+// A surface is one live guest WebContents, and a panel with tabs holds one per
+// tab, so these bound tabs across every panel in a window rather than bounding
+// panels. They are a safety valve against a runaway renderer, not the tab limit
+// the user meets — that is MAX_PANEL_TABS in src/modules/core/browser, which is
+// smaller and reports itself.
 export function createSurfaceRegistry({
-    maxGlobal = 8,
-    maxPerOwner = 4,
+    maxGlobal = 24,
+    maxPerOwner = 16,
     graceMs = 15_000,
     now = () => Date.now(),
     createToken

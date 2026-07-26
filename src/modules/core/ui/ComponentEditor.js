@@ -25,6 +25,7 @@ import {
     normalizeComponentSchema
 } from '../components/ComponentSchema.js';
 import { getEntityDisplayName } from '../console/CommandUtils.js';
+import { captureScrollOffsets, focusWithoutScrolling } from './ScrollPreservation.js';
 
 const ACTION_TYPES = [
     ['wait', 'Wait'],
@@ -773,6 +774,20 @@ export class ComponentEditor {
 
     render() {
         if (!this.root || this._destroyed) return;
+        // Every edit — a removed gradient stop, a picked colour, a removed
+        // component — rebuilds the whole editor. The editor itself does not
+        // scroll; its window body does, so the offset is captured here and put
+        // back once the new cards are in place. Without it a rebuild can drop
+        // the reader at the top of a long component list mid-edit.
+        const restoreScroll = captureScrollOffsets(this.root);
+        try {
+            this._renderContent();
+        } finally {
+            restoreScroll();
+        }
+    }
+
+    _renderContent() {
         const api = this._api();
         if (!api) {
             const unavailable = document.createElement('div');
@@ -1243,10 +1258,11 @@ export class ComponentEditor {
             this.render();
             // render() replaces the card DOM. Restore keyboard focus to the
             // matching disclosure control so expanding a section does not
-            // strand focus on a detached button.
+            // strand focus on a detached button — without scrolling, since the
+            // rebuild already put the panel back where the user left it.
             for (const control of this.root?.querySelectorAll?.('.ce-expand') || []) {
                 if (control.parentNode?.parentNode?.dataset?.componentId !== component.id) continue;
-                control.focus?.();
+                focusWithoutScrolling(control);
                 break;
             }
         };
@@ -4845,8 +4861,9 @@ export class ComponentDraftEditor extends ComponentEditor {
         return true;
     }
 
-    render() {
-        if (!this.root || this._destroyed) return;
+    // The base class owns render(); overriding the content step keeps the
+    // draft editor inside the same scroll-preserving rebuild.
+    _renderContent() {
         const definition = this.definition;
         const component = this.component;
         if (!definition || !component) {

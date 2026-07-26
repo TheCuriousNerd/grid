@@ -1,8 +1,8 @@
 import * as THREE from 'three';
 import {
     countModelVertices,
-    INLINE_MODEL_PREVIEW_MAX_VERTICES,
-    resolveModelPreviewLimit
+    resolveModelPreviewLimit,
+    resolveModelVertexLimit
 } from '../../assets/ModelAssetLoader.js';
 import { getModelOrientationCorrection } from '../../files/FileTypeSupport.js';
 import {
@@ -93,10 +93,12 @@ export class ModelComponentRuntime {
         const model = lease?.model;
         if (!model) throw new Error('The selected asset did not contain a model');
         const vertexCount = countModelVertices(model);
-        if (vertexCount > INLINE_MODEL_PREVIEW_MAX_VERTICES) {
+        const vertexLimit = resolveModelVertexLimit(
+            files?.api?.getPreviewLimits?.()?.modelMaxVertices);
+        if (vertexCount > vertexLimit) {
             throw new Error(
                 `${asset.name || 'This model'} has ${vertexCount.toLocaleString()} vertices; ` +
-                `the in-space limit is ${INLINE_MODEL_PREVIEW_MAX_VERTICES.toLocaleString()}`
+                `the in-space limit is ${vertexLimit.toLocaleString()}`
             );
         }
 

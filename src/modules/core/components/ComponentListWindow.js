@@ -4,6 +4,7 @@ import {
     COMPONENT_TEMPLATE_DRAG_MIME,
     ComponentDraftEditor
 } from '../ui/ComponentEditor.js';
+import { captureScrollOffsets } from '../ui/ScrollPreservation.js';
 
 export const COMPONENT_LIST_WINDOW_KIND = 'component-list';
 const STYLE_ID = 'component-list-window-styles';
@@ -319,6 +320,18 @@ export class ComponentListWindow {
     _render(root) {
         const state = root?._componentListState;
         if (!state) return;
+        // Expanding, resetting, or a definition change rebuilds every card in
+        // the list. Put the window's scroll offset back afterwards so the card
+        // the user is working in stays under the cursor.
+        const restoreScroll = captureScrollOffsets(state.list);
+        try {
+            this._renderList(root, state);
+        } finally {
+            restoreScroll();
+        }
+    }
+
+    _renderList(root, state) {
         this._destroyEditors(root);
         const query = state.search.value.trim().toLocaleLowerCase();
         const allDefinitions = this._definitions();

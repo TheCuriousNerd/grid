@@ -255,6 +255,20 @@ export class StorageManager {
         return headers;
     }
 
+    async _storageFailure(response, fallback) {
+        let payload = null;
+        try {
+            payload = await response.json();
+        } catch {
+            // A proxy or abruptly-closing backend may return a non-JSON body.
+        }
+        return {
+            success: false,
+            error: payload?.error || `${fallback} (${response.status})`,
+            status: response.status
+        };
+    }
+
     async _uploadRaw(url, body, headers, onProgress = null, signal = null) {
         if (typeof onProgress === 'function' && typeof XMLHttpRequest !== 'undefined') {
             return await new Promise((resolve, reject) => {
@@ -723,7 +737,12 @@ export class StorageManager {
                     xhr.onload = () => {
                         const payload = xhr.response || {};
                         if (xhr.status >= 200 && xhr.status < 300) resolve(payload);
-                        else reject(new Error(payload.error || `Chunk upload failed (${xhr.status})`));
+                        else {
+                            const error = new Error(
+                                payload.error || `Chunk upload failed (${xhr.status})`);
+                            error.status = xhr.status;
+                            reject(error);
+                        }
                     };
                     xhr.onerror = () => reject(new Error('Chunk upload failed'));
                     xhr.onabort = () => reject(new Error('Chunk upload aborted'));
@@ -743,11 +762,18 @@ export class StorageManager {
                 body: chunk,
                 signal
             });
-            if (!response.ok) return null;
+            if (!response.ok) {
+                return await this._storageFailure(response, 'Chunk upload failed');
+            }
             return await response.json();
         } catch (e) {
             console.error('Partial chunk save error:', e);
-            return null;
+            return {
+                success: false,
+                error: e?.message || 'Chunk upload failed',
+                ...(Number.isSafeInteger(e?.status) ? { status: e.status } : {}),
+                ...(e?.name === 'AbortError' ? { aborted: true } : {})
+            };
         }
     }
 
@@ -762,11 +788,18 @@ export class StorageManager {
                 body: JSON.stringify(meta),
                 signal
             });
-            if (!response.ok) return null;
+            if (!response.ok) {
+                return await this._storageFailure(response, 'Partial finalize failed');
+            }
             return await response.json();
         } catch (e) {
             console.error('Partial finalize error:', e);
-            return null;
+            return {
+                success: false,
+                error: e?.message || 'Partial finalize failed',
+                ...(Number.isSafeInteger(e?.status) ? { status: e.status } : {}),
+                ...(e?.name === 'AbortError' ? { aborted: true } : {})
+            };
         }
     }
 
@@ -801,6 +834,8 @@ export class StorageManager {
             allowCustomShaders: false,
             inventoryCopyOnDragOut: false,
             spawnImagesAndPdfsFlat: false,
+            confirmSingleObjectDelete: false,
+            confirmGroupObjectDelete: true,
             selectionDragColor: '#44aaff',
             selectionHighlightColor: '#44aaff',
             friends: [],

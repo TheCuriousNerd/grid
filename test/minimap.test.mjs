@@ -7,6 +7,9 @@ import * as THREE from 'three';
 import { MainMenu } from '../src/modules/core/ui/MainMenu.js';
 import {
     collectMinimapEntities,
+    describeMinimapMarker,
+    findMinimapMarkerAt,
+    formatMinimapDistance,
     getMinimapMarkerKind,
     MINIMAP_WIDGET_ID,
     MINIMAP_WIDGET_KIND,
@@ -82,10 +85,19 @@ class FakeElement {
         this.listeners.get(type).push(listener);
     }
 
-    dispatch(type) {
-        for (const listener of this.listeners.get(type) || []) {
-            listener({ type, target: this, currentTarget: this });
-        }
+    dispatch(type, detail = {}) {
+        const event = {
+            type,
+            target: this,
+            currentTarget: this,
+            defaultPrevented: false,
+            propagationStopped: false,
+            preventDefault() { event.defaultPrevented = true; },
+            stopPropagation() { event.propagationStopped = true; },
+            ...detail
+        };
+        for (const listener of this.listeners.get(type) || []) listener(event);
+        return event;
     }
 
     getContext() {
@@ -342,6 +354,145 @@ test('minimap registers one configurable widget and skips canvas work while hidd
     minimap.destroy();
     assert.equal(widgetManager.unregistered, true);
     assert.equal(document.getElementById('grid-minimap-styles'), null);
+});
+
+test('marker hit tests prefer the nearest marker and break ties toward the top one', () => {
+    const markers = [
+        { entityId: 'under', x: 40, y: 40 },
+        { entityId: 'over', x: 40, y: 40 },
+        { entityId: 'far', x: 80, y: 40 },
+        { entityId: 'broken', x: NaN, y: 40 }
+    ];
+    assert.equal(findMinimapMarkerAt(markers, 42, 41)?.entityId, 'over');
+    assert.equal(findMinimapMarkerAt(markers, 74, 40)?.entityId, 'far');
+    assert.equal(findMinimapMarkerAt(markers, 60, 40), null, 'the gap between markers stays empty');
+    assert.equal(findMinimapMarkerAt(markers, NaN, 40), null);
+    assert.equal(findMinimapMarkerAt(null, 40, 40), null);
+
+    assert.equal(formatMinimapDistance(1), '1 unit away');
+    assert.equal(formatMinimapDistance(4.472), '4.5 units away');
+    assert.equal(formatMinimapDistance(21.4), '21 units away');
+    assert.equal(formatMinimapDistance(Number.NaN), '');
+
+    assert.deepEqual(
+        describeMinimapMarker({ type: 'core:avatar', data: { name: 'Ada' } }, 4),
+        { label: 'Ada', meta: 'Person · 4 units away' }
+    );
+    assert.deepEqual(
+        describeMinimapMarker({ type: 'core:cube' }, 4),
+        { label: 'Cube', meta: '4 units away' },
+        'an unnamed object already reads as its type'
+    );
+});
+
+test('minimap markers name themselves on hover and reuse the standard object menu', (t) => {
+    const { document } = installFakeDOM(t);
+    const emitted = [];
+    const modules = new Map();
+    modules.set('core.scene', {
+        camera: {
+            position: new THREE.Vector3(0, 5, 0),
+            getWorldDirection(target) { return target.set(0, 0, -1); }
+        }
+    });
+    modules.set('core.entities', {
+        api: {
+            getAll: () => [
+                {
+                    id: 'crate',
+                    type: 'core:cube',
+                    data: { name: 'Blue Crate' },
+                    position: { x: 4, z: 0 },
+                    mesh: { visible: true }
+                },
+                {
+                    id: 'ada',
+                    type: 'core:avatar',
+                    data: { name: 'Ada' },
+                    position: { x: 0, z: -4 },
+                    mesh: { visible: true }
+                }
+            ]
+        }
+    });
+
+    const grid = {
+        moduleId: 'core.ui',
+        modules: {
+            get(id) { return modules.get(id) || null; },
+            on() {},
+            emit(event, payload) { emitted.push({ event, payload }); }
+        }
+    };
+
+    const widgetManager = {
+        widget: null,
+        registerKind(kind, builder) {
+            this.builder = builder;
+            return () => {
+                this.widget?._definition?.onDestroy?.();
+                this.widget = null;
+            };
+        },
+        create({ id, kind }) {
+            const definition = this.builder({});
+            this.widget = { id, kind, visible: true, collapsed: false, _definition: definition };
+            definition.onCreate?.(this.widget);
+            return this.widget;
+        },
+        get(id) { return this.widget?.id === id ? this.widget : null; }
+    };
+
+    const minimap = new Minimap(grid, widgetManager);
+    minimap.init();
+
+    const crate = minimap._markers.find((marker) => marker.entityId === 'crate');
+    const ada = minimap._markers.find((marker) => marker.entityId === 'ada');
+    assert.equal(crate.label, 'Blue Crate');
+    assert.equal(crate.meta, 'Cube · 4 units away');
+    assert.equal(ada.meta, 'Person · 4 units away');
+
+    minimap.canvas.dispatch('mousemove', { clientX: crate.x, clientY: crate.y });
+    const tooltip = findAllByClass(document.body, 'grid-minimap__tooltip')[0];
+    assert.ok(tooltip, 'hovering a marker should show a tooltip');
+    assert.equal(tooltip.hidden, false);
+    assert.equal(findAllByClass(tooltip, 'grid-minimap__tooltip-name')[0].textContent, 'Blue Crate');
+    assert.equal(findAllByClass(tooltip, 'grid-minimap__tooltip-meta')[0].textContent, 'Cube · 4 units away');
+    assert.equal(tooltip.style.left, `${crate.x + 14}px`);
+    assert.equal(minimap.canvas.style.cursor, 'pointer');
+
+    minimap.canvas.dispatch('mousemove', { clientX: ada.x, clientY: ada.y });
+    assert.equal(findAllByClass(tooltip, 'grid-minimap__tooltip-name')[0].textContent, 'Ada');
+
+    minimap.canvas.dispatch('mousemove', { clientX: 10, clientY: 10 });
+    assert.equal(tooltip.hidden, true, 'empty map space should drop the tooltip');
+    assert.equal(minimap.canvas.style.cursor, '');
+
+    const onMarker = minimap.canvas.dispatch('contextmenu', { clientX: crate.x, clientY: crate.y });
+    assert.equal(onMarker.defaultPrevented, true);
+    assert.equal(onMarker.propagationStopped, true, 'the widget placement menu must not also open');
+    assert.deepEqual(emitted, [{
+        event: 'entity:rightclicked',
+        payload: {
+            entityId: 'crate',
+            screenX: crate.x,
+            screenY: crate.y,
+            source: 'minimap'
+        }
+    }]);
+
+    const offMarker = minimap.canvas.dispatch('contextmenu', { clientX: 10, clientY: 10 });
+    assert.equal(offMarker.defaultPrevented, false, 'empty space keeps the widget placement menu');
+    assert.equal(emitted.length, 1);
+
+    minimap.canvas.dispatch('mousemove', { clientX: crate.x, clientY: crate.y });
+    assert.equal(tooltip.hidden, false);
+    widgetManager.widget.visible = false;
+    minimap.update(1);
+    assert.equal(tooltip.hidden, true, 'hiding the widget mid-hover should drop the tooltip');
+
+    minimap.destroy();
+    assert.equal(findAllByClass(document.body, 'grid-minimap__tooltip').length, 0);
 });
 
 test('Space Map and Settings controls synchronize the same minimap widget id', (t) => {
@@ -946,6 +1097,22 @@ test('Space Map Access tab changes visibility and creates explicit grants', (t) 
     assert.equal(role.value, '1');
 });
 
+test('Space Map Access dropdowns give native option popups a dark palette', (t) => {
+    const { document } = installFakeDOM(t);
+    const spaceMap = new SpaceMap({ modules: { get: () => null } }, { registerKind() {} });
+    spaceMap._injectStyles();
+
+    const styles = document.getElementById('space-map-styles')?.textContent || '';
+    assert.match(
+        styles,
+        /\.sm-access-select,\s*\.sm-access-role\s*\{\s*color-scheme:\s*dark;/
+    );
+    assert.match(
+        styles,
+        /\.sm-access-select option,\s*\.sm-access-role option\s*\{[^}]*background-color:\s*#202230;[^}]*color:\s*#fff;/s
+    );
+});
+
 test('Space Map Access identity listeners detach from a replaced users module', () => {
     const calls = [];
     const makeUsers = (name) => ({
@@ -1008,7 +1175,9 @@ test('Settings persists custom shader consent and flat image/PDF placement', asy
         allowAuthoredCameras: false,
         allowCustomShaders: false,
         inventoryCopyOnDragOut: false,
-        spawnImagesAndPdfsFlat: false
+        spawnImagesAndPdfsFlat: false,
+        confirmSingleObjectDelete: false,
+        confirmGroupObjectDelete: true
     };
     const grid = {
         modules: {
@@ -1035,7 +1204,7 @@ test('Settings persists custom shader consent and flat image/PDF placement', asy
     const toggles = inputs.filter((input) => input.type === 'checkbox');
     const settingText = findAllByTag(menu.contentArea, 'div')
         .map((element) => element.textContent);
-    assert.equal(toggles.length, 6);
+    assert.equal(toggles.length, 8);
     assert.equal(inputs.filter((input) => input.type === 'color').length, 2);
     assert.ok(settingText.includes('Authored cameras'));
     assert.ok(settingText.includes('Custom shaders'));
@@ -1044,6 +1213,10 @@ test('Settings persists custom shader consent and flat image/PDF placement', asy
     assert.equal(toggles[2].checked, false, 'authored cameras require explicit consent');
     assert.equal(toggles[3].checked, false, 'custom shaders require explicit consent');
     assert.equal(toggles[4].checked, false);
+    assert.equal(toggles[6].checked, false, 'single-object delete confirmation defaults off');
+    assert.equal(toggles[7].checked, true, 'group delete confirmation defaults on');
+    assert.ok(settingText.includes('Confirm deleting one object'));
+    assert.ok(settingText.includes('Confirm deleting multiple objects'));
 
     toggles[2].checked = true;
     toggles[2].dispatch('change');

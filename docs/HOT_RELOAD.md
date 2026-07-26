@@ -26,6 +26,7 @@ await modules.loadOrReloadFromCode(code, { id, integrity, externalOnly: true });
 await modules.install(url);            // loadFromURL + persist across boots
 await modules.installFromCode(code, { id, integrity }); // persist exact hash-pinned bytes
 await modules.uninstall(id);           // unload + unpersist
+await modules.clearRelatedData(id);    // explicit per-profile factory reset
 
 modules.getInstalled();                // install records, in boot load order
 modules.setInstalledOrder(ids);        // persist an explicit external load order
@@ -57,7 +58,8 @@ The manager emits on the module event bus: `module:loaded`,
 `module:enabled`, `module:disabled`, `module:error`, `modules:ready`,
 `modules:order-changed` (the persisted external load order changed), and
 `modules:safe-mode` (safe mode ran; carries what was disabled, unloaded,
-and re-enabled). Registry-owning modules use these to purge a dead
+and re-enabled), plus `module:data-cleared` after an explicit related-data
+reset. Registry-owning modules use these to purge a dead
 module's contributions (entity types, console commands).
 
 ### Safety properties
@@ -105,6 +107,11 @@ module's contributions (entity types, console commands).
   prune the id from `disabledModules` on success — an explicit install is
   an explicit enable. A failed `enableInstalled()` restores the flag it
   cleared, so a broken module never silently re-enters the boot retry loop.
+- **Module data is independent of installation**: `grid.storage` is a
+  profile-local namespace keyed by module id. Reload, disable, uninstall, and
+  reinstall preserve it. Only `clearRelatedData(id)` removes it. A manifest
+  with `dataLifecycle: true` must be loaded and implement `onClearData(grid)`;
+  Grid awaits that custom cleanup before removing the local namespace.
 - **URL modules cannot claim core identity**: `install()`/`loadFromURL()`
   reject a `core.*` id or a module-authored `manifest.type` of `'core'`
   before anything runs (matching the existing source-install gate), and
@@ -161,9 +168,9 @@ export default {
 
 The `grid` a module receives is a per-module facade: `grid.modules` routes
 `on`/`off` through the context (everything else delegates to the real
-manager), `grid.hooks` is the hook registry scoped to the module, and
-`grid.moduleId` is the module's own id. `window.grid` remains the raw
-engine.
+manager), `grid.hooks` is the hook registry scoped to the module,
+`grid.storage` is persistent profile-local data owned by the module id, and
+`grid.moduleId` is the module's own id. `window.grid` remains the raw engine.
 
 ### Hot-reload state carry-over
 

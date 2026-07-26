@@ -32,7 +32,9 @@ import {
     renderMarkdown
 } from '../src/modules/core/ui/MarkdownRenderer.js';
 import CoreUI from '../src/modules/core/ui/index.js';
-import { intersectEntityPickupTarget } from '../src/modules/core/scene/index.js';
+import CoreScene, {
+    intersectEntityPickupTarget
+} from '../src/modules/core/scene/index.js';
 import { PresenceManager } from '../src/modules/core/presence/PresenceManager.js';
 import { SpaceManager } from '../src/modules/core/spaces/SpaceManager.js';
 import { FileEntity } from '../src/modules/core/files/entities/FileEntity.js';
@@ -61,12 +63,209 @@ import {
     selectionColorNumber,
     selectionColorRgba
 } from '../src/modules/core/ui/SelectionAppearance.js';
+import {
+    shouldConfirmObjectDelete
+} from '../src/modules/core/ui/DeletionPreferences.js';
 
 test('selection appearance colors normalize for storage, Three, and marquee CSS', () => {
     assert.equal(normalizeSelectionColor('#AbC'), '#aabbcc');
     assert.equal(normalizeSelectionColor('not-a-color', '#123456'), '#123456');
     assert.equal(selectionColorNumber('#12abef'), 0x12abef);
     assert.equal(selectionColorRgba('#12abef', 0.16), 'rgba(18,171,239,0.16)');
+});
+
+test('world left presses prevent native text selection before starting a marquee', (t) => {
+    const previousWindow = globalThis.window;
+    const previousDocument = globalThis.document;
+    globalThis.window = { innerWidth: 100, innerHeight: 100 };
+    t.after(() => {
+        if (previousWindow === undefined) delete globalThis.window;
+        else globalThis.window = previousWindow;
+        if (previousDocument === undefined) delete globalThis.document;
+        else globalThis.document = previousDocument;
+    });
+
+    const canvas = {};
+    const emitted = [];
+    const focusEvents = [];
+    globalThis.document = {
+        activeElement: {
+            blur() {
+                focusEvents.push('blur');
+            }
+        }
+    };
+    const sceneModule = Object.create(CoreScene);
+    sceneModule.renderer = { domElement: canvas };
+    sceneModule.scene = new THREE.Scene();
+    sceneModule.camera = new THREE.PerspectiveCamera(75, 1, 0.1, 1000);
+    sceneModule.navigationCamera = sceneModule.camera;
+    sceneModule.renderCamera = sceneModule.camera;
+    sceneModule.raycaster = new THREE.Raycaster();
+    sceneModule.mouse = new THREE.Vector2();
+    sceneModule.freeLookActive = false;
+    sceneModule.grid = {
+        modules: {
+            emit(type, detail) {
+                emitted.push([type, detail]);
+            }
+        }
+    };
+
+    let prevented = 0;
+    sceneModule.onCanvasMouseDown({
+        target: canvas,
+        button: 0,
+        clientX: 25,
+        clientY: 40,
+        shiftKey: false,
+        preventDefault() {
+            focusEvents.push('preventDefault');
+            prevented += 1;
+        }
+    });
+
+    assert.equal(prevented, 1);
+    assert.deepEqual(focusEvents, ['blur', 'preventDefault'],
+        'focus leaves the active window control before the browser default is canceled');
+    assert.equal(emitted[0]?.[0], 'world:mousedown');
+
+    sceneModule.onCanvasMouseDown({
+        target: {},
+        button: 0,
+        preventDefault() {
+            prevented += 1;
+        }
+    });
+    assert.equal(prevented, 1, 'presses outside the world canvas keep browser defaults');
+    assert.deepEqual(focusEvents, ['blur', 'preventDefault'],
+        'presses outside the world canvas do not blur the active control');
+});
+
+test('object deletion confirmation defaults protect groups but not single objects', () => {
+    assert.equal(shouldConfirmObjectDelete({}, 1), false);
+    assert.equal(shouldConfirmObjectDelete({}, 2), true);
+    assert.equal(shouldConfirmObjectDelete({ confirmSingleObjectDelete: true }, 1), true);
+    assert.equal(shouldConfirmObjectDelete({ confirmGroupObjectDelete: false }, 2), false);
+});
+
+test('Delete action targets the current selection and prevents the browser default', () => {
+    const interactions = Object.create(WorldInteractions.prototype);
+    const first = { id: 'first' };
+    const second = { id: 'second' };
+    interactions.selection = new Map([
+        [first.id, { entity: first }],
+        [second.id, { entity: second }]
+    ]);
+    interactions.moveState = null;
+    interactions.dragState = null;
+    interactions.rotateState = null;
+    interactions.boxState = null;
+    let requested = null;
+    interactions._confirmAndDeleteEntities = (targets) => {
+        requested = targets;
+        return Promise.resolve(true);
+    };
+    let prevented = false;
+
+    interactions._onDeleteSelection({
+        preventDefault() { prevented = true; }
+    });
+
+    assert.equal(prevented, true);
+    assert.deepEqual(requested, [first, second]);
+});
+
+test('object delete warnings cancel or allow deletion according to single and group settings', async (t) => {
+    const previousConfirm = globalThis.confirm;
+    t.after(() => {
+        if (previousConfirm === undefined) delete globalThis.confirm;
+        else globalThis.confirm = previousConfirm;
+    });
+
+    const settings = {};
+    const interactions = Object.create(WorldInteractions.prototype);
+    interactions._deleteConfirmationPending = false;
+    interactions.grid = {
+        modules: {
+            get(id) {
+                if (id === 'core.storage') return {
+                    api: { getUserSettings: async () => ({ ...settings }) }
+                };
+                return null;
+            }
+        }
+    };
+    interactions._canLocally = () => true;
+    const deleted = [];
+    interactions._deleteEntities = (targets) => {
+        deleted.push(targets.map(({ id }) => id));
+        return true;
+    };
+    const first = { id: 'first', data: {} };
+    const second = { id: 'second', data: {} };
+    const prompts = [];
+    globalThis.confirm = (message) => {
+        prompts.push(message);
+        return false;
+    };
+
+    assert.equal(await interactions._confirmAndDeleteEntities([first]), true);
+    assert.deepEqual(deleted, [['first']]);
+    assert.deepEqual(prompts, []);
+
+    assert.equal(await interactions._confirmAndDeleteEntities([first, second]), false);
+    assert.deepEqual(deleted, [['first']]);
+    assert.match(prompts.at(-1), /delete these 2 objects/i);
+
+    settings.confirmGroupObjectDelete = false;
+    assert.equal(await interactions._confirmAndDeleteEntities([first, second]), true);
+    assert.deepEqual(deleted.at(-1), ['first', 'second']);
+
+    settings.confirmSingleObjectDelete = true;
+    globalThis.confirm = (message) => {
+        prompts.push(message);
+        return true;
+    };
+    assert.equal(await interactions._confirmAndDeleteEntities([second]), true);
+    assert.match(prompts.at(-1), /delete this object/i);
+});
+
+test('pending object deletion is cancelled after UI teardown', async (t) => {
+    const previousConfirm = globalThis.confirm;
+    t.after(() => {
+        if (previousConfirm === undefined) delete globalThis.confirm;
+        else globalThis.confirm = previousConfirm;
+    });
+
+    const harness = createHarness(t);
+    let resolveSettings;
+    harness.modulesById.get('core.storage').api.getUserSettings = () =>
+        new Promise((resolve) => { resolveSettings = resolve; });
+
+    const interactions = new WorldInteractions(harness.grid);
+    interactions._canLocally = () => true;
+    let prompts = 0;
+    let deletions = 0;
+    globalThis.confirm = () => {
+        prompts++;
+        return true;
+    };
+    interactions._deleteEntities = () => {
+        deletions++;
+        return true;
+    };
+
+    const deletion = interactions._confirmAndDeleteEntities([
+        { id: 'first', data: {} }
+    ]);
+    interactions.destroy();
+    resolveSettings({ confirmSingleObjectDelete: true });
+
+    assert.equal(await deletion, false);
+    assert.equal(prompts, 0);
+    assert.equal(deletions, 0);
+    assert.equal(interactions._deleteConfirmationPending, false);
 });
 
 test('selection appearance ignores a settings load that finishes after UI teardown', async (t) => {
@@ -283,6 +482,19 @@ class FakeElement {
         this.title = '';
         this.tabIndex = -1;
         this._innerHTML = '';
+        // Scroll model: emptying a node drops the offset of every scroll
+        // container it sits in (the browser clamps against content it can
+        // measure), and focus() drags the offset to the focused element unless
+        // the caller opts out. Both are what make a rebuilt list jump.
+        this.scrollTop = 0;
+        this.scrollLeft = 0;
+    }
+
+    _dropAncestorScroll() {
+        for (let node = this; node; node = node.parentNode) {
+            node.scrollTop = 0;
+            node.scrollLeft = 0;
+        }
     }
 
     append(...nodes) {
@@ -306,6 +518,7 @@ class FakeElement {
     replaceChildren(...nodes) {
         for (const child of this.children) child.parentNode = null;
         this.children = [];
+        this._dropAncestorScroll();
         this.append(...nodes);
     }
 
@@ -414,8 +627,9 @@ class FakeElement {
         return { left: 10, top: 20, right: 210, bottom: 52, width: 200, height: 32 };
     }
 
-    focus() {
+    focus(options = null) {
         this.ownerDocument.activeElement = this;
+        if (options?.preventScroll !== true) this._dropAncestorScroll();
     }
 }
 
@@ -2915,9 +3129,14 @@ test('object rows synchronize click, modifier, shift-range, marquee, and drag se
     });
     harness.modulesById.set('core.scene', { scene: new THREE.Scene() });
     const selection = new Map();
+    const deleteRequests = [];
     const interactions = {
         selection,
         _canLocally: () => true,
+        _onDeleteSelection(event) {
+            deleteRequests.push([...selection.keys()]);
+            event.preventDefault?.();
+        },
         _deselect(id) {
             const entry = selection.get(id);
             entry?.helper?.removeFromParent?.();
@@ -2974,6 +3193,14 @@ test('object rows synchronize click, modifier, shift-range, marquee, and drag se
     assert.equal(root._objectsMenuState.selectionAnchorId, 'a');
     assert.match(root.querySelector('.objects-menu-summary-count').textContent,
         /3 selected$/);
+
+    root.dispatch('keydown', {
+        key: 'Delete', code: 'Delete', target: rows[0], preventDefault() { prevented++; }
+    });
+    assert.deepEqual(deleteRequests, [['a', 'b', 'c']],
+        'the Objects window routes Delete before stopping world shortcuts');
+    assert.equal(prevented, 3,
+        'the list and the shared delete handler both consume the destructive key');
 
     root.dispatch('keydown', { key: 'a', ctrlKey: true, shiftKey: true, target: list });
     assert.deepEqual([...selection.keys()], []);
@@ -3916,7 +4143,7 @@ test('Objects menu XYZ readouts update in place every frame', (t) => {
     assert.equal(position.title, 'Position: -4.3, 8.8, 0.0');
 });
 
-test('object and player hierarchy menus expose Go To', () => {
+test('object hierarchy and player context menus expose Go To', () => {
     const entity = {
         id: 'cube-1',
         type: 'core:cube',
@@ -3958,14 +4185,49 @@ test('object and player hierarchy menus expose Go To', () => {
     presence._showAvatarContextMenu(10, 20, {
         publicKey: 'alex-key',
         presence: { name: 'Alex' },
-        entity: { id: 'avatar-alex' },
-        source: 'objects-menu'
+        entity: { id: 'avatar-alex' }
     });
     const playerGoTo = shown.at(-1).find((item) => item.label === 'Go To');
     assert.ok(playerGoTo);
     playerGoTo.action();
 
     assert.deepEqual(navigated, ['cube-1', 'avatar-alex']);
+});
+
+test('a minimap marker menu targets that marker, not the hidden multi-selection', () => {
+    const entity = {
+        id: 'cube-1',
+        type: 'core:cube',
+        data: {},
+        position: new THREE.Vector3(4, 1, -2)
+    };
+    const other = { id: 'cube-2', type: 'core:cube', data: {}, position: new THREE.Vector3(0, 1, 0) };
+
+    const shown = [];
+    const modules = new Map([
+        ['core.entities', { api: { get: (id) => [entity, other].find((e) => e.id === id) || null } }],
+        ['core.ui', { api: { showContextMenu: (x, y, items) => shown.push(items) } }]
+    ]);
+    const interactions = new WorldInteractions({
+        modules: { get: (id) => modules.get(id) || null, getState: () => null }
+    });
+    interactions.selection.set(entity.id, { entity, helper: null });
+    interactions.selection.set(other.id, { entity: other, helper: null });
+
+    interactions._onEntityRightClick({
+        entityId: entity.id, screenX: 10, screenY: 20, source: 'minimap'
+    });
+    // The minimap shows no selection state, so bulk actions would be a surprise.
+    assert.equal(shown.at(-1)[0].header, 'Cube');
+    assert.ok(shown.at(-1).some((item) => item.label === 'Go To'));
+    assert.ok(shown.at(-1).some((item) => item.label === 'Properties'));
+    assert.ok(!shown.at(-1).some((item) => String(item.label).startsWith('Delete 2')));
+
+    interactions._onEntityRightClick({
+        entityId: entity.id, screenX: 10, screenY: 20, source: 'objects-menu'
+    });
+    assert.equal(shown.at(-1)[0].header, '2 objects selected',
+        'surfaces that show the selection keep targeting all of it');
 });
 
 test('Go To frames the entity from the current side and looks at its center', () => {
@@ -4068,6 +4330,59 @@ test('shift box selection toggles selected objects while adding unselected objec
 
     interactions._clearSelection();
     for (const entity of [left, middle, locked, right]) entity.mesh.geometry.dispose();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+});
+
+test('world box selection follows the rendered object pose without using component bounds', async (t) => {
+    const harness = createHarness(t);
+    globalThis.window.innerWidth = 100;
+    globalThis.window.innerHeight = 100;
+    const camera = new THREE.PerspectiveCamera(75, 1, 0.1, 1000);
+    camera.position.set(0, 0, 10);
+    camera.lookAt(0, 0, 0);
+    camera.updateMatrixWorld(true);
+    camera.updateProjectionMatrix();
+
+    const scene = new THREE.Scene();
+    const renderedOutside = {
+        id: 'rendered-outside',
+        type: 'core:cube',
+        data: {},
+        position: new THREE.Vector3(0, 0, 0),
+        mesh: new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1))
+    };
+    renderedOutside.mesh.position.set(5, 0, 0);
+    const componentVisualInsideMarquee = new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1));
+    componentVisualInsideMarquee.position.set(-5, 0, 0);
+    renderedOutside.mesh.add(componentVisualInsideMarquee);
+    scene.add(renderedOutside.mesh);
+
+    const renderedInside = {
+        id: 'rendered-inside',
+        type: 'core:cube',
+        data: {},
+        position: new THREE.Vector3(5, 0, 0),
+        mesh: new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1))
+    };
+    const distantComponentVisual = new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1));
+    distantComponentVisual.position.set(-8, 0, 0);
+    renderedInside.mesh.add(distantComponentVisual);
+    scene.add(renderedInside.mesh);
+
+    harness.state.entities.push(renderedOutside, renderedInside);
+    harness.modulesById.set('core.scene', { camera, scene });
+    const interactions = new WorldInteractions(harness.grid);
+
+    interactions._selectInRect(45, 45, 55, 55);
+
+    assert.deepEqual([...interactions.selection.keys()], ['rendered-inside'],
+        'the live visual root decides selection, not a stale authored position or child effect bounds');
+
+    interactions._clearSelection();
+    renderedOutside.mesh.geometry.dispose();
+    componentVisualInsideMarquee.geometry.dispose();
+    renderedInside.mesh.geometry.dispose();
+    distantComponentVisual.geometry.dispose();
     await new Promise((resolve) => setTimeout(resolve, 0));
 });
 
@@ -5495,6 +5810,54 @@ test('live refresh preserves row-action and context-menu return focus', async (t
     assert.equal(newAction.isConnected, true);
 });
 
+test('a live refresh leaves the objects list where the user scrolled it', async (t) => {
+    const entities = Array.from({ length: 12 }, (_, index) =>
+        makeEntity(`cube-${index}`, 'core:cube', { name: `Cube ${index}` }));
+    const harness = createHarness(t, {
+        entities,
+        activeIds: entities.map((entity) => entity.id)
+    });
+    const root = harness.menu._buildOptions().content;
+    harness.document.body.appendChild(root);
+    const list = root.querySelector('.objects-menu-list');
+
+    // The user right-clicked the first row, then scrolled away from it.
+    root.querySelector('.objects-menu-row-action').focus();
+    list.scrollTop = 240;
+
+    entities[0].data.name = 'Renamed Cube';
+    harness.grid.modules.emit('entity:changed', { id: entities[0].id, entity: entities[0] });
+    await new Promise((resolve) => setTimeout(resolve, 5));
+
+    assert.equal(list.scrollTop, 240,
+        'rebuilding the rows must not scroll the list back to the focused row');
+    assert.equal(harness.document.activeElement?.getAttribute('aria-label'),
+        'Actions for Renamed Cube',
+        'focus still moves to the rebuilt control');
+});
+
+test('dismissing a context menu returns focus without scrolling the list back', (t) => {
+    const harness = createHarness(t);
+    const list = harness.document.createElement('div');
+    const trigger = harness.document.createElement('button');
+    list.appendChild(trigger);
+    harness.document.body.appendChild(list);
+    trigger.focus();
+
+    const contextMenu = new ContextMenu(harness.grid);
+    contextMenu.init();
+    contextMenu.show(20, 30, [{ label: 'Rename', action() {} }]);
+    // Opening the menu does not stop the user scrolling the list behind it.
+    list.scrollTop = 180;
+
+    contextMenu.hide();
+
+    assert.equal(harness.document.activeElement, trigger);
+    assert.equal(list.scrollTop, 180,
+        'returning focus must not pull the list back to the row the menu came from');
+    contextMenu.destroy();
+});
+
 test('active entity ids are returned as a defensive snapshot', () => {
     const manager = new SpaceManager({});
     manager.activeLayer = 2;
@@ -5587,6 +5950,203 @@ test('default hierarchy view preserves the prior objects-and-extensions listing'
         sortBy: 'name',
         sortDirection: 'asc'
     });
+});
+
+function makePropertyEditObject(id, data = {}) {
+    return {
+        id,
+        type: 'core:cube',
+        data: { name: id, owner: 'local-user', color: 0x00ff00, ...data },
+        position: new THREE.Vector3(),
+        rotation: new THREE.Euler(),
+        scale: new THREE.Vector3(1, 1, 1),
+        mesh: new THREE.Mesh(
+            new THREE.BoxGeometry(1, 1, 1),
+            new THREE.MeshBasicMaterial({ color: 0x00ff00 })
+        )
+    };
+}
+
+function propertyRow(pane, label) {
+    return pane.children.find((row) => row.children[0]?.textContent === label);
+}
+
+test('transform fields preview while they are edited and commit once', (t) => {
+    const object = makePropertyEditObject('preview-cube');
+    const harness = createHarness(t, { entities: [object], activeIds: [object.id] });
+    harness.modulesById.get('core.entities').api.get = (id) =>
+        id === object.id ? object : null;
+    const commits = [];
+    harness.modulesById.get('core.spaces').api.commitEntityTransform = (id) => {
+        commits.push(id);
+        return true;
+    };
+
+    const interactions = new WorldInteractions(harness.grid, harness.windowManager);
+    const pane = interactions._buildPropertiesPane(object);
+    const posX = propertyRow(pane, 'Position').children[1];
+
+    // Stepping the value moves the object straight away rather than waiting
+    // for the field to lose focus.
+    for (const value of ['2', '3', '4']) {
+        posX.value = value;
+        posX.dispatch('input');
+    }
+    assert.equal(object.position.x, 4,
+        'each keystroke previews instead of requiring a commit first');
+    assert.equal(commits.length, 0, 'previewing does not persist');
+    assert.equal(interactions.history.undoStack.length, 0);
+
+    posX.dispatch('change');
+    assert.equal(object.position.x, 4);
+    assert.equal(commits.length, 1, 'the whole edit commits once');
+    assert.equal(interactions.history.undoStack.length, 1,
+        'a run of previews collapses into a single undo entry');
+});
+
+// A child whose parent actually resolves, so editing it really does suspend
+// the attachment — a broken parent is deliberately left directly editable.
+function makeAttachedPair(t, childId) {
+    const parent = makePropertyEditObject(`${childId}-parent`);
+    const child = makePropertyEditObject(childId, {
+        components: [{
+            id: `attachment-${childId}`,
+            type: 'parent-attachment',
+            enabled: true,
+            properties: { parentObjectId: `${childId}-parent`, localX: 1 }
+        }]
+    });
+    const harness = createHarness(t, {
+        entities: [parent, child],
+        activeIds: [parent.id, child.id]
+    });
+    const byId = new Map([[parent.id, parent], [child.id, child]]);
+    harness.modulesById.get('core.entities').api.get = (id) => byId.get(id) || null;
+    harness.modulesById.get('core.spaces').api.getActiveEntityIds = () => new Set(byId.keys());
+    return { parent, child, harness };
+}
+
+test('a transform field that loses focus without changing releases its edit', (t) => {
+    const { child, harness } = makeAttachedPair(t, 'reverted-cube');
+
+    const interactions = new WorldInteractions(harness.grid, harness.windowManager);
+    const pane = interactions._buildPropertiesPane(child);
+    const posX = propertyRow(pane, 'Position').children[1];
+
+    posX.value = '5';
+    posX.dispatch('input');
+    assert.equal(child._suspendParentAttachment, true,
+        'previewing a parented object suspends its attachment');
+    posX.value = String(child.position.x);
+    posX.dispatch('input');
+    // No change event: the value ended where it started.
+    posX.dispatch('blur');
+    assert.equal(child._suspendParentAttachment, undefined,
+        'blur releases the attachment suspend the first preview opened');
+    assert.equal(child._parentAttachmentTransformEdit, undefined);
+});
+
+test('disposing the pane settles a preview the removed field never blurred', (t) => {
+    // Removing a focused input emits no blur or change, so a Properties
+    // refresh, tab switch, window close or core.ui reload has to settle the
+    // edit itself — otherwise the attachment suspend it holds is stranded.
+    const { child, harness } = makeAttachedPair(t, 'disposed-edit-cube');
+    const commits = [];
+    harness.modulesById.get('core.spaces').api.commitEntityTransform = (id) => {
+        commits.push(id);
+        return true;
+    };
+
+    const interactions = new WorldInteractions(harness.grid, harness.windowManager);
+    const options = interactions._buildPropertiesOptions(
+        child.id,
+        'Properties',
+        { entityId: child.id, tab: 'Properties' }
+    );
+    const pane = options.content.querySelector('.entity-properties-display-label').parentNode.parentNode;
+    const posX = propertyRow(pane, 'Position').children[1];
+
+    posX.value = '6';
+    posX.dispatch('input');
+    assert.equal(child.position.x, 6, 'the edit is previewed and still open');
+    assert.equal(child._suspendParentAttachment, true);
+    assert.equal(commits.length, 0);
+
+    // The window closes with the field still focused and never blurred.
+    options.onDispose();
+    assert.equal(child._suspendParentAttachment, undefined,
+        'disposal releases the attachment suspend the preview opened');
+    assert.equal(child._parentAttachmentTransformEdit, undefined);
+    // Settling a parented object folds the edited world pose back into the
+    // attachment's local transform and restores its authored position.
+    assert.equal(
+        child.data.components[0].properties.localX, 6,
+        'the previewed value is kept, not reverted'
+    );
+    assert.ok(commits.length >= 1, 'the stranded edit is persisted');
+    assert.equal(interactions.history.undoStack.length, 1,
+        'and is undoable rather than being lost from history');
+    const committedCount = commits.length;
+
+    // A second disposal must not re-settle an already-settled edit.
+    options.onDispose();
+    assert.equal(commits.length, committedCount);
+    assert.equal(interactions.history.undoStack.length, 1);
+});
+
+test('the colour swatch previews a native pick that fires no input event', (t) => {
+    const object = makePropertyEditObject('colour-cube');
+    const harness = createHarness(t, { entities: [object], activeIds: [object.id] });
+    harness.modulesById.get('core.entities').api.get = (id) =>
+        id === object.id ? object : null;
+
+    // The colour poll runs on animation frames; drive them by hand.
+    const frames = new Map();
+    let nextFrame = 1;
+    const previousRaf = globalThis.requestAnimationFrame;
+    const previousCancel = globalThis.cancelAnimationFrame;
+    globalThis.requestAnimationFrame = (fn) => {
+        const id = nextFrame++;
+        frames.set(id, fn);
+        return id;
+    };
+    globalThis.cancelAnimationFrame = (id) => frames.delete(id);
+    const runFrame = () => {
+        const pending = [...frames.entries()];
+        frames.clear();
+        for (const [, fn] of pending) fn();
+    };
+    t.after(() => {
+        globalThis.requestAnimationFrame = previousRaf;
+        globalThis.cancelAnimationFrame = previousCancel;
+    });
+
+    const interactions = new WorldInteractions(harness.grid, harness.windowManager);
+    const pane = interactions._buildPropertiesPane(object);
+    harness.document.body.appendChild(pane);
+    const swatch = propertyRow(pane, 'Color').children[1];
+    const materialHex = () => object.mesh.material.color.getHexString();
+    assert.equal(materialHex(), '00ff00');
+
+    swatch.dispatch('focus');
+    // The OS colour panel writes the value without dispatching `input`.
+    swatch.value = '#ff0000';
+    runFrame();
+    assert.equal(materialHex(), 'ff0000',
+        'the pick previews while the picker is still open');
+    assert.equal(object.data.color, 0xff0000);
+
+    swatch.dispatch('blur');
+    swatch.value = '#0000ff';
+    runFrame();
+    assert.equal(materialHex(), 'ff0000',
+        'the poll stops once the swatch is no longer active');
+
+    // A detached pane must not keep an animation-frame loop alive.
+    swatch.dispatch('focus');
+    pane.remove();
+    runFrame();
+    assert.equal(frames.size, 0, 'the poll self-terminates when the pane goes away');
 });
 
 test('object Properties edits, clears, and undoes custom display labels', async (t) => {

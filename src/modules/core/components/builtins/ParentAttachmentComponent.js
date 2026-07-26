@@ -1,11 +1,15 @@
 import * as THREE from 'three';
 import {
+    claimParentAttachmentPose,
     getEntityPersistenceTransform,
-    getEntityPresentationSpin
+    getEntityPresentationBob,
+    getEntityPresentationSpin,
+    releaseParentAttachmentPose
 } from '../../entities/Entity.js';
 
 const MAX_OFFSET = 1000000;
 const MAX_SCALE = 10000;
+const runtimeFrameStates = new WeakMap();
 
 function finiteNumber(value, fallback, min = -Infinity, max = Infinity) {
     const numeric = Number(value);
@@ -21,7 +25,7 @@ export function getParentAttachmentComponent(object) {
     ) || null;
 }
 
-function objectBaseMatrix(object, { spin = false } = {}) {
+function objectBaseMatrix(object, { presentation = false } = {}) {
     const position = new THREE.Vector3(
         finiteNumber(object?.position?.x, 0),
         finiteNumber(object?.position?.y, 0),
@@ -42,11 +46,19 @@ function objectBaseMatrix(object, { spin = false } = {}) {
     // Match Entity.onUpdate, which post-multiplies the ambient spin so the
     // object turns around its own axes. Descendants must see the same pose their
     // ancestor is actually rendering with.
-    const ambientSpin = spin ? getEntityPresentationSpin(object) : null;
+    const ambientSpin = presentation ? getEntityPresentationSpin(object) : null;
     if (ambientSpin) {
         quaternion.multiply(new THREE.Quaternion().setFromEuler(ambientSpin));
     }
-    return new THREE.Matrix4().compose(position, quaternion, scale);
+    const matrix = new THREE.Matrix4().compose(position, quaternion, scale);
+    // Entity.onUpdate adds the bob to the already-composed world position, so
+    // the chain adds it the same way. Without it a bobbing parent would hover
+    // away from the children still pinned to its authored position.
+    const ambientBob = presentation ? getEntityPresentationBob(object) : 0;
+    if (ambientBob) {
+        matrix.premultiply(new THREE.Matrix4().makeTranslation(0, ambientBob, 0));
+    }
+    return matrix;
 }
 
 /**
@@ -142,6 +154,11 @@ function attachmentLocalMatrix(properties = {}, presentationObject = null) {
     if (delta) local.multiply(delta);
     const spin = presentationSpinMatrix(presentationObject, properties);
     if (spin) local.multiply(spin);
+    // Bobbing is a hover along the parent's up axis, so it sits outside the
+    // attachment's own rotation and scale — the same place Entity.onUpdate adds
+    // it to an unparented object's world position.
+    const bob = getEntityPresentationBob(presentationObject);
+    if (bob) local.premultiply(new THREE.Matrix4().makeTranslation(0, bob, 0));
     return local;
 }
 
@@ -205,12 +222,15 @@ export function attachmentPropertiesForLocalMatrix(
  * pose so a transient frame can never be baked into a saved local transform.
  */
 export function resolveAttachmentWorldMatrix(object, entitiesApi, options = {}, visited = new Set()) {
-    const baseOptions = { spin: options.presentation === true };
+    const baseOptions = { presentation: options.presentation === true };
     if (!object?.id) {
         return { matrix: objectBaseMatrix(object, baseOptions), error: 'Attachment host is missing' };
     }
     const fallback = objectBaseMatrix(object, baseOptions);
     const seen = new Set([...visited].map(String));
+    const worldMatrixCache = options.worldMatrixCache instanceof Map
+        ? options.worldMatrixCache
+        : null;
     const localMatrices = [];
     let cursor = object;
     let worldMatrix = null;
@@ -231,16 +251,24 @@ export function resolveAttachmentWorldMatrix(object, entitiesApi, options = {}, 
             : null;
         if (override?.isMatrix4) {
             worldMatrix = override.clone();
+            worldMatrixCache?.set(cursorId, worldMatrix.clone());
+            break;
+        }
+        const cached = worldMatrixCache?.get(cursorId);
+        if (cached?.isMatrix4) {
+            worldMatrix = cached.clone();
             break;
         }
         if (cursor._suspendParentAttachment === true) {
             worldMatrix = objectBaseMatrix(cursor, baseOptions);
+            worldMatrixCache?.set(cursorId, worldMatrix.clone());
             break;
         }
 
         const component = getParentAttachmentComponent(cursor);
         if (!component) {
             worldMatrix = objectBaseMatrix(cursor, baseOptions);
+            worldMatrixCache?.set(cursorId, worldMatrix.clone());
             break;
         }
         const parentId = String(component.properties?.parentObjectId || '').trim();
@@ -250,15 +278,20 @@ export function resolveAttachmentWorldMatrix(object, entitiesApi, options = {}, 
         }
         const parent = entitiesApi?.get?.(parentId);
         if (!parent) return { matrix: fallback, error: `Parent '${parentId}' is unavailable` };
-        localMatrices.push(attachmentLocalMatrix(
-            component.properties,
-            options.presentation === true ? cursor : null
-        ));
+        localMatrices.push({
+            id: cursorId,
+            matrix: attachmentLocalMatrix(
+                component.properties,
+                options.presentation === true ? cursor : null
+            )
+        });
         cursor = parent;
     }
 
     for (let index = localMatrices.length - 1; index >= 0; index--) {
-        worldMatrix.multiply(localMatrices[index]);
+        const local = localMatrices[index];
+        worldMatrix.multiply(local.matrix);
+        worldMatrixCache?.set(local.id, worldMatrix.clone());
     }
     return { matrix: worldMatrix, error: null };
 }
@@ -322,18 +355,47 @@ function restoreObjectMeshTransform(object) {
     object.mesh.position?.copy?.(object.position);
     if (object.mesh.rotation?.copy && object.rotation) object.mesh.rotation.copy(object.rotation);
     object.mesh.scale?.copy?.(object.scale);
-    // The authored fallback is still a rendered pose, so ambient spin belongs on
-    // it too — the base entity update leaves the mesh alone while an attachment
-    // component is enabled, error or not.
+    // The authored fallback is still a rendered pose, so ambient motion belongs
+    // on it too — the base entity update leaves the mesh alone while an
+    // attachment component is enabled, error or not.
     const spin = getEntityPresentationSpin(object);
     if (spin && object.mesh.quaternion?.multiply) {
         object.mesh.quaternion.multiply(new THREE.Quaternion().setFromEuler(spin));
     }
+    const bob = getEntityPresentationBob(object);
+    if (bob && Number.isFinite(object.mesh.position?.y)) object.mesh.position.y += bob;
     object.mesh.updateMatrix?.();
     object.mesh.updateMatrixWorld?.(true);
 }
 
-function getRuntimeLayerEntityIds(context) {
+function getRuntimeFrameState(frame) {
+    const frameToken = frame?.frameToken;
+    if (!frameToken || typeof frameToken !== 'object') {
+        return {
+            activeIdsByLayer: new Map(),
+            worldMatricesByLayer: new Map()
+        };
+    }
+    const existing = runtimeFrameStates.get(frameToken);
+    if (existing) return existing;
+    const state = {
+        activeIdsByLayer: new Map(),
+        worldMatricesByLayer: new Map()
+    };
+    runtimeFrameStates.set(frameToken, state);
+    return state;
+}
+
+function runtimeLayerKey(context) {
+    const layerId = Number(context?.host?.layerId);
+    return Number.isSafeInteger(layerId) ? `layer:${layerId}` : 'active';
+}
+
+function getRuntimeLayerEntityIds(context, frameState) {
+    const layerKey = runtimeLayerKey(context);
+    if (frameState.activeIdsByLayer.has(layerKey)) {
+        return frameState.activeIdsByLayer.get(layerKey);
+    }
     const spaces = context.grid.modules.get('core.spaces')?.api;
     const visibleIds = spaces?.getVisibleEntityIds?.()
         || spaces?.getLoadedEntityIds?.()
@@ -342,10 +404,21 @@ function getRuntimeLayerEntityIds(context) {
     if (!(visibleIds instanceof Set)
         || !Number.isSafeInteger(layerId)
         || typeof spaces?.getEntityLayerId !== 'function') {
+        frameState.activeIdsByLayer.set(layerKey, visibleIds);
         return visibleIds;
     }
-    return new Set([...visibleIds].filter((entityId) =>
+    const layerIds = new Set([...visibleIds].filter((entityId) =>
         Number(spaces.getEntityLayerId(entityId)) === layerId));
+    frameState.activeIdsByLayer.set(layerKey, layerIds);
+    return layerIds;
+}
+
+function getRuntimeWorldMatrixCache(context, frameState) {
+    const layerKey = runtimeLayerKey(context);
+    if (!frameState.worldMatricesByLayer.has(layerKey)) {
+        frameState.worldMatricesByLayer.set(layerKey, new Map());
+    }
+    return frameState.worldMatricesByLayer.get(layerKey);
 }
 
 export class ParentAttachmentComponentRuntime {
@@ -366,19 +439,24 @@ export class ParentAttachmentComponentRuntime {
         this.updateFrame();
     }
 
-    updateFrame() {
+    updateFrame(_deltaTime, frame = null) {
         if (this.destroyed || !this.object?.mesh) return;
         // WorldInteractions materializes an attached object's visible world
         // pose into its entity transform while a user gesture is active. The
         // normal Entity update then provides the preview; do not overwrite it
         // with the last committed local transform before the gesture ends.
         if (this.object._suspendParentAttachment === true) return;
+        // Both branches below write the mesh, so from here this frame's pose
+        // is ours and the base entity update must not also write it.
+        claimParentAttachmentPose(this.object);
         const entitiesApi = this.context.grid.modules.get('core.entities')?.api;
-        const activeIds = getRuntimeLayerEntityIds(this.context);
+        const frameState = getRuntimeFrameState(frame);
+        const activeIds = getRuntimeLayerEntityIds(this.context, frameState);
+        const worldMatrixCache = getRuntimeWorldMatrixCache(this.context, frameState);
         const result = resolveAttachmentWorldMatrix(
             this.object,
             entitiesApi,
-            { activeIds, presentation: true }
+            { activeIds, presentation: true, worldMatrixCache }
         );
         if (result.error) {
             restoreObjectMeshTransform(this.object);
@@ -393,6 +471,9 @@ export class ParentAttachmentComponentRuntime {
     destroy() {
         if (this.destroyed) return;
         this.destroyed = true;
+        // Hand the pose back immediately rather than making the entity wait
+        // out the claim window.
+        releaseParentAttachmentPose(this.object);
         restoreObjectMeshTransform(this.object);
     }
 }
