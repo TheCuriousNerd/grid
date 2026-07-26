@@ -171,7 +171,8 @@ const BUILT_IN_HELP_PAGES = [
         icon: '🕹️',
         title: 'Movement & Camera',
         blurb: 'Walking, jumping, flying, and controlling your view.',
-        keywords: ['move', 'walk', 'jump', 'gravity', 'fly', 'camera', 'look', 'sprint', 'rotate', 'pointer lock', 'navigation'],
+        keywords: ['move', 'walk', 'jump', 'gravity', 'fly', 'camera', 'look', 'sprint', 'rotate',
+            'pointer lock', 'navigation', 'touch', 'joystick', 'phone', 'tablet'],
         html: `
             <h3>Moving</h3>
             <p><strong>Fly Mode</strong> lets you move freely in every direction. Double-tap your
@@ -195,6 +196,21 @@ const BUILT_IN_HELP_PAGES = [
                 <li>Looking up or down stops just short of straight vertical in both first and third
                     person, so the view never rolls over and reverses your mouse.</li>
             </ul>
+            <h3>Touch controls</h3>
+            <p>On a coarse-pointer phone or tablet, touch controls turn on automatically. Change
+                <strong>Cyberdeck → Settings → General → Controls → Touch controls</strong> to
+                On or Off when you want to override detection.</p>
+            <ul>
+                <li><strong>Tap the world</strong> — select an object.</li>
+                <li><strong>Double-tap</strong> — open or activate the object when it has a
+                    double-click action.</li>
+                <li><strong>Left half</strong> — drag a joystick from where your thumb lands; push it
+                    near full deflection to sprint.</li>
+                <li><strong>Right half</strong> — drag to look around.</li>
+                <li><strong>Either screen edge</strong> — slide up or down for altitude in Fly Mode.</li>
+            </ul>
+            <p>Only touches that begin on the 3D world are claimed, so windows keep their normal
+                controls and scrolling. A paired keyboard can be used at the same time as the joystick.</p>
             <h3>Camera view</h3>
             <p>Press <kbd>C</kbd> and open <strong>Avatar</strong> to switch between first- and third-person
             view, edit the third-person camera's XYZ position and rotation offsets, adjust the camera's
@@ -316,7 +332,7 @@ const BUILT_IN_HELP_PAGES = [
                     part of your public presence, so other people in the space
                     see the same design.</li>
                 <li><strong>Settings</strong> — everything the <kbd>ESC</kbd> menu used to hold, in five
-                    sub-tabs. <strong>General</strong> covers controls, visual effects, selection colors,
+                    sub-tabs. <strong>General</strong> covers mouse and touch controls, visual effects, selection colors,
                     placement, inventory, object deletion, and which space Grid starts in.
                     <strong>Keybinds</strong> is the key layout. <strong>Sound</strong> holds output
                     levels, your microphone and speakers, and whether you talk on voice activation or

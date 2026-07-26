@@ -86,6 +86,7 @@ npm install             # Install dependencies
 npm run dev             # Vite renderer only, http://localhost:5173
 npm run server          # Express/WebSocket/P2P server, starts at port 312
 npm run dev:full        # Server + Vite; normal browser development mode
+npm run serve:remote    # Build + serve renderer/API/WS on one proxy-ready origin
 npm run electron        # Vite + Electron + embedded server; renderer HMR enabled
 npm run mvp             # Electron with DEV_LOCAL_DATA=true (repo-local grid_data)
 
@@ -146,6 +147,7 @@ HTTP path, so keep `dist/` current with `npm run build` when testing that mode.
 - The launch profile picker reads public descriptors and password-encrypted identity vaults from the backend data directory. Profile-scoped browser preferences use namespaced localStorage; spaces, settings, signed message history, machine identity, and content-addressed blobs live under the backend data directory. See `docs/PROFILES.md`.
 - `DEV_LOCAL_DATA=true` places Electron data in this repository's `grid_data/`; production Electron uses its application data directory.
 - `GRID_DISABLE_P2P=true` disables the server mesh. `GRID_P2P_NO_UDP=true` keeps a mesh test from using LAN discovery.
+- `GRID_TRUSTED_ORIGINS` is a comma-separated allowlist of extra browser origins that may act as a renderer, empty by default. See "Remote access" below before adding one.
 
 ## Repository Map
 
@@ -493,6 +495,73 @@ WebSocket clients identify before joining the roster. Broadcasts skip unidentifi
 getP2P, createFileReferenceToken }`; tests should close upgraded WebSocket/P2P
 resources as well as the HTTP server when they create them.
 
+### Remote access
+
+`server.listen(port)` binds every interface, so the port is open on the LAN. Four
+guards keep Grid loopback-only anyway, and they split into two kinds:
+
+- **Address** — `isLoopbackAddress` gates the storage API and the renderer
+  WebSocket upgrade. A LAN or public client fails here and cannot forge its way
+  past it.
+- **Name** — `isTrustedBrowserOrigin` (CORS and the WebSocket `Origin`) and
+  `isLoopbackHostHeader` (the bundle, and DNS-rebinding defense) check what the
+  request calls this machine.
+
+`GRID_TRUSTED_ORIGINS` relaxes the **name** guards only. That is what makes it
+safe: a reverse proxy such as `tailscale serve` terminates remotely and dials
+this server over loopback, so it passes the address guards on its own merit and
+needs only its name trusted. A direct LAN client still fails, including one that
+forges the allowlisted `Host`. Never relax the address guards to reach a client.
+No-Origin renderer WebSockets are reserved for direct loopback tools; proxy
+requests need the allowlisted browser `Origin`, even if a proxy rewrites `Host`.
+
+`npm run server` is backend-only and does not serve the renderer. Use the
+dedicated built/static path behind the proxy:
+
+```bash
+# The URL must be the exact private HTTPS origin the phone will open.
+GRID_TRUSTED_ORIGINS="https://my-mac.tailnet.ts.net" \
+GRID_PORT=312 \
+npm run serve:remote
+
+# In another terminal, keep the private proxy in the foreground.
+tailscale serve 312
+```
+
+`serve:remote` builds `dist/`, then serves the renderer, storage API, and
+renderer WebSocket from the same Grid process. It fails rather than incrementing
+to another port when `GRID_PORT` is occupied, because a proxy left on the old
+port could otherwise reach the wrong process. By default it uses this checkout's
+`grid_data/`; set `GRID_DATA_DIR` to an explicit directory when that is not the
+intended data set. The data-directory lock prevents sharing one directory with
+another running Grid server or Electron instance.
+
+Stop the foreground Serve command with Ctrl+C when Grid stops. Do not casually
+add `--bg`: that configuration persists across reboot and Tailscale restarts
+until it is explicitly disabled, and could later expose an unrelated process
+that reuses the backend port.
+
+The reverse proxy must preserve `Host`, support WebSocket upgrades, connect to
+Grid over loopback, and publish a private HTTPS origin. Extra trusted origins
+must be `https://`; plaintext entries are ignored.
+
+The proxy's access policy is the remote authorization boundary.
+`GRID_TRUSTED_ORIGINS` is an origin allowlist, not a user login or secret, and a
+Grid profile password encrypts only that profile's local identity vault—not
+worlds, messages, preferences, cached metadata, or file bytes. Restrict the
+proxy to the intended tailnet users with ACLs. Do not use Tailscale Funnel, a
+public ingress, or another generally reachable proxy until Grid has a separate
+application-level remote authentication layer.
+
+Two client-side requirements come with it, both already handled:
+
+- `crypto.subtle` is used on the boot path (profile vaults), so a remote origin
+  must be a secure context. Plain `http://<lan-ip>` can never work; HTTPS or a
+  loopback origin can.
+- `src/core/serverEndpoint.js` resolves the API base. A proxied origin fronts
+  both the bundle and `/api`, so it uses same-origin URLs; loopback names the
+  server port because Vite dev serves the page from a different one.
+
 ## Default Controls
 
 Bindings are user-rebindable; register actions through `core.input` rather than raw keydown handlers.
@@ -517,6 +586,32 @@ Bindings are user-rebindable; register actions through `core.input` rather than 
 
 Input ignores shortcuts while typing in form controls. Keep new actions compatible with saved custom key layouts and surface key conflicts instead of silently overwriting them.
 
+### Touch
+
+Enabled automatically on a coarse pointer, and forced either way through
+`core.input`'s `setTouchControls('auto' | 'on' | 'off')`. Gestures are classified
+once at touchstart from where the finger landed and keep that role until it
+lifts; only touches whose target is the world renderer canvas are claimed, so
+windows and menus keep their own pointer handling.
+
+- Tap the world: select through the existing scene click path. Moving more
+  than the tap slop, holding too long, adding a second finger, or cancellation
+  suppresses the click.
+- Double-tap nearby: dispatch the established scene `dblclick` path after the
+  second click, so files, folders, and authored interactions retain their
+  existing open/activate policy.
+- Left half: virtual joystick, placed where the thumb lands and following it
+  past full deflection. Push past 85% to sprint.
+- Right half: drag to look.
+- Either screen edge: slide up or down for altitude (fly mode; `up`/`down` are
+  already no-ops in walk mode).
+
+The joystick reports a 360° vector through `getMoveAxis()`, whose length is a
+throttle, and mirrors onto the four movement booleans so `getKeys()` consumers
+still see motion. `core.scene` reads movement from the module object, not from
+`module.api` — a reader added only to `api` reads as undefined there and
+silently disables analog input without any other symptom.
+
 ## Verification Matrix
 
 Choose tests based on the changed surface, and report what was not exercised.
@@ -525,6 +620,8 @@ Choose tests based on the changed surface, and report what was not exercised.
 |---|---|
 | Any renderer/module code | `npm run build`; reload the changed module twice |
 | Server/network/storage | `npm run smoke:test`; targeted WebSocket/API behavior |
+| Remote access/origin guards | `npm run test:remote`; confirm a LAN client is still refused the bundle, the storage API, and the WebSocket upgrade — including one forging an allowlisted `Host` |
+| Touch/input | `npm run test:input`; on a coarse-pointer viewport drive joystick, look, and edge altitude, and confirm release clears every held action |
 | Module lifecycle/registry | Reload self plus `core.network`, `core.ui`, `core.scene`, `core.entities`; unload and disable/enable |
 | Entity/world interaction | Spawn, persist/reload, select/raycast, transform, undo/redo, delete/restore |
 | Managed window | Desktop drag/resize/scroll/maximize, place in 3D, wheel, resize, retract, persistence reload; a resize must reach a second profile |

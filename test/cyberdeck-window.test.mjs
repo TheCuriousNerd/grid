@@ -2690,7 +2690,8 @@ function settingsHarness(t, {
     canSelectOutputDevice = true,
     microphoneEnabled = false,
     microphoneError = null,
-    voiceLoaded = true
+    voiceLoaded = true,
+    touchControlsMode = 'auto'
 } = {}) {
     const previousDocument = globalThis.document;
     const document = new FakeDocument();
@@ -2727,6 +2728,7 @@ function settingsHarness(t, {
     let startup = startupPreference;
     let micOn = microphoneEnabled;
     let voiceUp = voiceLoaded;
+    let currentTouchMode = touchControlsMode;
     const emitVoice = (event) => {
         for (const cb of [...(voiceListeners.get(event) || [])]) cb({});
     };
@@ -2738,6 +2740,12 @@ function settingsHarness(t, {
         return {
             getBindings: () => bindings.map((binding) => ({ ...binding })),
             getActions: () => actions ?? [...new Set(bindings.map(({ action }) => action))],
+            getTouchControls: () => ({ mode: currentTouchMode, active: currentTouchMode === 'on' }),
+            setTouchControls(mode) {
+                currentTouchMode = ['auto', 'on', 'off'].includes(mode) ? mode : 'auto';
+                record({ op: 'touch', mode: currentTouchMode });
+                return { mode: currentTouchMode, active: currentTouchMode === 'on' };
+            },
             removeBinding(key) { record({ op: 'remove', key }); },
             addBinding(key, action) { record({ op: 'add', key, action }); return null; },
             rebindKey(from, to) { record({ op: 'rebind', from, to }); return null; },
@@ -2891,6 +2899,25 @@ test('Cyberdeck Settings persists custom shader consent and flat image/PDF place
             payload: { key: 'spawnImagesAndPdfsFlat', value: true }
         }
     ]);
+});
+
+test('Cyberdeck General exposes the persisted touch-control mode', async (t) => {
+    const harness = settingsHarness(t, { touchControlsMode: 'off' });
+    const pane = createGeneralPane(harness.grid, {
+        notify: (message) => harness.notifications.push(message)
+    });
+    await pane._ready;
+
+    const select = pane.querySelector('.cyb-touch-controls-select');
+    assert.ok(select);
+    assert.equal(select.value, 'off');
+    assert.deepEqual(select.querySelectorAll('option').map((option) => option.textContent),
+        ['Auto', 'On', 'Off']);
+
+    select.value = 'on';
+    select.dispatch('change');
+    assert.deepEqual(harness.bindingCalls, [{ op: 'touch', mode: 'on' }]);
+    assert.equal(harness.notifications.at(-1), 'Touch controls: on');
 });
 
 test('Cyberdeck Settings owns the startup space that used to live in Spaces & Layers', async (t) => {

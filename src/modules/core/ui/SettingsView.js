@@ -230,6 +230,41 @@ async function fillGeneralPane(grid, pane, { notify }) {
         'Double-click mouse look',
         'Double-click empty space to lock the mouse and steer the camera; Esc or double-click again to release.'
     );
+    const touchRow = settingRow(
+        'Touch controls',
+        'Auto enables the world joystick on coarse-pointer touch devices. Force it on for testing or paired-input setups, or off to leave every touch to the page.'
+    );
+    const touchSelect = document.createElement('select');
+    touchSelect.className = 'cyb-settings-select cyb-touch-controls-select';
+    touchSelect.title = 'Touch controls';
+    touchSelect.setAttribute('aria-label', 'Touch controls');
+    const touchState = grid.modules.get('core.input')?.api?.getTouchControls?.();
+    const touchMode = ['auto', 'on', 'off'].includes(touchState?.mode)
+        ? touchState.mode
+        : 'auto';
+    for (const [value, label] of [
+        ['auto', 'Auto'],
+        ['on', 'On'],
+        ['off', 'Off']
+    ]) {
+        const option = document.createElement('option');
+        option.value = value;
+        option.textContent = label;
+        option.selected = value === touchMode;
+        touchSelect.appendChild(option);
+    }
+    touchSelect.value = touchMode;
+    touchSelect.disabled = !grid.modules.get('core.input')?.api?.setTouchControls;
+    touchSelect.addEventListener('change', () => {
+        // Resolve live: a Settings window can outlive core.input during reload.
+        const result = grid.modules.get('core.input')?.api?.setTouchControls?.(
+            touchSelect.value
+        );
+        if (result?.mode) touchSelect.value = result.mode;
+        notify?.(`Touch controls: ${touchSelect.value}`);
+    });
+    touchRow.append(touchSelect);
+    controls.appendChild(touchRow);
 
     const visualEffects = makeSection('Visual Effects');
     toggleRow(

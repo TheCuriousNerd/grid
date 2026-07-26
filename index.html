@@ -2,10 +2,21 @@
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <!-- viewport-fit=cover puts the canvas under the notch and home indicator
+         rather than letterboxing the world. The world canvas owns its touch
+         gestures, while page zoom remains available for readable UI. -->
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1.0, viewport-fit=cover"
+    />
     <title>Grid</title>
     <style>
       body { margin: 0; overflow: hidden; background: #000; }
+      /* Pull-to-refresh reloads the world mid-gesture when a joystick push
+         starts near the top of the screen. Text selection stays available:
+         windows, chat, and the console all rely on it. */
+      html, body { overscroll-behavior: none; }
+      body { -webkit-tap-highlight-color: transparent; }
     </style>
   </head>
   <body>
