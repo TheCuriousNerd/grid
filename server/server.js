@@ -561,6 +561,9 @@ async function startServerLocked(preferredPort, DATA_DIR, staticDir, releaseData
     const partialLocks = new Map();
     const activePartialSessions = new Map();
     const partialSyncStates = new Map();
+    // One warning per process when the filesystem will not flush on demand,
+    // instead of one per chunk of every transfer.
+    let partialSyncWarned = false;
     const cancelledPartialSessions = new Map();
     const blobMetadataFlushTimes = new Map();
     const referenceMetadataFlushTimes = new Map();
@@ -1139,8 +1142,25 @@ async function startServerLocked(preferredPort, DATA_DIR, staticDir, releaseData
             partialSyncStates.set(hash, state);
             return;
         }
-        const descriptor = fs.openSync(partialPath(hash), 'r');
-        try { fs.fdatasyncSync(descriptor); } finally { fs.closeSync(descriptor); }
+        // 'r+' rather than 'r': Windows refuses to flush a handle that was not
+        // opened for writing (FlushFileBuffers wants write access) and fails the
+        // whole download with EPERM, while POSIX allows it — so this only ever
+        // broke on Windows.
+        try {
+            const descriptor = fs.openSync(partialPath(hash), 'r+');
+            try { fs.fdatasyncSync(descriptor); } finally { fs.closeSync(descriptor); }
+        } catch (error) {
+            // This checkpoint buys resumability if the machine dies mid-transfer.
+            // It is not what makes the bytes correct, so a filesystem that will
+            // not flush on demand must not cost the user their download.
+            if (!partialSyncWarned) {
+                partialSyncWarned = true;
+                console.warn(
+                    `[Storage] Partial-download checkpoints are unavailable on this filesystem (${error.code || error.message}); `
+                    + 'transfers continue but will restart rather than resume after a crash.'
+                );
+            }
+        }
         partialSyncStates.set(hash, { bytes: 0, at: now });
     };
 
