@@ -81,6 +81,41 @@ test('movement defaults reserve Control for shortcuts while saved custom down bi
     controller.dispose();
 });
 
+test('polled movement actions do not warn about missing listeners', (t) => {
+    const previousWindow = globalThis.window;
+    const previousDocument = globalThis.document;
+    const previousWarn = console.warn;
+    const fakeWindow = new FakeWindow();
+    const body = target('BODY');
+    const warnings = [];
+    let controller = null;
+    globalThis.window = fakeWindow;
+    globalThis.document = { activeElement: body };
+    console.warn = (...args) => warnings.push(args);
+    t.after(() => {
+        controller?.dispose();
+        console.warn = previousWarn;
+        if (previousWindow === undefined) delete globalThis.window;
+        else globalThis.window = previousWindow;
+        if (previousDocument === undefined) delete globalThis.document;
+        else globalThis.document = previousDocument;
+    });
+
+    controller = new InputController();
+    fakeWindow.dispatch('keydown', { code: 'KeyW', target: body, repeat: false });
+    fakeWindow.dispatch('keydown', { code: 'KeyW', target: body, repeat: true });
+    assert.equal(controller.keys.forward, true);
+    assert.deepEqual(warnings, [],
+        'movement is consumed by getKeys() polling rather than action listeners');
+
+    fakeWindow.dispatch('keyup', { code: 'KeyW', target: body });
+    controller.bind('KeyX', 'unhandledAction');
+    fakeWindow.dispatch('keydown', { code: 'KeyX', target: body, repeat: false });
+    assert.deepEqual(warnings, [[
+        "InputController: No listeners for action 'unhandledAction'"
+    ]], 'listener-driven actions still expose missing consumers');
+});
+
 test('a cleared action stays cleared instead of reverting to its default key', (t) => {
     const previousWindow = globalThis.window;
     const previousDocument = globalThis.document;
