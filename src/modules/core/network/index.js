@@ -134,9 +134,39 @@ export function registerNetworkConsoleCommands(module, ctx = null) {
                     }
                     break;
                 }
+                case 'traffic': {
+                    const traffic = api.getTrafficStats?.() || {};
+                    const sent = traffic.sent || {};
+                    const received = traffic.received || {};
+                    log(`Traffic since ${new Date(traffic.since || Date.now()).toLocaleTimeString()}:`);
+                    log(`  sent ${sent.messages || 0} frames · ${sent.bytes || 0} bytes`, 'muted');
+                    log(`  received ${received.messages || 0} frames · ${received.bytes || 0} bytes`, 'muted');
+                    for (const entry of (sent.types || []).slice(0, 8)) {
+                        log(`  ↑ ${entry.type}: ${entry.messages} · ${entry.bytes} bytes`, 'muted');
+                    }
+                    for (const entry of (received.types || []).slice(0, 8)) {
+                        log(`  ↓ ${entry.type}: ${entry.messages} · ${entry.bytes} bytes`, 'muted');
+                    }
+                    break;
+                }
+                case 'clock': {
+                    const clock = api.getClockDiagnostics?.() || {};
+                    log(`Server clock: ${clock.synchronized ? 'synchronized' : 'not synchronized'}`);
+                    log(`  offset ${Math.round(clock.offsetMs || 0)} ms · rtt ${clock.rttMs == null ? '--' : `${Math.round(clock.rttMs)} ms`}`
+                        + ` · ${clock.sampleCount || 0} sample(s)`, 'muted');
+                    if (clock.clockId) log(`  domain ${clock.clockId}`, 'muted');
+                    break;
+                }
                 case 'diagnostics': {
                     const diagnostics = api.getDiagnostics?.() || {};
                     log(`Diagnostics: ${formatMetrics(diagnostics.metrics || {})}`);
+                    const connection = diagnostics.connection || {};
+                    log(`  ${connection.url || 'no endpoint'} · socket ${connection.readyStateLabel || 'unknown'}`
+                        + ` · ${connection.peerCount || 0} peer(s) · ${connection.reconnectAttempts || 0} reconnect(s)`, 'muted');
+                    const latency = diagnostics.latency || {};
+                    log(`  latency median ${latency.median == null ? '--' : `${latency.median} ms`}`
+                        + ` · p95 ${latency.p95 == null ? '--' : `${latency.p95} ms`}`
+                        + ` · ${latency.probesLost || 0}/${latency.probesSent || 0} probes lost`, 'muted');
                     const entries = Array.isArray(diagnostics.log) ? diagnostics.log.slice(0, 10) : [];
                     log(`Recent network events (${entries.length} shown):`, 'muted');
                     if (!entries.length) log('  none', 'muted');
@@ -182,14 +212,14 @@ export function registerNetworkConsoleCommands(module, ctx = null) {
                     break;
                 }
                 default:
-                    throw new Error('Usage: net status | peers | recent | ping <target> | quality [target] | diagnostics | retry | discoverable on|off | disconnect <target> --yes');
+                    throw new Error('Usage: net status | peers | recent | ping <target> | quality [target] | diagnostics | traffic | clock | retry | discoverable on|off | disconnect <target> --yes');
             }
         } catch (error) {
             log(`net: ${error.message}`, 'error');
         }
     }, 'Inspect and control Grid network connections.', {
         owner,
-        usage: 'net status | peers | recent | ping <target> | quality [target] | diagnostics | retry | discoverable on|off | disconnect <target> --yes',
+        usage: 'net status | peers | recent | ping <target> | quality [target] | diagnostics | traffic | clock | retry | discoverable on|off | disconnect <target> --yes',
         examples: ['net status', 'net peers', 'net ping "Alex"', 'net discoverable off'],
         category: 'Network',
         aliases: ['network']
@@ -232,6 +262,7 @@ export default {
         this.api.off = this.api.off.bind(this);
         this.api.sendMessage = this.api.sendMessage.bind(this);
         this.api.sendSignedToPeer = this.api.sendSignedToPeer.bind(this);
+        this.api.sendSignedToPublicKey = this.api.sendSignedToPublicKey.bind(this);
         this.api.broadcast = this.api.broadcast.bind(this);
         this.api.sendSigned = this.api.sendSigned.bind(this);
         this.api.broadcastSigned = this.api.broadcastSigned.bind(this);
@@ -248,6 +279,12 @@ export default {
         this.api.sendToPublicKey = this.api.sendToPublicKey.bind(this);
         this.api.getMetrics = this.api.getMetrics.bind(this);
         this.api.getDiagnostics = this.api.getDiagnostics.bind(this);
+        this.api.getConnectionInfo = this.api.getConnectionInfo.bind(this);
+        this.api.getLatencyStats = this.api.getLatencyStats.bind(this);
+        this.api.getTrafficStats = this.api.getTrafficStats.bind(this);
+        this.api.resetTraffic = this.api.resetTraffic.bind(this);
+        this.api.probeNow = this.api.probeNow.bind(this);
+        this.api.clearDiagnosticsLog = this.api.clearDiagnosticsLog.bind(this);
         this.api.getNetworkTime = this.api.getNetworkTime.bind(this);
         this.api.getNetworkClockId = this.api.getNetworkClockId.bind(this);
         this.api.getClockDiagnostics = this.api.getClockDiagnostics.bind(this);
@@ -359,6 +396,10 @@ export default {
             return await this.manager.sendSignedToPeer(peerId, type, payload);
         },
 
+        async sendSignedToPublicKey(publicKey, type, payload) {
+            return await this.manager.sendSignedToPublicKey(publicKey, type, payload);
+        },
+
         broadcast(data) {
             this.manager.broadcast(data);
         },
@@ -440,12 +481,43 @@ export default {
             };
         },
 
+        // Optional calls: a manager from a previous module version (mid hot
+        // reload) may predate any of these collectors.
         getDiagnostics() {
             return {
                 metrics: { ...this.manager.metrics, health: this.manager.connectionHealth },
+                connection: this.manager.getConnectionInfo?.() || null,
+                latency: this.manager.getLatencyStats?.() || null,
+                traffic: this.manager.getTrafficStats?.() || null,
                 clock: this.manager.getClockDiagnostics(),
                 log: [...this.manager.diagnosticsLog]
             };
+        },
+
+        getConnectionInfo() {
+            return this.manager.getConnectionInfo?.() || null;
+        },
+
+        getLatencyStats() {
+            return this.manager.getLatencyStats?.() || null;
+        },
+
+        getTrafficStats() {
+            return this.manager.getTrafficStats?.() || null;
+        },
+
+        resetTraffic() {
+            this.manager.resetTraffic();
+            return true;
+        },
+
+        probeNow() {
+            return this.manager.probeNow();
+        },
+
+        clearDiagnosticsLog() {
+            this.manager.clearDiagnosticsLog();
+            return true;
         },
 
         retryConnection() {
@@ -460,8 +532,8 @@ export default {
             return this.manager.getPeerQuality(peerId);
         },
 
-        openDiagnostics() {
-            this.manager.openDiagnostics();
+        openDiagnostics(tab = null) {
+            this.manager.openDiagnostics(tab);
         }
     }
 };

@@ -1,5 +1,15 @@
-import { DEFAULT_SERVER_PORT, isProxiedOrigin } from '../../../core/serverEndpoint.js';
+import { resolveServerEndpoint } from '../../../core/serverEndpoint.js';
 import { NetworkPanel } from '../ui/NetworkPanel.js';
+
+const IDENTIFY_FALLBACK_MS = 750;
+// Servers relay this connection's identity proof to the rest of the mesh, and
+// a relayed proof expires. Re-sign well inside that window so a long-lived
+// session is never announced to a newly joined server with a proof it rejects.
+const IDENTIFY_REFRESH_MS = 2 * 60_000;
+// Frames other modules hand us before identify completes are held, not sent.
+// The window is one challenge round-trip over loopback, so this only has to
+// absorb a burst — past it, dropping beats growing without bound.
+const PENDING_SEND_CAP = 256;
 
 export const NETWORK_CLOCK_LIMITS = Object.freeze({
     maxSamples: 20,
@@ -7,6 +17,21 @@ export const NETWORK_CLOCK_LIMITS = Object.freeze({
     maxAbsOffsetMs: 5 * 60_000,
     maxClockIdLength: 128,
     maxSampleAgeMs: 20_000
+});
+
+// Diagnostics retention. The latency history feeds the diagnostics sparkline
+// (one point per probe, so ~15 minutes at the 5s probe cadence), and the
+// traffic table is capped so a peer cannot grow it with invented message
+// types — everything past the cap folds into a single 'other' row.
+export const DIAGNOSTICS_LIMITS = Object.freeze({
+    latencyHistory: 180,
+    log: 200,
+    trafficTypes: 48,
+    trafficTypeLength: 48,
+    // Above this many code units a payload is assumed ASCII (world snapshots
+    // and base64 blobs are), so its length is the byte count. Scanning
+    // multi-megabyte strings per message just to count bytes is not worth it.
+    exactSizeScan: 65_536
 });
 
 function monotonicNow() {
@@ -20,6 +45,14 @@ function normalizeClockId(value) {
     return id && id.length <= NETWORK_CLOCK_LIMITS.maxClockIdLength
         && /^[A-Za-z0-9._:-]+$/.test(id)
         ? id
+        : null;
+}
+
+function normalizeIdentifyChallenge(value) {
+    return typeof value === 'string'
+        && value.length === 64
+        && /^[0-9a-f]+$/i.test(value)
+        ? value
         : null;
 }
 
@@ -59,6 +92,77 @@ export function computeNetworkClockSample({
     return { offsetMs, rttMs, roundTripMs, serverProcessingMs };
 }
 
+/**
+ * UTF-8 size of an outgoing/incoming frame, used only for the traffic
+ * counters. Long payloads short-circuit to their code-unit length (see
+ * DIAGNOSTICS_LIMITS.exactSizeScan).
+ */
+export function measurePayloadBytes(text) {
+    if (typeof text !== 'string') {
+        return Number.isFinite(text?.byteLength) ? text.byteLength : 0;
+    }
+    if (text.length > DIAGNOSTICS_LIMITS.exactSizeScan) return text.length;
+
+    let bytes = 0;
+    for (let i = 0; i < text.length; i++) {
+        const code = text.charCodeAt(i);
+        if (code < 0x80) bytes += 1;
+        else if (code < 0x800) bytes += 2;
+        else if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length) {
+            // Surrogate pair: one 4-byte code point, two code units.
+            bytes += 4;
+            i += 1;
+        } else bytes += 3;
+    }
+    return bytes;
+}
+
+/** Order-independent summary of a latency sample set (milliseconds). */
+export function summarizeLatencySamples(samples = []) {
+    const values = [];
+    for (const sample of samples) {
+        const value = Number.isFinite(sample) ? sample : sample?.ms;
+        if (Number.isFinite(value)) values.push(value);
+    }
+    if (!values.length) {
+        return { count: 0, min: null, max: null, avg: null, median: null, p95: null };
+    }
+
+    values.sort((a, b) => a - b);
+    const quantile = (q) => values[
+        Math.min(values.length - 1, Math.max(0, Math.ceil(q * values.length) - 1))
+    ];
+    const total = values.reduce((sum, value) => sum + value, 0);
+
+    return {
+        count: values.length,
+        min: values[0],
+        max: values[values.length - 1],
+        avg: Math.round(total / values.length),
+        median: quantile(0.5),
+        p95: quantile(0.95)
+    };
+}
+
+/** Human label for a WebSocket readyState (null when there is no socket). */
+export function describeReadyState(state) {
+    switch (state) {
+        case 0: return 'Connecting';
+        case 1: return 'Open';
+        case 2: return 'Closing';
+        case 3: return 'Closed';
+        default: return 'No socket';
+    }
+}
+
+function createTrafficCounters(now = Date.now()) {
+    return {
+        since: now,
+        sent: { messages: 0, bytes: 0, types: new Map() },
+        received: { messages: 0, bytes: 0, types: new Map() }
+    };
+}
+
 export class NetworkManager {
     // Live module lookups (never cached): hot-swapped modules are always current.
     get ui() { return this.grid.modules.get('core.ui'); }
@@ -75,6 +179,9 @@ export class NetworkManager {
         this.recentConnections = []; // Array of past peers { name, publicKey, lastSeen, ... }
         this.blockedPeers = new Set(); // Set of peer IDs we've disconnected from
         this.discoverable = true; // Whether this client is discoverable by others
+        // Set when the stored preference could not be read, so this session is
+        // hidden because Grid does not know rather than because it was asked.
+        this.discoverabilityUnavailable = false;
         this.verifiedPeers = new Map(); // peerId -> publicKey (cached verified keys)
         this.rateLimits = new Map(); // key -> timestamps[]
         this.notificationCooldowns = new Map(); // key -> timestamp
@@ -117,11 +224,22 @@ export class NetworkManager {
         this.reconnectDelay = 2000;
         this.maxReconnectDelay = 30000;
         this.nextReconnectAt = null;
+        this._identifyFallbackTimer = null;
+        this._identifyRefreshTimer = null;
+        // The server drops any socket that speaks before it identifies, and
+        // identify now waits for the server's challenge. Frames other modules
+        // hand us in that window wait here instead of killing the connection.
+        this._identifySent = false;
+        this._pendingSends = [];
 
         // Diagnostics
         this.diagnosticsLog = [];
         this.peerQuality = new Map(); // peerId -> { quality, metrics }
         this.connectionEndpoint = null;
+        this.connectedAt = null; // Start of the CURRENT socket session, if open
+        this.sessionCount = 0; // Sockets opened since this manager was created
+        this.latencyHistory = []; // { at, ms } — ms is null for a lost probe
+        this.traffic = createTrafficCounters();
 
     }
 
@@ -143,6 +261,12 @@ export class NetworkManager {
         this.panelUI = new NetworkPanel(this);
         this.panelUI.init();
         this._wireVoiceQuality();
+        if (this.discoverabilityUnavailable) {
+            this.ui?.api?.showNotification?.(
+                'Saved settings did not load, so this session is hidden. Turn Discoverable back on in the Network panel (N).',
+                6000
+            );
+        }
 
         // Expose helper for other modules
         this.sendToPublicKey = this.sendToPublicKey.bind(this);
@@ -158,23 +282,46 @@ export class NetworkManager {
 
         this.ws.onopen = () => {
             console.log('Connected to Grid Network');
-            this._identify();
+            this.connectedAt = Date.now();
+            this.sessionCount += 1;
+            this._identifySent = false;
+            this._pendingSends = [];
+            clearTimeout(this._identifyFallbackTimer);
+            // Current servers immediately issue a nonce so this connection can
+            // prove possession of its profile key. Keep a short unsigned
+            // fallback for compatibility with older Grid servers — and for a
+            // signer that never settles, which would otherwise leave this
+            // socket silent until the server's liveness sweep killed it.
+            this._identifyFallbackTimer = setTimeout(() => {
+                this._identifyFallbackTimer = null;
+                this._identify().catch((error) => {
+                    console.warn('[Network] Could not identify with server:', error);
+                });
+            }, IDENTIFY_FALLBACK_MS);
             this._setStatus('connected');
             this._resetReconnectState();
-            this._startLatencySampling();
-            this._logDiagnostic('connected', { message: 'Connection established' });
+            // Latency probes are ordinary frames, so they cannot precede
+            // identify. Sampling starts from _identify once it is on the wire;
+            // starting it here sent the server a pre-identify frame and got
+            // every renderer socket closed with 1008 on open.
+            this._logDiagnostic('connected', {
+                message: `Connection established to ${this.connectionEndpoint?.url || 'server'}`
+            });
         };
 
         this.ws.onmessage = (event) => {
             if (!this._acceptingMessages) return;
             const receivedAt = Date.now();
+            const size = measurePayloadBytes(event.data);
             let msg;
             try {
                 msg = JSON.parse(event.data);
             } catch (err) {
+                this._recordTraffic('received', 'unparsed', size);
                 console.error('Network error:', err);
                 return;
             }
+            this._recordTraffic('received', msg?.type, size);
 
             this._messageQueue = this._messageQueue
                 .then(() => this._handleMessage(msg, receivedAt))
@@ -183,6 +330,13 @@ export class NetworkManager {
 
         this.ws.onclose = (event) => {
             console.log('Disconnected from Grid Network');
+            clearTimeout(this._identifyFallbackTimer);
+            this._identifyFallbackTimer = null;
+            clearTimeout(this._identifyRefreshTimer);
+            this._identifyRefreshTimer = null;
+            this._identifySent = false;
+            this._pendingSends = [];
+            this.connectedAt = null;
             this.peers = [];
             this._updateRemoteUsers();
             this._renderPeerList();
@@ -221,6 +375,14 @@ export class NetworkManager {
             clearTimeout(this.reconnectTimer);
             this.reconnectTimer = null;
         }
+        if (this._identifyFallbackTimer) {
+            clearTimeout(this._identifyFallbackTimer);
+            this._identifyFallbackTimer = null;
+        }
+        if (this._identifyRefreshTimer) {
+            clearTimeout(this._identifyRefreshTimer);
+            this._identifyRefreshTimer = null;
+        }
         if (this.pingInterval) {
             clearInterval(this.pingInterval);
             this.pingInterval = null;
@@ -241,65 +403,123 @@ export class NetworkManager {
     }
 
     _resolveServerEndpoint() {
-        const params = new URLSearchParams(window.location.search);
-        const paramPort = Number(params.get('serverPort'));
-        const paramHost = params.get('serverHost');
-        const paramProtocol = params.get('serverProtocol');
-
         const saved = this.grid.modules.get('core.storage')?.api?.get?.('networkEndpoint', {}) || {};
-
-        // Behind a reverse proxy the page's own port is the only one that
-        // reaches Grid: the proxy publishes a single port that is not 312, and
-        // the server is not listening under the proxy's hostname at all. The
-        // host fallback below was already right for that case; defaulting the
-        // port to 312 was not, so the socket dialed a port nothing answers on.
-        // location.port is empty on a default-port origin, which is exactly the
-        // shape Tailscale Serve publishes (https://host.ts.net/), so read the
-        // scheme's port rather than treating the blank as "unknown".
-        const proxied = isProxiedOrigin(window.location);
-        const originPort = Number(window.location.port) ||
-            (window.location.protocol === 'https:' ? 443 : 80);
-        const fallbackPort = proxied ? originPort : DEFAULT_SERVER_PORT;
-
-        const port = Number.isFinite(paramPort) && paramPort > 0
-            ? paramPort
-            : (saved.port || fallbackPort);
-        const host = paramHost || saved.host || window.location.hostname || 'localhost';
-
-        let protocol = paramProtocol || saved.protocol;
-        if (!protocol) {
-            protocol = window.location.protocol === 'https:' ? 'wss' : 'ws';
-        }
-        if (window.location.protocol === 'file:' && !paramProtocol && !saved.protocol) {
-            protocol = 'ws';
-        }
+        const endpoint = resolveServerEndpoint(window.location, saved);
 
         return {
-            protocol,
-            host,
-            port,
-            url: `${protocol}://${host}:${port}`
+            protocol: endpoint.wsProtocol,
+            host: endpoint.host,
+            port: endpoint.port,
+            url: `${endpoint.wsProtocol}://${endpoint.host}:${endpoint.port}`
         };
     }
 
-    _identify() {
+    async _identify(challenge = null) {
         const currentUser = this.users?.api?.getCurrentUser?.() || { name: 'Unknown', status: 'Online' };
         const publicKey = this.crypto?.api?.getPublicKey?.() || null;
+        const payload = {
+            ...currentUser,
+            publicKey: publicKey,
+            discoverable: this.discoverable
+        };
+        const normalizedChallenge = normalizeIdentifyChallenge(challenge);
+        let proof = null;
+        if (normalizedChallenge && publicKey && this.crypto?.api?.sign) {
+            proof = await this.crypto.api.sign({
+                type: 'identify',
+                challenge: normalizedChallenge,
+                // Servers on the far side of the mesh relay this proof but
+                // never issued its challenge, so they bound replay by age
+                // instead. The local server checks the challenge and ignores
+                // this stamp.
+                at: Date.now(),
+                payload
+            });
+        }
 
-        this.send({
+        const sent = this.send({
             type: 'identify',
-            payload: {
-                ...currentUser,
-                publicKey: publicKey,
-                discoverable: this.discoverable
-            }
+            payload,
+            ...(proof ? { proof } : {})
         });
+        if (!sent) return;
+
+        // Identify is on the wire, so the socket may now carry ordinary
+        // traffic. Release what other modules queued and start probing.
+        clearTimeout(this._identifyFallbackTimer);
+        this._identifyFallbackTimer = null;
+        if (!this._identifySent) {
+            this._identifySent = true;
+            this._flushPendingSends();
+            this._startLatencySampling();
+        }
+
+        // Keep re-proving against the same nonce. The challenge binds the proof
+        // to this connection and does not go stale; what ages is the signed
+        // timestamp the rest of the mesh checks.
+        if (proof) this._scheduleIdentifyRefresh(normalizedChallenge);
+    }
+
+    _scheduleIdentifyRefresh(challenge) {
+        clearTimeout(this._identifyRefreshTimer);
+        this._identifyRefreshTimer = setTimeout(() => {
+            this._identifyRefreshTimer = null;
+            this._identify(challenge).catch((error) => {
+                console.warn('[Network] Could not refresh profile proof:', error);
+            });
+        }, IDENTIFY_REFRESH_MS);
+    }
+
+    // Anything sent between 'open' and the identify frame would reach the
+    // server as a pre-identify message, and the server closes such sockets
+    // with 1008. Hold those frames instead; they go out in order once
+    // identify lands. Bounded so a socket that never identifies cannot grow
+    // this without limit.
+    _flushPendingSends() {
+        const pending = this._pendingSends;
+        this._pendingSends = [];
+        for (const msg of pending) this.send(msg);
     }
 
     send(msg) {
-        if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-            this.ws.send(JSON.stringify(msg));
+        if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return false;
+        if (!this._identifySent && msg?.type !== 'identify') {
+            if (this._pendingSends.length < PENDING_SEND_CAP) {
+                this._pendingSends.push(msg);
+                return true;
+            }
+            console.warn('[Network] Dropping frame sent before identify:', msg?.type);
+            return false;
         }
+        const payload = JSON.stringify(msg);
+        this.ws.send(payload);
+        this._recordTraffic('sent', msg?.type, measurePayloadBytes(payload));
+        return true;
+    }
+
+    // Per-direction, per-type frame counters behind the diagnostics Traffic
+    // tab. Type keys come off the wire, so they are length-capped and the
+    // table folds into 'other' once it is full.
+    _recordTraffic(direction, type, bytes) {
+        const bucket = this.traffic?.[direction];
+        if (!bucket) return;
+
+        const size = Number.isFinite(bytes) && bytes > 0 ? bytes : 0;
+        bucket.messages += 1;
+        bucket.bytes += size;
+
+        let key = typeof type === 'string' && type ? type : 'untyped';
+        if (key.length > DIAGNOSTICS_LIMITS.trafficTypeLength) {
+            key = `${key.slice(0, DIAGNOSTICS_LIMITS.trafficTypeLength)}…`;
+        }
+        if (!bucket.types.has(key) && bucket.types.size >= DIAGNOSTICS_LIMITS.trafficTypes) {
+            key = 'other';
+        }
+
+        const entry = bucket.types.get(key) || { messages: 0, bytes: 0 };
+        entry.messages += 1;
+        entry.bytes += size;
+        bucket.types.set(key, entry);
     }
 
     // Send a signed message (for important communications)
@@ -512,12 +732,30 @@ export class NetworkManager {
         const ui = this.ui?.api;
 
         switch (msg.type) {
+            case 'identify-challenge': {
+                const challenge = normalizeIdentifyChallenge(msg.payload?.challenge);
+                if (!challenge) break;
+                // The fallback timer stays armed until _identify actually puts
+                // a frame on the wire. Cancelling it here instead would leave
+                // the socket permanently silent if signing rejects or hangs.
+                try {
+                    await this._identify(challenge);
+                } catch (error) {
+                    console.warn('[Network] Could not prove profile identity:', error);
+                    await this._identify();
+                }
+                break;
+            }
+
             case 'welcome':
                 this.clientId = msg.payload.id;
                 this.peers = msg.payload.peers;
                 this._updateRemoteUsers();
                 this._renderPeerList();
                 if (ui?.showNotification) ui.showNotification('Joined Network');
+                this._logDiagnostic('welcome', {
+                    message: `Joined as ${this.clientId} with ${this.peers.length} peer(s) visible`
+                });
                 this._emit('connected', { clientId: this.clientId, peers: this.peers });
                 break;
 
@@ -533,6 +771,10 @@ export class NetworkManager {
                     this._updateRemoteUsers();
                     this._renderPeerList();
                     if (ui?.showNotification) ui.showNotification(`${msg.payload.name} joined`);
+                    this._logDiagnostic('peer-joined', {
+                        message: `${msg.payload.name || 'Unknown user'} joined`,
+                        peerId: msg.payload.id
+                    });
                     this._emit('peer-joined', msg.payload);
                 }
                 break;
@@ -552,13 +794,17 @@ export class NetworkManager {
                 this._updateRemoteUsers();
                 this._renderPeerList();
                 if (peer && ui?.showNotification) ui.showNotification(`${peer.name} left`);
+                this._logDiagnostic('peer-left', {
+                    message: `${peer?.name || 'Unknown user'} left`,
+                    peerId: msg.payload.id
+                });
                 this._emit('peer-left', peer || msg.payload);
                 break;
 
             case 'ping':
                 // Try to find name, otherwise use ID
                 const sender = this.peers.find(p => p.id === msg.from);
-                const name = sender ? sender.name : 'Unknown';
+                const name = sender?.name || msg.fromName || 'Unknown';
 
                 if (ui?.showNotification) {
                     ui.showNotification(`Ping from ${name}!`);
@@ -766,10 +1012,11 @@ export class NetworkManager {
     }
 
     // Messaging methods
-    sendMessage(peerId, data) {
+    sendMessage(peerId, data, { targetPublicKey = null } = {}) {
         this.send({
             type: 'direct-message',
             targetId: peerId,
+            ...(targetPublicKey ? { targetPublicKey } : {}),
             data: data
         });
     }
@@ -786,8 +1033,27 @@ export class NetworkManager {
             console.log('[Network] Available peers:', this.peers.map(p => ({ id: p.id, publicKey: p.publicKey?.slice(0, 8) })));
             return false;
         }
-        this.sendMessage(peer.id, data);
+        this.sendMessage(peer.id, data, { targetPublicKey: publicKey });
         return true;
+    }
+
+    async sendSignedToPublicKey(publicKey, type, payload) {
+        if (!this.crypto || !publicKey) return false;
+
+        const messageData = {
+            type,
+            payload,
+            timestamp: this.getNetworkTime(),
+            clockId: this.getNetworkClockId()
+        };
+        const signed = await this.crypto.api.sign(messageData);
+        const sent = this.sendToPublicKey(publicKey, {
+            signed: true,
+            data: signed.data,
+            signature: signed.signature,
+            signer: signed.signer
+        });
+        return sent ? signed : false;
     }
 
     broadcast(data) {
@@ -825,13 +1091,14 @@ export class NetworkManager {
     _renderPeerList() { this.panelUI?.renderPeerList(); }
     _updateStatusWidget() { this.panelUI?.updateStatusWidget(); }
     _renderDiagnostics() { this.panelUI?.renderDiagnostics(); }
-    _toggleDiagnostics(show) { this.panelUI?.toggleDiagnostics(show); }
+    _toggleDiagnostics(show, tab = null) { this.panelUI?.toggleDiagnostics(show, tab); }
     toggle() { this.panelUI?.toggle(); }
 
     _pingPeer(peer) {
         this.send({
             type: 'ping',
-            targetId: peer.id
+            targetId: peer.id,
+            ...(peer.publicKey ? { targetPublicKey: peer.publicKey } : {})
         });
 
         const ui = this.ui?.api;
@@ -853,8 +1120,8 @@ export class NetworkManager {
         await this._saveDiscoverableSetting(value);
     }
 
-    openDiagnostics() {
-        this._toggleDiagnostics(true);
+    openDiagnostics(tab = null) {
+        this._toggleDiagnostics(true, tab);
     }
 
     closeDiagnostics() {
@@ -979,6 +1246,7 @@ export class NetworkManager {
         this.metrics.latencyMs = latency;
         this.latencySamples.push(latency);
         if (this.latencySamples.length > 20) this.latencySamples.shift();
+        this._recordLatencySample(latency, receivedAt);
 
         const nextClockId = normalizeClockId(msg.clockId);
         if (this.clockId && this.clockId !== nextClockId) {
@@ -1068,9 +1336,108 @@ export class NetworkManager {
             this.metrics.packetLoss = this.totalPings
                 ? Math.min(100, Math.max(0, Math.round((this.lostPings / this.totalPings) * 100)))
                 : 0;
-            this._logDiagnostic('ping-timeout', { message: 'Latency probe timed out' });
+            this._recordLatencySample(null);
+            this._logDiagnostic('ping-timeout', {
+                message: `Latency probe timed out after ${this.pingTimeoutMs} ms`
+            });
             this._updateHealthFromMetrics();
         }
+    }
+
+    // One point per probe for the diagnostics sparkline. A null reading is a
+    // lost probe and is drawn as a gap rather than interpolated over.
+    _recordLatencySample(ms, at = Date.now()) {
+        this.latencyHistory.push({ at, ms: Number.isFinite(ms) ? ms : null });
+        const overflow = this.latencyHistory.length - DIAGNOSTICS_LIMITS.latencyHistory;
+        if (overflow > 0) this.latencyHistory.splice(0, overflow);
+    }
+
+    // Send one probe outside the sampling interval (diagnostics "Probe now").
+    // Reads OPEN off globalThis like retryConnection() reads CLOSED, so a
+    // mocked socket stays usable where there is no WebSocket constructor.
+    probeNow() {
+        const openState = globalThis.WebSocket?.OPEN ?? 1;
+        if (!this.ws || this.ws.readyState !== openState) return false;
+        this._sendLatencyPing();
+        return true;
+    }
+
+    getLatencyStats() {
+        const history = this.latencyHistory.map((sample) => ({ ...sample }));
+        return {
+            ...summarizeLatencySamples(history),
+            history,
+            last: this.metrics.latencyMs,
+            jitterMs: this.metrics.jitterMs,
+            packetLoss: this.metrics.packetLoss,
+            probesSent: this.totalPings,
+            probesLost: this.lostPings,
+            probesInflight: this.inflightPings.size,
+            intervalMs: this.pingFrequencyMs,
+            timeoutMs: this.pingTimeoutMs
+        };
+    }
+
+    getTrafficStats(now = Date.now()) {
+        const bucket = (source) => ({
+            messages: source.messages,
+            bytes: source.bytes,
+            types: [...source.types.entries()]
+                .map(([type, entry]) => ({ type, ...entry }))
+                .sort((a, b) => b.bytes - a.bytes
+                    || b.messages - a.messages
+                    || a.type.localeCompare(b.type))
+        });
+
+        return {
+            since: this.traffic.since,
+            elapsedMs: Math.max(0, now - this.traffic.since),
+            sent: bucket(this.traffic.sent),
+            received: bucket(this.traffic.received)
+        };
+    }
+
+    resetTraffic() {
+        this.traffic = createTrafficCounters();
+        this._renderDiagnostics();
+    }
+
+    getConnectionInfo(now = Date.now()) {
+        const endpoint = this.connectionEndpoint || {};
+        const readyState = this.ws ? this.ws.readyState : null;
+
+        return {
+            status: this.connectionStatus,
+            health: this.connectionHealth,
+            url: endpoint.url || null,
+            protocol: endpoint.protocol || null,
+            host: endpoint.host || null,
+            port: endpoint.port ?? null,
+            clientId: this.clientId,
+            discoverable: this.discoverable,
+            discoverabilityUnavailable: this.discoverabilityUnavailable === true,
+            readyState,
+            readyStateLabel: describeReadyState(readyState),
+            connectedAt: this.connectedAt,
+            uptimeMs: this.connectedAt ? Math.max(0, now - this.connectedAt) : null,
+            sessionCount: this.sessionCount,
+            reconnectAttempts: this.metrics.reconnectAttempts,
+            reconnectDelayMs: this.reconnectDelay,
+            nextReconnectAt: this.nextReconnectAt,
+            lastDisconnect: this.metrics.lastDisconnect,
+            lastError: this.metrics.lastError,
+            bufferedBytes: Number.isFinite(this.ws?.bufferedAmount) ? this.ws.bufferedAmount : 0,
+            peerCount: this.peers.length,
+            verifiedPeerCount: this.verifiedPeers.size,
+            blockedPeerCount: this.blockedPeers.size,
+            recentCount: this.recentConnections.length,
+            online: typeof navigator === 'undefined' ? null : navigator.onLine !== false
+        };
+    }
+
+    clearDiagnosticsLog() {
+        this.diagnosticsLog = [];
+        this._renderDiagnostics();
     }
 
     _updateHealthFromMetrics() {
@@ -1102,8 +1469,8 @@ export class NetworkManager {
             timestamp: Date.now(),
             ...details
         });
-        if (this.diagnosticsLog.length > 100) {
-            this.diagnosticsLog = this.diagnosticsLog.slice(0, 100);
+        if (this.diagnosticsLog.length > DIAGNOSTICS_LIMITS.log) {
+            this.diagnosticsLog = this.diagnosticsLog.slice(0, DIAGNOSTICS_LIMITS.log);
         }
         this._renderDiagnostics();
     }
@@ -1151,6 +1518,10 @@ export class NetworkManager {
 
         this._updateRemoteUsers();
         this._renderPeerList();
+        this._logDiagnostic('peer-disconnected', {
+            message: `Disconnected ${peer?.name || peerId}`,
+            peerId
+        });
         this._emit('peer-disconnected', peer || { id: peerId });
     }
 
@@ -1161,6 +1532,9 @@ export class NetworkManager {
 
         this.blockedPeers.add(publicKey);
         console.log(`[Network] Blocked peer: ${publicKey}`);
+        this._logDiagnostic('peer-blocked', {
+            message: `Blocked ${peer.name || publicKey.slice(0, 12)}`
+        });
 
         // Also disconnect them immediately if they have an active session
         if (peer.id) {
@@ -1173,9 +1547,13 @@ export class NetworkManager {
 
     // Unblock a peer
     unblockPeer(publicKey) {
-        this.blockedPeers.delete(publicKey);
+        if (!this.blockedPeers.delete(publicKey)) return false;
         console.log(`[Network] Unblocked peer: ${publicKey}`);
+        this._logDiagnostic('peer-unblocked', {
+            message: `Unblocked ${String(publicKey).slice(0, 12)}`
+        });
         this._saveBlockedPeers();
+        return true;
     }
 
     // Get list of blocked peers
@@ -1465,8 +1843,10 @@ export class NetworkManager {
                     console.log(`[Network] Attempting to enter ${layerName} (layer ${layer.id}) for user ${publicKey?.slice(0, 8)}...`);
                     if (spaces?.api?.enterUserLayer) {
                         try {
-                            await spaces.api.enterUserLayer(publicKey, layer.id);
-                            ui?.showNotification?.(`Entering ${layerName}...`);
+                            const entered = await spaces.api.enterUserLayer(publicKey, layer.id);
+                            if (entered) {
+                                ui?.showNotification?.(`Entered ${layerName}`);
+                            }
                         } catch (error) {
                             console.error(`[Network] Failed to enter ${layerName}:`, error);
                             ui?.showNotification?.(`Failed to enter ${layerName}`);
@@ -1496,15 +1876,28 @@ export class NetworkManager {
     // Load discoverable preference from grid_data
     async _loadDiscoverableSetting() {
         const storage = this.grid.modules.get('core.storage');
-        if (!storage?.api?.getUserSettings) return null;
+        if (!storage?.api?.readUserSettings) return null;
 
         try {
-            const settings = await storage.api.getUserSettings();
+            const { settings, failed } = await storage.api.readUserSettings();
+            // Settings that did not load are not permission to announce this
+            // session. A profile that stored "hidden" — or was launched with
+            // --hidden, which the picker refuses to enter without saving —
+            // must not come back discoverable because storage hiccuped.
+            if (failed) return this._hideForUnreadableSettings();
             return settings.discoverable;
         } catch (e) {
             console.error('[Network] Failed to load discoverable setting:', e);
+            return this._hideForUnreadableSettings();
         }
-        return null;
+    }
+
+    // Being hidden looks exactly like the LAN not finding anyone, so this state
+    // says so out loud rather than leaving the user to debug their firewall.
+    _hideForUnreadableSettings() {
+        console.warn('[Network] Stored settings unavailable; staying hidden this session');
+        this.discoverabilityUnavailable = true;
+        return false;
     }
 
     // Save blocked peers to grid_data

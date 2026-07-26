@@ -86,6 +86,7 @@ npm install             # Install dependencies
 npm run dev             # Vite renderer only, http://localhost:5173
 npm run server          # Express/WebSocket/P2P server, starts at port 312
 npm run dev:full        # Server + Vite; normal browser development mode
+npm run serve:remote    # Build + serve renderer/API/WS on one proxy-ready origin
 npm run electron        # Vite + Electron + embedded server; renderer HMR enabled
 npm run mvp             # Electron with DEV_LOCAL_DATA=true (repo-local grid_data)
 
@@ -106,6 +107,7 @@ npm run test:rendering # Audio mixer, rendering/VFX, shader assets, World UI
 npm run test:physics    # Spatial queries, fixed physics, controllers, component adapters
 npm run test:navigation # Navigation mesh, agents, perception, behavior trees
 npm run test:input      # Input controller
+npm run test:voice      # Voice transmission modes, devices, and levels
 npm run test:profiles   # Profile vault and signed chat
 npm run test:prefabs    # Prefabs and legacy Object Template compatibility
 npm run test:templates  # Compatibility alias for existing automation
@@ -141,6 +143,7 @@ HTTP path, so keep `dist/` current with `npm run build` when testing that mode.
 - Do not change the packaged app back to `file://`. Workers, blob workers, and the PDF WASM/font assets require an HTTP origin.
 - The backend tries port 312 and increments if it is occupied. Electron passes the selected port in `?serverPort=`.
 - Query parameters support local multi-client testing: `profile`, `serverHost`, `serverPort`, and `serverProtocol=ws|wss`. `profile` isolates localStorage identity/preferences on one browser origin.
+- Boot parameters decide how a window starts: `guest=1` opens the guest profile without showing the picker, and `discoverable=1|0` sets how that session connects. Electron maps `--guest` and `--discoverable[=on|off]`/`--hidden` onto them (`electron/launch-flags.js` → `src/core/launchOptions.js`), spends them on the first window, and leaving a session strips both. An unreadable value is ignored on both sides rather than guessed. See `docs/PROFILES.md`.
 - The launch profile picker reads public descriptors and password-encrypted identity vaults from the backend data directory. Profile-scoped browser preferences use namespaced localStorage; spaces, settings, signed message history, machine identity, and content-addressed blobs live under the backend data directory. See `docs/PROFILES.md`.
 - `DEV_LOCAL_DATA=true` places Electron data in this repository's `grid_data/`; production Electron uses its application data directory.
 - `GRID_DISABLE_P2P=true` disables the server mesh. `GRID_P2P_NO_UDP=true` keeps a mesh test from using LAN discovery.
@@ -158,6 +161,7 @@ src/
 │   ├── ModuleContext.js            Tracked cleanup and scoped module facade
 │   ├── HookRegistry.js             Priority hooks with owner cleanup
 │   ├── ModuleLoader.js             Fresh URL/source imports for external modules
+│   ├── launchOptions.js            Guest/discoverability boot parameters read before the gate
 │   └── semver.js                   Manifest dependency range matching
 └── modules/core/
     ├── storage/                    localStorage + server files/blob store
@@ -341,10 +345,34 @@ Preserve these CSS3D invariants introduced with the in-space viewer work:
 The Help window is a registry-backed manual. External modules register stable,
 owner-namespaced pages with `core.ui.api.registerHelpPage(page, {
 owner: grid.moduleId })`, pass the disposer to `ctx.use()`, and link between
-pages with `#help/<page-id>`. Page builders receive a narrow navigation/view
-context rather than core.ui's scoped grid and must return fresh DOM. Foreign
-pages survive a core.ui reload, disappear on owner unload, and may remain in a
-Help tab history as an unavailable page until their module returns.
+pages with `#help/<page-id>` — built-in pages and other modules' pages alike.
+Page builders receive a narrow navigation/view context rather than core.ui's
+scoped grid and must return fresh DOM. Foreign pages survive a core.ui reload,
+disappear on owner unload, and may remain in a Help tab history as an
+unavailable page until their module returns. A module with listed pages also
+gets a 📖 button on its Cyberdeck → Modules row.
+
+Help claims every link a page renders (`HelpMenu._helpLinkTarget`): `#help/<id>`
+navigates the manual, a bare `#section` scrolls inside the page being read, and
+http/https/mailto go through the shared outbound policy in
+`ui/OutboundLinks.js` — the same one previewed Markdown uses. Anything else is
+refused. Never let page markup reach the document's own navigation: the Electron
+main window installs no window-open handler, so an unclaimed `target="_blank"`
+spawns an unmanaged BrowserWindow and an unclaimed href replaces Grid itself.
+
+User settings live in the Cyberdeck, not the Escape menu. The deck's Settings
+tab (`ui/SettingsView.js`) holds three sub-tabs — General (the keybind editor
+plus controls, visual effects, selection colors, placement, inventory, object
+deletion, and the startup space), Widgets, and Module Settings — and the
+selected sub-tab round-trips through the window's `settingsTab` param like
+`dataTab` does. Modules contribute their own section with
+`core.ui.api.registerSettingsSection(section, { owner: grid.moduleId })`, which
+follows the same owner/disposer/hot-reload contract as the Help registry and
+stores no values of its own. The Escape menu (`ui/MainMenu.js`) owns only the
+profile session panel; add settings to the deck rather than growing it back.
+The one setting that cannot live there is startup discoverability: it has to be
+decided before a session exists, so the profile picker's switch and
+`--discoverable` write it directly (see `docs/PROFILES.md`).
 
 ## Files, Media, Models, and PDF
 
@@ -484,6 +512,46 @@ safe: a reverse proxy such as `tailscale serve` terminates remotely and dials
 this server over loopback, so it passes the address guards on its own merit and
 needs only its name trusted. A direct LAN client still fails, including one that
 forges the allowlisted `Host`. Never relax the address guards to reach a client.
+No-Origin renderer WebSockets are reserved for direct loopback tools; proxy
+requests need the allowlisted browser `Origin`, even if a proxy rewrites `Host`.
+
+`npm run server` is backend-only and does not serve the renderer. Use the
+dedicated built/static path behind the proxy:
+
+```bash
+# The URL must be the exact private HTTPS origin the phone will open.
+GRID_TRUSTED_ORIGINS="https://my-mac.tailnet.ts.net" \
+GRID_PORT=312 \
+npm run serve:remote
+
+# In another terminal, keep the private proxy in the foreground.
+tailscale serve 312
+```
+
+`serve:remote` builds `dist/`, then serves the renderer, storage API, and
+renderer WebSocket from the same Grid process. It fails rather than incrementing
+to another port when `GRID_PORT` is occupied, because a proxy left on the old
+port could otherwise reach the wrong process. By default it uses this checkout's
+`grid_data/`; set `GRID_DATA_DIR` to an explicit directory when that is not the
+intended data set. The data-directory lock prevents sharing one directory with
+another running Grid server or Electron instance.
+
+Stop the foreground Serve command with Ctrl+C when Grid stops. Do not casually
+add `--bg`: that configuration persists across reboot and Tailscale restarts
+until it is explicitly disabled, and could later expose an unrelated process
+that reuses the backend port.
+
+The reverse proxy must preserve `Host`, support WebSocket upgrades, connect to
+Grid over loopback, and publish a private HTTPS origin. Extra trusted origins
+must be `https://`; plaintext entries are ignored.
+
+The proxy's access policy is the remote authorization boundary.
+`GRID_TRUSTED_ORIGINS` is an origin allowlist, not a user login or secret, and a
+Grid profile password encrypts only that profile's local identity vault—not
+worlds, messages, preferences, cached metadata, or file bytes. Restrict the
+proxy to the intended tailnet users with ACLs. Do not use Tailscale Funnel, a
+public ingress, or another generally reachable proxy until Grid has a separate
+application-level remote authentication layer.
 
 Two client-side requirements come with it, both already handled:
 
@@ -500,31 +568,11 @@ Bindings are user-rebindable; register actions through `core.input` rather than 
 
 - W/A/S/D: move; Space: up; Z: down; Left Shift: sprint
 - Q/E: rotate; right-drag: look
-- Escape: main menu/cancel active interaction; profile switch, create, and lock live in the menu
+- Escape: profile menu/cancel active interaction; profile switch, create, and lock are all it holds
 - M: Space Map; O: Objects; I: Inventory; C: Cyberdeck; F: Friends; P: Party; N: Network;
   H: Help; B: Browser; backquote: console
 - Inside a focused browser panel the page owns single keys, so those toggles are
   reachable as Ctrl/Cmd+Shift plus the same key; Escape hands the keyboard back.
-
-### Touch
-
-Enabled automatically on a coarse pointer, and forced either way through
-`core.input`'s `setTouchControls('auto' | 'on' | 'off')`. Gestures are classified
-once at touchstart from where the finger landed and keep that role until it
-lifts; only touches whose target is the canvas are claimed, so windows and menus
-keep their own pointer handling.
-
-- Left half: virtual joystick, placed where the thumb lands and following it
-  past full deflection. Push past 85% to sprint.
-- Right half: drag to look.
-- Either screen edge: slide up or down for altitude (fly mode; `up`/`down` are
-  already no-ops in walk mode).
-
-The joystick reports a 360° vector through `getMoveAxis()`, whose length is a
-throttle, and mirrors onto the four movement booleans so `getKeys()` consumers
-still see motion. `core.scene` reads movement from the module object, not from
-`module.api` — a reader added only to `api` reads as undefined there and
-silently disables analog input without any other symptom.
   The forwarded set is fixed in the main process (`electron/browser-panel-policy.js`)
   and deliberately excludes held movement and world editing.
 - Ctrl/Cmd+Z: undo; Ctrl/Cmd+Shift+Z or Ctrl+Y: redo; Ctrl/Cmd+D: duplicate
@@ -537,6 +585,32 @@ silently disables analog input without any other symptom.
   each window maps the resulting ids into its own selection store.
 
 Input ignores shortcuts while typing in form controls. Keep new actions compatible with saved custom key layouts and surface key conflicts instead of silently overwriting them.
+
+### Touch
+
+Enabled automatically on a coarse pointer, and forced either way through
+`core.input`'s `setTouchControls('auto' | 'on' | 'off')`. Gestures are classified
+once at touchstart from where the finger landed and keep that role until it
+lifts; only touches whose target is the world renderer canvas are claimed, so
+windows and menus keep their own pointer handling.
+
+- Tap the world: select through the existing scene click path. Moving more
+  than the tap slop, holding too long, adding a second finger, or cancellation
+  suppresses the click.
+- Double-tap nearby: dispatch the established scene `dblclick` path after the
+  second click, so files, folders, and authored interactions retain their
+  existing open/activate policy.
+- Left half: virtual joystick, placed where the thumb lands and following it
+  past full deflection. Push past 85% to sprint.
+- Right half: drag to look.
+- Either screen edge: slide up or down for altitude (fly mode; `up`/`down` are
+  already no-ops in walk mode).
+
+The joystick reports a 360° vector through `getMoveAxis()`, whose length is a
+throttle, and mirrors onto the four movement booleans so `getKeys()` consumers
+still see motion. `core.scene` reads movement from the module object, not from
+`module.api` — a reader added only to `api` reads as undefined there and
+silently disables analog input without any other symptom.
 
 ## Verification Matrix
 
@@ -553,7 +627,7 @@ Choose tests based on the changed surface, and report what was not exercised.
 | Managed window | Desktop drag/resize/scroll/maximize, place in 3D, wheel, resize, retract, persistence reload; a resize must reach a second profile |
 | Browsed web content | `npm run test:browser`; the panel reload matrix below; right-click, full screen, zoom, and Ctrl/Cmd+Shift shortcuts in both a desktop and a placed panel |
 | Managed widget | `npm run test:widgets`; dock/free drag, movement lock, persistence, UI reload |
-| Help/manual page | `npm run test:help`; links/history/search, owner unload, UI reload, placed-window restore |
+| Help/manual page | `npm run test:help`; links/history/search, cross-module and outbound links, owner unload, UI reload, placed-window restore |
 | Files/models/media | Fresh local bytes, persisted blob restore, remote/transfer path, cleanup |
 | Components/Prefabs/VFX | `npm run test:components` and/or `npm run test:prefabs`; edit, persist/reload, duplicate, sync, cleanup |
 | Runtime replication | `npm run test:replication`; two profiles, reconnect/late join, authority transfer, rejection and budget diagnostics |
@@ -562,7 +636,8 @@ Choose tests based on the changed surface, and report what was not exercised.
 | Audio/rendering/World UI | `npm run test:rendering`; accessibility fallbacks, renderer/audio budgets, focus/navigation, dependency reload and cleanup |
 | PDF or Electron loading | `npm run build`; packaged/static HTTP path; real image-bearing PDF and fallback |
 | Multiplayer/permissions | At least two isolated profiles; owner and visitor behavior; reconnect/reload |
-| Profiles/identity/chat signing | Create, wrong-password rejection, unlock, switch/lock, password change, backup/import, legacy migration, and signed-message reload |
+| Profiles/identity/chat signing | `npm run test:profiles`; create, wrong-password rejection, unlock, switch/lock, password change, backup/import, legacy migration, and signed-message reload |
+| Profile launch flags/discoverability | `npm run test:profiles`; `--guest` with and without `--discoverable=off`, the picker switch across views, and a relaunch that keeps the state |
 
 The automated smoke suite covers server boot, peer discovery, room broadcast, direct-message routing, and voice signaling. It is not a UI or Electron end-to-end suite.
 

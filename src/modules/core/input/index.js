@@ -21,7 +21,7 @@ export default {
         console.log('core.input loading...');
         this.controller = new InputController();
 
-        // Apply a user-customized layout saved from the Keybinds menu.
+        // Apply a user-customized layout saved from the Cyberdeck keybind editor.
         const layout = readSavedLayout(grid.modules.get('core.storage')?.api?.get?.('keybindings', null));
         if (layout) {
             this.controller.applySavedBindings(layout.bindings, layout.unbound);
@@ -49,10 +49,19 @@ export default {
             console.log('[Input] Touch controls enabled');
         }
 
+        // Keyless actions belong to the module that declared them, so an
+        // unload has to take them with it — otherwise the keybind editor keeps
+        // offering a row whose listeners are gone. The user's own binding for
+        // it is left alone, because re-enabling the module should not mean
+        // rebinding the key they chose.
+        this._onModuleUnloaded = ({ id }) => this.controller?.purgeActionsByOwner(id);
+        grid.modules.on?.('module:unloaded', this._onModuleUnloaded);
+
         // Bind API methods to maintain correct 'this' context
         this.api.getKeys = this.api.getKeys.bind(this);
         this.api.getMouseDelta = this.api.getMouseDelta.bind(this);
         this.api.getMoveAxis = this.api.getMoveAxis.bind(this);
+        this.api.getKeyboardMoveAxis = this.api.getKeyboardMoveAxis.bind(this);
         this.api.setTouchControls = this.api.setTouchControls.bind(this);
         this.api.getTouchControls = this.api.getTouchControls.bind(this);
         this.api.bind = this.api.bind.bind(this);
@@ -61,11 +70,14 @@ export default {
         this.api.addBinding = this.api.addBinding.bind(this);
         this.api.removeBinding = this.api.removeBinding.bind(this);
         this.api.clearAction = this.api.clearAction.bind(this);
+        this.api.registerAction = this.api.registerAction.bind(this);
         this.api.getActions = this.api.getActions.bind(this);
         this.api.isActionUnbound = this.api.isActionUnbound.bind(this);
         this.api.resetBindings = this.api.resetBindings.bind(this);
         this.api.on = this.api.on.bind(this);
         this.api.off = this.api.off.bind(this);
+        this.api.onRelease = this.api.onRelease.bind(this);
+        this.api.offRelease = this.api.offRelease.bind(this);
         this.api.onSuppressedKeyDown = this.api.onSuppressedKeyDown.bind(this);
         this.api.offSuppressedKeyDown = this.api.offSuppressedKeyDown.bind(this);
         this.api.getBindings = this.api.getBindings.bind(this);
@@ -74,6 +86,10 @@ export default {
     },
 
     onUnload(grid, { reloading } = {}) {
+        if (this._onModuleUnloaded) {
+            grid.modules.off?.('module:unloaded', this._onModuleUnloaded);
+            this._onModuleUnloaded = null;
+        }
         const state = reloading ? this.controller?.captureState() : null;
         // Before the controller goes: dispose() releases any held touch state
         // through it, so a reload mid-drag cannot leave the player moving.
@@ -107,6 +123,10 @@ export default {
         return this.controller.getMoveAxis();
     },
 
+    getKeyboardMoveAxis() {
+        return this.controller.getKeyboardMoveAxis();
+    },
+
     getMouseDelta() {
         return this.controller.getMouseDelta();
     },
@@ -124,6 +144,10 @@ export default {
         // Analog movement, zero unless a stick-like device is driving.
         getMoveAxis() {
             return this.controller.getMoveAxis();
+        },
+
+        getKeyboardMoveAxis() {
+            return this.controller.getKeyboardMoveAxis();
         },
 
         getTouchControls() {
@@ -175,6 +199,18 @@ export default {
             this._saveBindings();
         },
 
+        // Declare an action that ships without a key. It gets a row in the
+        // keybind editor and stays inert until the user gives it one.
+        // Returns a disposer; passing the owning module id also lets the
+        // registration be purged automatically when that module unloads.
+        registerAction(action, options = {}) {
+            return this.controller.registerAction(action, options);
+        },
+
+        unregisterAction(action) {
+            return this.controller.unregisterAction(action);
+        },
+
         // Actions the editor should list, including ones the user emptied.
         getActions() {
             return this.controller.getActions();
@@ -196,6 +232,17 @@ export default {
 
         off(action, callback) {
             this.controller.off(action, callback);
+        },
+
+        // The end of a press, for actions that do something while held.
+        // Also fires when the window loses focus or the layout changes under
+        // a held key, so a hold can always be closed out.
+        onRelease(action, callback) {
+            this.controller.onRelease(action, callback);
+        },
+
+        offRelease(action, callback) {
+            this.controller.offRelease(action, callback);
         },
 
         onSuppressedKeyDown(callback) {

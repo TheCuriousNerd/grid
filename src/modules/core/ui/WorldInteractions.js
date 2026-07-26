@@ -23,6 +23,7 @@ import { shouldConfirmObjectDelete } from './DeletionPreferences.js';
 import { keyboardEventTargetsInteractiveUI } from '../input/InputController.js';
 import { createModelGLTFLoader } from '../assets/ModelAssetLoader.js';
 import { hydrateMarkdownView, isMarkdownFile, renderMarkdown } from './MarkdownRenderer.js';
+import { openOutboundLink } from './OutboundLinks.js';
 import {
     attachmentPropertiesForWorldMatrix,
     getParentAttachmentComponent,
@@ -1940,14 +1941,18 @@ export class WorldInteractions {
             }
         ];
 
-        if (entity.nameTag) {
-            editItems.push({
-                label: 'Rename',
-                icon: '✏️',
-                disabled: !canModify,
-                action: () => this._beginRename(entity, screenX, screenY)
-            });
-        }
+        editItems.push({
+            label: 'Rename',
+            icon: '✏️',
+            disabled: !canModify,
+            // Files, folders and the few other entities with a NameTag have
+            // a real authored name to rename. Primitives deliberately have no
+            // floating NameTag, so their visible Objects-window name is the
+            // custom Label from Properties instead.
+            action: () => entity.nameTag
+                ? this._beginRename(entity, screenX, screenY)
+                : this._beginDisplayLabelEdit(entity, screenX, screenY)
+        });
 
         items.push({
             label: 'Edit',
@@ -2384,6 +2389,30 @@ export class WorldInteractions {
     }
 
     _beginRename(entity, x, y) {
+        this._beginTextEditPopup(x, y, {
+            value: entity.data.name || '',
+            commit: (name) => this._renameEntity(entity, name)
+        });
+    }
+
+    _beginDisplayLabelEdit(entity, x, y) {
+        const typeName = entity.type?.split(':').pop() || 'object';
+        this._beginTextEditPopup(x, y, {
+            value: this._normalizeDisplayLabel(entity.data?.displayLabel),
+            placeholder: entity.data?.name
+                || entity.data?.title
+                || `${typeName.charAt(0).toUpperCase()}${typeName.slice(1)}`,
+            maxLength: DISPLAY_LABEL_MAX_LENGTH,
+            commit: (label) => this._setEntityDisplayLabel(entity, label)
+        });
+    }
+
+    _beginTextEditPopup(x, y, {
+        value = '',
+        placeholder = '',
+        maxLength = null,
+        commit
+    } = {}) {
         this._renamePopup?.close?.();
 
         const wrap = document.createElement('div');
@@ -2395,7 +2424,11 @@ export class WorldInteractions {
 
         const input = document.createElement('input');
         input.type = 'text';
-        input.value = entity.data.name || '';
+        input.value = value;
+        input.placeholder = placeholder;
+        if (Number.isInteger(maxLength) && maxLength > 0) {
+            input.maxLength = maxLength;
+        }
         input.style.cssText =
             'width:200px;box-sizing:border-box;background:#222;color:#eee;border:1px solid #555;' +
             'border-radius:4px;padding:4px 8px;font:13px Inter,sans-serif;';
@@ -2417,7 +2450,7 @@ export class WorldInteractions {
         input.addEventListener('keydown', (e) => {
             e.stopPropagation(); // keep typing away from world hotkeys
             if (e.key === 'Enter') {
-                this._renameEntity(entity, input.value);
+                commit?.(input.value);
                 close();
             } else if (e.key === 'Escape') {
                 close();
@@ -3467,6 +3500,10 @@ export class WorldInteractions {
                     || known.name || fallbackName || `${publicKey.slice(0, 12)}…`
             });
         };
+        // Last-known names first; live sources are added after and win.
+        for (const peer of users?.api?.getKnownPeers?.() || []) {
+            if (peer?.name) add(peer);
+        }
         for (const friend of users?.api?.getFriends?.() || []) add(friend, 'Friend');
         for (const user of users?.api?.getRemoteUsers?.() || []) add(user, 'Connected user');
         for (const remote of presence?.api?.getRemotePresences?.() || []) add(remote);
@@ -4834,54 +4871,13 @@ export class WorldInteractions {
     }
 
     // A link inside a previewed Markdown file. The file may have come from
-    // another profile or peer, so it never gets to navigate Grid's own window
-    // and never reaches Electron's default popup path — the main window
-    // installs no window-open handler, so `target="_blank"` there would spawn
-    // an unmanaged BrowserWindow. Web pages go to core.browser (or the desktop
-    // bridge that backs it) and only a plain browser tab is left as the
-    // fallback. core.browser is resolved live and still optional here: it can
-    // be disabled for the session like any core module, and the old installable
-    // module is accepted so a profile that has not yet migrated still works.
-    async _openMarkdownLink(url) {
-        const ui = () => this.grid.modules.get('core.ui')?.api;
-        const isWebPage = /^https?:/i.test(String(url || ''));
-        if (isWebPage) {
-            const browser = this.grid.modules.get('core.browser')?.api
-                || this.grid.modules.get('ext.web-browser')?.api;
-            if (typeof browser?.open === 'function') {
-                try {
-                    await browser.open(url, { mode: 'auto' });
-                    return;
-                } catch (error) {
-                    ui()?.showNotification?.(
-                        `Could not open ${url}: ${error?.message || error}`, 4000);
-                    return;
-                }
-            }
-            if (typeof globalThis.gridDesktop?.openBrowserWindow === 'function') {
-                try {
-                    await globalThis.gridDesktop.openBrowserWindow(url);
-                    return;
-                } catch (error) {
-                    ui()?.showNotification?.(
-                        `Could not open ${url}: ${error?.message || error}`, 4000);
-                    return;
-                }
-            }
-        }
-        if (globalThis.gridDesktop) {
-            // Desktop app with no managed target for this link. Showing the
-            // address beats handing it to Electron's default popup path.
-            ui()?.showNotification?.(
-                isWebPage
-                    ? `Enable the Web Browser to open ${url}`
-                    : `This file links to ${url}`,
-                5000
-            );
-            return;
-        }
-        // Plain web build (or a mailto: address there): the host browser owns it.
-        window.open(url, '_blank', 'noopener,noreferrer');
+    // another profile or peer, so it goes through the shared outbound-link
+    // policy (OutboundLinks.js) rather than being allowed to navigate Grid's
+    // own window — the same path Help pages registered by external modules use.
+    _openMarkdownLink(url) {
+        return openOutboundLink(this.grid, url, {
+            nonWebNotice: (target) => `This file links to ${target}`
+        });
     }
 
     // --- Managed file viewer window ---

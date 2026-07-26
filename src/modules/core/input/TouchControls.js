@@ -23,6 +23,13 @@ const SPRINT_AT = 0.85;
 // Vertical travel before an edge drag starts changing altitude, so resting a
 // hand on the bezel does not launch the player.
 const LIFT_DEADZONE_PX = 16;
+// A short, still touch is an ordinary world click rather than navigation.
+// Keep the slop close to the joystick deadzone so natural finger jitter does
+// not eat object selection, while an intentional drag never clicks on release.
+const TAP_SLOP_PX = 10;
+const TAP_MAX_MS = 500;
+const DOUBLE_TAP_SLOP_PX = 24;
+const DOUBLE_TAP_MAX_MS = 500;
 
 // Which control a touch drives, decided from its starting point.
 export function classifyTouchZone(x, y, width, height, edgeStrip = EDGE_STRIP_PX) {
@@ -63,12 +70,19 @@ export class TouchControls {
         documentRef = globalThis.document,
         view = globalThis,
         lookSensitivity = 1,
-        resolveCanvas = null
+        resolveCanvas = null,
+        now = () => globalThis.performance?.now?.() ?? Date.now(),
+        createMouseEvent = null
     } = {}) {
         this.controller = controller;
         this.document = documentRef;
         this.view = view;
         this.lookSensitivity = lookSensitivity;
+        this.now = now;
+        this.createMouseEvent = createMouseEvent || ((type, init) => {
+            const MouseEventCtor = this.view?.MouseEvent || globalThis.MouseEvent;
+            return MouseEventCtor ? new MouseEventCtor(type, init) : null;
+        });
         // Resolved per touch rather than held: core.input loads before
         // core.scene, so there is no renderer to point at during construction.
         this.resolveCanvas = resolveCanvas;
@@ -78,6 +92,7 @@ export class TouchControls {
         // joystick and a look drag coexist; indexing into event.touches would
         // swap their roles the moment either finger lifts.
         this.gestures = new Map();
+        this.lastTap = null;
 
         this.overlay = null;
         this.stickBase = null;
@@ -145,13 +160,41 @@ export class TouchControls {
     }
 
     _handleTouchStart(event) {
-        if (!this._ownsTarget(event.target)) return;
+        if (!this._ownsTarget(event.target)) {
+            // Native double-click counting is target-specific. A tap on a
+            // window or menu between two world taps must break the pending
+            // canvas sequence rather than opening whatever the second world
+            // tap happens to land on.
+            this.lastTap = null;
+            return;
+        }
         const width = this.view?.innerWidth || 0;
         const height = this.view?.innerHeight || 0;
+        const candidates = [...event.changedTouches]
+            .map((touch) => ({
+                touch,
+                kind: classifyTouchZone(
+                    touch.clientX,
+                    touch.clientY,
+                    width,
+                    height
+                )
+            }))
+            .filter(({ kind }) => !!kind);
+        // A second owned finger is navigation/zoom intent even when it lands
+        // in a zone already occupied by the first and is therefore ignored as
+        // a controller. Invalidate the existing tap before that early skip.
+        const multiTouchIntent = this.gestures.size > 0 ||
+            candidates.length > 1 ||
+            Number(event.touches?.length) > 1;
+        if (multiTouchIntent) {
+            this.lastTap = null;
+            for (const gesture of this.gestures.values()) {
+                gesture.tapEligible = false;
+            }
+        }
 
-        for (const touch of event.changedTouches) {
-            const kind = classifyTouchZone(touch.clientX, touch.clientY, width, height);
-            if (!kind) continue;
+        for (const { touch, kind } of candidates) {
             // One gesture of each kind at a time. A second finger in the look
             // zone is a pinch we do not implement; ignoring it is better than
             // letting it fight the first for the camera.
@@ -159,6 +202,10 @@ export class TouchControls {
 
             this.gestures.set(touch.identifier, {
                 kind,
+                startX: touch.clientX,
+                startY: touch.clientY,
+                startedAt: this.now(),
+                tapEligible: !multiTouchIntent,
                 originX: touch.clientX,
                 originY: touch.clientY,
                 lastX: touch.clientX,
@@ -166,6 +213,12 @@ export class TouchControls {
             });
 
             if (kind === 'move') this._showStick(touch.clientX, touch.clientY);
+        }
+
+        // Cover two tracked control zones in case a future caller supplies no
+        // event.touches list and candidates were classified separately.
+        if (this.gestures.size > 1) {
+            for (const gesture of this.gestures.values()) gesture.tapEligible = false;
         }
 
         if (this.gestures.size > 0) {
@@ -189,6 +242,12 @@ export class TouchControls {
             const gesture = this.gestures.get(touch.identifier);
             if (!gesture) continue;
             claimed = true;
+            if (Math.hypot(
+                touch.clientX - gesture.startX,
+                touch.clientY - gesture.startY
+            ) > TAP_SLOP_PX) {
+                gesture.tapEligible = false;
+            }
 
             if (gesture.kind === 'move') this._updateStick(gesture, touch);
             else if (gesture.kind === 'look') this._updateLook(gesture, touch);
@@ -204,10 +263,16 @@ export class TouchControls {
     }
 
     _handleTouchEnd(event) {
+        let claimed = false;
         for (const touch of event.changedTouches) {
             const gesture = this.gestures.get(touch.identifier);
             if (!gesture) continue;
+            claimed = true;
             this.gestures.delete(touch.identifier);
+            const endedAt = this.now();
+            const shouldClick = event.type !== 'touchcancel' &&
+                gesture.tapEligible &&
+                endedAt - gesture.startedAt <= TAP_MAX_MS;
 
             if (gesture.kind === 'move') {
                 this.controller?.setMoveAxis(0, 0);
@@ -218,6 +283,61 @@ export class TouchControls {
                 this.controller?.setActionState('down', false);
                 this._hideLift();
             }
+
+            if (shouldClick) this._dispatchTap(touch, endedAt);
+            else this.lastTap = null;
+        }
+        if (claimed) event.preventDefault();
+    }
+
+    // The scene's established selection/drag contract is mouse-based. A
+    // claimed touch suppresses compatibility mouse events, so a true tap
+    // replays the same left-button sequence at release. Dispatching through
+    // the canvas (rather than calling scene methods) keeps every module-owned
+    // mousedown/mouseup/click listener in the normal order.
+    _dispatchTap(touch, endedAt) {
+        const canvas = this.resolveCanvas?.();
+        if (!canvas?.dispatchEvent) return;
+        const previous = this.lastTap;
+        const isDoubleTap = !!previous &&
+            previous.canvas === canvas &&
+            endedAt - previous.endedAt <= DOUBLE_TAP_MAX_MS &&
+            Math.hypot(
+                touch.clientX - previous.clientX,
+                touch.clientY - previous.clientY
+            ) <= DOUBLE_TAP_SLOP_PX;
+        const detail = isDoubleTap ? 2 : 1;
+        const common = {
+            bubbles: true,
+            cancelable: true,
+            view: this.view,
+            button: 0,
+            detail,
+            clientX: touch.clientX,
+            clientY: touch.clientY
+        };
+        for (const [type, buttons] of [
+            ['mousedown', 1],
+            ['mouseup', 0],
+            ['click', 0]
+        ]) {
+            const event = this.createMouseEvent?.(type, { ...common, buttons });
+            if (event) canvas.dispatchEvent(event);
+        }
+        if (isDoubleTap) {
+            const event = this.createMouseEvent?.('dblclick', {
+                ...common,
+                buttons: 0
+            });
+            if (event) canvas.dispatchEvent(event);
+            this.lastTap = null;
+        } else {
+            this.lastTap = {
+                canvas,
+                endedAt,
+                clientX: touch.clientX,
+                clientY: touch.clientY
+            };
         }
     }
 
@@ -261,6 +381,7 @@ export class TouchControls {
 
     _releaseAll() {
         this.gestures.clear();
+        this.lastTap = null;
         this.controller?.setMoveAxis(0, 0);
         this.controller?.setActionState('sprint', false);
         this.controller?.setActionState('up', false);
@@ -276,7 +397,7 @@ export class TouchControls {
         // touch-action on the canvas is what stops the browser claiming a drag
         // as a scroll or a pinch-zoom before preventDefault is ever consulted.
         style.textContent = `
-            canvas { touch-action: none; }
+            .grid-scene-canvas { touch-action: none; }
             .grid-touch-overlay {
                 position: fixed; inset: 0; pointer-events: none; z-index: 40;
             }

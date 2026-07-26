@@ -47,15 +47,16 @@ function buildControlsPage(grid) {
         rotateLeft: 'Rotate camera left',
         rotateRight: 'Rotate camera right',
         toggleHelp: 'Help window (this one)',
-        toggleMainMenu: 'Main menu',
+        toggleMainMenu: 'Profile menu (switch, create, lock, delete)',
         toggleSpaceMap: 'Space map',
         toggleObjectsMenu: 'Objects menu',
         toggleInventory: 'Inventory window',
-        toggleCyberdeck: 'Cyberdeck (profile, avatar, modules, data)',
-        toggleFriends: 'Friends list',
+        toggleCyberdeck: 'Cyberdeck (profile, avatar, settings, modules, data)',
+        toggleFriends: 'Friends window (list, requests, blocked)',
         toggleParty: 'Party list',
         toggleNetworkPanel: 'Network panel',
-        toggleConsole: 'Console'
+        toggleConsole: 'Console',
+        pushToTalk: 'Push to talk (hold) — no key by default'
     };
 
     const input = grid?.modules?.get?.('core.input');
@@ -112,8 +113,8 @@ function buildControlsPage(grid) {
             <tr><td class="help-keys-cell"><kbd>Double click</kbd></td><td>Free-look mode on empty space (pointer lock — <kbd>ESC</kbd> exits)</td></tr>
         </table>
         <p class="help-note">This list is live: it shows your current layout, including any keys you have
-        rebound. To change a binding, open the main menu (<kbd>ESC</kbd>) and go to the
-        <strong>Keybinds</strong> tab — see the “Custom Keybindings” help page.</p>
+        rebound. To change a binding, open the Cyberdeck (<kbd>C</kbd>) and go to
+        <strong>Settings → Keybinds</strong> — see the “Custom Keybindings” help page.</p>
     `;
     el.appendChild(mouse);
 
@@ -137,9 +138,9 @@ const BUILT_IN_HELP_PAGES = [
                     <kbd>SPACE</kbd> to fly up, <kbd>Z</kbd> to fly down,
                     and hold <kbd>L-SHIFT</kbd> to sprint. Double-tap <kbd>SPACE</kbd> to switch to
                     Walk Mode, where a single press jumps. Hold the right mouse button and drag to look around.</li>
-                <li><strong>Open the main menu</strong> — press <kbd>ESC</kbd> for spaces, settings, keybinds,
-                    and profile switching, locking, or creation.
-                    Press <kbd>C</kbd> for your profile, avatar, camera, modules, and local data.</li>
+                <li><strong>Open the profile menu</strong> — press <kbd>ESC</kbd> to switch, create, lock, or delete
+                    a profile. Press <kbd>C</kbd> for your Cyberdeck: profile, avatar, camera, settings,
+                    keybinds, widgets, modules, and local data.</li>
                 <li><strong>Explore spaces</strong> — press <kbd>M</kbd> to open the Space Map and hop between
                     your layers or visit the public Plaza.</li>
                 <li><strong>Go somewhere or spawn something</strong> — right-click empty ground to teleport there,
@@ -159,7 +160,8 @@ const BUILT_IN_HELP_PAGES = [
         blurb: 'Every key and mouse control, live from your current layout.',
         keywords: ['keys', 'keyboard', 'mouse', 'shortcuts', 'hotkeys', 'bindings', 'wasd'],
         searchText: 'Keyboard and mouse controls. Move forward backward strafe left right walk jump gravity fly up down '
-            + 'sprint rotate camera. Main menu space map objects menu inventory cyberdeck friends list network panel console '
+            + 'sprint rotate camera. Profile menu space map objects menu inventory cyberdeck settings keybinds rebind widgets '
+            + 'module settings friends list network panel console '
             + 'help window. Left click select interact, right drag look around, right click context menu, '
             + 'double Jump Fly Up toggles walk fly, double click free look pointer lock.',
         build: buildControlsPage
@@ -169,7 +171,8 @@ const BUILT_IN_HELP_PAGES = [
         icon: '🕹️',
         title: 'Movement & Camera',
         blurb: 'Walking, jumping, flying, and controlling your view.',
-        keywords: ['move', 'walk', 'jump', 'gravity', 'fly', 'camera', 'look', 'sprint', 'rotate', 'pointer lock', 'navigation'],
+        keywords: ['move', 'walk', 'jump', 'gravity', 'fly', 'camera', 'look', 'sprint', 'rotate',
+            'pointer lock', 'navigation', 'touch', 'joystick', 'phone', 'tablet'],
         html: `
             <h3>Moving</h3>
             <p><strong>Fly Mode</strong> lets you move freely in every direction. Double-tap your
@@ -193,6 +196,21 @@ const BUILT_IN_HELP_PAGES = [
                 <li>Looking up or down stops just short of straight vertical in both first and third
                     person, so the view never rolls over and reverses your mouse.</li>
             </ul>
+            <h3>Touch controls</h3>
+            <p>On a coarse-pointer phone or tablet, touch controls turn on automatically. Change
+                <strong>Cyberdeck → Settings → General → Controls → Touch controls</strong> to
+                On or Off when you want to override detection.</p>
+            <ul>
+                <li><strong>Tap the world</strong> — select an object.</li>
+                <li><strong>Double-tap</strong> — open or activate the object when it has a
+                    double-click action.</li>
+                <li><strong>Left half</strong> — drag a joystick from where your thumb lands; push it
+                    near full deflection to sprint.</li>
+                <li><strong>Right half</strong> — drag to look around.</li>
+                <li><strong>Either screen edge</strong> — slide up or down for altitude in Fly Mode.</li>
+            </ul>
+            <p>Only touches that begin on the 3D world are claimed, so windows keep their normal
+                controls and scrolling. A paired keyboard can be used at the same time as the joystick.</p>
             <h3>Camera view</h3>
             <p>Press <kbd>C</kbd> and open <strong>Avatar</strong> to switch between first- and third-person
             view, edit the third-person camera's XYZ position and rotation offsets, adjust the camera's
@@ -233,9 +251,10 @@ const BUILT_IN_HELP_PAGES = [
             </ul>
             <p>Placed windows keep their scrolling and resize handle. They cannot be minimized until they
             are brought back to the desktop.</p>
-            <h3>Main menu</h3>
-            <p>Press <kbd>ESC</kbd> to open the main menu for spaces, keybinds, and settings. Personal details,
-            camera controls, modules, and data management live in the Cyberdeck (<kbd>C</kbd>).</p>
+            <h3>Profile menu</h3>
+            <p>Press <kbd>ESC</kbd> to switch, create, lock, or delete a profile — that is all it holds. Settings,
+            keybinds, widgets, module settings, personal details, camera controls, modules, and data
+            management all live in the Cyberdeck (<kbd>C</kbd>).</p>
             <h3>Default window shortcuts</h3>
             <table class="help-table">
                 <tr><td class="help-keys-cell"><kbd>H</kbd></td><td>Help (this window)</td></tr>
@@ -265,7 +284,7 @@ const BUILT_IN_HELP_PAGES = [
             <ul>
                 <li><strong>Drag the header</strong> to undock a widget and place it freely on screen.</li>
                 <li><strong>Right-click</strong> a draggable widget to lock or unlock its movement.</li>
-                <li>Open <strong><kbd>ESC</kbd> → Settings → Widgets</strong> to show or hide configurable
+                <li>Open <strong><kbd>C</kbd> → Settings → Widgets</strong> to show or hide configurable
                     widgets and dock them at the top or bottom, aligned left, center, or right.</li>
                 <li>Use a widget's own header controls to collapse or dismiss it when those actions are available.</li>
             </ul>
@@ -288,10 +307,12 @@ const BUILT_IN_HELP_PAGES = [
         id: 'cyberdeck',
         icon: '🖥️',
         title: 'Cyberdeck',
-        blurb: 'Your profile, avatar, camera, live modules, and local data controls.',
+        blurb: 'Your profile, avatar, camera, settings, keybinds, live modules, and local data.',
         keywords: ['cyberdeck', 'profile', 'avatar', 'camera', 'fov', 'field of view', 'first person',
             'third person', 'walk mode', 'fly mode', 'module manager', 'install', 'reload', 'data',
-            'storage', 'transfer'],
+            'storage', 'transfer', 'settings', 'preferences', 'keybinds', 'rebind', 'widgets',
+            'module settings', 'startup', 'plaza', 'sound', 'volume', 'audio', 'microphone',
+            'speakers', 'push to talk', 'voice activation', 'mute'],
         html: `
             <p>Press <kbd>C</kbd> to open your <strong>Cyberdeck</strong>. It collects the controls and
             information tied to your identity and this device.</p>
@@ -310,6 +331,15 @@ const BUILT_IN_HELP_PAGES = [
                     in both Fly and Walk Mode and reset to 0. Disc changes are
                     part of your public presence, so other people in the space
                     see the same design.</li>
+                <li><strong>Settings</strong> — everything the <kbd>ESC</kbd> menu used to hold, in five
+                    sub-tabs. <strong>General</strong> covers mouse and touch controls, visual effects, selection colors,
+                    placement, inventory, object deletion, and which space Grid starts in.
+                    <strong>Keybinds</strong> is the key layout. <strong>Sound</strong> holds output
+                    levels, your microphone and speakers, and whether you talk on voice activation or
+                    push to talk — the round microphone button above the chat bubble does the same
+                    job on screen, and right-clicking it switches modes or hides it.
+                    <strong>Widgets</strong> shows, hides, and docks managed screen widgets.
+                    <strong>Module Settings</strong> collects the settings installed modules contribute.</li>
                 <li><strong>Modules</strong> — inspect live module state; enable, disable, reload, install, or
                     uninstall external modules. Drag a file or folder onto this tab to review its client entry
                     before install, and export portable source from external-module rows. Drag a module row into
@@ -367,9 +397,10 @@ const BUILT_IN_HELP_PAGES = [
             <p>When visiting another user, the Space Map shows their layers with your access level for
             each — from <em>Viewer</em> (look but don't touch) through <em>Editor</em> and <em>Admin</em>
             to <em>Owner</em>. Locked layers need the owner to grant you access.</p>
-            <p class="help-note">You can choose whether Grid starts in the Plaza or in your home layer from
-            the main menu (<kbd>ESC</kbd>). Under <strong>Settings → Widgets</strong>, you can also show,
-            hide, or reposition managed widgets such as the minimap and FPS counter.</p>
+            <p class="help-note">You can choose whether Grid starts in the Plaza or in your home layer under
+            <strong><kbd>C</kbd> → Settings → General → Startup Space</strong>. Under
+            <strong><kbd>C</kbd> → Settings → Widgets</strong>, you can also show, hide, or reposition managed
+            widgets such as the minimap and FPS counter.</p>
         `
     },
     {
@@ -426,7 +457,7 @@ const BUILT_IN_HELP_PAGES = [
                     <strong>Edit → Clone</strong>, or hold <kbd>ALT</kbd> while dragging to pull off a copy.</li>
                 <li><strong>Delete</strong> — press <kbd>DELETE</kbd> to remove the selected object or group.
                     Single- and multi-object confirmation warnings are configured separately under
-                    <strong>ESC → Settings → Object Deletion</strong>; group confirmation is on by default.</li>
+                    <strong>C → Settings → General → Object Deletion</strong>; group confirmation is on by default.</li>
                 <li><strong>Lock drag movement</strong> — use <strong>Edit → Lock Drag Movement</strong>
                     or the <strong>Lock movement</strong> toggle beside <strong>Hide object</strong> at the top
                     of an object’s Properties window to prevent accidental dragging.
@@ -489,7 +520,9 @@ const BUILT_IN_HELP_PAGES = [
                     stay off unless explicitly allowed.</li>
                 <li><strong>Motion, structure &amp; navigation</strong> — Transform Animator, Parent / Attachment,
                     Collider / Walkable Surface, and Portal / Spawn Point. These can animate transforms, make one
-                    object follow another, add Walk Mode floors or walls, and teleport the local user.</li>
+                    object follow another, add Walk Mode floors or walls, and teleport the local user. A portal can
+                    target a specific user's layer; a blank owner means the portal object's owner, and the normal
+                    layer permissions still decide whether entry succeeds.</li>
                 <li><strong>Interaction &amp; logic</strong> — Interaction Settings, Trigger / Actions, Trigger Volume,
                     Timer / Sequence, State Machine, and Behavior. Combine them to react to clicks, messages, or
                     entering a volume and then run ordered no-code component actions.</li>
@@ -550,7 +583,8 @@ const BUILT_IN_HELP_PAGES = [
             <p>New images and videos start without a bezel. Enable <strong>Bezel</strong> in Properties when you
             want the surrounding frame.</p>
             <p>New images and PDFs stand upright and face you. To place them face-up instead, enable
-            <strong>Spawn images and PDFs flat</strong> under <strong>Settings → Placement</strong>.</p>
+            <strong>Spawn images and PDFs flat</strong> under
+            <strong>Cyberdeck → Settings → General → Placement</strong>.</p>
             <p>Video autoplay makes one playback attempt when the object appears. Browser policy may block
             unmuted autoplay; if that happens, press Play. Models support GLB/GLTF, OBJ, STL, PLY, and FBX,
             with source up-axis and show-model controls in Properties. The model viewer also has an Auto-spin toggle.</p>
@@ -628,7 +662,7 @@ const BUILT_IN_HELP_PAGES = [
                 <li>Hold <kbd>ALT</kbd> while dropping to place a <strong>copy</strong> and keep the item
                     stored — handy for reusable copies.</li>
                 <li>Prefer copying as the default? Turn on <strong>“Copy items on drag out”</strong> in
-                    Settings (<kbd>ESC</kbd>) — then a normal drag places a copy and <kbd>ALT</kbd>-drag
+                    <kbd>C</kbd> → Settings → General → Inventory — then a normal drag places a copy and <kbd>ALT</kbd>-drag
                     moves the item out.</li>
                 <li><strong>Place in World</strong> in the right-click menu always moves the item out.</li>
                 <li><strong>Properties</strong> in a stored file's right-click menu sets optional spawn
@@ -712,7 +746,8 @@ const BUILT_IN_HELP_PAGES = [
         title: 'Profiles, Passwords & Recovery',
         blurb: 'Understand local identities, password scope, locking, and encrypted backups.',
         keywords: ['profile', 'identity', 'password', 'guest', 'full profile', 'security', 'vault',
-            'backup', 'import', 'recovery', 'lock', 'switch', 'argon2', 'encryption'],
+            'backup', 'import', 'recovery', 'lock', 'switch', 'argon2', 'encryption', 'discoverable',
+            'launch', 'command line', 'flag', 'kiosk'],
         html: `
             <p>Grid profiles are identities stored on this machine, not hosted accounts. A
             <strong>full profile</strong> must be unlocked before Grid starts its world and network. A
@@ -726,6 +761,16 @@ const BUILT_IN_HELP_PAGES = [
                     change a password, or export an encrypted identity backup.</li>
                 <li>Import a backup from the profile picker before Grid starts.</li>
             </ul>
+            <h3>Discoverability starts at the picker</h3>
+            <p>The <strong>Discoverable</strong> switch in the corner of the picker decides whether the profile
+            you are about to open is announced to the local network the moment it connects. It shows what that
+            profile saved last time, so a session you hid stays hidden the next time you launch, and the Network
+            panel (<kbd>N</kbd>) changes the same setting once you are inside.</p>
+            <h3>Launching straight into a guest</h3>
+            <p>The desktop app accepts <code>--guest</code> to open the guest profile without showing the
+            picker, and <code>--discoverable=off</code> (or <code>--hidden</code>) / <code>--discoverable</code>
+            to decide how that session starts. Switching or locking the profile always returns to the picker,
+            even in a window launched this way.</p>
             <h3>What the password protects</h3>
             <p>The password derives a key that encrypts and authenticates the profile's private signing key.
             It does <strong>not</strong> encrypt worlds, messages, inventory records, preferences, cached
@@ -768,7 +813,11 @@ const BUILT_IN_HELP_PAGES = [
         title: 'Network, Peers & Diagnostics',
         blurb: 'Inspect the backend connection, nearby peers, latency, and diagnostics.',
         keywords: ['network', 'websocket', 'connection', 'peer', 'discoverable', 'latency', 'jitter',
-            'packet loss', 'ping', 'diagnostics', 'retry', 'recent connections', 'server', 'status'],
+            'packet loss', 'ping', 'diagnostics', 'retry', 'recent connections', 'server', 'status',
+            'traffic', 'bandwidth', 'clock', 'sync', 'probe', 'blocked', 'events', 'log', 'export',
+            'firewall', 'windows', 'macos', 'administrator', 'admin', 'elevated', 'lan', 'local network',
+            'discovery', 'broadcast', 'port', '31200', '312', 'netsh', 'defender', 'not showing up',
+            'cannot see', 'no peers', 'unreachable'],
         html: `
             <p>After profile unlock, Grid connects to its configured backend for shared world state, chat,
             presence, file transfer coordination, and signaling. Press <kbd>N</kbd> to inspect connection health,
@@ -777,12 +826,60 @@ const BUILT_IN_HELP_PAGES = [
             <ul>
                 <li>Review connection state, latency, jitter, packet loss, and reconnect status.</li>
                 <li>Ping a peer, enter one of their available layers, or retry a failed connection.</li>
-                <li>Open diagnostics to inspect and export the current session's metrics and event log.</li>
+                <li>Open <strong>Diagnostics</strong> for the full picture.</li>
             </ul>
+            <h3>Diagnostics window</h3>
+            <p>Six panes over the same live connection. Every pane keeps working while the window is placed
+            into 3D space, and the selected pane is remembered across a reload.</p>
+            <ul>
+                <li><strong>Overview</strong> — connection state, headline metrics, a latency history graph,
+                    and pass/warn/fail health checks that name the threshold each one grades against.</li>
+                <li><strong>Link</strong> — probe statistics (median, p95, min/max, jitter, loss), the resolved
+                    endpoint and socket state, backoff, and a manual <strong>Probe now</strong>.</li>
+                <li><strong>Peers</strong> — connected peers with their identity, verification, and voice
+                    quality, plus blocked identities and remembered recent connections.</li>
+                <li><strong>Traffic</strong> — frames and bytes in each direction, broken down by message type,
+                    with resettable counters.</li>
+                <li><strong>Clock</strong> — server-clock synchronization, its offset and best round trip, and
+                    the recent samples behind them.</li>
+                <li><strong>Events</strong> — the network event log, filterable by group and free text.</li>
+            </ul>
+            <p><strong>Copy report</strong> puts a plain-text summary on the clipboard and
+            <strong>Export JSON</strong> writes the whole snapshot — metrics, samples, peers, and events — to a
+            file worth attaching to a bug report.</p>
             <h3>Discoverability is not offline mode</h3>
             <p><strong>Discoverable</strong> controls whether the server advertises you and includes ordinary
             peers in the roster. Turning it off does not disconnect the backend. The Network status widget offers
             the same retry and diagnostics shortcuts at a glance.</p>
+            <p>The setting is remembered per profile, so the state you leave is the state you come back to.
+            Starting hidden has to be decided before the session connects: the profile picker's corner switch
+            does that, as does launching with <code>--discoverable=off</code>. See <strong>Profiles, Passwords
+            &amp; Recovery</strong>.</p>
+            <h3>Finding people on the same network</h3>
+            <p>Each machine runs its own Grid server. They announce themselves to the local network by UDP
+            broadcast on port <strong>31200</strong>, then link to each other over TCP on the Grid server port
+            (<strong>312</strong> by default). Everything else — the peer roster, chat, presence, file transfer —
+            rides those server-to-server links.</p>
+            <p>Both steps need to arrive, so a peer that never appears is usually a firewall dropping
+            <em>incoming</em> connections on one machine. The symptom is one-sided or total: you may see them
+            while they cannot see you, or neither of you appears to the other. Grid retries and, if the machine
+            that would normally dial cannot get through, tries the connection from the other side instead — but
+            no application can grant itself an inbound firewall rule.</p>
+            <h3>Allowing Grid through a firewall</h3>
+            <p><strong>Windows.</strong> The first time Grid listens, Windows offers a Defender Firewall prompt;
+            accepting it needs an administrator. If it was dismissed, the allowance never got created and Grid
+            only discovers peers while run as administrator — which is worth fixing rather than living with.
+            Add the rule once from an <em>administrator</em> PowerShell or Command Prompt, substituting the real
+            path to the executable:</p>
+            <pre><code>netsh advfirewall firewall add rule name="Grid" dir=in action=allow program="C:\\Path\\To\\Grid.exe" enable=yes profile=private</code></pre>
+            <p><code>profile=private</code> keeps the allowance to networks marked private — home and office
+            rather than public Wi-Fi. Check that the network is actually classified private, or the rule will
+            not apply. After adding it, run Grid normally; administrator is no longer needed.</p>
+            <p><strong>macOS.</strong> Allow incoming connections when prompted, or add Grid under
+            <strong>System Settings → Network → Firewall → Options</strong>.</p>
+            <p class="help-note">A rule like this makes Grid reachable to other machines on that network. Add it
+            only on networks you trust, and prefer the program-scoped rule above to opening ports outright.
+            Running Grid as administrator is not a substitute — it grants far more than the mesh needs.</p>
             <p class="help-note">Voice media uses direct WebRTC connections where possible. Ordinary world,
             presence, and chat traffic uses WebSocket routing and may cross the server mesh.</p>
         `
@@ -792,7 +889,9 @@ const BUILT_IN_HELP_PAGES = [
         icon: '💬',
         title: 'Chat, Friends & Presence',
         blurb: 'Chatting, the friends list, parties, and seeing who is around.',
-        keywords: ['chat', 'message', 'friend', 'friends', 'party', 'presence', 'avatar', 'network', 'people', 'online'],
+        keywords: ['chat', 'message', 'friend', 'friends', 'party', 'presence', 'avatar', 'network', 'people',
+            'online', 'add friend', 'remove friend', 'friend request', 'block', 'blocked', 'unblock',
+            'public key', 'nearby', 'whisper', 'dm'],
         html: `
             <h3>Presence</h3>
             <p>Other users in your space appear as avatars that move in real time. Their name follows
@@ -803,10 +902,23 @@ const BUILT_IN_HELP_PAGES = [
             drag tabs to reorder them, and right-click a message author for user actions. Type in the
             message box and press <kbd>ENTER</kbd>. Your open tabs, their order, and drafts are saved to
             the current profile.</p>
-            <h3>Friends (<kbd>F</kbd>) and parties (<kbd>P</kbd>)</h3>
-            <p>The friends list shows people you have connected with. Form a party to stick together as a
-            group — the party list keeps your group visible on screen and party chat is available as a
-            chat tab. A friend's <strong>DM</strong> action opens their direct-message tab.</p>
+            <h3>Friends (<kbd>F</kbd>)</h3>
+            <p>The friends window has three tabs. <strong>Friends</strong> lists the people you have added,
+            with their status and per-friend actions — join, invite, DM, voice, share, and remove.
+            <strong>Requests</strong> holds incoming requests to accept, reject, or block, and requests you
+            have sent, which you can withdraw. <strong>Blocked</strong> lists everyone you have blocked, with
+            their full public key, and unblocks them.</p>
+            <p>Add someone two ways. <strong>Nearby</strong> offers people already discovered on your network,
+            leaving out anyone who is already a friend, already asked, blocked, or you. The key field takes a
+            pasted public key for somebody who is not currently visible — that request is held and sent the
+            moment they next appear, so it survives a restart.</p>
+            <p class="help-note">Nobody appearing under Nearby? Check that you are <strong>Discoverable</strong>
+            (<kbd>N</kbd>), then see <strong>Network, Peers &amp; Diagnostics</strong> for local-network
+            discovery and firewalls.</p>
+            <h3>Parties (<kbd>P</kbd>)</h3>
+            <p>Form a party to stick together as a group — the party list keeps your group visible on screen
+            and party chat is available as a chat tab. A friend's <strong>DM</strong> action opens their
+            direct-message tab.</p>
             <h3>Network panel (<kbd>N</kbd>)</h3>
             <p>Shows your connection status. Direct and room chat messages are cryptographically signed with
             the unlocked identity key and retain their signature with local history.</p>
@@ -873,7 +985,8 @@ const BUILT_IN_HELP_PAGES = [
             changed, and any action you do not want a key for can be left unbound.</p>
             <h3>How to rebind</h3>
             <ol>
-                <li>Press <kbd>ESC</kbd> to open the main menu and go to the <strong>Keybinds</strong> tab.</li>
+                <li>Press <kbd>C</kbd> to open the Cyberdeck and go to
+                    <strong>Settings → Keybinds</strong>.</li>
                 <li>Click the key slot next to the action you want to change.</li>
                 <li>Press the new key. Press <kbd>ESC</kbd> instead to cancel, or <kbd>Backspace</kbd> to
                     clear the slot.</li>
@@ -890,9 +1003,13 @@ const BUILT_IN_HELP_PAGES = [
                     and you are told what it was unbound from.</li>
                 <li>Your layout is <strong>saved automatically</strong> and restored next time you start
                     Grid, including the actions you left unbound.</li>
-                <li>The action that opens this menu always keeps at least one key — it is the only way back
-                    into the Keybinds tab.</li>
-                <li><strong>Reset to Defaults</strong> in the Keybinds tab restores the original layout and
+                <li>Two actions always keep at least one key: <em>toggleCyberdeck</em>, because the
+                    Cyberdeck holds the Keybinds tab, and <em>toggleMainMenu</em>,
+                    because the <kbd>ESC</kbd> menu is the only way to switch, create, lock, or delete a
+                    profile. If you do lose your way back, the <kbd>ESC</kbd> menu's
+                    <strong>Open Settings</strong> button opens the Cyberdeck on its Settings
+                    tab.</li>
+                <li><strong>Reset to Defaults</strong> above the Keybinds list restores the original layout and
                     brings back every cleared key.</li>
             </ul>
             <p class="help-note">This help window is the action called <em>toggleHelp</em> in the Keybinds list.</p>
@@ -925,7 +1042,8 @@ const BUILT_IN_HELP_PAGES = [
             before installing it.</p>
             <h3>Managing live modules</h3>
             <p>Open <strong>Cyberdeck → Modules</strong> to inspect state, enable/disable, reload, install, or
-            uninstall external modules. Drop a module file from the space, Inventory, or your computer to open
+            uninstall external modules. A module that documents itself shows a <strong>📖</strong> button on its
+            row that opens its pages in this manual. Drop a module file from the space, Inventory, or your computer to open
             a separate, scrollable review prompt; Grid does not execute it until you confirm Install. Developers
             can also use <code>mod list</code>, <code>mod install</code>, <code>mod reload</code>,
             <code>mod disable</code>, <code>mod enable</code>, and <code>mod unload</code> in the console.</p>
@@ -1014,7 +1132,7 @@ const HELP_PAGE_METADATA = {
     },
     'profiles-security': {
         section: 'Connect & Protect', order: 200,
-        related: ['cyberdeck', 'about', 'social']
+        related: ['cyberdeck', 'network', 'about', 'social']
     },
     'sharing-privacy': {
         section: 'Connect & Protect', order: 210,
@@ -1022,7 +1140,7 @@ const HELP_PAGE_METADATA = {
     },
     network: {
         section: 'Connect & Protect', order: 220,
-        related: ['social', 'voice', 'widgets']
+        related: ['social', 'voice', 'widgets', 'profiles-security']
     },
     social: {
         section: 'Connect & Protect', order: 230,

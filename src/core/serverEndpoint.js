@@ -40,28 +40,71 @@ export function isProxiedOrigin(location = globalThis.location) {
     return !isLoopbackHostname(location?.hostname || '');
 }
 
+function endpointProtocol(value, secureDefault = false) {
+    const normalized = String(value || '').trim().toLowerCase().replace(/:$/, '');
+    if (normalized === 'wss' || normalized === 'https') {
+        return { ws: 'wss', http: 'https:' };
+    }
+    if (normalized === 'ws' || normalized === 'http') {
+        return { ws: 'ws', http: 'http:' };
+    }
+    return secureDefault
+        ? { ws: 'wss', http: 'https:' }
+        : { ws: 'ws', http: 'http:' };
+}
+
+function endpointPort(value, fallback) {
+    const port = Number(value);
+    return Number.isInteger(port) && port > 0 && port <= 65535 ? port : fallback;
+}
+
+// Resolve storage and renderer WebSocket transport from one policy so query
+// overrides and proxy inference cannot silently send the two boot paths to
+// different machines.
+export function resolveServerEndpoint(location = globalThis.location, saved = {}) {
+    const params = new URLSearchParams(location?.search || '');
+    const hostParam = params.get('serverHost');
+    const portParam = params.get('serverPort');
+    const protocolParam = params.get('serverProtocol');
+    const explicit = !!(hostParam || portParam || protocolParam);
+    const securePage = location?.protocol === 'https:';
+    const proxied = isProxiedOrigin(location);
+
+    // A saved endpoint is a network-only preference from older builds. It may
+    // still be useful on a loopback page, but it must never override a proxied
+    // page's own atomic endpoint or a phone will dial its own localhost.
+    const baseProtocol = endpointProtocol(
+        proxied ? null : saved?.protocol,
+        securePage
+    );
+    const baseHost = proxied
+        ? location.hostname
+        : (saved?.host || location?.hostname || 'localhost');
+    const basePort = proxied
+        ? endpointPort(location.port, securePage ? 443 : 80)
+        : endpointPort(saved?.port, DEFAULT_SERVER_PORT);
+    const protocol = protocolParam
+        ? endpointProtocol(protocolParam, securePage)
+        : baseProtocol;
+
+    // Query parameters override one coordinate at a time. A phone opening
+    // ?serverPort=313 still means this proxied host on 313, not the phone's
+    // localhost; a protocol-only override likewise keeps the inferred host and
+    // port. Any override makes the storage URL absolute so it can actually
+    // express the requested endpoint.
+    return {
+        host: hostParam || baseHost,
+        port: portParam ? endpointPort(portParam, basePort) : basePort,
+        wsProtocol: protocol.ws,
+        httpProtocol: protocol.http,
+        sameOrigin: proxied && !explicit
+    };
+}
+
 // Base URL for /api/storage. Returns a root-relative path behind a proxy, an
 // absolute loopback URL otherwise; both interpolate the same way at call sites.
 export function resolveStorageApiBase(location = globalThis.location) {
-    const params = new URLSearchParams(location?.search || '');
-    const host = params.get('serverHost');
-    const portParam = params.get('serverPort');
-
-    // An explicit override names a server directly and outranks everything,
-    // including a proxy: that is what the multi-instance recipe depends on.
-    if (host || portParam) {
-        // serverProtocol is documented as ws|wss because NetworkManager owns
-        // the parameter, so the same switch has to pick the HTTP scheme here.
-        // Reading it as http|https instead silently downgrades an explicitly
-        // secure endpoint, and the browser then blocks the fetch as mixed
-        // content before the profile gate can finish.
-        const requested = params.get('serverProtocol');
-        const protocol = requested === 'wss' || requested === 'https' ? 'https:' : 'http:';
-        const port = portParam || DEFAULT_SERVER_PORT;
-        return `${protocol}//${host || 'localhost'}:${port}/api/storage`;
-    }
-
-    if (isProxiedOrigin(location)) return '/api/storage';
-
-    return `http://localhost:${DEFAULT_SERVER_PORT}/api/storage`;
+    const endpoint = resolveServerEndpoint(location);
+    if (endpoint.sameOrigin) return '/api/storage';
+    return `${endpoint.httpProtocol}//${endpoint.host}:${endpoint.port}/api/storage`;
 }

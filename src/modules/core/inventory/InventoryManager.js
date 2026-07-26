@@ -39,9 +39,9 @@ export class InventoryManager {
         this.grid = grid;
         this.items = [];
         this.prefs = { sortBy: 'name', sortDir: 'asc', view: 'grid' };
-        // User setting (Settings → Inventory): when true, dragging an item
-        // into the world places a copy by default and Alt moves it out —
-        // the reverse of the normal move/Alt-copy semantics.
+        // User setting (Cyberdeck → Settings → General → Inventory): when true,
+        // dragging an item into the world places a copy by default and Alt
+        // moves it out — the reverse of the normal move/Alt-copy semantics.
         this.copyOnDragOut = false;
         this.loaded = false;
         this._saving = Promise.resolve();

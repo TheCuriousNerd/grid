@@ -21,6 +21,30 @@ import {
 import { ModuleEntity } from '../src/modules/core/ui/ModuleEntity.js';
 import { computeCodeIntegrity } from '../src/core/ModuleManager.js';
 import { MainMenu } from '../src/modules/core/ui/MainMenu.js';
+import {
+    createGeneralPane,
+    createKeybindSection,
+    createKeybindsPane,
+    createModuleSettingsPane,
+    createSettingsView,
+    createWidgetsPane,
+    wouldStrandProtectedAction
+} from '../src/modules/core/ui/SettingsView.js';
+import {
+    createSoundPane,
+    describeDevices,
+    volumeToPercent
+} from '../src/modules/core/ui/SoundSettings.js';
+import {
+    mediaOutputLevel,
+    readSoundPreferences,
+    voiceOutputLevel
+} from '../src/core/soundPreferences.js';
+import {
+    applyMediaElementVolume,
+    setMediaVolume
+} from '../src/core/mediaVolume.js';
+import { SettingsRegistry } from '../src/modules/core/ui/SettingsRegistry.js';
 import { AvatarEntity } from '../src/modules/core/presence/entities/AvatarEntity.js';
 import { PresenceManager } from '../src/modules/core/presence/PresenceManager.js';
 
@@ -2065,6 +2089,63 @@ test('Cyberdeck surfaces load-order violations as row badges and a pane warn bar
     'clean rows carry no order badge');
 });
 
+test('Cyberdeck module rows open the manual pages their module registered', (t) => {
+    const harness = createHarness(t);
+    const opened = [];
+    const menus = [];
+    const notifications = [];
+    harness.cyberdeck._notify = (message) => notifications.push(message);
+    const baseGet = harness.grid.modules.get;
+    harness.grid.modules.get = (id) => {
+        if (id !== 'core.ui') return baseGet(id);
+        return {
+            api: {
+                listHelpPages: () => [
+                    { id: 'ext.solo:manual', title: 'Solo', icon: '📘', owner: 'ext.solo', listed: true },
+                    { id: 'ext.multi:manual', title: 'Multi', icon: '📗', owner: 'ext.multi', listed: true },
+                    { id: 'ext.multi:tuning', title: 'Tuning', icon: '📗', owner: 'ext.multi', listed: true },
+                    { id: 'ext.multi:internal', title: 'Internal', owner: 'ext.multi', listed: false },
+                    { id: 'objects', title: 'World Objects', owner: 'core.ui', listed: true }
+                ],
+                openHelpPage: (pageId) => {
+                    opened.push(pageId);
+                    return pageId !== 'ext.multi:tuning';
+                },
+                showContextMenu: (x, y, items) => menus.push({ x, y, items })
+            }
+        };
+    };
+    harness.grid.modules.list = () => [
+        { id: 'core.ui', state: 'active', manifest: { type: 'core' } },
+        { id: 'ext.solo', state: 'active', manifest: { type: 'user' } },
+        { id: 'ext.multi', state: 'active', manifest: { type: 'user' } },
+        { id: 'ext.quiet', state: 'active', manifest: { type: 'user' } }
+    ];
+
+    const pane = renderModulesPane(harness);
+    const manualBtn = (id) => moduleRowByName(pane, id)
+        .querySelectorAll('.cyb-btn-icon')
+        .find((btn) => btn.textContent === '📖') || null;
+
+    assert.equal(manualBtn('ext.quiet'), null, 'a module with no pages gets no button');
+    assert.equal(manualBtn('core.ui'), null,
+        'the built-in manual is the whole Help window, not a module row button');
+    assert.match(manualBtn('ext.solo').title, /Solo/);
+
+    manualBtn('ext.solo').click();
+    assert.deepEqual(opened, ['ext.solo:manual'], 'a single page opens straight into Help');
+    assert.deepEqual(menus, [], 'and needs no menu');
+
+    manualBtn('ext.multi').click();
+    assert.deepEqual(menus.at(-1).items.map((item) => item.label), ['Multi', 'Tuning'],
+        'several pages are offered; an unlisted subpage is not an entry point');
+
+    menus.at(-1).items[1].action();
+    assert.deepEqual(opened, ['ext.solo:manual', 'ext.multi:tuning']);
+    assert.ok(notifications.some((text) => /“Tuning” is no longer registered/.test(text)),
+        'a page that vanished between the render and the click is reported');
+});
+
 test('Cyberdeck Walk Mode uses the live scene API and synchronizes every open copy', (t) => {
     const harness = createHarness(t);
     const info = {
@@ -2595,23 +2676,1071 @@ test('Cyberdeck guest security section offers an in-place profile upgrade', (t) 
     assert.equal(section.querySelector('.cyb-password-form').hidden, true);
 });
 
-test('Escape menu exposes switch, create, and lock profile actions', async (t) => {
+// --- Settings tab (moved here from the Escape menu) ---
+
+function settingsHarness(t, {
+    settings = {},
+    widgets = [],
+    bindings = [],
+    actions = null,
+    startupPreference = 'layer0',
+    // Sound: null leaves the module absent, which is what the pane has to
+    // survive on a build without voice or audio.
+    audioDevices = null,
+    canSelectOutputDevice = true,
+    microphoneEnabled = false,
+    microphoneError = null,
+    voiceLoaded = true,
+    touchControlsMode = 'auto'
+} = {}) {
+    const previousDocument = globalThis.document;
+    const document = new FakeDocument();
+    globalThis.document = document;
+    t.after(() => {
+        if (previousDocument === undefined) delete globalThis.document;
+        else globalThis.document = previousDocument;
+    });
+
+    // Node exposes navigator through an accessor, so it can only be swapped by
+    // redefining the property.
+    const previousNavigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+    Object.defineProperty(globalThis, 'navigator', {
+        configurable: true,
+        writable: true,
+        value: audioDevices
+            ? { mediaDevices: { enumerateDevices: async () => audioDevices.map((d) => ({ ...d })) } }
+            : {}
+    });
+    t.after(() => {
+        if (previousNavigator) Object.defineProperty(globalThis, 'navigator', previousNavigator);
+        else delete globalThis.navigator;
+    });
+
+    const writes = [];
+    const events = [];
+    const moduleListeners = new Map();
+    const widgetCalls = [];
+    const bindingCalls = [];
+    const notifications = [];
+    const stored = { ...settings };
+    const voiceCalls = [];
+    const voiceListeners = new Map();
+    let startup = startupPreference;
+    let micOn = microphoneEnabled;
+    let voiceUp = voiceLoaded;
+    let currentTouchMode = touchControlsMode;
+    const emitVoice = (event) => {
+        for (const cb of [...(voiceListeners.get(event) || [])]) cb({});
+    };
+
+    // Untagged by default so assertions stay literal; a test that cares which
+    // instance was written to swaps in a tagged one.
+    const makeInputApi = (tag = null) => {
+        const record = (entry) => bindingCalls.push(tag ? { ...entry, tag } : entry);
+        return {
+            getBindings: () => bindings.map((binding) => ({ ...binding })),
+            getActions: () => actions ?? [...new Set(bindings.map(({ action }) => action))],
+            getTouchControls: () => ({ mode: currentTouchMode, active: currentTouchMode === 'on' }),
+            setTouchControls(mode) {
+                currentTouchMode = ['auto', 'on', 'off'].includes(mode) ? mode : 'auto';
+                record({ op: 'touch', mode: currentTouchMode });
+                return { mode: currentTouchMode, active: currentTouchMode === 'on' };
+            },
+            removeBinding(key) { record({ op: 'remove', key }); },
+            addBinding(key, action) { record({ op: 'add', key, action }); return null; },
+            rebindKey(from, to) { record({ op: 'rebind', from, to }); return null; },
+            resetBindings() { record({ op: 'reset' }); }
+        };
+    };
+    let inputApi = makeInputApi();
+
+    const grid = {
+        modules: {
+            get(id) {
+                if (id === 'core.storage') {
+                    return { api: {
+                        getUserSettings: async () => ({ ...stored }),
+                        setUserSetting: async (key, value) => {
+                            writes.push({ key, value });
+                            stored[key] = value;
+                            return true;
+                        }
+                    } };
+                }
+                if (id === 'core.ui') {
+                    return {
+                        settingsRegistry: grid._settingsRegistry || null,
+                        api: {
+                            listWidgets: () => widgets.map((widget) => ({ ...widget })),
+                            setWidgetVisible: (widgetId, visible) =>
+                                widgetCalls.push({ op: 'visible', widgetId, visible }),
+                            setWidgetPlacement: (widgetId, placement) =>
+                                widgetCalls.push({ op: 'placement', widgetId, placement }),
+                            showNotification: (message) => notifications.push(message)
+                        }
+                    };
+                }
+                if (id === 'core.input') return { api: inputApi };
+                if (id === 'core.audio') {
+                    return { api: { canSelectOutputDevice: () => canSelectOutputDevice } };
+                }
+                if (id === 'core.voice') {
+                    if (!voiceUp) return null;
+                    return { api: {
+                        on: (event, cb) => {
+                            if (!voiceListeners.has(event)) voiceListeners.set(event, new Set());
+                            voiceListeners.get(event).add(cb);
+                        },
+                        off: (event, cb) => voiceListeners.get(event)?.delete(cb),
+                        isEnabled: () => micOn,
+                        async enableMicrophone() {
+                            voiceCalls.push({ op: 'enable' });
+                            if (microphoneError) throw new Error(microphoneError);
+                            micOn = true;
+                            return {};
+                        },
+                        disableMicrophone() {
+                            voiceCalls.push({ op: 'disable' });
+                            micOn = false;
+                        }
+                    } };
+                }
+                if (id === 'core.spaces') {
+                    return { api: {
+                        getStartupPreference: async () => startup,
+                        setStartupPreference: async (value) => { startup = value; return true; }
+                    } };
+                }
+                return null;
+            },
+            on(event, listener) {
+                if (!moduleListeners.has(event)) moduleListeners.set(event, new Set());
+                moduleListeners.get(event).add(listener);
+            },
+            off(event, listener) { moduleListeners.get(event)?.delete(listener); },
+            emit(event, payload) {
+                events.push({ event, payload });
+                for (const listener of [...(moduleListeners.get(event) || [])]) listener(payload);
+            }
+        }
+    };
+
+    return {
+        grid, document, writes, events, widgetCalls, bindingCalls, notifications,
+        voiceCalls, inputApi,
+        loadVoice: () => {
+            voiceUp = true;
+            grid.modules.emit('module:loaded', { id: 'core.voice' });
+        },
+        setMicrophoneEnabled: (on) => {
+            micOn = on === true;
+            emitVoice(micOn ? 'microphone-enabled' : 'microphone-disabled');
+        },
+        // Stand in for a core.input hot reload: modules.get returns the new
+        // instance from here on, exactly as it would after a swap.
+        swapInput: (tag) => { inputApi = makeInputApi(tag); },
+        getStartup: () => startup
+    };
+}
+
+const flush = () => new Promise((resolve) => setImmediate(resolve));
+
+test('Cyberdeck Settings persists custom shader consent and flat image/PDF placement', async (t) => {
+    const harness = settingsHarness(t, {
+        settings: {
+            doubleClickMouseLook: true,
+            allowSpaceCameraEffects: true,
+            allowAuthoredCameras: false,
+            allowCustomShaders: false,
+            inventoryCopyOnDragOut: false,
+            spawnImagesAndPdfsFlat: false,
+            confirmSingleObjectDelete: false,
+            confirmGroupObjectDelete: true
+        }
+    });
+
+    const pane = createGeneralPane(harness.grid);
+    await pane._ready;
+
+    const inputs = pane.querySelectorAll('input');
+    const toggles = inputs.filter((input) => input.type === 'checkbox');
+    const settingText = pane.querySelectorAll('div').map((element) => element.textContent);
+    assert.equal(inputs.filter((input) => input.type === 'color').length, 2);
+    assert.ok(settingText.includes('Authored cameras'));
+    assert.ok(settingText.includes('Custom shaders'));
+    assert.ok(settingText.some((value) => value.includes('authored material and camera GLSL')));
+    assert.equal(toggles[1].checked, true, 'space camera effects are locally allowed');
+    assert.equal(toggles[2].checked, false, 'authored cameras require explicit consent');
+    assert.equal(toggles[3].checked, false, 'custom shaders require explicit consent');
+    assert.equal(toggles[4].checked, false);
+    assert.equal(toggles[6].checked, false, 'single-object delete confirmation defaults off');
+    assert.equal(toggles[7].checked, true, 'group delete confirmation defaults on');
+    assert.ok(settingText.includes('Confirm deleting one object'));
+    assert.ok(settingText.includes('Confirm deleting multiple objects'));
+
+    toggles[2].checked = true;
+    toggles[2].dispatch('change');
+    await flush();
+
+    toggles[4].checked = true;
+    toggles[4].dispatch('change');
+    await flush();
+    assert.deepEqual(harness.writes, [
+        { key: 'allowAuthoredCameras', value: true },
+        { key: 'spawnImagesAndPdfsFlat', value: true }
+    ]);
+    assert.deepEqual(harness.events, [
+        {
+            event: 'settings:changed',
+            payload: { key: 'allowAuthoredCameras', value: true }
+        },
+        {
+            event: 'settings:changed',
+            payload: { key: 'spawnImagesAndPdfsFlat', value: true }
+        }
+    ]);
+});
+
+test('Cyberdeck General exposes the persisted touch-control mode', async (t) => {
+    const harness = settingsHarness(t, { touchControlsMode: 'off' });
+    const pane = createGeneralPane(harness.grid, {
+        notify: (message) => harness.notifications.push(message)
+    });
+    await pane._ready;
+
+    const select = pane.querySelector('.cyb-touch-controls-select');
+    assert.ok(select);
+    assert.equal(select.value, 'off');
+    assert.deepEqual(select.querySelectorAll('option').map((option) => option.textContent),
+        ['Auto', 'On', 'Off']);
+
+    select.value = 'on';
+    select.dispatch('change');
+    assert.deepEqual(harness.bindingCalls, [{ op: 'touch', mode: 'on' }]);
+    assert.equal(harness.notifications.at(-1), 'Touch controls: on');
+});
+
+test('Cyberdeck Settings owns the startup space that used to live in Spaces & Layers', async (t) => {
+    const harness = settingsHarness(t, { startupPreference: 'plaza' });
+
+    const pane = createGeneralPane(harness.grid);
+    await pane._ready;
+    await flush();
+
+    const box = pane.querySelector('.cyb-startup-plaza-toggle');
+    assert.ok(box, 'the startup space setting is rendered');
+    assert.equal(box.checked, true, 'the stored plaza preference is reflected');
+    assert.equal(box.disabled, false, 'the control unlocks once the preference is known');
+
+    box.checked = false;
+    box.dispatch('change');
+    await flush();
+    assert.equal(harness.getStartup(), 'layer0',
+        'unchecking stores the home-layer value the engine boot path reads');
+});
+
+test('Cyberdeck Settings keybinds refuse to strand either door back in', async (t) => {
+    // toggleCyberdeck is the only way back to this editor, and toggleMainMenu
+    // is the only way to switch, create, lock, or delete a profile.
+    const harness = settingsHarness(t, {
+        bindings: [
+            { key: 'KeyC', action: 'toggleCyberdeck' },
+            { key: 'Escape', action: 'toggleMainMenu' },
+            { key: 'KeyH', action: 'toggleHelp' }
+        ]
+    });
+
+    const section = createKeybindSection(harness.grid, {
+        notify: (message) => harness.notifications.push(message)
+    });
+
+    const clearButtons = section.querySelectorAll('.cyb-keybind-clear');
+    assert.equal(clearButtons.length, 3, 'one clear control per bound key');
+
+    clearButtons[0].click(); // the deck's only key
+    assert.deepEqual(harness.bindingCalls, [],
+        'the last key for toggleCyberdeck is never removed');
+    assert.match(harness.notifications.at(-1), /reopen the Cyberdeck/);
+
+    section.querySelectorAll('.cyb-keybind-clear')[1].click(); // the menu's only key
+    assert.deepEqual(harness.bindingCalls, [],
+        'the last key for toggleMainMenu is never removed either');
+    assert.match(harness.notifications.at(-1), /switch, create, lock, or delete a profile/);
+
+    section.querySelectorAll('.cyb-keybind-clear')[2].click(); // toggleHelp
+    assert.deepEqual(harness.bindingCalls, [{ op: 'remove', key: 'KeyH' }],
+        'an ordinary action still clears');
+    assert.match(harness.notifications.at(-1), /"toggleHelp" is now unbound/);
+});
+
+test('Rebinding cannot steal a protected action\'s last key', (t) => {
+    const harness = settingsHarness(t, {
+        bindings: [
+            { key: 'KeyC', action: 'toggleCyberdeck' },
+            { key: 'Escape', action: 'toggleMainMenu' },
+            { key: 'KeyG', action: 'toggleHelp' },
+            { key: 'KeyJ', action: 'toggleHelp' }
+        ]
+    });
+    const api = { api: harness.inputApi };
+
+    assert.equal(wouldStrandProtectedAction(api, 'KeyC', 'toggleHelp'), 'toggleCyberdeck');
+    assert.equal(wouldStrandProtectedAction(api, 'Escape', 'toggleHelp'), 'toggleMainMenu');
+    assert.equal(wouldStrandProtectedAction(api, 'KeyG', 'toggleCyberdeck'), null,
+        'stealing from an action with keys to spare is fine');
+    assert.equal(wouldStrandProtectedAction(api, 'KeyC', 'toggleCyberdeck'), null,
+        'a protected action may still move its own key');
+    assert.equal(wouldStrandProtectedAction(api, 'KeyZ', 'toggleHelp'), null,
+        'an unbound key strands nothing');
+});
+
+test('Only one keybind slot is armed at a time across every open deck', (t) => {
+    const harness = settingsHarness(t, {
+        bindings: [
+            { key: 'KeyC', action: 'toggleCyberdeck' },
+            { key: 'KeyH', action: 'toggleHelp' }
+        ]
+    });
+    const listeners = [];
+    const previousWindow = globalThis.window;
+    globalThis.window = {
+        addEventListener: (type, fn, capture) => listeners.push({ type, fn, capture }),
+        removeEventListener: (type, fn) => {
+            const index = listeners.findIndex((entry) => entry.fn === fn);
+            if (index >= 0) listeners.splice(index, 1);
+        }
+    };
+    t.after(() => {
+        if (previousWindow === undefined) delete globalThis.window;
+        else globalThis.window = previousWindow;
+    });
+
+    // Two decks, each showing the keybind editor.
+    const deckA = createKeybindSection(harness.grid);
+    const deckB = createKeybindSection(harness.grid);
+    const armFirstSlot = (section) => {
+        const row = section.querySelectorAll('.cyb-keybind-item')[0];
+        row.querySelectorAll('.cyb-keybind-key')[0].onclick();
+        return row;
+    };
+
+    const rowA = armFirstSlot(deckA);
+    assert.equal(listeners.length, 1);
+    assert.match(rowA.querySelector('.cyb-keybind-label').textContent, /Press a key/);
+
+    const rowB = armFirstSlot(deckB);
+    assert.equal(listeners.length, 1,
+        'arming a slot in the second deck disarms the first');
+    assert.equal(rowA.className.includes('cyb-keybind-listening'), false,
+        'the disarmed slot stops looking armed');
+    assert.equal(rowA.querySelector('.cyb-keybind-label').textContent, 'C',
+        'and gets its original key label back');
+    assert.ok(rowB.className.includes('cyb-keybind-listening'));
+
+    // One keystroke reaches exactly one editor, so only one action rebinds.
+    listeners[0].fn({
+        code: 'KeyJ', preventDefault() {}, stopPropagation() {}
+    });
+    assert.deepEqual(harness.bindingCalls, [{ op: 'rebind', from: 'KeyC', to: 'KeyJ' }]);
+});
+
+test('An armed keybind slot writes to core.input as it is when the key lands', (t) => {
+    const harness = settingsHarness(t, {
+        bindings: [
+            { key: 'KeyC', action: 'toggleCyberdeck' },
+            { key: 'KeyH', action: 'toggleHelp' }
+        ]
+    });
+    const listeners = [];
+    const previousWindow = globalThis.window;
+    globalThis.window = {
+        addEventListener: (type, fn) => listeners.push({ type, fn }),
+        removeEventListener: (type, fn) => {
+            const index = listeners.findIndex((entry) => entry.fn === fn);
+            if (index >= 0) listeners.splice(index, 1);
+        }
+    };
+    t.after(() => {
+        if (previousWindow === undefined) delete globalThis.window;
+        else globalThis.window = previousWindow;
+    });
+
+    const section = createKeybindSection(harness.grid);
+    // Arm the toggleHelp slot, then hot-swap core.input underneath it. The
+    // deck deliberately defers its refresh while a capture is live, so the
+    // armed closure outlives the module it was opened against.
+    section.querySelectorAll('.cyb-keybind-item')[1]
+        .querySelectorAll('.cyb-keybind-key')[0].onclick();
+    harness.swapInput('reloaded');
+
+    listeners[0].fn({ code: 'KeyN', preventDefault() {}, stopPropagation() {} });
+    assert.deepEqual(harness.bindingCalls,
+        [{ op: 'rebind', from: 'KeyH', to: 'KeyN', tag: 'reloaded' }],
+        'the rebind lands on the live module, not the disposed one');
+});
+
+test('An armed keybind slot gives up quietly if core.input goes away', (t) => {
+    const harness = settingsHarness(t, {
+        bindings: [{ key: 'KeyH', action: 'toggleHelp' }]
+    });
+    const listeners = [];
+    const previousWindow = globalThis.window;
+    globalThis.window = {
+        addEventListener: (type, fn) => listeners.push({ type, fn }),
+        removeEventListener: (type, fn) => {
+            const index = listeners.findIndex((entry) => entry.fn === fn);
+            if (index >= 0) listeners.splice(index, 1);
+        }
+    };
+    t.after(() => {
+        if (previousWindow === undefined) delete globalThis.window;
+        else globalThis.window = previousWindow;
+    });
+
+    const section = createKeybindSection(harness.grid);
+    section.querySelectorAll('.cyb-keybind-key')[0].onclick();
+    harness.grid.modules.get = () => null; // core.input unloaded mid-capture
+
+    assert.doesNotThrow(() =>
+        listeners[0].fn({ code: 'KeyN', preventDefault() {}, stopPropagation() {} }));
+    assert.deepEqual(harness.bindingCalls, []);
+    assert.equal(listeners.length, 0, 'and the capture releases its listener');
+});
+
+test('Cyberdeck Settings keybinds list actions the user cleared completely', (t) => {
+    const harness = settingsHarness(t, {
+        bindings: [{ key: 'KeyC', action: 'toggleCyberdeck' }],
+        actions: ['toggleCyberdeck', 'toggleHelp']
+    });
+
+    const section = createKeybindSection(harness.grid);
+    const rows = section.querySelectorAll('.cyb-keybind-item');
+    assert.equal(rows.length, 2, 'an unbound action keeps its row');
+    assert.ok(section.querySelector('.cyb-keybind-note'),
+        'the cleared action is marked unbound so it can be rebound');
+    // Two slots per row, and the unbound row's are both empty placeholders.
+    assert.equal(rows[1].querySelectorAll('.cyb-keybind-empty').length, 2);
+});
+
+test('Cyberdeck Settings widget rows drive visibility and placement', (t) => {
+    const harness = settingsHarness(t, {
+        widgets: [
+            {
+                id: 'core.ui:minimap', label: 'Minimap', description: 'Overhead map',
+                configurable: true, visible: false, placement: 'bottom-right'
+            },
+            {
+                id: 'core.ui:fps', label: 'FPS', configurable: true,
+                visible: true, placement: 'top-right'
+            },
+            { id: 'hidden', label: 'Not configurable', configurable: false, visible: true }
+        ]
+    });
+
+    const pane = createWidgetsPane(harness.grid);
+    const boxes = pane.querySelectorAll('.cyb-widget-visibility-toggle');
+    assert.equal(boxes.length, 2, 'only configurable widgets are listed');
+    assert.deepEqual(boxes.map((box) => box.dataset.widgetId),
+        ['core.ui:fps', 'core.ui:minimap'], 'rows are sorted by label');
+
+    boxes[1].checked = true;
+    boxes[1].dispatch('change');
+    const select = pane.querySelectorAll('select')[1];
+    select.value = 'top-left';
+    select.dispatch('change');
+
+    assert.deepEqual(harness.widgetCalls, [
+        { op: 'visible', widgetId: 'core.ui:minimap', visible: true },
+        { op: 'placement', widgetId: 'core.ui:minimap', placement: 'top-left' }
+    ]);
+});
+
+test('Toggling a minimized deck restores it instead of closing it', () => {
+    // A minimized deck is still in windowManager.windows and still matches the
+    // desktop lookup, so a toggle that only closes throws away a window the
+    // user merely parked in the dock.
+    const events = [];
+    const deck = {
+        kind: 'cyberdeck',
+        entityId: null,
+        params: { user: 'me-key' },
+        minimized: true,
+        activate() {
+            events.push('activate');
+            this.minimized = false;
+        },
+        close() {
+            events.push('close');
+            windows.delete(this);
+        }
+    };
+    const windows = new Set([deck]);
+    let opens = 0;
+    const cyberdeck = Object.assign(Object.create(CyberdeckWindow.prototype), {
+        grid: {
+            modules: {
+                get: (id) => (id === 'core.users'
+                    ? { api: { getCurrentUser: () => ({ publicKey: 'me-key' }) } }
+                    : null)
+            }
+        },
+        windowManager: { windows },
+        open() { opens++; }
+    });
+
+    cyberdeck.toggle();
+    assert.deepEqual(events, ['activate'], 'the dock entry is restored and focused');
+    assert.equal(deck.minimized, false, 'so the deck comes back out of the dock');
+    assert.equal(windows.has(deck), true, 'rather than being closed outright');
+    assert.equal(opens, 0, 'and the live window is reused, not reopened');
+
+    // The same key on the now-visible deck still dismisses it, and with no
+    // desktop copy left it opens a fresh one.
+    cyberdeck.toggle();
+    assert.deepEqual(events, ['activate', 'close']);
+    cyberdeck.toggle();
+    assert.equal(opens, 1);
+});
+
+test('Closing a deck tears down its panes so a pending capture cannot outlive it', (t) => {
+    const harness = createHarness(t);
+    // The panes themselves are covered elsewhere; this is about the teardown
+    // the window contract runs when its element goes away for good.
+    harness.cyberdeck._render = () => {};
+    const options = harness.cyberdeck._buildOptions({ user: 'me', tab: 'profile' });
+    const root = options.content;
+
+    // A real settings view, so the close path exercises its actual teardown.
+    const settings = createSettingsView(harness.grid);
+    assert.equal(typeof settings._disposeSettingsView, 'function');
+    let disposedSettings = 0;
+    const realDispose = settings._disposeSettingsView;
+    settings._disposeSettingsView = () => { disposedSettings++; realDispose(); };
+
+    let disposedData = 0;
+    const data = harness.document.createElement('div');
+    data.className = 'file-data-manager';
+    data._disposeFileDataView = () => { disposedData++; };
+    root.append(settings, data);
+
+    harness.windowManager.create(options).close();
+    assert.equal(disposedSettings, 1, 'the settings view releases its key capture');
+    assert.equal(disposedData, 1, 'the data view stops polling');
+});
+
+test('Reopening the deck restores it when it sits minimized in the dock', (t) => {
+    const previousMouseEvent = globalThis.MouseEvent;
+    if (previousMouseEvent === undefined) {
+        globalThis.MouseEvent = class { constructor(type) { this.type = type; } };
+    }
+    t.after(() => {
+        if (previousMouseEvent === undefined) delete globalThis.MouseEvent;
+        else globalThis.MouseEvent = previousMouseEvent;
+    });
+
+    // A minimized window is still live and still found by the reuse lookup,
+    // so raising its z-index alone leaves a hidden element and hands the
+    // caller a window that never appeared.
+    const dispatched = [];
+    const existing = {
+        kind: 'cyberdeck',
+        entityId: null,
+        params: { user: 'me-key' },
+        minimized: true,
+        restore() { this.minimized = false; },
+        el: {
+            dispatchEvent: (event) => dispatched.push(event.type),
+            querySelector: () => null
+        }
+    };
+    const cyberdeck = Object.assign(Object.create(CyberdeckWindow.prototype), {
+        grid: {
+            modules: {
+                get: (id) => (id === 'core.users'
+                    ? { api: { getCurrentUser: () => ({ publicKey: 'me-key' }) } }
+                    : null)
+            }
+        },
+        windowManager: { windows: new Set([existing]) }
+    });
+
+    const opened = cyberdeck.open(null, 'settings');
+
+    assert.equal(opened, existing, 'the desktop deck is reused, not duplicated');
+    assert.equal(existing.minimized, false, 'and comes back out of the dock');
+    assert.deepEqual(dispatched, ['mousedown'], 'still raised to the front');
+});
+
+test('Cyberdeck syncs widget checkboxes in place instead of re-rendering', (t) => {
+    // Both start visible, and only 'a' is synced off: a sync that ignored the
+    // id would drag 'b' off with it.
+    const harness = settingsHarness(t, {
+        widgets: [
+            { id: 'a', label: 'A', configurable: true, visible: true, placement: 'top-left' },
+            { id: 'b', label: 'B', configurable: true, visible: true, placement: 'top-left' }
+        ]
+    });
+    harness.document.body.appendChild(createWidgetsPane(harness.grid));
+
+    const cyberdeck = Object.create(CyberdeckWindow.prototype);
+    cyberdeck._syncWidgetVisibility('a', false);
+
+    const boxes = harness.document.body.querySelectorAll('.cyb-widget-visibility-toggle');
+    assert.equal(boxes.find((box) => box.dataset.widgetId === 'a').checked, false);
+    assert.equal(boxes.find((box) => box.dataset.widgetId === 'b').checked, true,
+        'other widgets keep their own state');
+    assert.deepEqual(harness.widgetCalls, [],
+        'syncing reflects a change that already happened; it does not re-issue it');
+});
+
+test('Cyberdeck Settings sub-tabs report the selection so a placed deck can restore it', (t) => {
+    const harness = settingsHarness(t);
+    const seen = [];
+
+    const view = createSettingsView(harness.grid, {
+        onTabChange: (tab) => seen.push(tab)
+    });
+    const tabs = view.querySelectorAll('.cyb-subtab');
+    assert.deepEqual(tabs.map((tab) => tab.textContent),
+        ['General', 'Keybinds', 'Sound', 'Widgets', 'Module Settings']);
+    assert.deepEqual(seen, ['general'], 'the default selection is reported once');
+    assert.equal(tabs[0].getAttribute('aria-selected'), 'true');
+
+    tabs[3].dispatch('click');
+    assert.deepEqual(seen, ['general', 'widgets']);
+    assert.equal(view.querySelectorAll('.cyb-subtab')[3].getAttribute('aria-selected'), 'true');
+
+    // An unknown stored sub-tab falls back rather than rendering nothing.
+    const restored = createSettingsView(harness.grid, { initialTab: 'nope' });
+    assert.equal(restored.querySelectorAll('.cyb-subtab')[0].getAttribute('aria-selected'), 'true');
+});
+
+// --- Settings → Keybinds and Settings → Sound ---
+
+test('Keybinds is its own sub-tab, and General no longer carries the editor', async (t) => {
+    const harness = settingsHarness(t, {
+        bindings: [{ key: 'KeyC', action: 'toggleCyberdeck' }]
+    });
+
+    const general = createGeneralPane(harness.grid);
+    await general._ready;
+    assert.equal(general.querySelector('.cyb-keybinds'), null,
+        'the key layout no longer sits behind every other preference');
+
+    const keybinds = createKeybindsPane(harness.grid, {
+        notify: (message) => harness.notifications.push(message)
+    });
+    assert.ok(keybinds.querySelector('.cyb-keybinds'), 'the editor moved here intact');
+    assert.ok(keybinds.querySelector('.cyb-keybind-item'));
+    // The sub-tab shell disposes the pane, so a pending capture has to be
+    // reachable from it or the window listener outlives the tab.
+    assert.equal(typeof keybinds._dispose, 'function');
+});
+
+test('Sound levels preview on drag and only commit on release', async (t) => {
+    const harness = settingsHarness(t, {
+        settings: { masterVolume: 1, mediaVolume: 0.5, voiceVolume: 1 }
+    });
+
+    const pane = createSoundPane(harness.grid);
+    await pane._ready;
+    await flush();
+
+    const sliders = pane.querySelectorAll('.cyb-sound-slider');
+    assert.deepEqual(sliders.map((slider) => slider.dataset.settingKey),
+        ['masterVolume', 'mediaVolume', 'voiceVolume']);
+    assert.equal(sliders[1].value, '50', 'a stored level is shown as a percentage');
+
+    // Dragging is audible immediately but must not write on every frame.
+    sliders[0].value = '30';
+    sliders[0].dispatch('input');
+    assert.deepEqual(harness.writes, [], 'a drag writes nothing');
+    assert.deepEqual(harness.events.at(-1),
+        { event: 'settings:changed', payload: { key: 'masterVolume', value: 0.3 } });
+
+    sliders[0].dispatch('change');
+    await flush();
+    assert.deepEqual(harness.writes, [{ key: 'masterVolume', value: 0.3 }]);
+    assert.deepEqual(harness.events.at(-1),
+        { event: 'settings:changed', payload: { key: 'masterVolume', value: 0.3 } });
+});
+
+test('Sound offers the audio devices it can see and keeps one it cannot', async (t) => {
+    const harness = settingsHarness(t, {
+        settings: { audioInputDeviceId: 'unplugged-mic', audioOutputDeviceId: 'speakers-b' },
+        audioDevices: [
+            { deviceId: 'mic-a', kind: 'audioinput', label: 'Headset' },
+            { deviceId: 'speakers-a', kind: 'audiooutput', label: 'Display' },
+            { deviceId: 'speakers-b', kind: 'audiooutput', label: 'Desk speakers' },
+            { deviceId: 'cam-a', kind: 'videoinput', label: 'Webcam' }
+        ]
+    });
+
+    const pane = createSoundPane(harness.grid);
+    await pane._ready;
+    await flush();
+
+    const [input, output] = pane.querySelectorAll('.cyb-sound-device');
+    assert.deepEqual(input.children.map((option) => option.textContent),
+        ['System default', 'Headset', 'Previously chosen device (not connected)'],
+        'a microphone that is gone is named rather than silently dropped');
+    assert.equal(input.value, 'unplugged-mic');
+    assert.deepEqual(output.children.map((option) => option.textContent),
+        ['System default', 'Display', 'Desk speakers'],
+        'cameras are not speakers');
+    assert.equal(output.value, 'speakers-b');
+    assert.equal(output.disabled, false);
+
+    output.value = 'speakers-a';
+    output.dispatch('change');
+    await flush();
+    assert.deepEqual(harness.writes, [{ key: 'audioOutputDeviceId', value: 'speakers-a' }]);
+});
+
+test('Sound says so when this build cannot pick an output device', async (t) => {
+    const harness = settingsHarness(t, {
+        audioDevices: [{ deviceId: 'speakers-a', kind: 'audiooutput', label: 'Display' }],
+        canSelectOutputDevice: false
+    });
+
+    const pane = createSoundPane(harness.grid);
+    await pane._ready;
+    await flush();
+
+    const [, output] = pane.querySelectorAll('.cyb-sound-device');
+    assert.equal(output.disabled, true, 'a control that cannot work is not offered as if it could');
+    assert.match(pane.querySelector('.cyb-sound-devices-note').textContent,
+        /cannot choose an output device/);
+});
+
+test('Push to talk names its key, or says there is none', async (t) => {
+    const unbound = settingsHarness(t, {
+        settings: { voiceTransmitMode: 'push-to-talk' },
+        bindings: [{ key: 'KeyC', action: 'toggleCyberdeck' }]
+    });
+
+    const pane = createSoundPane(unbound.grid);
+    await pane._ready;
+    await flush();
+
+    assert.equal(pane.querySelector('.cyb-sound-transmit-mode').value, 'push-to-talk');
+    assert.match(pane.querySelector('.cyb-sound-ptt-key').textContent,
+        /No push-to-talk key is set yet/,
+        'a mode with no key has to say where talking is still possible from');
+    assert.match(pane.querySelector('.cyb-sound-ptt-key').textContent,
+        /round microphone button/);
+
+    const bound = settingsHarness(t, {
+        settings: { voiceTransmitMode: 'push-to-talk' },
+        bindings: [{ key: 'KeyV', action: 'pushToTalk' }]
+    });
+    const boundPane = createSoundPane(bound.grid);
+    await boundPane._ready;
+    await flush();
+    assert.match(boundPane.querySelector('.cyb-sound-ptt-key').textContent, /Hold V/);
+});
+
+test('Switching to push to talk with no key bound warns instead of going quiet', async (t) => {
+    const harness = settingsHarness(t, {
+        bindings: [{ key: 'KeyC', action: 'toggleCyberdeck' }]
+    });
+
+    const pane = createSoundPane(harness.grid, {
+        notify: (message) => harness.notifications.push(message)
+    });
+    await pane._ready;
+    await flush();
+
+    const mode = pane.querySelector('.cyb-sound-transmit-mode');
+    assert.equal(mode.value, 'voice-activity', 'voice activation is the default');
+    assert.equal(pane.querySelector('.cyb-sound-ptt-key').hidden, true,
+        'the key line is only relevant in push-to-talk');
+
+    mode.value = 'push-to-talk';
+    mode.dispatch('change');
+    await flush();
+    assert.deepEqual(harness.writes, [{ key: 'voiceTransmitMode', value: 'push-to-talk' }]);
+    assert.match(harness.notifications.at(-1), /bind a key in Settings/);
+    assert.equal(pane.querySelector('.cyb-sound-ptt-key').hidden, false);
+});
+
+test('The Sound microphone toggle turns the microphone on and reports a refusal', async (t) => {
+    const harness = settingsHarness(t);
+    const pane = createSoundPane(harness.grid, {
+        notify: (message) => harness.notifications.push(message)
+    });
+    await pane._ready;
+    await flush();
+
+    const box = pane.querySelector('.cyb-sound-mic-toggle');
+    assert.equal(box.checked, false);
+    box.checked = true;
+    box.dispatch('change');
+    await flush();
+    assert.deepEqual(harness.voiceCalls, [{ op: 'enable' }]);
+
+    box.checked = false;
+    box.dispatch('change');
+    await flush();
+    assert.deepEqual(harness.voiceCalls.at(-1), { op: 'disable' });
+
+    const refused = settingsHarness(t, { microphoneError: 'Permission denied' });
+    const refusedPane = createSoundPane(refused.grid, {
+        notify: (message) => refused.notifications.push(message)
+    });
+    await refusedPane._ready;
+    await flush();
+    const refusedBox = refusedPane.querySelector('.cyb-sound-mic-toggle');
+    refusedBox.checked = true;
+    refusedBox.dispatch('change');
+    await flush();
+    assert.equal(refusedBox.checked, false, 'the toggle does not claim a microphone it never got');
+    assert.match(refused.notifications.at(-1), /Permission denied/);
+});
+
+test('The Sound microphone toggle waits for core.voice instead of giving up', async (t) => {
+    // core.ui loads before core.voice, so a pane built early finds no module
+    // at all; a one-time lookup would leave the control dead for its lifetime.
+    const harness = settingsHarness(t, { voiceLoaded: false });
+    const pane = createSoundPane(harness.grid);
+    await pane._ready;
+    await flush();
+
+    const box = pane.querySelector('.cyb-sound-mic-toggle');
+    assert.equal(box.disabled, true);
+    assert.match(box.title, /unavailable/);
+
+    harness.loadVoice();
+    assert.equal(box.disabled, false, 'the control comes alive when the module does');
+    assert.equal(box.title, '');
+
+    // And it follows the microphone however it was turned on — the round
+    // push-to-talk button drives the same state.
+    harness.setMicrophoneEnabled(true);
+    assert.equal(box.checked, true);
+    harness.setMicrophoneEnabled(false);
+    assert.equal(box.checked, false);
+
+    // Disposing the pane releases what it subscribed to.
+    pane._dispose();
+    harness.setMicrophoneEnabled(true);
+    assert.equal(box.checked, false, 'a disposed pane stops listening');
+});
+
+test('Sound settings normalize into the two levels anything is actually played at', () => {
+    const preferences = readSoundPreferences({
+        masterVolume: 0.5,
+        mediaVolume: 4,          // out of range
+        voiceVolume: 'loud',     // not a number
+        audioInputDeviceId: '  mic-a  ',
+        audioOutputDeviceId: 42,
+        voiceTransmitMode: 'shout'
+    });
+    assert.equal(preferences.mediaVolume, 1, 'levels clamp rather than boost');
+    assert.equal(preferences.voiceVolume, 1);
+    assert.equal(preferences.audioInputDeviceId, 'mic-a');
+    assert.equal(preferences.audioOutputDeviceId, '', 'a nonsense device id means system default');
+    assert.equal(preferences.voiceTransmitMode, 'voice-activity');
+    assert.equal(mediaOutputLevel(preferences), 0.5, 'master multiplies the category');
+    assert.equal(voiceOutputLevel(preferences), 0.5);
+    assert.equal(volumeToPercent(0.375), 38);
+    assert.deepEqual(describeDevices([{ deviceId: 'a', kind: 'audioinput', label: '' }], 'audioinput'),
+        [{ deviceId: 'a', label: 'Microphone 1' }],
+        'a device with no label yet is still selectable');
+});
+
+test('A device level re-scales live media without erasing the authored level', () => {
+    const video = { volume: 1 };
+    applyMediaElementVolume(video, 0.5);
+    assert.equal(video.volume, 0.5);
+
+    setMediaVolume(0.5);
+    assert.equal(video.volume, 0.25, 'the space keeps its mix; the device scales it');
+
+    // A level the owner writes while the device is turned down still lands
+    // scaled, rather than jumping back to full.
+    applyMediaElementVolume(video, 1);
+    assert.equal(video.volume, 0.5);
+
+    setMediaVolume(1);
+    assert.equal(video.volume, 1);
+});
+
+test('Module Settings renders registered sections and says so when there are none', (t) => {
+    const harness = settingsHarness(t);
+    const empty = createModuleSettingsPane(harness.grid);
+    assert.match(empty.querySelector('.cyb-mod-empty').textContent,
+        /No installed module has added settings/);
+
+    const registry = new SettingsRegistry(harness.grid);
+    registry.init();
+    harness.grid._settingsRegistry = registry;
+
+    const dispose = registry.registerSection({
+        id: 'ext.demo:options',
+        label: 'Demo Options',
+        description: 'Anything the module wants',
+        render: (container) => {
+            const row = harness.document.createElement('div');
+            row.className = 'demo-row';
+            row.textContent = 'demo control';
+            container.appendChild(row);
+        }
+    }, { owner: 'ext.demo' });
+
+    const pane = createModuleSettingsPane(harness.grid);
+    assert.match(pane.querySelector('.cyb-settings-heading').textContent, /Demo Options/);
+    assert.equal(pane.querySelector('.demo-row').textContent, 'demo control');
+    assert.equal(pane.querySelector('.cyb-settings-module-body').dataset.settingsSection,
+        'ext.demo:options');
+
+    dispose();
+    assert.match(createModuleSettingsPane(harness.grid).querySelector('.cyb-mod-empty').textContent,
+        /No installed module has added settings/);
+});
+
+test('A settings section that throws is contained to its own block', (t) => {
+    const harness = settingsHarness(t);
+    const registry = new SettingsRegistry(harness.grid);
+    registry.init();
+    harness.grid._settingsRegistry = registry;
+
+    registry.registerSection({
+        id: 'ext.broken:options',
+        label: 'Broken',
+        render: () => { throw new Error('bad builder'); }
+    }, { owner: 'ext.broken' });
+    registry.registerSection({
+        id: 'ext.fine:options',
+        label: 'Fine',
+        render: (container) => { container.textContent = 'still here'; }
+    }, { owner: 'ext.fine' });
+
+    const pane = createModuleSettingsPane(harness.grid);
+    const bodies = pane.querySelectorAll('.cyb-settings-module-body');
+    assert.match(bodies[0].textContent, /Broken could not be displayed: bad builder/);
+    assert.equal(bodies[1].textContent, 'still here');
+});
+
+test('Settings sections survive a core.ui reload and leave with their module', (t) => {
+    const unloadListeners = new Set();
+    const emitted = [];
+    const grid = {
+        modules: {
+            get: () => null,
+            on: (event, listener) => {
+                if (event === 'module:unloaded') unloadListeners.add(listener);
+            },
+            off: (event, listener) => unloadListeners.delete(listener),
+            emit: (event, payload) => emitted.push({ event, payload })
+        }
+    };
+
+    const registry = new SettingsRegistry(grid);
+    registry.init();
+    const section = { id: 'ext.demo:options', label: 'Demo', render: () => {} };
+    registry.registerSection(section, { owner: 'ext.demo' });
+    assert.deepEqual(emitted.at(-1), {
+        event: 'settings:sections-changed',
+        payload: { type: 'registered', id: 'ext.demo:options', owner: 'ext.demo' }
+    });
+
+    // core.ui hot reload: the module never re-registers, so the entry must ride
+    // across on captured state.
+    const carried = registry.captureState();
+    registry.destroy();
+    const reloaded = new SettingsRegistry(grid);
+    reloaded.init(carried);
+    assert.deepEqual(reloaded.listSummaries().map((entry) => entry.id), ['ext.demo:options']);
+
+    // The owning module unloading takes its section with it.
+    for (const listener of unloadListeners) listener({ id: 'ext.demo' });
+    assert.deepEqual(reloaded.listSections(), []);
+});
+
+test('Settings sections require an owner and a usable definition', (t) => {
+    const harness = settingsHarness(t);
+    const registry = new SettingsRegistry(harness.grid);
+    registry.init();
+
+    assert.throws(() => registry.registerSection(
+        { id: 'ext.demo:options', label: 'Demo', render: () => {} }),
+    /require an exact owner module id/);
+    assert.throws(() => registry.registerSection(
+        { id: 'ext.demo:options', label: 'Demo' }, { owner: 'ext.demo' }),
+    /requires a render/);
+    assert.throws(() => registry.registerSection(
+        { id: 'Ext.Demo', label: 'Demo', render: () => {} }, { owner: 'ext.demo' }),
+    /section ids must be lowercase/);
+    assert.throws(() => registry.registerSection(
+        { id: 'ext.demo:options', label: 'Demo', render: () => {} }, { owner: 'core.ui' }),
+    /reserved/);
+
+    registry.registerSection(
+        { id: 'ext.demo:options', label: 'First', render: () => {} }, { owner: 'ext.demo' });
+    assert.equal(registry.registerSection(
+        { id: 'ext.demo:options', label: 'Second', render: () => {} }, { owner: 'ext.other' }),
+    null, 'a second owner cannot silently take over a section id');
+    assert.equal(registry.getSection('ext.demo:options').label, 'First');
+});
+
+test('Escape menu exposes session actions and gates profile deletion on the exact display name', async (t) => {
     const harness = createHarness(t);
     const exits = [];
+    const deletions = [];
     harness.grid.profileManager = {
         getSession: () => ({ profile: { name: 'Local User' } }),
-        exitSession: async (action) => exits.push(action)
+        exitSession: async (action) => exits.push(action),
+        deleteCurrentProfile: async (name) => deletions.push(name)
     };
     const menu = new MainMenu(harness.grid);
     const section = menu._createProfileSessionPanel();
+    menu.container = harness.document.createElement('div');
+    menu.container.appendChild(section);
 
     assert.equal(section.querySelector('.mm-profile-name').textContent, 'Local User');
     assert.deepEqual(
-        section.querySelectorAll('button').map((button) => button.textContent),
-        ['Switch Profile', 'Make New Profile', 'Lock Profile']
+        section.querySelectorAll('.mm-profile-action').map((button) => button.textContent),
+        ['Switch Profile', 'Make New Profile', 'Lock Profile', 'Delete Profile']
     );
     await menu._handleProfileAction('create');
     assert.deepEqual(exits, ['create']);
+
+    section.querySelectorAll('.mm-profile-action')[3].click();
+    const confirmation = section.querySelector('.mm-delete-confirmation');
+    const input = confirmation.querySelector('.mm-delete-input');
+    const yes = confirmation.querySelector('.mm-delete-yes');
+    assert.equal(confirmation.hidden, false);
+    assert.equal(confirmation.querySelector('.mm-delete-profile-name').textContent, 'Local User');
+    assert.equal(yes.disabled, true);
+
+    input.value = 'local user';
+    input.oninput();
+    assert.equal(yes.disabled, true, 'display-name matching is case sensitive');
+    input.value = 'Local User';
+    input.oninput();
+    assert.equal(yes.disabled, false);
+    await yes.onclick();
+    assert.deepEqual(deletions, ['Local User']);
+});
+
+test('Escape menu keeps the profile session and nothing else', (t) => {
+    const harness = createHarness(t);
+    harness.grid.profileManager = { getSession: () => ({ profile: { name: 'Local User' } }) };
+    const menu = new MainMenu(harness.grid);
+    menu.injectStyles = () => {};
+    menu.createInterface();
+
+    assert.equal(menu.container.querySelectorAll('.mm-nav-item').length, 0,
+        'the Spaces, Keybinds, and Settings tabs are gone');
+    assert.equal(menu.container.querySelectorAll('.mm-profile-action').length, 4);
+    for (const moved of [
+        'renderSettingsContent', 'renderKeybindsContent', 'renderSpacesContent', 'switchTab'
+    ]) {
+        assert.equal(menu[moved], undefined, `${moved} moved to the Cyberdeck`);
+    }
+    assert.match(menu.container.querySelector('.mm-hint').textContent, /Cyberdeck/,
+        'the menu says where the moved surfaces went');
 });
 
 test('Escape menu refreshes its guest protection label after profile upgrade', (t) => {

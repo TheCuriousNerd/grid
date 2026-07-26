@@ -18,6 +18,79 @@ const DATA_DIR_LOCK_INITIALIZATION_GRACE_MS = 30_000;
 const HTTP_HEADERS_TIMEOUT_MS = 60_000;
 const HTTP_REQUEST_INACTIVITY_TIMEOUT_MS = 2 * 60_000;
 const HTTP_STANDARD_REQUEST_TIMEOUT_MS = 5 * 60_000;
+const IDENTIFY_CHALLENGE_BYTES = 32;
+// How stale a relayed identity proof may be. Only this server issued the nonce
+// in a proof it verified itself, so a proof arriving over the mesh cannot be
+// checked against a challenge we know. The signed `at` stamp bounds how long a
+// captured proof stays replayable instead. Generous enough to absorb clock
+// skew between two machines that never agreed on a clock.
+const RELAYED_PROOF_MAX_AGE_MS = 5 * 60_000;
+
+function isHexBytes(value, byteLength) {
+    return typeof value === 'string'
+        && value.length === byteLength * 2
+        && /^[0-9a-f]+$/i.test(value);
+}
+
+// Signature check shared by the local and relayed paths: does `signer` really
+// hold the key it claims, over exactly the bytes it claims to have signed?
+async function verifyProofSignature(proof) {
+    const { signer, signature, data } = proof || {};
+    if (!isHexBytes(signer, 65)
+        || !isHexBytes(signature, 64)
+        || data?.type !== 'identify'
+        || data.payload?.publicKey !== signer) {
+        return false;
+    }
+
+    try {
+        const publicKey = await crypto.webcrypto.subtle.importKey(
+            'raw',
+            Buffer.from(signer, 'hex'),
+            { name: 'ECDSA', namedCurve: 'P-256' },
+            false,
+            ['verify']
+        );
+        return await crypto.webcrypto.subtle.verify(
+            { name: 'ECDSA', hash: 'SHA-256' },
+            publicKey,
+            Buffer.from(signature, 'hex'),
+            new TextEncoder().encode(JSON.stringify(data))
+        );
+    } catch {
+        return false;
+    }
+}
+
+// A roster entry that arrived over the mesh. `publicKeyVerified` on the wire is
+// just a claim by whoever sent it — any LAN host can open a mesh link — so it
+// is recomputed here from the relayed proof. Trust on first use is preserved:
+// nothing has to be known about this key in advance, the holder only has to
+// demonstrate possession.
+async function verifyRelayedProof(proof, publicKey, now = Date.now()) {
+    const signedAt = proof?.data?.at;
+    if (!isHexBytes(publicKey, 65)
+        || proof?.signer !== publicKey
+        // A proof with no timestamp predates this check and cannot be bounded,
+        // so it does not confer verification. Fail closed.
+        || !Number.isFinite(signedAt)
+        || Math.abs(now - signedAt) > RELAYED_PROOF_MAX_AGE_MS) {
+        return false;
+    }
+    return await verifyProofSignature(proof);
+}
+
+async function verifyIdentifyProof(proof, challenge, payload) {
+    const signedData = proof?.data;
+    // This connection answered a nonce we issued, so the challenge pins the
+    // proof to this session and no timestamp is needed.
+    if (!isHexBytes(challenge, IDENTIFY_CHALLENGE_BYTES)
+        || signedData?.challenge !== challenge
+        || JSON.stringify(signedData.payload) !== JSON.stringify(payload)) {
+        return false;
+    }
+    return await verifyProofSignature(proof);
+}
 
 function resolveDataDirectory(customDataDir) {
     let dataDir = customDataDir || path.join(process.cwd(), 'grid_data');
@@ -180,6 +253,45 @@ function acquireDataDirectoryLock(dataDir) {
     return { lockPath, release };
 }
 
+export function isLoopbackAddress(address = '') {
+    return address === '::1' || address === '127.0.0.1' ||
+        address.startsWith('::ffff:127.');
+}
+
+export function isBuiltInLoopbackHostHeader(host) {
+    if (!host) return false;
+    try {
+        const { hostname } = new URL(`http://${host}`);
+        return ['localhost', '127.0.0.1', '[::1]'].includes(hostname);
+    } catch {
+        return false;
+    }
+}
+
+// Static renderer assets carry no private state, but serving them to a direct
+// LAN peer would violate the same proxy-only boundary that protects the API
+// and renderer socket. Keep the address and Host checks explicit and testable.
+export function isAuthorizedStaticRequest(request, isTrustedHostHeader) {
+    return isLoopbackAddress(request?.socket?.remoteAddress) &&
+        isTrustedHostHeader?.(request?.headers?.host) === true;
+}
+
+// A native loopback tool may omit Origin. A browser reached through a reverse
+// proxy cannot use that exception: it sends Origin, and the proxy also leaves
+// forwarding metadata. Requiring a built-in loopback Host and refusing proxy
+// headers keeps a remote caller from becoming a trusted renderer merely
+// because its proxy rewrites Host to localhost.
+export function isAuthorizedRendererUpgrade(request, isTrustedBrowserOrigin) {
+    if (!isLoopbackAddress(request?.socket?.remoteAddress)) return false;
+    if (request?.headers?.origin) {
+        return isExpectedGridBrowserRequest(request, isTrustedBrowserOrigin);
+    }
+    const headers = request?.headers || {};
+    const forwarded = ['forwarded', 'x-forwarded-for', 'x-forwarded-host', 'x-forwarded-proto']
+        .some((name) => headers[name] !== undefined);
+    return !forwarded && isBuiltInLoopbackHostHeader(headers.host);
+}
+
 // Extra browser origins that may act as a Grid renderer, from
 // GRID_TRUSTED_ORIGINS (comma-separated, e.g.
 // "https://my-mac.tailnet.ts.net"). Empty by default: Grid stays loopback-only
@@ -204,7 +316,7 @@ function acquireDataDirectoryLock(dataDir) {
 // origin that something other than a trusted local proxy can present.
 export function parseTrustedOrigins(raw = '', logger = console) {
     const origins = new Set();
-    const hostnames = new Set();
+    const hosts = new Set();
 
     for (const entry of String(raw).split(',')) {
         const value = entry.trim();
@@ -216,21 +328,23 @@ export function parseTrustedOrigins(raw = '', logger = console) {
             logger?.warn?.(`[Grid] Ignoring malformed GRID_TRUSTED_ORIGINS entry: ${value}`);
             continue;
         }
-        if (url.protocol !== 'http:' && url.protocol !== 'https:') {
-            logger?.warn?.(`[Grid] Ignoring non-HTTP GRID_TRUSTED_ORIGINS entry: ${value}`);
+        // Extra origins are remote by definition. Grid's profile gate needs a
+        // secure context, and trusting plaintext HTTP would expose storage
+        // through the loopback proxy without ever producing a client that can
+        // boot. Loopback HTTP remains covered by the built-in trust path.
+        if (url.protocol !== 'https:') {
+            logger?.warn?.(`[Grid] Ignoring non-HTTPS GRID_TRUSTED_ORIGINS entry: ${value}`);
             continue;
         }
         origins.add(url.origin);
-        // Host is matched by hostname alone. The port is already pinned by the
-        // listener the request arrived on, and isExpectedGridBrowserRequest
-        // separately requires the Origin port to equal the Host port, so the
-        // pair cannot disagree. Matching the full authority instead would only
-        // add a way to get this wrong when a proxy uses a default port and
-        // omits it from one header but not the other.
-        hostnames.add(url.hostname);
+        // URL.host keeps a non-default port and canonicalizes :443 away. The
+        // Host-only static and same-origin GET paths have no Origin header to
+        // cross-check, so dropping this port would let another proxy on the
+        // same hostname inherit access it was never allowlisted for.
+        hosts.add(url.host);
     }
 
-    return { origins, hostnames };
+    return { origins, hosts };
 }
 
 export function startServer(preferredPort = 312, customDataDir = null, staticDir = null) {
@@ -256,10 +370,6 @@ async function startServerLocked(preferredPort, DATA_DIR, staticDir, releaseData
     // freshness domain even when both clocks happen to be close.
     const clockId = crypto.randomUUID();
 
-    const isLoopbackAddress = (address = '') => (
-        address === '::1' || address === '127.0.0.1' ||
-        address.startsWith('::ffff:127.')
-    );
     const trusted = parseTrustedOrigins(process.env.GRID_TRUSTED_ORIGINS || '');
     if (trusted.origins.size > 0) {
         console.log(`[Grid] Trusting additional renderer origins: ${[...trusted.origins].join(', ')}`);
@@ -284,10 +394,12 @@ async function startServerLocked(preferredPort, DATA_DIR, staticDir, releaseData
     // produce a request without one.
     const isLoopbackHostHeader = (host) => {
         if (!host) return true;
+        if (isBuiltInLoopbackHostHeader(host)) return true;
         try {
-            const { hostname } = new URL(`http://${host}`);
-            return ['localhost', '127.0.0.1', '[::1]'].includes(hostname) ||
-                trusted.hostnames.has(hostname);
+            // Extra origins are HTTPS-only. Parsing as https canonicalizes a
+            // bare Host and an explicit :443 to the same trusted authority
+            // while retaining every non-default port.
+            return trusted.hosts.has(new URL(`https://${host}`).host);
         } catch {
             return false;
         }
@@ -302,16 +414,12 @@ async function startServerLocked(preferredPort, DATA_DIR, staticDir, releaseData
     //     (`server.listen(port)` binds every interface);
     //   * a trusted, port-matched Origin stops a page from some *other* origin
     //     in a browser on this machine, which connects from loopback and so
-    //     passes the first test. Absent Origin means a native local tool (the
-    //     smoke suite, a script), for which loopback is the whole story.
+    //     passes the first test. A native local tool may omit Origin, but then
+    //     its Host must still be a built-in loopback name: a reverse proxy also
+    //     makes remote callers look loopback, and its forwarded external Host
+    //     must not bypass GRID_TRUSTED_ORIGINS.
     // Mesh links are gated separately by the `x-grid-p2p` header, which no
     // browser can set, and never reach this function.
-    const isAuthorizedRendererUpgrade = (request) => {
-        if (!isLoopbackAddress(request?.socket?.remoteAddress)) return false;
-        if (!request?.headers?.origin) return true;
-        return isExpectedGridBrowserRequest(request, isTrustedBrowserOrigin);
-    };
-
     // Storage contains private local bytes. Browser access is limited to the
     // local Grid renderer; server-to-server mesh traffic uses WebSockets and
     // does not need these HTTP routes. This also makes CORS preflights stop an
@@ -399,14 +507,11 @@ async function startServerLocked(preferredPort, DATA_DIR, staticDir, releaseData
         // the bundle was the one thing a page on a rebound hostname
         // (evil.test, or 127.0.0.1.nip.io, resolving to 127.0.0.1) could still
         // fetch — Grid's own app shell, served at an origin that is not Grid's.
-        // Little is gained by loading it there (its storage fetches are
-        // hardcoded to http://localhost:<port> and get 403 + a CORS refusal, its
-        // WebSocket carries an untrusted Origin, and `frame-ancestors 'self'`
-        // stops it framing the real origin) but there is no reason to serve it
-        // either, and "the API is guarded, the bundle is not" is a distinction
-        // no future reader should have to rediscover.
+        // The renderer now uses same-origin storage behind an opted-in proxy,
+        // so the bundle must retain the peer-address boundary too; trusting a
+        // Host name alone would let a LAN client forge that name and fetch it.
         app.use((req, res, next) => {
-            if (isLoopbackHostHeader(req.get('host'))) return next();
+            if (isAuthorizedStaticRequest(req, isLoopbackHostHeader)) return next();
             return res.status(403).type('text/plain').send('Local Grid access only');
         }, express.static(staticDir));
         console.log(`Serving app from ${staticDir}`);
@@ -550,6 +655,9 @@ async function startServerLocked(preferredPort, DATA_DIR, staticDir, releaseData
     const partialLocks = new Map();
     const activePartialSessions = new Map();
     const partialSyncStates = new Map();
+    // One warning per process when the filesystem will not flush on demand,
+    // instead of one per chunk of every transfer.
+    let partialSyncWarned = false;
     const cancelledPartialSessions = new Map();
     const blobMetadataFlushTimes = new Map();
     const referenceMetadataFlushTimes = new Map();
@@ -1128,8 +1236,25 @@ async function startServerLocked(preferredPort, DATA_DIR, staticDir, releaseData
             partialSyncStates.set(hash, state);
             return;
         }
-        const descriptor = fs.openSync(partialPath(hash), 'r');
-        try { fs.fdatasyncSync(descriptor); } finally { fs.closeSync(descriptor); }
+        // 'r+' rather than 'r': Windows refuses to flush a handle that was not
+        // opened for writing (FlushFileBuffers wants write access) and fails the
+        // whole download with EPERM, while POSIX allows it — so this only ever
+        // broke on Windows.
+        try {
+            const descriptor = fs.openSync(partialPath(hash), 'r+');
+            try { fs.fdatasyncSync(descriptor); } finally { fs.closeSync(descriptor); }
+        } catch (error) {
+            // This checkpoint buys resumability if the machine dies mid-transfer.
+            // It is not what makes the bytes correct, so a filesystem that will
+            // not flush on demand must not cost the user their download.
+            if (!partialSyncWarned) {
+                partialSyncWarned = true;
+                console.warn(
+                    `[Storage] Partial-download checkpoints are unavailable on this filesystem (${error.code || error.message}); `
+                    + 'transfers continue but will restart rather than resume after a crash.'
+                );
+            }
+        }
         partialSyncStates.set(hash, { bytes: 0, at: now });
     };
 
@@ -2950,7 +3075,59 @@ async function startServerLocked(preferredPort, DATA_DIR, staticDir, releaseData
     // peer-joined/peer-left events. Included in the welcome peer list so
     // late-joining clients see cross-server peers. Each entry remembers which
     // mesh link it came from so the roster can be cleaned when that link dies.
-    const remotePeers = new Map(); // peerId -> { payload, via }
+    const remotePeers = new Map(); // peerId -> { payload, via, seenAt }
+    const describeClient = (client) => ({
+        ...client.user,
+        id: client.id,
+        publicKeyVerified: client.publicKeyVerified === true
+    });
+
+    // The mesh variant carries the proof itself, because the receiving server
+    // cannot take our word for `publicKeyVerified` — it has no way to know we
+    // are not lying, and neither do we about anyone else. The proof is kept off
+    // the local fan-out: local clients already have a verified roster, and
+    // handing them a replayable proof only widens where one can leak from.
+    const describeClientForMesh = (client) => {
+        const payload = describeClient(client);
+        if (client.publicKeyVerified === true && client.identifyProof) {
+            payload.proof = client.identifyProof;
+        }
+        return payload;
+    };
+
+    // Public keys are stable across renderer reconnects; server-assigned peer
+    // ids are not. Exact live ids remain authoritative. A key can recover a
+    // stale route only after that connection proves it controls the key.
+    const findLocalTarget = (targetId, targetPublicKey) => {
+        const local = Array.from(clients.values());
+        const byId = targetId
+            ? local.find((client) => client.id === targetId) || null
+            : null;
+        if (byId) return byId;
+        if (targetPublicKey) {
+            const byKey = local
+                .filter((client) => client.publicKeyVerified === true
+                    && client.user?.publicKey === targetPublicKey)
+                .at(-1);
+            if (byKey) return byKey;
+        }
+        return null;
+    };
+
+    const findRemoteTarget = (targetId, targetPublicKey) => {
+        const byId = targetId ? remotePeers.get(targetId) || null : null;
+        if (byId) return byId;
+        if (targetPublicKey) {
+            let newest = null;
+            for (const entry of remotePeers.values()) {
+                if (entry.payload?.publicKeyVerified !== true
+                    || entry.payload?.publicKey !== targetPublicKey) continue;
+                if (!newest || entry.seenAt >= newest.seenAt) newest = entry;
+            }
+            if (newest) return newest;
+        }
+        return null;
+    };
 
     const tryListen = (port) => {
         return new Promise((resolve, reject) => {
@@ -2990,7 +3167,7 @@ async function startServerLocked(preferredPort, DATA_DIR, staticDir, releaseData
                 // and belongs to this machine: a page on the public web (or on
                 // the LAN) must not be able to upgrade here, get a welcome
                 // frame, and then ride `broadcast` and `broadcastToMesh`.
-                if (!isP2P && !isAuthorizedRendererUpgrade(request)) {
+                if (!isP2P && !isAuthorizedRendererUpgrade(request, isTrustedBrowserOrigin)) {
                     socket.destroy();
                     return;
                 }
@@ -3020,7 +3197,8 @@ async function startServerLocked(preferredPort, DATA_DIR, staticDir, releaseData
             });
 
             server.listen(port, () => {
-                console.log(`Grid Server running on port ${port}`);
+                const listeningPort = Number(server.address()?.port) || port;
+                console.log(`Grid Server running on port ${listeningPort}`);
                 console.log(`Storage backend: ${DATA_DIR}`);
                 let resolveCloseCleanup;
                 const closeCleanup = new Promise((resolve) => {
@@ -3066,18 +3244,40 @@ async function startServerLocked(preferredPort, DATA_DIR, staticDir, releaseData
                 } else {
                     import('./p2p.js').then(({ P2PManager }) => {
                         if (shuttingDown) return;
-                        p2pManager = new P2PManager(machineId, port, DATA_DIR);
+                        p2pManager = new P2PManager(machineId, listeningPort, DATA_DIR);
 
+                        // Verifying a relayed identity proof is asynchronous, so
+                        // mesh messages are chained rather than handled as they
+                        // arrive. Letting them overlap would allow a peer-left
+                        // to be applied before the peer-joined it retracts,
+                        // stranding a ghost peer in the roster forever.
+                        let meshChain = Promise.resolve();
                         p2pManager.on('message', (msg, info) => {
+                            meshChain = meshChain
+                                .then(() => handleMeshMessage(msg, info))
+                                .catch((error) => console.error('[P2P] Error handling mesh message:', error));
+                        });
+
+                        const handleMeshMessage = async (msg, info) => {
                             // Targeted messages: deliver to the local client only.
-                            if (msg.type === 'direct-message' && msg.targetId) {
-                                const target = Array.from(clients.values()).find(c => c.id === msg.targetId);
+                            // The public-key fallback survives a renderer reconnect
+                            // between roster discovery and delivery.
+                            if ((msg.type === 'direct-message' || msg.type === 'ping')
+                                && (msg.targetId || msg.targetPublicKey)) {
+                                const target = findLocalTarget(msg.targetId, msg.targetPublicKey);
                                 if (target) {
-                                    target.ws.send(JSON.stringify({
-                                        type: 'direct-message',
-                                        from: msg.from,
-                                        data: msg.data
-                                    }));
+                                    target.ws.send(JSON.stringify(msg.type === 'ping'
+                                        ? {
+                                            type: 'ping',
+                                            from: msg.from,
+                                            fromName: msg.fromName,
+                                            fromPublicKey: msg.fromPublicKey
+                                        }
+                                        : {
+                                            type: 'direct-message',
+                                            from: msg.from,
+                                            data: msg.data
+                                        }));
                                 }
                                 return;
                             }
@@ -3088,14 +3288,42 @@ async function startServerLocked(preferredPort, DATA_DIR, staticDir, releaseData
                                 // must not enter the remote roster.
                                 const isLocal = Array.from(clients.values()).some(c => c.id === msg.payload.id);
                                 if (isLocal) return;
-                                remotePeers.set(msg.payload.id, { payload: msg.payload, via: info?.peerId });
+
+                                // A relayed proof is a bearer credential: it is
+                                // not bound to the link that carried it, so a
+                                // mesh participant replaying a captured one
+                                // could otherwise re-announce a peer id it does
+                                // not own and take over its route. A live entry
+                                // is therefore only updated by the link that
+                                // owns it. When that link dies, peer-disconnected
+                                // drops its entries, and the id is free again.
+                                const held = remotePeers.get(msg.payload.id);
+                                if (held && held.via !== info?.peerId) return;
+
+                                // Everything in this payload is a claim by
+                                // whoever sent it; the mesh is open to any LAN
+                                // host. Recompute the one field that grants
+                                // routing power, then drop the proof so it is
+                                // neither stored nor forwarded any further.
+                                const { proof, ...payload } = msg.payload;
+                                payload.publicKeyVerified = await verifyRelayedProof(
+                                    proof,
+                                    payload.publicKey
+                                );
+                                msg.payload = payload;
+
+                                remotePeers.set(payload.id, {
+                                    payload,
+                                    via: info?.peerId,
+                                    seenAt: Date.now()
+                                });
                             } else if (msg.type === 'peer-left' && msg.payload?.id) {
                                 remotePeers.delete(msg.payload.id);
                             }
 
                             // Broadcast to LOCAL clients only
                             connectionBroadcast(msg, null, true);
-                        });
+                        };
 
                         p2pManager.on('peer-disconnected', ({ peerId }) => {
                             // The mesh link died without peer-left messages for the
@@ -3120,7 +3348,7 @@ async function startServerLocked(preferredPort, DATA_DIR, staticDir, releaseData
                                 .forEach(c => {
                                     p2pManager.broadcastToMesh({
                                         type: 'peer-joined',
-                                        payload: { ...c.user, id: c.id }
+                                        payload: describeClientForMesh(c)
                                     });
                                 });
                         });
@@ -3140,7 +3368,7 @@ async function startServerLocked(preferredPort, DATA_DIR, staticDir, releaseData
                 // connections detach from the http server's tracking).
                 resolve({
                     server,
-                    port,
+                    port: listeningPort,
                     wss,
                     getP2P: () => p2pManager,
                     addonHost,
@@ -3161,12 +3389,25 @@ async function startServerLocked(preferredPort, DATA_DIR, staticDir, releaseData
             console.warn(`[WebSocket] Client ${clientId} error:`, error.message);
         });
 
+        // Handling one frame is asynchronous (identify awaits signature
+        // verification), so frames must be chained rather than run as they
+        // arrive. Without this, the frame behind `identify` starts while
+        // identify is still awaiting, sees no entry in `clients` yet, and is
+        // closed out as a pre-identify message.
+        let messageChain = Promise.resolve();
         ws.on('message', (data) => {
             const serverReceivedAt = Date.now();
+            messageChain = messageChain
+                .then(() => handleClientMessage(data, serverReceivedAt))
+                .catch((error) => console.error('Failed to handle message:', error));
+        });
+
+        const handleClientMessage = async (data, serverReceivedAt) => {
             try {
                 const msg = JSON.parse(data);
 
                 if (!clients.has(ws) && msg.type !== 'identify') {
+                    console.warn(`[WebSocket] Client ${clientId} sent '${msg.type}' before identifying`);
                     ws.close(1008, 'Identify before sending messages');
                     return;
                 }
@@ -3176,14 +3417,49 @@ async function startServerLocked(preferredPort, DATA_DIR, staticDir, releaseData
                         ws.close(1008, 'Invalid identify payload');
                         return;
                     }
+                    const publicKeyVerified = await verifyIdentifyProof(
+                        msg.proof,
+                        ws.identifyChallenge,
+                        msg.payload
+                    );
+                    const user = { ...msg.payload };
+                    delete user.publicKeyVerified;
+
+                    // A client that is already identified is re-proving, not
+                    // joining. Mesh announcements carry the stored proof, and a
+                    // relayed proof expires — so without this, any session
+                    // older than RELAYED_PROOF_MAX_AGE_MS would be announced to
+                    // a newly joined server with a proof that server rejects,
+                    // silently dropping a legitimate peer to unverified and
+                    // disabling its key-addressed routing. Refresh quietly: no
+                    // second welcome, no local re-announce, but do re-announce
+                    // to the mesh so the fresh proof propagates.
+                    const identified = clients.get(ws);
+                    if (identified) {
+                        identified.user = user;
+                        identified.publicKeyVerified = publicKeyVerified;
+                        identified.identifyProof = publicKeyVerified ? msg.proof : null;
+                        if (identified.discoverable !== false && p2pManager) {
+                            p2pManager.broadcastToMesh({
+                                type: 'peer-joined',
+                                payload: describeClientForMesh(identified)
+                            });
+                        }
+                        return;
+                    }
+
                     // Use discoverable from payload if provided, default to true
-                    const clientDiscoverable = msg.payload.discoverable !== undefined
-                        ? msg.payload.discoverable
+                    const clientDiscoverable = user.discoverable !== undefined
+                        ? user.discoverable
                         : true;
 
                     clients.set(ws, {
                         id: clientId,
-                        user: msg.payload,
+                        user,
+                        publicKeyVerified,
+                        // Kept so other servers can check this identity for
+                        // themselves rather than believing our claim about it.
+                        identifyProof: publicKeyVerified ? msg.proof : null,
                         discoverable: clientDiscoverable,
                         ws
                     });
@@ -3194,7 +3470,7 @@ async function startServerLocked(preferredPort, DATA_DIR, staticDir, releaseData
                     if (clientDiscoverable !== false) {
                         peerList = Array.from(clients.values())
                             .filter(c => c.ws !== ws && c.discoverable !== false)
-                            .map(c => ({ ...c.user, id: c.id }));
+                            .map(describeClient);
 
                         // Include users connected to other servers on the mesh.
                         peerList = peerList.concat(Array.from(remotePeers.values(), e => e.payload));
@@ -3215,8 +3491,11 @@ async function startServerLocked(preferredPort, DATA_DIR, staticDir, releaseData
                         // identify payload, so peer ids match message 'from' fields.
                         connectionBroadcast({
                             type: 'peer-joined',
-                            payload: { ...msg.payload, id: clientId }
-                        }, ws, false);
+                            payload: describeClient(client)
+                        }, ws, false, {
+                            type: 'peer-joined',
+                            payload: describeClientForMesh(client)
+                        });
                     }
                 } else if (msg.type === 'visibility') {
                     // Handle discoverability toggle
@@ -3251,8 +3530,11 @@ async function startServerLocked(preferredPort, DATA_DIR, staticDir, releaseData
                                 console.log(`[Server] ${clientId} becoming visible, broadcasting peer-joined to others`);
                                 connectionBroadcast({
                                     type: 'peer-joined',
-                                    payload: { ...client.user, id: client.id }
-                                }, ws, false);
+                                    payload: describeClient(client)
+                                }, ws, false, {
+                                    type: 'peer-joined',
+                                    payload: describeClientForMesh(client)
+                                });
                             }
 
                             // Always send current discoverable peers to this client (refresh)
@@ -3262,19 +3544,35 @@ async function startServerLocked(preferredPort, DATA_DIR, staticDir, releaseData
                                 .forEach(c => {
                                     ws.send(JSON.stringify({
                                         type: 'peer-joined',
-                                        payload: { ...c.user, id: c.id }
+                                        payload: describeClient(c)
                                     }));
                                 });
                         }
                     }
                 } else if (msg.type === 'ping') {
-                    if (msg.targetId) {
-                        const target = Array.from(clients.values()).find(c => c.id === msg.targetId);
+                    if (msg.targetId || msg.targetPublicKey) {
+                        const target = findLocalTarget(msg.targetId, msg.targetPublicKey);
+                        const sender = clients.get(ws);
                         if (target) {
                             target.ws.send(JSON.stringify({
                                 type: 'ping',
-                                from: clientId
+                                from: clientId,
+                                fromName: sender?.user?.name || null,
+                                fromPublicKey: sender?.user?.publicKey || null
                             }));
+                        } else if (p2pManager) {
+                            const remote = findRemoteTarget(msg.targetId, msg.targetPublicKey);
+                            const meshMessage = {
+                                type: 'ping',
+                                targetId: remote?.payload?.id || msg.targetId,
+                                targetPublicKey: msg.targetPublicKey || remote?.payload?.publicKey || null,
+                                from: clientId,
+                                fromName: sender?.user?.name || null,
+                                fromPublicKey: sender?.user?.publicKey || null
+                            };
+                            const routed = !!remote?.via
+                                && p2pManager.sendToPeer(remote.via, meshMessage);
+                            if (!routed) p2pManager.broadcastToMesh(meshMessage);
                         }
                     }
                 } else if (msg.type === 'latency-ping') {
@@ -3289,8 +3587,8 @@ async function startServerLocked(preferredPort, DATA_DIR, staticDir, releaseData
                     }));
                 } else if (msg.type === 'direct-message') {
                     // Send message to specific peer
-                    if (msg.targetId) {
-                        const target = Array.from(clients.values()).find(c => c.id === msg.targetId);
+                    if (msg.targetId || msg.targetPublicKey) {
+                        const target = findLocalTarget(msg.targetId, msg.targetPublicKey);
                         if (target) {
                             target.ws.send(JSON.stringify({
                                 type: 'direct-message',
@@ -3301,13 +3599,15 @@ async function startServerLocked(preferredPort, DATA_DIR, staticDir, releaseData
                             // Target is not local. Prefer the server link that
                             // announced this peer; flooding is only a fallback
                             // for an incomplete/stale roster route.
+                            const remote = findRemoteTarget(msg.targetId, msg.targetPublicKey);
                             const meshMessage = {
                                 type: 'direct-message',
-                                targetId: msg.targetId,
+                                targetId: remote?.payload?.id || msg.targetId,
+                                targetPublicKey: msg.targetPublicKey || remote?.payload?.publicKey || null,
                                 from: clientId,
                                 data: msg.data
                             };
-                            const route = remotePeers.get(msg.targetId)?.via;
+                            const route = remote?.via;
                             const directType = msg.data?.type || msg.data?.data?.type || '';
                             const isFileTransfer = typeof directType === 'string' &&
                                 directType.startsWith('file-fetch-');
@@ -3379,7 +3679,7 @@ async function startServerLocked(preferredPort, DATA_DIR, staticDir, releaseData
                 }
                 console.error('Failed to parse message:', e);
             }
-        });
+        };
 
         ws.on('close', () => {
             const client = clients.get(ws);
@@ -3394,6 +3694,12 @@ async function startServerLocked(preferredPort, DATA_DIR, staticDir, releaseData
                 }
             }
         });
+
+        ws.identifyChallenge = crypto.randomBytes(IDENTIFY_CHALLENGE_BYTES).toString('hex');
+        ws.send(JSON.stringify({
+            type: 'identify-challenge',
+            payload: { challenge: ws.identifyChallenge }
+        }));
     });
 
     const interval = setInterval(() => {
@@ -3413,7 +3719,7 @@ async function startServerLocked(preferredPort, DATA_DIR, staticDir, releaseData
 
 
     // Wrap broadcast to handle mesh syncing more intentionally
-    const connectionBroadcast = (msg, sourceWs = null, fromMesh = false) => {
+    const connectionBroadcast = (msg, sourceWs = null, fromMesh = false, meshMsg = null) => {
         const data = JSON.stringify(msg);
 
         // 1. Send to local clients (respecting discoverable status)
@@ -3430,9 +3736,11 @@ async function startServerLocked(preferredPort, DATA_DIR, staticDir, releaseData
             }
         });
 
-        // 2. Send to Mesh (if not already from mesh)
+        // 2. Send to Mesh (if not already from mesh). Roster announcements send
+        // a different body here — one carrying the identity proof that local
+        // clients neither need nor should be handed.
         if (p2pManager && !fromMesh) {
-            p2pManager.broadcastToMesh(msg);
+            p2pManager.broadcastToMesh(meshMsg || msg);
         }
     };
 

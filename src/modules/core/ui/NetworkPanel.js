@@ -1,3 +1,10 @@
+import {
+    NETWORK_DIAGNOSTICS_STYLES,
+    NetworkDiagnosticsWindow,
+    buildDiagnosticsReport,
+    formatTimeAgo
+} from './NetworkDiagnosticsWindow.js';
+
 /**
  * NetworkPanel - all DOM/UI for the network module: the network window
  * (N key), the connection status widget, and the diagnostics window.
@@ -7,6 +14,11 @@
  * into 3D space, and are rebuilt after reload. Live data (status, peers,
  * metrics) is re-rendered into every open copy — desktop and
  * placed-in-world — via document-wide class queries, mirroring ObjectsMenu.
+ *
+ * The diagnostics window's own six-pane rendering lives in
+ * ui/NetworkDiagnosticsWindow.js; this class owns its registration, its
+ * shared stylesheet, and the export/report actions it shares with the
+ * status widget.
  *
  * Pure presentation: state and logic live in NetworkManager (`this.net`),
  * which calls back into this class via thin delegation stubs.
@@ -24,6 +36,7 @@ export class NetworkPanel {
     constructor(networkManager) {
         this.net = networkManager;
         this.grid = networkManager.grid;
+        this.diagnostics = new NetworkDiagnosticsWindow(this);
     }
 
     init() {
@@ -33,7 +46,10 @@ export class NetworkPanel {
         this._applyWidgetSetting();
 
         this.windowManager?.registerKind?.('network', () => this._buildNetworkOptions());
-        this.windowManager?.registerKind?.('network-diagnostics', () => this._buildDiagnosticsOptions());
+        this.windowManager?.registerKind?.(
+            'network-diagnostics',
+            (params) => this._buildDiagnosticsOptions(params)
+        );
 
         const input = this.grid.modules.get('core.input');
         if (input?.api) {
@@ -49,6 +65,7 @@ export class NetworkPanel {
             input.api.off('toggleNetworkPanel', this._toggleHandler);
             this._toggleHandler = null;
         }
+        this.diagnostics.destroy();
         this.widgetManager?.unregisterKind(NETWORK_STATUS_WIDGET_KIND);
         document.getElementById('grid-network-styles')?.remove();
         for (const win of [...(this.windowManager?.windows || [])]) {
@@ -265,7 +282,7 @@ export class NetworkPanel {
 
             const seen = document.createElement('div');
             seen.className = 'gn-peer-machine';
-            seen.textContent = this._formatTimeAgo(new Date(entry.lastSeen));
+            seen.textContent = `last seen ${this._formatTimeAgo(entry.lastSeen)}`;
             info.appendChild(seen);
 
             const enterBtn = document.createElement('button');
@@ -294,14 +311,7 @@ export class NetworkPanel {
     }
 
     _formatTimeAgo(date) {
-        const seconds = Math.floor((Date.now() - date.getTime()) / 1000);
-        if (seconds < 60) return 'Just now';
-        const minutes = Math.floor(seconds / 60);
-        if (minutes < 60) return `${minutes}m ago`;
-        const hours = Math.floor(minutes / 60);
-        if (hours < 24) return `${hours}h ago`;
-        const days = Math.floor(hours / 24);
-        return `${days}d ago`;
+        return formatTimeAgo(date);
     }
 
     // --- Live refresh (called by NetworkManager delegation stubs) ---
@@ -346,7 +356,7 @@ export class NetworkPanel {
     }
 
     renderDiagnostics() {
-        document.querySelectorAll('.gn-diag-root').forEach((root) => this._renderDiagnosticsInto(root));
+        this.diagnostics.scheduleRender();
     }
 
     // --- Status widget (top of screen) ---
@@ -397,8 +407,8 @@ export class NetworkPanel {
         this.updateStatusWidget();
     }
 
-    // Visibility follows the 'showNetworkWidget' user setting (Settings →
-    // Widgets, default on): applied once at boot, then live on toggle.
+    // Visibility follows the 'showNetworkWidget' user setting (Cyberdeck →
+    // Settings → Widgets, default on): applied once at boot, then live on toggle.
     _applyWidgetSetting() {
         const storage = this.grid.modules.get('core.storage');
         storage?.api?.getUserSettings?.().then((settings) => {
@@ -420,7 +430,7 @@ export class NetworkPanel {
 
     // --- Diagnostics window ---
 
-    toggleDiagnostics(show) {
+    toggleDiagnostics(show, tab = null) {
         if (!this.windowManager) return;
 
         const existing = [...this.windowManager.windows].find(
@@ -437,100 +447,54 @@ export class NetworkPanel {
             // A regular toggle restores a minimized window; an explicitly
             // requested show also activates an existing visible copy.
             existing.activate();
-            this.renderDiagnostics();
+            if (tab) this.diagnostics.selectTab(existing.el, tab);
+            else this.renderDiagnostics();
             return;
         }
 
+        // The selected pane rides in params, so a copy placed into the world
+        // or restored after a reload comes back on the same tab.
+        const params = { tab: tab || 'overview', group: 'all' };
         this.windowManager.create({
-            ...this._buildDiagnosticsOptions(),
-            x: Math.max(24, Math.round(window.innerWidth / 2 - 260)),
+            ...this._buildDiagnosticsOptions(params),
+            x: Math.max(24, Math.round(window.innerWidth / 2 - 280)),
             y: 80,
             kind: 'network-diagnostics',
-            params: {}
+            params
         });
     }
 
-    _buildDiagnosticsOptions() {
-        const content = document.createElement('div');
-        content.className = 'gn-diag-root';
-        content.innerHTML = `
-            <div class="gn-d-grid">
-                <div class="gn-d-card">
-                    <div class="gn-d-label">Latency</div>
-                    <div class="gn-d-value gn-m-latency">--</div>
-                </div>
-                <div class="gn-d-card">
-                    <div class="gn-d-label">Jitter</div>
-                    <div class="gn-d-value gn-m-jitter">--</div>
-                </div>
-                <div class="gn-d-card">
-                    <div class="gn-d-label">Packet Loss</div>
-                    <div class="gn-d-value gn-m-loss">--</div>
-                </div>
-                <div class="gn-d-card">
-                    <div class="gn-d-label">Reconnect Attempts</div>
-                    <div class="gn-d-value gn-m-reconnects">0</div>
-                </div>
-            </div>
-            <div class="gn-d-actions">
-                <button class="gn-widget-btn primary gn-d-retry">Retry now</button>
-                <button class="gn-widget-btn gn-d-export">Export log</button>
-            </div>
-            <div class="gn-d-card">
-                <div class="gn-d-label">Recent events</div>
-                <div class="gn-log-list"></div>
-            </div>
-        `;
-
-        content.querySelector('.gn-d-retry').onclick = () => this.net.retryConnection();
-        content.querySelector('.gn-d-export').onclick = () => this.exportDiagnostics();
-
-        this._renderDiagnosticsInto(content);
-
-        return { title: 'Network Diagnostics', content, width: 520 };
+    _buildDiagnosticsOptions(params = {}) {
+        return this.diagnostics.build(params && typeof params === 'object' ? params : {});
     }
 
-    _renderDiagnosticsInto(root) {
-        const latency = root.querySelector('.gn-m-latency');
-        const jitter = root.querySelector('.gn-m-jitter');
-        const loss = root.querySelector('.gn-m-loss');
-        const reconnects = root.querySelector('.gn-m-reconnects');
-        const logList = root.querySelector('.gn-log-list');
-
-        if (latency) latency.textContent = this.net.metrics.latencyMs !== null ? `${this.net.metrics.latencyMs} ms` : '--';
-        if (jitter) jitter.textContent = `${this.net.metrics.jitterMs} ms`;
-        if (loss) loss.textContent = `${this.net.metrics.packetLoss}%`;
-        if (reconnects) reconnects.textContent = `${this.net.metrics.reconnectAttempts}`;
-
-        if (logList) {
-            logList.innerHTML = '';
-            this.net.diagnosticsLog.slice(0, 30).forEach(entry => {
-                const item = document.createElement('div');
-                item.className = 'gn-log-item';
-                const parts = [];
-                if (entry.message) parts.push(entry.message);
-                if (entry.reason) parts.push(entry.reason);
-                if (entry.delay) parts.push(`retry in ${Math.round(entry.delay / 1000)}s`);
-                if (entry.code) parts.push(`code ${entry.code}`);
-                const summary = parts.join(' • ') || entry.type;
-                item.innerHTML = `
-                    <div class="gn-log-meta">
-                        <span>${new Date(entry.timestamp).toLocaleTimeString()}</span>
-                        <span>${entry.type}</span>
-                    </div>
-                    <div class="gn-log-message">${summary}</div>
-                `;
-                logList.appendChild(item);
-            });
-        }
-    }
-
+    // Everything the diagnostics window shows, plus the raw sample arrays the
+    // panes summarize — this is what someone attaches to a bug report.
     exportDiagnostics() {
+        const snapshot = this.diagnostics.snapshot();
         const payload = {
             exportedAt: new Date().toISOString(),
-            metrics: { ...this.net.metrics, health: this.net.connectionHealth },
-            events: this.net.diagnosticsLog
+            summary: buildDiagnosticsReport(snapshot),
+            connection: snapshot.connection,
+            metrics: snapshot.metrics,
+            latency: snapshot.latency,
+            traffic: snapshot.traffic,
+            clock: {
+                ...snapshot.clock,
+                samples: [...(this.net.clockSamples || [])]
+            },
+            peers: this.net.peers.map((peer) => ({
+                id: peer.id,
+                name: peer.name,
+                publicKey: peer.publicKey,
+                verified: peer.publicKey ? this.net.isPeerVerified(peer.publicKey) : false,
+                quality: this.net.peerQuality.get(peer.id) || null
+            })),
+            blockedPeers: this.net.getBlockedPeers(),
+            recentConnections: this.net.getRecentConnections?.() || [],
+            events: snapshot.log
         };
+
         const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
         const url = URL.createObjectURL(blob);
         const a = document.createElement('a');
@@ -538,13 +502,13 @@ export class NetworkPanel {
         a.download = 'network-diagnostics.json';
         a.click();
         URL.revokeObjectURL(url);
+        this.ui?.api?.showNotification?.('Diagnostics exported', 2000);
     }
 
     // --- Shared helpers ---
 
     toggleFriends() {
-        const ui = this.grid.modules.get('core.ui');
-        if (!ui?.api?.toggleWidget?.('core.ui:friends')) ui?.friendsList?.toggle();
+        this.grid.modules.get('core.ui')?.friendsWindow?.toggle();
     }
 
     toggleParty() {
@@ -841,73 +805,6 @@ export class NetworkPanel {
                 box-shadow: 0 6px 18px rgba(0, 0, 0, 0.25);
             }
 
-            .gn-diag-root {
-                display: flex;
-                flex-direction: column;
-                gap: 12px;
-                font-family: 'Inter', system-ui, sans-serif;
-            }
-
-            .gn-d-grid {
-                display: grid;
-                grid-template-columns: repeat(2, minmax(0, 1fr));
-                gap: 10px;
-            }
-
-            .gn-d-card {
-                background: rgba(255, 255, 255, 0.03);
-                border: 1px solid rgba(255, 255, 255, 0.06);
-                border-radius: 12px;
-                padding: 12px;
-                color: #fff;
-            }
-
-            .gn-d-label {
-                font-size: 11px;
-                text-transform: uppercase;
-                letter-spacing: 0.4px;
-                color: rgba(255, 255, 255, 0.6);
-            }
-
-            .gn-d-value {
-                font-size: 18px;
-                font-weight: 700;
-            }
-
-            .gn-d-actions {
-                display: flex;
-                gap: 10px;
-            }
-
-            .gn-log-list {
-                max-height: 220px;
-                overflow-y: auto;
-                display: flex;
-                flex-direction: column;
-                gap: 8px;
-                margin-top: 8px;
-            }
-
-            .gn-log-item {
-                background: rgba(255, 255, 255, 0.03);
-                border: 1px solid rgba(255, 255, 255, 0.05);
-                border-radius: 10px;
-                padding: 10px;
-            }
-
-            .gn-log-meta {
-                font-size: 11px;
-                color: rgba(255, 255, 255, 0.6);
-                display: flex;
-                justify-content: space-between;
-            }
-
-            .gn-log-message {
-                margin-top: 4px;
-                font-size: 12px;
-                color: #fff;
-            }
-
             .gn-quality-bars {
                 display: flex;
                 gap: 3px;
@@ -920,7 +817,7 @@ export class NetworkPanel {
                 background: rgba(255, 255, 255, 0.2);
                 transition: height 0.2s ease, background 0.2s ease;
             }
-        `;
+        ` + NETWORK_DIAGNOSTICS_STYLES;
         document.head.appendChild(style);
     }
 }

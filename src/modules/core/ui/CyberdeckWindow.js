@@ -13,6 +13,10 @@ import {
     removeFileDataStyles
 } from './FileDataView.js';
 import {
+    createSettingsView,
+    removeSettingsStyles
+} from './SettingsView.js';
+import {
     DEFAULT_CAMERA_FOV,
     MIN_CAMERA_FOV,
     MAX_CAMERA_FOV,
@@ -785,11 +789,15 @@ async function candidateFromModuleDrop(snapshot) {
 /**
  * CyberdeckWindow - your deck (C key, rebindable as 'toggleCyberdeck').
  *
- * Four tabs for yourself:
+ * Five tabs for yourself:
  * - Profile: editable display name, bio, identity key.
  * - Avatar: layered disc design, color, display name,
  *   first/third-person camera switching, Walk/Fly movement, and field-of-view
  *   controls.
+ * - Settings: everything the Escape menu used to hold, in three sub-tabs
+ *   (SettingsView.js) — General (keybind editor plus controls, visual
+ *   effects, selection colors, placement, inventory, object deletion, and
+ *   the startup space), Widgets, and Module Settings.
  * - Modules: the runtime module manager — every loaded module with its
  *   live state, core modules marked ⬢, enable/disable/reload controls,
  *   uninstall for external modules, and install-from-URL. Rows drag out
@@ -801,9 +809,10 @@ async function candidateFromModuleDrop(snapshot) {
  * Opened for another user (View Profile anywhere) it shows their profile
  * read-only, built from the roster and live presence.
  *
- * Registered as window kind 'cyberdeck' with params { user, tab, dataTab }, so a
- * placed-in-world copy rebuilds after reload — and peers adopting it see
- * a read-only profile of the same user, never their own data in it.
+ * Registered as window kind 'cyberdeck' with params
+ * { user, tab, dataTab, settingsTab }, so a placed-in-world copy rebuilds
+ * after reload — and peers adopting it see a read-only profile of the same
+ * user, never their own data in it.
  */
 
 // Preset avatar colors offered in the Avatar tab.
@@ -843,6 +852,7 @@ export class CyberdeckWindow {
         this._moduleReview = null;
         this._moduleReviewWindow = null;
         this._moduleImportBusy = false;
+        this._keyCapture = false; // a Settings keybind slot is awaiting a key
     }
 
     init() {
@@ -899,6 +909,17 @@ export class CyberdeckWindow {
         // (the general refresh deliberately skips roots with active inputs).
         this.grid.modules.on('camera:walk-mode-changed', ({ enabled } = {}) =>
             this._syncWalkModeControls(enabled));
+
+        // Settings tab: module-contributed sections come and go with their
+        // modules, and widget visibility is synced in place (see
+        // _syncWidgetVisibility) so an open pane never loses its scroll or a
+        // half-finished interaction to a full re-render.
+        this.grid.modules.on('settings:sections-changed', this._refreshHandler);
+        // Modules tab: a module's manual button appears and disappears with the
+        // Help pages it registers.
+        this.grid.modules.on('help:pages-changed', this._refreshHandler);
+        this.grid.modules.on('widget:visibility-changed', ({ id, visible } = {}) =>
+            this._syncWidgetVisibility(id, visible));
 
         // Modules tab live refresh + error capture (bus, auto-cleaned).
         for (const event of ['module:loaded', 'module:unloaded', 'module:reloaded',
@@ -981,8 +1002,15 @@ export class CyberdeckWindow {
         this._moduleReviewWindow?.close?.();
         this._moduleReviewWindow = null;
         this._moduleReview = null;
+        // A pending keybind capture holds a window listener that outlives the
+        // window it belongs to unless every open deck is released here.
+        for (const view of document.querySelectorAll('.cyb-settings')) {
+            view._disposeSettingsView?.();
+        }
+        this._keyCapture = false;
         document.getElementById('cyberdeck-styles')?.remove();
         removeFileDataStyles();
+        removeSettingsStyles();
     }
 
     _bindPresence() {
@@ -1009,7 +1037,12 @@ export class CyberdeckWindow {
         const desktopWin = [...this.windowManager.windows].find(
             (w) => w.kind === 'cyberdeck' && !w.entityId && w.params?.user === myKey);
         if (desktopWin) {
-            desktopWin.close();
+            // A minimized deck is still in windows and still matches here, so
+            // closing it outright would discard a window the user only parked
+            // in the dock. Toggling it brings it back instead — the same shape
+            // every other kind toggle uses (help, inventory, space map).
+            if (desktopWin.minimized) desktopWin.activate();
+            else desktopWin.close();
             return;
         }
         this.open();
@@ -1017,6 +1050,7 @@ export class CyberdeckWindow {
 
     // Open the deck: own (all tabs) by default, or any user's read-only
     // profile by public key (falls back to user id for peers without one).
+    // tab is one of 'profile'|'avatar'|'settings'|'modules'|'data'.
     open(userKey = null, tab = null) {
         const me = this.grid.modules.get('core.users')?.api?.getCurrentUser?.();
         const key = userKey || me?.publicKey || me?.id || null;
@@ -1026,6 +1060,11 @@ export class CyberdeckWindow {
         const existing = [...this.windowManager.windows].find(
             (w) => w.kind === 'cyberdeck' && !w.entityId && w.params?.user === key);
         if (existing) {
+            // A minimized deck is still a live window, so re-focusing alone
+            // raises a hidden element: every caller here asked for an open
+            // deck, and one of them (the Escape menu's Settings shortcut)
+            // dismisses itself on the strength of what this returns.
+            if (existing.minimized) existing.restore?.();
             existing.el.dispatchEvent(new MouseEvent('mousedown')); // bring to front
             if (tab) {
                 const root = existing.el.querySelector('.cyb-root');
@@ -1037,7 +1076,12 @@ export class CyberdeckWindow {
             return existing;
         }
 
-        const params = { user: key, tab: tab || 'profile', dataTab: 'overview' };
+        const params = {
+            user: key,
+            tab: tab || 'profile',
+            dataTab: 'overview',
+            settingsTab: 'general'
+        };
         return this.windowManager.create({
             ...this._buildOptions(params),
             x: Math.max(20, Math.round(window.innerWidth / 2 - 210)),
@@ -1062,6 +1106,7 @@ export class CyberdeckWindow {
             user: params.user || null,
             tab: params.tab || 'profile',
             dataTab: params.dataTab || 'overview',
+            settingsTab: params.settingsTab || 'general',
             privateTabs
         };
         // Read-only peer adoptions never rewrite the serialized owner view.
@@ -1072,7 +1117,18 @@ export class CyberdeckWindow {
         return {
             title: info.isSelf && privateTabs ? 'Cyberdeck' : `Profile — ${info.name}`,
             content: root,
-            width: 420,
+            // Closing the window is a terminal path that never re-renders, so
+            // it is the only place a pane's own teardown can still run: the
+            // Data view's polling and a pending Settings keybind capture both
+            // outlive the element otherwise. Placing in 3D and minimizing
+            // deliberately do not come through here.
+            onDispose: () => {
+                root.querySelector('.file-data-manager')?._disposeFileDataView?.();
+                root.querySelector('.cyb-settings')?._disposeSettingsView?.();
+            },
+            // Wide enough that all five tabs sit on one row; below this the
+            // strip scrolls rather than clipping the last one.
+            width: 460,
             height: 500,
             minWidth: 340,
             minHeight: 360
@@ -1133,6 +1189,14 @@ export class CyberdeckWindow {
         const schedule = this.grid.ctx?.setTimeout?.bind(this.grid.ctx) || setTimeout;
         schedule(() => {
             this._refreshQueued = false;
+            // A keybind capture owns the next keystroke and the slot it will
+            // write into. Rebuilding under it would orphan both, so the
+            // refresh waits for the capture to resolve (see
+            // _renderSettingsPane, which flushes it).
+            if (this._keyCapture) {
+                this._refreshDeferred = true;
+                return;
+            }
             // Rebuilding the rows mid-drag would destroy the drag source and
             // cancel the drag (in ANY window — the source may live in a
             // different deck than the drop target). The doc-level dragend
@@ -1170,12 +1234,14 @@ export class CyberdeckWindow {
 
         const tabs = info.isSelf && state.privateTabs
             ? [['profile', '👤 Profile'], ['avatar', '🎨 Avatar'],
-                ['modules', '🧩 Modules'], ['data', '💾 Data']]
+                ['settings', '⚙️ Settings'], ['modules', '🧩 Modules'],
+                ['data', '💾 Data']]
             : [['profile', '👤 Profile']];
         if (!tabs.some(([id]) => id === state.tab)) state.tab = 'profile';
         this._syncParams(root);
 
         root.querySelector('.file-data-manager')?._disposeFileDataView?.();
+        root.querySelector('.cyb-settings')?._disposeSettingsView?.();
         root.innerHTML = '';
 
         if (tabs.length > 1) {
@@ -1217,6 +1283,8 @@ export class CyberdeckWindow {
 
         if (state.tab === 'avatar' && info.isSelf && state.privateTabs) {
             this._renderAvatarPane(pane, info);
+        } else if (state.tab === 'settings' && info.isSelf && state.privateTabs) {
+            this._renderSettingsPane(pane, root);
         } else if (state.tab === 'modules' && info.isSelf && state.privateTabs) {
             this._renderModulesPane(pane);
         } else if (state.tab === 'data' && info.isSelf && state.privateTabs) {
@@ -1226,6 +1294,20 @@ export class CyberdeckWindow {
         }
         root._cybRenderedTab = state.tab;
         pane.scrollTop = previousScrollTop;
+
+        // The Settings pane fills in behind an async user-settings read, so the
+        // restore above lands on a pane that is still empty and the position is
+        // lost — and this deck re-renders on every presence tick. Re-apply once
+        // the content exists, but only if nothing scrolled in the meantime, so
+        // a user who moved during the gap is never yanked back.
+        const settingsReady = previousScrollTop
+            ? pane.querySelector('.cyb-settings')?._settingsReady
+            : null;
+        settingsReady?.then?.(() => {
+            if (pane.isConnected !== false && pane.scrollTop === 0) {
+                pane.scrollTop = previousScrollTop;
+            }
+        });
     }
 
     _syncParams(root) {
@@ -1233,6 +1315,37 @@ export class CyberdeckWindow {
         root._paramsRef.user = root._cyb.user;
         root._paramsRef.tab = root._cyb.tab;
         root._paramsRef.dataTab = root._cyb.dataTab;
+        root._paramsRef.settingsTab = root._cyb.settingsTab;
+    }
+
+    // --- Settings tab ---
+
+    _renderSettingsPane(pane, root) {
+        pane.appendChild(createSettingsView(this.grid, {
+            initialTab: root._cyb.settingsTab,
+            onTabChange: (settingsTab) => {
+                root._cyb.settingsTab = settingsTab;
+                this._syncParams(root);
+            },
+            // A pending keybind capture is holding DOM it is about to write
+            // into; rebuilding under it would swallow the keystroke.
+            onCaptureChange: (active) => {
+                this._keyCapture = active;
+                if (active || !this._refreshDeferred) return;
+                this._refreshDeferred = false;
+                this._refreshAll();
+            },
+            notify: (message, duration) => this._notify(message, duration)
+        }));
+    }
+
+    // Widget visibility can change from the Space Map, a hotkey, or another
+    // open deck, so the checkboxes are synced in place rather than by a
+    // re-render (which would drop a half-finished settings interaction).
+    _syncWidgetVisibility(id, visible) {
+        for (const box of document.querySelectorAll('.cyb-widget-visibility-toggle')) {
+            if (box.dataset.widgetId === id) box.checked = visible === true;
+        }
     }
 
     // --- Data tab ---
@@ -2664,6 +2777,7 @@ export class CyberdeckWindow {
         this._renderModuleImportControls(pane);
 
         const rows = this._moduleRows();
+        const helpPagesByOwner = this._helpPagesByOwner();
         const violations = this.grid.modules.checkInstalledOrder?.() || [];
         const violationsById = new Map();
         for (const violation of violations) {
@@ -2747,6 +2861,7 @@ export class CyberdeckWindow {
         for (const row of coreRows) {
             coreSection.appendChild(this._buildModuleRow(row, {
                 section: 'core',
+                helpPages: helpPagesByOwner.get(row.id),
                 violations: violationsById.get(row.id)
             }));
         }
@@ -2767,6 +2882,7 @@ export class CyberdeckWindow {
                 orderable: row.installed,
                 orderableIds,
                 root: rootEl,
+                helpPages: helpPagesByOwner.get(row.id),
                 violations: violationsById.get(row.id)
             }));
         }
@@ -2783,6 +2899,7 @@ export class CyberdeckWindow {
         for (const row of disabledRows) {
             disabledSection.appendChild(this._buildModuleRow(row, {
                 section: 'disabled',
+                helpPages: helpPagesByOwner.get(row.id),
                 violations: violationsById.get(row.id)
             }));
         }
@@ -2798,6 +2915,49 @@ export class CyberdeckWindow {
         hint.className = 'cyb-hint';
         hint.textContent = `${rows.length} modules · order and disables apply at the next launch · drag a row into the space to inspect it as an object.`;
         pane.appendChild(hint);
+    }
+
+    // One page opens straight into Help; several are offered in a menu so a
+    // module with a multi-page manual does not pick for the reader. core.ui is
+    // resolved per click rather than captured: a page can be unregistered (or
+    // core.ui reloaded) between this pane's render and the click.
+    _openModuleManual(pages, btn) {
+        const open = (page) => {
+            const api = this.grid.modules.get('core.ui')?.api;
+            if (!api?.openHelpPage?.(page.id)) {
+                this._notify(`“${page.title}” is no longer registered`);
+            }
+        };
+        if (pages.length === 1) {
+            open(pages[0]);
+            return;
+        }
+        const rect = btn.getBoundingClientRect();
+        this.grid.modules.get('core.ui')?.api?.showContextMenu?.(
+            rect.left,
+            rect.bottom + 4,
+            pages.slice(0, 12).map((page) => ({
+                label: page.title,
+                icon: page.icon || '📖',
+                action: () => open(page)
+            }))
+        );
+    }
+
+    // Manual pages grouped by the module that registered them. Built-in pages
+    // (owner core.ui) are the whole manual and already have the H key, so the
+    // core.ui row does not sprout a button for all of them.
+    _helpPagesByOwner() {
+        const pages = this.grid.modules.get('core.ui')?.api?.listHelpPages?.() || [];
+        const byOwner = new Map();
+        for (const page of pages) {
+            if (!page.owner || page.owner === 'core.ui') continue;
+            // An unlisted page is a linked subpage, not an entry point.
+            if (page.listed === false) continue;
+            if (!byOwner.has(page.owner)) byOwner.set(page.owner, []);
+            byOwner.get(page.owner).push(page);
+        }
+        return byOwner;
     }
 
     _sectionEmpty(text) {
@@ -3099,6 +3259,17 @@ export class CyberdeckWindow {
             };
             return btn;
         };
+
+        // A module that documents itself in the manual is reachable from the
+        // row that manages it, not only from Help's own index and search.
+        const helpPages = options.helpPages || [];
+        if (helpPages.length) {
+            actions.appendChild(actionBtn('📖',
+                helpPages.length === 1
+                    ? `Open the manual page “${helpPages[0].title}”`
+                    : `Open one of this module's ${helpPages.length} manual pages`,
+                (btn) => this._openModuleManual(helpPages, btn)));
+        }
 
         const isEssential = ESSENTIAL_MODULES.includes(row.id);
         if (!row.isCore) {
@@ -3666,13 +3837,19 @@ export class CyberdeckWindow {
                 font-family: 'Inter', system-ui, sans-serif;
             }
 
+            /* Five tabs no longer fit the 340px minimum width, so the strip
+               scrolls instead of clipping whichever one lands last. */
             .cyb-tabs {
                 display: flex;
                 gap: 4px;
                 flex-shrink: 0;
+                overflow-x: auto;
+                scrollbar-width: thin;
                 border-bottom: 1px solid rgba(255,255,255,0.1);
                 padding-bottom: 6px;
             }
+            .cyb-tabs::-webkit-scrollbar { height: 4px; }
+            .cyb-tabs::-webkit-scrollbar-thumb { background: #555; border-radius: 2px; }
             .cyb-tab {
                 appearance: none;
                 border: 0;
@@ -3680,10 +3857,12 @@ export class CyberdeckWindow {
                 color: rgba(255,255,255,0.55);
                 font-size: 12px;
                 font-weight: 600;
-                padding: 5px 12px;
+                padding: 5px 9px;
                 border-radius: 6px;
                 cursor: pointer;
                 user-select: none;
+                flex: 0 0 auto;
+                white-space: nowrap;
             }
             .cyb-tab:hover { background: rgba(255,255,255,0.08); color: #fff; }
             .cyb-tab.active {
