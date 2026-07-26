@@ -842,7 +842,10 @@ export class StorageManager {
                 incoming: {},
                 outgoing: {}
             },
-            blockedUsers: []
+            blockedUsers: [],
+            // Last-known display identity per public key, so people who are
+            // offline are still named rather than shown as a raw key.
+            knownPeers: []
         };
     }
 

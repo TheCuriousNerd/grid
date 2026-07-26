@@ -1152,6 +1152,11 @@ export class SpaceMap {
                     || known.name || fallbackName || `${publicKey.slice(0, 12)}…`
             });
         };
+        // Last-known names first, so a rule for someone who is offline right
+        // now still reads as a person. Live sources are added after and win.
+        for (const peer of users?.api?.getKnownPeers?.() || []) {
+            if (peer?.name) add(peer);
+        }
         for (const friend of users?.api?.getFriends?.() || []) add(friend, 'Friend');
         for (const user of users?.api?.getRemoteUsers?.() || []) add(user, 'Connected user');
         for (const remotePresence of presence?.api?.getRemotePresences?.() || []) add(remotePresence);
