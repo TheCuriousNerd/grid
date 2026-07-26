@@ -489,7 +489,9 @@ export class InventoryWindow {
                 border-bottom:1px solid #2e2e3c; flex:0 0 auto; }
             .ginv-local-list { flex:1 1 auto; min-height:0; overflow-y:auto; padding:6px 8px;
                 scrollbar-width:thin; scrollbar-color:#555 transparent; outline:0;
-                user-select:none; }
+                user-select:none; align-content:start; }
+            .ginv-local-list.ginv-grid { display:grid;
+                grid-template-columns:repeat(auto-fill, minmax(110px, 1fr)); gap:5px; }
             .ginv-local-list:focus-visible { outline:1px solid rgba(99,102,241,0.5);
                 outline-offset:-3px; }
             .ginv-local-file.ginv-selected { background:rgba(99,102,241,0.28);
@@ -497,6 +499,13 @@ export class InventoryWindow {
             .ginv-local-file { display:grid; grid-template-columns:24px minmax(0, 1fr) auto;
                 align-items:center; gap:7px; min-height:38px; padding:4px 6px; border-radius:6px;
                 border:1px solid transparent; cursor:grab; }
+            .ginv-local-list.ginv-grid .ginv-local-file { display:flex; flex-direction:column;
+                justify-content:center; gap:4px; min-width:0; min-height:104px; padding:8px 6px;
+                text-align:center; }
+            .ginv-local-list.ginv-grid .ginv-icon { font-size:25px; }
+            .ginv-local-list.ginv-grid .ginv-local-main { width:100%; }
+            .ginv-local-list.ginv-grid .ginv-local-meta { justify-content:center; flex-wrap:wrap; }
+            .ginv-local-list.ginv-grid .ginv-local-hash { max-width:100%; }
             .ginv-local-file:active { cursor:grabbing; }
             .ginv-local-file:hover, .ginv-local-file:focus-visible {
                 background:rgba(99,102,241,0.15); border-color:rgba(99,102,241,0.35); outline:none; }
@@ -512,6 +521,17 @@ export class InventoryWindow {
             .ginv-tag-broken { color:#fecaca; background:rgba(220,38,38,0.25); }
             .ginv-tag-space { color:#a7f3d0; background:rgba(5,150,105,0.25); }
             .ginv-local-size { color:#aaa; white-space:nowrap; font-size:11px; }
+            .gtemplate-card { position:relative; }
+            .gtemplate-list.ginv-grid .gtemplate-card { min-height:90px;
+                justify-content:center; padding-bottom:8px; }
+            .gtemplate-list.ginv-rows .gtemplate-card { min-width:0; }
+            .gtemplate-list.ginv-rows .gtemplate-details { flex:1 1 auto; min-width:0; }
+            .gtemplate-list.ginv-rows .gtemplate-actions { display:flex; gap:4px; flex:0 0 auto; }
+            .gtemplate-list.ginv-rows .gtemplate-actions .ginv-btn { margin-top:0 !important;
+                padding-inline:5px; }
+            .gtemplate-list.ginv-grid .gtemplate-details { max-width:100%; min-width:0; }
+            .gtemplate-list.ginv-grid .gtemplate-actions { display:flex; flex-wrap:wrap;
+                justify-content:center; gap:4px; }
         `;
         document.head.appendChild(style);
     }
@@ -773,6 +793,7 @@ export class InventoryWindow {
         root._localState = {
             query: '',
             sortBy: 'name',
+            view: 'list',
             rows: [],
             // Selected content hashes plus the Shift-range anchor. Hashes
             // survive a catalog refresh, so a re-read keeps the selection.
@@ -822,7 +843,17 @@ export class InventoryWindow {
         refresh.title = 'Refresh local files';
         refresh.setAttribute('aria-label', 'Refresh local files');
         refresh.addEventListener('click', () => void this._refreshLocalFiles(root));
-        toolbar.append(search, sort, refresh);
+
+        const view = document.createElement('button');
+        view.type = 'button';
+        view.className = 'ginv-btn';
+        view.title = 'Switch to grid view';
+        view.setAttribute('aria-label', 'Switch to grid view');
+        view.addEventListener('click', () => {
+            root._localState.view = root._localState.view === 'grid' ? 'list' : 'grid';
+            this._renderLocalFiles(root);
+        });
+        toolbar.append(sort, view, search, refresh);
         pane.appendChild(toolbar);
 
         const summary = document.createElement('div');
@@ -851,7 +882,7 @@ export class InventoryWindow {
         });
         pane.appendChild(list);
         root._localList = list;
-        root._localToolbar = { search, sort, refresh };
+        root._localToolbar = { search, sort, view, refresh };
         this._renderLocalFiles(root);
         return pane;
     }
@@ -862,7 +893,7 @@ export class InventoryWindow {
         const state = root._localState;
         if (!state) return;
         this._beginMarquee(event, {
-            axis: 'y',
+            axis: state.view === 'grid' ? 'xy' : 'y',
             container: root._localList,
             itemSelector: '.ginv-local-file',
             idOf: (row) => row.dataset?.hash ?? null,
@@ -1090,6 +1121,15 @@ export class InventoryWindow {
         if (!state || !list || !summary) return;
 
         const query = state.query.trim().toLocaleLowerCase();
+        const gridView = state.view === 'grid';
+        list.classList.toggle('ginv-grid', gridView);
+        list.classList.toggle('ginv-rows', !gridView);
+        const view = root._localToolbar?.view;
+        if (view) {
+            view.textContent = gridView ? '☰' : '⊞';
+            view.title = gridView ? 'Switch to list view' : 'Switch to grid view';
+            view.setAttribute('aria-label', view.title);
+        }
         const rows = state.rows.filter((file) => {
             if (!query) return true;
             return [file.name, file.hash, ...(file.aliases || [])]

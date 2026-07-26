@@ -813,6 +813,25 @@ async function openLocalTab(harness) {
     await new Promise((resolve) => setTimeout(resolve, 0));
 }
 
+test('Local Files has search and an independent list/grid view toggle', async (t) => {
+    const harness = createHarness(t, {
+        localFiles: [makeLocalFile('1', 'one.png')]
+    });
+    await openLocalTab(harness);
+
+    const { search, view } = harness.root._localToolbar;
+    assert.equal(search.type, 'search');
+    assert.equal(view.getAttribute('aria-label'), 'Switch to grid view');
+    assert.equal(harness.root._localList.classList.contains('ginv-rows'), true);
+
+    view.dispatch('click');
+    assert.equal(harness.root._localState.view, 'grid');
+    assert.equal(harness.root._localList.classList.contains('ginv-grid'), true);
+    assert.equal(view.getAttribute('aria-label'), 'Switch to list view');
+    assert.equal(harness.manager.prefs.view, 'grid',
+        'the Local Files toggle does not change the Inventory tab preference');
+});
+
 test('local file rows select like a list and drag as a group', async (t) => {
     const harness = createHarness(t, {
         localFiles: [
@@ -981,6 +1000,26 @@ const prefabCards = (root) => root._templatePane._templateList.querySelectorAll(
 function makePrefab(id, name) {
     return { id, name, type: 'core:cube', updatedAt: 0, preview: { objectCount: 1 } };
 }
+
+test('Prefabs has search and an independent grid/list view toggle', (t) => {
+    const harness = createHarness(t, {
+        prefabs: [makePrefab('p1', 'Bench')]
+    });
+    harness.window._setTab(harness.root, 'templates');
+    const pane = harness.root._templatePane;
+    const { search, view } = pane._templateToolbar;
+
+    assert.equal(search.type, 'search');
+    assert.equal(pane._templateList.classList.contains('ginv-grid'), true);
+    assert.equal(view.getAttribute('aria-label'), 'Switch to list view');
+
+    view.dispatch('click');
+    assert.equal(pane._templateState.view, 'list');
+    assert.equal(pane._templateList.classList.contains('ginv-rows'), true);
+    assert.equal(view.getAttribute('aria-label'), 'Switch to grid view');
+    assert.equal(harness.manager.prefs.view, 'grid',
+        'the Prefabs toggle does not change the Inventory tab preference');
+});
 
 test('prefab cards select as a group and expose batch place and delete', async (t) => {
     const harness = createHarness(t, {
