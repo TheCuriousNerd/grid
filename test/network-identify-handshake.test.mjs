@@ -177,6 +177,32 @@ test('settings that will not load identify as hidden rather than discoverable', 
 
     assert.ok(warnings.some((line) => line.includes('staying hidden')));
 
+    // Hidden-because-unreadable has to be distinguishable from hidden-because-
+    // asked, or it reads as the LAN discovery failing.
+    const unreadable = new NetworkManager({
+        modules: {
+            get: (id) => (id === 'core.storage'
+                ? { api: { readUserSettings: async () => ({ settings: {}, failed: true }) } }
+                : null),
+            on: () => {}
+        }
+    });
+    await unreadable._loadDiscoverableSetting();
+    assert.equal(unreadable.discoverabilityUnavailable, true);
+    assert.equal(unreadable.getConnectionInfo().discoverabilityUnavailable, true);
+
+    const asked = new NetworkManager({
+        modules: {
+            get: (id) => (id === 'core.storage'
+                ? { api: { readUserSettings: async () => ({ settings: { discoverable: false }, failed: false }) } }
+                : null),
+            on: () => {}
+        }
+    });
+    await asked._loadDiscoverableSetting();
+    assert.equal(asked.discoverabilityUnavailable, false);
+    assert.equal(asked.getConnectionInfo().discoverabilityUnavailable, false);
+
     // A build without the failure-aware read leaves the default alone rather
     // than guessing in either direction.
     const legacy = new NetworkManager({ modules: { get: () => ({ api: {} }), on: () => {} } });
