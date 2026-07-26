@@ -36,6 +36,15 @@ class MemoryTransport {
         this.files.set(filename, structuredClone(content));
         return { success: true };
     }
+
+    async listFiles() {
+        return [...this.files.keys()];
+    }
+
+    async deleteFile(filename) {
+        const deleted = this.files.delete(filename);
+        return { success: true, deleted };
+    }
 }
 
 class MemoryStorage {
@@ -288,6 +297,85 @@ test('leaving a profile shuts Grid down and routes create back to the picker', a
     assert.equal(shutdowns, 1);
     assert.equal(manager.getSession(), null);
     assert.equal(new URL(assigned).searchParams.get('profileAction'), 'create');
+});
+
+test('deleting the active profile requires its exact display name and removes only its local namespace', async (t) => {
+    const priorWindow = globalThis.window;
+    let shutdowns = 0;
+    let assigned = null;
+    const location = {
+        search: '?guest=1&discoverable=off&profileAction=create',
+        href: 'http://localhost:312/?guest=1&discoverable=off&profileAction=create',
+        assign(value) { assigned = value; }
+    };
+    const transport = new MemoryTransport();
+    const storage = new MemoryStorage();
+    const manager = new ProfileManager({
+        transport,
+        storage,
+        kdf: TEST_KDF,
+        documentRef: null,
+        locationRef: location,
+        historyRef: null
+    });
+    await manager._loadIndex();
+    const kept = await manager.createProfile({
+        name: 'Kept User',
+        password: 'kept user password'
+    });
+    const deleted = await manager.createProfile({
+        name: 'Delete Me',
+        password: 'delete me password'
+    });
+    const keptVault = ProfileFiles.profileFile(kept.profileId);
+    const deletedVault = ProfileFiles.profileFile(deleted.profileId);
+    const keptDocument = profileScopedFile(kept.profileId, 'space_state.json');
+    const deletedDocument = profileScopedFile(deleted.profileId, 'space_state.json');
+    await transport.save(keptDocument, { owner: 'kept' });
+    await transport.save(deletedDocument, { owner: 'deleted' });
+    await transport.save('plaza_state.json', { shared: true });
+    await transport.save('blob_metadata.json', { shared: true });
+    const keptPrefix = `grid-profile-${kept.profileId.replace(/[^a-zA-Z0-9]/g, '')}:`;
+    const deletedPrefix = `grid-profile-${deleted.profileId.replace(/[^a-zA-Z0-9]/g, '')}:`;
+    storage.setItem(`${keptPrefix}theme`, 'kept');
+    storage.setItem(`${deletedPrefix}theme`, 'deleted');
+    storage.setItem(`${deletedPrefix}installedModules`, 'deleted');
+
+    globalThis.window = {
+        grid: { shutdown: async () => { shutdowns++; } },
+        gridProfileSession: manager.getSession()
+    };
+    t.after(() => {
+        if (priorWindow === undefined) delete globalThis.window;
+        else globalThis.window = priorWindow;
+    });
+
+    await assert.rejects(manager.deleteCurrentProfile('delete me'), /Type "Delete Me" exactly/);
+    assert.equal(shutdowns, 0);
+    assert.ok(transport.files.has(deletedVault));
+
+    const result = await manager.deleteCurrentProfile('Delete Me');
+    assert.equal(result.profileId, deleted.profileId);
+    assert.equal(result.cleanupFailures, 0);
+    assert.equal(shutdowns, 1);
+    assert.equal(manager.getSession(), null);
+    assert.deepEqual(manager.getProfiles().map((profile) => profile.id), [kept.profileId]);
+    assert.equal(manager.getLastUsedProfileId(), kept.profileId);
+    assert.ok(transport.files.has(keptVault));
+    assert.ok(transport.files.has(keptDocument));
+    assert.equal(transport.files.has(deletedVault), false);
+    assert.equal(transport.files.has(deletedDocument), false);
+    assert.ok(transport.files.has('plaza_state.json'));
+    assert.ok(transport.files.has('blob_metadata.json'));
+    assert.equal(storage.getItem(`${keptPrefix}theme`), 'kept');
+    assert.equal(storage.getItem(`${deletedPrefix}theme`), null);
+    assert.equal(storage.getItem(`${deletedPrefix}installedModules`), null);
+    assert.equal(globalThis.window.grid, null);
+    assert.equal(globalThis.window.gridProfileSession, null);
+    const target = new URL(assigned);
+    assert.equal(target.searchParams.has('guest'), false);
+    assert.equal(target.searchParams.has('discoverable'), false);
+    assert.equal(target.searchParams.has('profileAction'), false);
 });
 
 test('profile storage namespaces preferences and document filenames', async (t) => {
