@@ -32,6 +32,7 @@ function fakeDocument() {
     return {
         head: fakeElement(),
         body: fakeElement(),
+        activeElement: null,
         createElement: () => fakeElement(),
         addEventListener(type, handler) {
             if (!listeners.has(type)) listeners.set(type, new Set());
@@ -200,6 +201,28 @@ test('touches outside the world are left to the UI that owns them', () => {
     assert.equal(prevented, false, 'a window drag must still scroll');
     assert.deepEqual(controller.getMoveAxis(), { x: 0, y: 0 });
     assert.equal(controller.keys.forward, false);
+});
+
+test('claiming a touch releases the focused window control', () => {
+    // core.scene blurs on canvas mousedown so world keybindings resume, but a
+    // claimed touch is preventDefault-ed and never synthesizes that mousedown.
+    // On a phone the stranded focus also keeps the on-screen keyboard over the
+    // joystick, so the touch path has to do it itself.
+    const { document } = setup();
+    let blurred = 0;
+    document.activeElement = { blur: () => { blurred += 1; } };
+
+    document.dispatch('touchstart', touchEvent(canvas, point(1, 200, 300)));
+    assert.equal(blurred, 1);
+});
+
+test('a touch the world does not own leaves focus alone', () => {
+    const { document } = setup();
+    let blurred = 0;
+    document.activeElement = { blur: () => { blurred += 1; } };
+
+    document.dispatch('touchstart', touchEvent({ tagName: 'INPUT' }, point(1, 200, 300)));
+    assert.equal(blurred, 0, 'typing into a window field must not blur it');
 });
 
 test('a canvas inside a window is not the world', () => {
