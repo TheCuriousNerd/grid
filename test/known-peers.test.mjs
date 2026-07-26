@@ -6,20 +6,32 @@ import { FriendsManager } from '../src/modules/core/users/FriendsManager.js';
 
 const MY_KEY = 'my-public-key';
 
-function createFixture({ settings = {}, failLoad = false } = {}) {
+function createFixture({ settings = {}, failLoad = false, failWrites = 0 } = {}) {
     const stored = JSON.parse(JSON.stringify(settings));
     const writes = [];
+    const state = { failLoad, failWrites };
     const modules = new Map();
 
     modules.set('core.storage', {
         api: {
             get: () => null,
             set: () => {},
+            // Mirrors the real contract: a read that does not land resolves
+            // with defaults and failed:true rather than rejecting, and a write
+            // it refuses resolves false rather than throwing.
+            async readUserSettings() {
+                if (state.failLoad) return { settings: { knownPeers: [] }, failed: true };
+                return { settings: JSON.parse(JSON.stringify(stored)), failed: false };
+            },
             async getUserSettings() {
-                if (failLoad) throw new Error('settings unavailable');
-                return JSON.parse(JSON.stringify(stored));
+                return (await this.readUserSettings()).settings;
             },
             async setUserSetting(key, value) {
+                if (state.failWrites > 0) {
+                    state.failWrites--;
+                    writes.push(`${key}:refused`);
+                    return false;
+                }
                 stored[key] = JSON.parse(JSON.stringify(value));
                 writes.push(key);
                 return true;
@@ -35,7 +47,7 @@ function createFixture({ settings = {}, failLoad = false } = {}) {
     });
 
     const grid = { modules: { get: (id) => modules.get(id) || null } };
-    return { grid, modules, stored, writes };
+    return { grid, modules, stored, writes, state };
 }
 
 async function createManager(options) {
@@ -48,7 +60,13 @@ async function createManager(options) {
 // Flushes the coalescing timer and lets the queued settings write settle.
 async function flush(manager) {
     manager.destroy();
-    await new Promise((resolve) => setImmediate(resolve));
+    await settle();
+}
+
+async function settle() {
+    for (let tick = 0; tick < 5; tick++) {
+        await new Promise((resolve) => setImmediate(resolve));
+    }
 }
 
 test('a remembered name survives disconnect and restart', async () => {
@@ -96,7 +114,7 @@ test('a burst of peers coalesces into a single settings write', async (t) => {
 
     t.mock.timers.tick(UserManager.KNOWN_PEER_WRITE_DELAY);
     t.mock.timers.reset();
-    await new Promise((resolve) => setImmediate(resolve));
+    await settle();
 
     assert.equal(writes.length, 1);
     assert.deepEqual(stored.knownPeers.map((peer) => peer.name), ['Ari', 'Bo', 'Cy']);
@@ -112,7 +130,9 @@ test('our own key is never recorded as a peer', async () => {
 });
 
 test('a failed load never overwrites the stored directory', async () => {
-    const { manager, writes } = await createManager({
+    // Storage answers an unreachable backend with defaults and failed:true,
+    // not a rejection — an empty directory here is not evidence of one on disk.
+    const { manager, writes, stored } = await createManager({
         settings: { knownPeers: [{ publicKey: 'friend-key', name: 'Taylor' }] },
         failLoad: true
     });
@@ -120,6 +140,43 @@ test('a failed load never overwrites the stored directory', async () => {
     manager.rememberPeer({ publicKey: 'other-key', name: 'Stranger' });
     await flush(manager);
     assert.equal(writes.length, 0);
+    assert.deepEqual(stored.knownPeers.map((peer) => peer.name), ['Taylor']);
+});
+
+test('a refused write is retried instead of being silently lost', async (t) => {
+    const { manager, writes, stored } = await createManager({ failWrites: 1 });
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+
+    manager.rememberPeer({ publicKey: 'friend-key', name: 'Taylor' });
+    t.mock.timers.tick(UserManager.KNOWN_PEER_WRITE_DELAY);
+    await settle();
+    assert.deepEqual(writes, ['knownPeers:refused']);
+    assert.equal(stored.knownPeers, undefined);
+
+    // Nothing about the peer changes from here, so only the retry can save it.
+    manager.rememberPeer({ publicKey: 'friend-key', name: 'Taylor' });
+    t.mock.timers.tick(UserManager.KNOWN_PEER_WRITE_DELAY * 2);
+    await settle();
+    assert.deepEqual(writes, ['knownPeers:refused', 'knownPeers']);
+    assert.deepEqual(stored.knownPeers.map((peer) => peer.name), ['Taylor']);
+});
+
+test('retries are bounded, and a later change starts a fresh budget', async (t) => {
+    const { manager, writes, state } = await createManager({ failWrites: Infinity });
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+
+    manager.rememberPeer({ publicKey: 'friend-key', name: 'Taylor' });
+    for (let attempt = 0; attempt <= UserManager.KNOWN_PEER_WRITE_RETRIES + 2; attempt++) {
+        t.mock.timers.tick(UserManager.KNOWN_PEER_WRITE_DELAY * 2 ** (attempt + 1));
+        await settle();
+    }
+    assert.equal(writes.length, UserManager.KNOWN_PEER_WRITE_RETRIES + 1);
+
+    state.failWrites = 0;
+    manager.rememberPeer({ publicKey: 'friend-key', name: 'Taylor R.' });
+    t.mock.timers.tick(UserManager.KNOWN_PEER_WRITE_DELAY);
+    await settle();
+    assert.equal(writes.at(-1), 'knownPeers');
 });
 
 test('addRemoteUser records the joining peer', async () => {
