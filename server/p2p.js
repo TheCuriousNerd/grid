@@ -16,6 +16,10 @@ const BROADCAST_INTERVAL = 2000;
 // side forever, so the roster keeps a peer that can no longer be reached and
 // the prune sweep never re-dials it.
 const HEARTBEAT_INTERVAL = 10000;
+// How long the side that does not own the dial waits before dialing anyway.
+// Long enough that the normal handshake always wins the race, short enough that
+// a one-way inbound block does not leave two machines permanently unlinked.
+const FALLBACK_DIAL_AFTER_MS = 20000;
 const SEEN_MESSAGE_TTL = 60000;
 const SEEN_MESSAGE_CAP = 10000;
 // Matches the main server: a 4 MiB file chunk is ~5.34 MiB after base64 plus
@@ -281,17 +285,24 @@ export class P2PManager extends EventEmitter {
         if (existing && (existing.ws.readyState === WebSocket.OPEN
             || existing.ws.readyState === WebSocket.CONNECTING)) {
             record.redialing = false;
+            record.downSince = null;
             return;
         }
 
-        // Only one side of a pair dials (see _connectToPeer). Saying "retrying"
-        // on the side that never dials would send anyone reading the log after
-        // the other machine's firewall.
-        if (!record.redialing && `${machineId}:${serverPort}` > `${this.machineId}:${this.serverPort}`) {
+        // Only one side of a pair dials (see _connectToPeer), so the other
+        // normally just waits. But if that side cannot reach us at all, waiting
+        // never ends — so after a grace period, dial anyway.
+        const weDial = `${machineId}:${serverPort}` > `${this.machineId}:${this.serverPort}`;
+        if (!record.downSince) record.downSince = Date.now();
+        const force = !weDial && Date.now() - record.downSince >= FALLBACK_DIAL_AFTER_MS;
+
+        if (!record.redialing && (weDial || force)) {
             record.redialing = true;
-            console.log(`[P2P] Mesh link to ${peerId} is down, retrying`);
+            console.log(force
+                ? `[P2P] ${peerId} has not dialed us; connecting from this side instead`
+                : `[P2P] Mesh link to ${peerId} is down, retrying`);
         }
-        this._connectToPeer(record.address, serverPort, machineId);
+        this._connectToPeer(record.address, serverPort, machineId, { force });
     }
 
     stop() {
@@ -342,7 +353,7 @@ export class P2PManager extends EventEmitter {
         return true;
     }
 
-    _connectToPeer(address, port, remoteMachineId) {
+    _connectToPeer(address, port, remoteMachineId, { force = false } = {}) {
         // Deterministic Connection Strategy:
         // Only connect if remoteMachineId > localId OR (remoteMachineId == localId && remotePort > localPort)
         // This prevents double connections (A->B and B->A).
@@ -351,7 +362,11 @@ export class P2PManager extends EventEmitter {
         const remoteIdComposed = `${remoteMachineId}:${port}`;
         const localIdComposed = `${this.machineId}:${this.serverPort}`;
 
-        if (remoteIdComposed <= localIdComposed) {
+        // `force` is the escape hatch for a one-way block: if the side that owns
+        // the dial cannot reach us (a Windows firewall with no inbound rule, for
+        // instance) then waiting for it means never linking at all, even though
+        // a dial in the other direction would connect fine.
+        if (!force && remoteIdComposed <= localIdComposed) {
             // Let the other side initiate the connection
             return;
         }
@@ -404,6 +419,21 @@ export class P2PManager extends EventEmitter {
 
     _handlePeerSocket(ws, address, port, remoteMachineId) {
         const peerId = `${remoteMachineId}:${port}`; // Unique ID for this peer connection
+
+        // Both sides may now dial (see the `force` path in _connectToPeer), so
+        // two sockets can race for one peer. An established link always wins:
+        // dropping it for a newcomer would break a working mesh, while a socket
+        // that is merely pending has proved nothing yet and is replaced.
+        const current = this.peers.get(peerId);
+        if (current && current.ws !== ws) {
+            if (current.ws.readyState === WebSocket.OPEN) {
+                try { ws.close(); } catch { /* nothing to close yet */ }
+                return;
+            }
+            try { current.ws.terminate(); } catch {
+                try { current.ws.close(); } catch { /* already gone */ }
+            }
+        }
 
         const peerRecord = {
             ws,
