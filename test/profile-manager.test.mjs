@@ -2,7 +2,11 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import { ProfileManager, ProfileFiles } from '../src/profiles/ProfileManager.js';
-import { profileScopedFile, StorageManager } from '../src/modules/core/storage/StorageManager.js';
+import {
+    profileFileId,
+    profileScopedFile,
+    StorageManager
+} from '../src/modules/core/storage/StorageManager.js';
 
 const TEST_KDF = {
     iterations: 1,
@@ -208,7 +212,8 @@ test('legacy migration preserves identity and removes plaintext secrets only aft
 
     const storage = new MemoryStorage({
         'grid:identity': JSON.stringify(originalIdentity),
-        'grid:userProfile': JSON.stringify(originalProfile)
+        'grid:userProfile': JSON.stringify(originalProfile),
+        'grid:theme': JSON.stringify('legacy theme')
     });
     const transport = new MemoryTransport();
     const manager = makeManager(transport, storage);
@@ -220,6 +225,15 @@ test('legacy migration preserves identity and removes plaintext secrets only aft
     assert.equal(migrated.legacyFiles, true);
     assert.equal(storage.getItem('grid:identity'), null);
     assert.equal(storage.getItem('grid:userProfile'), null);
+    assert.equal(manager.getProfiles()[0].legacyNamespace, 'grid');
+    await manager.completeLegacyFileMigration(migrated.profileId);
+    assert.equal(manager.getProfiles()[0].legacyFiles, false);
+    assert.equal(manager.getProfiles()[0].legacyNamespace, 'grid');
+    assert.equal(
+        (await transport.load(ProfileFiles.INDEX_FILE)).profiles[0].legacyNamespace,
+        'grid'
+    );
+    assert.equal(storage.getItem('grid:theme'), JSON.stringify('legacy theme'));
     assert.equal(
         (await manager.unlockProfile(manager.getProfiles()[0].id, 'legacy secure password'))
             .profile.publicKey,
@@ -376,6 +390,135 @@ test('deleting the active profile requires its exact display name and removes on
     assert.equal(target.searchParams.has('guest'), false);
     assert.equal(target.searchParams.has('discoverable'), false);
     assert.equal(target.searchParams.has('profileAction'), false);
+});
+
+test('a failed profile-index commit after shutdown returns to the picker for a retry', async (t) => {
+    const priorWindow = globalThis.window;
+    let shutdowns = 0;
+    let assigned = null;
+    const location = {
+        search: '',
+        href: 'http://localhost:312/',
+        assign(value) { assigned = value; }
+    };
+    const transport = new MemoryTransport();
+    const manager = new ProfileManager({
+        transport,
+        storage: new MemoryStorage(),
+        kdf: TEST_KDF,
+        documentRef: null,
+        locationRef: location,
+        historyRef: null
+    });
+    await manager._loadIndex();
+    const created = await manager.createProfile({
+        name: 'Retry Delete',
+        password: 'retry delete password'
+    });
+    const vault = ProfileFiles.profileFile(created.profileId);
+    transport.failNextSave(ProfileFiles.INDEX_FILE);
+    globalThis.window = {
+        grid: { shutdown: async () => { shutdowns++; } },
+        gridProfileSession: manager.getSession()
+    };
+    t.after(() => {
+        if (priorWindow === undefined) delete globalThis.window;
+        else globalThis.window = priorWindow;
+    });
+
+    await assert.rejects(
+        manager.deleteCurrentProfile('Retry Delete'),
+        /Injected save failure/
+    );
+
+    assert.equal(shutdowns, 1);
+    assert.equal(manager.getSession(), null);
+    assert.equal(globalThis.window.grid, null);
+    assert.ok(assigned, 'the stopped page navigated back to the profile picker');
+    assert.equal(manager.getProfiles()[0].id, created.profileId);
+    assert.ok(transport.files.has(vault));
+    assert.equal((await transport.load(ProfileFiles.INDEX_FILE)).profiles[0].id, created.profileId);
+});
+
+test('deleting a retryable legacy migration clears owned source files and its old preferences', async (t) => {
+    const priorWindow = globalThis.window;
+    const identity = await generateLegacyIdentity();
+    const namespace = 'grid-legacy-a';
+    const storage = new MemoryStorage({
+        [`${namespace}:identity`]: JSON.stringify(identity),
+        [`${namespace}:userProfile`]: JSON.stringify({
+            id: identity.publicKeyHex.slice(0, 32),
+            publicKey: identity.publicKeyHex,
+            name: 'Legacy Delete'
+        }),
+        [`${namespace}:theme`]: 'legacy theme',
+        [`${namespace}:installedModules`]: 'legacy modules',
+        'grid-other:theme': 'other profile'
+    });
+    const transport = new MemoryTransport();
+    let assigned = null;
+    const location = {
+        search: '?profile=legacy-a',
+        href: 'http://localhost:312/?profile=legacy-a',
+        assign(value) { assigned = value; }
+    };
+    const manager = new ProfileManager({
+        transport,
+        storage,
+        kdf: TEST_KDF,
+        documentRef: null,
+        locationRef: location,
+        historyRef: null
+    });
+    await manager._loadIndex();
+    manager._legacy = manager._readLegacyProfile();
+    const session = await manager.secureLegacyProfile('legacy delete password');
+    const ownScope = identity.publicKeyHex.replace(/[^a-zA-Z0-9]/g, '').slice(0, 16);
+    const foreignScope = ownScope === 'deadbeefdeadbeef'
+        ? 'feedfacefeedface'
+        : 'deadbeefdeadbeef';
+    const ownedDocuments = [
+        'space_state.json',
+        'user_settings.json',
+        `inventory_${ownScope}.json`
+    ];
+    for (const filename of ownedDocuments) {
+        await transport.save(filename, { owner: 'legacy' });
+    }
+    const foreignDocument = `inventory_${foreignScope}.json`;
+    await transport.save(foreignDocument, { owner: 'other' });
+    await transport.save('plaza_state.json', { shared: true });
+    await transport.save('blob_metadata.json', { shared: true });
+    const scopedPrefix = `grid-profile-${profileFileId(session.profileId)}:`;
+    storage.setItem(`${scopedPrefix}theme`, 'migrated theme');
+
+    assert.equal(manager.getProfiles()[0].legacyNamespace, namespace);
+    assert.equal(storage.getItem(`${namespace}:identity`), null);
+    assert.equal(storage.getItem(`${namespace}:theme`), 'legacy theme');
+
+    globalThis.window = {
+        grid: { shutdown: async () => {} },
+        gridProfileSession: manager.getSession()
+    };
+    t.after(() => {
+        if (priorWindow === undefined) delete globalThis.window;
+        else globalThis.window = priorWindow;
+    });
+
+    const result = await manager.deleteCurrentProfile('Legacy Delete');
+
+    assert.equal(result.cleanupFailures, 0);
+    for (const filename of ownedDocuments) {
+        assert.equal(transport.files.has(filename), false, `${filename} was left behind`);
+    }
+    assert.ok(transport.files.has(foreignDocument));
+    assert.ok(transport.files.has('plaza_state.json'));
+    assert.ok(transport.files.has('blob_metadata.json'));
+    assert.equal(storage.getItem(`${namespace}:theme`), null);
+    assert.equal(storage.getItem(`${namespace}:installedModules`), null);
+    assert.equal(storage.getItem(`${scopedPrefix}theme`), null);
+    assert.equal(storage.getItem('grid-other:theme'), 'other profile');
+    assert.ok(assigned);
 });
 
 test('profile storage namespaces preferences and document filenames', async (t) => {
