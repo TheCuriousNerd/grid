@@ -36,6 +36,9 @@ const WORLD_REVISIONS_KEY = 'worldRevisions:v2';
 const WORLD_REPLACEMENT_MAX_AGE_MS = 5 * 60 * 1000;
 const WORLD_REPLACEMENT_MAX_FUTURE_MS = 60 * 1000;
 const REMOTE_REQUEST_TIMEOUT_MS = 10000;
+const NETWORK_LAYER_CATALOG_MAX_LAYERS = 128;
+const NETWORK_LAYER_CATALOG_MAX_NAME_LENGTH = 80;
+const NETWORK_LAYER_CATALOG_REQUEST_INTERVAL_MS = 1500;
 const MODEL_UP_AXIS_VALUES = new Set(['auto', 'y-up', 'z-up']);
 const PREFAB_METADATA_MAX_BYTES = 512 * 1024;
 
@@ -158,6 +161,11 @@ export class SpaceManager {
         this._pendingLayerEntry = null;
         this._resyncPromise = null;
         this._resyncRequested = false;
+        // Connected owners answer a targeted, signed catalog request with
+        // only the personal layers the requester may actually visit.
+        // Catalogs are ephemeral navigation data, never persistence authority.
+        this.networkLayerCatalogs = new Map();
+        this._networkLayerCatalogRequestedAt = new Map();
 
         // Shared plaza content, replicated peer-to-peer. Every node persists
         // this (even while not in the plaza) so the plaza only "goes down"
@@ -176,6 +184,8 @@ export class SpaceManager {
         this._onEntityRemoved = this._onEntityRemoved.bind(this);
         this._onLayerRequest = this._onLayerRequest.bind(this);
         this._onLayerResponse = this._onLayerResponse.bind(this);
+        this._onNetworkLayerCatalogRequest = this._onNetworkLayerCatalogRequest.bind(this);
+        this._onNetworkLayerCatalogResponse = this._onNetworkLayerCatalogResponse.bind(this);
         this._onRemoteEntityBroadcast = this._onRemoteEntityBroadcast.bind(this);
         this._onSignedLayerEntity = this._onSignedLayerEntity.bind(this);
         this._onLayerEntityRequest = this._onLayerEntityRequest.bind(this);
@@ -185,7 +195,10 @@ export class SpaceManager {
         this._onPlazaSyncRequest = this._onPlazaSyncRequest.bind(this);
         this._onPlazaSyncResponse = this._onPlazaSyncResponse.bind(this);
         this._onPeerJoined = this._onPeerJoined.bind(this);
+        this._onPeerLeft = this._onPeerLeft.bind(this);
+        this._onNetworkStatusChanged = this._onNetworkStatusChanged.bind(this);
         this._onNetworkConnected = this._onNetworkConnected.bind(this);
+        this._publishNetworkLayerCatalogs = this._publishNetworkLayerCatalogs.bind(this);
     }
 
     // previousState: live space state carried across a hot reload of this
@@ -257,6 +270,9 @@ export class SpaceManager {
             this.remoteEntityIdMap = previousState.remoteEntityIdMap instanceof Map
                 ? previousState.remoteEntityIdMap
                 : new Map();
+            this.networkLayerCatalogs = previousState.networkLayerCatalogs instanceof Map
+                ? previousState.networkLayerCatalogs
+                : new Map();
             if (Array.isArray(previousState.worldSaves)) {
                 this.worldSaves = previousState.worldSaves;
                 this.worldSavesLoaded = true;
@@ -274,6 +290,15 @@ export class SpaceManager {
         this._setupSpaceRegistrationLifecycle();
         this._setupEntityTracking();
         this._setupNetworkListeners();
+        for (const event of [
+            'layer:created',
+            'layer:deleted',
+            'layer:renamed',
+            'permissions:changed',
+            'friends:changed'
+        ]) {
+            this.grid.modules.on?.(event, this._publishNetworkLayerCatalogs);
+        }
         this._applyAllLayerRenderOrder();
         this._refreshAllLayerVisibility();
         const retriedPendingVisitorSpawn = this._refreshPendingEntityVisibility();
@@ -303,6 +328,7 @@ export class SpaceManager {
             worldSaves: this.worldSaves,
             worldRevisions: this.worldRevisions,
             remoteEntityIdMap: this.remoteEntityIdMap,
+            networkLayerCatalogs: this.networkLayerCatalogs,
             spaceRegistrations: this.captureSpaceRegistrations(),
         };
     }
@@ -354,6 +380,8 @@ export class SpaceManager {
         if (network?.api?.off) {
             network.api.off('space-layer-request', this._onLayerRequest);
             network.api.off('space-layer-response', this._onLayerResponse);
+            network.api.off('space-layer-catalog-request', this._onNetworkLayerCatalogRequest);
+            network.api.off('space-layer-catalog-response', this._onNetworkLayerCatalogResponse);
             network.api.off('broadcast', this._onRemoteEntityBroadcast);
             network.api.off('layer-entity', this._onSignedLayerEntity);
             network.api.off('layer-entity-request', this._onLayerEntityRequest);
@@ -363,7 +391,19 @@ export class SpaceManager {
             network.api.off('broadcast', this._onPlazaSyncRequest);
             network.api.off('plaza-sync-response', this._onPlazaSyncResponse);
             network.api.off('peer-joined', this._onPeerJoined);
+            network.api.off('peer-left', this._onPeerLeft);
+            network.api.off('peer-disconnected', this._onPeerLeft);
+            network.api.off('status-changed', this._onNetworkStatusChanged);
             network.api.off('connected', this._onNetworkConnected);
+        }
+        for (const event of [
+            'layer:created',
+            'layer:deleted',
+            'layer:renamed',
+            'permissions:changed',
+            'friends:changed'
+        ]) {
+            this.grid.modules.off?.(event, this._publishNetworkLayerCatalogs);
         }
     }
 
@@ -4669,7 +4709,178 @@ export class SpaceManager {
         this._mergePlazaState(data?.state);
     }
 
+    listNetworkLayers() {
+        const network = this.grid.modules.get('core.network');
+        if (network?.api?.getConnectionStatus?.() !== 'connected') return [];
+
+        const peersByKey = new Map(
+            (network.api.getPeers?.() || [])
+                .filter((peer) => typeof peer?.publicKey === 'string' && peer.publicKey)
+                .map((peer) => [peer.publicKey, peer])
+        );
+        const result = [];
+
+        for (const [ownerPublicKey, catalog] of this.networkLayerCatalogs) {
+            const peer = peersByKey.get(ownerPublicKey);
+            if (!peer || !Array.isArray(catalog?.layers)) continue;
+            for (const layer of catalog.layers) {
+                result.push({
+                    ownerPublicKey,
+                    ownerName: peer.name || catalog.ownerName || 'Unknown User',
+                    peerId: peer.id || catalog.peerId || null,
+                    id: layer.id,
+                    name: layer.name,
+                    accessLevel: layer.accessLevel
+                });
+            }
+        }
+
+        return result.sort((left, right) => {
+            const ownerOrder = left.ownerName.localeCompare(right.ownerName);
+            return ownerOrder || left.id - right.id || left.name.localeCompare(right.name);
+        });
+    }
+
+    refreshNetworkLayers({ force = false } = {}) {
+        const network = this.grid.modules.get('core.network');
+        if (network?.api?.getConnectionStatus?.() !== 'connected') return 0;
+
+        const peers = (network.api.getPeers?.() || []).filter(
+            (peer) => typeof peer?.publicKey === 'string' && peer.publicKey && peer.id
+        );
+        const connectedKeys = new Set(peers.map((peer) => peer.publicKey));
+        let changed = false;
+        for (const ownerPublicKey of this.networkLayerCatalogs.keys()) {
+            if (connectedKeys.has(ownerPublicKey)) continue;
+            this.networkLayerCatalogs.delete(ownerPublicKey);
+            this._networkLayerCatalogRequestedAt.delete(ownerPublicKey);
+            changed = true;
+        }
+        if (changed) this.grid.modules.emit('network-layers:changed');
+
+        let requested = 0;
+        const now = Date.now();
+        for (const peer of peers) {
+            const lastRequested = this._networkLayerCatalogRequestedAt.get(peer.publicKey) || 0;
+            if (!force && now - lastRequested < NETWORK_LAYER_CATALOG_REQUEST_INTERVAL_MS) {
+                continue;
+            }
+            network.api.sendMessage?.(peer.id, {
+                type: 'space-layer-catalog-request',
+                ownerPublicKey: peer.publicKey
+            });
+            this._networkLayerCatalogRequestedAt.set(peer.publicKey, now);
+            requested++;
+        }
+        return requested;
+    }
+
+    _networkLayerCatalogFor(requesterPublicKey) {
+        if (!requesterPublicKey) return [];
+        const permissions = this.grid.modules.get('core.permissions');
+        const users = this.grid.modules.get('core.users');
+        const currentUserKey = users?.api?.getCurrentUser?.()?.publicKey || null;
+
+        return this.listLayers()
+            .filter((layer) => (!layer.owner || layer.owner === currentUserKey)
+                && (permissions?.api?.canUserVisitLayer
+                    ? permissions.api.canUserVisitLayer(requesterPublicKey, layer.id)
+                    : (permissions?.api?.getLevel?.(requesterPublicKey, layer.id) ?? 0) > 0))
+            .slice(0, NETWORK_LAYER_CATALOG_MAX_LAYERS)
+            .map((layer) => ({
+                id: layer.id,
+                name: String(layer.name || `Layer ${layer.id}`)
+                    .trim()
+                    .slice(0, NETWORK_LAYER_CATALOG_MAX_NAME_LENGTH),
+                accessLevel: Math.max(1, Math.min(
+                    4,
+                    permissions?.api?.getLevel?.(requesterPublicKey, layer.id) ?? 1
+                ))
+            }));
+    }
+
+    async _sendNetworkLayerCatalog(peer) {
+        const network = this.grid.modules.get('core.network');
+        const users = this.grid.modules.get('core.users');
+        const ownerPublicKey = users?.api?.getCurrentUser?.()?.publicKey || null;
+        if (!peer?.id || !peer.publicKey || !ownerPublicKey
+            || !network?.api?.sendSignedToPeer) return false;
+
+        await network.api.sendSignedToPeer(peer.id, 'space-layer-catalog-response', {
+            ownerPublicKey,
+            layers: this._networkLayerCatalogFor(peer.publicKey)
+        });
+        return true;
+    }
+
+    _publishNetworkLayerCatalogs() {
+        const network = this.grid.modules.get('core.network');
+        if (network?.api?.getConnectionStatus?.() !== 'connected') return;
+        for (const peer of network.api.getPeers?.() || []) {
+            this._sendNetworkLayerCatalog(peer).catch((error) => {
+                console.warn('[Spaces] Could not publish a network layer catalog:', error);
+            });
+        }
+    }
+
+    _onNetworkLayerCatalogRequest(data) {
+        const fromPeerId = data?.fromPeerId;
+        const network = this.grid.modules.get('core.network');
+        const peer = network?.api?.getPeerById?.(fromPeerId);
+        const currentUserKey = this.grid.modules.get('core.users')?.api
+            ?.getCurrentUser?.()?.publicKey || null;
+        if (!peer?.publicKey || !currentUserKey
+            || (data.ownerPublicKey && data.ownerPublicKey !== currentUserKey)) return;
+
+        this._sendNetworkLayerCatalog(peer).catch((error) => {
+            console.warn('[Spaces] Could not answer a network layer catalog request:', error);
+        });
+    }
+
+    _onNetworkLayerCatalogResponse(message) {
+        const payload = message?.payload;
+        const network = this.grid.modules.get('core.network');
+        const peer = network?.api?.getPeerById?.(message?.fromPeerId);
+        if (message?.verified !== true
+            || !message.signer
+            || !peer?.publicKey
+            || peer.publicKey !== message.signer
+            || payload?.ownerPublicKey !== message.signer
+            || !Array.isArray(payload.layers)) {
+            console.warn('[Spaces] Ignoring unauthenticated network layer catalog');
+            return;
+        }
+
+        const layers = [];
+        const seen = new Set();
+        for (const raw of payload.layers.slice(0, NETWORK_LAYER_CATALOG_MAX_LAYERS)) {
+            const id = Number(raw?.id);
+            const name = typeof raw?.name === 'string'
+                ? raw.name.trim().slice(0, NETWORK_LAYER_CATALOG_MAX_NAME_LENGTH)
+                : '';
+            const accessLevel = Number(raw?.accessLevel);
+            if (!Number.isSafeInteger(id) || id < 0 || seen.has(id) || !name
+                || !Number.isInteger(accessLevel) || accessLevel < 1 || accessLevel > 4) {
+                continue;
+            }
+            seen.add(id);
+            layers.push({ id, name, accessLevel });
+        }
+
+        this.networkLayerCatalogs.set(message.signer, {
+            ownerName: peer.name || 'Unknown User',
+            peerId: peer.id,
+            layers,
+            receivedAt: Date.now()
+        });
+        this.grid.modules.emit('network-layers:changed', {
+            ownerPublicKey: message.signer,
+            layerCount: layers.length
+        });
+    }
+
     _onPeerJoined(peer) {
+        this.refreshNetworkLayers({ force: true });
         // A fresh peer may hold newer plaza state (e.g. we were offline).
         if (this.context.type === 'plaza') {
             this._requestPlazaSync();
@@ -4677,6 +4888,21 @@ export class SpaceManager {
             && peer?.publicKey === this.context.owner) {
             if (!this._retryPendingVisitingEntities()) this._resyncVisitingLayer();
         }
+    }
+
+    _onPeerLeft(peer) {
+        const ownerPublicKey = peer?.publicKey || null;
+        if (!ownerPublicKey) return;
+        this._networkLayerCatalogRequestedAt.delete(ownerPublicKey);
+        if (!this.networkLayerCatalogs.delete(ownerPublicKey)) return;
+        this.grid.modules.emit('network-layers:changed', { ownerPublicKey, disconnected: true });
+    }
+
+    _onNetworkStatusChanged({ status } = {}) {
+        if (status === 'connected' || this.networkLayerCatalogs.size === 0) return;
+        this.networkLayerCatalogs.clear();
+        this._networkLayerCatalogRequestedAt.clear();
+        this.grid.modules.emit('network-layers:changed', { disconnected: true });
     }
 
     _schedulePlazaPersist() {
@@ -4736,6 +4962,8 @@ export class SpaceManager {
 
         network.api.on('space-layer-request', this._onLayerRequest);
         network.api.on('space-layer-response', this._onLayerResponse);
+        network.api.on('space-layer-catalog-request', this._onNetworkLayerCatalogRequest);
+        network.api.on('space-layer-catalog-response', this._onNetworkLayerCatalogResponse);
         network.api.on('broadcast', this._onRemoteEntityBroadcast);
         network.api.on('layer-entity', this._onSignedLayerEntity);
         network.api.on('layer-entity-request', this._onLayerEntityRequest);
@@ -4745,10 +4973,14 @@ export class SpaceManager {
         network.api.on('broadcast', this._onPlazaSyncRequest);
         network.api.on('plaza-sync-response', this._onPlazaSyncResponse);
         network.api.on('peer-joined', this._onPeerJoined);
+        network.api.on('peer-left', this._onPeerLeft);
+        network.api.on('peer-disconnected', this._onPeerLeft);
+        network.api.on('status-changed', this._onNetworkStatusChanged);
         network.api.on('connected', this._onNetworkConnected);
     }
 
     _onNetworkConnected() {
+        this.refreshNetworkLayers({ force: true });
         if (!this._retryPendingVisitingEntities()) this._resyncVisitingLayer();
     }
 

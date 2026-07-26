@@ -276,6 +276,8 @@ export default {
         this.api.getSpaces = this.api.getSpaces.bind(this);
         this.api.getLayers = this.api.getLayers.bind(this);
         this.api.listLayers = this.api.listLayers.bind(this);
+        this.api.listNetworkLayers = this.api.listNetworkLayers.bind(this);
+        this.api.refreshNetworkLayers = this.api.refreshNetworkLayers.bind(this);
         this.api.getActiveLayer = this.api.getActiveLayer.bind(this);
         this.api.getActiveEntityIds = this.api.getActiveEntityIds.bind(this);
         this.api.getVisibleEntityIds = this.api.getVisibleEntityIds.bind(this);
@@ -382,6 +384,15 @@ export default {
         // All personal layers (loaded or not) as [{ id, name, owner, spaceId, loaded, active }]
         listLayers() {
             return this.manager.listLayers();
+        },
+
+        // Accessible personal layers advertised by currently connected owners.
+        listNetworkLayers() {
+            return this.manager.listNetworkLayers();
+        },
+
+        refreshNetworkLayers(options = {}) {
+            return this.manager.refreshNetworkLayers(options);
         },
 
         getActiveLayer() {
