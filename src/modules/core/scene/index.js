@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { composeMovementInput } from '../../../core/movementInput.js';
 import { AVATAR_DISC_CENTER_HEIGHT } from '../../../core/avatarDisc.js';
 import { splitSerializedColor } from '../../../core/color.js';
 import { keyboardEventTargetsInteractiveUI } from '../input/InputController.js';
@@ -1000,6 +1001,7 @@ export default {
         this.navigationCamera = this.camera;
         this.renderCamera = this.camera;
         this.renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+        this.renderer.domElement.classList.add('grid-scene-canvas');
 
         // Setup. Filmic tone mapping and soft shadow maps are renderer
         // defaults so a scene-module reload recreates them with the renderer.
@@ -3042,7 +3044,7 @@ export default {
         }
 
         const keys = input.getKeys();
-        const { forward, backward, left, right, up, down, sprint, rotateLeft, rotateRight } = keys;
+        const { sprint, rotateLeft, rotateRight } = keys;
 
         // Get camera directions
         const direction = new THREE.Vector3();
@@ -3053,18 +3055,26 @@ export default {
         const rightVec = new THREE.Vector3();
         rightVec.crossVectors(direction, this.camera.up).normalize();
 
-        // Desired direction from input (normalized so diagonals aren't faster)
-        const wish = new THREE.Vector3();
-        if (forward) wish.add(direction);
-        if (backward) wish.sub(direction);
-        if (right) wish.add(rightVec);
-        if (left) wish.sub(rightVec);
-        if (!this.walkMode && up) wish.y += 1;
+        // A stick reports a full 360° vector and throttle. Keyboard-only state
+        // is separate from the booleans mirrored by that stick, so paired input
+        // can combine without re-quantizing the analog direction.
+        const moveAxis = input.getMoveAxis?.() || null;
+        const keyboardAxis = input.getKeyboardMoveAxis?.() || null;
         const now = globalThis.performance?.now?.() ?? Date.now();
         const verticalWheelOwnsControl = this.cameraMode === 'third'
             && now < this._thirdPersonVerticalWheelUntil;
-        if (!this.walkMode && down && !verticalWheelOwnsControl) wish.y -= 1;
-        if (wish.lengthSq() > 0) wish.normalize();
+        const movement = composeMovementInput({
+            moveAxis,
+            keyboardAxis,
+            keys,
+            allowVertical: !this.walkMode,
+            allowDown: !verticalWheelOwnsControl
+        });
+
+        const wish = new THREE.Vector3()
+            .addScaledVector(direction, movement.y)
+            .addScaledVector(rightVec, movement.x);
+        wish.y += movement.vertical;
 
         const targetSpeed = this.moveSpeed * (sprint ? this.sprintMultiplier : 1);
         wish.multiplyScalar(targetSpeed);

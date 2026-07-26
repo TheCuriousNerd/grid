@@ -1,3 +1,4 @@
+import { resolveServerEndpoint } from '../../../core/serverEndpoint.js';
 import { NetworkPanel } from '../ui/NetworkPanel.js';
 
 const IDENTIFY_FALLBACK_MS = 750;
@@ -402,29 +403,14 @@ export class NetworkManager {
     }
 
     _resolveServerEndpoint() {
-        const params = new URLSearchParams(window.location.search);
-        const paramPort = Number(params.get('serverPort'));
-        const paramHost = params.get('serverHost');
-        const paramProtocol = params.get('serverProtocol');
-
         const saved = this.grid.modules.get('core.storage')?.api?.get?.('networkEndpoint', {}) || {};
-
-        const port = Number.isFinite(paramPort) && paramPort > 0 ? paramPort : (saved.port || 312);
-        const host = paramHost || saved.host || window.location.hostname || 'localhost';
-
-        let protocol = paramProtocol || saved.protocol;
-        if (!protocol) {
-            protocol = window.location.protocol === 'https:' ? 'wss' : 'ws';
-        }
-        if (window.location.protocol === 'file:' && !paramProtocol && !saved.protocol) {
-            protocol = 'ws';
-        }
+        const endpoint = resolveServerEndpoint(window.location, saved);
 
         return {
-            protocol,
-            host,
-            port,
-            url: `${protocol}://${host}:${port}`
+            protocol: endpoint.wsProtocol,
+            host: endpoint.host,
+            port: endpoint.port,
+            url: `${endpoint.wsProtocol}://${endpoint.host}:${endpoint.port}`
         };
     }
 

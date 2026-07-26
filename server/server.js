@@ -253,6 +253,100 @@ function acquireDataDirectoryLock(dataDir) {
     return { lockPath, release };
 }
 
+export function isLoopbackAddress(address = '') {
+    return address === '::1' || address === '127.0.0.1' ||
+        address.startsWith('::ffff:127.');
+}
+
+export function isBuiltInLoopbackHostHeader(host) {
+    if (!host) return false;
+    try {
+        const { hostname } = new URL(`http://${host}`);
+        return ['localhost', '127.0.0.1', '[::1]'].includes(hostname);
+    } catch {
+        return false;
+    }
+}
+
+// Static renderer assets carry no private state, but serving them to a direct
+// LAN peer would violate the same proxy-only boundary that protects the API
+// and renderer socket. Keep the address and Host checks explicit and testable.
+export function isAuthorizedStaticRequest(request, isTrustedHostHeader) {
+    return isLoopbackAddress(request?.socket?.remoteAddress) &&
+        isTrustedHostHeader?.(request?.headers?.host) === true;
+}
+
+// A native loopback tool may omit Origin. A browser reached through a reverse
+// proxy cannot use that exception: it sends Origin, and the proxy also leaves
+// forwarding metadata. Requiring a built-in loopback Host and refusing proxy
+// headers keeps a remote caller from becoming a trusted renderer merely
+// because its proxy rewrites Host to localhost.
+export function isAuthorizedRendererUpgrade(request, isTrustedBrowserOrigin) {
+    if (!isLoopbackAddress(request?.socket?.remoteAddress)) return false;
+    if (request?.headers?.origin) {
+        return isExpectedGridBrowserRequest(request, isTrustedBrowserOrigin);
+    }
+    const headers = request?.headers || {};
+    const forwarded = ['forwarded', 'x-forwarded-for', 'x-forwarded-host', 'x-forwarded-proto']
+        .some((name) => headers[name] !== undefined);
+    return !forwarded && isBuiltInLoopbackHostHeader(headers.host);
+}
+
+// Extra browser origins that may act as a Grid renderer, from
+// GRID_TRUSTED_ORIGINS (comma-separated, e.g.
+// "https://my-mac.tailnet.ts.net"). Empty by default: Grid stays loopback-only
+// unless an operator opts in.
+//
+// This relaxes the NAME checks only — the Origin header and the Host header.
+// Every ADDRESS check is deliberately left untouched, which is the whole
+// safety argument: isLoopbackAddress still gates the storage API and the
+// renderer WebSocket upgrade, so an allowlisted origin is still unreachable
+// from the LAN or the public internet. The connection must arrive from
+// 127.0.0.1 regardless of what name it claims.
+//
+// That is exactly the shape a reverse proxy has. `tailscale serve` terminates
+// on the tailnet, authenticates the caller there, and dials this server over
+// loopback — measured: remoteAddress ::ffff:127.0.0.1, Host forwarded intact
+// as the ts.net name. So the proxy passes the address checks it should pass
+// and fails only the name checks this list exists to satisfy. An attacker who
+// merely learns the allowlisted name gains nothing, because they still have to
+// originate from loopback to use it.
+//
+// Consequently the name is not a secret and does not need to be. Do not add an
+// origin that something other than a trusted local proxy can present.
+export function parseTrustedOrigins(raw = '', logger = console) {
+    const origins = new Set();
+    const hosts = new Set();
+
+    for (const entry of String(raw).split(',')) {
+        const value = entry.trim();
+        if (!value) continue;
+        let url;
+        try {
+            url = new URL(value);
+        } catch {
+            logger?.warn?.(`[Grid] Ignoring malformed GRID_TRUSTED_ORIGINS entry: ${value}`);
+            continue;
+        }
+        // Extra origins are remote by definition. Grid's profile gate needs a
+        // secure context, and trusting plaintext HTTP would expose storage
+        // through the loopback proxy without ever producing a client that can
+        // boot. Loopback HTTP remains covered by the built-in trust path.
+        if (url.protocol !== 'https:') {
+            logger?.warn?.(`[Grid] Ignoring non-HTTPS GRID_TRUSTED_ORIGINS entry: ${value}`);
+            continue;
+        }
+        origins.add(url.origin);
+        // URL.host keeps a non-default port and canonicalizes :443 away. The
+        // Host-only static and same-origin GET paths have no Origin header to
+        // cross-check, so dropping this port would let another proxy on the
+        // same hostname inherit access it was never allowlisted for.
+        hosts.add(url.host);
+    }
+
+    return { origins, hosts };
+}
+
 export function startServer(preferredPort = 312, customDataDir = null, staticDir = null) {
     const dataDir = resolveDataDirectory(customDataDir);
     const dataDirLock = acquireDataDirectoryLock(dataDir);
@@ -276,15 +370,18 @@ async function startServerLocked(preferredPort, DATA_DIR, staticDir, releaseData
     // freshness domain even when both clocks happen to be close.
     const clockId = crypto.randomUUID();
 
-    const isLoopbackAddress = (address = '') => (
-        address === '::1' || address === '127.0.0.1' ||
-        address.startsWith('::ffff:127.')
-    );
+    const trusted = parseTrustedOrigins(process.env.GRID_TRUSTED_ORIGINS || '');
+    if (trusted.origins.size > 0) {
+        console.log(`[Grid] Trusting additional renderer origins: ${[...trusted.origins].join(', ')}`);
+        console.log('[Grid] Connections must still arrive over loopback; LAN clients remain refused.');
+    }
+
     const isTrustedBrowserOrigin = (origin = '') => {
         try {
             const url = new URL(origin);
-            return (url.protocol === 'http:' || url.protocol === 'https:') &&
-                ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
+            if (url.protocol !== 'http:' && url.protocol !== 'https:') return false;
+            return ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname) ||
+                trusted.origins.has(url.origin);
         } catch {
             return false;
         }
@@ -297,8 +394,12 @@ async function startServerLocked(preferredPort, DATA_DIR, staticDir, releaseData
     // produce a request without one.
     const isLoopbackHostHeader = (host) => {
         if (!host) return true;
+        if (isBuiltInLoopbackHostHeader(host)) return true;
         try {
-            return ['localhost', '127.0.0.1', '[::1]'].includes(new URL(`http://${host}`).hostname);
+            // Extra origins are HTTPS-only. Parsing as https canonicalizes a
+            // bare Host and an explicit :443 to the same trusted authority
+            // while retaining every non-default port.
+            return trusted.hosts.has(new URL(`https://${host}`).host);
         } catch {
             return false;
         }
@@ -313,16 +414,12 @@ async function startServerLocked(preferredPort, DATA_DIR, staticDir, releaseData
     //     (`server.listen(port)` binds every interface);
     //   * a trusted, port-matched Origin stops a page from some *other* origin
     //     in a browser on this machine, which connects from loopback and so
-    //     passes the first test. Absent Origin means a native local tool (the
-    //     smoke suite, a script), for which loopback is the whole story.
+    //     passes the first test. A native local tool may omit Origin, but then
+    //     its Host must still be a built-in loopback name: a reverse proxy also
+    //     makes remote callers look loopback, and its forwarded external Host
+    //     must not bypass GRID_TRUSTED_ORIGINS.
     // Mesh links are gated separately by the `x-grid-p2p` header, which no
     // browser can set, and never reach this function.
-    const isAuthorizedRendererUpgrade = (request) => {
-        if (!isLoopbackAddress(request?.socket?.remoteAddress)) return false;
-        if (!request?.headers?.origin) return true;
-        return isExpectedGridBrowserRequest(request, isTrustedBrowserOrigin);
-    };
-
     // Storage contains private local bytes. Browser access is limited to the
     // local Grid renderer; server-to-server mesh traffic uses WebSockets and
     // does not need these HTTP routes. This also makes CORS preflights stop an
@@ -410,14 +507,11 @@ async function startServerLocked(preferredPort, DATA_DIR, staticDir, releaseData
         // the bundle was the one thing a page on a rebound hostname
         // (evil.test, or 127.0.0.1.nip.io, resolving to 127.0.0.1) could still
         // fetch — Grid's own app shell, served at an origin that is not Grid's.
-        // Little is gained by loading it there (its storage fetches are
-        // hardcoded to http://localhost:<port> and get 403 + a CORS refusal, its
-        // WebSocket carries an untrusted Origin, and `frame-ancestors 'self'`
-        // stops it framing the real origin) but there is no reason to serve it
-        // either, and "the API is guarded, the bundle is not" is a distinction
-        // no future reader should have to rediscover.
+        // The renderer now uses same-origin storage behind an opted-in proxy,
+        // so the bundle must retain the peer-address boundary too; trusting a
+        // Host name alone would let a LAN client forge that name and fetch it.
         app.use((req, res, next) => {
-            if (isLoopbackHostHeader(req.get('host'))) return next();
+            if (isAuthorizedStaticRequest(req, isLoopbackHostHeader)) return next();
             return res.status(403).type('text/plain').send('Local Grid access only');
         }, express.static(staticDir));
         console.log(`Serving app from ${staticDir}`);
@@ -3073,7 +3167,7 @@ async function startServerLocked(preferredPort, DATA_DIR, staticDir, releaseData
                 // and belongs to this machine: a page on the public web (or on
                 // the LAN) must not be able to upgrade here, get a welcome
                 // frame, and then ride `broadcast` and `broadcastToMesh`.
-                if (!isP2P && !isAuthorizedRendererUpgrade(request)) {
+                if (!isP2P && !isAuthorizedRendererUpgrade(request, isTrustedBrowserOrigin)) {
                     socket.destroy();
                     return;
                 }
@@ -3103,7 +3197,8 @@ async function startServerLocked(preferredPort, DATA_DIR, staticDir, releaseData
             });
 
             server.listen(port, () => {
-                console.log(`Grid Server running on port ${port}`);
+                const listeningPort = Number(server.address()?.port) || port;
+                console.log(`Grid Server running on port ${listeningPort}`);
                 console.log(`Storage backend: ${DATA_DIR}`);
                 let resolveCloseCleanup;
                 const closeCleanup = new Promise((resolve) => {
@@ -3149,7 +3244,7 @@ async function startServerLocked(preferredPort, DATA_DIR, staticDir, releaseData
                 } else {
                     import('./p2p.js').then(({ P2PManager }) => {
                         if (shuttingDown) return;
-                        p2pManager = new P2PManager(machineId, port, DATA_DIR);
+                        p2pManager = new P2PManager(machineId, listeningPort, DATA_DIR);
 
                         // Verifying a relayed identity proof is asynchronous, so
                         // mesh messages are chained rather than handled as they
@@ -3273,7 +3368,7 @@ async function startServerLocked(preferredPort, DATA_DIR, staticDir, releaseData
                 // connections detach from the http server's tracking).
                 resolve({
                     server,
-                    port,
+                    port: listeningPort,
                     wss,
                     getP2P: () => p2pManager,
                     addonHost,

@@ -213,7 +213,14 @@ export const isExpectedGridBrowserRequest = (request, isTrustedBrowserOrigin) =>
         if (originUrl.port === '5173' || originUrl.port === '4173') return true;
         const requestHost = new URL(`http://${request.headers?.host || ''}`);
         const originPort = originUrl.port || (originUrl.protocol === 'https:' ? '443' : '80');
-        const requestPort = requestHost.port || '80';
+        // A Host header carries no scheme, and a proxy listening on its
+        // scheme's default port forwards a bare name with no ":443" to read.
+        // Assuming 80 there compares 443 against 80 and refuses the upgrade,
+        // so an HTTPS proxy would serve the app and then never connect it.
+        // The Origin is the only scheme signal in the request, and it has
+        // already been established as trusted above.
+        const requestPort = requestHost.port ||
+            (originUrl.protocol === 'https:' ? '443' : '80');
         return originPort === requestPort;
     } catch {
         return false;

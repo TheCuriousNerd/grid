@@ -1,0 +1,489 @@
+// Touch driving for Grid: a thumb joystick for movement, a drag area for
+// camera look, and the screen edges for altitude.
+//
+// Everything here feeds the existing InputController surface rather than
+// growing a parallel one — the joystick writes moveAxis and the movement
+// booleans, look accumulates into the same mouseDelta a mouse would, and the
+// edges hold the same up/down actions Space and Z hold. The scene therefore
+// needs to know almost nothing about touch: only that a throttle can arrive
+// with the direction.
+//
+// Gestures are classified once, at touchstart, from where the finger landed,
+// and a touch keeps that role until it lifts. Re-classifying mid-drag would
+// turn a joystick push that wanders into the look zone into a camera spin.
+
+// Distance in px from a screen edge that counts as the altitude strip. Narrow
+// enough that the joystick still has the whole lower-left corner to live in.
+const EDGE_STRIP_PX = 32;
+// Full joystick deflection. Roughly a thumb's comfortable reach from where it
+// first lands, not a fixed widget size — the stick is placed under the thumb.
+const STICK_RADIUS_PX = 64;
+// Deflection past which movement counts as a sprint, as a fraction of radius.
+const SPRINT_AT = 0.85;
+// Vertical travel before an edge drag starts changing altitude, so resting a
+// hand on the bezel does not launch the player.
+const LIFT_DEADZONE_PX = 16;
+// A short, still touch is an ordinary world click rather than navigation.
+// Keep the slop close to the joystick deadzone so natural finger jitter does
+// not eat object selection, while an intentional drag never clicks on release.
+const TAP_SLOP_PX = 10;
+const TAP_MAX_MS = 500;
+const DOUBLE_TAP_SLOP_PX = 24;
+const DOUBLE_TAP_MAX_MS = 500;
+
+// Which control a touch drives, decided from its starting point.
+export function classifyTouchZone(x, y, width, height, edgeStrip = EDGE_STRIP_PX) {
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
+    if (y < 0 || y > height) return null;
+    // Edges win over the halves below: the left strip overlaps the joystick
+    // half, and a deliberate bezel touch should mean altitude, not movement.
+    if (x <= edgeStrip || x >= width - edgeStrip) return 'lift';
+    return x < width / 2 ? 'move' : 'look';
+}
+
+// Joystick vector from its origin to the current thumb position. Screen y grows
+// downward and forward is up, so y is inverted here rather than at every use.
+export function computeStickAxis(originX, originY, x, y, radius = STICK_RADIUS_PX) {
+    const dx = x - originX;
+    const dy = y - originY;
+    const distance = Math.hypot(dx, dy);
+    if (distance === 0) return { x: 0, y: 0, deflection: 0 };
+    const clamped = Math.min(distance, radius);
+    const scale = clamped / radius / distance;
+    return { x: dx * scale, y: -dy * scale, deflection: clamped / radius };
+}
+
+// Whether touch controls belong on this device. 'auto' asks the browser rather
+// than sniffing the user agent: a coarse primary pointer plus real touch points
+// is the combination that means "fingers", and it correctly excludes a laptop
+// with a touchscreen it is not being driven by.
+export function shouldEnableTouchControls(setting = 'auto', view = globalThis) {
+    if (setting === 'on') return true;
+    if (setting === 'off') return false;
+    const points = Number(view?.navigator?.maxTouchPoints) || 0;
+    if (points <= 0) return false;
+    return view?.matchMedia?.('(pointer: coarse)')?.matches === true;
+}
+
+export class TouchControls {
+    constructor(controller, {
+        documentRef = globalThis.document,
+        view = globalThis,
+        lookSensitivity = 1,
+        resolveCanvas = null,
+        now = () => globalThis.performance?.now?.() ?? Date.now(),
+        createMouseEvent = null
+    } = {}) {
+        this.controller = controller;
+        this.document = documentRef;
+        this.view = view;
+        this.lookSensitivity = lookSensitivity;
+        this.now = now;
+        this.createMouseEvent = createMouseEvent || ((type, init) => {
+            const MouseEventCtor = this.view?.MouseEvent || globalThis.MouseEvent;
+            return MouseEventCtor ? new MouseEventCtor(type, init) : null;
+        });
+        // Resolved per touch rather than held: core.input loads before
+        // core.scene, so there is no renderer to point at during construction.
+        this.resolveCanvas = resolveCanvas;
+        this.enabled = false;
+
+        // touch identifier -> gesture. Tracking by identifier is what lets the
+        // joystick and a look drag coexist; indexing into event.touches would
+        // swap their roles the moment either finger lifts.
+        this.gestures = new Map();
+        this.lastTap = null;
+
+        this.overlay = null;
+        this.stickBase = null;
+        this.stickKnob = null;
+        this.liftBadge = null;
+        this.styleTag = null;
+
+        this._onTouchStart = this._handleTouchStart.bind(this);
+        this._onTouchMove = this._handleTouchMove.bind(this);
+        this._onTouchEnd = this._handleTouchEnd.bind(this);
+    }
+
+    enable() {
+        if (this.enabled || !this.document) return;
+        this.enabled = true;
+        this._injectStyles();
+        this._buildOverlay();
+
+        // Listening on the document rather than the canvas: core.input loads
+        // before core.scene, so there is no canvas yet, and the ownership test
+        // below is about the event target anyway.
+        const options = { passive: false, capture: true };
+        this.document.addEventListener('touchstart', this._onTouchStart, options);
+        this.document.addEventListener('touchmove', this._onTouchMove, options);
+        this.document.addEventListener('touchend', this._onTouchEnd, options);
+        this.document.addEventListener('touchcancel', this._onTouchEnd, options);
+    }
+
+    disable() {
+        if (!this.enabled) return;
+        this.enabled = false;
+        const options = { capture: true };
+        this.document?.removeEventListener('touchstart', this._onTouchStart, options);
+        this.document?.removeEventListener('touchmove', this._onTouchMove, options);
+        this.document?.removeEventListener('touchend', this._onTouchEnd, options);
+        this.document?.removeEventListener('touchcancel', this._onTouchEnd, options);
+        this._releaseAll();
+        this.overlay?.remove();
+        this.styleTag?.remove();
+        this.overlay = null;
+        this.stickBase = null;
+        this.stickKnob = null;
+        this.liftBadge = null;
+        this.styleTag = null;
+    }
+
+    dispose() {
+        this.disable();
+        this.controller = null;
+    }
+
+    // A touch belongs to the world only if it landed on the world. Anything
+    // over a Grid window, menu, or console is that widget's to handle, and
+    // those already work through pointer events.
+    //
+    // Matching any <canvas> is not good enough: the minimap, the component
+    // editor's curve control, and several file previews are canvases inside
+    // managed windows, and claiming those would steer the world while the
+    // user is dragging a curve. Only the scene renderer's own element counts.
+    //
+    // No renderer resolved means no world to drive yet, so nothing is claimed.
+    _ownsTarget(target) {
+        const canvas = this.resolveCanvas?.();
+        return !!canvas && target === canvas;
+    }
+
+    _handleTouchStart(event) {
+        if (!this._ownsTarget(event.target)) {
+            // Native double-click counting is target-specific. A tap on a
+            // window or menu between two world taps must break the pending
+            // canvas sequence rather than opening whatever the second world
+            // tap happens to land on.
+            this.lastTap = null;
+            // This may also be a second finger landing on UI while the first
+            // is still a tap-eligible world gesture. The UI touch is not ours
+            // to claim, but its arrival still turns the interaction into
+            // multi-touch intent; otherwise lifting the first finger would
+            // replay an unintended world click behind the UI.
+            for (const gesture of this.gestures.values()) {
+                gesture.tapEligible = false;
+            }
+            return;
+        }
+        const width = this.view?.innerWidth || 0;
+        const height = this.view?.innerHeight || 0;
+        const candidates = [...event.changedTouches]
+            .map((touch) => ({
+                touch,
+                kind: classifyTouchZone(
+                    touch.clientX,
+                    touch.clientY,
+                    width,
+                    height
+                )
+            }))
+            .filter(({ kind }) => !!kind);
+        // A second owned finger is navigation/zoom intent even when it lands
+        // in a zone already occupied by the first and is therefore ignored as
+        // a controller. Invalidate the existing tap before that early skip.
+        const multiTouchIntent = this.gestures.size > 0 ||
+            candidates.length > 1 ||
+            Number(event.touches?.length) > 1;
+        if (multiTouchIntent) {
+            this.lastTap = null;
+            for (const gesture of this.gestures.values()) {
+                gesture.tapEligible = false;
+            }
+        }
+
+        for (const { touch, kind } of candidates) {
+            // One gesture of each kind at a time. A second finger in the look
+            // zone is a pinch we do not implement; ignoring it is better than
+            // letting it fight the first for the camera.
+            if ([...this.gestures.values()].some((g) => g.kind === kind)) continue;
+
+            this.gestures.set(touch.identifier, {
+                kind,
+                startX: touch.clientX,
+                startY: touch.clientY,
+                startedAt: this.now(),
+                tapEligible: !multiTouchIntent,
+                originX: touch.clientX,
+                originY: touch.clientY,
+                lastX: touch.clientX,
+                lastY: touch.clientY
+            });
+
+            if (kind === 'move') this._showStick(touch.clientX, touch.clientY);
+        }
+
+        // Cover two tracked control zones in case a future caller supplies no
+        // event.touches list and candidates were classified separately.
+        if (this.gestures.size > 1) {
+            for (const gesture of this.gestures.values()) gesture.tapEligible = false;
+        }
+
+        if (this.gestures.size > 0) {
+            // Mirrors onCanvasMouseDown in core.scene, which blurs before it
+            // cancels for exactly this reason: preventDefault suppresses the
+            // compatibility mouse events, and with them Chromium's focus
+            // transfer. Without this a text field in a managed window keeps
+            // focus — and on a phone keeps the on-screen keyboard up, over the
+            // joystick — while the player is trying to drive. The mouse path
+            // cannot cover this, because a claimed touch never synthesizes the
+            // mousedown that would run it.
+            this.document?.activeElement?.blur?.();
+            event.preventDefault();
+        }
+    }
+
+    _handleTouchMove(event) {
+        let claimed = false;
+
+        for (const touch of event.changedTouches) {
+            const gesture = this.gestures.get(touch.identifier);
+            if (!gesture) continue;
+            claimed = true;
+            if (Math.hypot(
+                touch.clientX - gesture.startX,
+                touch.clientY - gesture.startY
+            ) > TAP_SLOP_PX) {
+                gesture.tapEligible = false;
+            }
+
+            if (gesture.kind === 'move') this._updateStick(gesture, touch);
+            else if (gesture.kind === 'look') this._updateLook(gesture, touch);
+            else this._updateLift(gesture, touch);
+
+            gesture.lastX = touch.clientX;
+            gesture.lastY = touch.clientY;
+        }
+
+        // Only swallow scroll/zoom for touches we are actually driving, so a
+        // drag inside a Grid window still scrolls it.
+        if (claimed) event.preventDefault();
+    }
+
+    _handleTouchEnd(event) {
+        let claimed = false;
+        for (const touch of event.changedTouches) {
+            const gesture = this.gestures.get(touch.identifier);
+            if (!gesture) continue;
+            claimed = true;
+            this.gestures.delete(touch.identifier);
+            const endedAt = this.now();
+            const shouldClick = event.type !== 'touchcancel' &&
+                gesture.tapEligible &&
+                endedAt - gesture.startedAt <= TAP_MAX_MS;
+
+            if (gesture.kind === 'move') {
+                this.controller?.setMoveAxis(0, 0);
+                this.controller?.setActionState('sprint', false);
+                this._hideStick();
+            } else if (gesture.kind === 'lift') {
+                this.controller?.setActionState('up', false);
+                this.controller?.setActionState('down', false);
+                this._hideLift();
+            }
+
+            if (shouldClick) this._dispatchTap(touch, endedAt);
+            else this.lastTap = null;
+        }
+        if (claimed) event.preventDefault();
+    }
+
+    // The scene's established selection/drag contract is mouse-based. A
+    // claimed touch suppresses compatibility mouse events, so a true tap
+    // replays the same left-button sequence at release. Dispatching through
+    // the canvas (rather than calling scene methods) keeps every module-owned
+    // mousedown/mouseup/click listener in the normal order.
+    _dispatchTap(touch, endedAt) {
+        const canvas = this.resolveCanvas?.();
+        if (!canvas?.dispatchEvent) return;
+        const previous = this.lastTap;
+        const isDoubleTap = !!previous &&
+            previous.canvas === canvas &&
+            endedAt - previous.endedAt <= DOUBLE_TAP_MAX_MS &&
+            Math.hypot(
+                touch.clientX - previous.clientX,
+                touch.clientY - previous.clientY
+            ) <= DOUBLE_TAP_SLOP_PX;
+        const detail = isDoubleTap ? 2 : 1;
+        const common = {
+            bubbles: true,
+            cancelable: true,
+            view: this.view,
+            button: 0,
+            detail,
+            clientX: touch.clientX,
+            clientY: touch.clientY
+        };
+        for (const [type, buttons] of [
+            ['mousedown', 1],
+            ['mouseup', 0],
+            ['click', 0]
+        ]) {
+            const event = this.createMouseEvent?.(type, { ...common, buttons });
+            if (event) canvas.dispatchEvent(event);
+        }
+        if (isDoubleTap) {
+            const event = this.createMouseEvent?.('dblclick', {
+                ...common,
+                buttons: 0
+            });
+            if (event) canvas.dispatchEvent(event);
+            this.lastTap = null;
+        } else {
+            this.lastTap = {
+                canvas,
+                endedAt,
+                clientX: touch.clientX,
+                clientY: touch.clientY
+            };
+        }
+    }
+
+    _updateStick(gesture, touch) {
+        // Follow the thumb once it passes full deflection. Without this the
+        // stick runs out of travel exactly when the player is trying hardest
+        // to keep moving, and holding a direction becomes a wrist exercise.
+        const dx = touch.clientX - gesture.originX;
+        const dy = touch.clientY - gesture.originY;
+        const distance = Math.hypot(dx, dy);
+        if (distance > STICK_RADIUS_PX) {
+            const pull = (distance - STICK_RADIUS_PX) / distance;
+            gesture.originX += dx * pull;
+            gesture.originY += dy * pull;
+        }
+
+        const axis = computeStickAxis(
+            gesture.originX, gesture.originY, touch.clientX, touch.clientY
+        );
+        this.controller?.setMoveAxis(axis.x, axis.y);
+        this.controller?.setActionState('sprint', axis.deflection >= SPRINT_AT);
+        this._drawStick(gesture, axis);
+    }
+
+    _updateLook(gesture, touch) {
+        this.controller?.addLookDelta(
+            (touch.clientX - gesture.lastX) * this.lookSensitivity,
+            (touch.clientY - gesture.lastY) * this.lookSensitivity
+        );
+    }
+
+    _updateLift(gesture, touch) {
+        const travel = touch.clientY - gesture.originY;
+        const rising = travel <= -LIFT_DEADZONE_PX;
+        const falling = travel >= LIFT_DEADZONE_PX;
+        this.controller?.setActionState('up', rising);
+        this.controller?.setActionState('down', falling);
+        if (rising || falling) this._showLift(touch.clientX, touch.clientY, rising);
+        else this._hideLift();
+    }
+
+    _releaseAll() {
+        this.gestures.clear();
+        this.lastTap = null;
+        this.controller?.setMoveAxis(0, 0);
+        this.controller?.setActionState('sprint', false);
+        this.controller?.setActionState('up', false);
+        this.controller?.setActionState('down', false);
+        this._hideStick();
+        this._hideLift();
+    }
+
+    _injectStyles() {
+        if (!this.document || this.styleTag) return;
+        const style = this.document.createElement('style');
+        style.id = 'grid-touch-controls-styles';
+        // touch-action on the canvas is what stops the browser claiming a drag
+        // as a scroll or a pinch-zoom before preventDefault is ever consulted.
+        style.textContent = `
+            .grid-scene-canvas { touch-action: none; }
+            .grid-touch-overlay {
+                position: fixed; inset: 0; pointer-events: none; z-index: 40;
+            }
+            .grid-touch-stick, .grid-touch-knob, .grid-touch-lift {
+                position: absolute; display: none; transform: translate(-50%, -50%);
+                border-radius: 50%; box-sizing: border-box;
+            }
+            .grid-touch-stick {
+                width: ${STICK_RADIUS_PX * 2}px; height: ${STICK_RADIUS_PX * 2}px;
+                border: 2px solid rgba(255,255,255,0.28);
+                background: rgba(0,0,0,0.18);
+            }
+            .grid-touch-knob {
+                width: 52px; height: 52px;
+                border: 2px solid rgba(255,255,255,0.55);
+                background: rgba(255,255,255,0.22);
+            }
+            .grid-touch-lift {
+                width: 44px; height: 44px; border-radius: 22px;
+                border: 2px solid rgba(255,255,255,0.45);
+                background: rgba(0,0,0,0.35); color: rgba(255,255,255,0.9);
+                font: 600 20px/40px system-ui, sans-serif; text-align: center;
+            }
+        `;
+        this.document.head?.appendChild(style);
+        this.styleTag = style;
+    }
+
+    _buildOverlay() {
+        if (!this.document || this.overlay) return;
+        const make = (className) => {
+            const el = this.document.createElement('div');
+            el.className = className;
+            return el;
+        };
+        this.overlay = make('grid-touch-overlay');
+        this.stickBase = make('grid-touch-stick');
+        this.stickKnob = make('grid-touch-knob');
+        this.liftBadge = make('grid-touch-lift');
+        this.overlay.append(this.stickBase, this.stickKnob, this.liftBadge);
+        this.document.body?.appendChild(this.overlay);
+    }
+
+    _showStick(x, y) {
+        if (!this.stickBase) return;
+        for (const el of [this.stickBase, this.stickKnob]) {
+            el.style.display = 'block';
+            el.style.left = `${x}px`;
+            el.style.top = `${y}px`;
+        }
+    }
+
+    _drawStick(gesture, axis) {
+        if (!this.stickBase) return;
+        this.stickBase.style.left = `${gesture.originX}px`;
+        this.stickBase.style.top = `${gesture.originY}px`;
+        this.stickKnob.style.left = `${gesture.originX + axis.x * STICK_RADIUS_PX}px`;
+        this.stickKnob.style.top = `${gesture.originY - axis.y * STICK_RADIUS_PX}px`;
+        this.stickKnob.style.background = axis.deflection >= SPRINT_AT
+            ? 'rgba(120,220,255,0.40)'
+            : 'rgba(255,255,255,0.22)';
+    }
+
+    _hideStick() {
+        if (!this.stickBase) return;
+        this.stickBase.style.display = 'none';
+        this.stickKnob.style.display = 'none';
+    }
+
+    _showLift(x, y, rising) {
+        if (!this.liftBadge) return;
+        this.liftBadge.style.display = 'block';
+        this.liftBadge.style.left = `${x}px`;
+        this.liftBadge.style.top = `${y}px`;
+        this.liftBadge.textContent = rising ? '↑' : '↓';
+    }
+
+    _hideLift() {
+        if (this.liftBadge) this.liftBadge.style.display = 'none';
+    }
+}
