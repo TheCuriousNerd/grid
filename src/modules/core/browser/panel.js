@@ -50,6 +50,8 @@ const LEAVE_FULLSCREEN_FADE_MS = 1300;
 const FALLBACK_GRIP_HEIGHT = 33;
 const BUTTON_CSS = 'flex:none;padding:5px 0;border:1px solid #2a3138;border-radius:6px;' +
     'background:#1f252d;color:#cfd8e3;cursor:pointer;line-height:1;';
+const CHROME_MENU_WIDTH = 210;
+const CHROME_MENU_MARGIN = 4;
 
 export function navButton(doc, label, title, { width = 26 } = {}) {
     const button = doc.createElement('button');
@@ -221,6 +223,11 @@ export function buildBrowserGuestContent(
     // the guest is muted for either reason.
     let mediaSilenced = getMediaVolume() === 0;
     const applyTabMute = (tab) => send(tab, 'set-muted', { muted: tab.muted || mediaSilenced });
+    const toggleTabMute = (tab) => {
+        tab.muted = !tab.muted;
+        applyTabMute(tab);
+        renderTabs();
+    };
     const stopWatchingMediaVolume = onMediaVolumeChanged((level) => {
         const silenced = level === 0;
         if (silenced === mediaSilenced) return;
@@ -313,13 +320,18 @@ export function buildBrowserGuestContent(
     let newTabButton = null;
     let drag = null;
 
-    const endDrag = () => {
+    const endDrag = (event) => {
         if (!drag) return;
+        if (event?.pointerId !== undefined && drag.pointerId !== undefined
+            && event.pointerId !== drag.pointerId) return;
         const { chip, moved } = drag;
         chip.style.opacity = '';
         chip.style.cursor = '';
         drag = null;
-        if (!moved) return;
+        if (!moved) {
+            if (stripSignature === null) renderTabs();
+            return;
+        }
         // Rebuild once, so aria-selected and the rest are consistent again, and
         // remember the new order.
         stripSignature = null;
@@ -348,11 +360,54 @@ export function buildBrowserGuestContent(
         tabStrip.insertBefore(drag.chip, (after && chipsByTab.get(after.id)) || newTabButton);
     };
 
+    const moveDrag = (event) => {
+        if (!drag) return;
+        if (event?.pointerId !== undefined && drag.pointerId !== undefined
+            && event.pointerId !== drag.pointerId) return;
+        // A few pixels of slack, so a click on a tab stays a click.
+        if (!drag.moved && Math.abs((event.clientX ?? 0) - drag.startX) < 5) return;
+        if (!drag.moved) {
+            drag.moved = true;
+            drag.chip.style.opacity = '0.6';
+            drag.chip.style.cursor = 'grabbing';
+        }
+        dragTo(event.clientX ?? 0);
+    };
+
+    // Pointer capture is reliable in an ordinary desktop panel, while placed
+    // windows may receive forwarded pointer events whose synthetic pointer cannot
+    // be captured. Document listeners cover both paths. The chip listeners below
+    // remain as a fallback for the deliberately small DOM used by focused tests.
+    const moveDragFromDocument = (event) => moveDrag(event);
+    const endDragFromDocument = (event) => endDrag(event);
+    doc.addEventListener('pointermove', moveDragFromDocument, true);
+    doc.addEventListener('pointerup', endDragFromDocument, true);
+    doc.addEventListener('pointercancel', endDragFromDocument, true);
+
+    const moveTabBy = (tab, delta) => {
+        const from = panel.tabs.findIndex((candidate) => candidate.id === tab.id);
+        const to = Math.min(panel.tabs.length - 1, Math.max(0, from + delta));
+        if (from === -1 || to === from) return false;
+        const [moving] = panel.tabs.splice(from, 1);
+        panel.tabs.splice(to, 0, moving);
+        stripSignature = null;
+        renderTabs();
+        persistSession();
+        return true;
+    };
+
     const renderTabs = () => {
         const signature = panel.tabs.map((tab) => [tab.id, tab.title || labelForUrl(tab.url),
             tab.loading ? 1 : 0, tab.id === panel.activeId ? 1 : 0,
             tab.audible ? 1 : 0, tab.muted ? 1 : 0].join(' ')).join('\n');
         if (signature === stripSignature) return;
+        // Main may report a title/loading change in the middle of a gesture.
+        // Replacing the captured chip would cancel that drag, so defer the rebuild
+        // until endDrag() performs one with the final state and order.
+        if (drag) {
+            stripSignature = null;
+            return;
+        }
         stripSignature = signature;
         const nodes = panel.tabs.map((tab) => {
             const chip = doc.createElement('div');
@@ -362,7 +417,9 @@ export function buildBrowserGuestContent(
             chip.style.cssText = 'display:flex;align-items:center;gap:4px;flex:0 1 auto;' +
                 'min-width:0;max-width:180px;padding:4px 6px;border:1px solid #2a3138;' +
                 'border-bottom:none;border-radius:6px 6px 0 0;cursor:pointer;font-size:11px;' +
+                'user-select:none;touch-action:none;' +
                 `background:${active ? '#0d1116' : '#151a21'};color:${active ? '#e8eef5' : '#9aa7b6'};`;
+            chip.title = 'Drag to reorder; right-click for tab options';
 
             const label = doc.createElement('span');
             label.textContent = tab.loading && !tab.title
@@ -386,11 +443,12 @@ export function buildBrowserGuestContent(
                 sound.style.cssText = 'flex:none;width:16px;height:16px;padding:0;border:none;' +
                     'border-radius:4px;background:transparent;color:inherit;cursor:pointer;' +
                     'font-size:10px;line-height:14px;';
+                // Without this boundary, the chip captures the pointer and
+                // Chromium retargets the release/click away from the button.
+                sound.addEventListener('pointerdown', (event) => event.stopPropagation());
                 sound.addEventListener('click', (event) => {
                     event.stopPropagation();
-                    tab.muted = !tab.muted;
-                    applyTabMute(tab);
-                    renderTabs();
+                    toggleTabMute(tab);
                 });
                 chip.appendChild(sound);
             }
@@ -403,6 +461,7 @@ export function buildBrowserGuestContent(
             close.style.cssText = 'flex:none;width:16px;height:16px;padding:0;border:none;' +
                 'border-radius:4px;background:transparent;color:inherit;cursor:pointer;' +
                 'font-size:13px;line-height:14px;';
+            close.addEventListener('pointerdown', (event) => event.stopPropagation());
             close.addEventListener('click', (event) => {
                 event.stopPropagation();
                 void closeTab(tab.id);
@@ -417,22 +476,28 @@ export function buildBrowserGuestContent(
             // coordinates stay correct.
             chip.addEventListener('pointerdown', (event) => {
                 if (event.button !== 0) return;
-                drag = { id: tab.id, chip, startX: event.clientX ?? 0, moved: false };
+                // Buttons own their gestures. This is defensive in addition to
+                // their stopPropagation() handlers, so future tab controls do not
+                // silently inherit the same pointer-capture bug.
+                if (event.target?.tagName === 'BUTTON') return;
+                event.preventDefault();
+                drag = {
+                    id: tab.id,
+                    chip,
+                    pointerId: event.pointerId,
+                    startX: event.clientX ?? 0,
+                    moved: false
+                };
                 try { chip.setPointerCapture?.(event.pointerId); } catch { /* synthetic event */ }
             });
-            chip.addEventListener('pointermove', (event) => {
-                if (drag?.id !== tab.id) return;
-                // A few pixels of slack, so a click on a tab stays a click.
-                if (!drag.moved && Math.abs((event.clientX ?? 0) - drag.startX) < 5) return;
-                if (!drag.moved) {
-                    drag.moved = true;
-                    chip.style.opacity = '0.6';
-                    chip.style.cursor = 'grabbing';
-                }
-                dragTo(event.clientX ?? 0);
-            });
+            chip.addEventListener('pointermove', moveDrag);
             chip.addEventListener('pointerup', endDrag);
             chip.addEventListener('pointercancel', endDrag);
+            chip.addEventListener('contextmenu', (event) => {
+                event.preventDefault();
+                event.stopPropagation();
+                openTabMenu(tab, chip);
+            });
             // Middle-click closes, as everywhere else tabs exist.
             chip.addEventListener('auxclick', (event) => {
                 if (event.button !== 1) return;
@@ -652,6 +717,8 @@ export function buildBrowserGuestContent(
             canGoForward: false,
             zoom: 0,
             zoomHost: null,
+            audible: false,
+            muted: false,
             error: null,
             unsubscribe: null
         };
@@ -671,9 +738,9 @@ export function buildBrowserGuestContent(
                     if (state) applyState(tab, state);
                 });
                 await bridge.browserPanel.mount(surface.surfaceId, hostId);
-                // A tab minted while the device level is at zero has to be
-                // told; nothing else re-sends the mute for a new surface.
-                if (mediaSilenced) applyTabMute(tab);
+                // A tab muted before its surface finished mounting — or minted
+                // while the device level is zero — still has to be told here.
+                if (mediaSilenced || tab.muted) applyTabMute(tab);
                 syncToolbar();
                 return surface;
             })
@@ -754,47 +821,43 @@ export function buildBrowserGuestContent(
     };
 
     let closeMenu = null;
-    const openHomeMenu = () => {
+    const openChromeMenu = ({ label, left, top, items, afterRun = null }) => {
         closeMenu?.();
-        const tab = activeTab();
         const menu = doc.createElement('div');
-        menu.style.cssText = 'position:absolute;z-index:9;min-width:210px;padding:4px;' +
+        menu.setAttribute('role', 'menu');
+        menu.setAttribute('aria-label', label);
+        menu.style.cssText = `position:absolute;z-index:9;box-sizing:border-box;width:${CHROME_MENU_WIDTH}px;` +
+            `min-width:0;max-width:calc(100% - ${CHROME_MENU_MARGIN * 2}px);padding:4px;` +
             'border:1px solid #2a3138;border-radius:8px;background:#11151b;' +
             'box-shadow:0 8px 24px rgba(0,0,0,0.5);font:12px system-ui,sans-serif;';
-        menu.style.left = `${Math.max(4, home.offsetLeft || 4)}px`;
-        menu.style.top = `${(bar.offsetTop || 0) + (bar.offsetHeight || 34)}px`;
-        const items = [
-            {
-                label: 'Set current page as home',
-                enabled: !!normalizeWebUrl(tab?.url),
-                run: () => writeHomeUrl(tab?.url)
-            },
-            {
-                label: 'Open home page in a new tab',
-                enabled: panel.tabs.length < MAX_PANEL_TABS,
-                run: () => { void openTab({ url: homeUrl(), activate: true }); }
-            },
-            {
-                label: 'Use the default home page',
-                enabled: !!readHomeUrl(),
-                run: () => writeHomeUrl(null)
-            }
-        ];
+        const chromeWidth = Number(chrome.clientWidth) || 0;
+        const effectiveWidth = chromeWidth > 0
+            ? Math.min(CHROME_MENU_WIDTH, Math.max(0, chromeWidth - CHROME_MENU_MARGIN * 2))
+            : CHROME_MENU_WIDTH;
+        const maxLeft = chromeWidth > 0
+            ? Math.max(CHROME_MENU_MARGIN, chromeWidth - effectiveWidth - CHROME_MENU_MARGIN)
+            : Math.max(CHROME_MENU_MARGIN, Number(left) || CHROME_MENU_MARGIN);
+        const clampedLeft = Math.min(
+            Math.max(CHROME_MENU_MARGIN, Number(left) || CHROME_MENU_MARGIN),
+            maxLeft
+        );
+        menu.style.left = `${clampedLeft}px`;
+        menu.style.top = `${top}px`;
         for (const item of items) {
             const entry = doc.createElement('button');
             entry.type = 'button';
             entry.textContent = item.label;
             entry.disabled = !item.enabled;
+            entry.setAttribute('role', 'menuitem');
             entry.style.cssText = 'display:block;width:100%;padding:6px 8px;border:none;' +
+                `border-top:${item.divider ? '1px solid #2a3138' : 'none'};` +
                 'border-radius:6px;background:transparent;text-align:left;cursor:pointer;' +
                 `color:${item.enabled ? '#e8eef5' : '#5d6875'};`;
             entry.addEventListener('click', () => {
                 closeMenu?.();
                 if (!item.enabled) return;
                 item.run();
-                home.title = readHomeUrl()
-                    ? `Home — ${labelForUrl(readHomeUrl(), 'home page')} (right-click for options)`
-                    : 'Home — right-click for home page options';
+                afterRun?.();
             });
             menu.appendChild(entry);
         }
@@ -812,6 +875,91 @@ export function buildBrowserGuestContent(
         chrome.appendChild(menu);
         doc.addEventListener('pointerdown', dismiss, true);
         doc.addEventListener('keydown', dismiss, true);
+    };
+
+    const openTabMenu = (tab, chip) => {
+        const index = panel.tabs.findIndex((candidate) => candidate.id === tab.id);
+        if (index === -1) return;
+        const closeOthers = () => {
+            activateTab(tab.id);
+            const ids = panel.tabs.filter((candidate) => candidate.id !== tab.id)
+                .map((candidate) => candidate.id);
+            void Promise.all(ids.map((id) => closeTab(id)));
+        };
+        const closeToRight = () => {
+            const ids = panel.tabs.slice(index + 1).map((candidate) => candidate.id);
+            void Promise.all(ids.map((id) => closeTab(id)));
+        };
+        openChromeMenu({
+            label: 'Tab options',
+            left: (tabStrip.offsetLeft || 0) + (chip.offsetLeft || 0)
+                - (Number(tabStrip.scrollLeft) || 0),
+            top: (tabStrip.offsetTop || 0) + (tabStrip.offsetHeight || 30),
+            items: [
+                {
+                    label: tab.muted ? 'Unmute tab' : 'Mute tab',
+                    enabled: true,
+                    run: () => toggleTabMute(tab)
+                },
+                {
+                    label: 'Move tab left',
+                    enabled: index > 0,
+                    run: () => moveTabBy(tab, -1)
+                },
+                {
+                    label: 'Move tab right',
+                    enabled: index < panel.tabs.length - 1,
+                    run: () => moveTabBy(tab, 1)
+                },
+                {
+                    label: 'Close tab',
+                    enabled: true,
+                    divider: true,
+                    run: () => { void closeTab(tab.id); }
+                },
+                {
+                    label: 'Close other tabs',
+                    enabled: panel.tabs.length > 1,
+                    run: closeOthers
+                },
+                {
+                    label: 'Close tabs to the right',
+                    enabled: index < panel.tabs.length - 1,
+                    run: closeToRight
+                }
+            ]
+        });
+    };
+
+    const openHomeMenu = () => {
+        const tab = activeTab();
+        openChromeMenu({
+            label: 'Home page options',
+            left: Math.max(4, home.offsetLeft || 4),
+            top: (bar.offsetTop || 0) + (bar.offsetHeight || 34),
+            items: [
+                {
+                    label: 'Set current page as home',
+                    enabled: !!normalizeWebUrl(tab?.url),
+                    run: () => writeHomeUrl(tab?.url)
+                },
+                {
+                    label: 'Open home page in a new tab',
+                    enabled: panel.tabs.length < MAX_PANEL_TABS,
+                    run: () => { void openTab({ url: homeUrl(), activate: true }); }
+                },
+                {
+                    label: 'Use the default home page',
+                    enabled: !!readHomeUrl(),
+                    run: () => writeHomeUrl(null)
+                }
+            ],
+            afterRun: () => {
+                home.title = readHomeUrl()
+                    ? `Home — ${labelForUrl(readHomeUrl(), 'home page')} (right-click for options)`
+                    : 'Home — right-click for home page options';
+            }
+        });
     };
 
     // -------------------------------------------------------------- history
@@ -1096,6 +1244,9 @@ export function buildBrowserGuestContent(
         async release() {
             released = true;
             drag = null;
+            doc.removeEventListener('pointermove', moveDragFromDocument, true);
+            doc.removeEventListener('pointerup', endDragFromDocument, true);
+            doc.removeEventListener('pointercancel', endDragFromDocument, true);
             stopWatchingMediaVolume();
             clearTimeout(fadeTimer);
             // Flush before releasing: the debounced write is what remembers the

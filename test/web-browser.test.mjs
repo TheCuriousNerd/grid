@@ -990,6 +990,12 @@ test('a panel opens with tabs, and each tab is its own guest', async (t) => {
     // Closing a tab releases its guest in main, not just its DOM.
     const closers = content.findAll((node) => node.title === 'Close tab');
     assert.equal(closers.length, 2);
+    let closeKeptItsPointer = false;
+    await closers[1].fire('pointerdown', {
+        stopPropagation() { closeKeptItsPointer = true; }
+    });
+    assert.equal(closeKeptItsPointer, true,
+        'the tab drag handler must not capture a press on its close button');
     await closers[1].fire('click');
     await settle();
     assert.deepEqual(bridge.calls.destroyed, ['surface-2']);
@@ -1361,6 +1367,12 @@ test('a tab says when it is making noise, and can be silenced from the strip', a
     assert.ok(mute, 'an audible tab shows a speaker');
     assert.equal(mute.textContent, '🔊');
 
+    let muteKeptItsPointer = false;
+    await mute.fire('pointerdown', {
+        stopPropagation() { muteKeptItsPointer = true; }
+    });
+    assert.equal(muteKeptItsPointer, true,
+        'the tab drag handler must not capture a press on its mute button');
     await mute.fire('click');
     assert.deepEqual(bridge.calls.commands.at(-1),
         { surfaceId: 'surface-1', action: 'set-muted', payload: { muted: true } });
@@ -1383,12 +1395,59 @@ test('a tab says when it is making noise, and can be silenced from the strip', a
     await content._gridBrowserPanel.release();
 });
 
+test('a tab context menu can mute, move and close the tab', async (t) => {
+    const { grid } = createStorageGrid();
+    globalThis.grid = grid;
+    t.after(() => { delete globalThis.grid; });
+    const doc = createPanelDocument();
+    const bridge = createPanelBridge();
+    const content = buildBrowserGuestContent({}, doc, bridge, {
+        restoreTabs: ['https://one.example/', 'https://two.example/', 'https://three.example/'],
+        restoreActiveIndex: 0
+    });
+    await settle();
+
+    const chrome = content.children[0];
+    const strip = chrome.children[0];
+    const chips = () => strip.children.filter((node) => node.getAttribute('role') === 'tab');
+    const labels = () => chips().map((chip) => chip.children[0].title);
+
+    // A later tab in a horizontally scrolled, narrow strip still opens its
+    // fixed-width menu wholly inside the browser chrome.
+    chrome.clientWidth = 260;
+    strip.offsetLeft = 6;
+    strip.scrollLeft = 240;
+    chips()[1].offsetLeft = 400;
+    await chips()[1].fire('contextmenu');
+    const menu = content.find((node) => node.getAttribute('aria-label') === 'Tab options');
+    assert.ok(menu);
+    assert.equal(menu.style.left, '46px');
+    assert.equal(menu.style.maxWidth, 'calc(100% - 8px)');
+    await content.find((node) => node.textContent === 'Mute tab').fire('click');
+    assert.deepEqual(bridge.calls.commands.at(-1),
+        { surfaceId: 'surface-2', action: 'set-muted', payload: { muted: true } });
+
+    await chips()[0].fire('contextmenu');
+    await content.find((node) => node.textContent === 'Move tab right').fire('click');
+    assert.deepEqual(labels(),
+        ['https://two.example/', 'https://one.example/', 'https://three.example/']);
+
+    await chips()[1].fire('contextmenu');
+    await content.find((node) => node.textContent === 'Close tab').fire('click');
+    await settle();
+    assert.deepEqual(bridge.calls.destroyed, ['surface-1']);
+    assert.deepEqual(labels(), ['https://two.example/', 'https://three.example/']);
+
+    await content._gridBrowserPanel.release();
+});
+
 test('tabs can be dragged into a different order, and the order is remembered', async (t) => {
     const { grid } = createStorageGrid();
     globalThis.grid = grid;
     t.after(() => { delete globalThis.grid; });
     const bridge = createPanelBridge();
-    const content = buildBrowserGuestContent({}, createPanelDocument(), bridge, {
+    const doc = createPanelDocument();
+    const content = buildBrowserGuestContent({}, doc, bridge, {
         restoreTabs: ['https://one.example/', 'https://two.example/', 'https://three.example/'],
         restoreActiveIndex: 0
     });
@@ -1408,11 +1467,18 @@ test('tabs can be dragged into a different order, and the order is remembered', 
     // Pick up the first tab and drag it past the middle of the third.
     const first = chips()[0];
     await first.fire('pointerdown', { button: 0, clientX: 50, pointerId: 1 });
-    await first.fire('pointermove', { clientX: 260, pointerId: 1 });
+    // A title/loading update must not replace the element holding the gesture.
+    bridge.push('surface-1', {
+        url: 'https://one.example/', title: 'One updated', loading: true
+    });
+    assert.equal(chips()[0], first, 'state updates are deferred until the drag ends');
+    // Placed windows can forward a synthetic pointer that cannot be captured,
+    // so document-level tracking must complete the drag as well.
+    await doc.listeners.get('pointermove')({ clientX: 260, pointerId: 1 });
     assert.deepEqual(labels(),
         ['https://two.example/', 'https://three.example/', 'https://one.example/'],
         'the chip moved without the strip being rebuilt mid-gesture');
-    await first.fire('pointerup', { pointerId: 1 });
+    await doc.listeners.get('pointerup')({ pointerId: 1 });
 
     // The new order is what gets remembered, so reopening restores it.
     await new Promise((resolve) => setTimeout(resolve, 450));
