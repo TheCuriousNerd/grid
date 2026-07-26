@@ -1,6 +1,10 @@
 import { NetworkPanel } from '../ui/NetworkPanel.js';
 
 const IDENTIFY_FALLBACK_MS = 750;
+// Frames other modules hand us before identify completes are held, not sent.
+// The window is one challenge round-trip over loopback, so this only has to
+// absorb a burst — past it, dropping beats growing without bound.
+const PENDING_SEND_CAP = 256;
 
 export const NETWORK_CLOCK_LIMITS = Object.freeze({
     maxSamples: 20,
@@ -213,6 +217,11 @@ export class NetworkManager {
         this.maxReconnectDelay = 30000;
         this.nextReconnectAt = null;
         this._identifyFallbackTimer = null;
+        // The server drops any socket that speaks before it identifies, and
+        // identify now waits for the server's challenge. Frames other modules
+        // hand us in that window wait here instead of killing the connection.
+        this._identifySent = false;
+        this._pendingSends = [];
 
         // Diagnostics
         this.diagnosticsLog = [];
@@ -260,10 +269,14 @@ export class NetworkManager {
             console.log('Connected to Grid Network');
             this.connectedAt = Date.now();
             this.sessionCount += 1;
+            this._identifySent = false;
+            this._pendingSends = [];
             clearTimeout(this._identifyFallbackTimer);
             // Current servers immediately issue a nonce so this connection can
             // prove possession of its profile key. Keep a short unsigned
-            // fallback for compatibility with older Grid servers.
+            // fallback for compatibility with older Grid servers — and for a
+            // signer that never settles, which would otherwise leave this
+            // socket silent until the server's liveness sweep killed it.
             this._identifyFallbackTimer = setTimeout(() => {
                 this._identifyFallbackTimer = null;
                 this._identify().catch((error) => {
@@ -272,7 +285,10 @@ export class NetworkManager {
             }, IDENTIFY_FALLBACK_MS);
             this._setStatus('connected');
             this._resetReconnectState();
-            this._startLatencySampling();
+            // Latency probes are ordinary frames, so they cannot precede
+            // identify. Sampling starts from _identify once it is on the wire;
+            // starting it here sent the server a pre-identify frame and got
+            // every renderer socket closed with 1008 on open.
             this._logDiagnostic('connected', {
                 message: `Connection established to ${this.connectionEndpoint?.url || 'server'}`
             });
@@ -301,6 +317,8 @@ export class NetworkManager {
             console.log('Disconnected from Grid Network');
             clearTimeout(this._identifyFallbackTimer);
             this._identifyFallbackTimer = null;
+            this._identifySent = false;
+            this._pendingSends = [];
             this.connectedAt = null;
             this.peers = [];
             this._updateRemoteUsers();
@@ -404,19 +422,54 @@ export class NetworkManager {
             proof = await this.crypto.api.sign({
                 type: 'identify',
                 challenge: normalizedChallenge,
+                // Servers on the far side of the mesh relay this proof but
+                // never issued its challenge, so they bound replay by age
+                // instead. The local server checks the challenge and ignores
+                // this stamp.
+                at: Date.now(),
                 payload
             });
         }
 
-        this.send({
+        const sent = this.send({
             type: 'identify',
             payload,
             ...(proof ? { proof } : {})
         });
+        if (!sent) return;
+
+        // Identify is on the wire, so the socket may now carry ordinary
+        // traffic. Release what other modules queued and start probing.
+        clearTimeout(this._identifyFallbackTimer);
+        this._identifyFallbackTimer = null;
+        if (!this._identifySent) {
+            this._identifySent = true;
+            this._flushPendingSends();
+            this._startLatencySampling();
+        }
+    }
+
+    // Anything sent between 'open' and the identify frame would reach the
+    // server as a pre-identify message, and the server closes such sockets
+    // with 1008. Hold those frames instead; they go out in order once
+    // identify lands. Bounded so a socket that never identifies cannot grow
+    // this without limit.
+    _flushPendingSends() {
+        const pending = this._pendingSends;
+        this._pendingSends = [];
+        for (const msg of pending) this.send(msg);
     }
 
     send(msg) {
         if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return false;
+        if (!this._identifySent && msg?.type !== 'identify') {
+            if (this._pendingSends.length < PENDING_SEND_CAP) {
+                this._pendingSends.push(msg);
+                return true;
+            }
+            console.warn('[Network] Dropping frame sent before identify:', msg?.type);
+            return false;
+        }
         const payload = JSON.stringify(msg);
         this.ws.send(payload);
         this._recordTraffic('sent', msg?.type, measurePayloadBytes(payload));
@@ -661,8 +714,9 @@ export class NetworkManager {
             case 'identify-challenge': {
                 const challenge = normalizeIdentifyChallenge(msg.payload?.challenge);
                 if (!challenge) break;
-                clearTimeout(this._identifyFallbackTimer);
-                this._identifyFallbackTimer = null;
+                // The fallback timer stays armed until _identify actually puts
+                // a frame on the wire. Cancelling it here instead would leave
+                // the socket permanently silent if signing rejects or hangs.
                 try {
                     await this._identify(challenge);
                 } catch (error) {
