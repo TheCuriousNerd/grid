@@ -7,6 +7,7 @@ import {
     resolveModelPreviewLimit,
     resolveModelVertexLimit
 } from '../../assets/ModelAssetLoader.js';
+import { applyMediaElementVolume } from '../../../../core/mediaVolume.js';
 import { Entity } from '../../entities/Entity.js';
 import { NameTag } from '../../entities/NameTag.js';
 import { MediaControls } from '../MediaControls.js';
@@ -1459,7 +1460,9 @@ export class FileEntity extends Entity {
         if (this._media.audioNode) {
             this._media.audioNode.setVolume(volume);
         } else {
-            this._media.el.volume = Math.min(1, volume);
+            // The bare-element fallback misses the listener gain, so the
+            // device's Sound level is folded in here instead.
+            applyMediaElementVolume(this._media.el, Math.min(1, volume));
         }
     }
 

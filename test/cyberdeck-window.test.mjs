@@ -24,11 +24,26 @@ import { MainMenu } from '../src/modules/core/ui/MainMenu.js';
 import {
     createGeneralPane,
     createKeybindSection,
+    createKeybindsPane,
     createModuleSettingsPane,
     createSettingsView,
     createWidgetsPane,
     wouldStrandProtectedAction
 } from '../src/modules/core/ui/SettingsView.js';
+import {
+    createSoundPane,
+    describeDevices,
+    volumeToPercent
+} from '../src/modules/core/ui/SoundSettings.js';
+import {
+    mediaOutputLevel,
+    readSoundPreferences,
+    voiceOutputLevel
+} from '../src/core/soundPreferences.js';
+import {
+    applyMediaElementVolume,
+    setMediaVolume
+} from '../src/core/mediaVolume.js';
 import { SettingsRegistry } from '../src/modules/core/ui/SettingsRegistry.js';
 import { AvatarEntity } from '../src/modules/core/presence/entities/AvatarEntity.js';
 import { PresenceManager } from '../src/modules/core/presence/PresenceManager.js';
@@ -2611,7 +2626,14 @@ function settingsHarness(t, {
     widgets = [],
     bindings = [],
     actions = null,
-    startupPreference = 'layer0'
+    startupPreference = 'layer0',
+    // Sound: null leaves the module absent, which is what the pane has to
+    // survive on a build without voice or audio.
+    audioDevices = null,
+    canSelectOutputDevice = true,
+    microphoneEnabled = false,
+    microphoneError = null,
+    voiceLoaded = true
 } = {}) {
     const previousDocument = globalThis.document;
     const document = new FakeDocument();
@@ -2621,13 +2643,36 @@ function settingsHarness(t, {
         else globalThis.document = previousDocument;
     });
 
+    // Node exposes navigator through an accessor, so it can only be swapped by
+    // redefining the property.
+    const previousNavigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+    Object.defineProperty(globalThis, 'navigator', {
+        configurable: true,
+        writable: true,
+        value: audioDevices
+            ? { mediaDevices: { enumerateDevices: async () => audioDevices.map((d) => ({ ...d })) } }
+            : {}
+    });
+    t.after(() => {
+        if (previousNavigator) Object.defineProperty(globalThis, 'navigator', previousNavigator);
+        else delete globalThis.navigator;
+    });
+
     const writes = [];
     const events = [];
+    const moduleListeners = new Map();
     const widgetCalls = [];
     const bindingCalls = [];
     const notifications = [];
     const stored = { ...settings };
+    const voiceCalls = [];
+    const voiceListeners = new Map();
     let startup = startupPreference;
+    let micOn = microphoneEnabled;
+    let voiceUp = voiceLoaded;
+    const emitVoice = (event) => {
+        for (const cb of [...(voiceListeners.get(event) || [])]) cb({});
+    };
 
     // Untagged by default so assertions stay literal; a test that cares which
     // instance was written to swaps in a tagged one.
@@ -2671,6 +2716,30 @@ function settingsHarness(t, {
                     };
                 }
                 if (id === 'core.input') return { api: inputApi };
+                if (id === 'core.audio') {
+                    return { api: { canSelectOutputDevice: () => canSelectOutputDevice } };
+                }
+                if (id === 'core.voice') {
+                    if (!voiceUp) return null;
+                    return { api: {
+                        on: (event, cb) => {
+                            if (!voiceListeners.has(event)) voiceListeners.set(event, new Set());
+                            voiceListeners.get(event).add(cb);
+                        },
+                        off: (event, cb) => voiceListeners.get(event)?.delete(cb),
+                        isEnabled: () => micOn,
+                        async enableMicrophone() {
+                            voiceCalls.push({ op: 'enable' });
+                            if (microphoneError) throw new Error(microphoneError);
+                            micOn = true;
+                            return {};
+                        },
+                        disableMicrophone() {
+                            voiceCalls.push({ op: 'disable' });
+                            micOn = false;
+                        }
+                    } };
+                }
                 if (id === 'core.spaces') {
                     return { api: {
                         getStartupPreference: async () => startup,
@@ -2679,15 +2748,29 @@ function settingsHarness(t, {
                 }
                 return null;
             },
-            on() {},
-            off() {},
-            emit(event, payload) { events.push({ event, payload }); }
+            on(event, listener) {
+                if (!moduleListeners.has(event)) moduleListeners.set(event, new Set());
+                moduleListeners.get(event).add(listener);
+            },
+            off(event, listener) { moduleListeners.get(event)?.delete(listener); },
+            emit(event, payload) {
+                events.push({ event, payload });
+                for (const listener of [...(moduleListeners.get(event) || [])]) listener(payload);
+            }
         }
     };
 
     return {
         grid, document, writes, events, widgetCalls, bindingCalls, notifications,
-        inputApi,
+        voiceCalls, inputApi,
+        loadVoice: () => {
+            voiceUp = true;
+            grid.modules.emit('module:loaded', { id: 'core.voice' });
+        },
+        setMicrophoneEnabled: (on) => {
+            micOn = on === true;
+            emitVoice(micOn ? 'microphone-enabled' : 'microphone-disabled');
+        },
         // Stand in for a core.input hot reload: modules.get returns the new
         // instance from here on, exactly as it would after a swap.
         swapInput: (tag) => { inputApi = makeInputApi(tag); },
@@ -3135,17 +3218,268 @@ test('Cyberdeck Settings sub-tabs report the selection so a placed deck can rest
     });
     const tabs = view.querySelectorAll('.cyb-subtab');
     assert.deepEqual(tabs.map((tab) => tab.textContent),
-        ['General', 'Widgets', 'Module Settings']);
+        ['General', 'Keybinds', 'Sound', 'Widgets', 'Module Settings']);
     assert.deepEqual(seen, ['general'], 'the default selection is reported once');
     assert.equal(tabs[0].getAttribute('aria-selected'), 'true');
 
-    tabs[1].dispatch('click');
+    tabs[3].dispatch('click');
     assert.deepEqual(seen, ['general', 'widgets']);
-    assert.equal(view.querySelectorAll('.cyb-subtab')[1].getAttribute('aria-selected'), 'true');
+    assert.equal(view.querySelectorAll('.cyb-subtab')[3].getAttribute('aria-selected'), 'true');
 
     // An unknown stored sub-tab falls back rather than rendering nothing.
     const restored = createSettingsView(harness.grid, { initialTab: 'nope' });
     assert.equal(restored.querySelectorAll('.cyb-subtab')[0].getAttribute('aria-selected'), 'true');
+});
+
+// --- Settings → Keybinds and Settings → Sound ---
+
+test('Keybinds is its own sub-tab, and General no longer carries the editor', async (t) => {
+    const harness = settingsHarness(t, {
+        bindings: [{ key: 'KeyC', action: 'toggleCyberdeck' }]
+    });
+
+    const general = createGeneralPane(harness.grid);
+    await general._ready;
+    assert.equal(general.querySelector('.cyb-keybinds'), null,
+        'the key layout no longer sits behind every other preference');
+
+    const keybinds = createKeybindsPane(harness.grid, {
+        notify: (message) => harness.notifications.push(message)
+    });
+    assert.ok(keybinds.querySelector('.cyb-keybinds'), 'the editor moved here intact');
+    assert.ok(keybinds.querySelector('.cyb-keybind-item'));
+    // The sub-tab shell disposes the pane, so a pending capture has to be
+    // reachable from it or the window listener outlives the tab.
+    assert.equal(typeof keybinds._dispose, 'function');
+});
+
+test('Sound levels preview on drag and only commit on release', async (t) => {
+    const harness = settingsHarness(t, {
+        settings: { masterVolume: 1, mediaVolume: 0.5, voiceVolume: 1 }
+    });
+
+    const pane = createSoundPane(harness.grid);
+    await pane._ready;
+    await flush();
+
+    const sliders = pane.querySelectorAll('.cyb-sound-slider');
+    assert.deepEqual(sliders.map((slider) => slider.dataset.settingKey),
+        ['masterVolume', 'mediaVolume', 'voiceVolume']);
+    assert.equal(sliders[1].value, '50', 'a stored level is shown as a percentage');
+
+    // Dragging is audible immediately but must not write on every frame.
+    sliders[0].value = '30';
+    sliders[0].dispatch('input');
+    assert.deepEqual(harness.writes, [], 'a drag writes nothing');
+    assert.deepEqual(harness.events.at(-1),
+        { event: 'settings:changed', payload: { key: 'masterVolume', value: 0.3 } });
+
+    sliders[0].dispatch('change');
+    await flush();
+    assert.deepEqual(harness.writes, [{ key: 'masterVolume', value: 0.3 }]);
+    assert.deepEqual(harness.events.at(-1),
+        { event: 'settings:changed', payload: { key: 'masterVolume', value: 0.3 } });
+});
+
+test('Sound offers the audio devices it can see and keeps one it cannot', async (t) => {
+    const harness = settingsHarness(t, {
+        settings: { audioInputDeviceId: 'unplugged-mic', audioOutputDeviceId: 'speakers-b' },
+        audioDevices: [
+            { deviceId: 'mic-a', kind: 'audioinput', label: 'Headset' },
+            { deviceId: 'speakers-a', kind: 'audiooutput', label: 'Display' },
+            { deviceId: 'speakers-b', kind: 'audiooutput', label: 'Desk speakers' },
+            { deviceId: 'cam-a', kind: 'videoinput', label: 'Webcam' }
+        ]
+    });
+
+    const pane = createSoundPane(harness.grid);
+    await pane._ready;
+    await flush();
+
+    const [input, output] = pane.querySelectorAll('.cyb-sound-device');
+    assert.deepEqual(input.children.map((option) => option.textContent),
+        ['System default', 'Headset', 'Previously chosen device (not connected)'],
+        'a microphone that is gone is named rather than silently dropped');
+    assert.equal(input.value, 'unplugged-mic');
+    assert.deepEqual(output.children.map((option) => option.textContent),
+        ['System default', 'Display', 'Desk speakers'],
+        'cameras are not speakers');
+    assert.equal(output.value, 'speakers-b');
+    assert.equal(output.disabled, false);
+
+    output.value = 'speakers-a';
+    output.dispatch('change');
+    await flush();
+    assert.deepEqual(harness.writes, [{ key: 'audioOutputDeviceId', value: 'speakers-a' }]);
+});
+
+test('Sound says so when this build cannot pick an output device', async (t) => {
+    const harness = settingsHarness(t, {
+        audioDevices: [{ deviceId: 'speakers-a', kind: 'audiooutput', label: 'Display' }],
+        canSelectOutputDevice: false
+    });
+
+    const pane = createSoundPane(harness.grid);
+    await pane._ready;
+    await flush();
+
+    const [, output] = pane.querySelectorAll('.cyb-sound-device');
+    assert.equal(output.disabled, true, 'a control that cannot work is not offered as if it could');
+    assert.match(pane.querySelector('.cyb-sound-devices-note').textContent,
+        /cannot choose an output device/);
+});
+
+test('Push to talk names its key, or says there is none', async (t) => {
+    const unbound = settingsHarness(t, {
+        settings: { voiceTransmitMode: 'push-to-talk' },
+        bindings: [{ key: 'KeyC', action: 'toggleCyberdeck' }]
+    });
+
+    const pane = createSoundPane(unbound.grid);
+    await pane._ready;
+    await flush();
+
+    assert.equal(pane.querySelector('.cyb-sound-transmit-mode').value, 'push-to-talk');
+    assert.match(pane.querySelector('.cyb-sound-ptt-key').textContent,
+        /No push-to-talk key is set yet/,
+        'a mode with no key has to say where talking is still possible from');
+    assert.match(pane.querySelector('.cyb-sound-ptt-key').textContent,
+        /round microphone button/);
+
+    const bound = settingsHarness(t, {
+        settings: { voiceTransmitMode: 'push-to-talk' },
+        bindings: [{ key: 'KeyV', action: 'pushToTalk' }]
+    });
+    const boundPane = createSoundPane(bound.grid);
+    await boundPane._ready;
+    await flush();
+    assert.match(boundPane.querySelector('.cyb-sound-ptt-key').textContent, /Hold V/);
+});
+
+test('Switching to push to talk with no key bound warns instead of going quiet', async (t) => {
+    const harness = settingsHarness(t, {
+        bindings: [{ key: 'KeyC', action: 'toggleCyberdeck' }]
+    });
+
+    const pane = createSoundPane(harness.grid, {
+        notify: (message) => harness.notifications.push(message)
+    });
+    await pane._ready;
+    await flush();
+
+    const mode = pane.querySelector('.cyb-sound-transmit-mode');
+    assert.equal(mode.value, 'voice-activity', 'voice activation is the default');
+    assert.equal(pane.querySelector('.cyb-sound-ptt-key').hidden, true,
+        'the key line is only relevant in push-to-talk');
+
+    mode.value = 'push-to-talk';
+    mode.dispatch('change');
+    await flush();
+    assert.deepEqual(harness.writes, [{ key: 'voiceTransmitMode', value: 'push-to-talk' }]);
+    assert.match(harness.notifications.at(-1), /bind a key in Settings/);
+    assert.equal(pane.querySelector('.cyb-sound-ptt-key').hidden, false);
+});
+
+test('The Sound microphone toggle turns the microphone on and reports a refusal', async (t) => {
+    const harness = settingsHarness(t);
+    const pane = createSoundPane(harness.grid, {
+        notify: (message) => harness.notifications.push(message)
+    });
+    await pane._ready;
+    await flush();
+
+    const box = pane.querySelector('.cyb-sound-mic-toggle');
+    assert.equal(box.checked, false);
+    box.checked = true;
+    box.dispatch('change');
+    await flush();
+    assert.deepEqual(harness.voiceCalls, [{ op: 'enable' }]);
+
+    box.checked = false;
+    box.dispatch('change');
+    await flush();
+    assert.deepEqual(harness.voiceCalls.at(-1), { op: 'disable' });
+
+    const refused = settingsHarness(t, { microphoneError: 'Permission denied' });
+    const refusedPane = createSoundPane(refused.grid, {
+        notify: (message) => refused.notifications.push(message)
+    });
+    await refusedPane._ready;
+    await flush();
+    const refusedBox = refusedPane.querySelector('.cyb-sound-mic-toggle');
+    refusedBox.checked = true;
+    refusedBox.dispatch('change');
+    await flush();
+    assert.equal(refusedBox.checked, false, 'the toggle does not claim a microphone it never got');
+    assert.match(refused.notifications.at(-1), /Permission denied/);
+});
+
+test('The Sound microphone toggle waits for core.voice instead of giving up', async (t) => {
+    // core.ui loads before core.voice, so a pane built early finds no module
+    // at all; a one-time lookup would leave the control dead for its lifetime.
+    const harness = settingsHarness(t, { voiceLoaded: false });
+    const pane = createSoundPane(harness.grid);
+    await pane._ready;
+    await flush();
+
+    const box = pane.querySelector('.cyb-sound-mic-toggle');
+    assert.equal(box.disabled, true);
+    assert.match(box.title, /unavailable/);
+
+    harness.loadVoice();
+    assert.equal(box.disabled, false, 'the control comes alive when the module does');
+    assert.equal(box.title, '');
+
+    // And it follows the microphone however it was turned on — the round
+    // push-to-talk button drives the same state.
+    harness.setMicrophoneEnabled(true);
+    assert.equal(box.checked, true);
+    harness.setMicrophoneEnabled(false);
+    assert.equal(box.checked, false);
+
+    // Disposing the pane releases what it subscribed to.
+    pane._dispose();
+    harness.setMicrophoneEnabled(true);
+    assert.equal(box.checked, false, 'a disposed pane stops listening');
+});
+
+test('Sound settings normalize into the two levels anything is actually played at', () => {
+    const preferences = readSoundPreferences({
+        masterVolume: 0.5,
+        mediaVolume: 4,          // out of range
+        voiceVolume: 'loud',     // not a number
+        audioInputDeviceId: '  mic-a  ',
+        audioOutputDeviceId: 42,
+        voiceTransmitMode: 'shout'
+    });
+    assert.equal(preferences.mediaVolume, 1, 'levels clamp rather than boost');
+    assert.equal(preferences.voiceVolume, 1);
+    assert.equal(preferences.audioInputDeviceId, 'mic-a');
+    assert.equal(preferences.audioOutputDeviceId, '', 'a nonsense device id means system default');
+    assert.equal(preferences.voiceTransmitMode, 'voice-activity');
+    assert.equal(mediaOutputLevel(preferences), 0.5, 'master multiplies the category');
+    assert.equal(voiceOutputLevel(preferences), 0.5);
+    assert.equal(volumeToPercent(0.375), 38);
+    assert.deepEqual(describeDevices([{ deviceId: 'a', kind: 'audioinput', label: '' }], 'audioinput'),
+        [{ deviceId: 'a', label: 'Microphone 1' }],
+        'a device with no label yet is still selectable');
+});
+
+test('A device level re-scales live media without erasing the authored level', () => {
+    const video = { volume: 1 };
+    applyMediaElementVolume(video, 0.5);
+    assert.equal(video.volume, 0.5);
+
+    setMediaVolume(0.5);
+    assert.equal(video.volume, 0.25, 'the space keeps its mix; the device scales it');
+
+    // A level the owner writes while the device is turned down still lands
+    // scaled, rather than jumping back to full.
+    applyMediaElementVolume(video, 1);
+    assert.equal(video.volume, 0.5);
+
+    setMediaVolume(1);
+    assert.equal(video.volume, 1);
 });
 
 test('Module Settings renders registered sections and says so when there are none', (t) => {
