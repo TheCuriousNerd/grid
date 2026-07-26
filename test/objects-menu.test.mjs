@@ -3296,6 +3296,67 @@ test('hierarchy ordering nests active attachments and breaks malformed cycles sa
     );
 });
 
+test('parent rows collapse and restore their full descendant subtree per Objects window', (t) => {
+    const attachment = (parentObjectId) => [{
+        id: `attachment-${parentObjectId}`,
+        type: 'parent-attachment',
+        version: 1,
+        enabled: true,
+        properties: { parentObjectId }
+    }];
+    const parent = makeEntity('parent', 'core:cube', { name: 'Parent' });
+    const child = makeEntity('child', 'core:cube', { name: 'Child' });
+    const grandchild = makeEntity('grandchild', 'core:cube', { name: 'Grandchild' });
+    const sibling = makeEntity('sibling', 'core:cube', { name: 'Sibling' });
+    child.data.components = attachment(parent.id);
+    grandchild.data.components = attachment(child.id);
+    const entities = [parent, child, grandchild, sibling];
+    const harness = createHarness(t, {
+        entities,
+        activeIds: entities.map((entity) => entity.id)
+    });
+    const first = harness.menu._buildOptions().content;
+    const second = harness.menu._buildOptions().content;
+    harness.document.body.append(first, second);
+
+    const rowIds = (root) =>
+        root.querySelectorAll('.objects-menu-row').map((row) => row.dataset.entityId);
+    const firstParent = first.querySelectorAll('.objects-menu-row')
+        .find((row) => row.dataset.entityId === parent.id);
+    const parentExpander = firstParent.querySelector('.objects-menu-row-expander');
+    assert.ok(parentExpander, 'a row with children gets a disclosure triangle');
+    assert.equal(firstParent.getAttribute('aria-expanded'), 'true');
+    assert.equal(parentExpander.getAttribute('aria-expanded'), 'true');
+    assert.equal(
+        first.querySelectorAll('.objects-menu-row-expander').length,
+        2,
+        'only the parent and child rows with visible children are expandable'
+    );
+
+    harness.menu._localSelection.set(child.id, { entity: child });
+    harness.menu._syncSelectionRows();
+    parentExpander.focus();
+    parentExpander.dispatch('click');
+    assert.deepEqual(rowIds(first), ['parent', 'sibling']);
+    assert.match(first.querySelector('.objects-menu-summary-count').textContent, /1 selected/,
+        'a selected hidden child stays represented in the hierarchy summary');
+    assert.deepEqual(rowIds(second), ['parent', 'child', 'grandchild', 'sibling'],
+        'another Objects window keeps its own expansion state');
+    const collapsedParent = first.querySelectorAll('.objects-menu-row')
+        .find((row) => row.dataset.entityId === parent.id);
+    const collapsedExpander = collapsedParent.querySelector('.objects-menu-row-expander');
+    assert.equal(collapsedParent.getAttribute('aria-expanded'), 'false');
+    assert.equal(collapsedExpander.getAttribute('aria-expanded'), 'false');
+    assert.equal(harness.document.activeElement, collapsedExpander,
+        'rebuilding the subtree preserves focus on the disclosure control');
+
+    harness.menu._renderRoot(first);
+    assert.deepEqual(rowIds(first), ['parent', 'sibling'],
+        'ordinary hierarchy refreshes retain the collapsed subtree');
+    first.querySelector('.objects-menu-row-expander').dispatch('click');
+    assert.deepEqual(rowIds(first), ['parent', 'child', 'grandchild', 'sibling']);
+});
+
 test('deriving a reparent snapshot leaves the undo attachment immutable', (t) => {
     const makeObject = (id, x) => {
         const entity = makeEntity(id, 'core:cube', { name: id });
@@ -4013,8 +4074,10 @@ test('object rows expose a leading movement padlock that uses the shared commit 
 
     assert.equal(firstRow.children[0], firstLock,
         'the padlock is the first row control');
-    assert.equal(firstRow.children[1].className, 'objects-menu-row-icon',
-        'the type icon follows the padlock');
+    assert.equal(firstRow.children[1].className, 'objects-menu-row-expander-spacer',
+        'a disclosure slot follows the padlock for stable row alignment');
+    assert.equal(firstRow.children[2].className, 'objects-menu-row-icon',
+        'the type icon follows the disclosure slot');
     assert.equal(firstLock.dataset.locked, 'false');
     assert.equal(firstLock.getAttribute('aria-pressed'), 'false');
     assert.equal(firstLock.getAttribute('aria-label'),
