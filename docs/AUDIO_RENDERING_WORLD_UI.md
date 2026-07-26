@@ -129,7 +129,7 @@ when a compatible composer path is not available.
 Shader source validation rejects arbitrary entry points, loops, early exits,
 discard/depth/framebuffer writes, and unbounded selectors. Reusable assets carry
 a content hash and instance-local uniforms. Authored GLSL remains inert until
-the user enables **Settings → Visual Effects → Custom shaders**.
+the user enables **Cyberdeck → Settings → General → Visual Effects → Custom shaders**.
 
 VFX assets may request a GPU backend, but this foundation reports and uses the
 deterministic `cpu-fallback`; it does not pretend to provide compute-particle or

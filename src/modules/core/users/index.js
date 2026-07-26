@@ -14,7 +14,7 @@ export default {
 
         // Hot reload: profile and friends re-load from storage above; the
         // in-memory bits — remote user roster and listeners other modules
-        // registered on our emitters (e.g. FriendsList) — are carried.
+        // registered on our emitters (e.g. FriendsWindow) — are carried.
         const previous = ctx?.previousState;
         if (previous) {
             if (previous.remoteUsers) this.manager.remoteUsers = previous.remoteUsers;
@@ -31,12 +31,17 @@ export default {
         this.api.getUserById = this.api.getUserById.bind(this);
         this.api.addRemoteUser = this.api.addRemoteUser.bind(this);
         this.api.removeRemoteUser = this.api.removeRemoteUser.bind(this);
+        this.api.rememberPeer = this.api.rememberPeer.bind(this);
+        this.api.getKnownPeer = this.api.getKnownPeer.bind(this);
+        this.api.getKnownPeers = this.api.getKnownPeers.bind(this);
+        this.api.forgetPeer = this.api.forgetPeer.bind(this);
         this.api.getFriends = this.api.getFriends.bind(this);
         this.api.isFriend = this.api.isFriend.bind(this);
         this.api.getFriendRequests = this.api.getFriendRequests.bind(this);
         this.api.sendFriendRequest = this.api.sendFriendRequest.bind(this);
         this.api.acceptFriendRequest = this.api.acceptFriendRequest.bind(this);
         this.api.rejectFriendRequest = this.api.rejectFriendRequest.bind(this);
+        this.api.cancelFriendRequest = this.api.cancelFriendRequest.bind(this);
         this.api.removeFriend = this.api.removeFriend.bind(this);
         this.api.blockUser = this.api.blockUser.bind(this);
         this.api.unblockUser = this.api.unblockUser.bind(this);
@@ -56,6 +61,7 @@ export default {
             : null;
 
         this.friends?.destroy?.();
+        this.manager?.destroy?.();
         this.manager = null;
         this.friends = null;
         if (state) return state;
@@ -94,6 +100,24 @@ export default {
             return this.manager.removeRemoteUser(userId);
         },
 
+        // Last-known identity for a public key, kept across disconnects and
+        // restarts so offline people still read as a name.
+        rememberPeer(record) {
+            return this.manager.rememberPeer(record);
+        },
+
+        getKnownPeer(publicKey) {
+            return this.manager.getKnownPeer(publicKey);
+        },
+
+        getKnownPeers() {
+            return this.manager.getKnownPeers();
+        },
+
+        forgetPeer(publicKey) {
+            return this.manager.forgetPeer(publicKey);
+        },
+
         // Friends API
         getFriends() {
             return this.friends.getFriends();
@@ -117,6 +141,10 @@ export default {
 
         rejectFriendRequest(publicKey) {
             return this.friends.rejectFriendRequest(publicKey);
+        },
+
+        cancelFriendRequest(publicKey) {
+            return this.friends.cancelFriendRequest(publicKey);
         },
 
         async removeFriend(publicKey) {

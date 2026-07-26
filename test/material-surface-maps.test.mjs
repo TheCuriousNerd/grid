@@ -338,7 +338,7 @@ test('custom shader source is locally blocked without hiding presets or erasing 
     assert.equal(harness.context.getComponent().properties.shaderFragmentBody, customSource,
         'the authored component data remains intact');
     assert.equal(harness.statuses.at(-1).state, 'warning');
-    assert.match(harness.statuses.at(-1).message, /Settings > Visual Effects/);
+    assert.match(harness.statuses.at(-1).message, /Settings > General > Visual Effects/);
 
     harness.setCustomShaderPermission(true);
     assert.match(compile(), /0\.123/, 'enabling the local setting activates the retained source');

@@ -20,7 +20,7 @@ export default {
         console.log('core.input loading...');
         this.controller = new InputController();
 
-        // Apply a user-customized layout saved from the Keybinds menu.
+        // Apply a user-customized layout saved from the Cyberdeck keybind editor.
         const layout = readSavedLayout(grid.modules.get('core.storage')?.api?.get?.('keybindings', null));
         if (layout) {
             this.controller.applySavedBindings(layout.bindings, layout.unbound);

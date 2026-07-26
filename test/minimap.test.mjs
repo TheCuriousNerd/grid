@@ -4,7 +4,6 @@ import vm from 'node:vm';
 import { transform } from 'esbuild';
 import * as THREE from 'three';
 
-import { MainMenu } from '../src/modules/core/ui/MainMenu.js';
 import {
     collectMinimapEntities,
     describeMinimapMarker,
@@ -495,7 +494,7 @@ test('minimap markers name themselves on hover and reuse the standard object men
     assert.equal(findAllByClass(document.body, 'grid-minimap__tooltip').length, 0);
 });
 
-test('Space Map and Settings controls synchronize the same minimap widget id', (t) => {
+test('Space Map minimap toggle drives the shared widget id and refreshes on change', (t) => {
     installFakeDOM(t);
     const changes = [];
     const eventListeners = new Map();
@@ -535,15 +534,6 @@ test('Space Map and Settings controls synchronize the same minimap widget id', (
     };
     spaceMap.init();
 
-    const minimapBox = { dataset: { widgetId: MINIMAP_WIDGET_ID }, checked: false };
-    const otherBox = { dataset: { widgetId: 'other' }, checked: true };
-    const menu = new MainMenu(grid);
-    menu.setupInput = () => {};
-    menu.createInterface = () => {};
-    menu.injectStyles = () => {};
-    menu.container = { querySelectorAll: () => [minimapBox, otherBox] };
-    menu.init();
-
     const toggle = spaceMap._buildMinimapToggle();
     const box = findByTag(toggle, 'input');
     assert.equal(box.checked, false);
@@ -552,12 +542,11 @@ test('Space Map and Settings controls synchronize the same minimap widget id', (
     box.dispatch('change');
     assert.deepEqual(changes, [{ widgetId: MINIMAP_WIDGET_ID, visible: true }]);
     assert.equal(spaceMapRefreshes, 1);
-    assert.equal(minimapBox.checked, true);
 
+    // The Cyberdeck's Settings → Widgets checkboxes track the same event; that
+    // half of the contract is covered in test/cyberdeck-window.test.mjs.
     grid.modules.get('core.ui').api.setWidgetVisible(MINIMAP_WIDGET_ID, false);
     assert.equal(spaceMapRefreshes, 2);
-    assert.equal(minimapBox.checked, false);
-    assert.equal(otherBox.checked, true);
     assert.equal(findByTag(spaceMap._buildMinimapToggle(), 'input').checked, false);
 
     grid.modules.emit('space:components-changed', { layerId: 0 });
@@ -1204,6 +1193,62 @@ test('Space Map Access tab changes visibility and creates explicit grants', (t) 
     assert.equal(role.value, '1');
 });
 
+test('Space Map Access names an offline peer from the known-peer directory', (t) => {
+    const { document } = installFakeDOM(t);
+    const layerPermissions = { visibility: 'private', users: { 'friend-key': 2 } };
+    const spaces = { api: {
+        getActiveLayer: () => 2,
+        listLayers: () => [{ id: 2, name: 'Workshop', owner: 'owner-key', active: true }]
+    } };
+    const modules = new Map([
+        ['core.spaces', spaces],
+        ['core.permissions', { api: {
+            can: () => true,
+            getLayerPermissions: () => layerPermissions,
+            grant: () => true,
+            revoke: () => true,
+            clearUserPermission: () => true
+        } }],
+        // Nobody is connected: the live roster and presence are both empty,
+        // and the stored friend record carries no name of its own.
+        ['core.users', { api: {
+            getCurrentUser: () => ({ publicKey: 'owner-key' }),
+            getKnownPeers: () => [
+                { publicKey: 'friend-key', name: 'Taylor', lastSeen: 20 },
+                { publicKey: 'nameless-key', name: '', lastSeen: 5 }
+            ],
+            getFriends: () => [{ publicKey: 'friend-key', status: 'offline' }],
+            getRemoteUsers: () => []
+        } }],
+        ['core.presence', { api: { getRemotePresences: () => [] } }],
+        ['core.ui', { api: { showNotification() {} } }]
+    ]);
+    const grid = { modules: { get: (id) => modules.get(id) || null } };
+    const root = document.createElement('div');
+    const spaceMap = new SpaceMap(grid, { registerKind() {} });
+    spaceMap._refreshAll = () => {};
+
+    spaceMap._renderAccessTab(root, spaces);
+
+    const personName = findAllByTag(root, 'span').find(
+        (span) => span.className === 'sm-access-person-name'
+    );
+    assert.equal(personName.textContent, 'Taylor');
+    const role = findAllByTag(root, 'select').find(
+        (select) => select.dataset.focusKey === 'access-role-friend-key'
+    );
+    assert.equal(role.value, '2');
+
+    // A remembered key with no name adds nothing worth choosing.
+    const knownPeople = findAllByTag(root, 'select').find(
+        (select) => select.dataset.focusKey === 'access-known-person'
+    );
+    assert.deepEqual(
+        knownPeople.children.map((option) => option.value),
+        ['', 'friend-key']
+    );
+});
+
 test('Space Map Access dropdowns give native option popups a dark palette', (t) => {
     const { document } = installFakeDOM(t);
     const spaceMap = new SpaceMap({ modules: { get: () => null } }, { registerKind() {} });
@@ -1272,78 +1317,3 @@ test('Space Map spawn lookup survives the production browser transform', async (
     assert.equal(component.layerId, 7);
 });
 
-test('Settings persists custom shader consent and flat image/PDF placement', async (t) => {
-    const { document } = installFakeDOM(t);
-    const writes = [];
-    const events = [];
-    const settings = {
-        doubleClickMouseLook: true,
-        allowSpaceCameraEffects: true,
-        allowAuthoredCameras: false,
-        allowCustomShaders: false,
-        inventoryCopyOnDragOut: false,
-        spawnImagesAndPdfsFlat: false,
-        confirmSingleObjectDelete: false,
-        confirmGroupObjectDelete: true
-    };
-    const grid = {
-        modules: {
-            get(id) {
-                if (id === 'core.storage') return { api: {
-                    getUserSettings: async () => ({ ...settings }),
-                    setUserSetting: async (key, value) => {
-                        writes.push({ key, value });
-                        settings[key] = value;
-                        return true;
-                    }
-                } };
-                if (id === 'core.ui') return { api: { listWidgets: () => [] } };
-                return null;
-            },
-            emit(event, payload) { events.push({ event, payload }); }
-        }
-    };
-    const menu = new MainMenu(grid);
-    menu.contentArea = document.createElement('div');
-
-    await menu.renderSettingsContent();
-    const inputs = findAllByTag(menu.contentArea, 'input');
-    const toggles = inputs.filter((input) => input.type === 'checkbox');
-    const settingText = findAllByTag(menu.contentArea, 'div')
-        .map((element) => element.textContent);
-    assert.equal(toggles.length, 8);
-    assert.equal(inputs.filter((input) => input.type === 'color').length, 2);
-    assert.ok(settingText.includes('Authored cameras'));
-    assert.ok(settingText.includes('Custom shaders'));
-    assert.ok(settingText.some((value) => value.includes('authored material and camera GLSL')));
-    assert.equal(toggles[1].checked, true, 'space camera effects are locally allowed');
-    assert.equal(toggles[2].checked, false, 'authored cameras require explicit consent');
-    assert.equal(toggles[3].checked, false, 'custom shaders require explicit consent');
-    assert.equal(toggles[4].checked, false);
-    assert.equal(toggles[6].checked, false, 'single-object delete confirmation defaults off');
-    assert.equal(toggles[7].checked, true, 'group delete confirmation defaults on');
-    assert.ok(settingText.includes('Confirm deleting one object'));
-    assert.ok(settingText.includes('Confirm deleting multiple objects'));
-
-    toggles[2].checked = true;
-    toggles[2].dispatch('change');
-    await new Promise((resolve) => setImmediate(resolve));
-
-    toggles[4].checked = true;
-    toggles[4].dispatch('change');
-    await new Promise((resolve) => setImmediate(resolve));
-    assert.deepEqual(writes, [
-        { key: 'allowAuthoredCameras', value: true },
-        { key: 'spawnImagesAndPdfsFlat', value: true }
-    ]);
-    assert.deepEqual(events, [
-        {
-            event: 'settings:changed',
-            payload: { key: 'allowAuthoredCameras', value: true }
-        },
-        {
-            event: 'settings:changed',
-            payload: { key: 'spawnImagesAndPdfsFlat', value: true }
-        }
-    ]);
-});

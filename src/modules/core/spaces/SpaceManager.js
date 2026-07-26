@@ -33,6 +33,12 @@ const CORE_SPACE_OWNER = 'core.spaces';
 const SPACE_DEFINITION_ID_RE = /^[a-z0-9](?:[a-z0-9._:-]{0,127})$/;
 const WORLD_SNAPSHOT_REPLACED = 'world-snapshot-replaced';
 const WORLD_REVISIONS_KEY = 'worldRevisions:v2';
+// 'unstable' grades the health of a socket that is still open (latency, jitter,
+// or loss past a threshold) — it is not a connectivity state. Packet loss is
+// counted cumulatively per socket, so one lost probe holds a session over the
+// 5% line for ~95s; reading that as a disconnect emptied every remote layer
+// catalog, and the flap back to 'connected' re-requested them from every peer.
+const LIVE_NETWORK_STATUSES = new Set(['connected', 'unstable']);
 const WORLD_REPLACEMENT_MAX_AGE_MS = 5 * 60 * 1000;
 const WORLD_REPLACEMENT_MAX_FUTURE_MS = 60 * 1000;
 const REMOTE_REQUEST_TIMEOUT_MS = 10000;
@@ -166,6 +172,8 @@ export class SpaceManager {
         // Catalogs are ephemeral navigation data, never persistence authority.
         this.networkLayerCatalogs = new Map();
         this._networkLayerCatalogRequestedAt = new Map();
+        // Last connectivity state seen, so a health flap is not read as a drop.
+        this._networkWasLive = false;
 
         // Shared plaza content, replicated peer-to-peer. Every node persists
         // this (even while not in the plaza) so the plaza only "goes down"
@@ -2311,20 +2319,27 @@ export class SpaceManager {
                     return false;
                 }
 
-                const remapped = this._remapRemoteSnapshot(response.snapshot || { entities: [] });
+                const remapped = this._remapRemoteSnapshot(
+                    response.snapshot || { entities: [] },
+                    { lenient: true }
+                );
                 if (!remapped) {
                     console.warn('[Spaces] Ignoring malformed remote layer snapshot');
                     return false;
                 }
+                const remapSkipped = this._lastRemapSkipped;
+                // Visiting: keep what can be shown rather than refusing the
+                // whole layer over one object this client has no module for.
                 const normalized = this._normalizeWorldSnapshot({
                     version: WORLD_SNAPSHOT_VERSION,
                     components: remapped.snapshot.components,
                     entities: remapped.snapshot.entities
-                }, VISITING_LAYER);
+                }, VISITING_LAYER, { lenient: true });
                 if (!normalized) {
                     console.warn('[Spaces] Ignoring incompatible remote layer snapshot');
                     return false;
                 }
+                const skippedEntities = remapSkipped + this._lastSnapshotSkipped;
 
                 // Hide the current context only after the signed snapshot has
                 // passed all non-destructive validation.
@@ -2337,6 +2352,13 @@ export class SpaceManager {
                 }
                 this._setLayerVisibility(previousActiveLayer, false);
                 this.activeLayer = VISITING_LAYER;
+                if (skippedEntities) {
+                    this.grid.modules.get('core.ui')?.api?.showNotification?.(
+                        `${skippedEntities} object${skippedEntities === 1 ? '' : 's'} in this layer `
+                        + 'could not be shown — you may be missing a module they need',
+                        4000
+                    );
+                }
                 const replaced = await this._replaceLayerTransaction(normalized, VISITING_LAYER, {
                     persist: false,
                     reason: 'remote-layer-sync',
@@ -3202,9 +3224,9 @@ export class SpaceManager {
             return false;
         }
 
-        const remapped = this._remapRemoteSnapshot(payload.snapshot);
+        const remapped = this._remapRemoteSnapshot(payload.snapshot, { lenient: true });
         const snapshot = remapped
-            ? this._normalizeWorldSnapshot(remapped.snapshot, VISITING_LAYER)
+            ? this._normalizeWorldSnapshot(remapped.snapshot, VISITING_LAYER, { lenient: true })
             : null;
         if (!snapshot) {
             console.warn('[Spaces] Ignoring malformed remote world replacement');
@@ -4117,7 +4139,12 @@ export class SpaceManager {
     // (default-space ids are intentionally deterministic). Keep the owner's
     // ids on the wire, but assign collision-free local ids for the visiting
     // layer and remap exact nested references consistently.
-    _remapRemoteSnapshot(rawSnapshot) {
+    //
+    // Remapping runs before normalization, so it has to be lenient too when
+    // visiting: an entity with no usable id, or a duplicate of one already
+    // seen, would otherwise reject the layer here and never reach the lenient
+    // path below.
+    _remapRemoteSnapshot(rawSnapshot, { lenient = false } = {}) {
         if (!rawSnapshot || !Array.isArray(rawSnapshot.entities)) return null;
 
         const entitiesModule = this.grid.modules.get('core.entities');
@@ -4125,10 +4152,16 @@ export class SpaceManager {
         const targetIds = this.layerEntities.get(VISITING_LAYER) || new Set();
         const idMap = new Map();
         const usedLocalIds = new Set();
+        const usable = [];
+        let skipped = 0;
 
         for (const raw of rawSnapshot.entities) {
             const remoteId = raw?.id || raw?.data?.id;
-            if (typeof remoteId !== 'string' || !remoteId || idMap.has(remoteId)) return null;
+            if (typeof remoteId !== 'string' || !remoteId || idMap.has(remoteId)) {
+                if (!lenient) return null;
+                skipped++;
+                continue;
+            }
 
             let localId = this.remoteEntityIdMap.get(remoteId) || remoteId;
             const live = entitiesModule.api.get(localId);
@@ -4139,14 +4172,16 @@ export class SpaceManager {
             }
             idMap.set(remoteId, localId);
             usedLocalIds.add(localId);
+            usable.push(raw);
         }
 
+        this._lastRemapSkipped = skipped;
         return {
             idMap,
             snapshot: {
                 ...rawSnapshot,
                 components: this._remapDeepIds(rawSnapshot.components || [], idMap),
-                entities: rawSnapshot.entities.map((raw) => {
+                entities: usable.map((raw) => {
                     const remoteId = raw.id || raw.data.id;
                     const localId = idMap.get(remoteId);
                     const data = this._remapDeepIds(raw.data || {}, idMap);
@@ -4197,10 +4232,24 @@ export class SpaceManager {
         return remapped;
     }
 
-    // Validate before removing anything. In addition to malformed entries,
-    // reject unavailable module types and IDs owned by avatars/other layers;
-    // entities.spawn otherwise replaces its Map entry for a duplicate ID.
-    _normalizeWorldSnapshot(rawSnapshot, targetLayerId) {
+    // Validate before removing anything, and drop what cannot be represented
+    // rather than the world it came in. An entity is skipped when it is
+    // malformed, is an avatar or otherwise transient, names a type this client
+    // has no module for, or would collide with a live local entity outside the
+    // target layer — entities.spawn replaces its Map entry for a duplicate ID,
+    // so importing one would clobber local state.
+    //
+    // Rejecting the whole snapshot for any one of those made a peer's world
+    // unreachable because of a single object: one entity from a module they
+    // have and you do not is enough, and it lands hardest on the layer someone
+    // has actually built in.
+    //
+    // So `lenient` is for visiting somebody else's layer, where a partial view
+    // beats no view and nothing of yours is at stake. Loading your OWN saves
+    // and layers stays strict on purpose: dropping an entity there and then
+    // persisting the result would delete it from your world for good, which is
+    // exactly what refusing to load a layer with unavailable modules prevents.
+    _normalizeWorldSnapshot(rawSnapshot, targetLayerId, { lenient = false } = {}) {
         if (!rawSnapshot || rawSnapshot.version !== WORLD_SNAPSHOT_VERSION
             || !Array.isArray(rawSnapshot.entities)) {
             return null;
@@ -4213,31 +4262,64 @@ export class SpaceManager {
         const targetIds = this.layerEntities.get(targetLayerId) || new Set();
         const seen = new Set();
         const entities = [];
+        const skipped = { malformed: 0, transient: 0, unknownType: 0, duplicateId: 0, idInUse: 0 };
+        const unknownTypes = new Set();
 
-        try {
-            for (const raw of rawSnapshot.entities) {
+        for (const raw of rawSnapshot.entities) {
+            try {
                 if (!raw || typeof raw.type !== 'string'
                     || !raw.data || typeof raw.data !== 'object' || Array.isArray(raw.data)) {
-                    return null;
+                    if (!lenient) return null;
+                    skipped.malformed++;
+                    continue;
                 }
-                if (raw.type === 'core:avatar' || raw.data.transient) return null;
-                if (!registeredTypes.has(raw.type)) return null;
+                if (raw.type === 'core:avatar' || raw.data.transient) {
+                    if (!lenient) return null;
+                    skipped.transient++;
+                    continue;
+                }
+                if (!registeredTypes.has(raw.type)) {
+                    if (!lenient) return null;
+                    skipped.unknownType++;
+                    unknownTypes.add(raw.type);
+                    continue;
+                }
 
                 const id = raw.id || raw.data.id;
-                if (typeof id !== 'string' || !id || seen.has(id)) return null;
-                seen.add(id);
+                if (typeof id !== 'string' || !id || seen.has(id)) {
+                    if (!lenient) return null;
+                    skipped.duplicateId++;
+                    continue;
+                }
 
                 const live = entitiesModule.api.get(id);
-                if (live && !targetIds.has(id)) return null;
+                if (live && !targetIds.has(id)) {
+                    if (!lenient) return null;
+                    skipped.idInUse++;
+                    continue;
+                }
 
                 const data = this._cloneJSON(raw.data);
                 data.id = id;
+                seen.add(id);
                 entities.push({ id, type: raw.type, data });
+            } catch (e) {
+                if (!lenient) return null;
+                skipped.malformed++;
             }
-        } catch (e) {
-            return null;
         }
 
+        const skippedTotal = Object.values(skipped).reduce((sum, count) => sum + count, 0);
+        if (skippedTotal) {
+            console.warn(
+                `[Spaces] Skipped ${skippedTotal} of ${rawSnapshot.entities.length} entities in a world snapshot`,
+                { ...skipped, ...(unknownTypes.size ? { types: [...unknownTypes] } : {}) }
+            );
+        }
+
+        // Off the returned object: this snapshot gets persisted, and a
+        // diagnostic counter has no business in a saved world.
+        this._lastSnapshotSkipped = skippedTotal;
         const components = this._cloneComponentRecords(rawSnapshot.components, []);
         return { version: WORLD_SNAPSHOT_VERSION, components, entities };
     }
@@ -4766,7 +4848,7 @@ export class SpaceManager {
 
     refreshNetworkLayers({ force = false } = {}) {
         const network = this.grid.modules.get('core.network');
-        if (network?.api?.getConnectionStatus?.() !== 'connected') return 0;
+        if (!LIVE_NETWORK_STATUSES.has(network?.api?.getConnectionStatus?.())) return 0;
 
         const peers = (network.api.getPeers?.() || []).filter(
             (peer) => typeof peer?.publicKey === 'string' && peer.publicKey && peer.id
@@ -4921,19 +5003,37 @@ export class SpaceManager {
         this.grid.modules.emit('network-layers:changed', { ownerPublicKey, disconnected: true });
     }
 
+    // Only a real change in connectivity is acted on. A socket flapping between
+    // 'connected' and 'unstable' as latency crosses a threshold is still the
+    // same live session, and re-requesting every peer's catalog on each flip
+    // would put a request storm on exactly the link that is already struggling.
     _onNetworkStatusChanged({ status } = {}) {
-        if (status === 'connected') {
-            const requested = this.refreshNetworkLayers();
-            this.grid.modules.emit('network-layers:changed', {
-                connected: true,
-                requested
-            });
+        const live = LIVE_NETWORK_STATUSES.has(status);
+        const wasLive = this._networkWasLive;
+        this._networkWasLive = live;
+
+        if (!live) {
+            // A real drop: the peers behind these catalogs are gone.
+            if (!wasLive) return;
+            this.networkLayerCatalogs.clear();
+            this._networkLayerCatalogRequestedAt.clear();
+            this.grid.modules.emit('network-layers:changed', { disconnected: true });
             return;
         }
 
-        this.networkLayerCatalogs.clear();
-        this._networkLayerCatalogRequestedAt.clear();
-        this.grid.modules.emit('network-layers:changed', { disconnected: true });
+        // Degrading is not an event to act on — the socket is open and the
+        // catalogs still describe reachable peers, so they stay put.
+        if (status === 'unstable') return;
+
+        // Healthy again (or newly connected): re-request. The request throttle
+        // is deliberately left intact, so a link flapping across the health
+        // threshold cannot turn into a request storm on the very link that is
+        // already struggling.
+        const requested = this.refreshNetworkLayers();
+        this.grid.modules.emit('network-layers:changed', {
+            connected: true,
+            requested
+        });
     }
 
     _schedulePlazaPersist() {

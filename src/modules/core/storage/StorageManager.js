@@ -1,5 +1,12 @@
-// Physical name of a profile-scoped document. The profile gate writes a couple
-// of these before core.storage exists, so the convention lives here rather than
+// Inventory, object templates and world saves are stored one document per user
+// identity, with the owner's public key in the filename. InventoryManager,
+// ObjectTemplateManager and SpaceManager all build that suffix the same way:
+// the first 16 alphanumeric characters of the public key, or 'default' when no
+// identity was loaded at save time.
+const IDENTITY_SCOPED_DOCUMENT = /^(?:inventory|object_templates|world_saves)_([A-Za-z0-9]*)\.json$/;
+
+// Physical name of a profile-scoped document. The profile gate writes one of
+// these before core.storage exists, so the convention lives here rather than
 // inside the manager instance where only a live session could reach it.
 export function profileScopedFile(profileId, filename) {
     const id = String(profileId || '').replace(/[^a-zA-Z0-9]/g, '');
@@ -120,15 +127,24 @@ export class StorageManager {
         return await this._savePhysicalFile(this._physicalFilename(filename), content);
     }
 
-    async _readPhysicalFile(filename) {
+    // Separates "the file is not there" (ok, absent) from "storage did not
+    // answer" (not ok). Both look like null content, but a caller that merges
+    // what it read and writes the whole file back must not confuse them — the
+    // second one means writing its defaults over data it simply could not see.
+    async _readPhysicalFileResult(filename) {
         try {
             const response = await fetch(`${this.apiBase}/load/${encodeURIComponent(filename)}`);
-            if (!response.ok) throw new Error('File not found');
-            return await response.json();
+            if (response.status === 404) return { ok: true, content: null };
+            if (!response.ok) throw new Error(`Storage returned ${response.status}`);
+            return { ok: true, content: await response.json() };
         } catch (e) {
             console.error('File read error:', e);
-            return null;
+            return { ok: false, content: null };
         }
+    }
+
+    async _readPhysicalFile(filename) {
+        return (await this._readPhysicalFileResult(filename)).content;
     }
 
     async _deletePhysicalFile(filename) {
@@ -167,6 +183,20 @@ export class StorageManager {
             && !this._isMachineFile(filename);
     }
 
+    // The identity a per-identity document belongs to, or null when the document
+    // is not scoped to one (space state, user settings, chat rooms).
+    _identityScopeOf(filename) {
+        const match = typeof filename === 'string'
+            ? IDENTITY_SCOPED_DOCUMENT.exec(filename)
+            : null;
+        return match ? match[1] : null;
+    }
+
+    _currentIdentityScope() {
+        const key = this.profileSession?.profile?.publicKey || '';
+        return key.replace(/[^a-zA-Z0-9]/g, '').slice(0, 16) || null;
+    }
+
     async completeLegacyFileMigration() {
         if (!this.filePrefix || !this.legacyFiles) return true;
         const files = await this._listPhysicalFiles();
@@ -174,7 +204,20 @@ export class StorageManager {
 
         const physicalFiles = new Set(files);
         const legacyDocuments = files.filter((filename) => this._isLegacyProfileDocument(filename));
+        const currentScope = this._currentIdentityScope();
+        const foreign = [];
         for (const filename of legacyDocuments) {
+            // A stash belonging to another identity must not be swept up here.
+            // Claiming it would file that data under this profile's prefix,
+            // where its rightful owner can never read it and this profile never
+            // looks for it, so leave it at the data root for the owner's own
+            // migration to pick up.
+            const scope = this._identityScopeOf(filename);
+            if (scope !== null && scope !== currentScope) {
+                foreign.push(filename);
+                continue;
+            }
+
             const scoped = this._physicalFilename(filename);
             if (!physicalFiles.has(scoped)) {
                 const legacy = await this._readPhysicalFile(filename);
@@ -192,6 +235,12 @@ export class StorageManager {
             if (removed?.error) return false;
         }
 
+        if (foreign.length) {
+            console.warn(
+                `[Storage] Left ${foreign.length} legacy document(s) belonging to other identities in place:`,
+                foreign);
+        }
+
         if (this.profileManager?.completeLegacyFileMigration) {
             try {
                 const completed = await this.profileManager.completeLegacyFileMigration(
@@ -207,18 +256,27 @@ export class StorageManager {
         return true;
     }
 
-    async readFile(filename) {
+    async _readFileResult(filename) {
         const physical = this._physicalFilename(filename);
-        const current = await this._readPhysicalFile(physical);
-        if (current !== null || physical === filename || !this.legacyFiles) return current;
+        const current = await this._readPhysicalFileResult(physical);
+        // A failed read is not evidence that the profile-scoped file is
+        // absent, so it must not trigger the legacy fallback either.
+        if (!current.ok || current.content !== null
+            || physical === filename || !this.legacyFiles) {
+            return current;
+        }
 
-        const legacy = await this._readPhysicalFile(filename);
-        if (legacy !== null) {
+        const legacy = await this._readPhysicalFileResult(filename);
+        if (legacy.content !== null) {
             // Copy-on-read makes the first secured profile migration
             // transactional while leaving the old file available as rollback.
-            await this._savePhysicalFile(physical, legacy);
+            await this._savePhysicalFile(physical, legacy.content);
         }
         return legacy;
+    }
+
+    async readFile(filename) {
+        return (await this._readFileResult(filename)).content;
     }
 
     async listFiles() {
@@ -850,7 +908,10 @@ export class StorageManager {
                 incoming: {},
                 outgoing: {}
             },
-            blockedUsers: []
+            blockedUsers: [],
+            // Last-known display identity per public key, so people who are
+            // offline are still named rather than shown as a raw key.
+            knownPeers: []
         };
     }
 
@@ -868,25 +929,30 @@ export class StorageManager {
     }
 
     async _readMergedUserSettings() {
-        const saved = await this.readFile('user_settings.json');
-        const settings = saved && typeof saved === 'object' && !Array.isArray(saved)
-            ? saved
+        const { ok, content } = await this._readFileResult('user_settings.json');
+        const settings = content && typeof content === 'object' && !Array.isArray(content)
+            ? content
             : {};
         const defaults = StorageManager.USER_SETTINGS_DEFAULTS;
 
         return {
             settings: { ...defaults, ...settings },
-            needsSave: Object.keys(defaults).some(
+            failed: !ok,
+            // Defaults are only "missing" from a file we actually read. Filling
+            // them in after a failed read would save defaults over real values.
+            needsSave: ok && Object.keys(defaults).some(
                 (key) => !Object.prototype.hasOwnProperty.call(settings, key)
             )
         };
     }
 
-    // Get user settings, merging with defaults for any missing keys
-    async getUserSettings() {
+    // Get user settings, merging with defaults for any missing keys, and say
+    // whether those values are real or a stand-in for storage that did not
+    // answer. Any caller that will write the file back needs the difference.
+    async readUserSettings() {
         return await this._queueUserSettingsTask(async () => {
             try {
-                const { settings, needsSave } = await this._readMergedUserSettings();
+                const { settings, needsSave, failed } = await this._readMergedUserSettings();
 
                 // If any keys were missing, save the complete settings while
                 // still holding the queue position used for the read.
@@ -895,21 +961,36 @@ export class StorageManager {
                     console.log('[Storage] User settings initialized with defaults:', settings);
                 }
 
-                return settings;
+                return { settings, failed };
             } catch (e) {
                 console.error('getUserSettings error:', e);
-                return StorageManager.USER_SETTINGS_DEFAULTS;
+                return { settings: StorageManager.USER_SETTINGS_DEFAULTS, failed: true };
             }
         });
+    }
+
+    async getUserSettings() {
+        return (await this.readUserSettings()).settings;
     }
 
     // Set a single user setting, preserving others
     async setUserSetting(key, value) {
         return await this._queueUserSettingsTask(async () => {
             try {
-                const { settings } = await this._readMergedUserSettings();
+                const { settings, failed } = await this._readMergedUserSettings();
+                if (failed) {
+                    // The whole file is rewritten here. Going ahead on values
+                    // we could not read would persist defaults over every
+                    // other setting; the caller retries instead.
+                    console.warn(`[Storage] Skipped user setting "${key}": settings unavailable`);
+                    return false;
+                }
                 settings[key] = value;
-                await this.saveFile('user_settings.json', settings);
+                const result = await this.saveFile('user_settings.json', settings);
+                if (result?.error) {
+                    console.error(`[Storage] User setting "${key}" not saved:`, result.error);
+                    return false;
+                }
                 console.log(`[Storage] User setting saved: ${key} = ${value}`);
                 return true;
             } catch (e) {

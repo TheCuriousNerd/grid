@@ -326,7 +326,11 @@ test('legacy profile documents are verified in the scoped namespace before dupli
     const priorStorage = globalThis.localStorage;
     globalThis.window = {
         location: { search: '' },
-        gridProfileSession: { profileId: 'profile-one-1111', legacyFiles: true }
+        gridProfileSession: {
+            profileId: 'profile-one-1111',
+            profile: { publicKey: `04825e6f95432e28${'a'.repeat(114)}` },
+            legacyFiles: true
+        }
     };
     globalThis.localStorage = new MemoryStorage();
     t.after(() => {
@@ -352,7 +356,7 @@ test('legacy profile documents are verified in the scoped namespace before dupli
     const files = new Map([
         ['space_state.json', { revision: 1 }],
         ['profile_profileone1111_space_state.json', { revision: 2 }],
-        ['world_saves_user.json', { saves: [{ id: 'save-1' }] }],
+        ['world_saves_04825e6f95432e28.json', { saves: [{ id: 'save-1' }] }],
         ['plaza_state.json', { entities: [] }],
         ['profiles_index.json', { profiles: [] }],
         ['profile_other_space_state.json', { revision: 9 }]
@@ -371,10 +375,10 @@ test('legacy profile documents are verified in the scoped namespace before dupli
     };
 
     assert.equal(await manager.completeLegacyFileMigration(), true);
-    assert.deepEqual(deleted.sort(), ['space_state.json', 'world_saves_user.json']);
+    assert.deepEqual(deleted.sort(), ['space_state.json', 'world_saves_04825e6f95432e28.json']);
     assert.deepEqual(files.get('profile_profileone1111_space_state.json'), { revision: 2 },
         'a newer scoped document wins over its stale rollback copy');
-    assert.deepEqual(files.get('profile_profileone1111_world_saves_user.json'), {
+    assert.deepEqual(files.get('profile_profileone1111_world_saves_04825e6f95432e28.json'), {
         saves: [{ id: 'save-1' }]
     });
     assert.ok(files.has('plaza_state.json'), 'machine-wide Plaza state remains unprefixed');

@@ -438,6 +438,16 @@ export class PresenceManager {
             this._emit('presence-update', presence);
         }
 
+        // Presence is the only stream that carries a peer's current name for
+        // its whole session, so it is also where the durable known-peer
+        // directory learns one. It writes only on an actual change, so a
+        // per-tick call here is cheap.
+        users?.api?.rememberPeer?.({
+            publicKey,
+            name: presence.name,
+            color: presence.color
+        });
+
         // Identify only announces the profile once at connect; live renames
         // and recolors ride the presence ticks. Fold them back into the
         // users roster (addRemoteUser emits 'user-updated' for the UIs) —
