@@ -32,10 +32,25 @@ export class ObjectTemplatePane {
         pane.setAttribute('role', 'tabpanel');
         pane.hidden = true;
         // Selected Prefab ids plus the Shift-range anchor.
-        pane._templateState = { query: '', selection: new Set(), anchorId: null };
+        pane._templateState = {
+            query: '',
+            view: 'grid',
+            selection: new Set(),
+            anchorId: null
+        };
 
         const toolbar = document.createElement('div');
         toolbar.className = 'ginv-toolbar';
+        const view = document.createElement('button');
+        view.type = 'button';
+        view.className = 'ginv-btn';
+        view.textContent = '☰';
+        view.title = 'Switch to list view';
+        view.setAttribute('aria-label', 'Switch to list view');
+        view.addEventListener('click', () => {
+            pane._templateState.view = pane._templateState.view === 'grid' ? 'list' : 'grid';
+            this.render(pane);
+        });
         const search = document.createElement('input');
         search.type = 'search';
         search.className = 'ginv-search';
@@ -47,7 +62,8 @@ export class ObjectTemplatePane {
             this.render(pane);
         });
         search.addEventListener('keydown', (event) => event.stopPropagation());
-        toolbar.appendChild(search);
+        toolbar.append(view, search);
+        pane._templateToolbar = { view, search };
 
         const summary = document.createElement('div');
         summary.className = 'ginv-local-summary';
@@ -92,8 +108,9 @@ export class ObjectTemplatePane {
     _startMarquee(event, pane) {
         this._marquee?.destroy();
         this._marquee = new ListMarquee({
-            // Prefab cards are tiled, so the box has to be a real rectangle.
-            axis: 'xy',
+            // A tiled view needs a real rectangle; rows use the narrower
+            // vertical band so pointer travel across their width still counts.
+            axis: pane._templateState?.view === 'grid' ? 'xy' : 'y',
             className: 'ginv-marquee',
             itemSelector: '.gtemplate-card',
             idOf: (card) => card.dataset?.prefabId ?? null,
@@ -264,6 +281,15 @@ export class ObjectTemplatePane {
         const summary = pane?._templateSummary;
         if (!list || !summary) return;
         const query = String(pane._templateState?.query || '').trim().toLocaleLowerCase();
+        const gridView = pane._templateState?.view !== 'list';
+        list.classList.toggle('ginv-grid', gridView);
+        list.classList.toggle('ginv-rows', !gridView);
+        const view = pane._templateToolbar?.view;
+        if (view) {
+            view.textContent = gridView ? '☰' : '⊞';
+            view.title = gridView ? 'Switch to list view' : 'Switch to grid view';
+            view.setAttribute('aria-label', view.title);
+        }
         const templates = this.manager.list()
             .filter((template) => !query || [template.name, template.type]
                 .some((value) => String(value || '').toLocaleLowerCase().includes(query)))
@@ -308,11 +334,12 @@ export class ObjectTemplatePane {
         const selected = !!state?.selection?.has(String(template.id));
         card.setAttribute('aria-selected', String(selected));
         if (selected) card.classList.add('ginv-selected');
-        card.style.cssText = 'position:relative;min-height:90px;justify-content:center;padding-bottom:8px;';
 
         const icon = document.createElement('div');
         icon.className = 'ginv-icon';
         icon.textContent = templateIcon(template.type);
+        const details = document.createElement('div');
+        details.className = 'gtemplate-details';
         const name = document.createElement('div');
         name.className = 'ginv-name gtemplate-name';
         name.textContent = template.name;
@@ -369,7 +396,11 @@ export class ObjectTemplatePane {
         });
         placeLinked.addEventListener('dblclick', (event) => event.stopPropagation());
         placeLinked.addEventListener('keydown', (event) => event.stopPropagation());
-        card.append(icon, name, kind, place, placeLinked);
+        details.append(name, kind);
+        const actions = document.createElement('div');
+        actions.className = 'gtemplate-actions';
+        actions.append(place, placeLinked);
+        card.append(icon, details, actions);
         card.addEventListener('click', (event) => {
             if (event.target?.closest?.('button, input')) return;
             event.stopPropagation();
