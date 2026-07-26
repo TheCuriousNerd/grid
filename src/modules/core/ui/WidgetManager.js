@@ -10,6 +10,14 @@ export const WIDGET_PLACEMENTS = Object.freeze([
 ]);
 
 const VALID_PLACEMENTS = new Set(WIDGET_PLACEMENTS);
+const CORNER_NAMES = Object.freeze([
+    'top-left',
+    'top-right',
+    'bottom-left',
+    'bottom-right'
+]);
+const VALID_CORNERS = new Set(CORNER_NAMES);
+const VALID_CORNER_AXES = new Set(['horizontal', 'vertical']);
 
 function definedMerge(...sources) {
     const result = {};
@@ -29,6 +37,13 @@ function normalizePlacement(value, fallback = 'top-right') {
 function cssSize(value, fallback = null) {
     if (value === null || value === undefined) return fallback;
     return typeof value === 'number' ? `${value}px` : String(value);
+}
+
+function normalizeCornerSlot(value) {
+    if (!value || typeof value !== 'object' || !VALID_CORNERS.has(value.corner)) return null;
+    const axis = VALID_CORNER_AXES.has(value.axis) ? value.axis : 'vertical';
+    const index = Math.max(0, Math.floor(Number(value.index) || 0));
+    return { corner: value.corner, axis, index };
 }
 
 /**
@@ -77,7 +92,9 @@ export class WidgetManager {
 
         this._onWindowResize = () => {
             for (const widget of this.widgets.values()) {
-                if (Number.isFinite(widget.x) && Number.isFinite(widget.y)) {
+                if (widget.cornerSlot) {
+                    this._positionAtCornerSlot(widget);
+                } else if (Number.isFinite(widget.x) && Number.isFinite(widget.y)) {
                     this.setPosition(widget.id, widget.x, widget.y, { persist: true, notify: false });
                 }
             }
@@ -136,6 +153,7 @@ export class WidgetManager {
                 ...(Number.isFinite(widget.x) && Number.isFinite(widget.y)
                     ? { x: widget.x, y: widget.y }
                     : {}),
+                ...(widget.cornerSlot ? { cornerSlot: { ...widget.cornerSlot } } : {}),
                 ...(widget.movementLocked ? { movementLocked: true } : {})
             }));
         // A kind may be temporarily unavailable while modules reload. Keep its
@@ -328,6 +346,8 @@ export class WidgetManager {
         const order = Number.isFinite(saved.order) ? saved.order : (Number(merged.order) || 0);
         const x = Number.isFinite(saved.x) ? saved.x : (Number.isFinite(merged.x) ? merged.x : null);
         const y = Number.isFinite(saved.y) ? saved.y : (Number.isFinite(merged.y) ? merged.y : null);
+        const hasSavedLayout = Object.prototype.hasOwnProperty.call(this.layout, id);
+        const cornerSlot = normalizeCornerSlot(hasSavedLayout ? saved.cornerSlot : merged.cornerSlot);
         const movementLocked = saved.movementLocked ?? !!merged.movementLocked;
 
         const el = document.createElement('section');
@@ -416,6 +436,7 @@ export class WidgetManager {
             order,
             x,
             y,
+            cornerSlot,
             movementLocked,
             visible,
             collapsed,
@@ -428,6 +449,8 @@ export class WidgetManager {
             setCollapsed: (next) => this.setCollapsed(id, next),
             setPlacement: (next, nextOrder) => this.setPlacement(id, next, nextOrder),
             setPosition: (nextX, nextY) => this.setPosition(id, nextX, nextY),
+            setCornerSlot: (next) => this.setCornerSlot(id, next),
+            snapToCorner: (options) => this.snapToCorner(id, options),
             setMovementLocked: (next) => this.setMovementLocked(id, next),
             setTitle: (next) => this.setTitle(id, next),
             setSubtitle: (next) => this.setSubtitle(id, next),
@@ -458,7 +481,14 @@ export class WidgetManager {
         });
 
         this._mount(handle);
-        if (Number.isFinite(handle.x) && Number.isFinite(handle.y)) {
+        if (handle.cornerSlot && !this.setCornerSlot(id, handle.cornerSlot, {
+            persist: false,
+            notify: false,
+            avoidOccupied: !hasSavedLayout
+        })) {
+            handle.cornerSlot = null;
+        }
+        if (!handle.cornerSlot && Number.isFinite(handle.x) && Number.isFinite(handle.y)) {
             this.setPosition(id, handle.x, handle.y, { persist: false, notify: false });
         }
         this.setMovementLocked(id, movementLocked, { persist: false, notify: false });
@@ -505,6 +535,7 @@ export class WidgetManager {
             collapsed: widget.collapsed,
             x: widget.x,
             y: widget.y,
+            cornerSlot: widget.cornerSlot ? { ...widget.cornerSlot } : null,
             movementLocked: widget.movementLocked
         }));
     }
@@ -546,7 +577,9 @@ export class WidgetManager {
         widget._collapseBtn.textContent = next ? '+' : '−';
         widget._collapseBtn.setAttribute('aria-label', next ? 'Expand widget' : 'Collapse widget');
         widget._collapseBtn.setAttribute('aria-expanded', next ? 'false' : 'true');
-        if (Number.isFinite(widget.x) && Number.isFinite(widget.y)) {
+        if (widget.cornerSlot) {
+            this._positionAtCornerSlot(widget);
+        } else if (Number.isFinite(widget.x) && Number.isFinite(widget.y)) {
             this.setPosition(id, widget.x, widget.y, { persist: false, notify: false });
         }
         if (persist) this._persist(widget);
@@ -565,6 +598,8 @@ export class WidgetManager {
         if (Number.isFinite(order)) widget.order = order;
         widget.x = null;
         widget.y = null;
+        widget.cornerSlot = null;
+        delete widget.el.dataset.cornerSlot;
         this._mount(widget);
         this._persist(widget);
         this.grid.modules.emit?.('widget:placement-changed', {
@@ -575,12 +610,20 @@ export class WidgetManager {
         return true;
     }
 
-    setPosition(id, x, y, { persist = true, notify = true } = {}) {
+    setPosition(id, x, y, {
+        persist = true,
+        notify = true,
+        detachCorner = true
+    } = {}) {
         const widget = this.get(id);
         if (!widget || !Number.isFinite(x) || !Number.isFinite(y)) return false;
         const clamped = this._clampPosition(widget, x, y);
         widget.x = clamped.x;
         widget.y = clamped.y;
+        if (detachCorner) {
+            widget.cornerSlot = null;
+            delete widget.el.dataset.cornerSlot;
+        }
         this._mount(widget);
         if (persist) this._persist(widget);
         if (notify) {
@@ -591,6 +634,69 @@ export class WidgetManager {
             });
         }
         return true;
+    }
+
+    setCornerSlot(id, slot, { persist = true, notify = true, avoidOccupied = true } = {}) {
+        const widget = this.get(id);
+        let next = normalizeCornerSlot(slot);
+        if (!widget || !next || !widget._options.cornerSnapping) return false;
+        if (avoidOccupied) next = this._nextOpenCornerSlot(widget, next);
+        const position = this._cornerSlotPosition(widget, next);
+        if (!position) return false;
+        widget.cornerSlot = next;
+        this.setPosition(id, position.x, position.y, {
+            persist: false,
+            notify: false,
+            detachCorner: false
+        });
+        widget.el.dataset.cornerSlot = `${next.corner}:${next.axis}:${next.index}`;
+        if (persist) this._persist(widget);
+        if (notify) {
+            this.grid.modules.emit?.('widget:corner-slot-changed', {
+                id,
+                cornerSlot: { ...next },
+                x: widget.x,
+                y: widget.y
+            });
+        }
+        return true;
+    }
+
+    snapToCorner(id, { distance = null, persist = true, notify = true } = {}) {
+        const widget = this.get(id);
+        if (!widget || !widget._options.cornerSnapping
+            || !Number.isFinite(widget.x) || !Number.isFinite(widget.y)) return false;
+
+        const config = this._cornerConfig(widget);
+        const threshold = Number.isFinite(distance)
+            ? Math.max(0, distance)
+            : config.snapDistance;
+        const { width, height } = this._layerSize();
+        const maxHorizontal = Math.max(0,
+            Math.floor(((width / 2) - config.edge - config.size) / config.step));
+        const maxVertical = Math.max(0,
+            Math.floor(((height / 2) - config.edge - config.size) / config.step));
+        const candidates = [];
+        for (const corner of CORNER_NAMES) {
+            for (const axis of ['vertical', 'horizontal']) {
+                const maxIndex = axis === 'vertical' ? maxVertical : maxHorizontal;
+                for (let index = 0; index <= maxIndex; index++) {
+                    if (index === 0 && axis === 'horizontal') continue;
+                    const slot = { corner, axis, index };
+                    if (this._isCornerSlotOccupied(widget, slot)) continue;
+                    const position = this._cornerSlotPosition(widget, slot);
+                    if (!position) continue;
+                    candidates.push({
+                        slot,
+                        distance: Math.hypot(widget.x - position.x, widget.y - position.y)
+                    });
+                }
+            }
+        }
+        candidates.sort((a, b) => a.distance - b.distance);
+        const nearest = candidates[0];
+        if (!nearest || nearest.distance > threshold) return false;
+        return this.setCornerSlot(id, nearest.slot, { avoidOccupied: false, persist, notify });
     }
 
     setMovementLocked(id, locked, { persist = true, notify = true } = {}) {
@@ -679,6 +785,7 @@ export class WidgetManager {
         if ('placement' in patch || 'order' in patch) {
             this.setPlacement(id, patch.placement ?? widget.placement, patch.order ?? widget.order);
         }
+        if ('cornerSlot' in patch && patch.cornerSlot) this.setCornerSlot(id, patch.cornerSlot);
         return true;
     }
 
@@ -693,6 +800,13 @@ export class WidgetManager {
         this.setPlacement(widget.id, state.placement ?? widget.placement, state.order ?? widget.order);
         if (Number.isFinite(state.x) && Number.isFinite(state.y)) {
             this.setPosition(widget.id, state.x, state.y, { persist: false, notify: false });
+        }
+        if (state.cornerSlot) {
+            this.setCornerSlot(widget.id, state.cornerSlot, {
+                persist: false,
+                notify: false,
+                avoidOccupied: false
+            });
         }
         this.setMovementLocked(widget.id, state.movementLocked ?? false, { persist: false, notify: false });
         this.setCollapsed(widget.id, state.collapsed ?? widget.collapsed, { persist: false });
@@ -750,6 +864,83 @@ export class WidgetManager {
         };
     }
 
+    _layerSize() {
+        const rect = this.layer?.getBoundingClientRect?.();
+        return {
+            width: Number.isFinite(rect?.width) ? rect.width : (globalThis.window?.innerWidth || 0),
+            height: Number.isFinite(rect?.height) ? rect.height : (globalThis.window?.innerHeight || 0)
+        };
+    }
+
+    _cornerConfig(widget) {
+        const supplied = widget?._options?.cornerSnapping;
+        const options = supplied && typeof supplied === 'object' ? supplied : {};
+        const rect = widget?.el?.getBoundingClientRect?.();
+        const size = Number.isFinite(options.size)
+            ? Math.max(1, options.size)
+            : Math.max(1, rect?.width || 48);
+        const gap = Number.isFinite(options.gap) ? Math.max(0, options.gap) : 10;
+        return {
+            size,
+            gap,
+            step: size + gap,
+            edge: Number.isFinite(options.edge) ? Math.max(0, options.edge) : 20,
+            snapDistance: Number.isFinite(options.snapDistance)
+                ? Math.max(0, options.snapDistance)
+                : size + gap + 20
+        };
+    }
+
+    _cornerSlotKey(slot) {
+        return slot.index === 0
+            ? `${slot.corner}:base`
+            : `${slot.corner}:${slot.axis}:${slot.index}`;
+    }
+
+    _isCornerSlotOccupied(widget, slot) {
+        const key = this._cornerSlotKey(slot);
+        for (const other of this.widgets.values()) {
+            if (other === widget || !other.cornerSlot) continue;
+            if (this._cornerSlotKey(other.cornerSlot) === key) return true;
+        }
+        return false;
+    }
+
+    _nextOpenCornerSlot(widget, slot) {
+        const next = { ...slot };
+        while (this._isCornerSlotOccupied(widget, next)) next.index += 1;
+        return next;
+    }
+
+    _cornerSlotPosition(widget, slot) {
+        const next = normalizeCornerSlot(slot);
+        if (!next) return null;
+        const { width, height } = this._layerSize();
+        const config = this._cornerConfig(widget);
+        const right = next.corner.endsWith('right');
+        const bottom = next.corner.startsWith('bottom');
+        const baseX = right ? width - config.edge - config.size : config.edge;
+        const baseY = bottom ? height - config.edge - config.size : config.edge;
+        return {
+            x: baseX + (next.axis === 'horizontal'
+                ? (right ? -1 : 1) * config.step * next.index
+                : 0),
+            y: baseY + (next.axis === 'vertical'
+                ? (bottom ? -1 : 1) * config.step * next.index
+                : 0)
+        };
+    }
+
+    _positionAtCornerSlot(widget) {
+        const position = this._cornerSlotPosition(widget, widget?.cornerSlot);
+        if (!position) return false;
+        return this.setPosition(widget.id, position.x, position.y, {
+            persist: false,
+            notify: false,
+            detachCorner: false
+        });
+    }
+
     _startDrag(widget, event) {
         this._stopDrag({ persist: true, notify: false });
         this.grid.modules.get('core.ui')?.api?.hideContextMenu?.();
@@ -788,6 +979,9 @@ export class WidgetManager {
         globalThis.window?.removeEventListener?.('mouseup', state.up);
         state.widget.el.classList.remove('grid-widget--dragging');
         this._dragState = null;
+        if (state.widget._options.cornerSnapping) {
+            this.snapToCorner(state.widget.id, { persist: false, notify });
+        }
         if (persist) this._persist(state.widget);
         if (notify) {
             this.grid.modules.emit?.('widget:position-changed', {
@@ -868,6 +1062,7 @@ export class WidgetManager {
             ...(Number.isFinite(widget.x) && Number.isFinite(widget.y)
                 ? { x: widget.x, y: widget.y }
                 : {}),
+            ...(widget.cornerSlot ? { cornerSlot: { ...widget.cornerSlot } } : {}),
             ...(widget.movementLocked ? { movementLocked: true } : {})
         };
         this.grid.modules.get('core.storage')?.api?.set?.(WIDGET_LAYOUT_KEY, this.layout);
