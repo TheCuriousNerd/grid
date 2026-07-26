@@ -25,12 +25,16 @@ DEV_LOCAL_DATA=true node_modules/.bin/electron electron/main.js --guest --discov
 A value that is neither an on- nor an off-spelling is ignored rather than
 guessed, so a typo cannot announce a session that asked to stay hidden.
 
-The flags describe the launch, not every window. They open the first window and
-stay in its URL, so an ordinary reload still honors them, while Switch Profile,
-Make New Profile, and Lock Profile drop them — leaving a session always reaches
-the picker, even in a window launched straight into a guest. A window opened
-later, which on macOS happens when the app is reactivated after its last window
-closed, starts at the picker too.
+The flags describe the launch, not every window. They open the first window; a
+window opened later — which on macOS happens when the app is reactivated after
+its last one closed — starts at the picker, as does the window that Switch
+Profile, Make New Profile, or Lock Profile reloads.
+
+Within that first window the two parameters differ. `guest` stays in the URL,
+because it names the profile the window opens and a reload should open it again.
+`discoverable` is spent as soon as the session is entered, because by then it
+lives on the profile: leaving it in the URL would let an in-session reload
+re-apply it over a change made from the Network panel.
 
 ## Discoverability before unlock
 

@@ -5,11 +5,18 @@
 // identity was loaded at save time.
 const IDENTITY_SCOPED_DOCUMENT = /^(?:inventory|object_templates|world_saves)_([A-Za-z0-9]*)\.json$/;
 
+// The part of a profile id that reaches a filename. Two profiles whose ids
+// reduce to the same value would share every scoped document, so ProfileManager
+// validates ids against this rather than against the id it was handed.
+export function profileFileId(profileId) {
+    return String(profileId || '').replace(/[^a-zA-Z0-9]/g, '');
+}
+
 // Physical name of a profile-scoped document. The profile gate writes one of
 // these before core.storage exists, so the convention lives here rather than
 // inside the manager instance where only a live session could reach it.
 export function profileScopedFile(profileId, filename) {
-    const id = String(profileId || '').replace(/[^a-zA-Z0-9]/g, '');
+    const id = profileFileId(profileId);
     return id ? `profile_${id}_${filename}` : filename;
 }
 
