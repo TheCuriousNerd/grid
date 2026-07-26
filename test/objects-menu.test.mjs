@@ -631,6 +631,11 @@ class FakeElement {
         this.ownerDocument.activeElement = this;
         if (options?.preventScroll !== true) this._dropAncestorScroll();
     }
+
+    select() {
+        this.selectionStart = 0;
+        this.selectionEnd = String(this.value || '').length;
+    }
 }
 
 class FakeDocument {
@@ -1505,7 +1510,6 @@ test('trigger-only interactions supply the context label and own double-click', 
 
 test('object editing actions live in a keyboard-navigable Edit submenu', (t) => {
     const object = makeEntity('editable-cube', 'core:cube', { name: 'Editable Cube' });
-    object.nameTag = {};
     const harness = createHarness(t, {
         entities: [object],
         activeIds: [object.id]
@@ -1517,7 +1521,8 @@ test('object editing actions live in a keyboard-navigable Edit submenu', (t) => 
     interactions._beginRotate = (entity) => invoked.push(['Rotate', entity.id]);
     interactions._beginFreeTransform = (entity) => invoked.push(['Free Transform', entity.id]);
     interactions._clone = (entity) => invoked.push(['Clone', entity.id]);
-    interactions._beginRename = (entity, x, y) => invoked.push(['Rename', entity.id, x, y]);
+    interactions._beginDisplayLabelEdit = (entity, x, y) =>
+        invoked.push(['Rename', entity.id, x, y]);
 
     interactions._onEntityRightClick({
         entityId: object.id,
@@ -1617,6 +1622,50 @@ test('object editing actions live in a keyboard-navigable Edit submenu', (t) => 
         ['Clone', object.id],
         ['Rename', object.id, 44, 55]
     ]);
+});
+
+test('primitive Rename edits the same custom label exposed by Properties', (t) => {
+    const object = makeEntity('labelled-primitive', 'core:sphere', {
+        name: 'Sphere 12',
+        owner: 'local-user'
+    });
+    const harness = createHarness(t, {
+        entities: [object],
+        activeIds: [object.id]
+    });
+    harness.modulesById.get('core.entities').api.get = (id) =>
+        id === object.id ? object : null;
+    const commits = [];
+    harness.modulesById.get('core.spaces').api.commitEntityTransform = (id, options) => {
+        commits.push({ id, options });
+        return true;
+    };
+    const interactions = new WorldInteractions(harness.grid, harness.windowManager);
+
+    interactions._onEntityRightClick({
+        entityId: object.id,
+        screenX: 44,
+        screenY: 55,
+        source: 'objects-menu'
+    });
+    const edit = harness.contextMenus.at(-1).items.find((item) => item.label === 'Edit');
+    edit.submenu.find((item) => item.label === 'Rename').action();
+
+    const input = harness.document.body.querySelector('input');
+    assert.ok(input);
+    assert.equal(input.value, '');
+    assert.equal(input.placeholder, 'Sphere 12');
+    input.value = 'Lobby Orb';
+    input.dispatch('keydown', { key: 'Enter' });
+
+    assert.equal(object.data.displayLabel, 'Lobby Orb');
+    assert.equal(getEntityLabel(object), 'Lobby Orb');
+    assert.deepEqual(commits, [{
+        id: object.id,
+        options: { propertyOverrides: { displayLabel: 'Lobby Orb' } }
+    }]);
+    assert.equal(interactions.history.undoStack.at(-1).label, 'label object');
+    assert.equal(harness.document.body.querySelector('input'), null);
 });
 
 test('an enabled Resizable component adds a permission-gated Resize action', (t) => {
