@@ -50,6 +50,8 @@ const LEAVE_FULLSCREEN_FADE_MS = 1300;
 const FALLBACK_GRIP_HEIGHT = 33;
 const BUTTON_CSS = 'flex:none;padding:5px 0;border:1px solid #2a3138;border-radius:6px;' +
     'background:#1f252d;color:#cfd8e3;cursor:pointer;line-height:1;';
+const CHROME_MENU_WIDTH = 210;
+const CHROME_MENU_MARGIN = 4;
 
 export function navButton(doc, label, title, { width = 26 } = {}) {
     const button = doc.createElement('button');
@@ -824,10 +826,22 @@ export function buildBrowserGuestContent(
         const menu = doc.createElement('div');
         menu.setAttribute('role', 'menu');
         menu.setAttribute('aria-label', label);
-        menu.style.cssText = 'position:absolute;z-index:9;min-width:210px;padding:4px;' +
+        menu.style.cssText = `position:absolute;z-index:9;box-sizing:border-box;width:${CHROME_MENU_WIDTH}px;` +
+            `min-width:0;max-width:calc(100% - ${CHROME_MENU_MARGIN * 2}px);padding:4px;` +
             'border:1px solid #2a3138;border-radius:8px;background:#11151b;' +
             'box-shadow:0 8px 24px rgba(0,0,0,0.5);font:12px system-ui,sans-serif;';
-        menu.style.left = `${left}px`;
+        const chromeWidth = Number(chrome.clientWidth) || 0;
+        const effectiveWidth = chromeWidth > 0
+            ? Math.min(CHROME_MENU_WIDTH, Math.max(0, chromeWidth - CHROME_MENU_MARGIN * 2))
+            : CHROME_MENU_WIDTH;
+        const maxLeft = chromeWidth > 0
+            ? Math.max(CHROME_MENU_MARGIN, chromeWidth - effectiveWidth - CHROME_MENU_MARGIN)
+            : Math.max(CHROME_MENU_MARGIN, Number(left) || CHROME_MENU_MARGIN);
+        const clampedLeft = Math.min(
+            Math.max(CHROME_MENU_MARGIN, Number(left) || CHROME_MENU_MARGIN),
+            maxLeft
+        );
+        menu.style.left = `${clampedLeft}px`;
         menu.style.top = `${top}px`;
         for (const item of items) {
             const entry = doc.createElement('button');
@@ -878,7 +892,8 @@ export function buildBrowserGuestContent(
         };
         openChromeMenu({
             label: 'Tab options',
-            left: Math.max(4, (tabStrip.offsetLeft || 0) + (chip.offsetLeft || 0)),
+            left: (tabStrip.offsetLeft || 0) + (chip.offsetLeft || 0)
+                - (Number(tabStrip.scrollLeft) || 0),
             top: (tabStrip.offsetTop || 0) + (tabStrip.offsetHeight || 30),
             items: [
                 {
