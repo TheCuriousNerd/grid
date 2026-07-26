@@ -553,7 +553,9 @@ export class InputController {
             if (callbacks) {
                 console.log(`InputController: Found ${callbacks.size} listeners for '${action}'`);
                 callbacks.forEach(cb => cb(event));
-            } else {
+            } else if (!(action in this.keys)) {
+                // Held movement actions are consumed through getKeys() polling,
+                // so they intentionally have no event listener.
                 console.warn(`InputController: No listeners for action '${action}'`);
             }
         } else {
