@@ -2988,6 +2988,53 @@ test('Cyberdeck Settings widget rows drive visibility and placement', (t) => {
     ]);
 });
 
+test('Toggling a minimized deck restores it instead of closing it', () => {
+    // A minimized deck is still in windowManager.windows and still matches the
+    // desktop lookup, so a toggle that only closes throws away a window the
+    // user merely parked in the dock.
+    const events = [];
+    const deck = {
+        kind: 'cyberdeck',
+        entityId: null,
+        params: { user: 'me-key' },
+        minimized: true,
+        activate() {
+            events.push('activate');
+            this.minimized = false;
+        },
+        close() {
+            events.push('close');
+            windows.delete(this);
+        }
+    };
+    const windows = new Set([deck]);
+    let opens = 0;
+    const cyberdeck = Object.assign(Object.create(CyberdeckWindow.prototype), {
+        grid: {
+            modules: {
+                get: (id) => (id === 'core.users'
+                    ? { api: { getCurrentUser: () => ({ publicKey: 'me-key' }) } }
+                    : null)
+            }
+        },
+        windowManager: { windows },
+        open() { opens++; }
+    });
+
+    cyberdeck.toggle();
+    assert.deepEqual(events, ['activate'], 'the dock entry is restored and focused');
+    assert.equal(deck.minimized, false, 'so the deck comes back out of the dock');
+    assert.equal(windows.has(deck), true, 'rather than being closed outright');
+    assert.equal(opens, 0, 'and the live window is reused, not reopened');
+
+    // The same key on the now-visible deck still dismisses it, and with no
+    // desktop copy left it opens a fresh one.
+    cyberdeck.toggle();
+    assert.deepEqual(events, ['activate', 'close']);
+    cyberdeck.toggle();
+    assert.equal(opens, 1);
+});
+
 test('Closing a deck tears down its panes so a pending capture cannot outlive it', (t) => {
     const harness = createHarness(t);
     // The panes themselves are covered elsewhere; this is about the teardown
