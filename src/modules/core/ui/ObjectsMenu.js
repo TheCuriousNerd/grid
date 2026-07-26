@@ -669,6 +669,17 @@ export class ObjectsMenu {
                 border-color: rgba(68,170,255,0.58);
                 background: rgba(68,170,255,0.13);
             }
+            .objects-menu-sort-direction-button {
+                width: 32px;
+                padding: 0;
+                font-size: 16px;
+            }
+            .objects-menu-sort-direction-button:disabled {
+                color: #626270;
+                border-color: rgba(255,255,255,0.08);
+                background: rgba(255,255,255,0.025);
+                cursor: default;
+            }
             .objects-menu-view-button svg { width: 14px; height: 14px; }
             .objects-menu-summary {
                 display: flex;
@@ -1111,7 +1122,20 @@ export class ObjectsMenu {
             this._showViewMenu(viewButton);
         });
 
-        toolbar.append(searchWrap, viewButton);
+        const sortDirectionButton = document.createElement('button');
+        sortDirectionButton.className =
+            'objects-menu-view-button objects-menu-sort-direction-button';
+        sortDirectionButton.type = 'button';
+        sortDirectionButton.addEventListener('click', (event) => {
+            event.preventDefault();
+            event.stopPropagation();
+            if (this.preferences.sortBy === 'manual') return;
+            this._updatePreferences({
+                sortDirection: this.preferences.sortDirection === 'asc' ? 'desc' : 'asc'
+            });
+        });
+
+        toolbar.append(searchWrap, viewButton, sortDirectionButton);
 
         const summary = document.createElement('div');
         summary.className = 'objects-menu-summary';
@@ -1506,6 +1530,7 @@ export class ObjectsMenu {
         const count = root.querySelector('.objects-menu-summary-count');
         const scope = root.querySelector('.objects-menu-summary-scope');
         const viewButton = root.querySelector('.objects-menu-view-button');
+        const sortDirectionButton = root.querySelector('.objects-menu-sort-direction-button');
         if (!list || !count || !scope) return;
 
         const activeFocus = this._captureListFocus(list, document.activeElement);
@@ -1546,6 +1571,21 @@ export class ObjectsMenu {
         scope.textContent = `${visibleKinds.join(' + ') || 'nothing'} · ${sortLabel}${directionLabel}`;
         scope.title = scope.textContent;
         viewButton?.classList.toggle('active', !this._isDefaultView());
+        if (sortDirectionButton) {
+            const ascending = this.preferences.sortDirection === 'asc';
+            const manual = this.preferences.sortBy === 'manual';
+            sortDirectionButton.textContent = ascending ? '↑' : '↓';
+            sortDirectionButton.disabled = manual;
+            sortDirectionButton.title = manual
+                ? 'Sort direction is unavailable for manual order'
+                : ascending
+                    ? 'Ascending — click to sort descending'
+                    : 'Descending — click to sort ascending';
+            sortDirectionButton.setAttribute('aria-label', manual
+                ? 'Sort direction unavailable for manual order'
+                : `Sort direction: ${ascending ? 'ascending' : 'descending'}`);
+            sortDirectionButton.dataset.direction = ascending ? 'asc' : 'desc';
+        }
 
         if (filtered.length === 0) {
             this._renderEmptyState(list, current.length === 0, !!query);

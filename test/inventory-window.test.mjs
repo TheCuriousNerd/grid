@@ -813,14 +813,35 @@ async function openLocalTab(harness) {
     await new Promise((resolve) => setTimeout(resolve, 0));
 }
 
-test('Local Files has search and an independent list/grid view toggle', async (t) => {
+test('Local Files has search plus independent sort direction and list/grid controls', async (t) => {
     const harness = createHarness(t, {
-        localFiles: [makeLocalFile('1', 'one.png')]
+        localFiles: [
+            makeLocalFile('1', 'one.png'),
+            makeLocalFile('2', 'two.png')
+        ]
     });
     await openLocalTab(harness);
 
-    const { search, view } = harness.root._localToolbar;
+    const { search, direction, view } = harness.root._localToolbar;
     assert.equal(search.type, 'search');
+    assert.equal(direction.textContent, '↑');
+    assert.equal(direction.dataset.direction, 'asc');
+    assert.equal(direction.getAttribute('aria-label'), 'Sort direction: ascending');
+    assert.deepEqual(
+        harness.root._localList.querySelectorAll('.ginv-local-name').map((row) => row.textContent),
+        ['one.png', 'two.png']
+    );
+
+    direction.dispatch('click');
+    assert.equal(harness.root._localState.sortDirection, 'desc');
+    assert.equal(direction.textContent, '↓');
+    assert.equal(direction.dataset.direction, 'desc');
+    assert.equal(direction.getAttribute('aria-label'), 'Sort direction: descending');
+    assert.deepEqual(
+        harness.root._localList.querySelectorAll('.ginv-local-name').map((row) => row.textContent),
+        ['two.png', 'one.png']
+    );
+
     assert.equal(view.getAttribute('aria-label'), 'Switch to grid view');
     assert.equal(harness.root._localList.classList.contains('ginv-rows'), true);
 
