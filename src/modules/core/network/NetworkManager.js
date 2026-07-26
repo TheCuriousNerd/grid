@@ -178,6 +178,9 @@ export class NetworkManager {
         this.recentConnections = []; // Array of past peers { name, publicKey, lastSeen, ... }
         this.blockedPeers = new Set(); // Set of peer IDs we've disconnected from
         this.discoverable = true; // Whether this client is discoverable by others
+        // Set when the stored preference could not be read, so this session is
+        // hidden because Grid does not know rather than because it was asked.
+        this.discoverabilityUnavailable = false;
         this.verifiedPeers = new Map(); // peerId -> publicKey (cached verified keys)
         this.rateLimits = new Map(); // key -> timestamps[]
         this.notificationCooldowns = new Map(); // key -> timestamp
@@ -257,6 +260,12 @@ export class NetworkManager {
         this.panelUI = new NetworkPanel(this);
         this.panelUI.init();
         this._wireVoiceQuality();
+        if (this.discoverabilityUnavailable) {
+            this.ui?.api?.showNotification?.(
+                'Saved settings did not load, so this session is hidden. Turn Discoverable back on in the Network panel (N).',
+                6000
+            );
+        }
 
         // Expose helper for other modules
         this.sendToPublicKey = this.sendToPublicKey.bind(this);
@@ -1420,6 +1429,7 @@ export class NetworkManager {
             port: endpoint.port ?? null,
             clientId: this.clientId,
             discoverable: this.discoverable,
+            discoverabilityUnavailable: this.discoverabilityUnavailable === true,
             readyState,
             readyStateLabel: describeReadyState(readyState),
             connectedAt: this.connectedAt,
@@ -1888,15 +1898,20 @@ export class NetworkManager {
             // session. A profile that stored "hidden" — or was launched with
             // --hidden, which the picker refuses to enter without saving —
             // must not come back discoverable because storage hiccuped.
-            if (failed) {
-                console.warn('[Network] Stored settings unavailable; staying hidden this session');
-                return false;
-            }
+            if (failed) return this._hideForUnreadableSettings();
             return settings.discoverable;
         } catch (e) {
             console.error('[Network] Failed to load discoverable setting:', e);
-            return false;
+            return this._hideForUnreadableSettings();
         }
+    }
+
+    // Being hidden looks exactly like the LAN not finding anyone, so this state
+    // says so out loud rather than leaving the user to debug their firewall.
+    _hideForUnreadableSettings() {
+        console.warn('[Network] Stored settings unavailable; staying hidden this session');
+        this.discoverabilityUnavailable = true;
+        return false;
     }
 
     // Save blocked peers to grid_data

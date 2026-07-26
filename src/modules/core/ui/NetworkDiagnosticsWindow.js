@@ -206,10 +206,17 @@ export function buildHealthChecks({ connection = {}, latency = {}, clock = {} } 
         {
             id: 'discoverable',
             label: 'Discoverable',
-            state: connection.discoverable ? 'good' : 'info',
+            state: connection.discoverable
+                ? 'good'
+                : (connection.discoverabilityUnavailable ? 'warn' : 'info'),
+            // Hidden because it could not be read is a different answer from
+            // hidden because it was asked for, and only one of them is a fault
+            // to chase when nobody appears on the network.
             detail: connection.discoverable
                 ? 'Advertised to peers on this server'
-                : 'Hidden from the peer roster (the connection is still live)'
+                : (connection.discoverabilityUnavailable
+                    ? 'Hidden: saved settings did not load, so Grid did not assume you wanted to be found'
+                    : 'Hidden from the peer roster (the connection is still live)')
         }
     ];
 }
