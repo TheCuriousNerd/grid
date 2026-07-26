@@ -27,24 +27,65 @@ export default {
         ui?.showNotification?.('Hello Grid module loaded!', 3000);
 
         // Help is an owner-aware registry, just like other extension points.
-        // Static HTML may link to any registered page with #help/<page-id>.
-        // Track the disposer so the page disappears on reload/uninstall.
+        // A page may link to any registered page with #help/<page-id> — built-in
+        // pages, its own other pages, or another module's — to a section of
+        // itself with #<id>, and out to the web with an ordinary https link
+        // (Help hands those to Grid's managed browser). Track the disposers so
+        // the pages disappear on reload/uninstall.
+        const manualId = `${grid.moduleId}:manual`;
+        const commandsId = `${grid.moduleId}:commands`;
+
         ctx.use(ui?.registerHelpPage?.({
-            id: `${grid.moduleId}:manual`,
+            id: manualId,
             icon: '👋',
             title: 'Hello Grid Module',
             blurb: 'Use the sample module and its spinning cube command.',
             section: 'Extensions',
             order: 1000,
             keywords: ['hello', 'sample', 'cube ring', 'module'],
-            related: ['extensions', 'objects', 'console'],
+            related: ['extensions', 'objects', 'console', commandsId],
             html: `
                 <p>This page was registered by <code>ext.hello-grid</code>. Run
-                <code>hello</code> in the Console to spawn six cubes in a ring.</p>
+                <code>hello</code> in the Console to spawn six cubes in a ring —
+                <a href="#help/${commandsId}">the command reference</a> is a second page this
+                module registers, and <a href="#ring">the ring</a> is a section of this one.</p>
                 <p>The ring uses ordinary <a href="#help/objects">world objects</a>, while the command and
                 page follow the <a href="#help/extensions">module lifecycle</a>. Reload or uninstall the
                 module to see its owned objects and documentation clean up together.</p>
+                <h3 id="ring">The cube ring</h3>
+                <p>Six cubes are spawned six metres ahead of the camera and spun from
+                <code>onUpdate</code>. Grid's own module docs live in
+                <a href="https://github.com/TheCuriousNerd/grid/tree/main/docs">the repository</a>; that
+                link opens in Grid's browser rather than replacing the world.</p>
             `
+        }, { owner: grid.moduleId }));
+
+        // A second page, built as DOM instead of markup. `createLink` produces
+        // an anchor Help already understands, so a builder never has to know how
+        // page links are encoded.
+        ctx.use(ui?.registerHelpPage?.({
+            id: commandsId,
+            icon: '⌨',
+            title: 'Hello Grid Commands',
+            blurb: 'What the module adds to the Console.',
+            section: 'Extensions',
+            order: 1001,
+            keywords: ['hello', 'command', 'console'],
+            related: [manualId, 'console'],
+            searchText: 'hello command spawns six cubes in a ring in front of the camera',
+            build({ createLink }) {
+                const el = document.createElement('div');
+                const line = document.createElement('p');
+                line.append(
+                    document.createTextNode('Run '),
+                    Object.assign(document.createElement('code'), { textContent: 'hello' }),
+                    document.createTextNode(' in the Console to spawn the ring. Back to '),
+                    createLink(manualId, 'the module overview'),
+                    document.createTextNode('.')
+                );
+                el.appendChild(line);
+                return el;
+            }
         }, { owner: grid.moduleId }));
 
         // A hook: keep every spawned entity above the ground plane. Other

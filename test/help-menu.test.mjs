@@ -7,6 +7,7 @@ import {
     normalizeHelpWindowState
 } from '../src/modules/core/ui/HelpMenu.js';
 import { HelpRegistry } from '../src/modules/core/ui/HelpRegistry.js';
+import { openOutboundLink, safeOutboundUrl } from '../src/modules/core/ui/OutboundLinks.js';
 
 function createHarness() {
     const listeners = new Map();
@@ -250,6 +251,202 @@ test('internal Help links navigate in place or open a new tab', () => {
     assert.equal(menu._handlePageLink(root, { ...event, ctrlKey: true }), true);
     assert.equal(root._help.tabs.length, 2);
     assert.deepEqual(root._help.tabs[1], { history: ['objects'], pos: 0 });
+});
+
+function pageAnchor(href, extra = {}) {
+    return {
+        target: '',
+        dataset: {},
+        getAttribute(name) {
+            return name === 'href' ? href : null;
+        },
+        closest() { return this; },
+        ...extra
+    };
+}
+
+function clickOn(anchor, overrides = {}) {
+    const state = { prevented: 0 };
+    const event = {
+        type: 'click',
+        button: 0,
+        target: { closest: () => anchor },
+        preventDefault() { state.prevented += 1; },
+        stopPropagation() {},
+        ...overrides
+    };
+    return { event, state };
+}
+
+function linkHarness({ browser = null, page = null } = {}) {
+    const menu = new HelpMenu({
+        modules: {
+            get(id) {
+                return id === 'core.browser' && browser ? { api: browser } : null;
+            }
+        }
+    }, { windows: new Set() });
+    menu._sync = () => {};
+    const root = {
+        _help: {
+            tabs: [{ history: ['ext.demo:manual'], pos: 0 }],
+            active: 0,
+            query: ''
+        },
+        _els: { search: { value: '' }, page }
+    };
+    return { menu, root };
+}
+
+test('module pages link to each other and to built-in pages', () => {
+    const harness = createHarness();
+    const registry = harness.init();
+    registry.registerPage(page('ext.alpha:manual', 'Alpha'), { owner: 'ext.alpha' });
+    registry.registerPage(page('ext.beta:manual', 'Beta'), { owner: 'ext.beta' });
+
+    const menu = new HelpMenu(harness.grid, { windows: new Set() }, registry);
+    menu._sync = () => {};
+    const root = {
+        _help: {
+            tabs: [{ history: ['ext.alpha:manual'], pos: 0 }],
+            active: 0,
+            query: ''
+        },
+        _els: { search: { value: '' } }
+    };
+
+    // Another module's page, then a built-in one, from the same page's markup.
+    const toBeta = clickOn(pageAnchor('#help/ext.beta:manual'));
+    assert.equal(menu._handlePageLink(root, toBeta.event), true);
+    const toObjects = clickOn(pageAnchor('#help/objects'));
+    assert.equal(menu._handlePageLink(root, toObjects.event), true);
+
+    assert.deepEqual(root._help.tabs[0], {
+        history: ['ext.alpha:manual', 'ext.beta:manual', 'objects'],
+        pos: 2
+    });
+    assert.equal(menu._pageTitle('ext.beta:manual'), '📘 Beta');
+    assert.equal(menu._getPage('objects').owner, 'core.ui');
+    registry.destroy();
+});
+
+test('a page link out of the manual goes to the managed browser, never the window', async () => {
+    const opened = [];
+    const { menu, root } = linkHarness({
+        browser: {
+            async open(url, options) { opened.push({ url, options }); }
+        }
+    });
+
+    const click = clickOn(pageAnchor('https://example.com/docs', { target: '_blank' }));
+    assert.equal(menu._handlePageLink(root, click.event), true);
+    assert.equal(click.state.prevented, 1, 'the anchor never reaches the document');
+    await new Promise((resolve) => setImmediate(resolve));
+
+    assert.deepEqual(opened, [{ url: 'https://example.com/docs', options: { mode: 'auto' } }]);
+    assert.deepEqual(root._help.tabs[0], { history: ['ext.demo:manual'], pos: 0 },
+        'an outbound link leaves the tab history alone');
+});
+
+test('page links Grid will not hand on are refused rather than followed', () => {
+    const opened = [];
+    const { menu, root } = linkHarness({
+        browser: {
+            async open(url) { opened.push(url); }
+        }
+    });
+    const originalWarn = console.warn;
+    const warnings = [];
+    console.warn = (message) => warnings.push(message);
+
+    try {
+        for (const href of [
+            'javascript:alert(1)',
+            'data:text/html,<b>hi</b>',
+            'file:///etc/passwd',
+            '/modules/other.js',
+            '#help/Not A Page'
+        ]) {
+            const click = clickOn(pageAnchor(href));
+            assert.equal(menu._handlePageLink(root, click.event), false, href);
+            assert.equal(click.state.prevented, 1, `${href} is consumed, not followed`);
+        }
+        const explicit = clickOn(pageAnchor(null, { dataset: { helpPage: 'Not A Page' } }));
+        assert.equal(menu._handlePageLink(root, explicit.event), false);
+        assert.equal(explicit.state.prevented, 1);
+    } finally {
+        console.warn = originalWarn;
+    }
+
+    assert.deepEqual(opened, []);
+    assert.equal(warnings.length, 6);
+    assert.deepEqual(root._help.tabs[0], { history: ['ext.demo:manual'], pos: 0 });
+});
+
+test('a section link scrolls inside the page being read', () => {
+    const scrolled = [];
+    const { menu, root } = linkHarness({
+        page: {
+            querySelector(selector) {
+                return selector === '#setup'
+                    ? { scrollIntoView: (options) => scrolled.push(options) }
+                    : null;
+            }
+        }
+    });
+
+    const found = clickOn(pageAnchor('#setup'));
+    assert.equal(menu._handlePageLink(root, found.event), true);
+    assert.deepEqual(scrolled, [{ block: 'start' }]);
+
+    const missing = clickOn(pageAnchor('#nowhere'));
+    assert.equal(menu._handlePageLink(root, missing.event), false);
+    assert.equal(missing.state.prevented, 1, 'a dead section link is still not followed');
+    assert.deepEqual(root._help.tabs[0], { history: ['ext.demo:manual'], pos: 0 });
+});
+
+test('the outbound policy accepts only web and mailto addresses', () => {
+    assert.equal(safeOutboundUrl('https://example.com/a?b=c#d'), 'https://example.com/a?b=c#d');
+    assert.equal(safeOutboundUrl('  http://example.com  '), 'http://example.com/');
+    assert.equal(safeOutboundUrl('mailto:someone@example.com'), 'mailto:someone@example.com');
+    for (const refused of [
+        'javascript:alert(1)',
+        'data:text/html,x',
+        'file:///etc/passwd',
+        'about:blank',
+        '/modules/other.js',
+        '#help/objects',
+        '',
+        null,
+        undefined
+    ]) {
+        assert.equal(safeOutboundUrl(refused), null, String(refused));
+    }
+});
+
+test('a desktop app with no managed browser reports the address instead of opening it', async (t) => {
+    const notifications = [];
+    const grid = {
+        modules: {
+            get(id) {
+                return id === 'core.ui'
+                    ? { api: { showNotification: (text) => notifications.push(text) } }
+                    : null;
+            }
+        }
+    };
+    globalThis.gridDesktop = {};
+    t.after(() => { delete globalThis.gridDesktop; });
+
+    assert.equal(await openOutboundLink(grid, 'https://example.com/docs'), false);
+    assert.equal(await openOutboundLink(grid, 'mailto:author@example.com', {
+        nonWebNotice: (url) => `This help page links to ${url}`
+    }), false);
+    assert.equal(await openOutboundLink(grid, 'javascript:alert(1)'), false);
+
+    assert.match(notifications[0], /Enable the Web Browser to open https:\/\/example\.com\/docs/);
+    assert.equal(notifications[1], 'This help page links to mailto:author@example.com');
+    assert.match(notifications[2], /only web and mailto addresses/);
 });
 
 test('persisted Help state is bounded and keeps syntactically valid unavailable page ids', () => {
