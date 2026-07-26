@@ -1204,6 +1204,62 @@ test('Space Map Access tab changes visibility and creates explicit grants', (t) 
     assert.equal(role.value, '1');
 });
 
+test('Space Map Access names an offline peer from the known-peer directory', (t) => {
+    const { document } = installFakeDOM(t);
+    const layerPermissions = { visibility: 'private', users: { 'friend-key': 2 } };
+    const spaces = { api: {
+        getActiveLayer: () => 2,
+        listLayers: () => [{ id: 2, name: 'Workshop', owner: 'owner-key', active: true }]
+    } };
+    const modules = new Map([
+        ['core.spaces', spaces],
+        ['core.permissions', { api: {
+            can: () => true,
+            getLayerPermissions: () => layerPermissions,
+            grant: () => true,
+            revoke: () => true,
+            clearUserPermission: () => true
+        } }],
+        // Nobody is connected: the live roster and presence are both empty,
+        // and the stored friend record carries no name of its own.
+        ['core.users', { api: {
+            getCurrentUser: () => ({ publicKey: 'owner-key' }),
+            getKnownPeers: () => [
+                { publicKey: 'friend-key', name: 'Taylor', lastSeen: 20 },
+                { publicKey: 'nameless-key', name: '', lastSeen: 5 }
+            ],
+            getFriends: () => [{ publicKey: 'friend-key', status: 'offline' }],
+            getRemoteUsers: () => []
+        } }],
+        ['core.presence', { api: { getRemotePresences: () => [] } }],
+        ['core.ui', { api: { showNotification() {} } }]
+    ]);
+    const grid = { modules: { get: (id) => modules.get(id) || null } };
+    const root = document.createElement('div');
+    const spaceMap = new SpaceMap(grid, { registerKind() {} });
+    spaceMap._refreshAll = () => {};
+
+    spaceMap._renderAccessTab(root, spaces);
+
+    const personName = findAllByTag(root, 'span').find(
+        (span) => span.className === 'sm-access-person-name'
+    );
+    assert.equal(personName.textContent, 'Taylor');
+    const role = findAllByTag(root, 'select').find(
+        (select) => select.dataset.focusKey === 'access-role-friend-key'
+    );
+    assert.equal(role.value, '2');
+
+    // A remembered key with no name adds nothing worth choosing.
+    const knownPeople = findAllByTag(root, 'select').find(
+        (select) => select.dataset.focusKey === 'access-known-person'
+    );
+    assert.deepEqual(
+        knownPeople.children.map((option) => option.value),
+        ['', 'friend-key']
+    );
+});
+
 test('Space Map Access dropdowns give native option popups a dark palette', (t) => {
     const { document } = installFakeDOM(t);
     const spaceMap = new SpaceMap({ modules: { get: () => null } }, { registerKind() {} });

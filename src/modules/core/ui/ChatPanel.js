@@ -535,7 +535,9 @@ export class ChatPanel {
         const friend = (this.users?.api?.getFriends?.() || [])
             .find((candidate) => candidate.publicKey === publicKey);
         const peer = this.network?.api?.getPeerByPublicKey?.(publicKey);
-        return friend?.alias || peer?.name || `${String(publicKey || '').slice(0, 8)}…`;
+        const known = this.users?.api?.getKnownPeer?.(publicKey);
+        return friend?.alias || peer?.name || known?.name
+            || `${String(publicKey || '').slice(0, 8)}…`;
     }
 
     _handleRoomUpdate({ roomId, remote = false } = {}) {
