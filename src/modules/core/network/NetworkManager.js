@@ -1,5 +1,7 @@
 import { NetworkPanel } from '../ui/NetworkPanel.js';
 
+const IDENTIFY_FALLBACK_MS = 750;
+
 export const NETWORK_CLOCK_LIMITS = Object.freeze({
     maxSamples: 20,
     maxRoundTripMs: 10_000,
@@ -34,6 +36,14 @@ function normalizeClockId(value) {
     return id && id.length <= NETWORK_CLOCK_LIMITS.maxClockIdLength
         && /^[A-Za-z0-9._:-]+$/.test(id)
         ? id
+        : null;
+}
+
+function normalizeIdentifyChallenge(value) {
+    return typeof value === 'string'
+        && value.length === 64
+        && /^[0-9a-f]+$/i.test(value)
+        ? value
         : null;
 }
 
@@ -202,6 +212,7 @@ export class NetworkManager {
         this.reconnectDelay = 2000;
         this.maxReconnectDelay = 30000;
         this.nextReconnectAt = null;
+        this._identifyFallbackTimer = null;
 
         // Diagnostics
         this.diagnosticsLog = [];
@@ -249,7 +260,16 @@ export class NetworkManager {
             console.log('Connected to Grid Network');
             this.connectedAt = Date.now();
             this.sessionCount += 1;
-            this._identify();
+            clearTimeout(this._identifyFallbackTimer);
+            // Current servers immediately issue a nonce so this connection can
+            // prove possession of its profile key. Keep a short unsigned
+            // fallback for compatibility with older Grid servers.
+            this._identifyFallbackTimer = setTimeout(() => {
+                this._identifyFallbackTimer = null;
+                this._identify().catch((error) => {
+                    console.warn('[Network] Could not identify with server:', error);
+                });
+            }, IDENTIFY_FALLBACK_MS);
             this._setStatus('connected');
             this._resetReconnectState();
             this._startLatencySampling();
@@ -279,6 +299,8 @@ export class NetworkManager {
 
         this.ws.onclose = (event) => {
             console.log('Disconnected from Grid Network');
+            clearTimeout(this._identifyFallbackTimer);
+            this._identifyFallbackTimer = null;
             this.connectedAt = null;
             this.peers = [];
             this._updateRemoteUsers();
@@ -317,6 +339,10 @@ export class NetworkManager {
         if (this.reconnectTimer) {
             clearTimeout(this.reconnectTimer);
             this.reconnectTimer = null;
+        }
+        if (this._identifyFallbackTimer) {
+            clearTimeout(this._identifyFallbackTimer);
+            this._identifyFallbackTimer = null;
         }
         if (this.pingInterval) {
             clearInterval(this.pingInterval);
@@ -364,17 +390,28 @@ export class NetworkManager {
         };
     }
 
-    _identify() {
+    async _identify(challenge = null) {
         const currentUser = this.users?.api?.getCurrentUser?.() || { name: 'Unknown', status: 'Online' };
         const publicKey = this.crypto?.api?.getPublicKey?.() || null;
+        const payload = {
+            ...currentUser,
+            publicKey: publicKey,
+            discoverable: this.discoverable
+        };
+        const normalizedChallenge = normalizeIdentifyChallenge(challenge);
+        let proof = null;
+        if (normalizedChallenge && publicKey && this.crypto?.api?.sign) {
+            proof = await this.crypto.api.sign({
+                type: 'identify',
+                challenge: normalizedChallenge,
+                payload
+            });
+        }
 
         this.send({
             type: 'identify',
-            payload: {
-                ...currentUser,
-                publicKey: publicKey,
-                discoverable: this.discoverable
-            }
+            payload,
+            ...(proof ? { proof } : {})
         });
     }
 
@@ -621,6 +658,20 @@ export class NetworkManager {
         const ui = this.ui?.api;
 
         switch (msg.type) {
+            case 'identify-challenge': {
+                const challenge = normalizeIdentifyChallenge(msg.payload?.challenge);
+                if (!challenge) break;
+                clearTimeout(this._identifyFallbackTimer);
+                this._identifyFallbackTimer = null;
+                try {
+                    await this._identify(challenge);
+                } catch (error) {
+                    console.warn('[Network] Could not prove profile identity:', error);
+                    await this._identify();
+                }
+                break;
+            }
+
             case 'welcome':
                 this.clientId = msg.payload.id;
                 this.peers = msg.payload.peers;
@@ -678,7 +729,7 @@ export class NetworkManager {
             case 'ping':
                 // Try to find name, otherwise use ID
                 const sender = this.peers.find(p => p.id === msg.from);
-                const name = sender ? sender.name : 'Unknown';
+                const name = sender?.name || msg.fromName || 'Unknown';
 
                 if (ui?.showNotification) {
                     ui.showNotification(`Ping from ${name}!`);
@@ -886,10 +937,11 @@ export class NetworkManager {
     }
 
     // Messaging methods
-    sendMessage(peerId, data) {
+    sendMessage(peerId, data, { targetPublicKey = null } = {}) {
         this.send({
             type: 'direct-message',
             targetId: peerId,
+            ...(targetPublicKey ? { targetPublicKey } : {}),
             data: data
         });
     }
@@ -906,8 +958,27 @@ export class NetworkManager {
             console.log('[Network] Available peers:', this.peers.map(p => ({ id: p.id, publicKey: p.publicKey?.slice(0, 8) })));
             return false;
         }
-        this.sendMessage(peer.id, data);
+        this.sendMessage(peer.id, data, { targetPublicKey: publicKey });
         return true;
+    }
+
+    async sendSignedToPublicKey(publicKey, type, payload) {
+        if (!this.crypto || !publicKey) return false;
+
+        const messageData = {
+            type,
+            payload,
+            timestamp: this.getNetworkTime(),
+            clockId: this.getNetworkClockId()
+        };
+        const signed = await this.crypto.api.sign(messageData);
+        const sent = this.sendToPublicKey(publicKey, {
+            signed: true,
+            data: signed.data,
+            signature: signed.signature,
+            signer: signed.signer
+        });
+        return sent ? signed : false;
     }
 
     broadcast(data) {
@@ -951,7 +1022,8 @@ export class NetworkManager {
     _pingPeer(peer) {
         this.send({
             type: 'ping',
-            targetId: peer.id
+            targetId: peer.id,
+            ...(peer.publicKey ? { targetPublicKey: peer.publicKey } : {})
         });
 
         const ui = this.ui?.api;
@@ -1695,8 +1767,10 @@ export class NetworkManager {
                     console.log(`[Network] Attempting to enter ${layerName} (layer ${layer.id}) for user ${publicKey?.slice(0, 8)}...`);
                     if (spaces?.api?.enterUserLayer) {
                         try {
-                            await spaces.api.enterUserLayer(publicKey, layer.id);
-                            ui?.showNotification?.(`Entering ${layerName}...`);
+                            const entered = await spaces.api.enterUserLayer(publicKey, layer.id);
+                            if (entered) {
+                                ui?.showNotification?.(`Entered ${layerName}`);
+                            }
                         } catch (error) {
                             console.error(`[Network] Failed to enter ${layerName}:`, error);
                             ui?.showNotification?.(`Failed to enter ${layerName}`);
