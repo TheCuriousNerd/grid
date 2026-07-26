@@ -66,7 +66,8 @@ const MATERIAL_SHADER_INPUT_DESCRIPTION =
     'Runs before Three.js opaque output, tone mapping, color conversion, and fog. ' +
     'Statements may read gridTime, gridDeltaTime, gridIntensity, gridLocalPosition, and gridUv, ' +
     'and may modify outgoingLight or diffuseColor.a. Custom source only runs when ' +
-    'Settings > Visual Effects > Custom shaders is enabled locally. main(), preprocessor directives, early exits, ' +
+    'Cyberdeck (C) > Settings > General > Visual Effects > Custom shaders is enabled locally. ' +
+    'main(), preprocessor directives, early exits, ' +
     'framebuffer writes, unbalanced blocks, and loops are not allowed.';
 const GRID_VERTEX_DECLARATIONS = `
 // GRID material surface inputs
@@ -302,7 +303,8 @@ export class MaterialSurfaceComponentRuntime {
         if (config.mode === 'surface-shader' && config.customBlocked) {
             this.context.setStatus(
                 'warning',
-                'Custom fragment source is locally blocked. Enable Custom shaders in Settings > Visual Effects ' +
+                'Custom fragment source is locally blocked. Enable Custom shaders in ' +
+                'Cyberdeck (C) > Settings > General > Visual Effects ' +
                 'to run it; the authored source is preserved and built-in presets remain active.'
             );
             return;

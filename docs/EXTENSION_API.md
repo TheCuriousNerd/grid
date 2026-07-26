@@ -217,6 +217,59 @@ or overwritten as user saves, disappear when their owner unloads, and survive a
 external definitions with their module owner; only definitions registered by
 `core.spaces` itself are presented as built-in content.
 
+### Module settings
+
+A module that has its own preferences contributes a section to the Cyberdeck's
+**Settings → Module Settings** sub-tab. Use a stable, owner-namespaced id, pass
+the module owner, and give the returned disposer to `ctx.use()`:
+
+```javascript
+const ui = grid.modules.get('core.ui')?.api;
+
+ctx.use(ui.registerSettingsSection({
+  id: `${grid.moduleId}:options`,
+  label: 'Weather',
+  description: 'Units and refresh interval for weather displays.',
+  icon: '🌦️',
+  order: 1000,
+  render(container) {
+    const units = document.createElement('select');
+    // …build your own controls…
+    units.addEventListener('change', async () => {
+      await grid.storage.set('units', units.value);
+    });
+    container.appendChild(units);
+  }
+}, { owner: grid.moduleId }));
+```
+
+`render(container, context)` runs every time the sub-tab is shown and owns the
+DOM it appends. `context` carries `{ notify }`, where `notify(message)` raises a
+Grid notification; like Help page builders, it never receives `core.ui`'s scoped
+grid, so close over your own module-scoped `grid` as the example does. A section
+that throws is contained: the failure is reported in that section's block and
+the rest of the pane still renders.
+
+The pane is rebuilt whenever the deck re-renders, so a section that subscribes
+to anything must hand the subscription back. Return a teardown function (or
+`{ dispose }`) from `render` and it runs when the pane is replaced or the window
+closes; without one, each rebuild leaves another live listener behind:
+
+```javascript
+render(container) {
+  const onUpdate = () => { /* … */ };
+  grid.modules.on('weather:updated', onUpdate);
+  container.appendChild(buildControls());
+  return () => grid.modules.off('weather:updated', onUpdate);
+}
+```
+
+The registry stores no values. Persist settings yourself through the scoped
+`grid.storage` module-data namespace (or a `<moduleId>:<name>:v1` key on
+`core.storage`). Do not write to the core user-settings blob — that namespace is
+owned by Grid, is not namespaced per module, and is not cleared when a module's
+data is cleared.
+
 ### Help manual pages
 
 External modules can add searchable pages to the built-in Help manual. Use a
