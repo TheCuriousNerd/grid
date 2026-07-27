@@ -1,6 +1,23 @@
 import * as THREE from 'three';
 import { normalizeAvatarDisc } from '../../../core/avatarDisc.js';
 
+// Wire rounding. Non-finite values pass through untouched so a caller that
+// hands us a null gaze or a missing axis gets the same shape back.
+function roundNumber(value, places) {
+    if (!Number.isFinite(value)) return value;
+    const factor = 10 ** places;
+    return Math.round(value * factor) / factor;
+}
+
+function roundVector(vector, places) {
+    if (!vector || typeof vector !== 'object') return vector;
+    const out = {};
+    for (const [axis, value] of Object.entries(vector)) {
+        out[axis] = roundNumber(value, places);
+    }
+    return out;
+}
+
 export class PresenceManager {
     constructor(grid) {
         this.grid = grid;
@@ -11,6 +28,13 @@ export class PresenceManager {
 
         this.broadcastRate = 10; // Hz
         this._lastBroadcastAt = 0;
+
+        // Appearance rides its own, much slower channel. Starting dirty makes
+        // the very first broadcast a complete one, so a peer never has to
+        // interpolate someone it has never been introduced to.
+        this._appearanceDirty = true;
+        this._lastAppearanceAt = 0;
+        this._wasConnected = false;
 
         this.eventListeners = new Map();
     }
@@ -85,8 +109,9 @@ export class PresenceManager {
         }
         if (profile.bio !== undefined) this.localPresence.bio = profile.bio;
         this.localPresence.lastUpdate = Date.now();
-        // Peers pick the change up from the 10 Hz broadcast; the local
-        // self avatar updates immediately.
+        this._markAppearanceChanged();
+        // Peers pick the change up from the next broadcast, which the dirty
+        // flag turns into a full one; the local self avatar updates now.
         this.selfAvatar?.setPresence?.({
             name: this.localPresence.name,
             color: this.localPresence.color,
@@ -164,6 +189,10 @@ export class PresenceManager {
             },
             'peer-joined': (peer) => {
                 console.log(`[Presence] Peer joined: ${peer.name}`);
+                // They have none of our appearance yet, and appearance no
+                // longer rides every tick — so send it rather than letting
+                // them hold a default-looking avatar until the heartbeat.
+                this._appearanceDirty = true;
             },
             'peer-left': (peer) => {
                 console.log(`[Presence] Peer left: ${peer.name}`);
@@ -296,9 +325,31 @@ export class PresenceManager {
         }
     }
 
+    // What a peer needs every tick to place and animate an avatar. Everything
+    // else — who you are and what you look like — changes on human timescales
+    // and rides `_broadcastAppearance` instead.
+    static MOTION_FIELDS = Object.freeze([
+        'userId', 'publicKey', 'position', 'rotation', 'gaze',
+        'speaking', 'audioLevel'
+    ]);
+
+    // Appearance is re-sent on a slow heartbeat as well as on change, so a
+    // peer that missed both the change and the join event still converges
+    // rather than staying wrong until the next edit.
+    static APPEARANCE_HEARTBEAT_MS = 5000;
+
     _broadcastPresence() {
         const network = this.grid.modules.get('core.network');
-        if (!network || network.api.getConnectionStatus() !== 'connected') return;
+        if (!network || network.api.getConnectionStatus() !== 'connected') {
+            this._wasConnected = false;
+            return;
+        }
+        // A reconnect gives us a fresh set of listeners who know nothing about
+        // us, and the room may have turned over while we were gone.
+        if (!this._wasConnected) {
+            this._wasConnected = true;
+            this._appearanceDirty = true;
+        }
 
         // Note: We always broadcast presence to connected peers.
         // "Discoverable" only controls whether NEW peers can find us,
@@ -307,18 +358,64 @@ export class PresenceManager {
         // Update position from camera
         this._updateLocalPositionFromCamera();
 
-        // Advertise our layer list so peers can build dynamic "Enter Layer"
-        // menus. Recomputed each broadcast: layers are few and this avoids
-        // depending on spaces being loaded before presence at init time.
-        this.localPresence.layers = this._getLayerListSnapshot();
+        const now = Date.now();
+        const dueForHeartbeat = now - (this._lastAppearanceAt || 0)
+            >= PresenceManager.APPEARANCE_HEARTBEAT_MS;
+        if (this._appearanceDirty || dueForHeartbeat) {
+            this._broadcastAppearance(network, now);
+            return;
+        }
 
+        // Motion only. A receiver merges this onto the appearance it already
+        // holds, so nothing here needs to describe the peer.
+        const payload = { timestamp: now };
+        for (const field of PresenceManager.MOTION_FIELDS) {
+            payload[field] = this.localPresence[field];
+        }
+        // Serialized doubles are most of a motion tick: an unrounded
+        // coordinate is ~19 characters for sub-nanometre precision nobody can
+        // see. Millimetres and milliradians are past what the interpolation
+        // resolves, and this runs ten times a second per peer.
+        payload.position = roundVector(payload.position, 3);
+        payload.rotation = roundVector(payload.rotation, 4);
+        payload.gaze = payload.gaze && {
+            ...payload.gaze,
+            pitch: roundNumber(payload.gaze.pitch, 4)
+        };
+        payload.audioLevel = roundNumber(payload.audioLevel, 3);
+        network.api.broadcast({ type: 'presence', payload });
+    }
+
+    /**
+     * The complete presence, including everything a peer needs to build the
+     * avatar. Sent on change, when a peer joins, and on a slow heartbeat —
+     * never on the 10 Hz tick, which is what keeps appearance free to grow.
+     */
+    _broadcastAppearance(network = this.grid.modules.get('core.network'), now = Date.now()) {
+        if (!network || network.api.getConnectionStatus() !== 'connected') return;
+        // Advertise our layer list so peers can build dynamic "Enter Layer"
+        // menus. Recomputed here rather than at init so it does not depend on
+        // spaces having loaded before presence.
+        this.localPresence.layers = this._getLayerListSnapshot();
+        this._appearanceDirty = false;
+        this._lastAppearanceAt = now;
         network.api.broadcast({
             type: 'presence',
-            payload: {
-                ...this.localPresence,
-                timestamp: Date.now()
-            }
+            payload: { ...this.localPresence, timestamp: now }
         });
+    }
+
+    // Anything a peer renders rather than interpolates. Marking it dirty makes
+    // the next tick carry the whole presence instead of the motion subset.
+    //
+    // There is deliberately no revision number on the wire. A per-session
+    // counter resets whenever this manager is rebuilt — a module reload is
+    // enough — so a receiver cannot treat it as monotonic, and nothing reads
+    // it today. If appearance ever grows past what a heartbeat should carry
+    // (a user-composed disc would), the answer is a content hash plus a
+    // request for the body, not a counter.
+    _markAppearanceChanged() {
+        this._appearanceDirty = true;
     }
 
     _updateLocalPositionFromCamera() {
@@ -379,6 +476,10 @@ export class PresenceManager {
         if (activity) {
             this.localPresence.activity = activity;
             this.localPresence.lastUpdate = Date.now();
+            // Activity decides who can see us and who may re-seed our bytes,
+            // so a space change has to reach peers on the next tick rather
+            // than waiting for the heartbeat.
+            this._markAppearanceChanged();
             this._emit('local-status-changed', { status: this.localPresence.availability, activity });
         }
     }
@@ -402,6 +503,11 @@ export class PresenceManager {
                 )
             };
         }
+        // Motion ticks carry only what moves, so they MERGE onto what we
+        // already hold. Replacing would blank a peer's name, colour, disc and
+        // activity nine ticks out of ten — and activity is what decides
+        // whether they are visible and whether they may re-seed our bytes.
+        if (previous) presence = { ...previous, ...presence };
         const availability = presence.availability || presence.status || 'online';
         presence.availability = availability;
 
@@ -604,6 +710,7 @@ export class PresenceManager {
         this.localPresence.availability = availability;
         this.localPresence.status = availability;
         this.localPresence.lastUpdate = Date.now();
+        this._markAppearanceChanged();
         this._emit('local-status-changed', { status: availability });
     }
 
