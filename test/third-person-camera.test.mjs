@@ -22,6 +22,7 @@ import SceneModule, {
 
 const MODULE_METHODS = [
     '_thirdPersonOffsetQuaternion',
+    '_updateTargetingReticleVisibility',
     '_enterThirdPerson',
     '_exitThirdPerson',
     '_syncThirdPersonCamera',
@@ -110,6 +111,10 @@ function createHarness({ walkMode = false, input = null } = {}) {
         rotateSpeed: 1.5,
         lookSpeed: 0.005,
         freeLookDelta: { x: 0, y: 0 },
+        freeLookActive: false,
+        showTargetingReticle: true,
+        showThirdPersonTargetingReticle: true,
+        crosshair: { style: { display: 'none' } },
         _resetWalkTapGesture() {},
         grid: { modules: {
             get: (id) => modules.get(id) || null,
@@ -165,6 +170,47 @@ test('third-person offset normalization clamps unsafe values and preserves defau
         y: MAX_THIRD_PERSON_ROTATION_OFFSET,
         z: 0
     });
+});
+
+test('targeting reticle preferences independently cover first person and offset third person', () => {
+    const { scene } = createHarness();
+    scene.freeLookActive = true;
+
+    assert.equal(scene._updateTargetingReticleVisibility(), true);
+    assert.equal(scene.crosshair.style.display, 'block');
+
+    scene.showTargetingReticle = false;
+    assert.equal(scene._updateTargetingReticleVisibility(), false);
+    assert.equal(scene.crosshair.style.display, 'none',
+        'the first-person preference can hide the reticle');
+
+    scene.api.setCameraMode('third', { persist: false });
+    assert.equal(scene.crosshair.style.display, 'block',
+        'the independent third-person preference shows the reticle for the default offset');
+
+    scene.showThirdPersonTargetingReticle = false;
+    assert.equal(scene._updateTargetingReticleVisibility(), false);
+    assert.equal(scene.crosshair.style.display, 'none');
+});
+
+test('third-person targeting reticle requires a position or rotation offset and locked look', () => {
+    const { scene } = createHarness();
+    scene.api.setCameraMode('third', { persist: false });
+    scene.freeLookActive = true;
+    scene.api.setThirdPersonPositionOffset({ x: 0, y: 0, z: 0 }, { persist: false });
+    scene.api.setThirdPersonRotationOffset({ x: 0, y: 0, z: 0 }, { persist: false });
+
+    assert.equal(scene._updateTargetingReticleVisibility(), false);
+    assert.equal(scene.crosshair.style.display, 'none');
+
+    scene.api.setThirdPersonRotationOffset({ y: 5 }, { persist: false });
+    assert.equal(scene.crosshair.style.display, 'block',
+        'rotation-only offsets still need a clear center target');
+
+    scene.freeLookActive = false;
+    assert.equal(scene._updateTargetingReticleVisibility(), false);
+    assert.equal(scene.crosshair.style.display, 'none',
+        'the preference does not turn the reticle into an always-on overlay');
 });
 
 test('profiles migrate the former Y default to the camera-origin zero', () => {
