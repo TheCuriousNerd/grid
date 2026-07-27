@@ -1672,6 +1672,84 @@ test('object editing actions live in a keyboard-navigable Edit submenu', (t) => 
     ]);
 });
 
+test('object layer moves group overlays and loaded layers, omit unavailable targets, and undo', async (t) => {
+    const object = makeEntity('layered-cube', 'core:cube', { name: 'Layered Cube' });
+    const harness = createHarness(t, {
+        entities: [object],
+        activeIds: [object.id]
+    });
+    harness.modulesById.get('core.entities').api.get =
+        (id) => id === object.id ? object : null;
+
+    let currentLayer = 2;
+    const moves = [];
+    const spacesApi = harness.modulesById.get('core.spaces').api;
+    spacesApi.getEntityLayerId = () => currentLayer;
+    spacesApi.moveEntityToLayer = (entityId, targetLayerId) => {
+        moves.push([entityId, currentLayer, targetLayerId]);
+        currentLayer = targetLayerId;
+        return true;
+    };
+    spacesApi.listLayers = () => [
+        { id: 2, name: 'Workshop', loaded: true, active: currentLayer === 2 },
+        { id: 3, name: 'Reference', loaded: true, overlay: true },
+        { id: 4, name: 'Automation', loaded: true, overlay: false },
+        { id: 5, name: 'Cold Storage', loaded: false, overlay: false }
+    ];
+
+    const interactions = new WorldInteractions(harness.grid, harness.windowManager);
+    interactions._onEntityRightClick({
+        entityId: object.id,
+        screenX: 44,
+        screenY: 55,
+        source: 'world'
+    });
+
+    const move = harness.contextMenus.at(-1).items.find(
+        (item) => item.label === 'Move to Layer'
+    );
+    assert.ok(move);
+    assert.deepEqual(move.submenu.map(({ label }) => label), [
+        'Overlays',
+        'Loaded Layers'
+    ]);
+    assert.deepEqual(
+        move.submenu[0].submenu.map(({ label }) => label),
+        ['Reference · Layer 3']
+    );
+    assert.deepEqual(
+        move.submenu[1].submenu.map(({ label }) => label),
+        ['Automation · Layer 4']
+    );
+
+    assert.equal(move.submenu[0].submenu[0].action(), true);
+    assert.deepEqual(moves, [[object.id, 2, 3]]);
+    assert.equal(interactions.history.undoStack.length, 1);
+    assert.equal(await interactions.history.undo(), true);
+    assert.equal(await interactions.history.redo(), true);
+    assert.deepEqual(moves, [
+        [object.id, 2, 3],
+        [object.id, 3, 2],
+        [object.id, 2, 3]
+    ]);
+
+    spacesApi.listLayers = () => [
+        { id: 3, name: 'Reference', loaded: true, active: true },
+        { id: 5, name: 'Cold Storage', loaded: false }
+    ];
+    interactions._onEntityRightClick({
+        entityId: object.id,
+        screenX: 44,
+        screenY: 55,
+        source: 'world'
+    });
+    assert.equal(
+        harness.contextMenus.at(-1).items.some((item) => item.label === 'Move to Layer'),
+        false,
+        'one loaded current layer does not add a dead-end move menu'
+    );
+});
+
 test('primitive Rename edits the same custom label exposed by Properties', (t) => {
     const object = makeEntity('labelled-primitive', 'core:sphere', {
         name: 'Sphere 12',

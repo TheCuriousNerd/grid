@@ -2150,6 +2150,84 @@ test('retained personal layers stay instantiated in the background and stop non-
     assert.equal(harness.manager.backgroundLoadedLayers.has(backgroundLayer), false);
 });
 
+test('live personal-layer moves update membership, visibility, persistence, and both sync scopes', async () => {
+    const harness = createHarness();
+    const overlayLayer = PERSONAL_LAYER + 1;
+    const hiddenLayer = PERSONAL_LAYER + 2;
+    for (const [id, name] of [
+        [overlayLayer, 'Reference'],
+        [hiddenLayer, 'Automation']
+    ]) {
+        harness.manager.layerInfo.set(id, {
+            id,
+            name,
+            owner: OWNER_KEY,
+            spaceId: name.toLowerCase(),
+            created: 12345 + id
+        });
+        harness.manager.layers.set(id, name.toLowerCase());
+        harness.manager.layerEntities.set(id, new Set());
+        harness.manager.backgroundLoadedLayers.add(id);
+        harness.manager._sessionBackgroundLayers.add(id);
+    }
+    harness.manager.overlayLayers.add(overlayLayer);
+
+    const cube = harness.addEntity(makeEntity('layer-move-cube', 'core:cube', {
+        name: 'Movable',
+        position: { x: 4, y: 5, z: 6 }
+    }));
+    assert.equal(harness.manager.moveEntityToLayer(cube.id, overlayLayer), true);
+    assert.equal(harness.manager.layerEntities.get(PERSONAL_LAYER).has(cube.id), false);
+    assert.equal(harness.manager.layerEntities.get(overlayLayer).has(cube.id), true);
+    assert.equal(cube.mesh.visible, true, 'an overlaid destination stays visible');
+    assert.deepEqual(
+        harness.events.filter(({ event }) => event === 'entity:changed').at(-1)?.payload,
+        {
+            id: cube.id,
+            entity: cube,
+            reason: 'layer-membership',
+            fromLayerId: PERSONAL_LAYER,
+            toLayerId: overlayLayer
+        }
+    );
+
+    await harness.manager._authoritativeBroadcastQueue;
+    assert.deepEqual(
+        harness.signedBroadcasts.slice(-2).map(({ payload }) => [
+            payload.action,
+            payload.layerId,
+            payload.entityId || payload.entity?.id
+        ]),
+        [
+            ['remove', PERSONAL_LAYER, cube.id],
+            ['spawn', overlayLayer, cube.id]
+        ]
+    );
+
+    assert.equal(harness.manager.moveEntityToLayer(cube.id, hiddenLayer), true);
+    assert.equal(cube.mesh.visible, false, 'a retained non-overlay destination hides the object');
+    await harness.manager._persistState();
+    const persisted = harness.storageWrites.at(-1).content.layers;
+    assert.equal(
+        persisted[PERSONAL_LAYER].entities.some(({ id }) => id === cube.id),
+        false
+    );
+    assert.equal(
+        persisted[overlayLayer].entities.some(({ id }) => id === cube.id),
+        false
+    );
+    assert.equal(
+        persisted[hiddenLayer].entities.some(({ id }) => id === cube.id),
+        true
+    );
+
+    assert.equal(harness.manager.moveEntityToLayer(cube.id, hiddenLayer), false,
+        'the current layer is never a destination');
+    assert.equal(harness.manager.moveEntityToLayer(cube.id, VISITING_LAYER), false,
+        'cross-owner network transfers are not presented as atomic moves');
+    assert.equal(harness.manager.moveEntityToLayer('missing', PERSONAL_LAYER), false);
+});
+
 test('cold startup restores every personal layer marked loaded before any user switch', async () => {
     const backgroundLayer = PERSONAL_LAYER + 1;
     const activeInfo = {

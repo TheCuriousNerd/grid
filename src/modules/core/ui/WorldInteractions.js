@@ -612,6 +612,157 @@ export class WorldInteractions {
         return permissions.api.can(action, { layerId, targetOwnerId, targetAccess });
     }
 
+    _layerMoveGroups(entityIds) {
+        const ids = [...new Set((entityIds || []).filter(
+            (id) => typeof id === 'string' && id
+        ))];
+        const spaces = this.grid.modules.get('core.spaces')?.api;
+        if (!ids.length || !spaces?.getEntityLayerId || !spaces?.moveEntityToLayer) {
+            return null;
+        }
+
+        const sourceLayers = new Set(ids.map((id) => spaces.getEntityLayerId(id)));
+        if (sourceLayers.size !== 1) return null;
+        const [sourceLayerId] = sourceLayers;
+        // Runtime IDs below zero are Plaza/network contexts. Their ownership
+        // protocol cannot provide an atomic transfer into another layer.
+        if (!Number.isSafeInteger(sourceLayerId) || sourceLayerId < 0) return null;
+
+        const destinations = (spaces.listLayers?.() || [])
+            .filter((layer) =>
+                Number.isSafeInteger(layer?.id)
+                && layer.id >= 0
+                && layer.id !== sourceLayerId
+                && layer.loaded === true)
+            .map((layer) => ({
+                id: layer.id,
+                name: layer.name || `Layer ${layer.id}`,
+                label: layer.name && layer.name !== `Layer ${layer.id}`
+                    ? `${layer.name} · Layer ${layer.id}`
+                    : `Layer ${layer.id}`,
+                overlay: layer.overlay === true
+            }));
+        if (!destinations.length) return null;
+
+        return {
+            sourceLayerId,
+            overlays: destinations.filter((layer) => layer.overlay),
+            loaded: destinations.filter((layer) => !layer.overlay)
+        };
+    }
+
+    _applyEntityLayerMoves(records, reverse = false) {
+        const spaces = this.grid.modules.get('core.spaces')?.api;
+        if (!spaces?.getEntityLayerId || !spaces?.moveEntityToLayer) {
+            throw new Error('Layer movement is unavailable');
+        }
+
+        const applied = [];
+        try {
+            for (const record of records) {
+                const from = reverse ? record.toLayerId : record.fromLayerId;
+                const to = reverse ? record.fromLayerId : record.toLayerId;
+                if (spaces.getEntityLayerId(record.entityId) !== from
+                    || spaces.moveEntityToLayer(record.entityId, to) !== true) {
+                    throw new Error('A source or destination layer is no longer loaded');
+                }
+                applied.push({ entityId: record.entityId, from, to });
+            }
+        } catch (error) {
+            for (const move of applied.reverse()) {
+                spaces.moveEntityToLayer(move.entityId, move.from);
+            }
+            throw error;
+        }
+        return true;
+    }
+
+    _moveEntitiesToLayer(entityIds, destination) {
+        const entities = this.grid.modules.get('core.entities')?.api;
+        const spaces = this.grid.modules.get('core.spaces')?.api;
+        if (!entities?.get || !spaces?.getEntityLayerId || !destination) return false;
+
+        const records = [];
+        for (const entityId of [...new Set(entityIds || [])]) {
+            const entity = entities.get(entityId);
+            const fromLayerId = spaces.getEntityLayerId(entityId);
+            if (!entity
+                || !Number.isSafeInteger(fromLayerId)
+                || !this._canLocally(
+                    'entity:modify',
+                    entity.data?.owner,
+                    entity.data?.mutationAccess
+                )) {
+                return false;
+            }
+            records.push({
+                entityId,
+                fromLayerId,
+                toLayerId: destination.id
+            });
+        }
+        if (!records.length) return false;
+
+        try {
+            this._applyEntityLayerMoves(records);
+        } catch (error) {
+            this.grid.modules.get('core.ui')?.api?.showNotification?.(
+                error?.message || 'Could not move objects to that layer',
+                3000
+            );
+            return false;
+        }
+
+        this._clearSelection();
+        const count = records.length;
+        this.history.push({
+            label: `move ${count === 1 ? 'object' : `${count} objects`} to ${destination.name}`,
+            undo: () => this._applyEntityLayerMoves(records, true),
+            redo: () => this._applyEntityLayerMoves(records)
+        });
+        this.grid.modules.get('core.ui')?.api?.showNotification?.(
+            `Moved ${count === 1 ? 'object' : `${count} objects`} to ${destination.name}`,
+            2400
+        );
+        return true;
+    }
+
+    _layerMoveMenuItem(entities) {
+        const targets = (entities || []).filter(Boolean);
+        const groups = this._layerMoveGroups(targets.map((entity) => entity.id));
+        if (!groups) return null;
+
+        const canMove = targets.every((entity) => this._canLocally(
+            'entity:modify',
+            entity.data?.owner,
+            entity.data?.mutationAccess
+        ));
+        const category = (label, icon, destinations) => ({
+            label,
+            icon,
+            submenu: destinations.map((destination) => ({
+                label: destination.label,
+                disabled: !canMove,
+                action: () => this._moveEntitiesToLayer(
+                    targets.map((entity) => entity.id),
+                    destination
+                )
+            }))
+        });
+        return {
+            label: targets.length === 1 ? 'Move to Layer' : `Move ${targets.length} to Layer`,
+            icon: '⇥',
+            submenu: [
+                ...(groups.overlays.length
+                    ? [category('Overlays', '◫', groups.overlays)]
+                    : []),
+                ...(groups.loaded.length
+                    ? [category('Loaded Layers', '☰', groups.loaded)]
+                    : [])
+            ]
+        };
+    }
+
     // --- Generic module-facing world actions ---
     //
     // These methods deliberately stay narrower than the raw entity registry.
@@ -1976,6 +2127,9 @@ export class WorldInteractions {
             submenu: editItems
         });
 
+        const moveToLayer = this._layerMoveMenuItem([entity]);
+        if (moveToLayer) items.push(moveToLayer);
+
         items.push(
             {
                 label: 'Properties',
@@ -2498,6 +2652,7 @@ export class WorldInteractions {
             disabled: !canModify || n < 3,
             action: () => this._distributeSelection(axis)
         });
+        const moveToLayer = this._layerMoveMenuItem(targets);
 
         const items = [
             { header: `${n} objects selected` },
@@ -2524,6 +2679,7 @@ export class WorldInteractions {
                     distribute('x'), distribute('y'), distribute('z')
                 ]
             },
+            ...(moveToLayer ? [moveToLayer] : []),
             {
                 label: 'Multi-Properties',
                 icon: '⚙',

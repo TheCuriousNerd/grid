@@ -1064,6 +1064,76 @@ export class SpaceManager {
         return this.pendingLocalEntities.get(requested)?.layerId ?? null;
     }
 
+    // Move one live entity between two loaded personal-layer runtimes without
+    // destroying its instance. Both snapshots and both layer-scoped sync
+    // streams change at the same commit boundary. Network layers deliberately
+    // stay out of this API: transferring across owners would need an
+    // acknowledged cross-owner transaction to avoid duplication or data loss.
+    moveEntityToLayer(entityId, targetLayerId) {
+        const id = String(entityId || '');
+        const targetLayer = Number(targetLayerId);
+        const sourceLayer = this.getEntityLayerId(id);
+        if (!id
+            || !Number.isSafeInteger(sourceLayer)
+            || !Number.isSafeInteger(targetLayer)
+            || sourceLayer < 0
+            || targetLayer < 0
+            || sourceLayer === targetLayer
+            || !this.layerEntities.has(sourceLayer)
+            || !this.layerEntities.has(targetLayer)
+            || !this.layers.has(sourceLayer)
+            || !this.layers.has(targetLayer)
+            || this.pendingLocalEntities.has(id)
+            || this._releasingLayers.has(sourceLayer)
+            || this._releasingLayers.has(targetLayer)
+            || this._restoringLayers.has(sourceLayer)
+            || this._restoringLayers.has(targetLayer)) {
+            return false;
+        }
+
+        const entities = this.grid.modules.get('core.entities');
+        const entity = entities?.api?.get?.(id);
+        if (!entity || !this._shouldTrackEntity(entity)
+            || this.layerEntities.get(targetLayer).has(id)) {
+            return false;
+        }
+
+        const ownerPublicKey = this.grid.modules.get('core.users')?.api
+            ?.getCurrentUser?.()?.publicKey;
+        if (!ownerPublicKey) return false;
+
+        const serialized = this._serializeEntity(entity);
+        this.layerEntities.get(sourceLayer).delete(id);
+        this.layerEntities.get(targetLayer).add(id);
+        this._applyEntityLayerRenderOrder(entity, targetLayer);
+
+        this.grid.modules.emit('entity:changed', {
+            id,
+            entity,
+            reason: 'layer-membership',
+            fromLayerId: sourceLayer,
+            toLayerId: targetLayer
+        });
+        // Component reconciliation can restore presentation state captured in
+        // the old layer. Reassert the destination's visibility after listeners
+        // have adopted the new membership.
+        this.refreshEntityVisibility(id);
+        this._reassertHiddenLayerVisibility();
+
+        this._schedulePersist();
+        this._broadcastEntityDelta('remove', { entityId: id }, {
+            context: 'layer',
+            ownerPublicKey,
+            layerId: sourceLayer
+        });
+        this._broadcastEntityDelta('spawn', { entity: serialized }, {
+            context: 'layer',
+            ownerPublicKey,
+            layerId: targetLayer
+        });
+        return true;
+    }
+
     _cloneComponentRecords(value, fallback = []) {
         if (!Array.isArray(value)) return fallback;
         try {
