@@ -52,6 +52,7 @@ export const THIRD_PERSON_WHEEL_OFFSET_SCALE = 0.0025;
 export const MAX_THIRD_PERSON_DISTANCE = 50;
 export const MAX_THIRD_PERSON_POSITION_OFFSET = 50;
 export const MAX_THIRD_PERSON_ROTATION_OFFSET = 180;
+const THIRD_PERSON_OFFSET_AXES = Object.freeze(['x', 'y', 'z']);
 // Both camera modes stop look input just shy of straight up/down. Crossing a
 // pole rolls the view over and inverts every later look input, so first person
 // and the third-person orbit share one limit.
@@ -1381,8 +1382,19 @@ export default {
         this._freeLookRequested = false;
         this.freeLookDelta = { x: 0, y: 0 };
         this.doubleClickMouseLook = initialUserSettings?.doubleClickMouseLook !== false;
+        this.showTargetingReticle = initialUserSettings?.showTargetingReticle !== false;
+        this.showThirdPersonTargetingReticle =
+            initialUserSettings?.showThirdPersonTargetingReticle !== false;
         grid.modules.on('settings:changed', ({ key, value }) => {
             if (key === 'doubleClickMouseLook') this.doubleClickMouseLook = value !== false;
+            if (key === 'showTargetingReticle') {
+                this.showTargetingReticle = value !== false;
+                this._updateTargetingReticleVisibility();
+            }
+            if (key === 'showThirdPersonTargetingReticle') {
+                this.showThirdPersonTargetingReticle = value !== false;
+                this._updateTargetingReticleVisibility();
+            }
             if (key === 'walkMode') this.api.setWalkMode(value === true, { persist: false });
             if (key === 'cameraFov') this.api.setCameraFov(value, { persist: false });
             if (key === 'cameraMode') this.api.setCameraMode(value, { persist: false });
@@ -1415,7 +1427,7 @@ export default {
             const locked = document.pointerLockElement === this.renderer.domElement;
             this.freeLookActive = locked && this._freeLookRequested;
             if (!locked) this._freeLookRequested = false;
-            if (this.crosshair) this.crosshair.style.display = this.freeLookActive ? 'block' : 'none';
+            this._updateTargetingReticleVisibility();
         });
 
         // Center target cursor shown while free look is engaged; aiming
@@ -1711,6 +1723,7 @@ export default {
             } else {
                 this._exitThirdPerson({ preserveRotation: true });
             }
+            this._updateTargetingReticleVisibility();
             if (persist) {
                 this.grid.modules.get('core.storage')?.api?.setUserSetting?.('cameraMode', mode);
             }
@@ -1739,6 +1752,7 @@ export default {
             );
             this.thirdPersonPositionOffset = next;
             if (this.cameraMode === 'third') this._syncThirdPersonCamera();
+            this._updateTargetingReticleVisibility();
             if (persist) {
                 this.grid.modules.get('core.storage')?.api?.setUserSetting?.(
                     'thirdPersonPositionOffset',
@@ -1760,6 +1774,7 @@ export default {
             this.thirdPersonRotationOffset = next;
             if (changed) this._thirdPersonHandoffQuaternion = null;
             if (this.cameraMode === 'third') this._syncThirdPersonCamera();
+            this._updateTargetingReticleVisibility();
             if (persist) {
                 this.grid.modules.get('core.storage')?.api?.setUserSetting?.(
                     'thirdPersonRotationOffset',
@@ -2281,6 +2296,23 @@ export default {
         const quaternion = this._thirdPersonOffsetQuaternionValue
             || new THREE.Quaternion();
         return quaternion.setFromEuler(euler);
+    },
+
+    _updateTargetingReticleVisibility() {
+        if (!this.crosshair) return false;
+        const position = this.thirdPersonPositionOffset
+            || DEFAULT_THIRD_PERSON_POSITION_OFFSET;
+        const rotation = this.thirdPersonRotationOffset
+            || DEFAULT_THIRD_PERSON_ROTATION_OFFSET;
+        const hasThirdPersonOffset = THIRD_PERSON_OFFSET_AXES.some(
+            (axis) => Number(position[axis]) !== 0 || Number(rotation[axis]) !== 0
+        );
+        const enabledForCamera = this.cameraMode === 'third'
+            ? this.showThirdPersonTargetingReticle !== false && hasThirdPersonOffset
+            : this.showTargetingReticle !== false;
+        const visible = this.freeLookActive === true && enabledForCamera;
+        this.crosshair.style.display = visible ? 'block' : 'none';
+        return visible;
     },
 
     _enterThirdPerson({
