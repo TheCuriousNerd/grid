@@ -583,6 +583,27 @@ test('the guest context menu offers a link group only for a URL a guest may open
     assert.equal(menuIds(template).some((id) => /panel/.test(id)), false);
 });
 
+test('a shared guest cannot escape its temporary session through external-open menu items', () => {
+    const surface = {
+        ...PANEL_SURFACE,
+        canPopOut: false,
+        allowDownloads: false,
+        allowExternalOpen: false
+    };
+    const template = buildGuestMenuTemplate({
+        linkURL: 'https://example.com/account',
+        mediaType: 'image',
+        hasImageContents: true,
+        srcURL: 'https://example.com/private.png'
+    }, surface);
+    assert.equal(menuItem(template, GUEST_MENU_ITEM.OPEN_LINK), undefined);
+    assert.equal(menuItem(template, GUEST_MENU_ITEM.OPEN_IMAGE), undefined);
+    assert.equal(menuItem(template, GUEST_MENU_ITEM.POP_OUT), undefined);
+    assert.equal(menuItem(template, GUEST_MENU_ITEM.SAVE_IMAGE), undefined);
+    assert.notEqual(menuItem(template, GUEST_MENU_ITEM.COPY_LINK), undefined);
+    assert.notEqual(menuItem(template, GUEST_MENU_ITEM.COPY_IMAGE_ADDRESS), undefined);
+});
+
 test('the image group needs a real image, and Save obeys the download policy', () => {
     const image = { mediaType: 'image', hasImageContents: true, srcURL: 'https://cdn.example/a.png' };
     const shown = buildGuestMenuTemplate(image, PANEL_SURFACE);

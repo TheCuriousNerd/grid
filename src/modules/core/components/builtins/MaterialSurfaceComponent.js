@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { splitSerializedColor } from '../../../../core/color.js';
+import { updateSharedPresentationTime } from '../SharedPresentationTime.js';
 
 export const MATERIAL_SURFACE_ORIGINAL = Symbol.for('grid.materialSurface.original');
 
@@ -238,6 +239,7 @@ export class MaterialSurfaceComponentRuntime {
         this._emissiveContribution = new THREE.Color();
         this.shaderTime = 0;
         this.shaderDeltaTime = 0;
+        this.presentationTime = { time: 0, delta: 0, synchronized: false, clockId: '' };
         this.allowCustomShaders = false;
         this.textureFailureMessage = '';
         this._onSettingsChanged = null;
@@ -262,8 +264,15 @@ export class MaterialSurfaceComponentRuntime {
     }
 
     updateFrame(deltaTime = 0) {
-        this.shaderDeltaTime = finiteNumber(deltaTime, 0, 0, 0.25);
-        this.shaderTime += this.shaderDeltaTime;
+        const properties = this.context.getComponent()?.properties || {};
+        updateSharedPresentationTime(
+            this.context,
+            this.presentationTime,
+            deltaTime,
+            properties.syncTime !== false
+        );
+        this.shaderDeltaTime = this.presentationTime.delta;
+        this.shaderTime = this.presentationTime.time;
         this._reconcileMaterials(false);
     }
 
@@ -822,6 +831,7 @@ export function createMaterialSurfaceComponentDefinition() {
             transparencyMode: 'inherit',
             alphaCutoff: 0.5,
             mode: 'standard',
+            syncTime: true,
             shaderPreset: 'hologram',
             shaderIntensity: 1,
             shaderFragmentBody: ''
@@ -909,6 +919,11 @@ export function createMaterialSurfaceComponentDefinition() {
                     { value: 'surface-shader', label: 'Surface shader' }
                 ],
                 description: 'Surface shaders modify the lit result while preserving authored PBR maps, tone mapping, and fog.'
+            },
+            syncTime: {
+                type: 'boolean',
+                label: 'Synchronize shader time',
+                description: 'Resolve procedural material time from the shared network clock.'
             },
             shaderPreset: {
                 type: 'enum', label: 'Shader preset',

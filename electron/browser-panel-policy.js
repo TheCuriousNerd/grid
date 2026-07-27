@@ -203,6 +203,14 @@ export function createSurfaceRegistry({
 
         countForOwner,
 
+        countForPartition(partition) {
+            let count = 0;
+            for (const record of surfaces.values()) {
+                if (record.partition === partition) count++;
+            }
+            return count;
+        },
+
         mint(ownerKey, generation, url = null) {
             if (!ownerKey) return null;
             if (surfaces.size >= maxGlobal) return null;

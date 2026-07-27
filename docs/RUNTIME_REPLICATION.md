@@ -71,6 +71,7 @@ A component definition may add a versioned `replication` descriptor:
         maxQueuedPackets: 128,
         maxPendingPredictions: 64
       },
+      isActive(runtime, context) {},
       captureState(runtime, context) {},
       validateState(state, context) {},
       applyState(runtime, state, context) {},
@@ -112,6 +113,14 @@ invalid. The normalized result is deeply frozen.
 is an adapter-level semantic check in addition to ownership/permission checks.
 The manager clones values at the adapter boundary; wire values must therefore
 remain structured-cloneable and JSON-bounded.
+
+`isActive` is an optional synchronous traffic gate for conditionally shared
+runtimes. It must return exactly `true` while automatic snapshots and baseline
+recovery are useful. Returning anything else suppresses periodic publication,
+initial/reconnect/retry baseline requests, and responses to baseline requests
+without unregistering the runtime or changing its authority assignment.
+Explicit publications remain available, and the next maintenance pass resumes
+normal convergence when the hook becomes active again.
 
 ## Stable simulation identity
 
@@ -257,6 +266,12 @@ packet cap. State, delta, command, and event payloads also have individual caps.
 Budget exhaustion drops work, updates diagnostics, and rolls back pending local
 prediction; it cannot create an unbounded queue.
 
+Outbound instance buckets are destination-specific, while global and space
+buckets remain aggregate safety caps. Peer fan-out and maintenance record order
+rotate, so aggregate pressure degrades destinations in turn instead of
+permanently starving the lexically later peer. Departed peer streams and their
+bucket state expire after the packet-age window.
+
 ## Interpolation and prediction
 
 Followers may retain a bounded sample buffer and render behind the authority by
@@ -302,15 +317,18 @@ events.
 | Subsystem | Declared mode | Runtime enabled | Reconnect rule |
 |---|---|---:|---|
 | State Machine | `authoritative-state` | Yes, Tier 16 | Restore state/variables from authority baseline; only authority runs actions. |
-| Transform Animator | `predicted-presentation` | Tier 17 adapter; release gate pending | Restore sparse play state/progress; predict safe transport controls and reconcile without sending per-frame transforms. |
-| Model Animation | `authoritative-state` | Tier 17 adapter; release gate pending | Restore clip, phase, direction/rate, cycle, and play state after the model becomes available. |
-| Physics/controllers and collision/trigger events | `local-only` | No | Restart from authored configuration until a physics adapter exists. |
+| Transform Animator | `predicted-presentation` | Yes | Restore sparse play state/progress; predict safe transport controls and reconcile without sending per-frame transforms. |
+| Model Animation | `authoritative-state` | Yes | Restore clip, phase, direction/rate, cycle, and play state after the model becomes available. |
+| Dynamic Rigid Body | `authoritative-state` | Yes | The layer owner simulates; visitors interpolate 10 Hz position, rotation, velocity, angular velocity, and sleep snapshots. |
+| Controllers and collision/trigger events | `local-only` | No | Controllers still run locally and collision/trigger events are not a shared authoritative event stream. |
 | AI/navigation | `local-only` | No | Restart locally until Tier 14 authority and path lifetimes exist. |
-| Timeline | `authoritative-state` when explicitly opted in | Tier 17 adapter; release gate pending | `clock: "replicated"` plus `replicateClock: true` restores the sparse playhead; only authority fires cues/actions. |
-| Audio Source | `authoritative-state` | Tier 17 adapter; release gate pending | Restore sparse transport position/state; audible autoplay consent and accessibility remain local. |
-| FileEntity media, Media Screen video, video skybox | `local-only` | No | Restart authored autoplay state; separate adapters are still required. |
-| Particles/VFX | `local-only` | No | Restart from authored seed/configuration; never serialize live particles or emitter state. |
-| Remaining rendering presentation | `local-only` | No | Rebuild local materials, probes, post effects, shaders, and presentation layers from authored configuration. |
+| Timeline | `authoritative-state` by default | Yes | New timelines use the replicated clock; only authority fires cues/actions. Authors can select a local clock instead. |
+| Audio Source | `authoritative-state` | Yes | Restore sparse transport position/state; audible autoplay consent and accessibility remain local. |
+| FileEntity audio/video, Media Screen video, and Space Skybox video | `authoritative-state` | Yes | Restore sparse transport, position, rate, loop cycle, and asset identity; missing bytes and autoplay consent remain local. |
+| FileEntity GIF/model and explicitly decoded Media Screen/Space Skybox animation | `authoritative-state` | Yes | Restore an authority-stamped presentation phase, then continue monotonically in the receiver's clock domain. |
+| Particles/VFX | `authoritative-state` | Yes | Replicate sparse deterministic transport, seed/phase, and action edges; each peer reconstructs bounded live particles locally. |
+| Shader/material/post-process time | shared stateless time | Yes | Derive time/frame presentation from a sparse per-layer owner phase anchor; composed overlays retain their own clock and compiled resources stay local. |
+| Remaining rendering presentation | `local-only` | No | Rebuild local materials, probes, and presentation layers from authored configuration. |
 | World UI runtime/input | `local-only` | No | Rebuild the authored document locally; focus, values, scroll, input, and emitted events stay local. |
 | Creator runtime | `local-only` | No | Restart isolated worker state; no ambient network authority. |
 | Linked Prefab authored reconciliation | `authored-configuration` | Yes, existing path | Signed world snapshots/deltas carry entity graph and source revisions. |
@@ -338,11 +356,14 @@ current state and variables stay on the bounded runtime stream.
 
 ### Synchronized playback activation
 
-Transform Animator, Model Animation, and Audio Source opt into the layer-owner
-stream by default through `syncPlayback`; authors may turn it off for deliberately
-local presentation. Timeline is stricter: it is shared only when both
-`clock: "replicated"` and `replicateClock: true` are authored. Plaza continues
-to run these components locally because it has no signed simulation authority.
+Transform Animator, Model Animation, Audio Source, Media Screen media,
+FileEntity media/visual presentation, Space Skybox media, Particle Effects, and
+VFX Graph opt into a layer-owner stream by default. Their `syncPlayback` or
+`syncVisualTime` switch (where exposed) keeps deliberately local presentation
+available. New timelines default to `clock: "replicated"`
+with `replicateClock: true`; selecting a local clock keeps them local. Plaza
+continues to run these components locally because it has no signed simulation
+authority.
 
 The authority publishes sparse preserved-revision baselines and accepts only the
 declared, permission-checked transport commands. Transform Animator predicts
@@ -352,27 +373,58 @@ resolution. Followers resolve elapsed time against the aligned network clock.
 Completion actions, timeline cues/action tracks, and emitted finish chains run
 only on the authority so a late join or correction cannot duplicate side
 effects. Camera cuts still require each user's local authored-camera consent.
+FileEntity and object Media Screen/Audio Source transport commands use the
+narrow Viewer-level `entity:media-control` permission, so a friend who can visit
+the layer can play, pause, and seek without gaining authored object-edit rights.
+Changing media properties still follows the ordinary entity-mutation boundary;
+space media commands still require `space:modify`.
 
 Synchronized Model Animation always hard-cuts to the replicated clip and phase;
 the sparse record cannot reproduce Three.js blend weights, warp state, and a
 transition start instant deterministically. `syncPlayback: false` keeps the
 authored local cross-fade behavior.
 
-Audio Source keeps logical desired transport separate from audible readiness. A
-browser autoplay rejection cannot prevent runtime registration or baseline
-application; the local client reports the blocked state and retries after a user
-gesture. This preserves shared position while retaining local mute, listener,
-accessibility, mixer allocation, and browser-consent policy. Initial hydration
-of an already-playing source seeks to the resolved position and joins at current
-gain instead of replaying `fadeIn`; later authoritative play edges still retain
-the authored fade, and maintenance samples do not restart it.
+Audio Source, FileEntity media, Media Screen, and Space Skybox keep logical
+desired transport separate from audible/decoded readiness. A browser autoplay
+rejection or missing local blob cannot prevent runtime registration or baseline
+application; the client reports the local block and retries after consent or
+asset arrival. This preserves shared position while retaining local mute,
+listener, accessibility, mixer allocation, and browser-consent policy. Initial
+hydration of an already-playing Audio Source joins at current gain instead of
+replaying `fadeIn`; later authoritative play edges still retain the authored
+fade.
 
-This activation does not cover FileEntity audio/video playback, Media Screen
-video, video skyboxes, physics/controller simulation and collision/trigger
-events, navigation/AI runtime, particles/VFX state, Creator runtime state,
-remaining rendering presentation state, or World UI runtime/input events. Each
-still needs its own versioned state, authority, permission/consent, late-join,
-and budget contract.
+Particle Effects and VFX Graph never send live particle arrays. The authority
+sends sparse phase, seed/emitter state, and bounded action edges; followers
+reconstruct recent deterministic presentation with capped catch-up. After more
+than four seconds, a late join restores a compact generator checkpoint and an
+empty live pool: future emissions align, but particles already alive on the
+authority are intentionally omitted until they would have aged out. Dynamic Rigid
+Body uses a separate 10 Hz state adapter: the layer owner simulates, followers
+use kinematic proxies and interpolation, and force/impulse/wake requests pass
+through the ordinary object-mutation permission boundary.
+
+FileEntity GIF/model presentation and explicitly decoded Media Screen/Space
+Skybox animation use a sparse authority-stamped phase. A receiver advances
+absolute time only when the sample and local network clocks name the same
+domain; across LAN server domains it applies the bounded sample age and then
+continues from a local monotonic anchor. This avoids treating unrelated server
+offsets as animation age. GIF and APNG frame-delay tables are read without eager
+pixel-frame decoding and are bounded to 4096 entries. Media Screen WebP/AVIF
+sequences use a deterministic uniform cadence when no bounded delay table is
+available. An older runtime that falls back to a mounted HTML image has no
+seekable frame API and therefore retains browser-owned local cadence.
+
+Shader Asset, Material Surface, scene post-processing, ambient entity motion,
+and built-in time-driven behaviors consume one synthetic
+`core:shared-presentation-clock` per personal layer. The layer owner publishes a
+sparse signed phase; visitors in another backend clock domain re-anchor that
+phase to local monotonic time. A loaded layer keeps serving its authorized
+current visitors even when the owner renders another layer; releasing the layer
+retires the synthetic replication identity. Plaza has no person authority and
+deliberately uses a local fallback. Character controllers, collision/trigger
+events, navigation/AI runtime, Creator runtime state, remaining rendering state,
+and World UI runtime/input events remain local.
 
 ## Integration points
 
@@ -406,13 +458,17 @@ The foundation becomes active through these bounded hooks:
    schedule, including State Machine, receive a zero-CPU profiler row so their
    role, epoch, revision, latency, rejection, bandwidth, and divergence data
    remain visible.
-6. **Built-ins:** State Machine is enabled with fixed layer-owner authority and
-   permission-checked commands. The Tier 17 candidate adds sparse playback
-   adapters for Transform Animator, Model Animation, Audio Source, and explicitly
-   opted-in Timeline instances; its release gate still requires the acceptance
-   matrix below. Physics/controllers, AI/navigation, particles/VFX, Creator
-   runtime, remaining rendering and World UI runtime state, and the other media
-   surfaces stay local-only.
+6. **Built-ins:** State Machine uses fixed layer-owner authority and
+   permission-checked commands. Sparse playback adapters cover Transform
+   Animator, Model Animation, Audio Source, Timeline, FileEntity media, Media
+   Screen, Space Skybox, Particle Effects, and VFX Graph. Dynamic Rigid Body has
+   a bounded interpolated state adapter. Sparse authority phase aligns
+   GIF/model and explicitly decoded screen/skybox animations; stateless
+   presentation time aligns shader/material, post-process, ambient entity, and
+   built-in behavior phase without serializing frames. Character controllers,
+   collision/trigger events,
+   AI/navigation, Creator runtime, remaining rendering, and World UI runtime
+   state stay local.
 7. **Lifecycle:** start once after dependencies are ready; on `core.network`
    reload, replace the transport subscription. A `core.components` reload
    captures shared state at `module:before-unload`, before owner-type suspension,
@@ -453,8 +509,10 @@ Full runtime integration additionally requires two isolated profiles, late join,
 reconnect, ownership transfer, module reload twice, dependency reload, and
 bandwidth/profiler observation for every subsystem that opts in.
 
-The Tier 17 release gate additionally exercises predicted-command rollback,
-pause/seek/reverse/loop phase convergence, a baseline requested before any later
-mutation, delayed model/audio asset readiness, blocked autoplay recovery,
-authority-only cues/completion actions, local opt-out, and the unchanged local
-behavior of FileEntity media, Media Screen video, and video skyboxes.
+The focused shared-time matrix additionally exercises predicted-command
+rollback, pause/seek/reverse/loop phase convergence, a baseline requested before
+any later mutation, delayed media/model readiness, blocked autoplay recovery,
+authority-only cues/completion actions, media asset-identity rejection,
+particle/VFX action edges, rigid-body interpolation and command routing, local
+opt-outs, cross-server visual-phase anchoring, video-skybox late-byte recovery,
+and mounted-image compatibility fallback.

@@ -1172,7 +1172,19 @@ export class ComponentRuntimeManager {
         record.runtime = runtime;
         this._runRecordTask(record, 'loading', async () => {
             try {
-                await runtime.start?.();
+                const startTask = runtime.start?.();
+                // Media runtimes may wait on bytes that arrive only after the
+                // space has joined. Register their logical state first so a
+                // follower can receive transport/phase while local hydration
+                // remains pending, then let the eventual element consume that
+                // pending baseline.
+                if (runtime.registerReplicationBeforeStart === true
+                    && !record.destroyed
+                    && record.generation === generation) {
+                    this._registerReplicationRuntime(record, runtime);
+                    this._syncScheduledRuntime(record);
+                }
+                await startTask;
             } catch (error) {
                 if (!record.destroyed && record.generation === generation) {
                     await this._destroyRuntime(record);
@@ -1181,8 +1193,10 @@ export class ComponentRuntimeManager {
                 return;
             }
             if (record.destroyed || record.generation !== generation) return;
-            this._registerReplicationRuntime(record, runtime);
-            this._syncScheduledRuntime(record);
+            if (runtime.registerReplicationBeforeStart !== true) {
+                this._registerReplicationRuntime(record, runtime);
+                this._syncScheduledRuntime(record);
+            }
         });
     }
 
@@ -2099,6 +2113,18 @@ export class ComponentRuntimeManager {
             getPlayerPose() {
                 if (!isCurrent()) return null;
                 return cloneJSON(manager.grid.modules.get('core.scene')?.api?.getPlayerPose?.(), null);
+            },
+            getSharedTimeSeconds() {
+                if (!isCurrent()) return null;
+                const shared = manager.module?.api?.getSharedPresentationTime?.({
+                    layerId: record.host.layerId,
+                    entityId: record.host.object?.id,
+                    target: record.host.target
+                });
+                return shared?.synchronized === true
+                    && Number.isFinite(Number(shared.time))
+                    ? Number(shared.time)
+                    : null;
             },
             setObjectTransform(patch = {}) {
                 if (!isCurrent() || record.host.target.kind !== 'object') return false;

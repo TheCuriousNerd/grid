@@ -22,6 +22,10 @@ import {
 import {
     ComponentReplicationManager
 } from './ComponentReplicationManager.js';
+import {
+    SHARED_PRESENTATION_CLOCK_COMPONENT_ID,
+    SharedPresentationClock
+} from './SharedPresentationClock.js';
 import { RuntimeAuthorityPolicy } from './ComponentReplicationContract.js';
 import { ComponentAuthorityProviderRegistry } from './ComponentAuthorityProviderRegistry.js';
 import { createModelComponentDefinition } from './builtins/ModelComponent.js';
@@ -260,12 +264,146 @@ function normalizeTarget(target, grid) {
     return null;
 }
 
+function externalReplicationIdentityKey(identity = {}) {
+    return [
+        identity.version,
+        identity.layerOwner,
+        identity.layerId,
+        identity.targetKind,
+        identity.targetId,
+        identity.componentId
+    ].map((value) => String(value ?? '')).join('\u0000');
+}
+
+const DIRECTORY_CHILD_COMPONENT_ID_PREFIX = 'directory-child:v1:';
+const MAX_REPLICATION_IDENTITY_LENGTH = 512;
+const MAX_DIRECTORY_CHILD_ANCESTRY = 64;
+
+/**
+ * Expanded directory children are transient render-time entities. Their local
+ * entity ids are regenerated on every expansion (and independently on every
+ * peer), so they cannot be used as a simulation identity. Anchor them to the
+ * outermost tracked directory and put the stable root-to-leaf `childId` path
+ * in the component portion of the identity instead.
+ *
+ * The length-prefixed path is unambiguous even when a legacy child id contains
+ * punctuation. Reject an incomplete, cyclic, or overlong ancestry rather than
+ * falling back to the transient local id and creating one private timeline per
+ * peer.
+ */
+function resolveCoreEntityReplicationTarget(grid, object, componentId) {
+    const baseComponentId = typeof componentId === 'string'
+        ? componentId.trim()
+        : '';
+    if (!object?.id || !baseComponentId) return null;
+
+    const isTransient = object.data?.transient === true;
+    if (!isTransient) {
+        if (object.data?.parentDir) return null;
+        return { root: object, componentId: baseComponentId, derived: false };
+    }
+
+    const entities = grid.modules.get('core.entities')?.api;
+    if (!entities?.get) return null;
+    const ancestry = [];
+    const seen = new Set();
+    let root = object;
+
+    while (root?.data?.transient === true) {
+        const localId = typeof root.id === 'string' ? root.id : '';
+        const parentId = typeof root.data?.parentDir === 'string'
+            ? root.data.parentDir
+            : '';
+        const childId = typeof root.data?.childId === 'string'
+            ? root.data.childId
+            : '';
+        if (!localId || !parentId || !childId
+            || seen.has(localId)
+            || ancestry.length >= MAX_DIRECTORY_CHILD_ANCESTRY) return null;
+
+        seen.add(localId);
+        ancestry.push(childId);
+        const parent = entities.get(parentId);
+        if (!parent?.id || seen.has(String(parent.id))) return null;
+        root = parent;
+    }
+
+    // A directory-child chain must terminate at a tracked entity. A stale
+    // parentDir on that root is malformed and cannot safely inherit a layer.
+    if (!root?.id || root.data?.parentDir) return null;
+    const path = ancestry.reverse()
+        .map((id) => `${id.length}:${id}`)
+        .join('');
+    const derivedComponentId =
+        `${baseComponentId}:${DIRECTORY_CHILD_COMPONENT_ID_PREFIX}${path}`;
+    if (derivedComponentId.length > MAX_REPLICATION_IDENTITY_LENGTH) return null;
+    return { root, componentId: derivedComponentId, derived: true };
+}
+
+/**
+ * Resolve the same stable wire identity used by authored component runtimes
+ * for a core-owned, non-component entity runtime. Visiting entities may have a
+ * collision-remapped local id, so their owner's wire id remains mandatory.
+ * Expanded directory children use their tracked root directory plus stable
+ * childId ancestry. Plaza deliberately returns no identity because it has no
+ * signer authority.
+ */
+export function resolveCoreEntityReplicationIdentity(grid, object, componentId) {
+    const target = resolveCoreEntityReplicationTarget(grid, object, componentId);
+    if (!target) return null;
+    const root = target.root;
+    const spaces = grid.modules.get('core.spaces');
+    const api = spaces?.api;
+    const context = api?.getContext?.() || { type: 'personal' };
+    const entityLayerId = api?.getEntityLayerId?.(root.id);
+    let layerId = entityLayerId === null || entityLayerId === undefined
+        || entityLayerId === ''
+        ? NaN
+        : Number(entityLayerId);
+    // A derived child is only stable when its outermost directory is actually
+    // tracked. Do not guess from the active layer while that root is missing.
+    if (target.derived && !Number.isSafeInteger(layerId)) return null;
+    if (!Number.isSafeInteger(layerId)) layerId = Number(api?.getActiveLayer?.());
+    const layerContext = api?.getLayerContext?.(layerId) || context;
+    if (layerContext.type === 'plaza') return null;
+
+    let layerOwner = api?.getLayerInfo?.(layerId)?.owner
+        || layerContext?.owner
+        || context?.owner
+        || null;
+    let targetId = String(root.id);
+    if (layerContext.type === 'visiting' && layerId < 0) {
+        const runtimeLayerId = layerId;
+        layerId = Number(layerContext.targetLayer);
+        layerOwner = layerContext.owner || null;
+        const wireId = api?.getRemoteWireEntityId?.(runtimeLayerId, root.id)
+            ?? (() => {
+                const idMap = spaces?.manager?.remoteEntityIdMap;
+                if (!(idMap instanceof Map)) return null;
+                return [...idMap].find(([, localId]) =>
+                    String(localId) === String(root.id))?.[0] || null;
+            })();
+        if (!wireId) return null;
+        targetId = String(wireId);
+    }
+    if (!Number.isSafeInteger(layerId) || layerId < 0
+        || typeof layerOwner !== 'string' || !layerOwner || !targetId) return null;
+    return {
+        version: 1,
+        layerOwner,
+        layerId,
+        targetKind: 'object',
+        targetId,
+        componentId: target.componentId
+    };
+}
+
 /**
  * Adapt the existing signed direct-message route without granting runtime
  * replication any unsigned fallback. Fixed layer/object owners come from
  * authored world identity, while designated handoff remains provider-owned.
- * The first built-in command policy activates State Machine actions through
- * the same object/space mutation permissions used by authored edits.
+ * Built-in commands use authored mutation permissions except media transport,
+ * which has a separate Viewer-level runtime permission.
  */
 export function createComponentReplicationAdapter(grid, options = {}) {
     const builtInPermissionedRuntimes = new Set([
@@ -273,7 +411,18 @@ export function createComponentReplicationAdapter(grid, options = {}) {
         'transform-animator',
         'model-animation',
         'audio-source',
-        'timeline'
+        'timeline',
+        'media-screen',
+        'space-skybox',
+        'file-media-playback',
+        'rigid-body',
+        'particle-effects',
+        'vfx-graph'
+    ]);
+    const viewerMediaRuntimes = new Set([
+        'file-media-playback',
+        'media-screen',
+        'audio-source'
     ]);
     const networkApi = () => grid.modules.get('core.network')?.api || null;
     const usersApi = () => grid.modules.get('core.users')?.api || null;
@@ -311,9 +460,12 @@ export function createComponentReplicationAdapter(grid, options = {}) {
     const validateBuiltInCommandPermission = (details = {}) => {
         const identity = details.identity;
         const components = grid.modules.get('core.components');
-        const runtimeRecord = components?.runtime?.getRecord?.(identity?.componentId);
-        const liveIdentity = components?.runtime?.getReplicationIdentity?.(
-            identity?.componentId);
+        const externalRecord = components?._externalReplicationRuntimes?.get(
+            externalReplicationIdentityKey(identity));
+        const runtimeRecord = externalRecord
+            || components?.runtime?.getRecord?.(identity?.componentId);
+        const liveIdentity = externalRecord?.identity
+            || components?.runtime?.getReplicationIdentity?.(identity?.componentId);
         if (!builtInPermissionedRuntimes.has(runtimeRecord?.definition?.type)
             || !sameIdentity(identity, liveIdentity)) return null;
         const signer = String(details.signer || '');
@@ -326,7 +478,10 @@ export function createComponentReplicationAdapter(grid, options = {}) {
         }
         const object = runtimeRecord.host?.object;
         if (!object?.data) return false;
-        return permissions.canUser(signer, 'entity:modify', {
+        const action = viewerMediaRuntimes.has(runtimeRecord.definition.type)
+            ? 'entity:media-control'
+            : 'entity:modify';
+        return permissions.canUser(signer, action, {
             layerId: Number(identity.layerId),
             targetOwnerId: object.data.owner || null,
             targetAccess: object.data.mutationAccess || null
@@ -335,9 +490,25 @@ export function createComponentReplicationAdapter(grid, options = {}) {
     const validateBuiltInAuthorityTransition = (details = {}) => {
         const identity = details.identity;
         const components = grid.modules.get('core.components');
-        const runtimeRecord = components?.runtime?.getRecord?.(identity?.componentId);
-        const liveIdentity = components?.runtime?.getReplicationIdentity?.(
-            identity?.componentId);
+        if (identity?.componentId === SHARED_PRESENTATION_CLOCK_COMPONENT_ID) {
+            const clock = components?.presentationClock;
+            const liveIdentity = clock?.getIdentity?.(identity)
+                || (sameIdentity(identity, clock?.identity) ? clock.identity : null);
+            if (!sameIdentity(identity, liveIdentity)) return false;
+            const fixedAuthority = liveIdentity?.layerOwner;
+            const packetAuthority = details.packet?.authority;
+            return !!fixedAuthority
+                && details.currentAuthority === fixedAuthority
+                && packetAuthority?.publicKey === fixedAuthority
+                && details.provenance?.signer === fixedAuthority
+                && Number(packetAuthority.epoch) > Number(details.currentEpoch);
+        }
+        const externalRecord = components?._externalReplicationRuntimes?.get(
+            externalReplicationIdentityKey(identity));
+        const runtimeRecord = externalRecord
+            || components?.runtime?.getRecord?.(identity?.componentId);
+        const liveIdentity = externalRecord?.identity
+            || components?.runtime?.getReplicationIdentity?.(identity?.componentId);
         if (!runtimeRecord || !sameIdentity(identity, liveIdentity)) return null;
         const policy = runtimeRecord.definition?.replication?.runtime?.authority;
         if (policy === RuntimeAuthorityPolicy.DESIGNATED) return null;
@@ -400,7 +571,18 @@ export function createComponentReplicationAdapter(grid, options = {}) {
                         .some((layerId) => Number(layerId) === identityLayerId)
                     : Number(context.targetLayer ?? spacesApi()?.getActiveLayer?.())
                         === identityLayerId;
-                if (!layerIsVisible) return [];
+                // A visitor can remain in an owner's loaded layer while the
+                // owner switches to another one. Ordinary simulation interest
+                // stays visibility-scoped, but this synthetic sparse clock is
+                // the bridge that lets that visitor keep presentation aligned.
+                // The live manager identity proves the layer is still loaded;
+                // presence, visit permission, and verified signer checks below
+                // remain mandatory.
+                const loadedPresentationClock =
+                    identity.componentId === SHARED_PRESENTATION_CLOCK_COMPONENT_ID
+                    && grid.modules.get('core.components')?.presentationClock
+                        ?.hasIdentity?.(identity) === true;
+                if (!layerIsVisible && !loadedPresentationClock) return [];
                 const peers = new Map();
                 for (const presence of Array.isArray(presences) ? presences : []) {
                     const activity = presence?.activity;
@@ -494,6 +676,7 @@ export default {
         this.grid = grid;
         this._unloading = false;
         this._pendingReplicationReloadState = null;
+        this._externalReplicationRuntimes = new Map();
         console.log('core.components loading...');
         const previous = ctx?.previousState || {};
         this.registry = new ComponentRegistry(previous.definitions);
@@ -508,6 +691,8 @@ export default {
             reloadState: previous.replicationState
         });
         this.replication.start();
+        this.presentationClock = new SharedPresentationClock(grid, this.replication);
+        this.presentationClock.sync();
         this.runtime = new ComponentRuntimeManager(grid, this.registry, this.behaviors, this, {
             scheduledTasks: previous.scheduledTasks,
             replication: this.replication,
@@ -578,6 +763,7 @@ export default {
         this._pendingTargetSync = false;
         this._syncTargets = () => {
             this._pendingTargetSync = false;
+            this.presentationClock?.sync?.();
             this.runtime?.syncActiveObjects();
             this.runtime?.syncActiveSpace();
             // Remote snapshots construct component runtimes before the visiting
@@ -753,6 +939,7 @@ export default {
                 this.visualGraphEditor?.init?.();
             }
             if (id === 'core.spaces') {
+                this.presentationClock?.sync?.();
                 this.runtime?.syncActiveObjects();
                 this.runtime?.syncActiveSpace();
             }
@@ -766,6 +953,7 @@ export default {
     },
 
     onReady() {
+        this.presentationClock?.sync?.();
         this.runtime.syncActiveObjects();
         this.runtime.syncActiveSpace();
     },
@@ -808,15 +996,24 @@ export default {
         // so every applied candidate can reconcile its rollback.
         await this.transactions?.destroy?.();
         this.transactions = null;
-        const scheduledTasks = reloading ? this.runtime?.exportScheduledTasks?.() || [] : [];
-        const authorityProviders = reloading
-            ? this.authorityProviders?.exportRecords?.() || new Map()
-            : null;
         const replicationState = reloading
             ? this._pendingReplicationReloadState
                 || this.replication?.exportReloadState?.()
                 || []
             : [];
+        this.presentationClock?.destroy?.({
+            preserveReplication: reloading === true
+        });
+        this.presentationClock = null;
+        for (const record of [...(this._externalReplicationRuntimes?.values() || [])]) {
+            record.dispose?.();
+        }
+        this._externalReplicationRuntimes?.clear?.();
+        this._externalReplicationRuntimes = null;
+        const scheduledTasks = reloading ? this.runtime?.exportScheduledTasks?.() || [] : [];
+        const authorityProviders = reloading
+            ? this.authorityProviders?.exportRecords?.() || new Map()
+            : null;
         this._pendingReplicationReloadState = null;
         this.runtime?.destroy();
         this.runtime = null;
@@ -1351,6 +1548,19 @@ export default {
     },
 
     api: {
+        /**
+         * Authority-anchored phase for stateless visual presentation. Visitors
+         * on another LAN server receive the owner's phase over signed
+         * replication and advance it with their own monotonic clock.
+         */
+        getSharedPresentationTime(selector = null) {
+            return cloneJSON(this.presentationClock?.getSnapshot?.(selector) || {
+                time: 0,
+                synchronized: false,
+                source: 'unavailable'
+            }, null);
+        },
+
         registerDefinition(definition, options = {}) {
             const dispose = this.registry.register(definition, options);
             if (!dispose) return null;
@@ -1377,6 +1587,147 @@ export default {
                 }
                 return removed;
             };
+        },
+
+        /**
+         * Core-only bridge for entity runtimes whose transient state must use
+         * the component replication kernel without persisting a hidden
+         * component. The caller owns the returned handle and must dispose it
+         * when its entity or module is removed.
+         */
+        registerCoreEntityRuntime({
+            owner,
+            object,
+            componentId,
+            definition,
+            createRuntime
+        } = {}) {
+            if (owner !== 'core.files') {
+                throw new Error('External entity replication is restricted to core-owned runtimes');
+            }
+            if (!object?.data || typeof createRuntime !== 'function' || !definition) {
+                throw new Error('A live entity, definition, and runtime factory are required');
+            }
+            const identity = resolveCoreEntityReplicationIdentity(
+                this.grid, object, componentId);
+            if (!identity) return null;
+            const key = externalReplicationIdentityKey(identity);
+            const generation = Symbol(key);
+            const lifecycle = new AbortController();
+            const requireLive = () => {
+                const record = this._externalReplicationRuntimes?.get(key);
+                if (!record || record.generation !== generation || lifecycle.signal.aborted) {
+                    throw new Error('External entity runtime was replaced');
+                }
+                return record;
+            };
+            let runtime = null;
+            let replicationDisposer = null;
+            let disposed = false;
+            const context = {
+                grid: this.grid,
+                target: { kind: 'object', id: object.id },
+                object,
+                definition,
+                signal: lifecycle.signal,
+                replication: Object.freeze({
+                    isEnabled: () => !!this.replication,
+                    getIdentity: () => cloneJSON(identity, null),
+                    isShared: () => definition?.replication?.runtime?.mode !== 'local-only',
+                    isAuthority: () => !disposed
+                        && this.replication?.isAuthority?.(identity) === true,
+                    getAuthoritySignal: () => this.replication
+                        ?.getRecord?.(identity)?.authorityController?.signal
+                        || AbortSignal.abort('runtime-authority-unavailable'),
+                    getDiagnostics: () => cloneJSON(
+                        this.replication?.getDiagnostics?.(identity), null),
+                    advanceTick: (count = 1) =>
+                        this.replication.advanceAuthorityTick(requireLive().identity, count),
+                    publishBaseline: (state = undefined, options = {}) =>
+                        this.replication.publishBaseline(
+                            requireLive().identity, state, options),
+                    publishDelta: (delta, options = {}) =>
+                        this.replication.publishDelta(
+                            requireLive().identity, delta, options),
+                    publishEvent: (name, data = null, options = {}) =>
+                        this.replication.publishEvent(
+                            requireLive().identity, name, data, options),
+                    sendCommand: (name, args = null, options = {}) =>
+                        this.replication.sendCommand(
+                            requireLive().identity, name, args, options)
+                }),
+                isHostActive: () => !disposed,
+                getComponent: () => ({
+                    id: identity.componentId,
+                    type: definition.type,
+                    enabled: true,
+                    properties: {}
+                }),
+                setStatus: () => {}
+            };
+            runtime = createRuntime(context);
+            if (!runtime) throw new Error('The external runtime factory returned no runtime');
+            const record = {
+                generation,
+                identity,
+                definition,
+                runtime,
+                host: { object, target: context.target },
+                dispose: null
+            };
+            const existing = this._externalReplicationRuntimes.get(key);
+            existing?.dispose?.();
+            this._externalReplicationRuntimes.set(key, record);
+            const localPublicKey = this.grid.modules.get('core.users')?.api
+                ?.getCurrentUser?.()?.publicKey
+                || this.grid.modules.get('core.users')?.api?.getPublicKey?.()
+                || null;
+            try {
+                replicationDisposer = this.replication.registerRuntime({
+                    identity,
+                    definition,
+                    runtime,
+                    ownerPublicKey: object.data.owner || identity.layerOwner,
+                    objectOwnerPublicKey: object.data.owner || null,
+                    acquire: identity.layerOwner === localPublicKey
+                });
+            } catch (error) {
+                this._externalReplicationRuntimes.delete(key);
+                lifecycle.abort('registration-failed');
+                runtime?.destroy?.();
+                throw error;
+            }
+            const dispose = () => {
+                if (disposed) return false;
+                disposed = true;
+                lifecycle.abort('external-runtime-disposed');
+                replicationDisposer?.();
+                replicationDisposer = null;
+                const live = this._externalReplicationRuntimes?.get(key);
+                if (live?.generation === generation) {
+                    this._externalReplicationRuntimes.delete(key);
+                }
+                runtime?.destroy?.();
+                return true;
+            };
+            record.dispose = dispose;
+            queueMicrotask(async () => {
+                if (disposed || this._externalReplicationRuntimes?.get(key) !== record) return;
+                try {
+                    const restored = await this.replication
+                        ?.restoreRegisteredRuntime?.(identity) === true;
+                    await runtime.onReplicationRegistered?.({ restored });
+                } catch (error) {
+                    if (!disposed) {
+                        console.warn('[Components] External runtime initialization failed:', error);
+                    }
+                }
+            });
+            return Object.freeze({
+                identity: cloneJSON(identity, null),
+                runtime,
+                dispose
+            });
         },
 
         unregisterDefinition(type, owner = undefined) {

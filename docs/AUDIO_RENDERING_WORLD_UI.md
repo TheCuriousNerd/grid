@@ -9,8 +9,8 @@ runtime allocation has one owner, and unsupported backends degrade explicitly.
 
 | Surface | Authored and persisted | Transient and local | Runtime replicated now |
 |---|---|---|---|
-| Audio | mixer buses, sends, snapshots, zones, source routing, Audio Source sync opt-out | Web Audio nodes, voice allocation, meters, schedules, occlusion, listener/accessibility/browser consent | Audio Source sparse transport through the Tier 17 candidate adapter; release gate pending |
-| Rendering | mesh/slot policy, LOD, lights, decals, probes, visibility, shader/post/VFX assets | materials, targets, compiled hooks, probe textures, particles, presentation layers | none; runtime is `local-only` |
+| Audio | mixer buses, sends, snapshots, zones, source routing, playback sync opt-outs | Web Audio nodes, voice allocation, meters, schedules, occlusion, listener/accessibility/browser consent | Audio Source, FileEntity media, Media Screen video, and Space Skybox video sparse transport |
+| Rendering | mesh/slot policy, LOD, lights, decals, probes, visibility, shader/post/VFX assets | materials, targets, compiled hooks, probe textures, live particles, presentation layers | particle/VFX sparse deterministic transport, authority-stamped animated-image/file phases, plus shared shader/material/post-process time |
 | World UI | bounded document/layout, asset references, labels and event names | DOM, focus, input values, scroll, throttling and emitted events | none; events are `local-only` |
 
 The Tier 12 declarations make these boundaries machine-readable. Persisted
@@ -54,12 +54,11 @@ retains ordering, voice stealing, snapshot, and diagnostic behavior. Reverb
 uses one shared bounded convolution path, and the optional compressor implements
 the reduced and night dynamic-range modes.
 
-This slice covers the Audio Source component only. FileEntity audio/video,
-Media Screen video, and video skybox transports remain local and restart from
-their authored autoplay settings. Rendering presentation state and World UI
-runtime/input events also remain local. They require separate authority,
-permission/consent, late-join, and budget adapters before they can claim
-synchronized runtime state.
+FileEntity audio/video, Media Screen video, and video Space Skyboxes use the
+same sparse transport principles with asset identity, rate, loop, and late-byte
+recovery. Runtime registration precedes local asset hydration, so an already
+playing source catches up when its bytes arrive instead of restarting from its
+authored autoplay setting. Audible consent and volume are still per client.
 
 Audio Environment Zone components declare sphere or box regions with priority,
 gain, low-pass obstruction, and reverb send. The environment evaluates at most
@@ -136,6 +135,20 @@ deterministic `cpu-fallback`; it does not pretend to provide compute-particle or
 Niagara parity. Mesh output is bounded to built-in primitives, ribbon output is
 line based, and VFX decal output is a bounded plane. Dedicated Decal components
 use projected geometry.
+
+Particle Effects and VFX Graph synchronize transport by default without sending
+live particle buffers. The layer owner publishes sparse phase, seed/emitter
+state, and bounded action edges; visitors reconstruct up to four seconds of the
+deterministic CPU presentation. Older joins restore a compact generator
+checkpoint with no live-particle array, preserving future emissions while
+intentionally omitting the authority's already-live particles. Shader Asset and
+Material Surface expose a `syncTime` opt-out and otherwise derive their time
+uniforms from the personal layer's sparse owner phase. Scene post-process
+`uTime`/`uFrame` uses that same presentation clock. Every loaded composition
+layer keeps its own owner phase, so an overlaid visitor layer does not inherit
+the viewer's active-layer clock. Foreign server domains re-anchor locally;
+Plaza falls back to local time. Compiled shaders, render targets, probe
+textures, and draw buffers remain local resources.
 
 ## World UI family
 

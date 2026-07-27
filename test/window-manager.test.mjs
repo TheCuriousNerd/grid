@@ -245,6 +245,136 @@ function createHarness(t) {
     return { document, grid, manager };
 }
 
+test('window kinds can replace or veto params when their anchors are duplicated', (t) => {
+    const { manager } = createHarness(t);
+    const builder = () => null;
+    const contexts = [];
+    const replacement = { resourceId: 'fresh-resource', nested: { copied: true } };
+    const dispose = manager.registerKind('ext:live-resource', builder, {
+        duplicateParams(params, context) {
+            contexts.push({ params, context });
+            return replacement;
+        }
+    });
+
+    const source = { resourceId: 'source-resource' };
+    const context = { entity: { id: 'source-anchor' } };
+    const copied = manager.duplicateWindowParams('ext:live-resource', source, context);
+    assert.deepEqual(copied, {
+        resourceId: 'fresh-resource',
+        nested: { copied: true }
+    });
+    assert.notEqual(copied, replacement);
+    assert.notEqual(copied.nested, replacement.nested);
+    assert.equal(contexts[0].params, source);
+    assert.equal(contexts[0].context, context);
+    assert.equal(manager.duplicateWindowParams('ext:ordinary', source), undefined);
+
+    manager.registerKind('ext:unsafe-resource', () => null, {
+        duplicateParams: () => null
+    });
+    assert.equal(manager.duplicateWindowParams('ext:unsafe-resource', source), null);
+
+    dispose();
+    assert.equal(manager.kinds.has('ext:live-resource'), false);
+    assert.equal(manager.kindDuplicateParams.has('ext:live-resource'), true);
+    assert.equal(
+        manager.duplicateWindowParams('ext:live-resource', source),
+        null,
+        'an unloaded kind keeps a fail-closed policy while its anchors survive'
+    );
+});
+
+test('window duplication policies fail closed for invalid, async, or throwing callbacks', (t) => {
+    const { manager } = createHarness(t);
+    const builder = () => null;
+    const source = { resourceId: 'source-resource' };
+
+    assert.doesNotThrow(() => manager.registerKind('ext:null-options', builder, null));
+    assert.equal(manager.duplicateWindowParams('ext:null-options', source), undefined,
+        'legacy null options retain ordinary copy semantics');
+
+    manager.registerKind('ext:invalid-policy', builder, { duplicateParams: 'new-id' });
+    assert.equal(manager.duplicateWindowParams('ext:invalid-policy', source), null,
+        'an explicitly invalid policy cannot fall back to aliased params');
+
+    manager.registerKind('ext:throwing-policy', builder, {
+        duplicateParams() {
+            throw new Error('policy failed');
+        }
+    });
+    assert.equal(manager.duplicateWindowParams('ext:throwing-policy', source), null);
+
+    manager.registerKind('ext:async-policy', builder, {
+        duplicateParams: async () => ({ resourceId: 'eventual-resource' })
+    });
+    assert.equal(manager.duplicateWindowParams('ext:async-policy', source), null);
+
+    manager.registerKind('ext:non-plain-policy', builder, {
+        duplicateParams: () => new Date(0)
+    });
+    assert.equal(manager.duplicateWindowParams('ext:non-plain-policy', source), null);
+
+    manager.registerKind('ext:shape-changing-policy', builder, {
+        duplicateParams: () => ({ toJSON: () => ['not', 'params'] })
+    });
+    assert.equal(manager.duplicateWindowParams('ext:shape-changing-policy', source), null);
+});
+
+test('window duplication policies survive core.ui manager replacement', (t) => {
+    const harness = createHarness(t);
+    const { grid, manager: first } = harness;
+    const builder = () => null;
+    const duplicateParams = ({ resourceId }) => ({ resourceId: `${resourceId}-copy` });
+    const dispose = first.registerKind('ext:live-resource', builder, { duplicateParams });
+    const kinds = new Map(first.kinds);
+    const policies = new Map(first.kindDuplicateParams);
+
+    first.destroy();
+    const second = new WindowManager(grid);
+    second.init(kinds, policies);
+    grid.modules.get = (id) => id === 'core.ui' ? { windowManager: second } : null;
+
+    try {
+        assert.deepEqual(
+            second.duplicateWindowParams('ext:live-resource', { resourceId: 'source' }),
+            { resourceId: 'source-copy' }
+        );
+        dispose();
+        assert.equal(second.kinds.has('ext:live-resource'), false);
+        assert.equal(second.kindDuplicateParams.has('ext:live-resource'), true);
+        assert.equal(
+            second.duplicateWindowParams('ext:live-resource', { resourceId: 'source' }),
+            null,
+            'the unloaded-kind tombstone survives a later core.ui replacement'
+        );
+    } finally {
+        second.destroy();
+    }
+});
+
+test('unloaded window duplication tombstones survive core.ui manager replacement', (t) => {
+    const { grid, manager: first } = createHarness(t);
+    const dispose = first.registerKind('ext:live-resource', () => null, {
+        duplicateParams: ({ resourceId }) => ({ resourceId: `${resourceId}-copy` })
+    });
+    dispose();
+    const policies = new Map(first.kindDuplicateParams);
+
+    first.destroy();
+    const second = new WindowManager(grid);
+    second.init(new Map(), policies);
+    try {
+        assert.equal(second.kinds.has('ext:live-resource'), false);
+        assert.equal(
+            second.duplicateWindowParams('ext:live-resource', { resourceId: 'source' }),
+            null
+        );
+    } finally {
+        second.destroy();
+    }
+});
+
 test('desktop windows open fully inside the viewport near screen edges', () => {
     assert.deepEqual(clampDesktopWindowPosition({
         x: 1180,
@@ -3722,6 +3852,88 @@ test('managed windows notify producers when moving between desktop and world', (
         ['world', true],
         ['desktop', true]
     ]);
+});
+
+test('undo reattaches an owned public window to its original live content', (t) => {
+    const { document, grid, manager } = createHarness(t);
+    const owner = 'owner-key';
+    const params = {
+        version: 1,
+        shareId: 'share_1234567890abcdef',
+        generation: 'generation_1234567890abcdef'
+    };
+    const entity = {
+        id: 'shared-browser-anchor',
+        type: 'core:window',
+        data: {
+            owner,
+            kind: 'core.browser:shared',
+            params,
+            width: 800,
+            height: 600
+        },
+        mesh: { visible: true },
+        position: new THREE.Vector3(),
+        rotation: new THREE.Euler(),
+        scale: new THREE.Vector3(1, 1, 1)
+    };
+    grid.modules.get = (id) => {
+        if (id === 'core.users') {
+            return { api: { getCurrentUser: () => ({ publicKey: owner }) } };
+        }
+        return null;
+    };
+    manager._ensureCss3d = () => {
+        manager.cssScene ||= { add() {}, remove() {} };
+    };
+    let rebuilt = 0;
+    manager.registerKind('core.browser:shared', () => {
+        rebuilt += 1;
+        return {
+            title: 'Replacement',
+            content: document.createElement('div')
+        };
+    });
+    const liveContent = document.createElement('div');
+    const win = manager.create({
+        title: 'Shared Browser',
+        content: liveContent,
+        kind: 'core.browser:shared',
+        params
+    });
+    win.ownsEntity = true;
+
+    manager._attachTo3D(win, entity);
+    manager._restoreTo2D(win);
+    assert.equal(win.entityId, null);
+    assert.equal(win.lastEntityId, entity.id);
+    win.el.getBoundingClientRect = () => ({
+        left: 120,
+        top: 120,
+        width: 420,
+        height: 300
+    });
+    assert.equal(win.toggleMaximize(), true);
+    assert.equal(win.setPrivatePlacement(true), true);
+    assert.equal(win.isMaximized(), true);
+    assert.equal(win.privatePlacement, true);
+
+    manager._maybeAdopt({
+        ...entity,
+        data: structuredClone(entity.data),
+        position: entity.position.clone(),
+        rotation: entity.rotation.clone(),
+        scale: entity.scale.clone()
+    });
+
+    assert.equal(rebuilt, 0, 'the kind builder is not asked for a blank replacement');
+    assert.equal(manager.windows.size, 1);
+    assert.equal(win.entityId, entity.id);
+    assert.equal(win.body.contains(liveContent), true);
+    assert.equal(win.isMaximized(), false);
+    assert.equal(win.privatePlacement, false);
+    assert.equal(win.el.style.width, '800px');
+    assert.equal(win.el.style.height, '600px');
 });
 
 test('closing Space Map disposes its active component editor', (t) => {

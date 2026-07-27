@@ -17,9 +17,11 @@ work is tracked in `docs/COMPONENT_ROADMAP.md`.
 ## Particle / Effects v4
 
 The emitter simulation remains CPU-side. A runtime owns its particle pool,
-typed geometry buffers, shader material, optional texture reference, and all
-transient clocks. Only authored properties persist; live particles, the random
-generator state, accumulators, and pause state do not.
+typed geometry buffers, shader material, optional texture reference, and
+transient accumulators. Only authored properties persist. With
+`syncPlayback` enabled (the default), the layer owner publishes sparse
+transport, seed/phase, emitter state, and action edges; live particles and
+geometry buffers never cross the network.
 
 ### Timing and reproducibility
 
@@ -50,9 +52,18 @@ generator state, accumulators, and pause state do not.
   spans approximate the full lifetime with larger steps.
 
 Deterministic here means deterministic within this CPU implementation and
-input schedule. It is not replicated authoritative particle state, a lockstep
-network guarantee, or a promise that future algorithm changes will reproduce
-old transient frames without an explicit compatibility path.
+input schedule. Shared playback is not a live authoritative particle snapshot
+or lockstep network guarantee: each peer reconstructs presentation locally,
+catch-up is capped at four seconds, and algorithm changes still require an
+explicit compatibility path. Start, stop, pause/resume, restart/reset, and
+burst requests use signed permission-checked commands; only the authority emits
+effect side effects.
+
+For an older late join, Grid restores a compact generator checkpoint instead of
+simulating unbounded history. The follower intentionally starts with no live
+particles, but generator state, future IDs, scheduled emission, and later action
+edges continue from the authority checkpoint. Existing authority particles are
+therefore absent only for their remaining lifetime.
 
 ### Time and distance emission
 
@@ -104,7 +115,8 @@ exact original material pointers.
 
 Custom statements may read:
 
-- `gridTime`: seconds accumulated by this component runtime;
+- `gridTime`: synchronized presentation seconds by default, with accumulated
+  local runtime time as the offline or explicit `syncTime: false` fallback;
 - `gridDeltaTime`: the latest bounded frame delta;
 - `gridIntensity`: the authored 0..4 intensity;
 - `gridLocalPosition`: the material vertex's transformed local position; and
@@ -148,7 +160,9 @@ passes that configuration and an opaque owner token to `core.scene`; it never
 owns an `EffectComposer` or render target itself.
 
 `PostProcessManager` is the sole renderer-bound owner for the active local
-camera. An active effect creates exactly this pipeline:
+camera. Its `uTime` and `uFrame` derive from the fresh network presentation
+clock when available and retain local accumulated timing while offline. An
+active effect creates exactly this pipeline:
 
 1. `RenderPass` draws the Three.js world;
 2. one `ShaderPass` applies the selected color body; and

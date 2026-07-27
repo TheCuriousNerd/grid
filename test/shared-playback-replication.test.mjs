@@ -408,7 +408,7 @@ test('playback component definitions opt into sparse layer-owner replication', (
     ]);
 });
 
-test('playback synchronization defaults preserve component compatibility and explicit opt-out', () => {
+test('playback synchronization defaults align new animations and preserve explicit opt-out', () => {
     const transform = createTransformAnimatorComponentDefinition();
     const model = createModelAnimationComponentDefinition();
     const audio = createAudioSourceComponentDefinition();
@@ -417,8 +417,8 @@ test('playback synchronization defaults preserve component compatibility and exp
     assert.equal(transform.defaultProperties.syncPlayback, true);
     assert.equal(model.defaultProperties.syncPlayback, true);
     assert.equal(audio.defaultProperties.syncPlayback, true);
-    assert.equal(timeline.defaultProperties.clock, 'scaled');
-    assert.equal(timeline.defaultProperties.replicateClock, false);
+    assert.equal(timeline.defaultProperties.clock, 'replicated');
+    assert.equal(timeline.defaultProperties.replicateClock, true);
     assert.equal(transform.version, 1);
     assert.equal(model.version, 1);
     assert.equal(audio.version, 2);

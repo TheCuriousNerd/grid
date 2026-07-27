@@ -62,7 +62,10 @@ test('friends visibility is owner-authoritative and explicit rules override it',
     assert.equal(manager.setLayerVisibility(LAYER, LayerVisibility.FRIENDS), true);
     assert.equal(manager.canUserVisitLayer(FRIEND, LAYER), true);
     assert.equal(manager.getLevel(FRIEND, LAYER), PermissionLevel.VIEWER);
+    assert.equal(manager.canUser(FRIEND, 'entity:media-control', { layerId: LAYER }), true,
+        'a Viewer may operate ephemeral shared media transport');
     assert.equal(manager.canUserVisitLayer(STRANGER, LAYER), false);
+    assert.equal(manager.canUser(STRANGER, 'entity:media-control', { layerId: LAYER }), false);
 
     assert.equal(manager.grant(STRANGER, PermissionLevel.EDITOR, LAYER), true);
     assert.equal(manager.canUserVisitLayer(STRANGER, LAYER), true);

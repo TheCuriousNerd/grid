@@ -1023,6 +1023,107 @@ test('physics component runtimes compose colliders into bodies, write presentati
     harness.disposeContext();
 });
 
+test('shared dynamic bodies use owner snapshots, follower interpolation, and authority commands', async () => {
+    const harness = await createHarness();
+    const definitions = definitionsFor(harness);
+    const definition = definitions['rigid-body'];
+    const object = objectAt('shared-crate', { x: 1, y: 2, z: 3 });
+    const component = {
+        id: 'shared-body',
+        type: 'rigid-body',
+        version: 1,
+        enabled: true,
+        properties: {
+            ...definition.defaultProperties,
+            bodyType: 'dynamic',
+            gravityScale: 0
+        }
+    };
+    object.data.components = [component];
+    const statuses = [];
+    const commands = [];
+    const context = {
+        ...componentContext(harness, component, object, statuses),
+        replication: {
+            isEnabled: () => true,
+            isShared: () => true,
+            isAuthority: () => false,
+            sendCommand: async (name, args) => {
+                commands.push({ name, args });
+                return { sent: true, accepted: true };
+            }
+        }
+    };
+    const runtime = definition.createRuntime(context);
+    assert.equal(definition.replication.runtime.isActive(runtime), true);
+    component.properties.bodyType = 'static';
+    assert.equal(definition.replication.runtime.isActive(runtime), false,
+        'static bodies do not enter the runtime snapshot stream');
+    component.properties.bodyType = 'kinematic';
+    assert.equal(definition.replication.runtime.isActive(runtime), false,
+        'kinematic bodies do not enter the runtime snapshot stream');
+    component.properties.bodyType = 'dynamic';
+    component.properties.syncSimulation = false;
+    assert.equal(definition.replication.runtime.isActive(runtime), false,
+        'locally simulated dynamic bodies do not enter the runtime snapshot stream');
+    component.properties.syncSimulation = true;
+    component.properties.enabled = false;
+    assert.equal(definition.replication.runtime.isActive(runtime), false,
+        'disabled dynamic bodies do not enter the runtime snapshot stream');
+    component.properties.enabled = true;
+    assert.equal(definition.replication.runtime.isActive(runtime), true,
+        're-enabling shared dynamic simulation reopens the snapshot stream');
+    runtime.start();
+    await runtime.onReplicationRegistered();
+    assert.equal(
+        harness.physics.api.getBodyState(runtime.ownerToken, component.id).type,
+        'kinematic',
+        'a follower never runs a competing dynamic simulation'
+    );
+    assert.ok(statuses.some((entry) => entry.message === 'Awaiting physics authority'));
+
+    const from = {
+        stateVersion: 1,
+        enabled: true,
+        bodyType: 'dynamic',
+        position: { x: 0, y: 0, z: 0 },
+        rotation: { x: 0, y: 0, z: 0, w: 1 },
+        velocity: { x: 2, y: 0, z: 0 },
+        angularVelocity: { x: 0, y: 0, z: 0 },
+        sleeping: false
+    };
+    const to = {
+        ...from,
+        position: { x: 10, y: 4, z: -2 },
+        rotation: { x: 0, y: 1, z: 0, w: 0 },
+        velocity: { x: 4, y: 2, z: 0 },
+        sleeping: true
+    };
+    assert.equal(definition.replication.runtime.validateState(from), true);
+    const midpoint = definition.replication.runtime.interpolateState(from, to, 0.5);
+    assert.deepEqual(midpoint.position, { x: 5, y: 2, z: -1 });
+    assert.deepEqual(midpoint.velocity, { x: 3, y: 1, z: 0 });
+    assert.ok(Math.abs(midpoint.rotation.y - Math.SQRT1_2) < 1e-9);
+    assert.ok(Math.abs(midpoint.rotation.w - Math.SQRT1_2) < 1e-9);
+    assert.equal(runtime.applyReplicatedState(midpoint), true);
+    assert.deepEqual(object.position.toArray(), [5, 2, -1]);
+
+    assert.equal(await runtime.applyImpulse({ x: 1, y: 2, z: 3 }), true);
+    assert.deepEqual(commands, [{
+        name: 'applyImpulse',
+        args: { value: { x: 1, y: 2, z: 3 } }
+    }]);
+    assert.equal(
+        definition.replication.runtime.validateCommand(
+            runtime, 'applyForce', { value: { x: Infinity, y: 0, z: 0 } }),
+        false
+    );
+
+    runtime.destroy();
+    harness.physics.onUnload();
+    harness.disposeContext();
+});
+
 test('disabling core.physics gates fixed work and enabling resumes the same live body', async () => {
     const harness = await createHarness();
     const { physics } = harness;

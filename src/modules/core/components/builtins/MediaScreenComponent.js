@@ -5,8 +5,25 @@ import {
     captureBaseVisualMaterials,
     setBaseVisualReplacement
 } from './baseVisualReplacement.js';
-import { imageNeedsFrameUpdates } from '../../files/FileTypeSupport.js';
-import { mediaPlaybackState, seekMediaElement } from './mediaPlayback.js';
+import {
+    imageNeedsFrameUpdates,
+    readAnimatedImageFrameDurations
+} from '../../files/FileTypeSupport.js';
+import {
+    createSharedPlaybackState,
+    reanchorSharedPlaybackDelta,
+    resolveSharedPlaybackState,
+    sharedPlaybackDelta,
+    sharedPlaybackResolveNow,
+    sharedPlaybackSampleClock,
+    usesSharedPlayback,
+    validateSharedPlaybackState
+} from '../SharedPlaybackReplication.js';
+import {
+    SharedMediaPlaybackController,
+    validateSharedMediaPlaybackState
+} from './mediaPlayback.js';
+import { createSharedPlaybackReplication } from '../SharedPlaybackReplication.js';
 
 const IMAGE_EXTENSIONS = new Set([
     'apng', 'avif', 'bmp', 'gif', 'jpeg', 'jpg', 'png', 'svg', 'webp'
@@ -15,6 +32,50 @@ const VIDEO_EXTENSIONS = new Set([
     'm4v', 'mov', 'mp4', 'ogv', 'webm'
 ]);
 export const MEDIA_SCREEN_MAX_TEXTURE_DIMENSION = 2048;
+
+function resolveAnimatedImageFrame(
+    frameCount,
+    frameDurations,
+    uniformFrameDuration,
+    rawTime,
+    repetitionCount = Infinity
+) {
+    const count = Math.max(1, Math.floor(Number(frameCount) || 1));
+    const exactDurations = frameDurations?.length === count ? frameDurations : null;
+    const durationAt = (index) => exactDurations
+        ? Math.max(0.02, Number(exactDurations[index]) || 0.1)
+        : Math.max(0.02, Number(uniformFrameDuration) || 0.1);
+    let cycleDuration = 0;
+    for (let index = 0; index < count; index++) cycleDuration += durationAt(index);
+    const requested = Math.max(0, Number(rawTime) || 0);
+    const repetitions = Number.isFinite(repetitionCount)
+        ? Math.max(0, Math.floor(repetitionCount))
+        : Infinity;
+    const completed = Number.isFinite(repetitions)
+        && requested >= cycleDuration * (repetitions + 1);
+    if (completed) {
+        return {
+            frameIndex: count - 1,
+            elapsed: durationAt(count - 1),
+            completedRepetitions: repetitions
+        };
+    }
+    const completedRepetitions = Math.floor(requested / cycleDuration);
+    const phase = requested % cycleDuration;
+    let cursor = 0;
+    for (let frameIndex = 0; frameIndex < count; frameIndex++) {
+        const next = cursor + durationAt(frameIndex);
+        if (phase < next || frameIndex === count - 1) {
+            return {
+                frameIndex,
+                elapsed: Math.max(0, phase - cursor),
+                completedRepetitions
+            };
+        }
+        cursor = next;
+    }
+    return { frameIndex: count - 1, elapsed: 0, completedRepetitions };
+}
 
 function finiteNumber(value, fallback, min = -Infinity, max = Infinity) {
     const numeric = value === null || (typeof value === 'string' && value.trim() === '')
@@ -28,8 +89,9 @@ function extension(name) {
 }
 
 export function classifyMediaScreenAsset(asset = {}) {
-    const mime = String(asset.mimeType || '').toLowerCase();
-    const ext = extension(asset.name);
+    const candidate = asset && typeof asset === 'object' ? asset : {};
+    const mime = String(candidate.mimeType || '').toLowerCase();
+    const ext = extension(candidate.name);
     if (mime === 'application/pdf' || ext === 'pdf') return 'pdf';
     if (mime.startsWith('video/') || VIDEO_EXTENSIONS.has(ext)) return 'video';
     if (mime.startsWith('image/') || IMAGE_EXTENSIONS.has(ext)) return 'image';
@@ -103,6 +165,7 @@ function waitForMediaMetadata(element, timeoutMs = 8000) {
 export class MediaScreenComponentRuntime {
     constructor(context) {
         this.context = context;
+        this.registerReplicationBeforeStart = true;
         this.object = context.object;
         this.root = null;
         this.backing = null;
@@ -119,8 +182,14 @@ export class MediaScreenComponentRuntime {
         this.animatedImageFrameCount = 0;
         this.animatedImageFrameIndex = 0;
         this.animatedImageFrameDuration = 0;
+        this.animatedImageFrameDurations = null;
+        this.animatedImageUniformFrameDuration = 0;
         this.animatedImageRepetitionCount = Infinity;
         this.animatedImageCompletedRepetitions = 0;
+        this.animatedImageSharedElapsed = 0;
+        this.animatedImageSharedClockTracker = {};
+        this.hasReplicatedVisualState = false;
+        this.visualReplicationInitialized = false;
         this.video = null;
         this.sourceUrl = null;
         this.referenceId = null;
@@ -139,13 +208,145 @@ export class MediaScreenComponentRuntime {
         this.needsUpdate = false;
         this.generation = 0;
         this.destroyed = false;
+        this.playback = new SharedMediaPlaybackController(context, {
+            enabled: () => {
+                const properties = this.context.getComponent?.()?.properties || {};
+                return properties.syncPlayback !== false
+                    && properties.sourceMode === 'asset'
+                    && classifyMediaScreenAsset(properties.asset) === 'video';
+            },
+            getAssetId: () => this.context.getComponent?.()?.properties?.asset?.hash || '',
+            getRate: () => finiteNumber(
+                this.context.getComponent?.()?.properties?.playbackRate, 1, 0.1, 4),
+            getLoop: () => this.context.getComponent?.()?.properties?.loop === true,
+            shouldAutoplay: () => this.context.getComponent?.()?.properties?.autoplay === true,
+            peekElement: () => this.video,
+            ensureElement: async () => this.video,
+            applySettings: (element) => this._applyLocalPlaybackSettings(element),
+            onPlaybackBlocked: () => {
+                this.contentMessage = 'Synchronized video is waiting for local playback permission';
+                this.context.setStatus?.('ready', this.contentMessage);
+            },
+            onPlaybackError: (error) => {
+                if (!this.destroyed) {
+                    this.context.setStatus?.(
+                        'error',
+                        `Video unavailable locally: ${error?.message || String(error)}`
+                    );
+                }
+            }
+        });
     }
 
     async start() {
         if (!this.object?.mesh) throw new Error('This object has no visual root for a media screen');
         if (typeof document === 'undefined') throw new Error('Media screens require a renderer');
         this._createFrame();
-        await this._loadContent(++this.generation);
+        try {
+            await this._loadContent(++this.generation);
+        } catch (error) {
+            if (!this.destroyed) {
+                this.context.setStatus?.(
+                    'error',
+                    `Media unavailable locally: ${error?.message || String(error)}`
+                );
+            }
+            return false;
+        }
+        return true;
+    }
+
+    usesSharedPlayback() {
+        return this.playback.usesSharedPlayback();
+    }
+
+    onReplicationRegistered(options) {
+        return this._onReplicationRegistered(options);
+    }
+
+    captureReplicatedState() {
+        const state = this.playback.captureReplicatedState();
+        if (!this.usesSharedVisualTime()) return state;
+        const clock = sharedPlaybackSampleClock(
+            this.context,
+            this.animatedImageSharedClockTracker
+        );
+        return {
+            ...state,
+            visual: createSharedPlaybackState({
+                enabled: true,
+                time: this.animatedImageSharedElapsed,
+                playing: true,
+                rate: 1,
+                sampledAt: clock.now,
+                clockSynchronized: clock.synchronized,
+                clockId: clock.id,
+                phaseAge: clock.phaseAge
+            })
+        };
+    }
+
+    applyReplicatedState(state, context) {
+        const playbackApplied = this.playback.applyReplicatedState(state, context);
+        if (!this.usesSharedVisualTime()
+            || state?.visual?.enabled !== true
+            || !validateSharedPlaybackState(state.visual)) {
+            return playbackApplied;
+        }
+        const localAsset = this.context.getComponent?.()?.properties?.asset?.hash || '';
+        if (state.assetId && localAsset && state.assetId !== localAsset) {
+            return playbackApplied;
+        }
+        const resolved = resolveSharedPlaybackState(state.visual, {
+            now: sharedPlaybackResolveNow(this.context, state.visual)
+        });
+        this.animatedImageSharedElapsed = resolved.time;
+        this.hasReplicatedVisualState = true;
+        reanchorSharedPlaybackDelta(
+            this.context,
+            this.animatedImageSharedClockTracker
+        );
+        return true;
+    }
+
+    usesSharedVisualTime() {
+        const properties = this.context.getComponent?.()?.properties || {};
+        return properties.syncVisualTime !== false
+            && properties.sourceMode === 'asset'
+            && !!properties.asset
+            && classifyMediaScreenAsset(properties.asset) === 'image'
+            && usesSharedPlayback(this.context, true);
+    }
+
+    async _onReplicationRegistered(options = {}) {
+        await this.playback.onReplicationRegistered(options);
+        if (this.visualReplicationInitialized || !this.usesSharedVisualTime()) return true;
+        this.visualReplicationInitialized = true;
+        if (!this.context.replication?.isAuthority?.()) return true;
+        if (options.restored !== true && !this.hasReplicatedVisualState) {
+            this.animatedImageSharedElapsed = 0;
+            reanchorSharedPlaybackDelta(
+                this.context,
+                this.animatedImageSharedClockTracker
+            );
+        }
+        await this.context.replication.publishBaseline(
+            this.captureReplicatedState(),
+            options.restored === true ? { preserveRevision: true } : {}
+        );
+        return true;
+    }
+
+    validateReplicatedCommand(name, args) {
+        return this.playback.validateReplicatedCommand(name, args);
+    }
+
+    executeReplicatedCommand(name, args, source) {
+        return this.playback.executeReplicatedCommand(name, args, source);
+    }
+
+    requestCommand(name, args = {}, source = null) {
+        return this.playback.requestCommand(name, args, source);
     }
 
     _createFrame() {
@@ -319,7 +520,11 @@ export class MediaScreenComponentRuntime {
     async _prepareAnimatedImageDecoder(blob, mimeType, canvasContext, generation) {
         const Decoder = globalThis.ImageDecoder;
         if (!Decoder || !blob?.arrayBuffer || !canvasContext) return false;
-        const type = String(blob.type || mimeType || '').split(';', 1)[0].trim().toLowerCase();
+        const declaredType = String(mimeType || '').split(';', 1)[0].trim().toLowerCase();
+        const blobType = String(blob.type || '').split(';', 1)[0].trim().toLowerCase();
+        // Asset manifests often retain the precise image MIME while a
+        // transferred Blob is reconstructed as application/octet-stream.
+        const type = declaredType.startsWith('image/') ? declaredType : blobType;
         if (!type.startsWith('image/')) return false;
 
         let decoder = null;
@@ -327,6 +532,7 @@ export class MediaScreenComponentRuntime {
         try {
             const data = await blob.arrayBuffer();
             if (!this._isCurrent(generation)) return false;
+            const frameDurations = readAnimatedImageFrameDurations(data);
             decoder = new Decoder({ data, type });
             await decoder.tracks.ready;
             if (!this._isCurrent(generation)) return false;
@@ -344,6 +550,10 @@ export class MediaScreenComponentRuntime {
                 Number(frame.duration) / 1_000_000 || 0.1,
                 0.02
             );
+            this.animatedImageFrameDurations = frameDurations?.length === track.frameCount
+                ? frameDurations
+                : null;
+            this.animatedImageUniformFrameDuration = this.animatedImageFrameDuration;
             this.animatedImageRepetitionCount = Number.isFinite(track.repetitionCount)
                 ? Math.max(0, track.repetitionCount)
                 : Infinity;
@@ -389,7 +599,13 @@ export class MediaScreenComponentRuntime {
         video.playsInline = true;
         video.crossOrigin = 'anonymous';
         this.video = video;
+        this.playback.bindElement(video);
         this._applyPlaybackSettings();
+        this.playback.retryPending();
+        if (this.playback.desiredStatus === 'playing'
+            && this.context.replication?.isAuthority?.() === true) {
+            void this.playback.retryLocalPlayback();
+        }
         video.load();
         await waitForMediaMetadata(video);
         if (!this._isCurrent(generation)) return;
@@ -399,9 +615,9 @@ export class MediaScreenComponentRuntime {
         texture.magFilter = THREE.LinearFilter;
         texture.generateMipmaps = false;
         this._installTexture(texture, Math.max(1, video.videoWidth), Math.max(1, video.videoHeight));
-        if (properties.autoplay === true) {
+        if (properties.autoplay === true && !this.usesSharedPlayback()) {
             try {
-                await video.play();
+                await this.playback.play();
             } catch {
                 if (this._isCurrent(generation)) {
                     this.contentMessage = 'Autoplay is waiting for a user gesture';
@@ -624,10 +840,29 @@ export class MediaScreenComponentRuntime {
         if (this.destroyed) return;
         if (this.animatedImage && this.texture) {
             const elapsed = Math.max(0, Number(deltaTime) || 0);
-            this.animatedImageElapsed += elapsed;
             if (this.animatedImageDecoder) {
-                if (!this.animatedImageDecodePending
-                    && this.animatedImageElapsed >= this.animatedImageFrameDuration) {
+                if (this.animatedImageDecodePending) return;
+                const sharedElapsed = this._sharedAnimatedImageElapsed(elapsed);
+                if (Number.isFinite(sharedElapsed) && this.animatedImageFrameCount > 0) {
+                    const resolved = resolveAnimatedImageFrame(
+                        this.animatedImageFrameCount,
+                        this.animatedImageFrameDurations,
+                        this.animatedImageUniformFrameDuration
+                            || this.animatedImageFrameDuration,
+                        sharedElapsed,
+                        this.animatedImageRepetitionCount
+                    );
+                    this.animatedImageElapsed = resolved.elapsed;
+                    this.animatedImageCompletedRepetitions =
+                        resolved.completedRepetitions;
+                    if (resolved.frameIndex !== this.animatedImageFrameIndex) {
+                        void this._decodeAnimatedImageFrame(resolved.frameIndex);
+                    }
+                    return;
+                }
+
+                this.animatedImageElapsed += elapsed;
+                if (this.animatedImageElapsed >= this.animatedImageFrameDuration) {
                     const framesToAdvance = Math.floor(
                         this.animatedImageElapsed / this.animatedImageFrameDuration
                     );
@@ -663,7 +898,13 @@ export class MediaScreenComponentRuntime {
                     const nextFrame = absoluteFrame % this.animatedImageFrameCount;
                     void this._decodeAnimatedImageFrame(nextFrame);
                 }
-            } else if (elapsed <= 0 || this.animatedImageElapsed >= 1 / 30) {
+            } else {
+                // ImageDecoder is available in supported Electron builds and
+                // lets us select a clock-derived frame. The mounted <img>
+                // compatibility path cannot seek browser-owned animation, so
+                // it retains its historical local decoder cadence.
+                this.animatedImageElapsed += elapsed;
+                if (elapsed > 0 && this.animatedImageElapsed < 1 / 30) return;
                 this.animatedImageElapsed %= 1 / 30;
                 if (this.animatedImageCanvasContext && this.animatedImageSource) {
                     const canvas = this.animatedImageCanvasContext.canvas;
@@ -678,6 +919,19 @@ export class MediaScreenComponentRuntime {
                 this.texture.needsUpdate = true;
             }
         }
+    }
+
+    _sharedAnimatedImageElapsed(deltaTime = 0) {
+        if (!this.usesSharedVisualTime()) return null;
+        const mayAdvance = this.context.replication?.isAuthority?.() === true
+            || this.hasReplicatedVisualState;
+        if (!mayAdvance) return null;
+        this.animatedImageSharedElapsed += sharedPlaybackDelta(
+            this.context,
+            this.animatedImageSharedClockTracker,
+            deltaTime
+        );
+        return this.animatedImageSharedElapsed;
     }
 
     async _decodeAnimatedImageFrame(frameIndex) {
@@ -810,51 +1064,65 @@ export class MediaScreenComponentRuntime {
         return changed;
     }
 
-    _applyPlaybackSettings(component = this.context.getComponent()) {
+    _applyPlaybackSettings(
+        component = this.context.getComponent?.(),
+        { publish = false } = {}
+    ) {
+        // Rate and loop are logical authority state even when this peer has no
+        // bytes/element yet. Re-anchor and publish them before the local media
+        // guard so ready followers do not retain stale transport settings.
+        this.playback.syncAuthoredSettings({ publish });
         if (!this.video) return;
+        this._applyLocalPlaybackSettings(this.video, component);
+    }
+
+    _applyLocalPlaybackSettings(
+        element = this.video,
+        component = this.context.getComponent?.()
+    ) {
+        if (!element) return;
         const properties = component?.properties || {};
-        this.video.loop = properties.loop === true;
-        this.video.muted = this.context.isHostActive?.() === false
+        element.muted = this.context.isHostActive?.() === false
             ? true
             : properties.muted !== false;
         // The space authors this level; the device's own Sound setting scales it.
-        applyMediaElementVolume(this.video, finiteNumber(properties.volume, 1, 0, 1));
-        const rate = finiteNumber(properties.playbackRate, 1, 0.1, 4);
-        this.video.defaultPlaybackRate = rate;
-        this.video.playbackRate = rate;
+        applyMediaElementVolume(element, finiteNumber(properties.volume, 1, 0, 1));
     }
 
-    async play() {
-        if (!this.video) return false;
-        this._applyPlaybackSettings();
-        await this.video.play();
-        return true;
+    play(args = {}, source = null) {
+        return this.requestCommand('play', args, source);
     }
 
-    seek(value) {
-        return seekMediaElement(this.video, value);
+    seek(value, source = null) {
+        return this.requestCommand('seek', value, source);
     }
 
     getEditorState() {
-        return { playback: mediaPlaybackState(this.video) };
+        return this.playback.getEditorState();
     }
 
-    pause() {
-        if (!this.video) return false;
-        this.video.pause();
-        return true;
+    pause(args = {}, source = null) {
+        return this.requestCommand('pause', args, source);
     }
 
-    stop() {
-        if (!this.video) return false;
-        this.video.pause();
-        try { this.video.currentTime = 0; } catch { /* metadata can still be settling */ }
-        return true;
+    stop(args = {}, source = null) {
+        return this.requestCommand('stop', args, source);
     }
 
-    async toggle() {
-        if (!this.video) return false;
-        return !this.video.paused && !this.video.ended ? this.pause() : await this.play();
+    toggle(args = {}, source = null) {
+        return this.requestCommand('toggle', args, source);
+    }
+
+    replay(args = {}, source = null) {
+        return this.requestCommand('replay', args, source);
+    }
+
+    setPlaybackRate(args = {}, source = null) {
+        return this.requestCommand('set-rate', args, source);
+    }
+
+    setLoop(args = {}, source = null) {
+        return this.requestCommand('set-loop', args, source);
     }
 
     reload() {
@@ -885,16 +1153,42 @@ export class MediaScreenComponentRuntime {
         const rebuildKeys = [
             'sourceMode', 'url', 'pdfPage', 'width', 'height', 'fit', 'allowScripts'
         ];
-        const needsRebuild = before.asset?.hash !== next.asset?.hash ||
+        const assetChanged = before.asset?.hash !== next.asset?.hash;
+        const needsRebuild = assetChanged ||
             rebuildKeys.some((key) => before[key] !== next[key]);
         if (needsRebuild) {
+            if (assetChanged) {
+                this.animatedImageSharedElapsed = 0;
+                this.hasReplicatedVisualState = false;
+                this.visualReplicationInitialized = false;
+                this.animatedImageSharedClockTracker = {};
+            }
+            if (assetChanged) this.playback.stop();
             await this._rebuild();
+            if (assetChanged && (this.usesSharedPlayback() || this.usesSharedVisualTime())
+                && this.context.replication?.isAuthority?.() === true) {
+                if (next.autoplay === true && this.video) {
+                    await this.playback.play();
+                }
+                await this.context.replication.publishBaseline(
+                    this.captureReplicatedState());
+            }
             return;
         }
         this._applyTransform(nextComponent);
-        this._applyPlaybackSettings(nextComponent);
-        if (next.autoplay === true && this.video?.paused) {
-            try { await this.video.play(); } catch { /* a gesture may still be required */ }
+        const settingsChanged = before.loop !== next.loop
+            || before.playbackRate !== next.playbackRate;
+        this._applyPlaybackSettings(nextComponent, { publish: settingsChanged });
+        if (next.autoplay === true && before.autoplay !== true && this.video?.paused
+            && (!this.usesSharedPlayback()
+                || this.context.replication?.isAuthority?.() === true)) {
+            try {
+                await this.playback.play();
+                if (this.usesSharedPlayback()) {
+                    await this.context.replication.publishBaseline(
+                        this.captureReplicatedState());
+                }
+            } catch { /* a gesture may still be required */ }
         }
     }
 
@@ -917,13 +1211,17 @@ export class MediaScreenComponentRuntime {
         this.animatedImageFrameCount = 0;
         this.animatedImageFrameIndex = 0;
         this.animatedImageFrameDuration = 0;
+        this.animatedImageFrameDurations = null;
+        this.animatedImageUniformFrameDuration = 0;
         this.animatedImageRepetitionCount = Infinity;
         this.animatedImageCompletedRepetitions = 0;
+        this.animatedImageSharedClockTracker = {};
         this.animatedImage = false;
         this.animatedImageSource = null;
         this.animatedImageCanvasContext = null;
         this.animatedImageElapsed = 0;
         if (this.video) {
+            this.playback.unbindElement(this.video);
             try { this.video.pause(); } catch { /* already stopped */ }
             this.video.removeAttribute('src');
             try { this.video.load(); } catch { /* already detached */ }
@@ -963,13 +1261,16 @@ export class MediaScreenComponentRuntime {
     async destroy() {
         this.destroyed = true;
         await this._reset();
+        this.playback.destroy();
     }
 }
 
 export function createMediaScreenComponentDefinition() {
-    const invoke = (method, label) => ({
+    const invoke = (command, label) => ({
         displayName: label,
-        execute(runtime, args) { return runtime[method](args); }
+        execute(runtime, args, _context, source) {
+            return runtime.requestCommand(command, args, source);
+        }
     });
     return {
         type: 'media-screen',
@@ -1002,6 +1303,8 @@ export function createMediaScreenComponentDefinition() {
             rotationZ: 0,
             pdfPage: 1,
             autoplay: false,
+            syncPlayback: true,
+            syncVisualTime: true,
             loop: false,
             muted: true,
             volume: 1,
@@ -1073,6 +1376,18 @@ export function createMediaScreenComponentDefinition() {
                 type: 'boolean', label: 'Autoplay video',
                 visibleWhen: { property: 'sourceMode', equals: 'asset' }
             },
+            syncPlayback: {
+                type: 'boolean',
+                label: 'Synchronize video',
+                visibleWhen: { property: 'sourceMode', equals: 'asset' },
+                description: 'Aligns video transport and position for visitors; playback permission remains local.'
+            },
+            syncVisualTime: {
+                type: 'boolean',
+                label: 'Synchronize animation',
+                visibleWhen: { property: 'sourceMode', equals: 'asset' },
+                description: 'Aligns animated image frames to the shared space clock for every visitor.'
+            },
             loop: {
                 type: 'boolean', label: 'Loop video',
                 visibleWhen: { property: 'sourceMode', equals: 'asset' }
@@ -1100,13 +1415,27 @@ export function createMediaScreenComponentDefinition() {
                 description: 'Applies only after this client chooses Load website; same-origin access stays disabled.'
             }
         },
+        replication: createSharedPlaybackReplication({
+            commands: [
+                'play', 'pause', 'stop', 'toggle', 'seek', 'replay',
+                'set-rate', 'set-loop'
+            ],
+            snapshotHz: 2,
+            validateState: validateSharedMediaPlaybackState
+        }),
         actions: {
             play: invoke('play', 'Play media'),
             pause: invoke('pause', 'Pause media'),
             stop: invoke('stop', 'Stop media'),
             toggle: invoke('toggle', 'Toggle media'),
             seek: invoke('seek', 'Seek media'),
-            reload: invoke('reload', 'Reload content')
+            replay: invoke('replay', 'Replay media'),
+            setPlaybackRate: invoke('set-rate', 'Set playback rate'),
+            setLoop: invoke('set-loop', 'Set media loop'),
+            reload: {
+                displayName: 'Reload content',
+                execute(runtime) { return runtime.reload(); }
+            }
         },
         runtimeControls: [{
             type: 'time-progress',

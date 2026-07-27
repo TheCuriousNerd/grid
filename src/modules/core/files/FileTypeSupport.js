@@ -245,7 +245,10 @@ function skipGifSubBlocks(bytes, offset) {
 // Locate the GIF block stream and any recognized animation-loop extensions.
 // Parsing block boundaries avoids accidentally matching NETSCAPE2.0 inside
 // compressed image bytes.
-function inspectGifLoopExtensions(bytes) {
+function inspectGifLoopExtensions(bytes, {
+    collectFrameDurations = false,
+    maximumFrameDurations = 4096
+} = {}) {
     if (bytes.length < 13 || fourCC(bytes, 0) !== 'GIF8') return null;
 
     const packed = bytes[10];
@@ -256,8 +259,16 @@ function inspectGifLoopExtensions(bytes) {
     if (dataOffset > bytes.length) return null;
 
     const loopExtensions = [];
+    const frameDurations = collectFrameDurations ? [] : null;
+    let frameDurationsComplete = true;
+    let pendingFrameDuration = null;
     let offset = dataOffset;
+    let blockCount = 0;
     while (offset < bytes.length) {
+        // A valid 4096-frame timing table plus metadata stays far below this.
+        // Refuse a malicious stream of tiny blocks rather than monopolizing
+        // the renderer while inspecting a preview.
+        if (++blockCount > 65536) return null;
         const marker = bytes[offset];
         if (marker === 0x3b) break; // trailer
 
@@ -266,6 +277,15 @@ function inspectGifLoopExtensions(bytes) {
             const label = bytes[offset + 1];
             const firstBlockOffset = offset + 2;
             const firstBlockSize = bytes[firstBlockOffset];
+            if (collectFrameDurations && label === 0xf9 && firstBlockSize === 4
+                && firstBlockOffset + 5 < bytes.length) {
+                const delayCentiseconds = bytes[firstBlockOffset + 2]
+                    | (bytes[firstBlockOffset + 3] << 8);
+                pendingFrameDuration = Math.max(
+                    delayCentiseconds > 0 ? delayCentiseconds / 100 : 0.1,
+                    0.02
+                );
+            }
             if (label === 0xff && firstBlockSize === 11
                 && firstBlockOffset + 12 <= bytes.length) {
                 const idOffset = firstBlockOffset + 1;
@@ -284,10 +304,22 @@ function inspectGifLoopExtensions(bytes) {
 
             offset = skipGifSubBlocks(bytes, firstBlockOffset);
             if (offset === null) return null;
+            // A Graphic Control Extension applies to the next rendered block.
+            // Plain Text is rendered too, so it consumes a pending delay just
+            // like an image descriptor would.
+            if (label === 0x01) pendingFrameDuration = null;
             continue;
         }
 
         if (marker === 0x2c) { // image descriptor
+            if (collectFrameDurations) {
+                if (frameDurations.length < maximumFrameDurations) {
+                    frameDurations.push(pendingFrameDuration ?? 0.1);
+                } else {
+                    frameDurationsComplete = false;
+                }
+                pendingFrameDuration = null;
+            }
             if (offset + 10 > bytes.length) return null;
             const imagePacked = bytes[offset + 9];
             const localColorTableSize = (imagePacked & 0x80)
@@ -303,7 +335,90 @@ function inspectGifLoopExtensions(bytes) {
         return null;
     }
 
-    return { dataOffset, loopExtensions };
+    return {
+        dataOffset,
+        loopExtensions,
+        frameDurations,
+        frameDurationsComplete
+    };
+}
+
+/**
+ * Read GIF frame delays from the lightweight block stream without decoding
+ * thousands of pixel frames up front. null means malformed input or a timing
+ * table larger than the caller's bound; callers can retain a uniform-cadence
+ * synchronized fallback in that case.
+ */
+export function readGifFrameDurations(rawBytes, maximumFrames = 4096) {
+    const bytes = rawBytes instanceof Uint8Array
+        ? rawBytes
+        : ArrayBuffer.isView(rawBytes)
+            ? new Uint8Array(rawBytes.buffer, rawBytes.byteOffset, rawBytes.byteLength)
+            : rawBytes instanceof ArrayBuffer
+                ? new Uint8Array(rawBytes)
+                : null;
+    const maximum = Number.isSafeInteger(maximumFrames) && maximumFrames > 0
+        ? maximumFrames
+        : 4096;
+    if (!bytes) return null;
+    const inspected = inspectGifLoopExtensions(bytes, {
+        collectFrameDurations: true,
+        maximumFrameDurations: maximum
+    });
+    if (!inspected?.frameDurationsComplete || !inspected.frameDurations?.length) return null;
+    return inspected.frameDurations;
+}
+
+/**
+ * Read APNG fcTL delays without decoding pixel frames. PNG integers are
+ * network-order; a zero delay denominator means 100 per the APNG format.
+ */
+export function readAnimatedPngFrameDurations(rawBytes, maximumFrames = 4096) {
+    const bytes = rawBytes instanceof Uint8Array
+        ? rawBytes
+        : ArrayBuffer.isView(rawBytes)
+            ? new Uint8Array(rawBytes.buffer, rawBytes.byteOffset, rawBytes.byteLength)
+            : rawBytes instanceof ArrayBuffer
+                ? new Uint8Array(rawBytes)
+                : null;
+    const maximum = Number.isSafeInteger(maximumFrames) && maximumFrames > 0
+        ? maximumFrames
+        : 4096;
+    if (!bytes || bytes.length < 20 || !isPngSignature(bytes)) return null;
+
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const durations = [];
+    let expectedFrames = null;
+    let offset = 8;
+    let chunkCount = 0;
+    while (offset + 12 <= bytes.length) {
+        if (++chunkCount > 65536) return null;
+        const length = view.getUint32(offset);
+        const type = fourCC(bytes, offset + 4);
+        const dataOffset = offset + 8;
+        const next = dataOffset + length + 4;
+        if (!Number.isSafeInteger(next) || next <= offset || next > bytes.length) return null;
+        if (type === 'acTL') {
+            if (length < 8) return null;
+            expectedFrames = view.getUint32(dataOffset);
+            if (!expectedFrames || expectedFrames > maximum) return null;
+        } else if (type === 'fcTL') {
+            if (length < 26 || durations.length >= maximum) return null;
+            const numerator = view.getUint16(dataOffset + 20);
+            const denominator = view.getUint16(dataOffset + 22) || 100;
+            durations.push(Math.max(numerator / denominator, 0.02));
+        } else if (type === 'IEND') {
+            break;
+        }
+        offset = next;
+    }
+    if (!expectedFrames || durations.length !== expectedFrames) return null;
+    return durations;
+}
+
+export function readAnimatedImageFrameDurations(rawBytes, maximumFrames = 4096) {
+    return readGifFrameDurations(rawBytes, maximumFrames)
+        || readAnimatedPngFrameDurations(rawBytes, maximumFrames);
 }
 
 // Browsers do not expose a loop property for HTMLImageElement. Rewrite only

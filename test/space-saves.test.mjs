@@ -3540,6 +3540,7 @@ test('shared visual toggles travel with transform property patches', async () =>
         mimeType: 'model/gltf-binary',
         visible: true,
         bob: true,
+        presentationEpoch: 1234,
         showNameTag: false,
         showModel: true
     });
@@ -3558,6 +3559,7 @@ test('shared visual toggles travel with transform property patches', async () =>
     assert.deepEqual(outgoing.payload.properties, {
         visible: true,
         bob: true,
+        presentationEpoch: 1234,
         showNameTag: false,
         modelUpAxis: null,
         showModel: true
@@ -3566,11 +3568,18 @@ test('shared visual toggles travel with transform property patches', async () =>
     await harness.manager._applyDeltaLive({
         action: 'move',
         entityId: model.id,
-        properties: { visible: false, bob: false, showNameTag: true, showModel: false }
+        properties: {
+            visible: false,
+            bob: false,
+            presentationEpoch: 5678,
+            showNameTag: true,
+            showModel: false
+        }
     }, PERSONAL_LAYER);
     assert.equal(model.data.visible, false);
     assert.equal(model.mesh.visible, false);
     assert.equal(model.data.bob, false);
+    assert.equal(model.data.presentationEpoch, 5678);
     assert.equal(model.data.showNameTag, true);
     assert.equal(model.data.showModel, false);
     assert.equal(nameTagUpdates, 1);

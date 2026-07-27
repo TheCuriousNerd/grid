@@ -3,8 +3,9 @@
 ## Status and scope
 
 `core.physics` is Grid's implemented, bounded CPU foundation for spatial
-queries, local rigid-body simulation, simple constraints, and capsule character
-movement. It is intentionally smaller than a production game-physics engine.
+queries, authoritative dynamic rigid-body simulation, local simple constraints,
+and capsule character movement. It is intentionally smaller than a production
+game-physics engine.
 The service establishes shared shape, filter, ownership, lifecycle, fixed-clock,
 and persistence contracts so components do not each invent collision behavior.
 
@@ -230,7 +231,7 @@ orphaned solver object.
 ## Persistence and authority
 
 Only authored component configuration follows the existing object/space
-persistence and synchronization path. `serializeConfiguration(ownerToken)`
+persistence path. `serializeConfiguration(ownerToken)`
 reports that owner's raw API-created proxy/body/joint/controller configuration
 for diagnostics/export;
 it omits the implicit ground and component-managed resources because their
@@ -240,11 +241,32 @@ excluded. Grid does not serialize or sync
 body velocities, forces, sleep timers, contact caches, collision/trigger
 queues, controller grounding, accumulated fixed time, or interpolation state.
 
-Physics simulation is currently local authority. Peers that receive the same
-configuration simulate independently; collision and trigger events are not an
-authoritative replicated event stream. Gameplay that requires shared outcomes,
-rollback, prediction, or reconnect recovery needs a later multiplayer authority
-contract.
+Dynamic Rigid Body components synchronize by default when a signed layer owner
+exists. The owner alone simulates the dynamic body and publishes bounded 10 Hz
+position, rotation, velocity, angular-velocity, and sleep state. Visitors hold a
+kinematic proxy and interpolate with a 100 ms presentation delay; late join and
+reconnect converge from periodic baselines. Apply Force, Apply Impulse, and
+Wake are signed owner-authored commands checked against the same object-mutation
+permission boundary as component edits. `syncSimulation: false` restores
+independent local simulation.
+
+Each destination has its own outbound instance bucket, while the global and
+space buckets remain aggregate caps. Fan-out and maintenance order rotate on
+successive sweeps, so pressure may reduce update frequency but does not
+permanently favor one follower by peer-ID sort order. Stale departed-peer
+streams and their bucket state are pruned after the replication packet-age
+window.
+
+Shared motion is transient rather than a stream of persistent transform
+patches. The runtime keeps the authored transform as the persistence view, so a
+physics frame cannot rewrite a save; a deliberate external transform edit
+re-bases the body and resets velocity at that commit boundary.
+
+Static and kinematic bodies, joints, and character controllers remain local
+simulation. Collision and trigger events are not an authoritative replicated
+event stream. Gameplay that needs rollback, client prediction, shared
+controller intent, or authoritative contact events still needs a later
+multiplayer contract.
 
 ## Profiling and budgets
 

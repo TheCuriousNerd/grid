@@ -12,6 +12,8 @@ import {
     Entity,
     claimParentAttachmentPose,
     clearEntityPersistenceTransform,
+    getEntityPresentationBob,
+    getEntityPresentationSpin,
     releaseParentAttachmentPose,
     setEntityPersistenceTransform
 } from '../src/modules/core/entities/Entity.js';
@@ -490,6 +492,88 @@ test('a parented object keeps spinning and animating inside its attachment frame
     assert.ok(child.mesh.position.distanceTo(new THREE.Vector3(5, 2, 0)) < 1e-9,
         'a behavior offset applies inside the attachment frame');
     clearEntityPersistenceTransform(child, runtime);
+});
+
+test('ambient spin and bob resolve to one authority-anchored presentation phase', () => {
+    const clock = { now: 20 };
+    const grid = {
+        modules: {
+            get: (id) => id === 'core.components'
+                ? {
+                    api: {
+                        getSharedPresentationTime: () => ({
+                            time: clock.now,
+                            synchronized: true,
+                            source: 'replicated-authority'
+                        })
+                    }
+                }
+                : null
+        }
+    };
+    const data = {
+        rotate: true,
+        rotationSpeed: 90,
+        bob: true,
+        presentationEpoch: 10_000
+    };
+    const first = new Entity('aligned-first', 'core:cube', { ...data }, grid);
+    const second = new Entity('aligned-second', 'core:cube', { ...data }, grid);
+    first.mesh = new THREE.Object3D();
+    second.mesh = new THREE.Object3D();
+
+    first.onUpdate(1 / 30);
+    second.onUpdate(1 / 144);
+    assert.ok(Math.abs(
+        getEntityPresentationSpin(first).y
+        - getEntityPresentationSpin(second).y
+    ) < 1e-12);
+    assert.ok(Math.abs(
+        getEntityPresentationBob(first)
+        - getEntityPresentationBob(second)
+    ) < 1e-12);
+
+    clock.now += 0.75;
+    first.onUpdate(0);
+    second.onUpdate(1);
+    assert.ok(Math.abs(
+        getEntityPresentationSpin(first).y
+        - getEntityPresentationSpin(second).y
+    ) < 1e-12, 'different render deltas cannot split the shared phase');
+    assert.ok(Math.abs(
+        getEntityPresentationBob(first)
+        - getEntityPresentationBob(second)
+    ) < 1e-12);
+});
+
+test('ambient motion retains accumulated delta until an authority phase arrives', () => {
+    const grid = {
+        modules: {
+            get: (id) => id === 'core.components'
+                ? {
+                    api: {
+                        getSharedPresentationTime: () => ({
+                            time: 9_999,
+                            synchronized: false,
+                            source: 'local-fallback'
+                        })
+                    }
+                }
+                : null
+        }
+    };
+    const entity = new Entity('offline-ambient', 'core:cube', {
+        rotate: true,
+        rotationSpeed: 60,
+        presentationEpoch: 1_000
+    }, grid);
+    entity.mesh = new THREE.Object3D();
+
+    entity.onUpdate(0.25);
+    entity.onUpdate(0.5);
+    assert.ok(Math.abs(
+        getEntityPresentationSpin(entity).y - THREE.MathUtils.degToRad(45)
+    ) < 1e-12);
 });
 
 /**
