@@ -211,6 +211,16 @@ test('shared input is bounded, normalized, ordered, and rate limited', () => {
     );
     assert.equal(normalizeSharedBrowserInput({ type: 'pointerMove', x: -1, y: 0 }), null);
     assert.equal(normalizeSharedBrowserInput({ type: 'paste', text: 'secret' }), null);
+    assert.equal(normalizeSharedBrowserInput({
+        type: 'keyDown',
+        key: 'A\0B',
+        code: 'KeyA'
+    }), null);
+    assert.equal(normalizeSharedBrowserInput({
+        type: 'keyUp',
+        key: 'A',
+        code: 'KeyA\0'
+    }), null);
 
     assert.equal(validateSharedBrowserInputEnvelope(inputEnvelope(1), {
         shareId: SHARE_ID,
