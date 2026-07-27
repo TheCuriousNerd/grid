@@ -315,6 +315,73 @@ export class AvatarEntity extends Entity {
         return new THREE.RingGeometry(inner, outer, segments, 1, 0, sweep);
     }
 
+    // Marks that share a shape share its geometry, and marks that share a
+    // (role, opacity) pair share a material. A dense pattern is 40-odd meshes
+    // over a handful of GPU resources rather than 40 of each.
+    _layerResources(colors) {
+        const geometries = new Map();
+        const materials = new Map();
+        // Keys are exact: a uniform layer's marks all share one shape and one
+        // material, which is where the sharing actually pays. Seeded per-mark
+        // variation legitimately needs its own resources, and the primitive
+        // budget is what bounds how many that can be. Rounding the keys instead
+        // would quietly shift authored radii and opacities off their values.
+        return {
+            ring: (inner, outer, sweep) => {
+                const key = `r${inner.toFixed(5)}:${outer.toFixed(5)}:${sweep.toFixed(5)}`;
+                let geometry = geometries.get(key);
+                if (!geometry) {
+                    geometry = this._ringGeometry(inner, outer, sweep);
+                    geometries.set(key, geometry);
+                }
+                return geometry;
+            },
+            circle: (radius) => {
+                const key = `c${radius.toFixed(5)}`;
+                let geometry = geometries.get(key);
+                if (!geometry) {
+                    geometry = new THREE.CircleGeometry(radius, 14);
+                    geometries.set(key, geometry);
+                }
+                return geometry;
+            },
+            material: (role, opacity) => {
+                const key = `${role}:${opacity.toFixed(5)}`;
+                let material = materials.get(key);
+                if (!material) {
+                    material = this._discMaterial(role, colors[role], opacity);
+                    materials.set(key, material);
+                }
+                return material;
+            }
+        };
+    }
+
+    // A regular polygon ring, built as a closed strip between an inner and an
+    // outer n-gon. Circles cannot express this, and it is what makes the
+    // polygonal identity patterns read as machined rather than drawn.
+    _polygonGeometry(inner, outer, sides) {
+        const positions = [];
+        const step = Math.PI * 2 / sides;
+        for (let i = 0; i < sides; i++) {
+            const a = i * step;
+            const b = (i + 1) * step;
+            const ix1 = Math.cos(a) * inner, iy1 = Math.sin(a) * inner;
+            const ox1 = Math.cos(a) * outer, oy1 = Math.sin(a) * outer;
+            const ix2 = Math.cos(b) * inner, iy2 = Math.sin(b) * inner;
+            const ox2 = Math.cos(b) * outer, oy2 = Math.sin(b) * outer;
+            positions.push(
+                ix1, iy1, 0, ox1, oy1, 0, ox2, oy2, 0,
+                ix1, iy1, 0, ox2, oy2, 0, ix2, iy2, 0
+            );
+        }
+        const geometry = new THREE.BufferGeometry();
+        geometry.setAttribute('position',
+            new THREE.BufferAttribute(new Float32Array(positions), 3));
+        geometry.computeVertexNormals();
+        return geometry;
+    }
+
     /**
      * Rasterize the shared pattern descriptors. One geometry and one material
      * per role are shared across a layer's primitives, so a dense pattern
@@ -335,58 +402,57 @@ export class AvatarEntity extends Entity {
             identityTrack = mesh;
         };
 
+        const pool = this._layerResources(colors);
         for (const layer of layers) {
-            const material = this._discMaterial(
-                layer.role, colors[layer.role], layer.opacity);
             let parent = this._discFaceVisuals;
             if (layer.spin) {
                 parent = new THREE.Group();
                 parent.userData.avatarDiscRotation = layer.spin;
                 this._discFaceVisuals.add(parent);
             }
+            // A layer may be eccentric; its own group carries that offset so
+            // the spin still turns about the layer's centre, not the disc's.
+            if (layer.cx || layer.cz) {
+                const offset = new THREE.Group();
+                offset.position.x = layer.cx * radius;
+                offset.position.z = layer.cz * radius;
+                parent.add(offset);
+                parent = offset;
+            }
 
             if (layer.kind === 'disc') {
-                const mesh = this._flatMesh(
-                    new THREE.CircleGeometry(layer.outer * radius, 24),
-                    material, y, parent);
+                const mesh = this._flatMesh(pool.circle(layer.outer * radius),
+                    pool.material(layer.role, layer.opacity), y, parent);
                 considerIdentity(mesh, layer, layer.outer);
-            } else if (layer.kind === 'ring') {
-                const geometry = this._ringGeometry(
-                    layer.inner * radius, layer.outer * radius, layer.sweep);
-                const mesh = this._flatMesh(geometry, material, y, parent);
-                mesh.rotation.z = layer.start;
+            } else if (layer.kind === 'polygon') {
+                const mesh = this._flatMesh(
+                    this._polygonGeometry(layer.inner * radius, layer.outer * radius,
+                        layer.sides),
+                    pool.material(layer.role, layer.opacity), y, parent);
+                mesh.rotation.z = layer.rotation;
                 considerIdentity(mesh, layer, layer.outer);
             } else if (layer.kind === 'dots') {
-                const geometry = new THREE.CircleGeometry(layer.size * radius, 12);
                 let first = null;
-                for (let i = 0; i < layer.count; i++) {
-                    const angle = layer.offset + i * layer.step;
-                    const dot = this._flatMesh(geometry, material, y, parent);
-                    dot.position.x = Math.cos(angle) * layer.radius * radius;
-                    dot.position.z = -Math.sin(angle) * layer.radius * radius;
+                for (const mark of layer.marks) {
+                    const dot = this._flatMesh(pool.circle(mark.size * radius),
+                        pool.material(mark.role, mark.opacity), y, parent);
+                    dot.position.x = Math.cos(mark.angle) * mark.radius * radius;
+                    dot.position.z = -Math.sin(mark.angle) * mark.radius * radius;
                     first = first || dot;
                 }
-                considerIdentity(first, layer, layer.radius);
+                considerIdentity(first, layer, layer.outer ?? 0.5);
             } else if (layer.kind === 'arcs') {
-                const geometry = this._ringGeometry(
-                    layer.inner * radius, layer.outer * radius, layer.sweep);
-                const altMaterial = layer.altRole
-                    ? this._discMaterial(layer.altRole, colors[layer.altRole],
-                        layer.altOpacity)
-                    : null;
                 let base = null;
-                for (let i = 0; i < layer.count; i++) {
-                    const alternate = altMaterial
-                        && i % layer.altEvery === layer.altOffset % layer.altEvery;
-                    // A mesh rotated about its own normal is the same arc the
-                    // old code baked into a per-segment thetaStart, minus the
-                    // per-segment geometry.
-                    const arc = this._flatMesh(geometry,
-                        alternate ? altMaterial : material, y, parent);
-                    arc.rotation.z = layer.offset + i * layer.step;
-                    if (!alternate) base = base || arc;
+                for (const mark of layer.marks) {
+                    // A mesh rotated about its own normal is the same arc a
+                    // baked per-mark thetaStart would give, minus the geometry.
+                    const arc = this._flatMesh(
+                        pool.ring(mark.inner * radius, mark.outer * radius, mark.sweep),
+                        pool.material(mark.role, mark.opacity), y, parent);
+                    arc.rotation.z = mark.start;
+                    if (mark.role === layer.role) base = base || arc;
                 }
-                considerIdentity(base, layer, layer.outer);
+                considerIdentity(base || null, layer, layer.outer);
             }
             y += 0.0006;
         }

@@ -322,8 +322,12 @@ const BUILT_IN_HELP_PAGES = [
                     upgrade a passwordless guest, change your password, or export an encrypted profile backup.</li>
                 <li><strong>Avatar</strong> — shape your identity disc from a gallery of patterns, each
                     previewed in your own colors. <strong>Signature</strong> is generated from your public
-                    key, so no other identity can produce it; rerolling walks to a different arrangement of
-                    the same key, and peers rebuild it locally rather than receiving the layout. Layer an
+                    key, so no other identity can produce it. Your key first picks a structure — Telemetry,
+                    Bold, Weave, Strata, Burst, Constellation, Orbital, Sector, Nested, or Split — and then
+                    fills in its details, so two people usually differ in kind rather than only in degree.
+                    The variant readout names the structure you landed on; rerolling walks to a different
+                    arrangement of the same key, and peers rebuild it locally rather than receiving the
+                    layout. Layer an
                     <strong>ambient effect</strong> over any pattern — Bloom, Pulse, Scan, Echo, Flicker,
                     Column, or Satellites — and scale them all with Intensity. Effects run on their own
                     clock, so a frozen pattern with a live effect is a valid combination. Then tune shell,
