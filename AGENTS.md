@@ -1112,12 +1112,12 @@ in addition to the ordinary panel empirical contracts at the top of this guide.
     profile, and are re-normalized on read so a preset written before a schema
     field existed comes back complete.
   - Appearance no longer rides the 10 Hz tick. `PresenceManager` splits the
-    broadcast: a motion tick carries `MOTION_FIELDS` only, and the complete
-    presence goes out on change, when a peer joins, on reconnect, and on the
-    `APPEARANCE_HEARTBEAT_MS` heartbeat. Measured 10.1 KB/s → 3.7 KB/s per
-    peer, and — the reason it was done — appearance size no longer multiplies
-    by ten, so the disc schema is free to grow.
-    Three invariants hold this together:
+    broadcast: a motion tick carries pose/gaze/speaking plus a short identity
+    key, and the complete presence goes out on change, when a peer joins, on
+    reconnect, and on the `APPEARANCE_HEARTBEAT_MS` heartbeat. The reason it
+    was done: appearance size no longer multiplies by ten, so the disc schema
+    is free to grow.
+    Invariants that hold this together:
     - **The receiver MERGES.** `_handlePresenceUpdate` folds each payload onto
       the stored record. Replacing would blank a peer's name, colour, disc and
       activity nine ticks in ten — and `activity` is what decides both avatar
@@ -1125,6 +1125,27 @@ in addition to the ordinary panel empirical contracts at the top of this guide.
     - **The first broadcast of a session is always complete**, as is the first
       one after a reconnect. A peer cannot interpolate someone it has never
       been introduced to.
+    - **Motion ticks identify by `k`**, `shortPresenceKey(publicKey)` — the
+      `'04' + 16 hex` prefix, 64 bits. Receivers learn short→full from any
+      packet carrying the full key and DROP ticks for unlearned prefixes (the
+      heartbeat introduces their owner within seconds); departure forgets the
+      mapping. Presence broadcasts are unsigned either way, so the prefix
+      weakens nothing. The mapping never keys a record — `remotePresences`
+      stays keyed by the full public key.
+    - **An unmoving avatar sends no motion ticks.** The tick is suppressed
+      when its rounded wire form is unchanged; the signature is the serialized
+      payload, so camera jitter below the rounding step cannot defeat it and
+      any rendered change (pose, gaze, speaking) restarts the stream. Nothing
+      sweeps presences by time — removal is event-driven — so the appearance
+      heartbeat is the only liveness an idle peer needs.
+    - **Speaking stays explicit on every tick.** Under merge semantics an
+      omitted field means "unchanged", so omitting `speaking:false` would
+      leave a peer's rings on forever. Gaze, by contrast, is replaced
+      wholesale, which is what lets an unset target be omitted AND clear.
+      `audioLevel` rides only while speaking, so the receive boundary enforces
+      the pairing: merging a `speaking:false` payload zeroes the stored level.
+      The party HUD meters that stored level without consulting `speaking`,
+      and the merge alone would freeze it at the last spoken value.
     - **No revision counter on the wire.** A per-session counter resets when
       the manager is rebuilt — a module reload is enough — so a receiver
       cannot treat it as monotonic. If appearance ever outgrows what a
@@ -1132,10 +1153,6 @@ in addition to the ordinary panel empirical contracts at the top of this guide.
       content hash plus a request for the body, not a counter.
     Motion coordinates are rounded on the wire (millimetres, milliradians);
     an unrounded double is ~19 characters of precision nothing resolves.
-    The remaining per-tick cost is dominated by `publicKey`, 132 characters
-    on every packet. Replacing it with a session-scoped id is the next lever,
-    and it is a protocol change: presence is keyed by public key throughout,
-    including across the mesh relay.
   - An unknown or missing `effect` / `motionStyle` resolves to the inert
     default, so profiles written before either existed keep looking and moving
     exactly the way they did.

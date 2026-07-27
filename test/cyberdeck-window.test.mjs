@@ -2840,60 +2840,73 @@ test('seeded identity opacities come off a ladder so materials stay shared', () 
     }
 });
 
-test('presence sends appearance on change, not on every tick', () => {
-    const sent = [];
+const PRESENCE_TEST_KEY = '04' + 'abcd0123'.repeat(16);
+
+function makePresenceSender(sent, statusRef = { value: 'connected' }) {
     const manager = new PresenceManager({
         modules: {
             get: (id) => id === 'core.network' ? {
                 api: {
-                    getConnectionStatus: () => 'connected',
+                    getConnectionStatus: () => statusRef.value,
                     broadcast: (message) => sent.push(structuredClone(message.payload))
                 }
             } : null
         }
     });
     manager.localPresence = {
-        publicKey: '04sender', userId: 'sender', name: 'Sender', color: '#aa2244',
+        publicKey: PRESENCE_TEST_KEY, userId: 'sender', name: 'Sender', color: '#aa2244',
         avatarDisc: normalizeAvatarDisc({ style: 'orbit' }, '#aa2244'),
         bio: 'hello', availability: 'online', status: 'online',
         activity: { context: 'plaza' },
         position: { x: 1.23456789, y: 0.3, z: 2 }, rotation: { y: 0.123456789 },
-        gaze: { pitch: 0.98765432, target: null }, speaking: false, audioLevel: 0.5555
+        gaze: { pitch: 0.98765432, target: null, entityId: null },
+        speaking: false, audioLevel: 0.5555
     };
     manager._updateLocalPositionFromCamera = () => {};
     manager._getLayerListSnapshot = () => [];
+    return manager;
+}
+
+test('presence sends appearance on change, not on every tick', () => {
+    const sent = [];
+    const manager = makePresenceSender(sent);
 
     // The first broadcast has to be complete — a peer cannot interpolate
     // someone it has never been introduced to.
     manager._broadcastPresence();
     assert.equal(sent[0].name, 'Sender');
     assert.ok(sent[0].avatarDisc, 'first broadcast carries appearance');
+    assert.equal(sent[0].publicKey, PRESENCE_TEST_KEY,
+        'and the full key, which is what introduces the short one');
 
-    // Subsequent ticks carry motion only.
-    for (let i = 0; i < 12; i++) manager._broadcastPresence();
-    const ticks = sent.slice(1);
-    assert.equal(ticks.length, 12);
-    for (const tick of ticks) {
-        assert.equal(tick.name, undefined, 'a motion tick carries no appearance');
-        assert.equal(tick.avatarDisc, undefined);
-        assert.equal(tick.bio, undefined);
-        assert.equal(tick.activity, undefined);
-        assert.ok(tick.publicKey && tick.position, 'but still identifies and places');
-    }
-    // Coordinates are rounded on the wire: nine ticks in ten are floats, and
-    // an unrounded double is ~19 characters of invisible precision.
-    assert.equal(ticks[0].position.x, 1.235);
-    assert.equal(ticks[0].rotation.y, 0.1235);
-    assert.equal(ticks[0].gaze.pitch, 0.9877);
-    assert.equal(ticks[0].gaze.target, null, 'and the rest of gaze survives rounding');
+    // Subsequent ticks carry motion only, identified by the short key alone.
+    manager._broadcastPresence();
+    const tick = sent[1];
+    assert.equal(tick.name, undefined, 'a motion tick carries no appearance');
+    assert.equal(tick.avatarDisc, undefined);
+    assert.equal(tick.bio, undefined);
+    assert.equal(tick.activity, undefined);
+    assert.equal(tick.publicKey, undefined,
+        'the 132-character key does not ride ten times a second');
+    assert.equal(tick.userId, undefined);
+    assert.equal(tick.timestamp, undefined, 'nothing reads a tick timestamp');
+    assert.equal(tick.k, PRESENCE_TEST_KEY.slice(0, 18));
+
+    // Coordinates are rounded on the wire — an unrounded double is ~19
+    // characters of invisible precision — and unset gaze target/entityId are
+    // omitted rather than serialized as nulls.
+    assert.equal(tick.position.x, 1.235);
+    assert.equal(tick.rotation.y, 0.1235);
+    assert.equal(tick.gaze.pitch, 0.9877);
+    assert.ok(!('target' in tick.gaze) && !('entityId' in tick.gaze));
+    assert.equal(tick.speaking, false, 'speaking stays explicit — merge cannot clear it');
+    assert.ok(!('audioLevel' in tick), 'audioLevel only matters while speaking');
 
     // An appearance edit puts the whole presence on the very next tick.
     sent.length = 0;
     manager._onProfileUpdated({ name: 'Renamed' });
     manager._broadcastPresence();
     assert.equal(sent[0].name, 'Renamed');
-    manager._broadcastPresence();
-    assert.equal(sent[1].name, undefined, 'and then goes quiet again');
 
     // So does a peer arriving, who has never heard any of it.
     sent.length = 0;
@@ -2902,27 +2915,54 @@ test('presence sends appearance on change, not on every tick', () => {
     assert.equal(sent[0].name, 'Renamed');
 });
 
+test('an unmoving avatar sends no motion ticks at all', () => {
+    const sent = [];
+    const manager = makePresenceSender(sent);
+
+    manager._broadcastPresence(); // introduction
+    manager._broadcastPresence(); // first motion tick sets the signature
+    assert.equal(sent.length, 2);
+
+    // Ten seconds of standing still is a hundred identical payloads. Liveness
+    // rides the appearance heartbeat, so none of them need to exist.
+    for (let i = 0; i < 100; i++) manager._broadcastPresence();
+    assert.equal(sent.length, 2, 'unchanged pose broadcasts nothing');
+
+    // Any rendered change restarts the stream: pose...
+    manager.localPresence.position = { x: 5, y: 0.3, z: 2 };
+    manager._broadcastPresence();
+    assert.equal(sent.length, 3);
+    assert.equal(sent[2].position.x, 5);
+
+    // ...sub-rounding camera jitter does not (the signature is the wire form)...
+    manager.localPresence.position = { x: 5.0001, y: 0.3, z: 2 };
+    manager._broadcastPresence();
+    assert.equal(sent.length, 3, 'jitter below the rounding step stays suppressed');
+
+    // ...speaking does, in both directions, carrying audioLevel only while on...
+    manager.localPresence.speaking = true;
+    manager.localPresence.audioLevel = 0.42;
+    manager._broadcastPresence();
+    assert.equal(sent.length, 4);
+    assert.equal(sent[3].audioLevel, 0.42);
+    manager.localPresence.speaking = false;
+    manager._broadcastPresence();
+    assert.equal(sent[4].speaking, false);
+
+    // ...and a gaze target does, disappearing from the wire when dropped so
+    // the receiver's wholesale gaze replace clears it.
+    manager.localPresence.gaze.target = 'entity-9';
+    manager._broadcastPresence();
+    assert.equal(sent[5].gaze.target, 'entity-9');
+    manager.localPresence.gaze.target = null;
+    manager._broadcastPresence();
+    assert.ok(!('target' in sent[6].gaze));
+});
+
 test('presence re-introduces itself after a reconnect and on a slow heartbeat', (t) => {
     const sent = [];
-    let status = 'connected';
-    const manager = new PresenceManager({
-        modules: {
-            get: (id) => id === 'core.network' ? {
-                api: {
-                    getConnectionStatus: () => status,
-                    broadcast: (message) => sent.push(structuredClone(message.payload))
-                }
-            } : null
-        }
-    });
-    manager.localPresence = {
-        publicKey: '04sender', userId: 'sender', name: 'Sender', color: '#aa2244',
-        avatarDisc: normalizeAvatarDisc(null, '#aa2244'), availability: 'online',
-        position: { x: 0, y: 0.3, z: 0 }, rotation: { y: 0 }, gaze: {},
-        speaking: false, audioLevel: 0
-    };
-    manager._updateLocalPositionFromCamera = () => {};
-    manager._getLayerListSnapshot = () => [];
+    const status = { value: 'connected' };
+    const manager = makePresenceSender(sent, status);
 
     manager._broadcastPresence();
     manager._broadcastPresence();
@@ -2932,10 +2972,10 @@ test('presence re-introduces itself after a reconnect and on a slow heartbeat', 
     // A reconnect hands us a fresh set of listeners who know nothing about us,
     // and the room may have turned over while we were gone.
     sent.length = 0;
-    status = 'disconnected';
+    status.value = 'disconnected';
     manager._broadcastPresence();
     assert.equal(sent.length, 0, 'nothing goes out while disconnected');
-    status = 'connected';
+    status.value = 'connected';
     manager._broadcastPresence();
     assert.equal(sent[0].name, 'Sender', 'the first tick back is a full introduction');
 
@@ -2945,10 +2985,12 @@ test('presence re-introduces itself after a reconnect and on a slow heartbeat', 
     manager._broadcastPresence();
     assert.equal(sent[0].name, 'Sender');
     manager._broadcastPresence();
-    assert.equal(sent[1].name, undefined, 'and the heartbeat resets after it fires');
+    assert.equal(sent.length, 1,
+        'after the heartbeat the unchanged pose goes back to silence');
 });
 
 test('a motion tick merges onto stored appearance instead of replacing it', () => {
+    const PEER_KEY = '04' + 'fe98'.repeat(32);
     const manager = new PresenceManager({
         modules: {
             get: (id) => id === 'core.users'
@@ -2959,25 +3001,38 @@ test('a motion tick merges onto stored appearance instead of replacing it', () =
     manager._spawnAvatar = () => {};
     manager._updateAvatar = () => {};
 
+    // A motion tick for a prefix we have never been introduced to says
+    // nothing we can use — no name, no disc, no idea who it is. It must be
+    // dropped, not turned into a ghost record keyed by a prefix.
     manager._handlePresenceUpdate({
-        publicKey: '04peer', userId: 'peer', name: 'Peer', color: '#336699',
+        k: PEER_KEY.slice(0, 18),
+        position: { x: 1, y: 0.3, z: 0 }
+    }, 'peer-1');
+    assert.equal(manager.remotePresences.size, 0,
+        'an unintroduced motion tick is dropped');
+
+    manager._handlePresenceUpdate({
+        publicKey: PEER_KEY, userId: 'peer', name: 'Peer', color: '#336699',
         avatarDisc: { style: 'signature', markerAlpha: 40 },
         bio: 'about me', activity: { context: 'plaza' },
         position: { x: 0, y: 0.3, z: 0 }
     }, 'peer-1');
 
-    // Nine ticks in ten carry motion only. Replacing rather than merging would
-    // blank the peer's name, colour, disc and activity — and activity is what
-    // decides whether they are visible and whether they may re-seed bytes.
+    // Nine ticks in ten carry motion only, keyed by the short prefix.
+    // Replacing rather than merging would blank the peer's name, colour, disc
+    // and activity — and activity is what decides whether they are visible
+    // and whether they may re-seed bytes.
     for (let i = 1; i <= 20; i++) {
         manager._handlePresenceUpdate({
-            publicKey: '04peer', userId: 'peer',
+            k: PEER_KEY.slice(0, 18),
             position: { x: i, y: 0.3, z: 0 }, rotation: { y: 0.1 },
-            speaking: false, audioLevel: 0
+            speaking: false
         }, 'peer-1');
     }
 
-    const stored = manager.remotePresences.get('04peer');
+    const stored = manager.remotePresences.get(PEER_KEY);
+    assert.ok(stored, 'motion ticks resolve to the full key, never the prefix');
+    assert.equal(stored.k, undefined, 'the wire key does not leak into the record');
     assert.equal(stored.name, 'Peer');
     assert.equal(stored.color, '#336699');
     assert.equal(stored.avatarDisc.style, 'signature');
@@ -2988,14 +3043,43 @@ test('a motion tick merges onto stored appearance instead of replacing it', () =
 
     // And a later appearance broadcast still overrides what it carries.
     manager._handlePresenceUpdate({
-        publicKey: '04peer', userId: 'peer', name: 'Renamed', color: '#ff8800',
+        publicKey: PEER_KEY, userId: 'peer', name: 'Renamed', color: '#ff8800',
         avatarDisc: { style: 'relay' }, bio: '', activity: { context: 'personal' },
         position: { x: 21, y: 0.3, z: 0 }
     }, 'peer-1');
-    const updated = manager.remotePresences.get('04peer');
+    const updated = manager.remotePresences.get(PEER_KEY);
     assert.equal(updated.name, 'Renamed');
     assert.equal(updated.avatarDisc.style, 'relay');
     assert.equal(updated.bio, '', 'including clearing a field back to empty');
+
+    // A silent tick omits audioLevel, so the merge alone would carry the last
+    // spoken level forever — and the party HUD meters that level without
+    // consulting `speaking`. The boundary enforces: not speaking IS level 0.
+    manager._handlePresenceUpdate({
+        k: PEER_KEY.slice(0, 18),
+        position: { x: 20, y: 0.3, z: 0 },
+        speaking: true, audioLevel: 0.8
+    }, 'peer-1');
+    assert.equal(manager.remotePresences.get(PEER_KEY).audioLevel, 0.8);
+    manager._handlePresenceUpdate({
+        k: PEER_KEY.slice(0, 18),
+        position: { x: 20, y: 0.3, z: 0 },
+        speaking: false
+    }, 'peer-1');
+    assert.equal(manager.remotePresences.get(PEER_KEY).speaking, false);
+    assert.equal(manager.remotePresences.get(PEER_KEY).audioLevel, 0,
+        'a peer that stopped speaking does not hold a frozen voice meter');
+
+    // Departure forgets the introduction: a returning peer re-introduces
+    // itself (reconnect marks its appearance dirty), and a map that only
+    // grows would hold a room's worth of departed identities.
+    manager._removeRemotePresence(PEER_KEY);
+    manager._handlePresenceUpdate({
+        k: PEER_KEY.slice(0, 18),
+        position: { x: 99, y: 0.3, z: 0 }
+    }, 'peer-1');
+    assert.equal(manager.remotePresences.size, 0,
+        'after peer-left, its prefix no longer resolves');
 });
 
 test('motion styles map an accumulated angle onto a displayed rotation', () => {
