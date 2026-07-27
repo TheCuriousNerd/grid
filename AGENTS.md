@@ -1111,12 +1111,31 @@ in addition to the ordinary panel empirical contracts at the top of this guide.
   - Saved discs live in core.ui's profile-scoped `grid.storage`, not in the
     profile, and are re-normalized on read so a preset written before a schema
     field existed comes back complete.
-  - The schema rides the 10 Hz presence broadcast and is now **~200 bytes**
-    (~2 KB/s per peer). That is the budget: the next field to be added
-    should come with sending appearance on change instead of every tick,
-    rather than growing the per-tick payload again. A user-composed disc — a
-    builder — cannot ride the per-tick payload at all and needs that work
-    first.
+  - Appearance no longer rides the 10 Hz tick. `PresenceManager` splits the
+    broadcast: a motion tick carries `MOTION_FIELDS` only, and the complete
+    presence goes out on change, when a peer joins, on reconnect, and on the
+    `APPEARANCE_HEARTBEAT_MS` heartbeat. Measured 10.1 KB/s → 3.7 KB/s per
+    peer, and — the reason it was done — appearance size no longer multiplies
+    by ten, so the disc schema is free to grow.
+    Three invariants hold this together:
+    - **The receiver MERGES.** `_handlePresenceUpdate` folds each payload onto
+      the stored record. Replacing would blank a peer's name, colour, disc and
+      activity nine ticks in ten — and `activity` is what decides both avatar
+      visibility and whether a peer may re-seed bytes (`_mayReseedInSpace`).
+    - **The first broadcast of a session is always complete**, as is the first
+      one after a reconnect. A peer cannot interpolate someone it has never
+      been introduced to.
+    - **No revision counter on the wire.** A per-session counter resets when
+      the manager is rebuilt — a module reload is enough — so a receiver
+      cannot treat it as monotonic. If appearance ever outgrows what a
+      heartbeat should carry (a user-composed disc would), the answer is a
+      content hash plus a request for the body, not a counter.
+    Motion coordinates are rounded on the wire (millimetres, milliradians);
+    an unrounded double is ~19 characters of precision nothing resolves.
+    The remaining per-tick cost is dominated by `publicKey`, 132 characters
+    on every packet. Replacing it with a session-scoped id is the next lever,
+    and it is a protocol change: presence is keyed by public key throughout,
+    including across the mesh relay.
   - An unknown or missing `effect` / `motionStyle` resolves to the inert
     default, so profiles written before either existed keep looking and moving
     exactly the way they did.
