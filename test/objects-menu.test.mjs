@@ -1685,8 +1685,10 @@ test('object layer moves group overlays and loaded layers, omit unavailable targ
     const moves = [];
     const spacesApi = harness.modulesById.get('core.spaces').api;
     spacesApi.getEntityLayerId = () => currentLayer;
-    spacesApi.moveEntityToLayer = (entityId, targetLayerId) => {
-        moves.push([entityId, currentLayer, targetLayerId]);
+    spacesApi.moveEntitiesToLayer = (entityIds, targetLayerId) => {
+        for (const entityId of entityIds) {
+            moves.push([entityId, currentLayer, targetLayerId]);
+        }
         currentLayer = targetLayerId;
         return true;
     };
@@ -1748,6 +1750,74 @@ test('object layer moves group overlays and loaded layers, omit unavailable targ
         false,
         'one loaded current layer does not add a dead-end move menu'
     );
+});
+
+test('layer moves keep complete parent-attachment graphs together', async (t) => {
+    const parent = makeEntity('attachment-parent', 'core:cube', { name: 'Parent' });
+    const child = makeEntity('attachment-child', 'core:sphere', { name: 'Child' });
+    const grandchild = makeEntity('attachment-grandchild', 'core:torus', {
+        name: 'Grandchild'
+    });
+    const unrelated = makeEntity('unrelated', 'core:pyramid', { name: 'Unrelated' });
+    child.data.components = [{
+        id: 'child-attachment',
+        type: 'parent-attachment',
+        version: 1,
+        enabled: true,
+        properties: { parentObjectId: parent.id }
+    }];
+    grandchild.data.components = [{
+        id: 'grandchild-attachment',
+        type: 'parent-attachment',
+        version: 1,
+        enabled: true,
+        properties: { parentObjectId: child.id }
+    }];
+
+    const all = [parent, child, grandchild, unrelated];
+    const harness = createHarness(t, {
+        entities: all,
+        activeIds: all.map(({ id }) => id)
+    });
+    const byId = new Map(all.map((entity) => [entity.id, entity]));
+    harness.modulesById.get('core.entities').api.get = (id) => byId.get(id) || null;
+
+    const layerById = new Map(all.map(({ id }) => [id, 2]));
+    const batches = [];
+    const spacesApi = harness.modulesById.get('core.spaces').api;
+    spacesApi.getEntityLayerId = (id) => layerById.get(id) ?? null;
+    spacesApi.moveEntitiesToLayer = (entityIds, targetLayerId) => {
+        const fromLayers = new Set(entityIds.map((id) => layerById.get(id)));
+        if (fromLayers.size !== 1) return false;
+        const [fromLayerId] = fromLayers;
+        batches.push({ entityIds: [...entityIds], fromLayerId, targetLayerId });
+        for (const id of entityIds) layerById.set(id, targetLayerId);
+        return true;
+    };
+
+    const interactions = new WorldInteractions(harness.grid, harness.windowManager);
+    const destination = { id: 3, name: 'Reference' };
+    assert.equal(interactions._moveEntitiesToLayer([child.id], destination), true);
+    assert.deepEqual(batches.at(-1), {
+        entityIds: [parent.id, child.id, grandchild.id],
+        fromLayerId: 2,
+        targetLayerId: 3
+    }, 'starting from a child includes its ancestors and descendants');
+    assert.equal(layerById.get(unrelated.id), 2);
+
+    assert.equal(await interactions.history.undo(), true);
+    assert.deepEqual(batches.at(-1), {
+        entityIds: [parent.id, child.id, grandchild.id],
+        fromLayerId: 3,
+        targetLayerId: 2
+    });
+
+    assert.equal(interactions._moveEntitiesToLayer([parent.id], destination), true);
+    assert.deepEqual(batches.at(-1), {
+        entityIds: [parent.id, child.id, grandchild.id],
+        fromLayerId: 2,
+        targetLayerId: 3
+    }, 'starting from a parent includes every attached descendant');
 });
 
 test('primitive Rename edits the same custom label exposed by Properties', (t) => {

@@ -612,12 +612,14 @@ export class WorldInteractions {
         return permissions.api.can(action, { layerId, targetOwnerId, targetAccess });
     }
 
-    _layerMoveGroups(entityIds) {
+    _attachmentLayerMovePlan(entityIds) {
         const ids = [...new Set((entityIds || []).filter(
             (id) => typeof id === 'string' && id
         ))];
         const spaces = this.grid.modules.get('core.spaces')?.api;
-        if (!ids.length || !spaces?.getEntityLayerId || !spaces?.moveEntityToLayer) {
+        const entities = this.grid.modules.get('core.entities')?.api;
+        if (!ids.length || !spaces?.getEntityLayerId
+            || !entities?.get || !entities?.getAll) {
             return null;
         }
 
@@ -628,6 +630,42 @@ export class WorldInteractions {
         // protocol cannot provide an atomic transfer into another layer.
         if (!Number.isSafeInteger(sourceLayerId) || sourceLayerId < 0) return null;
 
+        const byId = new Map(Array.from(entities.getAll() || [])
+            .filter((entity) => spaces.getEntityLayerId(entity?.id) === sourceLayerId)
+            .map((entity) => [String(entity.id), entity]));
+        if (ids.some((id) => !byId.has(id))) return null;
+
+        const neighbors = new Map([...byId.keys()].map((id) => [id, new Set()]));
+        for (const [id, entity] of byId) {
+            const attachment = getParentAttachmentComponent(entity);
+            const parentId = String(
+                attachment?.properties?.parentObjectId || ''
+            ).trim();
+            if (!parentId || parentId === id || !byId.has(parentId)) continue;
+            neighbors.get(id).add(parentId);
+            neighbors.get(parentId).add(id);
+        }
+
+        const expanded = new Set(ids);
+        const queue = [...ids];
+        while (queue.length) {
+            for (const neighbor of neighbors.get(queue.shift()) || []) {
+                if (expanded.has(neighbor)) continue;
+                expanded.add(neighbor);
+                queue.push(neighbor);
+            }
+        }
+        return {
+            sourceLayerId,
+            entityIds: [...byId.keys()].filter((id) => expanded.has(id))
+        };
+    }
+
+    _layerMoveGroups(entityIds) {
+        const spaces = this.grid.modules.get('core.spaces')?.api;
+        const plan = this._attachmentLayerMovePlan(entityIds);
+        if (!plan || !spaces?.moveEntitiesToLayer) return null;
+        const { sourceLayerId } = plan;
         const destinations = (spaces.listLayers?.() || [])
             .filter((layer) =>
                 Number.isSafeInteger(layer?.id)
@@ -645,7 +683,7 @@ export class WorldInteractions {
         if (!destinations.length) return null;
 
         return {
-            sourceLayerId,
+            ...plan,
             overlays: destinations.filter((layer) => layer.overlay),
             loaded: destinations.filter((layer) => !layer.overlay)
         };
@@ -653,26 +691,25 @@ export class WorldInteractions {
 
     _applyEntityLayerMoves(records, reverse = false) {
         const spaces = this.grid.modules.get('core.spaces')?.api;
-        if (!spaces?.getEntityLayerId || !spaces?.moveEntityToLayer) {
+        if (!spaces?.getEntityLayerId || !spaces?.moveEntitiesToLayer) {
             throw new Error('Layer movement is unavailable');
         }
 
-        const applied = [];
-        try {
-            for (const record of records) {
-                const from = reverse ? record.toLayerId : record.fromLayerId;
-                const to = reverse ? record.fromLayerId : record.toLayerId;
-                if (spaces.getEntityLayerId(record.entityId) !== from
-                    || spaces.moveEntityToLayer(record.entityId, to) !== true) {
-                    throw new Error('A source or destination layer is no longer loaded');
-                }
-                applied.push({ entityId: record.entityId, from, to });
-            }
-        } catch (error) {
-            for (const move of applied.reverse()) {
-                spaces.moveEntityToLayer(move.entityId, move.from);
-            }
-            throw error;
+        const moves = records.map((record) => ({
+            entityId: record.entityId,
+            from: reverse ? record.toLayerId : record.fromLayerId,
+            to: reverse ? record.fromLayerId : record.toLayerId
+        }));
+        const fromLayers = new Set(moves.map(({ from }) => from));
+        const toLayers = new Set(moves.map(({ to }) => to));
+        if (!moves.length || fromLayers.size !== 1 || toLayers.size !== 1
+            || moves.some(({ entityId, from }) =>
+                spaces.getEntityLayerId(entityId) !== from)
+            || spaces.moveEntitiesToLayer(
+                moves.map(({ entityId }) => entityId),
+                moves[0].to
+            ) !== true) {
+            throw new Error('A source or destination layer is no longer loaded');
         }
         return true;
     }
@@ -682,8 +719,10 @@ export class WorldInteractions {
         const spaces = this.grid.modules.get('core.spaces')?.api;
         if (!entities?.get || !spaces?.getEntityLayerId || !destination) return false;
 
+        const plan = this._attachmentLayerMovePlan(entityIds);
+        if (!plan) return false;
         const records = [];
-        for (const entityId of [...new Set(entityIds || [])]) {
+        for (const entityId of plan.entityIds) {
             const entity = entities.get(entityId);
             const fromLayerId = spaces.getEntityLayerId(entityId);
             if (!entity
@@ -732,11 +771,14 @@ export class WorldInteractions {
         const groups = this._layerMoveGroups(targets.map((entity) => entity.id));
         if (!groups) return null;
 
-        const canMove = targets.every((entity) => this._canLocally(
-            'entity:modify',
-            entity.data?.owner,
-            entity.data?.mutationAccess
-        ));
+        const entityApi = this.grid.modules.get('core.entities')?.api;
+        const moveTargets = groups.entityIds.map((id) => entityApi?.get?.(id));
+        const canMove = moveTargets.every((entity) =>
+            entity && this._canLocally(
+                'entity:modify',
+                entity.data?.owner,
+                entity.data?.mutationAccess
+            ));
         const category = (label, icon, destinations) => ({
             label,
             icon,

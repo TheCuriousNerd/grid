@@ -2228,6 +2228,65 @@ test('live personal-layer moves update membership, visibility, persistence, and 
     assert.equal(harness.manager.moveEntityToLayer('missing', PERSONAL_LAYER), false);
 });
 
+test('batched layer moves commit complete membership before reconciliation events', async () => {
+    const harness = createHarness();
+    const targetLayer = PERSONAL_LAYER + 1;
+    harness.manager.layerInfo.set(targetLayer, {
+        id: targetLayer,
+        name: 'Reference',
+        owner: OWNER_KEY,
+        spaceId: 'reference',
+        created: 12346
+    });
+    harness.manager.layers.set(targetLayer, 'reference');
+    harness.manager.layerEntities.set(targetLayer, new Set());
+    harness.manager.backgroundLoadedLayers.add(targetLayer);
+    harness.manager._sessionBackgroundLayers.add(targetLayer);
+
+    const parent = harness.addEntity(makeEntity('batch-parent'));
+    const child = harness.addEntity(makeEntity('batch-child', 'core:sphere', {
+        components: [{
+            id: 'batch-attachment',
+            type: 'parent-attachment',
+            version: 1,
+            enabled: true,
+            properties: { parentObjectId: parent.id }
+        }]
+    }));
+    const membershipAtEvent = [];
+    harness.grid.modules.on('entity:changed', ({ reason }) => {
+        if (reason !== 'layer-membership') return;
+        membershipAtEvent.push([
+            harness.manager.getEntityLayerId(parent.id),
+            harness.manager.getEntityLayerId(child.id)
+        ]);
+    });
+
+    assert.equal(
+        harness.manager.moveEntitiesToLayer([parent.id, child.id], targetLayer),
+        true
+    );
+    assert.deepEqual(membershipAtEvent, [
+        [targetLayer, targetLayer],
+        [targetLayer, targetLayer]
+    ], 'every reconciliation observes the whole attachment graph in its destination');
+
+    await harness.manager._authoritativeBroadcastQueue;
+    assert.deepEqual(
+        harness.signedBroadcasts.slice(-4).map(({ payload }) => [
+            payload.action,
+            payload.layerId,
+            payload.entityId || payload.entity?.id
+        ]),
+        [
+            ['remove', PERSONAL_LAYER, parent.id],
+            ['spawn', targetLayer, parent.id],
+            ['remove', PERSONAL_LAYER, child.id],
+            ['spawn', targetLayer, child.id]
+        ]
+    );
+});
+
 test('cold startup restores every personal layer marked loaded before any user switch', async () => {
     const backgroundLayer = PERSONAL_LAYER + 1;
     const activeInfo = {
