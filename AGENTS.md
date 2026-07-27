@@ -1050,6 +1050,29 @@ in addition to the ordinary panel empirical contracts at the top of this guide.
   material-shader, and camera-effect systems. GC must consider every local
   profile and fail closed; custom shaders remain default-off, opt-in, bounded
   renderer inputs rather than general script execution.
+- The avatar-disc rework replaced two parallel drawing routines with one
+  catalog. `src/core/avatarDisc.js` owns the pattern styles, the ambient
+  effects, and `buildAvatarDiscLayers()`, which returns renderer-agnostic layer
+  descriptors; `AvatarEntity` rasterizes them into Three.js meshes and the
+  Cyberdeck preview rasterizes the same descriptors into SVG. Adding a pattern
+  is a catalog entry, never a second drawing routine. Preserve:
+  - The **`signature` pattern is derived from the owner's public key** (plus a
+    small `variant` integer) and must never be transmitted. Peers rebuild it
+    from the `publicKey` already in the presence payload, so the seeded RNG has
+    to stay synchronous, pure, and engine-stable — hence FNV-1a and mulberry32
+    rather than `crypto.subtle`. It is a layout seed, not a security primitive.
+  - Non-identity patterns must **ignore the seed**, or two peers would disagree
+    about a disc the user authored.
+  - `MAX_AVATAR_DISC_PRIMITIVES` is a real budget, not a guideline: the
+    composed face is cloned onto the underside, so every primitive is drawn
+    twice on every disc in the room. Layers share one geometry and one material
+    per role; do not go back to a material per segment.
+  - Catalog order **is** the gallery's layout — the Cyberdeck emits a group
+    heading whenever the group changes as it walks the list, so a style filed
+    away from its group strands a heading. A test holds this.
+  - The schema stays small because it rides the 10 Hz presence broadcast, and
+    an unknown `effect` or a missing one resolves to `none` so profiles written
+    before effects existed keep looking the way they did.
 - PR #155 added the in-Grid browser panel: a real `<webview>` guest in a managed
   window that composites and hit-tests through the CSS3D underlay. The follow-up
   work moved it to `core.browser`, took Electron to 43, and added full screen

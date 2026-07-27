@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import {
     AVATAR_DISC_CENTER_HEIGHT,
+    buildAvatarDiscLayers,
     normalizeAvatarDisc
 } from '../../../../core/avatarDisc.js';
 import { splitSerializedColor } from '../../../../core/color.js';
@@ -52,6 +53,12 @@ export class AvatarEntity extends Entity {
         );
         this._discAppearance = normalizeAvatarDisc(this.data.avatarDisc, this._color);
         this.data.avatarDisc = { ...this._discAppearance };
+        // Identity patterns are derived locally from the owner's public key
+        // rather than transmitted, so the seed has to survive every rebuild.
+        this._discSeed = String(this.data.publicKey || this.data.userId || this.id || '');
+        this._effectTime = 0;
+        this._effectOpacityScale = 1;
+        this._luminousMaterials = [];
 
         // Create main group
         this.mesh = new THREE.Group();
@@ -279,18 +286,20 @@ export class AvatarEntity extends Entity {
 
     _discRenderOrder(material) {
         const role = material?.userData?.avatarDiscRole;
+        if (material?.userData?.avatarDiscEffect) return 4;
         if (role === 'glass') return 1;
         if (role === 'primary' || role === 'accent') return 2;
         if (role === 'direction') return 3;
         return 0;
     }
 
-    _ring(inner, outer, material, y, thetaStart = 0, thetaLength = Math.PI * 2,
-        parent = this._discFaceVisuals || this._discVisuals) {
-        const mesh = new THREE.Mesh(
-            new THREE.RingGeometry(inner, outer, 48, 1, thetaStart, thetaLength),
-            material
-        );
+    // Radius of the composed disc face. Pattern descriptors are authored as
+    // fractions of it so one catalog can drive the world disc and the flat
+    // Cyberdeck preview.
+    static DISC_RADIUS = 0.2;
+
+    _flatMesh(geometry, material, y, parent) {
+        const mesh = new THREE.Mesh(geometry, material);
         mesh.rotation.x = -Math.PI / 2;
         mesh.position.y = y;
         mesh.renderOrder = this._discRenderOrder(material);
@@ -299,18 +308,89 @@ export class AvatarEntity extends Entity {
         return mesh;
     }
 
-    _segmentedRing(inner, outer, count, gap, materialFactory, y, offset = 0,
-        rotationFactor = 0) {
-        const group = new THREE.Group();
-        group.userData.avatarDiscRotation = rotationFactor;
-        (this._discFaceVisuals || this._discVisuals).add(group);
-        const step = Math.PI * 2 / count;
-        const length = Math.max(0.025, step - gap);
-        for (let i = 0; i < count; i++) {
-            this._ring(inner, outer, materialFactory(i), y,
-                offset + i * step + gap / 2, length, group);
+    _ringGeometry(inner, outer, sweep) {
+        // Segment the arc rather than the full circle so a 20° tick is not
+        // tessellated like a complete ring.
+        const segments = Math.max(4, Math.ceil(48 * sweep / (Math.PI * 2)));
+        return new THREE.RingGeometry(inner, outer, segments, 1, 0, sweep);
+    }
+
+    /**
+     * Rasterize the shared pattern descriptors. One geometry and one material
+     * per role are shared across a layer's primitives, so a dense pattern
+     * costs far less than the per-segment materials this replaced.
+     */
+    _buildPatternLayers(layers, colors) {
+        const radius = AvatarEntity.DISC_RADIUS;
+        let y = 0.004;
+        // The widest luminous track is the disc's identity band whatever
+        // pattern produced it; status code and tests read it as `this.ring`,
+        // and a primary-role layer always outranks an accent one.
+        let identityTrack = null;
+        let identityRank = -1;
+        const considerIdentity = (mesh, layer, reach) => {
+            const rank = reach + (layer.role === 'primary' ? 1 : 0);
+            if (!mesh || rank <= identityRank) return;
+            identityRank = rank;
+            identityTrack = mesh;
+        };
+
+        for (const layer of layers) {
+            const material = this._discMaterial(
+                layer.role, colors[layer.role], layer.opacity);
+            let parent = this._discFaceVisuals;
+            if (layer.spin) {
+                parent = new THREE.Group();
+                parent.userData.avatarDiscRotation = layer.spin;
+                this._discFaceVisuals.add(parent);
+            }
+
+            if (layer.kind === 'disc') {
+                const mesh = this._flatMesh(
+                    new THREE.CircleGeometry(layer.outer * radius, 24),
+                    material, y, parent);
+                considerIdentity(mesh, layer, layer.outer);
+            } else if (layer.kind === 'ring') {
+                const geometry = this._ringGeometry(
+                    layer.inner * radius, layer.outer * radius, layer.sweep);
+                const mesh = this._flatMesh(geometry, material, y, parent);
+                mesh.rotation.z = layer.start;
+                considerIdentity(mesh, layer, layer.outer);
+            } else if (layer.kind === 'dots') {
+                const geometry = new THREE.CircleGeometry(layer.size * radius, 12);
+                let first = null;
+                for (let i = 0; i < layer.count; i++) {
+                    const angle = layer.offset + i * layer.step;
+                    const dot = this._flatMesh(geometry, material, y, parent);
+                    dot.position.x = Math.cos(angle) * layer.radius * radius;
+                    dot.position.z = -Math.sin(angle) * layer.radius * radius;
+                    first = first || dot;
+                }
+                considerIdentity(first, layer, layer.radius);
+            } else if (layer.kind === 'arcs') {
+                const geometry = this._ringGeometry(
+                    layer.inner * radius, layer.outer * radius, layer.sweep);
+                const altMaterial = layer.altRole
+                    ? this._discMaterial(layer.altRole, colors[layer.altRole],
+                        layer.altOpacity)
+                    : null;
+                let base = null;
+                for (let i = 0; i < layer.count; i++) {
+                    const alternate = altMaterial
+                        && i % layer.altEvery === layer.altOffset % layer.altEvery;
+                    // A mesh rotated about its own normal is the same arc the
+                    // old code baked into a per-segment thetaStart, minus the
+                    // per-segment geometry.
+                    const arc = this._flatMesh(geometry,
+                        alternate ? altMaterial : material, y, parent);
+                    arc.rotation.z = layer.offset + i * layer.step;
+                    if (!alternate) base = base || arc;
+                }
+                considerIdentity(base, layer, layer.outer);
+            }
+            y += 0.0006;
         }
-        return group;
+        return { top: y, identityTrack };
     }
 
     _buildDiscVisuals(primaryColor) {
@@ -328,11 +408,10 @@ export class AvatarEntity extends Entity {
 
         const appearance = this._discAppearance;
         const bodyColor = new THREE.Color(appearance.body);
-        const accentColor = new THREE.Color(appearance.accent);
-        const detail = appearance.detail / 100;
-        const primary = (opacity = 1) => this._discMaterial('primary', primaryColor, opacity);
-        const accent = (opacity = 1) => this._discMaterial('accent', accentColor, opacity);
-        const glass = (opacity = 0.82) => this._discMaterial('glass', 0x090b18, opacity);
+        const colors = {
+            primary: primaryColor,
+            accent: new THREE.Color(appearance.accent)
+        };
 
         // Tron-like physical shell beneath the luminous face. The cylinder is
         // deliberately open-ended: closed caps become a solid-color avatar
@@ -346,49 +425,26 @@ export class AvatarEntity extends Entity {
         this.discBody.castShadow = true;
         this._tagRaycastObject(this.discBody);
         this._discVisuals.add(this.discBody);
-        this.discRim = this._ring(
-            0.181, 0.2, this._bodyMaterial(bodyColor), 0.001);
-        this.disc = this._discMesh(new THREE.CircleGeometry(0.181, 48), glass(0.9), 0.002);
+        this.discRim = this._flatMesh(
+            this._ringGeometry(0.181, 0.2, Math.PI * 2),
+            this._bodyMaterial(bodyColor), 0.001, this._discFaceVisuals);
+        this.disc = this._discMesh(new THREE.CircleGeometry(0.181, 48),
+            this._discMaterial('glass', 0x090b18, 0.9), 0.002);
         // The open-ended shell has no top cap, so its solid face completes the
         // physical silhouette for overhead lights. Decorative tracks, status
         // rings, labels, and video surfaces intentionally remain non-casters.
         this.disc.castShadow = true;
 
-        if (appearance.style === 'classic') {
-            this.ring = this._ring(0.18, 0.2, primary(0.9), 0.004);
-        } else if (appearance.style === 'data') {
-            this.ring = this._ring(0.184, 0.2, primary(0.92), 0.004);
-            this._ring(0.105, 0.118, accent(0.82), 0.005);
-            const segments = 5 + Math.round(detail * 7);
-            this._segmentedRing(0.139, 0.166, segments, 0.055,
-                (index) => index % 3 === 0 ? accent(0.9) : primary(0.72),
-                0.006, 0, 0.34);
-        } else if (appearance.style === 'orbit') {
-            this.ring = this._ring(0.187, 0.2, primary(0.72), 0.004,
-                0.18, Math.PI * 1.42);
-            this._ring(0.151, 0.169, accent(0.9), 0.006,
-                Math.PI * 0.92, Math.PI * 0.86);
-            this._ring(0.116, 0.13, primary(0.86), 0.007,
-                Math.PI * 1.58, Math.PI * 0.72);
-            this._segmentedRing(0.174, 0.181, 3 + Math.round(detail * 4), 0.22,
-                () => accent(0.74), 0.005, 0.4, -0.54);
-        } else {
-            const outerSegments = 7 + Math.round(detail * 8);
-            const innerSegments = 5 + Math.round(detail * 6);
-            const outer = this._segmentedRing(0.181, 0.2, outerSegments, 0.045,
-                (index) => index % 4 === 3 ? accent(0.96) : primary(0.9),
-                0.004, 0, 0.46);
-            this.ring = outer.children[0];
-            this._segmentedRing(0.143, 0.169, innerSegments, 0.075,
-                (index) => index % 3 === 1 ? primary(0.72) : accent(0.86),
-                0.006, Math.PI / innerSegments, -0.31);
-            this._ring(0.101, 0.116, primary(0.86), 0.007);
-        }
+        const layers = buildAvatarDiscLayers(appearance, { seed: this._discSeed });
+        const { top: patternTop, identityTrack } = this._buildPatternLayers(layers, colors);
+        this.ring = identityTrack;
 
-        // Facing marker stays fixed while the data tracks rotate beneath it.
+        // Facing marker stays fixed while the data tracks rotate beneath it,
+        // and always clears the tallest pattern layer.
         const notchMaterial = this._discMaterial(
             'direction', new THREE.Color(appearance.marker), 1);
-        this.notch = this._discMesh(new THREE.CircleGeometry(0.021, 16), notchMaterial, 0.011);
+        this.notch = this._discMesh(new THREE.CircleGeometry(0.021, 16),
+            notchMaterial, patternTop + 0.0015);
         this.notch.position.z = -0.16;
 
         // Mirror the fully composed signature below the open shell. The
@@ -403,7 +459,191 @@ export class AvatarEntity extends Entity {
         // forward edge instead of making it read as a backwards-facing dot.
         this._discBackFace.rotation.y = Math.PI;
         this._discVisuals.add(this._discBackFace);
+
+        this._buildDiscEffects(colors, patternTop);
+        this._collectLuminousMaterials();
         this._refreshDiscMaterials(primaryColor);
+    }
+
+    // --- Ambient effects ---
+
+    // Effects sit outside the mirrored face group: they are volumes around the
+    // whole disc rather than part of the signature, so cloning them below the
+    // shell would double-expose every one of them.
+    _effectMaterial(role, color, opacity) {
+        const material = new THREE.MeshBasicMaterial({
+            color,
+            side: THREE.DoubleSide,
+            transparent: true,
+            depthWrite: false,
+            blending: THREE.AdditiveBlending,
+            opacity
+        });
+        material.userData.avatarDiscRole = role;
+        material.userData.avatarDiscOpacity = opacity;
+        material.userData.avatarDiscEffect = true;
+        return material;
+    }
+
+    _buildDiscEffects(colors, patternTop) {
+        const { effect, glow } = this._discAppearance;
+        const intensity = glow / 100;
+        this._effectKind = effect;
+        this._effectIntensity = intensity;
+        this._effectEchoes = null;
+        this._effectSpinner = null;
+        if (effect === 'none' || intensity <= 0) return;
+
+        const group = new THREE.Group();
+        group.name = 'avatar-disc-effects';
+        this._discEffects = group;
+        this._discVisuals.add(group);
+        const radius = AvatarEntity.DISC_RADIUS;
+
+        if (effect === 'bloom') {
+            // A wide additive skirt at the shell's mid-height so the halo
+            // reads from above and below without a second copy.
+            const halo = new THREE.Mesh(
+                new THREE.RingGeometry(radius * 0.96, radius * 1.7, 48),
+                this._effectMaterial('accent', colors.accent, 0.05 + 0.2 * intensity)
+            );
+            halo.rotation.x = -Math.PI / 2;
+            halo.position.y = -0.008;
+            halo.renderOrder = 4;
+            group.add(halo);
+            const inner = new THREE.Mesh(
+                new THREE.RingGeometry(radius * 0.98, radius * 1.22, 48),
+                this._effectMaterial('primary', colors.primary, 0.08 + 0.3 * intensity)
+            );
+            inner.rotation.x = -Math.PI / 2;
+            inner.position.y = -0.008;
+            inner.renderOrder = 4;
+            group.add(inner);
+        } else if (effect === 'scan') {
+            const spinner = new THREE.Group();
+            spinner.userData.avatarDiscEffectSpin = 2.1;
+            group.add(spinner);
+            for (const y of [patternTop + 0.003, -0.019 - patternTop]) {
+                const wedge = new THREE.Mesh(
+                    new THREE.RingGeometry(radius * 0.06, radius * 0.99, 12, 1, 0, 0.55),
+                    this._effectMaterial('accent', colors.accent, 0.1 + 0.35 * intensity)
+                );
+                wedge.rotation.x = -Math.PI / 2;
+                wedge.position.y = y;
+                wedge.renderOrder = 4;
+                spinner.add(wedge);
+            }
+            this._effectSpinner = spinner;
+        } else if (effect === 'echo') {
+            this._effectEchoes = [];
+            for (let i = 0; i < 3; i++) {
+                const echo = new THREE.Mesh(
+                    new THREE.RingGeometry(radius * 0.94, radius, 40),
+                    this._effectMaterial('primary', colors.primary, 0.12 + 0.4 * intensity)
+                );
+                echo.rotation.x = -Math.PI / 2;
+                echo.position.y = -0.008;
+                echo.renderOrder = 4;
+                echo.userData.avatarDiscEchoPhase = i / 3;
+                group.add(echo);
+                this._effectEchoes.push(echo);
+            }
+        } else if (effect === 'column') {
+            // Open-ended so the beam never shows a lid from above.
+            const beam = new THREE.Mesh(
+                new THREE.CylinderGeometry(radius * 0.34, radius * 0.62, 0.95, 20, 1, true),
+                this._effectMaterial('primary', colors.primary, 0.04 + 0.14 * intensity)
+            );
+            beam.position.y = 0.47;
+            beam.renderOrder = 4;
+            group.add(beam);
+            const core = new THREE.Mesh(
+                new THREE.CylinderGeometry(radius * 0.1, radius * 0.16, 0.95, 12, 1, true),
+                this._effectMaterial('accent', colors.accent, 0.06 + 0.22 * intensity)
+            );
+            core.position.y = 0.47;
+            core.renderOrder = 4;
+            group.add(core);
+        } else if (effect === 'satellites') {
+            const spinner = new THREE.Group();
+            spinner.userData.avatarDiscEffectSpin = 0.9;
+            group.add(spinner);
+            const geometry = new THREE.SphereGeometry(radius * 0.055, 8, 6);
+            const material = this._effectMaterial('accent', colors.accent,
+                0.3 + 0.6 * intensity);
+            for (let i = 0; i < 3; i++) {
+                const angle = i * (Math.PI * 2 / 3);
+                const mote = new THREE.Mesh(geometry, material);
+                mote.position.set(
+                    Math.cos(angle) * radius * 1.45,
+                    (i - 1) * 0.05,
+                    -Math.sin(angle) * radius * 1.45
+                );
+                mote.renderOrder = 4;
+                spinner.add(mote);
+            }
+            this._effectSpinner = spinner;
+        }
+        // `pulse` and `flicker` add no geometry — they modulate the luminous
+        // materials that are already there, which keeps the cheapest-looking
+        // effects actually cheap.
+    }
+
+    // Cached because pulse/flicker rewrite these every frame and a full
+    // traverse at 60 Hz per avatar is not worth an opacity multiply.
+    _collectLuminousMaterials() {
+        const materials = new Set();
+        this._discVisuals?.traverse?.((object) => {
+            const material = object.material;
+            const role = material?.userData?.avatarDiscRole;
+            if (!role || material.userData.avatarDiscEffect) return;
+            if (role === 'primary' || role === 'accent') materials.add(material);
+        });
+        this._luminousMaterials = [...materials];
+    }
+
+    _updateDiscEffects(deltaTime) {
+        const kind = this._effectKind;
+        if (!kind || kind === 'none') return;
+        this._effectTime += deltaTime;
+        const intensity = this._effectIntensity || 0;
+
+        if (this._effectSpinner) {
+            this._effectSpinner.rotation.y +=
+                deltaTime * this._effectSpinner.userData.avatarDiscEffectSpin;
+        }
+
+        if (kind === 'pulse') {
+            const amplitude = 0.45 * intensity;
+            this._setEffectOpacityScale(
+                1 - amplitude + amplitude * (0.5 + 0.5 * Math.sin(this._effectTime * 2.4)));
+        } else if (kind === 'flicker') {
+            // Deterministic noise: three detuned sines beat against each other
+            // so the instability never settles into a visible loop.
+            const t = this._effectTime;
+            const noise = Math.sin(t * 27.3) * 0.5 + Math.sin(t * 11.7) * 0.3
+                + Math.sin(t * 43.1) * 0.2;
+            const dropout = Math.sin(t * 3.1) > 0.985 ? 0.35 : 1;
+            this._setEffectOpacityScale(
+                Math.max(0.15, (1 - 0.35 * intensity * (0.5 + noise * 0.5)) * dropout));
+        } else if (kind === 'echo' && this._effectEchoes) {
+            for (const echo of this._effectEchoes) {
+                const phase = (this._effectTime * 0.45
+                    + echo.userData.avatarDiscEchoPhase) % 1;
+                const scale = 1 + phase * 1.6;
+                echo.scale.set(scale, scale, 1);
+                echo.material.opacity = echo.material.userData.avatarDiscOpacity
+                    * Math.max(0, 1 - phase);
+            }
+        }
+    }
+
+    _setEffectOpacityScale(scale) {
+        if (Math.abs(scale - this._effectOpacityScale) < 0.002) return;
+        this._effectOpacityScale = scale;
+        for (const material of this._luminousMaterials) {
+            material.opacity = material.userData.avatarDiscResolvedOpacity * scale;
+        }
     }
 
     _refreshDiscMaterials(primaryColor) {
@@ -420,14 +660,20 @@ export class AvatarEntity extends Entity {
                 material.color.copy(bodyColor);
                 material.emissive?.copy(bodyColor).multiplyScalar(0.14);
             }
+            const isEffect = material.userData.avatarDiscEffect === true;
             const awayFactor = this._away
-                ? role === 'glass' ? 0.62 : role === 'body' ? 0.72
-                    : role === 'direction' ? 1 : 4 / 9
+                ? isEffect ? 0.45
+                    : role === 'glass' ? 0.62 : role === 'body' ? 0.72
+                        : role === 'direction' ? 1 : 4 / 9
                 : 1;
             const colorAlpha = ['primary', 'accent', 'direction'].includes(role)
                 ? this._colorAlpha
                 : 1;
-            material.opacity = material.userData.avatarDiscOpacity * awayFactor * colorAlpha;
+            const resolved = material.userData.avatarDiscOpacity * awayFactor * colorAlpha;
+            // Per-frame effects multiply this cached base rather than
+            // re-deriving it, so the two writers cannot drift apart.
+            material.userData.avatarDiscResolvedOpacity = resolved;
+            material.opacity = isEffect ? resolved : resolved * this._effectOpacityScale;
         });
     }
 
@@ -446,6 +692,12 @@ export class AvatarEntity extends Entity {
         this._discVisuals = null;
         this._discFaceVisuals = null;
         this._discBackFace = null;
+        this._discEffects = null;
+        this._effectSpinner = null;
+        this._effectEchoes = null;
+        this._effectKind = 'none';
+        this._effectOpacityScale = 1;
+        this._luminousMaterials = [];
     }
 
     createGazeRay(color) {
@@ -670,6 +922,10 @@ export class AvatarEntity extends Entity {
                 if (factor) child.rotation.y += deltaTime * motionSpeed * factor;
             });
         }
+
+        // Ambient effects run on their own clock: a frozen pattern with a live
+        // effect is a deliberate combination, so motion does not gate them.
+        this._updateDiscEffects(deltaTime);
 
         // Billboard name label and video panel toward camera
         const scene = this.grid?.modules?.get('core.scene');
