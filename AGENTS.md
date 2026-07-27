@@ -1142,6 +1142,10 @@ in addition to the ordinary panel empirical contracts at the top of this guide.
       omitted field means "unchanged", so omitting `speaking:false` would
       leave a peer's rings on forever. Gaze, by contrast, is replaced
       wholesale, which is what lets an unset target be omitted AND clear.
+      `audioLevel` rides only while speaking, so the receive boundary enforces
+      the pairing: merging a `speaking:false` payload zeroes the stored level.
+      The party HUD meters that stored level without consulting `speaking`,
+      and the merge alone would freeze it at the last spoken value.
     - **No revision counter on the wire.** A per-session counter resets when
       the manager is rebuilt — a module reload is enough — so a receiver
       cannot treat it as monotonic. If appearance ever outgrows what a

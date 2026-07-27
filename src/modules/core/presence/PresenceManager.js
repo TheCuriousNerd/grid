@@ -396,8 +396,10 @@ export class PresenceManager {
             },
             // Speaking must stay explicit: a top-level merge treats an omitted
             // field as unchanged, and a peer stuck showing speaking rings is
-            // exactly the bug that invites. audioLevel matters only while
-            // speaking — stale stored values are never rendered.
+            // exactly the bug that invites. audioLevel rides only while
+            // speaking; the receive boundary zeroes the stored level on a
+            // speaking:false payload, since the party HUD meters it without
+            // consulting `speaking`.
             speaking: this.localPresence.speaking === true,
             ...(this.localPresence.speaking
                 ? { audioLevel: roundNumber(this.localPresence.audioLevel, 3) }
@@ -561,6 +563,11 @@ export class PresenceManager {
         // activity nine ticks out of ten — and activity is what decides
         // whether they are visible and whether they may re-seed our bytes.
         if (previous) presence = { ...previous, ...presence };
+        // Silent ticks omit audioLevel, so the merge would otherwise carry the
+        // last spoken level forward — and the party HUD meters that level
+        // without consulting `speaking`. Not speaking IS level zero; enforcing
+        // it here covers every consumer and any sender version.
+        if (presence.speaking === false) presence.audioLevel = 0;
         const availability = presence.availability || presence.status || 'online';
         presence.availability = availability;
 

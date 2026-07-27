@@ -3052,6 +3052,24 @@ test('a motion tick merges onto stored appearance instead of replacing it', () =
     assert.equal(updated.avatarDisc.style, 'relay');
     assert.equal(updated.bio, '', 'including clearing a field back to empty');
 
+    // A silent tick omits audioLevel, so the merge alone would carry the last
+    // spoken level forever — and the party HUD meters that level without
+    // consulting `speaking`. The boundary enforces: not speaking IS level 0.
+    manager._handlePresenceUpdate({
+        k: PEER_KEY.slice(0, 18),
+        position: { x: 20, y: 0.3, z: 0 },
+        speaking: true, audioLevel: 0.8
+    }, 'peer-1');
+    assert.equal(manager.remotePresences.get(PEER_KEY).audioLevel, 0.8);
+    manager._handlePresenceUpdate({
+        k: PEER_KEY.slice(0, 18),
+        position: { x: 20, y: 0.3, z: 0 },
+        speaking: false
+    }, 'peer-1');
+    assert.equal(manager.remotePresences.get(PEER_KEY).speaking, false);
+    assert.equal(manager.remotePresences.get(PEER_KEY).audioLevel, 0,
+        'a peer that stopped speaking does not hold a frozen voice meter');
+
     // Departure forgets the introduction: a returning peer re-introduces
     // itself (reconnect marks its appearance dirty), and a map that only
     // grows would hold a room's worth of departed identities.
