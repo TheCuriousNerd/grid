@@ -4,7 +4,12 @@ import {
     computeCodeIntegrity
 } from '../../../core/ModuleManager.js';
 import {
+    AVATAR_DISC_EFFECTS,
     AVATAR_DISC_STYLES,
+    MAX_AVATAR_DISC_VARIANT,
+    buildAvatarDiscLayers,
+    getAvatarDiscEffect,
+    getAvatarDiscStyle,
     normalizeAvatarDisc
 } from '../../../core/avatarDisc.js';
 import { serializeColor, splitSerializedColor } from '../../../core/color.js';
@@ -1418,7 +1423,10 @@ export class CyberdeckWindow {
         header.appendChild(this._avatarPreview(
             this._color(info),
             64,
-            info.presence?.avatarDisc || info.profile?.avatarDisc
+            info.presence?.avatarDisc || info.profile?.avatarDisc,
+            // Identity patterns are derived from the owner's key, not carried
+            // in the profile, so every preview has to be told whose disc it is.
+            { seed: info.key || info.profile?.publicKey || '' }
         ));
 
         const idBlock = document.createElement('div');
@@ -1445,51 +1453,166 @@ export class CyberdeckWindow {
         return header;
     }
 
-    // Disc-avatar likeness: colored ring with a facing notch, seen at an angle.
-    // The color can come from a remote peer's broadcast, so it is validated
-    // before being interpolated into markup.
-    _avatarPreview(color, size = 64, avatarDisc = null) {
+    // Disc-avatar likeness, seen at the same shallow angle the world uses. It
+    // renders the SAME layer descriptors the 3D disc is built from, so a new
+    // pattern never has to be drawn twice. Colors can come from a remote
+    // peer's broadcast, so everything interpolated into markup has already
+    // been through normalizeAvatarDisc.
+    _avatarPreview(color, size = 64, avatarDisc = null, options = {}) {
         const safe = splitSerializedColor(color, '#6366f1').serialized;
         const appearance = normalizeAvatarDisc(avatarDisc, safe);
-        const body = appearance.body;
-        const accent = appearance.accent;
-        const marker = appearance.marker;
-        const detail = appearance.detail / 100;
         const wrap = document.createElement('div');
         wrap.className = 'cyb-avatar';
         wrap.style.width = `${size}px`;
         wrap.style.height = `${size}px`;
-        const ellipse = (rx, ry, stroke, width, opacity, dash = '', offset = '') =>
-            `<ellipse cx="60" cy="66" rx="${rx}" ry="${ry}" fill="none" ` +
-            `stroke="${stroke}" stroke-width="${width}" opacity="${opacity}"` +
-            `${dash ? ` stroke-dasharray="${dash}"` : ''}` +
-            `${offset ? ` stroke-dashoffset="${offset}"` : ''}/>`;
-        let tracks = ellipse(46, 18, safe, 6, 0.9);
-        if (appearance.style === 'data') {
-            tracks = ellipse(46, 18, safe, 5, 0.92)
-                + ellipse(35, 13.5, safe, 7, 0.7,
-                    `${8 + Math.round(detail * 6)} ${4 - detail}`)
-                + ellipse(25, 9.5, accent, 4, 0.92);
-        } else if (appearance.style === 'relay') {
-            tracks = ellipse(46, 18, safe, 6, 0.88,
-                `${5 + Math.round(detail * 6)} ${2 + (1 - detail) * 3}`)
-                + ellipse(35, 13.5, accent, 7, 0.88,
-                    `${4 + Math.round(detail * 4)} 3`, '7')
-                + ellipse(24, 9, safe, 4, 0.9);
-        } else if (appearance.style === 'orbit') {
-            tracks = ellipse(46, 18, safe, 6, 0.78, '55 28', '8')
-                + ellipse(35, 13.5, accent, 6, 0.94, '28 32', '21')
-                + ellipse(24, 9, safe, 4, 0.86, '18 24', '4');
-        }
         wrap.dataset.discStyle = appearance.style;
+        wrap.dataset.discEffect = appearance.effect;
         wrap.innerHTML = `<svg viewBox="0 0 120 120" width="${size}" height="${size}" ` +
             'aria-hidden="true">' +
-            `<ellipse cx="60" cy="66" rx="49" ry="20" fill="${body}" opacity="0.96"/>` +
-            '<ellipse cx="60" cy="66" rx="43" ry="16.5" fill="#090b18" opacity="0.88"/>' +
-            tracks +
-            `<circle cx="60" cy="48" r="4.5" fill="${marker}"/>` +
+            this._avatarPreviewMarkup(appearance, safe, options) +
             '</svg>';
         return wrap;
+    }
+
+    // Projection of the horizontal disc: a radius fraction of 1 is the rim.
+    static PREVIEW_CX = 60;
+    static PREVIEW_CY = 66;
+    static PREVIEW_RX = 49;
+    static PREVIEW_RY = 20;
+
+    _avatarPreviewMarkup(appearance, safe, options = {}) {
+        const CX = CyberdeckWindow.PREVIEW_CX;
+        const CY = CyberdeckWindow.PREVIEW_CY;
+        const RX = CyberdeckWindow.PREVIEW_RX;
+        const RY = CyberdeckWindow.PREVIEW_RY;
+        const layers = buildAvatarDiscLayers(appearance, { seed: options.seed || '' });
+        const animated = options.animated === true;
+        const colors = { primary: safe, accent: appearance.accent };
+        // Ramanujan's approximation: dash runs have to be expressed in path
+        // length, so segment counts in the preview match the disc's.
+        const perimeter = (rx, ry) => Math.PI *
+            (3 * (rx + ry) - Math.sqrt((3 * rx + ry) * (rx + 3 * ry)));
+        const round = (value) => Math.round(value * 100) / 100;
+
+        // Seconds per revolution, matching the world disc's `motion * spin`
+        // rate. Capped because a 1% motion setting is meant to read as almost
+        // still, not to schedule a two-hour SMIL animation.
+        const spin = (layer) => animated && appearance.motion > 0 && layer.spin
+            ? Math.min(90, Math.abs(28 / (layer.spin * appearance.motion / 100)))
+            : 0;
+
+        const track = (layer) => {
+            const mid = layer.kind === 'dots'
+                ? layer.radius
+                : (layer.inner + layer.outer) / 2;
+            const rx = round(mid * RX);
+            const ry = round(mid * RY);
+            const length = perimeter(rx, ry);
+            let width = layer.kind === 'dots'
+                ? layer.size * RX * 2
+                : (layer.outer - layer.inner) * RX;
+            width = round(Math.max(1.4, Math.min(17, width * 1.1)));
+            let dash = '';
+            let offset = 0;
+            if (layer.kind === 'dots') {
+                dash = `0.6 ${round(length / layer.count - 0.6)}`;
+                offset = -length * layer.offset / (Math.PI * 2);
+            } else if (layer.kind === 'arcs') {
+                const run = round(length * layer.sweep / (Math.PI * 2));
+                dash = `${run} ${round(length / layer.count - run)}`;
+                offset = -length * layer.offset / (Math.PI * 2);
+            } else if (layer.sweep < Math.PI * 2 - 0.01) {
+                dash = `${round(length * layer.sweep / (Math.PI * 2))} ${round(length)}`;
+                offset = -length * layer.start / (Math.PI * 2);
+            }
+            const duration = spin(layer);
+            return `<ellipse cx="${CX}" cy="${CY}" rx="${rx}" ry="${ry}" fill="none" ` +
+                `stroke="${colors[layer.role]}" stroke-width="${width}" ` +
+                `opacity="${layer.opacity}"` +
+                (layer.kind === 'dots' ? ' stroke-linecap="round"' : '') +
+                (dash ? ` stroke-dasharray="${dash}"` : '') +
+                ` stroke-dashoffset="${round(offset)}">` +
+                (duration
+                    ? '<animate attributeName="stroke-dashoffset" ' +
+                        `values="${round(offset)};${round(offset - Math.sign(layer.spin) * length)}" ` +
+                        `dur="${round(duration)}s" repeatCount="indefinite"/>`
+                    : '') +
+                '</ellipse>';
+        };
+
+        const solid = (layer) =>
+            `<ellipse cx="${CX}" cy="${CY}" rx="${round(layer.outer * RX)}" ` +
+            `ry="${round(layer.outer * RY)}" fill="${colors[layer.role]}" ` +
+            `opacity="${layer.opacity}"/>`;
+
+        const pattern = layers
+            .map((layer) => layer.kind === 'disc' ? solid(layer) : track(layer))
+            .join('');
+
+        return this._avatarPreviewEffect(appearance, colors, 'under', animated) +
+            `<ellipse cx="${CX}" cy="${CY}" rx="${RX}" ry="${RY}" ` +
+            `fill="${appearance.body}" opacity="0.96"/>` +
+            `<ellipse cx="${CX}" cy="${CY}" rx="${round(RX * 0.88)}" ` +
+            `ry="${round(RY * 0.83)}" fill="#090b18" opacity="0.88"/>` +
+            (appearance.effect === 'pulse' && animated
+                ? `<g opacity="1"><animate attributeName="opacity" values="1;${round(1 - 0.45 * appearance.glow / 100)};1" dur="2.6s" repeatCount="indefinite"/>${pattern}</g>`
+                : appearance.effect === 'flicker' && animated
+                    ? `<g opacity="1"><animate attributeName="opacity" values="1;0.55;0.95;0.4;1;0.8;1" dur="1.1s" repeatCount="indefinite"/>${pattern}</g>`
+                    : pattern) +
+            `<circle cx="${CX}" cy="${CY - 18}" r="4.5" fill="${appearance.marker}"/>` +
+            this._avatarPreviewEffect(appearance, colors, 'over', animated);
+    }
+
+    // Effects are approximations here: the preview cannot show a volume, but a
+    // halo, beam, sweep, or orbiting mote all read at thumbnail size.
+    _avatarPreviewEffect(appearance, colors, pass, animated) {
+        const intensity = appearance.glow / 100;
+        if (appearance.effect === 'none' || intensity <= 0) return '';
+        const CX = CyberdeckWindow.PREVIEW_CX;
+        const CY = CyberdeckWindow.PREVIEW_CY;
+        const RX = CyberdeckWindow.PREVIEW_RX;
+        const RY = CyberdeckWindow.PREVIEW_RY;
+        const round = (value) => Math.round(value * 100) / 100;
+
+        if (appearance.effect === 'bloom' && pass === 'under') {
+            return `<ellipse cx="${CX}" cy="${CY}" rx="${round(RX * 1.34)}" ` +
+                `ry="${round(RY * 1.34)}" fill="none" stroke="${colors.accent}" ` +
+                `stroke-width="${round(6 + 12 * intensity)}" ` +
+                `opacity="${round(0.08 + 0.16 * intensity)}"/>`;
+        }
+        if (appearance.effect === 'echo' && pass === 'under') {
+            return `<ellipse cx="${CX}" cy="${CY}" rx="${RX}" ry="${RY}" fill="none" ` +
+                `stroke="${colors.primary}" stroke-width="2.5" ` +
+                `opacity="${round(0.2 + 0.5 * intensity)}">` +
+                (animated
+                    ? '<animate attributeName="rx" values="' + RX + ';' + round(RX * 1.5) + '" dur="2.2s" repeatCount="indefinite"/>' +
+                        '<animate attributeName="ry" values="' + RY + ';' + round(RY * 1.5) + '" dur="2.2s" repeatCount="indefinite"/>' +
+                        `<animate attributeName="opacity" values="${round(0.2 + 0.5 * intensity)};0" dur="2.2s" repeatCount="indefinite"/>`
+                    : '') +
+                '</ellipse>';
+        }
+        if (appearance.effect === 'column' && pass === 'over') {
+            return `<path d="M${round(CX - RX * 0.16)} ${CY} L${round(CX - RX * 0.3)} ` +
+                `${round(CY - 52)} L${round(CX + RX * 0.3)} ${round(CY - 52)} ` +
+                `L${round(CX + RX * 0.16)} ${CY} Z" fill="${colors.primary}" ` +
+                `opacity="${round(0.08 + 0.2 * intensity)}"/>`;
+        }
+        if (appearance.effect === 'scan' && pass === 'over') {
+            const reach = 0.94;
+            const angle = 0.55;
+            const point = (a) => `${round(CX + Math.cos(a) * RX * reach)} ` +
+                `${round(CY - Math.sin(a) * RY * reach)}`;
+            return `<path d="M${CX} ${CY} L${point(0.7)} L${point(0.7 + angle)} Z" ` +
+                `fill="${colors.accent}" opacity="${round(0.15 + 0.4 * intensity)}"/>`;
+        }
+        if (appearance.effect === 'satellites' && pass === 'over') {
+            return [0, 2.1, 4.2].map((angle) =>
+                `<circle cx="${round(CX + Math.cos(angle) * RX * 1.28)}" ` +
+                `cy="${round(CY - Math.sin(angle) * RY * 1.28)}" r="3" ` +
+                `fill="${colors.accent}" opacity="${round(0.35 + 0.55 * intensity)}"/>`
+            ).join('');
+        }
+        return '';
     }
 
     _buildNameField(info) {
@@ -1772,12 +1895,56 @@ export class CyberdeckWindow {
 
     // --- Avatar tab ---
 
+    // Percent slider shared by detail, motion, and effect intensity. `set()`
+    // exists because those values are also written by pattern and effect
+    // picks, and a slider that lies about the committed value is worse than
+    // no readout at all.
+    _discRangeControl(label, className, value, onInput, onChange) {
+        const control = document.createElement('label');
+        control.className = `cyb-disc-control ${className}`;
+        const line = document.createElement('span');
+        const name = document.createElement('span');
+        name.textContent = label;
+        const output = document.createElement('output');
+        output.textContent = `${value}%`;
+        line.append(name, output);
+        const range = document.createElement('input');
+        range.type = 'range';
+        range.min = '0';
+        range.max = '100';
+        range.step = '1';
+        range.value = String(value);
+        range.setAttribute('aria-label', `Avatar disc ${label.toLowerCase()}`);
+        range.addEventListener('input', () => {
+            output.textContent = `${range.value}%`;
+            onInput(Number(range.value));
+        });
+        range.addEventListener('change', () => onChange(Number(range.value)));
+        control.append(line, range);
+        return {
+            control,
+            range,
+            set(next) {
+                range.value = String(next);
+                output.textContent = `${next}%`;
+            }
+        };
+    }
+
     _renderAvatarPane(pane, info) {
         const color = splitSerializedColor(this._color(info), '#6366f1');
+        const seed = info.key || info.profile?.publicKey || '';
         let currentRgb = color.rgb;
         let currentAlpha = color.alpha;
         let currentDisc = normalizeAvatarDisc(info.profile?.avatarDisc, color.serialized);
         let defaultCopy = null;
+        // Pattern tiles rewrite detail and motion, effects rewrite intensity,
+        // and a reset rewrites everything — so each section registers how to
+        // re-read itself instead of every handler poking its neighbours.
+        const refreshers = [];
+        const refreshControls = () => {
+            for (const refresh of refreshers) refresh();
+        };
 
         const updateDefaultCopy = () => {
             if (!defaultCopy) return;
@@ -1790,24 +1957,40 @@ export class CyberdeckWindow {
         };
 
         // Live preview: swatch clicks and picker drags update it before commit.
+        // Only the stage animates; sixteen animated thumbnails would spend
+        // real frame time to say something a static shape already says.
         const preview = document.createElement('div');
         preview.className = 'cyb-avatar-stage';
-        const previewAvatar = this._avatarPreview(color.serialized, 96, currentDisc);
+        const previewAvatar = this._avatarPreview(color.serialized, 112, currentDisc,
+            { seed, animated: true });
         preview.appendChild(previewAvatar);
         const previewName = document.createElement('div');
         previewName.className = 'cyb-avatar-stage-name';
         previewName.textContent = info.name;
-        preview.appendChild(previewName);
+        const previewMeta = document.createElement('div');
+        previewMeta.className = 'cyb-avatar-stage-meta';
+        preview.append(previewName, previewMeta);
         pane.appendChild(preview);
+
+        const updateStageMeta = () => {
+            const style = getAvatarDiscStyle(currentDisc.style);
+            const effect = getAvatarDiscEffect(currentDisc.effect);
+            previewMeta.textContent = effect.id === 'none'
+                ? style.label
+                : `${style.label} · ${effect.label} ${currentDisc.glow}%`;
+        };
 
         const repaint = (value) => {
             const resolved = splitSerializedColor(value, '#6366f1');
             currentRgb = resolved.rgb;
             currentAlpha = resolved.alpha;
-            const refreshed = this._avatarPreview(resolved.serialized, 96, currentDisc);
+            const refreshed = this._avatarPreview(resolved.serialized, 112, currentDisc,
+                { seed, animated: true });
             previewAvatar.innerHTML = refreshed.innerHTML;
             previewAvatar.dataset.discStyle = refreshed.dataset.discStyle;
+            previewAvatar.dataset.discEffect = refreshed.dataset.discEffect;
             updateDefaultCopy();
+            updateStageMeta();
         };
 
         const repaintDisc = (value) => {
@@ -1816,9 +1999,19 @@ export class CyberdeckWindow {
             repaint(serializeColor(currentRgb, currentAlpha));
         };
 
+        // Only a commit resyncs the other controls: a slider drag emits an
+        // input event per pixel, and rebuilding sixteen gallery thumbnails on
+        // each one would be paid for in dropped frames.
         const commitDisc = (value) => {
             repaintDisc(value);
+            refreshControls();
             this._commit({ avatarDisc: currentDisc });
+        };
+
+        const commitColor = (serialized) => {
+            repaint(serialized);
+            refreshControls();
+            this._commit({ color: serialized });
         };
 
         const form = document.createElement('div');
@@ -1826,22 +2019,39 @@ export class CyberdeckWindow {
 
         form.appendChild(this._buildNameField(info));
 
-        // Four readable starting points share the same compact schema. Colors,
-        // detail, and motion remain independently adjustable after selection.
+        // Pattern gallery. Every tile renders the real layer descriptors in
+        // the user's own colors, so choosing is a matter of looking rather
+        // than reading four adjectives.
         const patternRow = this._fieldRow('Disc pattern');
+        const patternHelp = document.createElement('div');
+        patternHelp.className = 'cyb-disc-explainer';
+        patternHelp.textContent = 'Each pattern is a starting point — colors, detail, ' +
+            'motion, and effects stay adjustable afterwards. Signature is generated from ' +
+            'your public key, so no other identity can produce it.';
+        patternRow.appendChild(patternHelp);
+
         const patterns = document.createElement('div');
         patterns.className = 'cyb-disc-patterns';
+        const patternTiles = [];
+        let lastGroup = null;
         for (const style of AVATAR_DISC_STYLES) {
+            if (style.group !== lastGroup) {
+                lastGroup = style.group;
+                const heading = document.createElement('div');
+                heading.className = 'cyb-disc-group';
+                heading.textContent = style.group;
+                patterns.appendChild(heading);
+            }
             const button = document.createElement('button');
             button.type = 'button';
-            button.className = 'cyb-disc-pattern' +
-                (style.id === currentDisc.style ? ' active' : '');
+            button.className = 'cyb-disc-pattern';
             button.dataset.discStyle = style.id;
+            button.title = style.description;
+            const thumb = document.createElement('div');
+            thumb.className = 'cyb-disc-thumb';
             const title = document.createElement('strong');
             title.textContent = style.label;
-            const description = document.createElement('span');
-            description.textContent = style.description;
-            button.append(title, description);
+            button.append(thumb, title);
             button.onclick = () => commitDisc({
                 ...currentDisc,
                 style: style.id,
@@ -1849,9 +2059,109 @@ export class CyberdeckWindow {
                 motion: style.motion
             });
             patterns.appendChild(button);
+            patternTiles.push({ style, button, thumb });
         }
+        refreshers.push(() => {
+            for (const tile of patternTiles) {
+                const active = tile.style.id === currentDisc.style;
+                tile.button.className = 'cyb-disc-pattern' + (active ? ' active' : '');
+                // Tiles show each pattern at ITS defaults, not the current
+                // detail: the gallery is a menu, not sixteen views of one dial.
+                const shape = this._avatarPreview(
+                    serializeColor(currentRgb, currentAlpha), 46,
+                    {
+                        ...currentDisc,
+                        style: tile.style.id,
+                        detail: tile.style.detail,
+                        effect: 'none',
+                        glow: 0
+                    },
+                    { seed });
+                tile.thumb.innerHTML = shape.innerHTML;
+            }
+        });
         patternRow.appendChild(patterns);
         form.appendChild(patternRow);
+
+        // Identity pattern: the only control that changes the layout itself,
+        // and it is deliberately a reroll rather than a free editor — the disc
+        // has to stay derivable from the key by every peer.
+        const signatureRow = this._fieldRow('Signature variant');
+        const signatureHelp = document.createElement('div');
+        signatureHelp.className = 'cyb-disc-explainer';
+        signatureHelp.textContent = 'Your key picks the layout. Rerolling walks to a ' +
+            'different arrangement of the same identity — peers rebuild it locally from ' +
+            'your public key and this number, so nothing extra is broadcast.';
+        const signatureLine = document.createElement('div');
+        signatureLine.className = 'cyb-disc-signature';
+        const signatureValue = document.createElement('output');
+        signatureValue.className = 'cyb-disc-variant';
+        const reroll = document.createElement('button');
+        reroll.type = 'button';
+        reroll.className = 'cyb-btn cyb-btn-small cyb-disc-reroll';
+        reroll.textContent = '🎲 Reroll signature';
+        reroll.onclick = () => commitDisc({
+            ...currentDisc,
+            style: 'signature',
+            variant: (currentDisc.variant + 1) % (MAX_AVATAR_DISC_VARIANT + 1)
+        });
+        const resetVariant = document.createElement('button');
+        resetVariant.type = 'button';
+        resetVariant.className = 'cyb-btn cyb-btn-small cyb-disc-variant-reset';
+        resetVariant.textContent = '↺ First';
+        resetVariant.title = 'Back to the arrangement your key produces on its own';
+        resetVariant.onclick = () => commitDisc({ ...currentDisc, variant: 0 });
+        signatureLine.append(signatureValue, reroll, resetVariant);
+        signatureRow.append(signatureHelp, signatureLine);
+        refreshers.push(() => {
+            const identity = getAvatarDiscStyle(currentDisc.style).identity === true;
+            signatureRow.hidden = !identity;
+            signatureValue.textContent = `Variant ${currentDisc.variant}`;
+            resetVariant.disabled = currentDisc.variant === 0;
+        });
+        form.appendChild(signatureRow);
+
+        // Ambient effects sit on top of whatever pattern is selected.
+        const effectRow = this._fieldRow('Ambient effect');
+        const effectHelp = document.createElement('div');
+        effectHelp.className = 'cyb-disc-explainer';
+        effectHelp.textContent = 'Effects run on their own clock, so a frozen pattern ' +
+            'with a live effect is a valid combination. Intensity scales all of them.';
+        effectRow.appendChild(effectHelp);
+        const effects = document.createElement('div');
+        effects.className = 'cyb-disc-effects';
+        const effectChips = [];
+        for (const effect of AVATAR_DISC_EFFECTS) {
+            const chip = document.createElement('button');
+            chip.type = 'button';
+            chip.className = 'cyb-disc-effect';
+            chip.dataset.discEffect = effect.id;
+            chip.title = effect.description;
+            chip.textContent = effect.label;
+            chip.onclick = () => commitDisc({
+                ...currentDisc,
+                effect: effect.id,
+                glow: effect.glow
+            });
+            effects.appendChild(chip);
+            effectChips.push({ effect, chip });
+        }
+        effectRow.appendChild(effects);
+
+        const glowControl = this._discRangeControl('Intensity', 'cyb-disc-glow',
+            currentDisc.glow,
+            (glow) => repaintDisc({ ...currentDisc, glow }),
+            (glow) => commitDisc({ ...currentDisc, glow }));
+        effectRow.appendChild(glowControl.control);
+        refreshers.push(() => {
+            for (const entry of effectChips) {
+                entry.chip.className = 'cyb-disc-effect' +
+                    (entry.effect.id === currentDisc.effect ? ' active' : '');
+            }
+            glowControl.set(currentDisc.glow);
+            glowControl.range.disabled = currentDisc.effect === 'none';
+        });
+        form.appendChild(effectRow);
 
         const designRow = this._fieldRow('Disc materials & signal');
         const designHelp = document.createElement('div');
@@ -1884,6 +2194,12 @@ export class CyberdeckWindow {
             picker.addEventListener('change', () =>
                 commitDisc({ ...currentDisc, [field]: picker.value }));
             control.append(line, picker);
+            // A reset — or an identity recolor, which re-derives the secondary
+            // glow — writes these fields without touching the picker.
+            refreshers.push(() => {
+                picker.value = currentDisc[field];
+                output.textContent = currentDisc[field].toUpperCase();
+            });
             return control;
         };
         const bodyControl = colorControl(
@@ -1893,34 +2209,12 @@ export class CyberdeckWindow {
         const markerControl = colorControl(
             'Forward marker', 'cyb-disc-marker', currentDisc.marker, 'marker');
 
-        const rangeControl = (label, className, value, onInput, onChange) => {
-            const control = document.createElement('label');
-            control.className = `cyb-disc-control ${className}`;
-            const line = document.createElement('span');
-            const name = document.createElement('span');
-            name.textContent = label;
-            const output = document.createElement('output');
-            output.textContent = `${value}%`;
-            line.append(name, output);
-            const range = document.createElement('input');
-            range.type = 'range';
-            range.min = '0';
-            range.max = '100';
-            range.step = '1';
-            range.value = String(value);
-            range.setAttribute('aria-label', `Avatar disc ${label.toLowerCase()}`);
-            range.addEventListener('input', () => {
-                output.textContent = `${range.value}%`;
-                onInput(Number(range.value));
-            });
-            range.addEventListener('change', () => onChange(Number(range.value)));
-            control.append(line, range);
-            return control;
-        };
-        const detailControl = rangeControl('Detail', 'cyb-disc-detail', currentDisc.detail,
+        const detailControl = this._discRangeControl('Detail', 'cyb-disc-detail',
+            currentDisc.detail,
             (detail) => repaintDisc({ ...currentDisc, detail }),
             (detail) => commitDisc({ ...currentDisc, detail }));
-        const motionControl = rangeControl('Motion', 'cyb-disc-motion', currentDisc.motion,
+        const motionControl = this._discRangeControl('Motion', 'cyb-disc-motion',
+            currentDisc.motion,
             (motion) => repaintDisc({ ...currentDisc, motion }),
             (motion) => commitDisc({ ...currentDisc, motion }));
 
@@ -1936,8 +2230,8 @@ export class CyberdeckWindow {
             bodyControl,
             accentControl,
             markerControl,
-            detailControl,
-            motionControl,
+            detailControl.control,
+            motionControl.control,
             resetDisc
         );
         designRow.appendChild(designGrid);
@@ -1946,6 +2240,15 @@ export class CyberdeckWindow {
         updateDefaultCopy();
         designRow.appendChild(defaultCopy);
         form.appendChild(designRow);
+
+        // A pattern pick rewrites detail and motion, so the sliders have to
+        // follow the gallery rather than only drive it.
+        refreshers.push(() => {
+            detailControl.set(currentDisc.detail);
+            motionControl.set(currentDisc.motion);
+        });
+        refreshControls();
+        updateStageMeta();
 
         // Color: preset swatches + free picker + identity reset.
         const colorRow = this._fieldRow('Identity glow');
@@ -1964,9 +2267,7 @@ export class CyberdeckWindow {
             swatch.title = preset;
             swatch.onclick = () => {
                 picker.value = preset;
-                const serialized = serializeColor(preset, currentAlpha);
-                repaint(serialized);
-                this._commit({ color: serialized });
+                commitColor(serializeColor(preset, currentAlpha));
             };
             swatches.appendChild(swatch);
         }
@@ -1984,7 +2285,7 @@ export class CyberdeckWindow {
         picker.addEventListener('input', () =>
             repaint(serializeColor(picker.value, currentAlpha))); // live preview while dragging
         picker.addEventListener('change', () =>
-            this._commit({ color: serializeColor(picker.value, currentAlpha) }));
+            commitColor(serializeColor(picker.value, currentAlpha)));
 
         const alphaRange = document.createElement('input');
         alphaRange.type = 'range';
@@ -2023,13 +2324,13 @@ export class CyberdeckWindow {
         };
         alphaRange.addEventListener('input', () => setAlpha(alphaRange.value));
         alphaRange.addEventListener('change', () =>
-            this._commit({ color: serializeColor(currentRgb, currentAlpha) }));
+            commitColor(serializeColor(currentRgb, currentAlpha)));
         alphaNumber.addEventListener('change', () => {
             if (!setAlpha(alphaNumber.value)) {
                 alphaNumber.value = String(Math.round(currentAlpha * 100));
                 return;
             }
-            this._commit({ color: serializeColor(currentRgb, currentAlpha) });
+            commitColor(serializeColor(currentRgb, currentAlpha));
         });
         alphaNumber.addEventListener('keydown', (event) => {
             if (event.key === 'Enter') alphaNumber.blur();
@@ -2045,9 +2346,7 @@ export class CyberdeckWindow {
                 ?.generateColorFromKey?.(info.profile?.publicKey);
             if (!derived) return;
             picker.value = splitSerializedColor(derived, '#6366f1').rgb;
-            const serialized = serializeColor(picker.value, currentAlpha);
-            repaint(serialized);
-            this._commit({ color: serialized });
+            commitColor(serializeColor(picker.value, currentAlpha));
         };
 
         pickerLine.append(picker, alphaRange, alphaNumber, alphaUnit, reset);
@@ -4171,30 +4470,65 @@ export class CyberdeckWindow {
                 font-weight: 600;
                 color: #fff;
             }
+            .cyb-avatar-stage-meta {
+                margin-top: 2px;
+                font-size: 10px;
+                letter-spacing: 0.06em;
+                text-transform: uppercase;
+                color: rgba(165,243,252,0.55);
+            }
 
             .cyb-disc-patterns {
                 display: grid;
                 grid-template-columns: repeat(4, minmax(0, 1fr));
                 gap: 6px;
+                max-height: 268px;
+                overflow-y: auto;
+                padding-right: 4px;
             }
+            .cyb-disc-patterns::-webkit-scrollbar { width: 5px; }
+            .cyb-disc-patterns::-webkit-scrollbar-thumb {
+                background: #555;
+                border-radius: 3px;
+            }
+            .cyb-disc-group {
+                grid-column: 1 / -1;
+                margin-top: 2px;
+                font-size: 9px;
+                letter-spacing: 0.14em;
+                text-transform: uppercase;
+                color: rgba(255,255,255,0.32);
+            }
+            .cyb-disc-group:first-child { margin-top: 0; }
             .cyb-disc-pattern {
+                display: flex;
+                flex-direction: column;
+                align-items: center;
+                gap: 3px;
                 min-width: 0;
-                padding: 8px;
+                padding: 6px 4px;
                 border: 1px solid rgba(255,255,255,0.11);
                 border-radius: 8px;
                 background: rgba(255,255,255,0.035);
                 color: rgba(255,255,255,0.72);
-                text-align: left;
                 cursor: pointer;
             }
-            .cyb-disc-pattern strong,
-            .cyb-disc-pattern span { display: block; }
-            .cyb-disc-pattern strong { color: #f8fafc; font-size: 11px; }
-            .cyb-disc-pattern span {
-                margin-top: 3px;
-                color: rgba(255,255,255,0.42);
-                font-size: 9px;
-                line-height: 1.35;
+            .cyb-disc-thumb {
+                display: flex;
+                width: 46px;
+                height: 46px;
+                align-items: center;
+                justify-content: center;
+            }
+            .cyb-disc-thumb svg { display: block; }
+            .cyb-disc-pattern strong {
+                display: block;
+                overflow: hidden;
+                max-width: 100%;
+                color: #f8fafc;
+                font-size: 10px;
+                text-overflow: ellipsis;
+                white-space: nowrap;
             }
             .cyb-disc-pattern:hover,
             .cyb-disc-pattern:focus-visible {
@@ -4205,6 +4539,52 @@ export class CyberdeckWindow {
             .cyb-disc-pattern.active {
                 border-color: rgba(103,232,249,0.72);
                 box-shadow: inset 0 0 18px rgba(34,211,238,0.08);
+            }
+
+            .cyb-disc-effects {
+                display: flex;
+                flex-wrap: wrap;
+                gap: 5px;
+            }
+            .cyb-disc-effect {
+                padding: 4px 9px;
+                border: 1px solid rgba(255,255,255,0.13);
+                border-radius: 999px;
+                background: rgba(255,255,255,0.04);
+                color: rgba(255,255,255,0.7);
+                cursor: pointer;
+                font-family: inherit;
+                font-size: 11px;
+            }
+            .cyb-disc-effect:hover,
+            .cyb-disc-effect:focus-visible {
+                border-color: rgba(129,140,248,0.55);
+                background: rgba(99,102,241,0.14);
+                color: #fff;
+                outline: none;
+            }
+            .cyb-disc-effect.active {
+                border-color: rgba(103,232,249,0.7);
+                background: rgba(34,211,238,0.16);
+                color: #cffafe;
+            }
+            .cyb-disc-glow { margin-top: 8px; }
+            .cyb-disc-glow input[type="range"]:disabled { opacity: 0.35; }
+
+            .cyb-disc-signature {
+                display: flex;
+                align-items: center;
+                flex-wrap: wrap;
+                gap: 7px;
+                margin-top: 6px;
+            }
+            /* .cyb-field sets display:flex, which outranks the UA [hidden] rule. */
+            .cyb-field[hidden] { display: none; }
+            .cyb-disc-variant {
+                flex: 1;
+                min-width: 90px;
+                color: rgba(165,243,252,0.7);
+                font: 11px ui-monospace, SFMono-Regular, Menlo, monospace;
             }
             .cyb-disc-design {
                 display: grid;
@@ -4257,7 +4637,7 @@ export class CyberdeckWindow {
                 cursor: pointer;
             }
             @media (max-width: 620px) {
-                .cyb-disc-patterns { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+                .cyb-disc-patterns { grid-template-columns: repeat(3, minmax(0, 1fr)); }
                 .cyb-disc-design { grid-template-columns: repeat(2, minmax(0, 1fr)); }
             }
 
