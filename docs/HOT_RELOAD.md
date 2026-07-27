@@ -384,6 +384,7 @@ Hook points wired into the core today:
 |------|------|--------|
 | `module:load` | filter | Veto a module load by returning `null` |
 | `entity:spawn` | filter | Adjust spawn data, or veto with `null` |
+| `files:gc-keep` | filter | Add live blob hashes to the keep set, or return `null` to skip GC when the owner cannot provide a complete answer |
 
 ### Ownership rules for shared registries
 
