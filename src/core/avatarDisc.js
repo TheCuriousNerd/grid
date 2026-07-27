@@ -113,12 +113,12 @@ const SIGNATURE_ARCHETYPES = Object.freeze({
     // Heavy shapes and clear space — bold rather than busy. It still has to
     // read as a designed disc, so a thick rim is paired with a weighted band
     // and a tick run instead of being left bare.
-    bold({ detail, between, chance, other }) {
+    bold({ detail, between, chance, other, alpha }) {
         const role = chance(0.5) ? 'primary' : 'accent';
         const layers = [
-            ring(between(0.8, 0.88), 1, role, between(0.9, 1)),
+            ring(between(0.8, 0.88), 1, role, alpha(0.9, 1)),
             ring(between(0.58, 0.66), between(0.72, 0.78), other(role),
-                between(0.7, 0.95), {
+                alpha(0.7, 0.95), {
                     start: between(0, TAU),
                     sweep: between(TAU * 0.25, TAU * 0.7),
                     spin: between(-0.4, 0.4)
@@ -126,7 +126,7 @@ const SIGNATURE_ARCHETYPES = Object.freeze({
         ];
         layers.push(arcs(between(0.4, 0.48), between(0.52, 0.56),
             8 + Math.round(detail * 10), between(0.12, 0.3), role,
-            between(0.6, 0.85), { spin: between(-0.5, 0.5) }));
+            alpha(0.6, 0.85), { spin: between(-0.5, 0.5) }));
         layers.push(disc(between(0.1, 0.18), other(role), 0.95, {
             cx: between(-0.26, 0.26),
             cz: between(-0.26, 0.26)
@@ -135,22 +135,22 @@ const SIGNATURE_ARCHETYPES = Object.freeze({
     },
 
     // Two segmented bands sharing a radius, interlocked half a step apart.
-    weave({ detail, between, chance, other }) {
+    weave({ detail, between, chance, other, alpha }) {
         const role = chance(0.5) ? 'primary' : 'accent';
         const count = 6 + Math.round(detail * 8);
         const outer = between(0.9, 1);
         const inner = outer - between(0.13, 0.22);
         const mid = (inner + outer) / 2;
         const layers = [
-            arcs(mid, outer, count, between(0.08, 0.2), role, between(0.85, 1),
+            arcs(mid, outer, count, between(0.08, 0.2), role, alpha(0.85, 1),
                 { spin: between(0.15, 0.5) }),
             arcs(inner, mid, count, between(0.08, 0.2), other(role),
-                between(0.8, 0.95), { centered: true, spin: between(-0.5, -0.15) })
+                alpha(0.8, 0.95), { centered: true, spin: between(-0.5, -0.15) })
         ];
         const second = inner - between(0.08, 0.16);
         if (second > 0.3) {
             layers.push(arcs(second - between(0.08, 0.14), second,
-                Math.max(3, count - 3), between(0.1, 0.35), role, between(0.6, 0.85),
+                Math.max(3, count - 3), between(0.1, 0.35), role, alpha(0.6, 0.85),
                 { offset: between(0, Math.PI), spin: between(-0.4, 0.4) }));
         }
         layers.push(ring(between(0.12, 0.2), between(0.24, 0.3), other(role), 0.9));
@@ -159,7 +159,7 @@ const SIGNATURE_ARCHETYPES = Object.freeze({
     },
 
     // Many thin partial arcs at stepped radii — contour lines.
-    strata({ detail, between, chance, other, random }) {
+    strata({ detail, between, chance, other, random, alpha }) {
         const role = chance(0.5) ? 'primary' : 'accent';
         const lines = 5 + Math.round(detail * 6);
         const marks = [];
@@ -173,18 +173,18 @@ const SIGNATURE_ARCHETYPES = Object.freeze({
                 inner: r - width,
                 outer: r,
                 role: i % 3 === 0 ? other(role) : role,
-                opacity: between(0.6, 0.95)
+                opacity: alpha(0.6, 0.95)
             });
         }
         return [
             arcsAt(0.2, 1, marks, role, 0.85, { spin: between(-0.3, 0.3) }),
-            ring(0.985, 1, other(role), between(0.5, 0.8)),
+            ring(0.985, 1, other(role), alpha(0.5, 0.8)),
             disc(between(0.07, 0.13), other(role), 0.95)
         ];
     },
 
     // Radial spokes of uneven length firing out of a small core.
-    burst({ detail, between, chance, other, random }) {
+    burst({ detail, between, chance, other, random, alpha }) {
         const role = chance(0.5) ? 'primary' : 'accent';
         const count = 5 + Math.round(detail * 11);
         const core = between(0.12, 0.24);
@@ -201,11 +201,11 @@ const SIGNATURE_ARCHETYPES = Object.freeze({
                 inner: core + between(0.02, 0.1),
                 outer: reach,
                 role: i % (2 + Math.floor(between(0, 3))) === 0 ? other(role) : role,
-                opacity: between(0.7, 0.98)
+                opacity: alpha(0.7, 0.98)
             });
         }
         return [
-            ring(between(0.96, 0.98), 1, other(role), between(0.65, 0.95)),
+            ring(between(0.96, 0.98), 1, other(role), alpha(0.65, 0.95)),
             arcsAt(core, 1, marks, role, 0.9, { spin: between(-0.45, 0.45) }),
             ring(core, core + between(0.04, 0.09), other(role), 0.9),
             // Tips glowing where the longest spokes end.
@@ -215,7 +215,7 @@ const SIGNATURE_ARCHETYPES = Object.freeze({
                     angle: mark.start + mark.sweep / 2,
                     radius: mark.outer - 0.03,
                     size: between(0.022, 0.032)
-                })), other(role), between(0.75, 0.95), { spin: between(-0.45, 0.45) }),
+                })), other(role), alpha(0.75, 0.95), { spin: between(-0.45, 0.45) }),
             disc(between(0.05, 0.11), role, 0.95)
         ];
     },
@@ -223,14 +223,14 @@ const SIGNATURE_ARCHETYPES = Object.freeze({
     // Scattered points at irregular angles over a ruled field. The dots are
     // deliberately varied in size — a uniform scatter reads as noise, a graded
     // one reads as a chart.
-    constellation({ detail, between, chance, other, random }) {
+    constellation({ detail, between, chance, other, random, alpha }) {
         const role = chance(0.5) ? 'primary' : 'accent';
         const layers = [
-            ring(0.94, 1, role, between(0.7, 0.95)),
+            ring(0.94, 1, role, alpha(0.7, 0.95)),
             // Faint ruling so the field has structure behind the points.
             arcs(between(0.5, 0.62), between(0.64, 0.72),
                 8 + Math.round(detail * 8), between(0.2, 0.45), role,
-                between(0.28, 0.45), { spin: between(-0.25, 0.25) })
+                alpha(0.28, 0.45), { spin: between(-0.25, 0.25) })
         ];
         const clusters = 2 + Math.floor(between(0, 2));
         for (let c = 0; c < clusters; c++) {
@@ -246,7 +246,7 @@ const SIGNATURE_ARCHETYPES = Object.freeze({
                     radius: band + between(-spread, spread),
                     size: anchor ? between(0.045, 0.065) : between(0.02, 0.036),
                     role: anchor ? other(role) : role,
-                    opacity: anchor ? between(0.9, 1) : between(0.55, 0.9)
+                    opacity: anchor ? alpha(0.9, 1) : alpha(0.55, 0.9)
                 });
             }
             layers.push(dotsAt(band, 0.03, marks, role, 0.9,
@@ -258,16 +258,16 @@ const SIGNATURE_ARCHETYPES = Object.freeze({
     },
 
     // Eccentric partial rings that read as orbits rather than tracks.
-    orbital({ detail, between, chance, other }) {
+    orbital({ detail, between, chance, other, alpha }) {
         const role = chance(0.5) ? 'primary' : 'accent';
-        const layers = [ring(0.97, 1, role, between(0.6, 0.9))];
+        const layers = [ring(0.97, 1, role, alpha(0.6, 0.9))];
         const orbits = 3 + Math.floor(between(0, 3));
         for (let i = 0; i < orbits; i++) {
             const radius = 0.92 - i * between(0.13, 0.2);
             if (radius < 0.22) break;
             const width = between(0.035, 0.08);
             layers.push(ring(radius - width, radius, chance(0.4) ? other(role) : role,
-                between(0.7, 0.98), {
+                alpha(0.7, 0.98), {
                     start: between(0, TAU),
                     sweep: between(TAU * 0.4, TAU * 0.95),
                     spin: between(-0.7, 0.7),
@@ -283,7 +283,7 @@ const SIGNATURE_ARCHETYPES = Object.freeze({
             if (i === 0) {
                 layers.push(arcs(radius + 0.01, radius + between(0.03, 0.05),
                     10 + Math.round(detail * 10), between(0.2, 0.4), role,
-                    between(0.4, 0.65), { spin: between(-0.3, 0.3) }));
+                    alpha(0.4, 0.65), { spin: between(-0.3, 0.3) }));
             }
         }
         layers.push(disc(between(0.08, 0.16), role, 0.95));
@@ -291,7 +291,7 @@ const SIGNATURE_ARCHETYPES = Object.freeze({
     },
 
     // The face divided into wedges of alternating weight, some left empty.
-    sector({ between, chance, other, random }) {
+    sector({ between, chance, other, random, alpha }) {
         const role = chance(0.5) ? 'primary' : 'accent';
         const count = 4 + Math.floor(between(0, 5));
         const step = TAU / count;
@@ -305,20 +305,20 @@ const SIGNATURE_ARCHETYPES = Object.freeze({
                 inner: between(0.14, 0.3),
                 outer: random() < 0.4 ? between(0.6, 0.78) : between(0.88, 1),
                 role: i % 2 ? other(role) : role,
-                opacity: between(0.55, 0.95)
+                opacity: alpha(0.55, 0.95)
             });
         }
         if (!marks.length) marks.push({ start: 0, sweep: step, inner: 0.2, outer: 0.95 });
         return [
             arcsAt(0.14, 1, marks, role, 0.85, { spin: between(-0.3, 0.3) }),
-            ring(0.96, 1, other(role), between(0.6, 0.9)),
+            ring(0.96, 1, other(role), alpha(0.6, 0.9)),
             disc(between(0.06, 0.12), other(role), 0.95)
         ];
     },
 
     // Nested polygons — the only archetype not built from circles. Vertex
     // dots pin the corners so the frames read as constructed, not sketched.
-    nested({ between, chance, other, random }) {
+    nested({ between, chance, other, random, alpha }) {
         const role = chance(0.5) ? 'primary' : 'accent';
         const layers = [];
         const frames = 3 + Math.floor(between(0, 3));
@@ -331,13 +331,13 @@ const SIGNATURE_ARCHETYPES = Object.freeze({
             const rotation = between(0, TAU);
             const spin = between(-0.45, 0.45);
             layers.push(polygon(radius - width, radius, faces,
-                i % 2 ? other(role) : role, between(0.75, 1), { rotation, spin }));
+                i % 2 ? other(role) : role, alpha(0.75, 1), { rotation, spin }));
             if (i === 0 || random() < 0.5) {
                 layers.push(dotsAt(radius, 0.03, Array.from({ length: faces }, (_, v) => ({
                     angle: rotation + v * (TAU / faces),
                     radius: radius - width / 2,
                     size: between(0.022, 0.036)
-                })), i % 2 ? role : other(role), between(0.7, 0.95), { spin }));
+                })), i % 2 ? role : other(role), alpha(0.7, 0.95), { spin }));
             }
             radius -= width + between(0.07, 0.15);
         }
@@ -346,7 +346,7 @@ const SIGNATURE_ARCHETYPES = Object.freeze({
     },
 
     // One dense half against one bare half.
-    split({ detail, between, chance, other }) {
+    split({ detail, between, chance, other, alpha }) {
         const role = chance(0.5) ? 'primary' : 'accent';
         const axis = between(0, TAU);
         const layers = [];
@@ -356,7 +356,7 @@ const SIGNATURE_ARCHETYPES = Object.freeze({
             const inner = outer - (0.72 / bands) * between(0.4, 0.75);
             if (inner < 0.14) break;
             layers.push(ring(inner, outer, i % 2 ? other(role) : role,
-                between(0.65, 0.95), {
+                alpha(0.65, 0.95), {
                     start: axis + between(-0.12, 0.12),
                     sweep: between(Math.PI * 0.72, Math.PI * 1.05),
                     spin: between(-0.25, 0.25)
@@ -388,6 +388,13 @@ function signatureLayers({ detail, random }) {
         detail,
         random,
         between,
+        // Seeded OPACITY comes off a ladder rather than the continuous range.
+        // A renderer shares one material per (role, opacity) pair, so a
+        // continuous draw would mint a material per mark and undo the sharing
+        // the shared catalog exists for. Nobody picked 0.6237 on purpose;
+        // authored catalog values stay exact because they never come through
+        // here. Eight rungs is finer than the eye resolves on a glowing track.
+        alpha: (min, max) => Math.round(between(min, max) * 8) / 8,
         chance: (p) => random() < p,
         pick: (list) => list[Math.floor(random() * list.length)],
         other: (role) => role === 'accent' ? 'primary' : 'accent'
@@ -779,6 +786,42 @@ export function avatarDiscMotionRate(style, phase) {
     return 1;
 }
 
+// The phase period of each rate function, in accumulated-phase units. Drift
+// and surge are periodic; the flat styles are trivially so.
+const MOTION_RATE_PERIOD = Object.freeze({
+    drift: TAU / 0.5,
+    surge: TAU / 0.55
+});
+
+/**
+ * Sample one full rate cycle as cumulative travel, normalized to 0..1 in both
+ * axes. The Cyberdeck preview builds its SMIL keyframes from this instead of
+ * hand-authored numbers, so a style cannot be paced one way in the world and
+ * another way in the preview. Returns `null` for styles that advance at a
+ * constant rate, which need no keyframes at all.
+ */
+export function sampleAvatarDiscMotionCurve(style, samples = 24) {
+    const period = MOTION_RATE_PERIOD[style];
+    if (!period) return null;
+    const step = period / samples;
+    const travel = [0];
+    let total = 0;
+    for (let i = 0; i < samples; i++) {
+        // Midpoint rule: the rate is smooth, so this integrates it closely
+        // enough that the preview and the world stay in step.
+        total += avatarDiscMotionRate(style, (i + 0.5) * step) * step;
+        travel.push(total);
+    }
+    return {
+        // Mean multiplier over the cycle — the preview's duration scales by
+        // its reciprocal so a full turn takes the same wall-clock time it does
+        // in the world.
+        meanRate: total / period,
+        keyTimes: travel.map((_, i) => i / samples),
+        values: travel.map((value) => value / total)
+    };
+}
+
 export const MAX_AVATAR_DISC_VARIANT = 999;
 
 export const DEFAULT_AVATAR_DISC = Object.freeze({
@@ -791,6 +834,7 @@ export const DEFAULT_AVATAR_DISC = Object.freeze({
     motionStyle: 'steady',
     reverse: false,
     bob: 100,
+    markerAlpha: 100,
     effect: 'none',
     glow: 0,
     variant: 0
@@ -856,6 +900,10 @@ export function normalizeAvatarDisc(value, primaryColor = '#6366f1') {
             : DEFAULT_AVATAR_DISC.motionStyle,
         reverse: raw.reverse === true,
         bob: boundedPercent(raw.bob, DEFAULT_AVATAR_DISC.bob),
+        // The marker carries its own alpha rather than borrowing the identity
+        // colour's: it is the one mark that has to stay readable as a facing
+        // cue, so fading it is a separate decision from fading the tracks.
+        markerAlpha: boundedPercent(raw.markerAlpha, DEFAULT_AVATAR_DISC.markerAlpha),
         effect,
         glow: boundedPercent(raw.glow, EFFECT_BY_ID.get(effect).glow),
         variant: Number.isFinite(variantNumber)
@@ -1025,7 +1073,13 @@ export function buildAvatarDiscLayers(appearance, { seed = '' } = {}) {
         : seededRandom(hashAvatarSeed(style.id));
     let produced = [];
     try {
-        produced = style.layers({ detail: resolved.detail / 100, random, seed }) || [];
+        // The seed reaches identity styles ONLY. An authored pattern that
+        // consulted it would render differently for every peer while looking
+        // deliberate to its author — withholding it makes that impossible
+        // rather than merely discouraged.
+        produced = style.layers(style.identity
+            ? { detail: resolved.detail / 100, random, seed }
+            : { detail: resolved.detail / 100, random }) || [];
     } catch {
         produced = [ring(0.9, 1, 'primary', 0.9)];
     }

@@ -10,6 +10,7 @@ import {
     AVATAR_DISC_SWAY_AMPLITUDE,
     AVATAR_DISC_TICK_STEP,
     MAX_AVATAR_DISC_VARIANT,
+    sampleAvatarDiscMotionCurve,
     avatarDiscSignatureArchetype,
     avatarDiscSignatureArchetypeLabel,
     buildAvatarDiscLayers,
@@ -1238,10 +1239,21 @@ export class CyberdeckWindow {
         const state = root._cyb;
         if (!state) return;
         const previousPane = root.querySelector('.cyb-pane');
-        const previousScrollTop = root._cybRenderedTab === state.tab
-            && Number.isFinite(previousPane?.scrollTop)
+        const sameTab = root._cybRenderedTab === state.tab;
+        const previousScrollTop = sameTab && Number.isFinite(previousPane?.scrollTop)
             ? previousPane.scrollTop
             : 0;
+        // Panes contain their own scrollers — the pattern gallery is 16 tiles
+        // in a 268px box — and restoring only the pane leaves those pinned at
+        // the top. Any element that opts in with `data-cyb-scroll` keeps its
+        // offset across the rebuild, keyed by name so it survives the DOM being
+        // thrown away entirely.
+        const previousInnerScroll = new Map();
+        if (sameTab && previousPane) {
+            for (const node of previousPane.querySelectorAll('[data-cyb-scroll]')) {
+                if (node.scrollTop) previousInnerScroll.set(node.dataset.cybScroll, node.scrollTop);
+            }
+        }
         const info = this._resolveUser(state.user);
 
         const tabs = info.isSelf && state.privateTabs
@@ -1306,6 +1318,10 @@ export class CyberdeckWindow {
         }
         root._cybRenderedTab = state.tab;
         pane.scrollTop = previousScrollTop;
+        for (const node of pane.querySelectorAll('[data-cyb-scroll]')) {
+            const offset = previousInnerScroll.get(node.dataset.cybScroll);
+            if (offset) node.scrollTop = offset;
+        }
 
         // The Settings pane fills in behind an async user-settings read, so the
         // restore above lands on a pane that is still empty and the position is
@@ -1536,8 +1552,11 @@ export class CyberdeckWindow {
             : 0;
 
         // The preview animates the same five motion styles the world disc does.
-        // Each is expressed as SMIL keyframes over one cycle, so a style reads
-        // the same here as it does in space even though this is a projection.
+        // Drift and surge take their pacing AND their duration scaling from
+        // `sampleAvatarDiscMotionCurve`, which integrates the same rate
+        // function the entity uses — hand-authored keyframes drifted out of
+        // step, most visibly for drift, whose mean rate is 0.55 rather than 1.
+        const motionCurve = sampleAvatarDiscMotionCurve(appearance.motionStyle);
         const motionFrames = (turn) => {
             const style = appearance.motionStyle;
             if (style === 'sway') {
@@ -1550,27 +1569,21 @@ export class CyberdeckWindow {
                     (_, i) => round(turn * 360 / (Math.PI * 2) * i / steps));
                 return { values, keyTimes: null, calcMode: 'discrete' };
             }
-            const full = round(turn * 360 / (Math.PI * 2));
-            if (style === 'drift') {
-                // Same total travel, unevenly paced.
+            const full = turn * 360 / (Math.PI * 2);
+            if (motionCurve) {
                 return {
-                    values: [0, round(full * 0.18), round(full * 0.62), round(full * 0.82), full],
-                    keyTimes: '0;0.3;0.55;0.8;1',
+                    values: motionCurve.values.map((value) => round(value * full)),
+                    keyTimes: motionCurve.keyTimes.map((t) => round(t)).join(';'),
                     calcMode: null
                 };
             }
-            if (style === 'surge') {
-                return {
-                    values: [0, round(full * 0.04), full, full],
-                    keyTimes: '0;0.55;0.85;1',
-                    calcMode: null
-                };
-            }
-            return { values: [0, full], keyTimes: null, calcMode: null };
+            return { values: [0, round(full)], keyTimes: null, calcMode: null };
         };
 
         const spinWrap = (layer, body, ox, oy) => {
-            const duration = spinFor(layer);
+            // A cycle that averages a 0.55 multiplier takes 1/0.55 as long to
+            // come round, so the preview has to stretch to match.
+            const duration = spinFor(layer) / (motionCurve?.meanRate || 1);
             if (!duration) return body;
             const direction = (layer.spin > 0 ? 1 : -1) * (appearance.reverse ? -1 : 1);
             const frames = motionFrames(direction * Math.PI * 2);
@@ -1625,7 +1638,8 @@ export class CyberdeckWindow {
                 : appearance.effect === 'flicker' && animated
                     ? `<g opacity="1"><animate attributeName="opacity" values="1;0.55;0.95;0.4;1;0.8;1" dur="1.1s" repeatCount="indefinite"/>${pattern}</g>`
                     : pattern) +
-            `<circle cx="${CX}" cy="${CY - 18}" r="4.5" fill="${appearance.marker}"/>` +
+            `<circle cx="${CX}" cy="${CY - 18}" r="4.5" fill="${appearance.marker}" ` +
+            `opacity="${round(appearance.markerAlpha / 100)}"/>` +
             this._avatarPreviewEffect(appearance, colors, 'over', animated);
     }
 
@@ -1961,6 +1975,54 @@ export class CyberdeckWindow {
 
     // --- Avatar tab ---
 
+    // --- Saved disc configurations ---
+    //
+    // These live in core.ui's profile-scoped module storage, not in the
+    // profile itself: a saved disc is a personal library, so it costs nothing
+    // on the presence payload and nothing is published until one is applied.
+
+    static MAX_DISC_PRESETS = 24;
+
+    _discPresets() {
+        const saved = this.grid.storage?.get?.('discPresets', []);
+        if (!Array.isArray(saved)) return [];
+        return saved
+            .filter((entry) => entry && typeof entry.name === 'string' && entry.disc)
+            .slice(0, CyberdeckWindow.MAX_DISC_PRESETS)
+            .map((entry) => ({
+                name: entry.name.slice(0, 32),
+                // Re-normalize on read: storage is durable, so a preset saved
+                // before a schema field existed has to come back complete.
+                disc: normalizeAvatarDisc(entry.disc, entry.disc?.marker || '#6366f1')
+            }));
+    }
+
+    _saveDiscPreset(name, disc) {
+        const trimmed = String(name || '').trim().slice(0, 32);
+        if (!trimmed) return false;
+        const presets = this._discPresets()
+            .filter((entry) => entry.name.toLowerCase() !== trimmed.toLowerCase());
+        presets.unshift({ name: trimmed, disc: { ...disc } });
+        try {
+            this.grid.storage?.set?.('discPresets',
+                presets.slice(0, CyberdeckWindow.MAX_DISC_PRESETS));
+            return true;
+        } catch {
+            return false;
+        }
+    }
+
+    _deleteDiscPreset(name) {
+        const presets = this._discPresets().filter((entry) => entry.name !== name);
+        try {
+            if (presets.length) this.grid.storage?.set?.('discPresets', presets);
+            else this.grid.storage?.remove?.('discPresets');
+            return true;
+        } catch {
+            return false;
+        }
+    }
+
     // Percent slider shared by detail, motion, and effect intensity. `set()`
     // exists because those values are also written by pattern and effect
     // picks, and a slider that lies about the committed value is worse than
@@ -2098,6 +2160,7 @@ export class CyberdeckWindow {
 
         const patterns = document.createElement('div');
         patterns.className = 'cyb-disc-patterns';
+        patterns.dataset.cybScroll = 'disc-patterns';
         const patternTiles = [];
         let lastGroup = null;
         for (const style of AVATAR_DISC_STYLES) {
@@ -2279,6 +2342,11 @@ export class CyberdeckWindow {
             'Secondary glow', 'cyb-disc-accent', currentDisc.accent, 'accent');
         const markerControl = colorControl(
             'Forward marker', 'cyb-disc-marker', currentDisc.marker, 'marker');
+        const markerAlphaControl = this._discRangeControl(
+            'Marker opacity', 'cyb-disc-marker-alpha', currentDisc.markerAlpha,
+            (markerAlpha) => repaintDisc({ ...currentDisc, markerAlpha }),
+            (markerAlpha) => commitDisc({ ...currentDisc, markerAlpha }));
+        refreshers.push(() => markerAlphaControl.set(currentDisc.markerAlpha));
 
         const detailControl = this._discRangeControl('Detail', 'cyb-disc-detail',
             currentDisc.detail,
@@ -2301,6 +2369,7 @@ export class CyberdeckWindow {
             bodyControl,
             accentControl,
             markerControl,
+            markerAlphaControl.control,
             detailControl.control,
             motionControl.control,
             resetDisc
@@ -2318,6 +2387,83 @@ export class CyberdeckWindow {
             detailControl.set(currentDisc.detail);
             motionControl.set(currentDisc.motion);
         });
+
+        // Saved configurations.
+        const presetRow = this._fieldRow('Saved discs');
+        const presetHelp = document.createElement('div');
+        presetHelp.className = 'cyb-disc-explainer';
+        presetHelp.textContent = 'Keep a disc you like and come back to it. Saved discs ' +
+            'stay on this device and are only published when you apply one. A saved ' +
+            'Signature keeps its variant, so it rebuilds exactly — applied to a ' +
+            'different identity it becomes that key’s take on the same look.';
+        presetRow.appendChild(presetHelp);
+
+        const presetSave = document.createElement('div');
+        presetSave.className = 'cyb-disc-preset-save';
+        const presetName = document.createElement('input');
+        presetName.type = 'text';
+        presetName.className = 'cyb-input cyb-disc-preset-name';
+        presetName.maxLength = 32;
+        presetName.placeholder = 'Name this disc…';
+        presetName.addEventListener('keydown', (event) => {
+            event.stopPropagation();
+            if (event.key === 'Enter') saveButton.onclick();
+        });
+        const saveButton = document.createElement('button');
+        saveButton.type = 'button';
+        saveButton.className = 'cyb-btn cyb-btn-small cyb-disc-preset-add';
+        saveButton.textContent = '💾 Save';
+        saveButton.onclick = () => {
+            if (!this._saveDiscPreset(presetName.value, currentDisc)) return;
+            presetName.value = '';
+            refreshControls();
+        };
+        presetSave.append(presetName, saveButton);
+        presetRow.appendChild(presetSave);
+
+        const presetList = document.createElement('div');
+        presetList.className = 'cyb-disc-presets';
+        presetRow.appendChild(presetList);
+        refreshers.push(() => {
+            presetList.innerHTML = '';
+            const presets = this._discPresets();
+            if (!presets.length) {
+                const empty = document.createElement('div');
+                empty.className = 'cyb-disc-explainer cyb-disc-presets-empty';
+                empty.textContent = 'Nothing saved yet.';
+                presetList.appendChild(empty);
+                return;
+            }
+            for (const preset of presets) {
+                const entry = document.createElement('div');
+                entry.className = 'cyb-disc-preset';
+                const apply = document.createElement('button');
+                apply.type = 'button';
+                apply.className = 'cyb-disc-preset-apply';
+                apply.title = `Apply “${preset.name}”`;
+                const thumb = document.createElement('span');
+                thumb.className = 'cyb-disc-preset-thumb';
+                thumb.innerHTML = this._avatarPreview(
+                    serializeColor(currentRgb, currentAlpha), 30, preset.disc,
+                    { seed }).innerHTML;
+                const label = document.createElement('span');
+                label.textContent = preset.name;
+                apply.append(thumb, label);
+                apply.onclick = () => commitDisc(preset.disc);
+                const remove = document.createElement('button');
+                remove.type = 'button';
+                remove.className = 'cyb-btn cyb-btn-icon cyb-disc-preset-remove';
+                remove.textContent = '×';
+                remove.title = `Forget “${preset.name}”`;
+                remove.onclick = () => {
+                    this._deleteDiscPreset(preset.name);
+                    refreshControls();
+                };
+                entry.append(apply, remove);
+                presetList.appendChild(entry);
+            }
+        });
+        form.appendChild(presetRow);
 
         // Motion: how fast is the slider above; this is in what manner.
         const motionRow = this._fieldRow('Animation');
@@ -4705,6 +4851,66 @@ export class CyberdeckWindow {
                 margin-top: 9px;
             }
             .cyb-disc-bob input[type="range"]:disabled { opacity: 0.35; }
+
+            .cyb-disc-preset-save {
+                display: flex;
+                gap: 6px;
+                margin-bottom: 7px;
+            }
+            .cyb-disc-preset-name { flex: 1; min-width: 0; }
+            .cyb-disc-presets {
+                display: flex;
+                flex-wrap: wrap;
+                gap: 6px;
+            }
+            .cyb-disc-preset {
+                display: flex;
+                align-items: stretch;
+                overflow: hidden;
+                border: 1px solid rgba(255,255,255,0.13);
+                border-radius: 8px;
+                background: rgba(255,255,255,0.04);
+            }
+            .cyb-disc-preset-apply {
+                display: flex;
+                align-items: center;
+                gap: 6px;
+                max-width: 190px;
+                padding: 4px 4px 4px 6px;
+                border: none;
+                background: none;
+                color: rgba(255,255,255,0.82);
+                cursor: pointer;
+                font-family: inherit;
+                font-size: 11px;
+            }
+            .cyb-disc-preset-apply span:last-child {
+                overflow: hidden;
+                text-overflow: ellipsis;
+                white-space: nowrap;
+            }
+            .cyb-disc-preset-thumb {
+                display: flex;
+                flex-shrink: 0;
+                width: 30px;
+                height: 30px;
+                align-items: center;
+            }
+            .cyb-disc-preset-thumb svg { display: block; }
+            .cyb-disc-preset:hover { border-color: rgba(129,140,248,0.55); }
+            .cyb-disc-preset-apply:hover { color: #fff; }
+            .cyb-disc-preset-remove {
+                border: none;
+                border-left: 1px solid rgba(255,255,255,0.12);
+                border-radius: 0;
+                background: none;
+                color: rgba(255,255,255,0.4);
+            }
+            .cyb-disc-preset-remove:hover:not(:disabled) {
+                background: rgba(248,113,113,0.2);
+                color: #fecaca;
+            }
+            .cyb-disc-presets-empty { padding: 2px 0; }
 
             .cyb-disc-signature {
                 display: flex;
