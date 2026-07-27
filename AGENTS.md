@@ -1087,9 +1087,21 @@ in addition to the ordinary panel empirical contracts at the top of this guide.
   - Catalog order **is** the gallery's layout — the Cyberdeck emits a group
     heading whenever the group changes as it walks the list, so a style filed
     away from its group strands a heading. A test holds this.
-  - The schema stays small because it rides the 10 Hz presence broadcast, and
-    an unknown `effect` or a missing one resolves to `none` so profiles written
-    before effects existed keep looking the way they did.
+  - Motion has a speed (`motion`) and a manner (`motionStyle`), and the two
+    are separate on purpose. `applyAvatarDiscMotionStyle` maps an accumulated
+    angle onto a displayed rotation and `avatarDiscMotionRate` shapes the rate;
+    both renderers call them, so a style cannot come to mean two things. Layers
+    keep their own accumulated angle rather than their displayed rotation —
+    that is what lets `tick`/`sway` change style or direction mid-flight
+    without losing their place. Rates must stay non-negative: direction is the
+    `reverse` flag's job, not a rate that goes through zero.
+  - The schema rides the 10 Hz presence broadcast and is now **182 bytes**
+    (~1.8 KB/s per peer). That is the budget: the next field to be added
+    should come with sending appearance on change instead of every tick,
+    rather than growing the per-tick payload again.
+  - An unknown or missing `effect` / `motionStyle` resolves to the inert
+    default, so profiles written before either existed keep looking and moving
+    exactly the way they did.
 - PR #155 added the in-Grid browser panel: a real `<webview>` guest in a managed
   window that composites and hit-tests through the CSS3D underlay. The follow-up
   work moved it to `core.browser`, took Electron to 43, and added full screen

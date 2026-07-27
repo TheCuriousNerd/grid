@@ -706,6 +706,79 @@ export const AVATAR_DISC_EFFECTS = Object.freeze([
 
 const EFFECT_BY_ID = new Map(AVATAR_DISC_EFFECTS.map((effect) => [effect.id, effect]));
 
+/**
+ * How the pattern layers move. `motion` says how fast; this says in what
+ * manner. Every style is a pure function of an accumulated angle, so a peer
+ * that joins mid-animation lands in the same place as everyone else rather
+ * than starting its own cycle.
+ */
+export const AVATAR_DISC_MOTION_STYLES = Object.freeze([
+    Object.freeze({
+        id: 'steady',
+        label: 'Steady',
+        description: 'Constant rotation.'
+    }),
+    Object.freeze({
+        id: 'sway',
+        label: 'Sway',
+        description: 'Rocks back and forth instead of turning.'
+    }),
+    Object.freeze({
+        id: 'tick',
+        label: 'Tick',
+        description: 'Jumps in discrete steps, like a clock hand.'
+    }),
+    Object.freeze({
+        id: 'drift',
+        label: 'Drift',
+        description: 'Speeds up and slows down on a long cycle.'
+    }),
+    Object.freeze({
+        id: 'surge',
+        label: 'Surge',
+        description: 'Holds still, then sweeps.'
+    })
+]);
+
+const MOTION_STYLE_IDS = new Set(AVATAR_DISC_MOTION_STYLES.map((entry) => entry.id));
+
+// Discrete step for `tick`, in radians — twelve positions per turn reads as
+// mechanical without becoming a stutter.
+export const AVATAR_DISC_TICK_STEP = TAU / 12;
+
+// How far `sway` travels either side of centre.
+export const AVATAR_DISC_SWAY_AMPLITUDE = 0.55;
+
+/**
+ * Map an accumulated angle onto the displayed rotation for a motion style.
+ * Shared by the entity and the preview so a style cannot mean two things.
+ */
+export function applyAvatarDiscMotionStyle(style, angle) {
+    if (style === 'sway') return Math.sin(angle) * AVATAR_DISC_SWAY_AMPLITUDE;
+    if (style === 'tick') {
+        // Truncate rather than floor so the staircase is symmetric about zero:
+        // with floor, a reversed disc jumps a step the instant it starts while
+        // a forward one holds. Both are monotonic in their own direction.
+        // The `|| 0` normalizes the -0 that truncating a small negative gives.
+        return Math.trunc(angle / AVATAR_DISC_TICK_STEP) * AVATAR_DISC_TICK_STEP || 0;
+    }
+    return angle;
+}
+
+/**
+ * Speed multiplier at a point in the cycle. `drift` and `surge` shape the rate
+ * rather than the position, so they stay monotonic — a layer never runs
+ * backwards unless the user asked it to.
+ */
+export function avatarDiscMotionRate(style, phase) {
+    if (style === 'drift') return 0.55 + 0.45 * Math.sin(phase * 0.5);
+    if (style === 'surge') {
+        const wave = 0.5 + 0.5 * Math.sin(phase * 0.55);
+        return wave * wave * wave * wave * 3.4;
+    }
+    return 1;
+}
+
 export const MAX_AVATAR_DISC_VARIANT = 999;
 
 export const DEFAULT_AVATAR_DISC = Object.freeze({
@@ -715,6 +788,9 @@ export const DEFAULT_AVATAR_DISC = Object.freeze({
     marker: null,
     detail: 76,
     motion: 34,
+    motionStyle: 'steady',
+    reverse: false,
+    bob: 100,
     effect: 'none',
     glow: 0,
     variant: 0
@@ -775,6 +851,11 @@ export function normalizeAvatarDisc(value, primaryColor = '#6366f1') {
         marker,
         detail: boundedPercent(raw.detail, styleDefaults.detail),
         motion: boundedPercent(raw.motion, styleDefaults.motion),
+        motionStyle: MOTION_STYLE_IDS.has(raw.motionStyle)
+            ? raw.motionStyle
+            : DEFAULT_AVATAR_DISC.motionStyle,
+        reverse: raw.reverse === true,
+        bob: boundedPercent(raw.bob, DEFAULT_AVATAR_DISC.bob),
         effect,
         glow: boundedPercent(raw.glow, EFFECT_BY_ID.get(effect).glow),
         variant: Number.isFinite(variantNumber)

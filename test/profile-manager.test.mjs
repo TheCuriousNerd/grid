@@ -279,6 +279,9 @@ test('encrypted profile backups import without exposing or changing the identity
         marker: '#ff00ff',
         detail: 100,
         motion: 0,
+        motionStyle: 'steady',
+        reverse: false,
+        bob: 100,
         effect: 'scan',
         glow: 100,
         variant: 12

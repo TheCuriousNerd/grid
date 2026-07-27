@@ -5,7 +5,10 @@ import * as THREE from 'three';
 import {
     AVATAR_DISC_CENTER_HEIGHT,
     AVATAR_DISC_EFFECTS,
+    AVATAR_DISC_MOTION_STYLES,
     AVATAR_DISC_STYLES,
+    applyAvatarDiscMotionStyle,
+    avatarDiscMotionRate,
     MAX_AVATAR_DISC_PRIMITIVES,
     SIGNATURE_ARCHETYPE_IDS,
     avatarDiscSignatureArchetype,
@@ -2536,6 +2539,9 @@ test('avatar disc controls compose shell, glow, marker, detail, and motion at co
             marker: '#ff00ff',
             detail: 62,
             motion: 58,
+            motionStyle: 'steady',
+            reverse: false,
+            bob: 100,
             effect: 'none',
             glow: 0,
             variant: 0
@@ -2643,6 +2649,111 @@ test('avatar effects commit with their own intensity and gate the glow slider', 
     assert.equal(commits.at(-1).avatarDisc.glow, 80);
 });
 
+test('motion styles map an accumulated angle onto a displayed rotation', () => {
+    // Both renderers read these two functions, so a style cannot come to mean
+    // two different things in the world and in the preview.
+    for (const style of ['steady', 'drift', 'surge']) {
+        assert.equal(applyAvatarDiscMotionStyle(style, 1.234), 1.234,
+            `${style} shapes the rate, not the position`);
+    }
+    assert.equal(applyAvatarDiscMotionStyle('sway', 0), 0);
+    assert.ok(applyAvatarDiscMotionStyle('sway', Math.PI / 2) > 0);
+    assert.ok(applyAvatarDiscMotionStyle('sway', Math.PI * 1.5) < 0,
+        'sway comes back the other way rather than running on');
+
+    // Tick is a staircase: it must never move backwards, and it must actually
+    // hold still between steps.
+    const step = applyAvatarDiscMotionStyle('tick', 0.9);
+    assert.equal(applyAvatarDiscMotionStyle('tick', 0.95), step, 'tick holds');
+    let previous = -Infinity;
+    for (let angle = 0; angle < Math.PI * 4; angle += 0.05) {
+        const value = applyAvatarDiscMotionStyle('tick', angle);
+        assert.ok(value >= previous, 'tick never runs backwards');
+        previous = value;
+    }
+    // ...and the staircase is symmetric, so a reversed disc holds at zero for
+    // the same first step a forward one does instead of jumping immediately.
+    assert.equal(applyAvatarDiscMotionStyle('tick', -0.05), 0,
+        'a reversed tick holds at zero for its first step too');
+    for (const angle of [0.9, 1.6, 3.4]) {
+        assert.equal(applyAvatarDiscMotionStyle('tick', -angle),
+            -applyAvatarDiscMotionStyle('tick', angle));
+    }
+    previous = Infinity;
+    for (let angle = 0; angle > -Math.PI * 4; angle -= 0.05) {
+        const value = applyAvatarDiscMotionStyle('tick', angle);
+        assert.ok(value <= previous, 'a reversed tick never runs forwards');
+        previous = value;
+    }
+
+    // Rates stay positive, or a layer would reverse without being asked.
+    for (const style of ['steady', 'sway', 'tick', 'drift', 'surge']) {
+        for (let phase = 0; phase < 40; phase += 0.13) {
+            assert.ok(avatarDiscMotionRate(style, phase) >= 0,
+                `${style} never drives a layer backwards`);
+        }
+    }
+});
+
+test('animation controls set the manner of motion and gate on the speed', (t) => {
+    const harness = createHarness(t);
+    const commits = [];
+    harness.cyberdeck._commit = (value) => commits.push(value);
+    const pane = harness.document.createElement('div');
+    harness.cyberdeck._renderAvatarPane(pane, {
+        isSelf: true,
+        name: 'Local User',
+        key: '04abc123',
+        profile: {
+            name: 'Local User', publicKey: '04abc123', color: '#336699',
+            avatarDisc: { style: 'relay', motion: 40 }
+        }
+    });
+
+    assert.deepEqual(
+        pane.querySelectorAll('.cyb-disc-motion-style').map((chip) => chip.dataset.motionStyle),
+        AVATAR_DISC_MOTION_STYLES.map((entry) => entry.id));
+    const activeStyles = () => pane.querySelectorAll('.cyb-disc-motion-style')
+        .filter((chip) => chip.className.includes('active'))
+        .map((chip) => chip.dataset.motionStyle);
+    assert.deepEqual(activeStyles(), ['steady']);
+
+    const tick = pane.querySelectorAll('.cyb-disc-motion-style')
+        .find((chip) => chip.dataset.motionStyle === 'tick');
+    tick.onclick();
+    assert.equal(commits.at(-1).avatarDisc.motionStyle, 'tick');
+    assert.deepEqual(activeStyles(), ['tick']);
+
+    // Direction is a single flip that reads back in the button's own label.
+    const reverse = pane.querySelector('.cyb-disc-reverse');
+    assert.equal(reverse.textContent, '↻ Forward');
+    reverse.onclick();
+    assert.equal(commits.at(-1).avatarDisc.reverse, true);
+    assert.equal(reverse.textContent, '↺ Reversed');
+    reverse.onclick();
+    assert.equal(commits.at(-1).avatarDisc.reverse, false);
+
+    const bob = pane.querySelector('.cyb-disc-bob').querySelector('input');
+    assert.equal(bob.value, '100');
+    bob.value = '0';
+    bob.dispatch('input');
+    const beforeCommit = commits.length;
+    bob.dispatch('change');
+    assert.equal(commits.length, beforeCommit + 1, 'hover drags only repaint');
+    assert.equal(commits.at(-1).avatarDisc.bob, 0);
+
+    // A frozen disc has no manner of motion to choose, so the controls that
+    // only shape rotation switch off with it.
+    const motion = pane.querySelector('.cyb-disc-motion').querySelector('input');
+    motion.value = '0';
+    motion.dispatch('input');
+    motion.dispatch('change');
+    assert.equal(commits.at(-1).avatarDisc.motion, 0);
+    assert.ok(pane.querySelectorAll('.cyb-disc-motion-style').every((chip) => chip.disabled),
+        'motion styles are disabled while the disc is frozen');
+    assert.equal(pane.querySelector('.cyb-disc-reverse').disabled, true);
+});
+
 test('the signature variant control only appears for the identity pattern', (t) => {
     const harness = createHarness(t);
     const commits = [];
@@ -2689,6 +2800,9 @@ test('avatar disc schema normalizes untrusted profile and presence values', () =
         marker: 'transparent',
         detail: 999,
         motion: -12,
+        motionStyle: 'wobble',
+        reverse: 'yes',
+        bob: 'high',
         effect: 'rm -rf',
         glow: 'bright',
         variant: 1e9
@@ -2699,6 +2813,9 @@ test('avatar disc schema normalizes untrusted profile and presence values', () =
         marker: '#336699',
         detail: 100,
         motion: 0,
+        motionStyle: 'steady',
+        reverse: false,
+        bob: 100,
         effect: 'none',
         glow: 0,
         variant: 999
@@ -2713,6 +2830,9 @@ test('avatar disc schema normalizes untrusted profile and presence values', () =
     assert.equal(legacy.effect, 'none');
     assert.equal(legacy.glow, 0);
     assert.equal(legacy.variant, 0);
+    assert.equal(legacy.motionStyle, 'steady', 'and keeps moving the way it did');
+    assert.equal(legacy.reverse, false);
+    assert.equal(legacy.bob, 100);
 
     // Picking an effect adopts that effect's own default intensity.
     assert.equal(normalizeAvatarDisc({ effect: 'bloom' }, '#336699').glow, 55);

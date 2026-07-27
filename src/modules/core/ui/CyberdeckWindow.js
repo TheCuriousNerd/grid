@@ -5,7 +5,10 @@ import {
 } from '../../../core/ModuleManager.js';
 import {
     AVATAR_DISC_EFFECTS,
+    AVATAR_DISC_MOTION_STYLES,
     AVATAR_DISC_STYLES,
+    AVATAR_DISC_SWAY_AMPLITUDE,
+    AVATAR_DISC_TICK_STEP,
     MAX_AVATAR_DISC_VARIANT,
     avatarDiscSignatureArchetype,
     avatarDiscSignatureArchetypeLabel,
@@ -1532,13 +1535,50 @@ export class CyberdeckWindow {
             ? Math.min(90, Math.abs(28 / (layer.spin * appearance.motion / 100)))
             : 0;
 
+        // The preview animates the same five motion styles the world disc does.
+        // Each is expressed as SMIL keyframes over one cycle, so a style reads
+        // the same here as it does in space even though this is a projection.
+        const motionFrames = (turn) => {
+            const style = appearance.motionStyle;
+            if (style === 'sway') {
+                const swing = round(turn * AVATAR_DISC_SWAY_AMPLITUDE / (Math.PI * 2) * 360);
+                return { values: [0, swing, 0, -swing, 0], keyTimes: null, calcMode: null };
+            }
+            if (style === 'tick') {
+                const steps = Math.max(2, Math.round(Math.abs(turn) / AVATAR_DISC_TICK_STEP));
+                const values = Array.from({ length: steps + 1 },
+                    (_, i) => round(turn * 360 / (Math.PI * 2) * i / steps));
+                return { values, keyTimes: null, calcMode: 'discrete' };
+            }
+            const full = round(turn * 360 / (Math.PI * 2));
+            if (style === 'drift') {
+                // Same total travel, unevenly paced.
+                return {
+                    values: [0, round(full * 0.18), round(full * 0.62), round(full * 0.82), full],
+                    keyTimes: '0;0.3;0.55;0.8;1',
+                    calcMode: null
+                };
+            }
+            if (style === 'surge') {
+                return {
+                    values: [0, round(full * 0.04), full, full],
+                    keyTimes: '0;0.55;0.85;1',
+                    calcMode: null
+                };
+            }
+            return { values: [0, full], keyTimes: null, calcMode: null };
+        };
+
         const spinWrap = (layer, body, ox, oy) => {
             const duration = spinFor(layer);
             if (!duration) return body;
-            const from = layer.spin > 0 ? 360 : -360;
+            const direction = (layer.spin > 0 ? 1 : -1) * (appearance.reverse ? -1 : 1);
+            const frames = motionFrames(direction * Math.PI * 2);
+            const pivot = `${round(CX + ox)} ${round(CY + oy)}`;
             return `<g><animateTransform attributeName="transform" type="rotate" ` +
-                `values="0 ${round(CX + ox)} ${round(CY + oy)};` +
-                `${from} ${round(CX + ox)} ${round(CY + oy)}" ` +
+                `values="${frames.values.map((v) => `${v} ${pivot}`).join(';')}" ` +
+                (frames.keyTimes ? `keyTimes="${frames.keyTimes}" ` : '') +
+                (frames.calcMode ? `calcMode="${frames.calcMode}" ` : '') +
                 `dur="${round(duration)}s" repeatCount="indefinite"/>${body}</g>`;
         };
 
@@ -2160,12 +2200,12 @@ export class CyberdeckWindow {
             'with a live effect is a valid combination. Intensity scales all of them.';
         effectRow.appendChild(effectHelp);
         const effects = document.createElement('div');
-        effects.className = 'cyb-disc-effects';
+        effects.className = 'cyb-disc-chips';
         const effectChips = [];
         for (const effect of AVATAR_DISC_EFFECTS) {
             const chip = document.createElement('button');
             chip.type = 'button';
-            chip.className = 'cyb-disc-effect';
+            chip.className = 'cyb-disc-chip cyb-disc-effect';
             chip.dataset.discEffect = effect.id;
             chip.title = effect.description;
             chip.textContent = effect.label;
@@ -2186,7 +2226,7 @@ export class CyberdeckWindow {
         effectRow.appendChild(glowControl.control);
         refreshers.push(() => {
             for (const entry of effectChips) {
-                entry.chip.className = 'cyb-disc-effect' +
+                entry.chip.className = 'cyb-disc-chip cyb-disc-effect' +
                     (entry.effect.id === currentDisc.effect ? ' active' : '');
             }
             glowControl.set(currentDisc.glow);
@@ -2278,6 +2318,61 @@ export class CyberdeckWindow {
             detailControl.set(currentDisc.detail);
             motionControl.set(currentDisc.motion);
         });
+
+        // Motion: how fast is the slider above; this is in what manner.
+        const motionRow = this._fieldRow('Animation');
+        const motionHelp = document.createElement('div');
+        motionHelp.className = 'cyb-disc-explainer';
+        motionHelp.textContent = 'Motion above sets the speed; this sets the manner. ' +
+            'Direction flips every track at once, and Hover is the height the disc ' +
+            'breathes at — take it to zero for a disc that sits perfectly still.';
+        motionRow.appendChild(motionHelp);
+
+        const motionStyles = document.createElement('div');
+        motionStyles.className = 'cyb-disc-chips';
+        const motionChips = [];
+        for (const entry of AVATAR_DISC_MOTION_STYLES) {
+            const chip = document.createElement('button');
+            chip.type = 'button';
+            chip.className = 'cyb-disc-chip cyb-disc-motion-style';
+            chip.dataset.motionStyle = entry.id;
+            chip.title = entry.description;
+            chip.textContent = entry.label;
+            chip.onclick = () => commitDisc({ ...currentDisc, motionStyle: entry.id });
+            motionStyles.appendChild(chip);
+            motionChips.push({ entry, chip });
+        }
+        motionRow.appendChild(motionStyles);
+
+        const motionExtras = document.createElement('div');
+        motionExtras.className = 'cyb-disc-design cyb-disc-motion-extras';
+        const reverseButton = document.createElement('button');
+        reverseButton.type = 'button';
+        reverseButton.className = 'cyb-btn cyb-btn-small cyb-disc-reverse';
+        reverseButton.onclick = () =>
+            commitDisc({ ...currentDisc, reverse: !currentDisc.reverse });
+        const bobControl = this._discRangeControl('Hover', 'cyb-disc-bob',
+            currentDisc.bob,
+            (bob) => repaintDisc({ ...currentDisc, bob }),
+            (bob) => commitDisc({ ...currentDisc, bob }));
+        motionExtras.append(bobControl.control, reverseButton);
+        motionRow.appendChild(motionExtras);
+        refreshers.push(() => {
+            for (const entry of motionChips) {
+                entry.chip.className = 'cyb-disc-chip cyb-disc-motion-style' +
+                    (entry.entry.id === currentDisc.motionStyle ? ' active' : '');
+                entry.chip.disabled = currentDisc.motion === 0;
+            }
+            reverseButton.textContent = currentDisc.reverse
+                ? '↺ Reversed' : '↻ Forward';
+            reverseButton.title = currentDisc.reverse
+                ? 'Tracks turn counter-clockwise; click for clockwise'
+                : 'Tracks turn clockwise; click to reverse every track at once';
+            reverseButton.disabled = currentDisc.motion === 0;
+            bobControl.set(currentDisc.bob);
+        });
+        form.appendChild(motionRow);
+
         refreshControls();
         updateStageMeta();
 
@@ -4572,12 +4667,12 @@ export class CyberdeckWindow {
                 box-shadow: inset 0 0 18px rgba(34,211,238,0.08);
             }
 
-            .cyb-disc-effects {
+            .cyb-disc-chips {
                 display: flex;
                 flex-wrap: wrap;
                 gap: 5px;
             }
-            .cyb-disc-effect {
+            .cyb-disc-chip {
                 padding: 4px 9px;
                 border: 1px solid rgba(255,255,255,0.13);
                 border-radius: 999px;
@@ -4587,20 +4682,29 @@ export class CyberdeckWindow {
                 font-family: inherit;
                 font-size: 11px;
             }
-            .cyb-disc-effect:hover,
-            .cyb-disc-effect:focus-visible {
+            .cyb-disc-chip:hover:not(:disabled),
+            .cyb-disc-chip:focus-visible {
                 border-color: rgba(129,140,248,0.55);
                 background: rgba(99,102,241,0.14);
                 color: #fff;
                 outline: none;
             }
-            .cyb-disc-effect.active {
+            .cyb-disc-chip.active {
                 border-color: rgba(103,232,249,0.7);
                 background: rgba(34,211,238,0.16);
                 color: #cffafe;
             }
             .cyb-disc-glow { margin-top: 8px; }
             .cyb-disc-glow input[type="range"]:disabled { opacity: 0.35; }
+            .cyb-disc-chip:disabled {
+                opacity: 0.35;
+                cursor: default;
+            }
+            .cyb-disc-motion-extras {
+                grid-template-columns: minmax(0, 2fr) minmax(0, 1fr);
+                margin-top: 9px;
+            }
+            .cyb-disc-bob input[type="range"]:disabled { opacity: 0.35; }
 
             .cyb-disc-signature {
                 display: flex;
