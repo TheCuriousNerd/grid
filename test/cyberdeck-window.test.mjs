@@ -2975,6 +2975,8 @@ test('Cyberdeck Settings persists custom shader consent and flat image/PDF place
     const harness = settingsHarness(t, {
         settings: {
             doubleClickMouseLook: true,
+            showTargetingReticle: true,
+            showThirdPersonTargetingReticle: false,
             allowSpaceCameraEffects: true,
             allowAuthoredCameras: false,
             allowCustomShaders: false,
@@ -2991,25 +2993,35 @@ test('Cyberdeck Settings persists custom shader consent and flat image/PDF place
     const inputs = pane.querySelectorAll('input');
     const toggles = inputs.filter((input) => input.type === 'checkbox');
     const settingText = pane.querySelectorAll('div').map((element) => element.textContent);
+    const toggleFor = (key) => toggles.find((input) => input.dataset.settingKey === key);
     assert.equal(inputs.filter((input) => input.type === 'color').length, 2);
+    assert.ok(settingText.includes('First-person targeting reticle'));
+    assert.ok(settingText.includes('Offset third-person targeting reticle'));
+    assert.equal(toggleFor('showTargetingReticle').checked, true);
+    assert.equal(toggleFor('showThirdPersonTargetingReticle').checked, false);
     assert.ok(settingText.includes('Authored cameras'));
     assert.ok(settingText.includes('Custom shaders'));
     assert.ok(settingText.some((value) => value.includes('authored material and camera GLSL')));
-    assert.equal(toggles[1].checked, true, 'space camera effects are locally allowed');
-    assert.equal(toggles[2].checked, false, 'authored cameras require explicit consent');
-    assert.equal(toggles[3].checked, false, 'custom shaders require explicit consent');
-    assert.equal(toggles[4].checked, false);
-    assert.equal(toggles[6].checked, false, 'single-object delete confirmation defaults off');
-    assert.equal(toggles[7].checked, true, 'group delete confirmation defaults on');
+    assert.equal(toggleFor('allowSpaceCameraEffects').checked, true,
+        'space camera effects are locally allowed');
+    assert.equal(toggleFor('allowAuthoredCameras').checked, false,
+        'authored cameras require explicit consent');
+    assert.equal(toggleFor('allowCustomShaders').checked, false,
+        'custom shaders require explicit consent');
+    assert.equal(toggleFor('spawnImagesAndPdfsFlat').checked, false);
+    assert.equal(toggleFor('confirmSingleObjectDelete').checked, false,
+        'single-object delete confirmation defaults off');
+    assert.equal(toggleFor('confirmGroupObjectDelete').checked, true,
+        'group delete confirmation defaults on');
     assert.ok(settingText.includes('Confirm deleting one object'));
     assert.ok(settingText.includes('Confirm deleting multiple objects'));
 
-    toggles[2].checked = true;
-    toggles[2].dispatch('change');
+    toggleFor('allowAuthoredCameras').checked = true;
+    toggleFor('allowAuthoredCameras').dispatch('change');
     await flush();
 
-    toggles[4].checked = true;
-    toggles[4].dispatch('change');
+    toggleFor('spawnImagesAndPdfsFlat').checked = true;
+    toggleFor('spawnImagesAndPdfsFlat').dispatch('change');
     await flush();
     assert.deepEqual(harness.writes, [
         { key: 'allowAuthoredCameras', value: true },
