@@ -35,7 +35,10 @@ export default {
 
         this.windowManager = new WindowManager(grid);
         // Hot reload: window kinds other modules registered survive the swap.
-        this.windowManager.init(ctx?.previousState?.windowKinds);
+        this.windowManager.init(
+            ctx?.previousState?.windowKinds,
+            ctx?.previousState?.windowKindDuplicateParams
+        );
 
         this.widgetManager = new WidgetManager(grid, this.manager);
         // Hot reload: foreign widget builders and live instance descriptors
@@ -282,6 +285,9 @@ export default {
         const windowKinds = reloading && this.windowManager
             ? new Map(this.windowManager.kinds)
             : null;
+        const windowKindDuplicateParams = reloading && this.windowManager
+            ? new Map(this.windowManager.kindDuplicateParams)
+            : null;
         const widgetState = reloading && this.widgetManager
             ? this.widgetManager.captureState()
             : null;
@@ -317,7 +323,13 @@ export default {
         this.mainMenu = this.manager = null;
 
         if (windowKinds || widgetState || helpPages || settingsSections) {
-            return { windowKinds, widgetState, helpPages, settingsSections };
+            return {
+                windowKinds,
+                windowKindDuplicateParams,
+                widgetState,
+                helpPages,
+                settingsSections
+            };
         }
     },
 
@@ -440,8 +452,8 @@ export default {
         // Register a window-kind builder so placed/persisted windows of
         // that kind can be rebuilt (see WindowManager.registerKind).
         // Returns a disposer the registering module should call on unload.
-        registerWindowKind(kind, builder) {
-            return this.windowManager.registerKind(kind, builder);
+        registerWindowKind(kind, builder, options) {
+            return this.windowManager.registerKind(kind, builder, options);
         },
 
         // Register a reloadable widget kind. External callers should pass

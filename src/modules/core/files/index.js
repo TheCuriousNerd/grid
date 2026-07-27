@@ -3,6 +3,11 @@ import { FileEntity } from './entities/FileEntity.js';
 import { DirectoryEntity } from './entities/DirectoryEntity.js';
 import { MissingFilesWindow } from './MissingFilesWindow.js';
 import {
+    FILE_MEDIA_PLAYBACK_COMPONENT_ID,
+    FileMediaPlaybackRuntime,
+    createFileMediaPlaybackRuntimeDefinition
+} from './FileMediaPlaybackRuntime.js';
+import {
     applyModelOrientationToEntity,
     isGifType,
     isLoopableAnimationType,
@@ -26,6 +31,11 @@ const FILE_VISUAL_METHODS = [
     '_disposeMediaResources',
     '_disposeMedia',
     'togglePlayback',
+    'registerMediaPlaybackReplication',
+    'unregisterMediaPlaybackReplication',
+    'mediaPlaybackRuntime',
+    'playbackRate',
+    'applyPlaybackRate',
     'animationSpeed',
     'applyAnimationLoop',
     'supportsBezel',
@@ -56,6 +66,7 @@ const FILE_VISUAL_METHODS = [
     '_imagePreviewCurrent',
     '_createAnimatedWorldTexture',
     '_mountAnimatedImageSource',
+    '_sharedFilePresentationElapsed',
     '_updateAnimatedImageTexture',
     '_decodeAnimatedImageFrame',
     '_disposeImagePreview',
@@ -152,6 +163,8 @@ export default {
             }));
 
         this.manager = new FileManager(grid);
+        this.mediaPlaybackRegistrations = new Map();
+        this.mediaPlaybackDefinition = createFileMediaPlaybackRuntimeDefinition();
         // Hot reload: memory-only bytes (session files, module-chip docs)
         // must survive the manager swap or their entities go dead.
         const previous = ctx?.previousState;
@@ -210,6 +223,8 @@ export default {
                 // entity owned by the unloaded registry instance.
                 const entity = this.grid.modules.get('core.entities')?.api?.get?.(fileId);
                 if (!refreshFileVisualBehavior(entity)) continue;
+                this.mediaPlaybackRegistrations.get(String(fileId))
+                    ?.runtime?.retryPending?.();
                 entity.retryAutoplayAfterTransfer();
             }
         };
@@ -242,10 +257,21 @@ export default {
         // File entities intentionally survive a core.files hot reload. Apply
         // the current axis policy to those stale instances now and whenever
         // a synchronized property patch changes their metadata.
-        this._orientationChanged = ({ entity } = {}) => {
-            if (entity?.type === 'core:file') applyModelOrientationToEntity(entity);
+        this._orientationChanged = ({ entity, reason } = {}) => {
+            if (entity?.type !== 'core:file') return;
+            applyModelOrientationToEntity(entity);
+            if (['pending-layer-membership', 'layer-membership'].includes(reason)) {
+                this._registerMediaPlaybackEntity(entity, { force: true });
+            }
         };
         grid.modules.on('entity:changed', this._orientationChanged);
+        // Expanded directory children are transient and never receive a layer
+        // membership event. Register them after EntityRegistry has inserted
+        // them so core.components can resolve their tracked root directory and
+        // stable childId ancestry immediately.
+        grid.modules.on('entity:spawned', ({ entity } = {}) => {
+            if (entity?.type === 'core:file') this._registerMediaPlaybackEntity(entity);
+        });
         for (const entity of entities?.api?.getAll?.() || []) {
             if (entity?.type === 'core:file') {
                 applyModelOrientationToEntity(entity);
@@ -259,8 +285,28 @@ export default {
                 entity.refreshMediaControls();
                 if (!entity._previewLoading) entity.applyAnimationLoop();
                 entity.applyBezelVisibility();
+                this._registerMediaPlaybackEntity(entity);
             }
         }
+        grid.modules.on('module:loaded', ({ id }) => {
+            if (id !== 'core.components') return;
+            for (const entity of this.grid.modules.get('core.entities')?.api?.getAll?.() || []) {
+                if (entity?.type === 'core:file') {
+                    this._registerMediaPlaybackEntity(entity, { force: true });
+                }
+            }
+        });
+        // core.components owns every external replication handle. Drop our
+        // mirror before it unloads so a Play press during a disable/reload
+        // cannot call a destroyed runtime; module:loaded above re-registers
+        // live files and restores their carried replication state.
+        grid.modules.on('module:before-unload', ({ id }) => {
+            if (id !== 'core.components') return;
+            for (const registration of this.mediaPlaybackRegistrations?.values?.() || []) {
+                registration.handle?.dispose?.();
+            }
+            this.mediaPlaybackRegistrations?.clear?.();
+        });
 
         // Bind API methods
         this.api.spawnFileEntity = this.api.spawnFileEntity.bind(this);
@@ -301,7 +347,14 @@ export default {
         this.api.applyAnimationLoop = this.api.applyAnimationLoop.bind(this);
         this.api.applyAutoplay = this.api.applyAutoplay.bind(this);
         this.api.applyAnimationSpeed = this.api.applyAnimationSpeed.bind(this);
+        this.api.applyPlaybackRate = this.api.applyPlaybackRate.bind(this);
         this.api.applyBezelVisibility = this.api.applyBezelVisibility.bind(this);
+        this.api.registerMediaPlaybackEntity =
+            this.api.registerMediaPlaybackEntity.bind(this);
+        this.api.unregisterMediaPlaybackEntity =
+            this.api.unregisterMediaPlaybackEntity.bind(this);
+        this.api.getMediaPlaybackRuntime =
+            this.api.getMediaPlaybackRuntime.bind(this);
         this.api.on = this.api.on.bind(this);
         this.api.off = this.api.off.bind(this);
     },
@@ -351,6 +404,12 @@ export default {
         }
         this._autoplayTransferTerminal = null;
         this._autoplayTerminalEvents = null;
+        for (const registration of this.mediaPlaybackRegistrations?.values?.() || []) {
+            registration.handle?.dispose?.();
+        }
+        this.mediaPlaybackRegistrations?.clear?.();
+        this.mediaPlaybackRegistrations = null;
+        this.mediaPlaybackDefinition = null;
         this.manager?.destroy?.({ reloading });
         this.manager = null;
         this._orientationChanged = null;
@@ -358,7 +417,54 @@ export default {
         if (state) return state;
     },
 
+    _registerMediaPlaybackEntity(entity, { force = false } = {}) {
+        if (!entity?.id || entity.type !== 'core:file'
+            || (entity.isMediaFile?.() !== true
+                && entity.supportsSynchronizedVisualPresentation?.() !== true)) return false;
+        const key = String(entity.id);
+        const existing = this.mediaPlaybackRegistrations?.get(key);
+        if (existing && !force) {
+            existing.runtime?.syncAuthoredSettings?.({ publish: false });
+            return true;
+        }
+        existing?.handle?.dispose?.();
+        this.mediaPlaybackRegistrations?.delete(key);
+        const components = this.grid.modules.get('core.components');
+        const handle = components?.api?.registerCoreEntityRuntime?.({
+            owner: 'core.files',
+            object: entity,
+            componentId: FILE_MEDIA_PLAYBACK_COMPONENT_ID,
+            definition: this.mediaPlaybackDefinition,
+            createRuntime: (context) => new FileMediaPlaybackRuntime(context, entity)
+        });
+        if (!handle) return false;
+        this.mediaPlaybackRegistrations.set(key, {
+            entity,
+            handle,
+            runtime: handle.runtime
+        });
+        if (entity._media?.el) handle.runtime.bindElement(entity._media.el);
+        return true;
+    },
+
     api: {
+        registerMediaPlaybackEntity(entity, options = {}) {
+            return this._registerMediaPlaybackEntity(entity, options);
+        },
+
+        unregisterMediaPlaybackEntity(fileId) {
+            const key = String(fileId || '');
+            const registration = this.mediaPlaybackRegistrations?.get(key);
+            if (!registration) return false;
+            this.mediaPlaybackRegistrations.delete(key);
+            registration.handle?.dispose?.();
+            return true;
+        },
+
+        getMediaPlaybackRuntime(fileId) {
+            return this.mediaPlaybackRegistrations?.get(String(fileId || ''))?.runtime || null;
+        },
+
         // Spawn a file entity from a File object
         async spawnFileEntity(file, position) {
             return await this.manager.spawnFileEntity(file, position);
@@ -519,13 +625,22 @@ export default {
             return entity.applyAutoplay();
         },
 
-        // Speed takes effect in the GIF frame scheduler. Refreshing the
-        // behavior is sufficient and avoids restarting the animation while a
-        // Properties slider is being dragged.
+        // Anchor the replicated phase at its old speed before adopting the new
+        // multiplier, so dragging the slider changes slope rather than
+        // multiplying the entire session age and jumping frames.
         applyAnimationSpeed(fileId) {
             const entity = this.grid.modules.get('core.entities')?.api?.get?.(fileId);
             if (!refreshFileVisualBehavior(entity)) return false;
             entity.data.animationSpeed = normalizeAnimationSpeed(entity.data.animationSpeed);
+            this.mediaPlaybackRegistrations?.get(String(fileId))
+                ?.runtime?.syncVisualSettings?.();
+            return true;
+        },
+
+        applyPlaybackRate(fileId) {
+            const entity = this.grid.modules.get('core.entities')?.api?.get?.(fileId);
+            if (!refreshFileVisualBehavior(entity) || !entity.isMediaFile?.()) return false;
+            entity.applyPlaybackRate();
             return true;
         },
 

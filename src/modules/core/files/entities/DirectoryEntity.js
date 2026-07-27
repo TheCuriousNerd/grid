@@ -1,5 +1,10 @@
 import * as THREE from 'three';
-import { Entity, normalizeObjectRotationSpeed } from '../../entities/Entity.js';
+import {
+    Entity,
+    PRESENTATION_EPOCH_FIELD,
+    normalizeObjectRotationSpeed,
+    normalizePresentationEpoch
+} from '../../entities/Entity.js';
 import { NameTag } from '../../entities/NameTag.js';
 import { getDefaultModelUpAxis, resolveMimeType } from '../FileTypeSupport.js';
 
@@ -24,7 +29,8 @@ const EXPANDED_CHILD_CLEARANCE = 0.6;
  * Contents live in data.children (persisted with the entity): an array of
  * { cid, name, isDirectory, size, mimeType, modelUpAxis, animate, rotate,
  *   rotateX, rotateZ, rotationSpeed, bob,
- *   showNameTag, showModel, loopAnimation, autoplay, animationSpeed, volume, showBezel,
+ *   showNameTag, showModel, loopAnimation, autoplay, animationSpeed, playbackRate,
+ *   presentationEpoch, volume, showBezel,
  *   movementLocked, visible, color, opacity, hash, lastModified, children }.
  * Expanding spawns transient child entities from that metadata; they are
  * never tracked as layer content themselves.
@@ -390,6 +396,12 @@ export class DirectoryEntity extends Entity {
                 ...(Number.isFinite(Number(child.rotationSpeed))
                     ? { rotationSpeed: normalizeObjectRotationSpeed(child.rotationSpeed) }
                     : {}),
+                ...(normalizePresentationEpoch(child[PRESENTATION_EPOCH_FIELD]) !== null
+                    ? {
+                        [PRESENTATION_EPOCH_FIELD]:
+                            normalizePresentationEpoch(child[PRESENTATION_EPOCH_FIELD])
+                    }
+                    : {}),
                 owner: this.data.owner || null
             };
 
@@ -428,6 +440,14 @@ export class DirectoryEntity extends Entity {
                         ]),
                         ...(child.animationSpeed !== undefined
                             ? { animationSpeed: child.animationSpeed }
+                            : {}),
+                        ...(Number.isFinite(Number(child.playbackRate))
+                            ? {
+                                playbackRate: Math.min(
+                                    4,
+                                    Math.max(0.1, Number(child.playbackRate))
+                                )
+                            }
                             : {}),
                         ...(Number.isFinite(Number(child.volume))
                             ? { volume: Math.max(0, Number(child.volume)) }

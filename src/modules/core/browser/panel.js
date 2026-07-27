@@ -86,6 +86,7 @@ export function buildBrowserGuestContent(
     bridge = globalThis.gridDesktop,
     options = {}
 ) {
+    const sharedMode = options.shared === true;
     const container = doc.createElement('div');
     container.style.cssText = 'display:flex;flex-direction:column;width:100%;height:100%;min-height:0;';
 
@@ -133,10 +134,29 @@ export function buildBrowserGuestContent(
         `font-variant-numeric:tabular-nums;${BUTTON_CSS}`;
     const zoomIn = navButton(doc, '+', 'Zoom in');
     const staySignedIn = navButton(doc, '🔒', 'Stay signed in on this panel');
+    const shareLive = navButton(
+        doc,
+        sharedMode ? 'LIVE' : '◉',
+        sharedMode ? 'Live browser sharing is on' : 'Share this page live',
+        { width: sharedMode ? 42 : 26 }
+    );
+    const allowControl = navButton(
+        doc,
+        'View',
+        'View only — remote control is off',
+        { width: 46 }
+    );
     const popOut = navButton(doc, '⇱', 'Open in a desktop browser window');
 
     bar.append(back, forward, reload, home, address, go, findButton, historyButton,
-        zoomOut, zoomLabel, zoomIn, staySignedIn, popOut);
+        zoomOut, zoomLabel, zoomIn, staySignedIn, shareLive, allowControl, popOut);
+    allowControl.style.display = sharedMode ? '' : 'none';
+    if (sharedMode) {
+        // Shared browsing always uses a new ephemeral main-process partition.
+        // Neither of these operations makes sense across that boundary.
+        staySignedIn.style.display = 'none';
+        popOut.style.display = 'none';
+    }
 
     // Find on page. The main process has had findInPage and its match counts all
     // along with nothing in the renderer to reach them.
@@ -199,7 +219,9 @@ export function buildBrowserGuestContent(
     const panel = {
         tabs: [],
         activeId: null,
-        persist: params.persist === true,
+        persist: !sharedMode && params.persist === true,
+        shareEnabled: sharedMode,
+        allowControl: false,
         fullscreen: false,
         contained: false,
         trusted: false
@@ -242,6 +264,7 @@ export function buildBrowserGuestContent(
     let persistTimer = null;
     let released = false;
     const writeSession = () => {
+        if (sharedMode) return;
         // Only tabs with an address can be restored, so the active index has to be
         // counted among those — against the full list it points at the wrong page
         // whenever an earlier tab is still on its empty address bar.
@@ -297,12 +320,14 @@ export function buildBrowserGuestContent(
     };
 
     const persistSession = () => {
+        if (sharedMode) return;
         clearTimeout(persistTimer);
         // Debounced: state arrives on every in-page navigation and loading
         // toggle, and this is a localStorage write.
         persistTimer = setTimeout(writeSession, 400);
     };
     const flushSession = () => {
+        if (sharedMode) return;
         clearTimeout(persistTimer);
         persistTimer = null;
         writeSession();
@@ -730,7 +755,17 @@ export function buildBrowserGuestContent(
         renderTabs();
         showActiveHost();
 
-        tab.ready = bridge.browserPanel.create({ url: tab.url || null, persist: panel.persist })
+        tab.ready = bridge.browserPanel.create({
+            url: tab.url || null,
+            persist: panel.persist,
+            ...(sharedMode
+                ? {
+                    shared: true,
+                    shareId: options.shareId,
+                    shareGeneration: options.shareGeneration
+                }
+                : {})
+        })
             .then(async (surface) => {
                 tab.surfaceId = surface.surfaceId;
                 if (surface.url) tab.url = surface.url;
@@ -742,6 +777,9 @@ export function buildBrowserGuestContent(
                 // while the device level is zero — still has to be told here.
                 if (mediaSilenced || tab.muted) applyTabMute(tab);
                 syncToolbar();
+                if (tab.id === panel.activeId) {
+                    options.onActiveSurface?.(tab.surfaceId);
+                }
                 return surface;
             })
             .catch((error) => {
@@ -774,6 +812,10 @@ export function buildBrowserGuestContent(
         panel.activeId = id;
         const tab = activeTab();
         container._gridBrowserSurface = tab?.ready || null;
+        if (tab?.surfaceId) options.onActiveSurface?.(tab.surfaceId);
+        else void tab?.ready?.then(() => {
+            if (panel.activeId === id && tab.surfaceId) options.onActiveSurface?.(tab.surfaceId);
+        }).catch(() => {});
         showActiveHost();
         renderTabs();
         syncToolbar();
@@ -793,6 +835,12 @@ export function buildBrowserGuestContent(
             const next = panel.tabs[Math.min(index, panel.tabs.length - 1)];
             panel.activeId = next?.id ?? null;
             container._gridBrowserSurface = next?.ready || null;
+            if (next?.surfaceId) options.onActiveSurface?.(next.surfaceId);
+            else if (next?.ready) void next.ready.then(() => {
+                if (panel.activeId === next.id && next.surfaceId) {
+                    options.onActiveSurface?.(next.surfaceId);
+                }
+            }).catch(() => {});
         }
         showActiveHost();
         renderTabs();
@@ -1195,6 +1243,67 @@ export function buildBrowserGuestContent(
         staySignedIn.disabled = false;
     });
 
+    const syncSharingChrome = () => {
+        if (!sharedMode) return;
+        shareLive.textContent = panel.shareEnabled ? 'LIVE' : 'Paused';
+        shareLive.style.color = panel.shareEnabled ? '#5ee7a0' : '#f5b85c';
+        shareLive.title = panel.shareEnabled
+            ? 'Live browser sharing is on — click to pause'
+            : 'Browser sharing is paused — click to resume';
+        shareLive.setAttribute('aria-label', shareLive.title);
+        shareLive.setAttribute('aria-pressed', String(panel.shareEnabled));
+        allowControl.textContent = panel.allowControl ? 'Control' : 'View';
+        allowControl.style.color = panel.allowControl ? '#a78bfa' : '#cfd8e3';
+        allowControl.title = panel.allowControl
+            ? 'Remote control is allowed — click for view only'
+            : 'View only — click to allow remote control';
+        allowControl.setAttribute('aria-label', allowControl.title);
+        allowControl.setAttribute('aria-pressed', String(panel.allowControl));
+    };
+    syncSharingChrome();
+
+    shareLive.addEventListener('click', async () => {
+        if (!sharedMode) {
+            if (shareLive.disabled) return;
+            shareLive.disabled = true;
+            const tab = activeTab();
+            try {
+                await options.onShareRequested?.({
+                    // The address starts a new owner-local, ephemeral guest.
+                    // The public window carries opaque sharing ids only.
+                    url: tab?.url || normalizeWebUrl(address.value) || null
+                });
+            } finally {
+                shareLive.disabled = false;
+            }
+            return;
+        }
+        if (shareLive.disabled) return;
+        shareLive.disabled = true;
+        const next = !panel.shareEnabled;
+        try {
+            const accepted = await options.onShareEnabledChanged?.(next);
+            panel.shareEnabled = accepted !== false ? next : panel.shareEnabled;
+            if (!panel.shareEnabled) panel.allowControl = false;
+            syncSharingChrome();
+        } finally {
+            shareLive.disabled = false;
+        }
+    });
+
+    allowControl.addEventListener('click', async () => {
+        if (!sharedMode || !panel.shareEnabled || allowControl.disabled) return;
+        allowControl.disabled = true;
+        const next = !panel.allowControl;
+        try {
+            const accepted = await options.onControlChanged?.(next);
+            panel.allowControl = accepted !== false ? next : panel.allowControl;
+            syncSharingChrome();
+        } finally {
+            allowControl.disabled = false;
+        }
+    });
+
     popOut.addEventListener('click', async () => {
         const tab = activeTab();
         if (!tab?.surfaceId) return;
@@ -1226,6 +1335,16 @@ export function buildBrowserGuestContent(
     // or tabs directly.
     container._gridBrowserPanel = {
         get tabCount() { return panel.tabs.length; },
+        get activeSurfaceId() { return activeTab()?.surfaceId || null; },
+        get shareEnabled() { return panel.shareEnabled; },
+        get allowControl() { return panel.allowControl; },
+        setSharingState({ shareEnabled, allowControl } = {}) {
+            if (!sharedMode) return false;
+            panel.shareEnabled = shareEnabled === true;
+            panel.allowControl = panel.shareEnabled && allowControl === true;
+            syncSharingChrome();
+            return true;
+        },
         setVisible(visible) {
             for (const tab of panel.tabs) send(tab, 'set-visible', { visible });
         },
@@ -1237,6 +1356,7 @@ export function buildBrowserGuestContent(
             if (next === scope) return;
             const previous = scope;
             scope = next;
+            if (sharedMode) return;
             // The pages move with the panel, so the record they came from goes.
             if (previous) forgetPlacedTabs(previous);
             flushSession();
@@ -1259,6 +1379,7 @@ export function buildBrowserGuestContent(
             const releasing = panel.tabs.map((tab) => releaseTabSurface(tab));
             panel.tabs = [];
             panel.activeId = null;
+            options.onActiveSurface?.(null);
             await Promise.all(releasing);
         },
         openTab

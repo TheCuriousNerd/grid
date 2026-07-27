@@ -141,13 +141,18 @@ export function normalizeVFXAsset(raw = {}, options = {}) {
 
 function makeRandom(seed) {
     let state = seed >>> 0 || 0x6d2b79f5;
-    return () => {
+    const random = () => {
         state += 0x6d2b79f5;
         let value = state;
         value = Math.imul(value ^ value >>> 15, value | 1);
         value ^= value + Math.imul(value ^ value >>> 7, value | 61);
         return ((value ^ value >>> 14) >>> 0) / 4294967296;
     };
+    random.getState = () => state >>> 0;
+    random.setState = (value) => {
+        state = Number(value) >>> 0;
+    };
+    return random;
 }
 
 function evaluateKeys(keys, t, fallback) {
@@ -227,6 +232,11 @@ export class VFXRuntime {
     }
 
     restart(emitterId = null) {
+        // A full restart returns the deterministic runtime to its authored
+        // origin, including particle ids. Emitter-scoped restarts deliberately
+        // retain the global sequence so they cannot collide with particles
+        // still owned by another emitter.
+        if (emitterId === null) this.sequence = 0;
         for (const emitter of this._matching(emitterId)) {
             emitter.random = makeRandom(emitter.definition.seed);
             emitter.particles.length = 0;
@@ -257,6 +267,81 @@ export class VFXRuntime {
         return this._spawn(emitter, integer(count, 1, 0, this.asset.budgets.spawnPerStep), position, 0);
     }
 
+    /**
+     * Compact generator checkpoint. Live particles are intentionally omitted:
+     * an old late join starts with an empty pool, but future emission, burst
+     * schedules, ids, and procedural noise resume from the authority state.
+     */
+    captureCheckpoint() {
+        return {
+            version: 1,
+            time: this.time,
+            // Repeated fixed-step subtraction can leave a harmless negative
+            // epsilon. Checkpoints require a non-negative remainder, so
+            // canonicalize it instead of making a valid old snapshot fail
+            // restoration and fall back to capped replay.
+            accumulator: Math.max(0, this.accumulator),
+            sequence: this.sequence,
+            emitters: [...this.emitters.values()].map((emitter) => ({
+                id: emitter.definition.id,
+                randomState: emitter.random.getState?.() ?? 0,
+                accumulator: Math.max(0, emitter.accumulator),
+                elapsed: emitter.elapsed,
+                cycle: emitter.cycle,
+                playing: emitter.playing,
+                burstCycles: [...emitter.burstCycles.entries()]
+                    .slice(0, 64)
+                    .map(([key, value]) => [String(key).slice(0, 128), Number(value) || 0])
+            }))
+        };
+    }
+
+    restoreCheckpoint(checkpoint) {
+        if (!checkpoint || checkpoint.version !== 1
+            || !Number.isFinite(checkpoint.time) || checkpoint.time < 0
+            || !Number.isFinite(checkpoint.accumulator) || checkpoint.accumulator < 0
+            || !Number.isSafeInteger(checkpoint.sequence) || checkpoint.sequence < 0
+            || !Array.isArray(checkpoint.emitters)
+            || checkpoint.emitters.length > this.emitters.size) return false;
+        const states = new Map(checkpoint.emitters.map((state) => [String(state?.id), state]));
+        for (const emitter of this.emitters.values()) {
+            const state = states.get(emitter.definition.id);
+            if (!state
+                || !Number.isSafeInteger(state.randomState)
+                || state.randomState < 0 || state.randomState > 0xffffffff
+                || !Number.isFinite(state.accumulator) || state.accumulator < 0
+                || !Number.isFinite(state.elapsed) || state.elapsed < 0
+                || !Number.isSafeInteger(state.cycle) || state.cycle < 0
+                || typeof state.playing !== 'boolean'
+                || !Array.isArray(state.burstCycles)
+                || state.burstCycles.length > 64) return false;
+        }
+        this.time = checkpoint.time;
+        this.accumulator = checkpoint.accumulator % Math.max(1e-9, this.asset.fixedStep);
+        this.sequence = checkpoint.sequence;
+        this.eventQueue.length = 0;
+        for (const emitter of this.emitters.values()) {
+            const state = states.get(emitter.definition.id);
+            emitter.random = makeRandom(emitter.definition.seed);
+            emitter.random.setState(state.randomState);
+            emitter.particles.length = 0;
+            emitter.ribbons.length = 0;
+            emitter.accumulator = state.accumulator;
+            emitter.elapsed = state.elapsed;
+            emitter.cycle = state.cycle;
+            emitter.playing = state.playing;
+            emitter.burstCycles = new Map(state.burstCycles
+                .filter((entry) => Array.isArray(entry)
+                    && entry.length === 2
+                    && typeof entry[0] === 'string'
+                    && entry[0].length <= 128
+                    && Number.isSafeInteger(Number(entry[1]))
+                    && Number(entry[1]) >= 0)
+                .map(([key, value]) => [key, Number(value)]));
+        }
+        return true;
+    }
+
     _matching(emitterId) {
         return emitterId === null ? this.emitters.values()
             : [this.emitters.get(String(emitterId))].filter(Boolean);
@@ -283,6 +368,7 @@ export class VFXRuntime {
             steps++;
         }
         if (steps >= this.limits.maxFixedSteps) this.accumulator %= this.asset.fixedStep;
+        this.accumulator = Math.max(0, this.accumulator);
         return this.getSnapshot();
     }
 
@@ -303,7 +389,7 @@ export class VFXRuntime {
             if (emitter.playing && emitter.elapsed >= definition.startDelay) {
                 emitter.accumulator += definition.rate * context.rateScale * delta;
                 let count = Math.min(remainingSpawn, Math.floor(emitter.accumulator));
-                emitter.accumulator -= count;
+                emitter.accumulator = Math.max(0, emitter.accumulator - count);
                 for (const burst of definition.bursts) {
                     const local = Math.max(0, emitter.elapsed - definition.startDelay);
                     const cycle = burst.repeat > 0 ? Math.floor((local - burst.time) / burst.repeat) : 0;

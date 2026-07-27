@@ -7,6 +7,7 @@ import { DirectoryEntity } from '../src/modules/core/files/entities/DirectoryEnt
 import {
     constrainImagePreviewDimensions,
     FileEntity,
+    resolveAnimatedFrameAtTime,
     WORLD_ANIMATED_IMAGE_PREVIEW_MAX_DIMENSION,
     WORLD_IMAGE_RENDER_ORDER,
     WORLD_IMAGE_PREVIEW_MAX_DIMENSION
@@ -28,6 +29,9 @@ import {
     isLoopableAnimationType,
     normalizeAnimationSpeed,
     normalizeModelUpAxis,
+    readAnimatedImageFrameDurations,
+    readAnimatedPngFrameDurations,
+    readGifFrameDurations,
     resolveModelUpAxis,
     resolveMimeType
 } from '../src/modules/core/files/FileTypeSupport.js';
@@ -76,6 +80,77 @@ function gif({ loopCount = null } = {}) {
     return new Blob([header, extension, trailer], { type: 'image/gif' });
 }
 
+function timedGifBytes(delaysCentiseconds) {
+    const header = new Uint8Array(13);
+    ascii(header, 0, 'GIF89a');
+    header.set([1, 0, 1, 0, 0, 0, 0], 6);
+    const blocks = [];
+    for (const delay of delaysCentiseconds) {
+        blocks.push(Uint8Array.from([
+            0x21, 0xf9, 0x04, 0x00,
+            delay & 0xff, (delay >> 8) & 0xff,
+            0x00, 0x00,
+            0x2c,
+            0x00, 0x00, 0x00, 0x00,
+            0x01, 0x00, 0x01, 0x00,
+            0x00,
+            0x02, 0x02, 0x4c, 0x01, 0x00
+        ]));
+    }
+    const size = header.length + blocks.reduce((sum, block) => sum + block.length, 0) + 1;
+    const bytes = new Uint8Array(size);
+    let offset = 0;
+    bytes.set(header, offset);
+    offset += header.length;
+    for (const block of blocks) {
+        bytes.set(block, offset);
+        offset += block.length;
+    }
+    bytes[offset] = 0x3b;
+    return bytes;
+}
+
+function pngChunkBytes(type, data) {
+    const bytes = new Uint8Array(12 + data.length);
+    const view = new DataView(bytes.buffer);
+    view.setUint32(0, data.length);
+    ascii(bytes, 4, type);
+    bytes.set(data, 8);
+    // The timing reader deliberately does not validate pixel data or CRCs.
+    // Four trailing zero bytes are therefore enough for a focused fixture.
+    return bytes;
+}
+
+function timedApngBytes(delays) {
+    const signature = Uint8Array.from([
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a
+    ]);
+    const animationControl = new Uint8Array(8);
+    new DataView(animationControl.buffer).setUint32(0, delays.length);
+    const chunks = [pngChunkBytes('acTL', animationControl)];
+    delays.forEach(([numerator, denominator], frameIndex) => {
+        const frameControl = new Uint8Array(26);
+        const view = new DataView(frameControl.buffer);
+        view.setUint32(0, frameIndex);
+        view.setUint32(4, 1);
+        view.setUint32(8, 1);
+        view.setUint16(20, numerator);
+        view.setUint16(22, denominator);
+        chunks.push(pngChunkBytes('fcTL', frameControl));
+    });
+    chunks.push(pngChunkBytes('IEND', new Uint8Array()));
+    const length = signature.length + chunks.reduce((sum, chunk) => sum + chunk.length, 0);
+    const bytes = new Uint8Array(length);
+    let offset = 0;
+    bytes.set(signature, offset);
+    offset += signature.length;
+    for (const chunk of chunks) {
+        bytes.set(chunk, offset);
+        offset += chunk.length;
+    }
+    return bytes;
+}
+
 function findAscii(bytes, text) {
     const target = new TextEncoder().encode(text);
     return bytes.findIndex((_value, offset) =>
@@ -102,6 +177,105 @@ test('generic MIME declarations fall back to the filename', () => {
     );
     assert.equal(resolveMimeType('image/custom', 'photo.png'), 'image/custom');
     assert.equal(resolveMimeType('text/plain; charset=utf-8', 'notes.txt'), 'text/plain');
+});
+
+test('variable-duration GIF frames resolve deterministically from shared time', () => {
+    const durations = [0.1, 0.2, 0.3];
+    assert.deepEqual(resolveAnimatedFrameAtTime(durations, 0.05), {
+        frameIndex: 0,
+        elapsed: 0.05,
+        complete: false
+    });
+    const secondFrame = resolveAnimatedFrameAtTime(durations, 0.15);
+    assert.equal(secondFrame.frameIndex, 1);
+    assert.ok(Math.abs(secondFrame.elapsed - 0.05) < 1e-12);
+    assert.equal(secondFrame.complete, false);
+    assert.equal(resolveAnimatedFrameAtTime(durations, 0.35).frameIndex, 2);
+    assert.equal(resolveAnimatedFrameAtTime(durations, 0.65).frameIndex, 0);
+    assert.deepEqual(resolveAnimatedFrameAtTime(durations, 1, { loop: false }), {
+        frameIndex: 2,
+        elapsed: 0.3,
+        complete: true
+    });
+});
+
+test('GIF timing is read from block metadata without eager pixel-frame decoding', () => {
+    const bytes = timedGifBytes([5, 20, 1]);
+    assert.deepEqual(readGifFrameDurations(bytes), [0.05, 0.2, 0.02]);
+    assert.equal(readGifFrameDurations(bytes, 2), null,
+        'oversized timing tables retain the bounded uniform-cadence fallback');
+});
+
+test('APNG timing is read from fcTL metadata with bounded frame tables', () => {
+    const bytes = timedApngBytes([[1, 10], [3, 20], [1, 0]]);
+    assert.deepEqual(readAnimatedPngFrameDurations(bytes), [0.1, 0.15, 0.02]);
+    assert.deepEqual(readAnimatedImageFrameDurations(bytes), [0.1, 0.15, 0.02]);
+    assert.equal(readAnimatedPngFrameDurations(bytes, 2), null,
+        'an authored frame count above the bound keeps the uniform fallback');
+    assert.equal(readAnimatedPngFrameDurations(timedGifBytes([10])), null);
+});
+
+test('file GIF and model previews consume one authority-replicated presentation phase', () => {
+    const epoch = 1_000_000;
+    const phases = new Map([
+        ['model-a', 4],
+        ['model-b', 4],
+        ['gif-a', 4.15]
+    ]);
+    const files = {
+        api: {
+            getMediaPlaybackRuntime: (id) => phases.has(id)
+                ? { getVisualElapsed: () => phases.get(id) }
+                : null
+        }
+    };
+    const grid = { modules: { get: (id) => id === 'core.files' ? files : null } };
+    const createFile = (id) => {
+        const entity = new FileEntity(id, 'core:file', {
+            name: 'preview.glb',
+            mimeType: 'model/gltf-binary',
+            presentationEpoch: epoch,
+            syncVisualTime: true
+        }, grid);
+        entity.mesh = new THREE.Group();
+        entity.modelPreview = new THREE.Group();
+        entity._filePresentationTime = {};
+        return entity;
+    };
+    const first = createFile('model-a');
+    const second = createFile('model-b');
+
+    first.onUpdate(1 / 30);
+    second.onUpdate(0.2);
+    assert.equal(first.modelPreview.rotation.y, 2);
+    assert.equal(second.modelPreview.rotation.y, 2,
+        'different render deltas do not produce different preview rotation');
+
+    const decoded = [];
+    const gif = new FileEntity('gif-a', 'core:file', {
+        name: 'animation.gif',
+        mimeType: 'image/gif',
+        loopAnimation: true,
+        animationSpeed: 1,
+        presentationEpoch: epoch
+    }, grid);
+    gif.mesh = { visible: true };
+    gif._destroyed = false;
+    gif._previewNeedsFrameUpdates = true;
+    gif._previewTexture = {};
+    gif.imagePlane = {
+        visible: true,
+        material: { map: gif._previewTexture }
+    };
+    gif._animatedImageDecoder = {};
+    gif._animatedImageFrameCount = 3;
+    gif._animatedImageFrameDurations = [0.1, 0.2, 0.3];
+    gif._animatedImageFrameIndex = 0;
+    gif._decodeAnimatedImageFrame = (frameIndex) => decoded.push(frameIndex);
+
+    const sharedElapsed = gif._sharedFilePresentationElapsed(0.01);
+    gif._updateAnimatedImageTexture(0.01, sharedElapsed);
+    assert.deepEqual(decoded, [2]);
 });
 
 test('flat media preference only authors new image and PDF rotations', () => {
@@ -298,6 +472,8 @@ test('expanded folders preserve shared toggles, model axes, and playback metadat
             mimeType: 'video/mp4',
             autoplay: true,
             loopAnimation: true,
+            playbackRate: 1.5,
+            presentationEpoch: 1_234,
             volume: 0.6,
             showBezel: true,
             movementLocked: true
@@ -330,6 +506,8 @@ test('expanded folders preserve shared toggles, model axes, and playback metadat
     assert.equal(directory.children[1].modelUpAxis, 'auto');
     assert.equal(spawned[2].data.autoplay, true);
     assert.equal(spawned[2].data.loopAnimation, true);
+    assert.equal(spawned[2].data.playbackRate, 1.5);
+    assert.equal(spawned[2].data.presentationEpoch, 1_234);
     assert.equal(spawned[2].data.volume, 0.6);
     assert.equal(spawned[2].data.showBezel, true);
     assert.equal(spawned[2].data.movementLocked, true);

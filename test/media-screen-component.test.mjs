@@ -12,6 +12,9 @@ import {
     MediaScreenComponentRuntime,
     normalizeMediaScreenWebUrl
 } from '../src/modules/core/components/builtins/MediaScreenComponent.js';
+import {
+    createSharedPlaybackState
+} from '../src/modules/core/components/SharedPlaybackReplication.js';
 
 class FakeElement {
     constructor(tagName) {
@@ -268,6 +271,104 @@ test('media screen decodes GIF frames into a stable canvas when ImageDecoder is 
     }
 });
 
+test('media screen animated images share an authority phase across clock domains and late joins', () => {
+    const defaults = createMediaScreenComponentDefinition().defaultProperties;
+    const component = {
+        id: 'shared-animation-screen',
+        properties: {
+            ...defaults,
+            sourceMode: 'asset',
+            asset: {
+                hash: 'shared-animation-hash',
+                name: 'shared.gif',
+                mimeType: 'image/gif'
+            },
+            syncVisualTime: true
+        }
+    };
+    const createRuntime = ({ authority, clockId, networkTime, replication = true }) => {
+        const modules = new Map([
+            ['core.spaces', { api: { getContext: () => ({ type: 'personal' }) } }],
+            ['core.network', {
+                api: {
+                    getNetworkTime: () => networkTime,
+                    getClockDiagnostics: () => ({ synchronized: true, clockId })
+                }
+            }]
+        ]);
+        const decoded = [];
+        const runtime = new MediaScreenComponentRuntime({
+            object: {
+                id: `animated-host-${clockId}`,
+                data: {},
+                mesh: new THREE.Group()
+            },
+            getComponent: () => component,
+            grid: { modules: { get: (id) => modules.get(id) } },
+            replication: {
+                isEnabled: () => replication,
+                isShared: () => replication,
+                isAuthority: () => authority
+            }
+        });
+        runtime.animatedImage = true;
+        runtime.texture = {};
+        runtime.animatedImageDecoder = {};
+        runtime.animatedImageFrameCount = 8;
+        runtime.animatedImageFrameIndex = 0;
+        runtime.animatedImageFrameDuration = 0.1;
+        runtime.animatedImageUniformFrameDuration = 0.1;
+        runtime.animatedImageRepetitionCount = Infinity;
+        runtime._decodeAnimatedImageFrame = (frameIndex) => {
+            decoded.push(frameIndex);
+            runtime.animatedImageFrameIndex = frameIndex;
+        };
+        return { runtime, decoded };
+    };
+
+    const authority = createRuntime({
+        authority: true,
+        clockId: 'server-clock-a',
+        networkTime: 10_000
+    });
+    authority.runtime.updateFrame(0.45);
+    assert.deepEqual(authority.decoded, [4]);
+    const state = authority.runtime.captureReplicatedState();
+    assert.equal(state.visual.clockId, 'server-clock-a');
+    assert.ok(state.visual.time >= 0.45 && state.visual.time < 0.46);
+
+    const follower = createRuntime({
+        authority: false,
+        clockId: 'server-clock-b',
+        networkTime: 9_000_000
+    });
+    assert.equal(follower.runtime.applyReplicatedState(state), true);
+    follower.runtime.updateFrame(0.001);
+    assert.deepEqual(follower.decoded, [4]);
+    assert.ok(follower.runtime.animatedImageSharedElapsed < 1,
+        'the foreign server offset is never interpreted as animation age');
+
+    const lateJoin = createRuntime({
+        authority: false,
+        clockId: 'server-clock-b',
+        networkTime: 9_000_000
+    });
+    assert.equal(lateJoin.runtime.applyReplicatedState(state), true);
+    lateJoin.runtime.updateFrame(0.2);
+    assert.deepEqual(lateJoin.decoded, [4],
+        'a late join lands on the authority-stamped frame despite a different render delta');
+
+    const isolated = createRuntime({
+        authority: true,
+        clockId: 'offline',
+        networkTime: 0,
+        replication: false
+    });
+    isolated.runtime.updateFrame(0.25);
+    assert.deepEqual(isolated.decoded, [2],
+        'an isolated runtime retains local accumulated-delta animation');
+});
+
 test('media screen asset picker excludes unsupported file kinds', () => {
     const editor = new ComponentEditor({ modules: { get: () => null } }, {
         target: { kind: 'object', id: 'screen-object' }
@@ -286,6 +387,8 @@ test('media screen exposes playback and reload actions for generic triggers', ()
     assert.equal(definition.defaultProperties.replaceBaseVisual, false);
     assert.equal(definition.defaultProperties.showBezel, true);
     assert.equal(definition.defaultProperties.enableTransparency, false);
+    assert.equal(definition.defaultProperties.syncPlayback, true);
+    assert.equal(definition.defaultProperties.syncVisualTime, true);
     assert.equal(definition.propertySchema.showBezel.label, 'Show bezel');
     assert.equal(definition.propertySchema.enableTransparency.label, 'Enable transparency');
     assert.deepEqual(
@@ -295,8 +398,16 @@ test('media screen exposes playback and reload actions for generic triggers', ()
     assert.equal(definition.propertySchema.replaceBaseVisual.label, 'Replace base visual');
     assert.deepEqual(
         Object.keys(definition.actions),
-        ['play', 'pause', 'stop', 'toggle', 'seek', 'reload']
+        [
+            'play', 'pause', 'stop', 'toggle', 'seek', 'replay',
+            'setPlaybackRate', 'setLoop', 'reload'
+        ]
     );
+    assert.equal(definition.replication.runtime.authority, 'layer-owner');
+    assert.equal(definition.replication.runtime.snapshotHz, 2);
+    assert.deepEqual(Object.keys(definition.replication.commands), [
+        'play', 'pause', 'stop', 'toggle', 'seek', 'replay', 'set-rate', 'set-loop'
+    ]);
     assert.equal(definition.propertySchema.asset.assetKind, 'media-screen');
     assert.deepEqual(definition.runtimeControls.map(({ visibleWhen, ...control }) => control), [{
         type: 'time-progress',
@@ -316,7 +427,7 @@ test('media screen exposes playback and reload actions for generic triggers', ()
     assert.equal(visibleWhen({ sourceMode: 'url', url: 'https://example.com' }), false);
 });
 
-test('media screen exposes elapsed and duration seconds and clamps seek actions', () => {
+test('media screen exposes elapsed and duration seconds and clamps seek actions', async () => {
     const runtime = new MediaScreenComponentRuntime({});
     runtime.video = {
         currentTime: 31.25,
@@ -332,11 +443,11 @@ test('media screen exposes elapsed and duration seconds and clamps seek actions'
         paused: false,
         ended: false
     } });
-    assert.equal(runtime.seek({ seconds: 200 }), true);
+    assert.equal(await runtime.seek({ seconds: 200 }), true);
     assert.equal(runtime.video.currentTime, 125.5);
-    assert.equal(runtime.seek({ time: -12 }), true);
+    assert.equal(await runtime.seek({ time: -12 }), true);
     assert.equal(runtime.video.currentTime, 0);
-    assert.equal(runtime.seek({ value: 'not-a-time' }), false);
+    assert.equal(await runtime.seek({ value: 'not-a-time' }), false);
 });
 
 test('overlaid video screens stay muted and restore authored audio only when active', () => {
@@ -376,6 +487,255 @@ test('overlaid video screens stay muted and restore authored audio only when act
     hostActive = false;
     runtime.setHostActive(false);
     assert.equal(runtime.video.muted, true);
+});
+
+test('media screen authored rate changes re-anchor and publish authority state', async () => {
+    const before = {
+        id: 'shared-video-screen',
+        properties: {
+            ...createMediaScreenComponentDefinition().defaultProperties,
+            asset: {
+                hash: 'video-hash',
+                name: 'movie.mp4',
+                mimeType: 'video/mp4'
+            },
+            playbackRate: 1
+        }
+    };
+    const next = {
+        ...before,
+        properties: { ...before.properties, playbackRate: 1.5 }
+    };
+    const published = [];
+    let component = before;
+    const modules = new Map([
+        ['core.spaces', { api: { getContext: () => ({ type: 'personal' }) } }],
+        ['core.network', {
+            api: {
+                getNetworkTime: () => 4_000,
+                getClockDiagnostics: () => ({
+                    synchronized: true,
+                    clockId: 'media-screen-clock'
+                })
+            }
+        }]
+    ]);
+    const runtime = new MediaScreenComponentRuntime({
+        getComponent: () => component,
+        grid: { modules: { get: (id) => modules.get(id) } },
+        replication: {
+            isEnabled: () => true,
+            isShared: () => true,
+            isAuthority: () => true,
+            async publishBaseline(state) {
+                published.push(state);
+                return true;
+            }
+        }
+    });
+    runtime.video = {
+        currentTime: 8,
+        duration: 30,
+        paused: true,
+        ended: false,
+        addEventListener() {},
+        removeEventListener() {},
+        pause() {},
+        removeAttribute() {},
+        load() {}
+    };
+    runtime.playback.desiredStatus = 'paused';
+    runtime.playback.transportTime = 8;
+    runtime.playback.transportSampledAt = 4_000;
+    runtime.playback.transportClockSynchronized = true;
+    runtime.playback.transportClockId = 'media-screen-clock';
+
+    component = next;
+    await runtime.update(next, JSON.stringify(before));
+    assert.equal(runtime.video.playbackRate, 1.5);
+    assert.equal(published.length, 1);
+    assert.equal(published[0].rate, 1.5);
+    assert.equal(published[0].time, 8);
+    await runtime.destroy();
+});
+
+test('media screen authority publishes rate and loop changes without local bytes', async () => {
+    const before = {
+        id: 'missing-authority-video-screen',
+        properties: {
+            ...createMediaScreenComponentDefinition().defaultProperties,
+            asset: {
+                hash: 'missing-authority-video',
+                name: 'missing.mp4',
+                mimeType: 'video/mp4'
+            },
+            playbackRate: 1,
+            loop: false
+        }
+    };
+    const next = {
+        ...before,
+        properties: {
+            ...before.properties,
+            playbackRate: 1.75,
+            loop: true
+        }
+    };
+    const modules = new Map([
+        ['core.spaces', { api: { getContext: () => ({ type: 'personal' }) } }],
+        ['core.network', { api: {
+            getNetworkTime: () => 7_000,
+            getClockDiagnostics: () => ({
+                synchronized: true,
+                clockId: 'missing-video-clock'
+            })
+        } }]
+    ]);
+    const published = [];
+    let authorityComponent = before;
+    const authority = new MediaScreenComponentRuntime({
+        getComponent: () => authorityComponent,
+        grid: { modules: { get: (id) => modules.get(id) } },
+        replication: {
+            isEnabled: () => true,
+            isShared: () => true,
+            isAuthority: () => true,
+            async publishBaseline(state) {
+                published.push(state);
+                return true;
+            }
+        },
+        releaseAsset() {},
+        setStatus() {}
+    });
+    authorityComponent = next;
+    authority._applyPlaybackSettings(next, { publish: true });
+    assert.equal(authority.video, null);
+    assert.equal(published.length, 1);
+    assert.equal(published[0].rate, 1.75);
+    assert.equal(published[0].loop, true);
+
+    const follower = new MediaScreenComponentRuntime({
+        getComponent: () => next,
+        grid: { modules: { get: (id) => modules.get(id) } },
+        replication: {
+            isEnabled: () => true,
+            isShared: () => true,
+            isAuthority: () => false
+        },
+        releaseAsset() {},
+        setStatus() {}
+    });
+    const video = {
+        readyState: 1,
+        duration: 60,
+        currentTime: 0,
+        paused: true,
+        ended: false,
+        loop: false,
+        playbackRate: 1,
+        defaultPlaybackRate: 1,
+        addEventListener() {},
+        removeEventListener() {},
+        pause() {},
+        removeAttribute() {},
+        load() {}
+    };
+    follower.video = video;
+    follower.playback.bindElement(video);
+    assert.equal(follower.applyReplicatedState(published[0]), true);
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.equal(video.playbackRate, 1.75);
+    assert.equal(video.defaultPlaybackRate, 1.75);
+    assert.equal(video.loop, true);
+
+    await authority.destroy();
+    await follower.destroy();
+});
+
+test('media screen keeps replicated playback pending until remote video bytes arrive', async () => {
+    const component = {
+        id: 'late-video-screen',
+        properties: {
+            ...createMediaScreenComponentDefinition().defaultProperties,
+            asset: {
+                hash: 'late-video-hash',
+                name: 'late-video.mp4',
+                mimeType: 'video/mp4'
+            }
+        }
+    };
+    const modules = new Map([
+        ['core.spaces', { api: { getContext: () => ({ type: 'personal' }) } }],
+        ['core.network', { api: {
+            getNetworkTime: () => 5_000,
+            getClockDiagnostics: () => ({
+                synchronized: true,
+                clockId: 'late-video-clock'
+            })
+        } }]
+    ]);
+    const runtime = new MediaScreenComponentRuntime({
+        object: { id: 'late-video-host', mesh: new THREE.Group() },
+        getComponent: () => component,
+        grid: { modules: { get: (id) => modules.get(id) } },
+        replication: {
+            isEnabled: () => true,
+            isShared: () => true,
+            isAuthority: () => false
+        },
+        releaseAsset() {},
+        setStatus() {}
+    });
+    assert.equal(runtime.registerReplicationBeforeStart, true);
+    const state = createSharedPlaybackState({
+        time: 10,
+        playing: true,
+        rate: 1,
+        sampledAt: 1_000,
+        clockSynchronized: true,
+        clockId: 'late-video-clock',
+        transportRevision: 3,
+        status: 'playing',
+        loop: false,
+        assetId: 'late-video-hash'
+    });
+    assert.equal(runtime.applyReplicatedState(state), true);
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.ok(runtime.playback.pendingReplicatedState,
+        'transport remains logical while this peer is still downloading the bytes');
+
+    const listeners = new Map();
+    const video = {
+        readyState: 1,
+        duration: 60,
+        currentTime: 0,
+        paused: true,
+        ended: false,
+        addEventListener(type, listener) {
+            const values = listeners.get(type) || new Set();
+            values.add(listener);
+            listeners.set(type, values);
+        },
+        removeEventListener(type, listener) {
+            listeners.get(type)?.delete(listener);
+        },
+        async play() { this.paused = false; },
+        pause() { this.paused = true; },
+        removeAttribute() {},
+        load() {}
+    };
+    runtime.video = video;
+    runtime.playback.bindElement(video);
+    assert.equal(runtime.playback.retryPending(), true);
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.equal(video.currentTime, 14);
+    assert.equal(video.paused, false);
+    assert.equal(runtime.playback.pendingReplicatedState, null);
+    await runtime.destroy();
 });
 
 test('media screen web URLs reject blank and relative app-recursive sources', () => {

@@ -1,4 +1,5 @@
 import { getDefaultModelUpAxis, resolveMimeType } from './FileTypeSupport.js';
+import { PRESENTATION_EPOCH_FIELD } from '../entities/Entity.js';
 
 // Large enough to keep per-file chunk maps compact (a 1 TiB file is ~262k
 // chunks) while keeping each in-flight allocation bounded. The transport is
@@ -68,6 +69,19 @@ const GRID_INTERNAL_DRAG_TYPES = Object.freeze([
     'application/x-grid-layer-order',
     'application/x-grid-chat-tab'
 ]);
+
+function sharedPresentationEpochNow(grid) {
+    const shared = grid.modules.get('core.components')?.api
+        ?.getSharedPresentationTime?.();
+    if (shared?.synchronized === true && Number.isFinite(Number(shared.time))) {
+        return Math.max(0, Math.floor(Number(shared.time) * 1000));
+    }
+    const networkNow = grid.modules.get('core.network')?.api
+        ?.getNetworkTime?.(Date.now());
+    return Number.isFinite(Number(networkNow))
+        ? Math.max(0, Math.floor(Number(networkNow)))
+        : Date.now();
+}
 
 export function isGridInternalDrag(event) {
     return GRID_INTERNAL_DRAG_TYPES.some((type) =>
@@ -862,6 +876,7 @@ export class FileManager {
         const fileId = crypto.randomUUID();
         const spaceKey = this._getCurrentSpaceKey();
         const shareSpace = this._getTransferSpaceBinding();
+        const presentationEpoch = sharedPresentationEpochNow(this.grid);
 
         // Spawn a local transient placeholder immediately. Hashing/copying a
         // TiB file can take hours; it must not block this drop or every file
@@ -883,7 +898,8 @@ export class FileManager {
                 ? referenceCaptureKey
                 : null,
             spaceKey,
-            shareSpace
+            shareSpace,
+            [PRESENTATION_EPOCH_FIELD]: presentationEpoch
         };
         this.files.set(fileId, fileData);
 
@@ -904,7 +920,8 @@ export class FileManager {
                 owner: currentUser?.publicKey || null,
                 state: 'transferring',
                 preparing: true,
-                transient: true
+                transient: true,
+                [PRESENTATION_EPOCH_FIELD]: presentationEpoch
             }));
             fileData.spawnPromise = spawnPromise;
             const entity = await spawnPromise;
@@ -1177,12 +1194,14 @@ export class FileManager {
 
         const currentUser = users?.api?.getCurrentUser?.();
         const dirId = crypto.randomUUID();
+        const presentationEpoch = sharedPresentationEpochNow(this.grid);
         const pending = {
             dirId,
             entry,
             spaceKey: this._getCurrentSpaceKey(),
             owner: currentUser?.publicKey || null,
             shareSpace: this._getTransferSpaceBinding(),
+            presentationEpoch,
             spawnPromise: null,
             activated: false
         };
@@ -1200,7 +1219,8 @@ export class FileManager {
                 owner: currentUser?.publicKey || null,
                 expanded: false,
                 preparing: true,
-                transient: true
+                transient: true,
+                [PRESENTATION_EPOCH_FIELD]: presentationEpoch
             }));
             this.pendingDirectorySpawns.set(dirId, pending);
             const entity = await pending.spawnPromise;
@@ -1249,7 +1269,8 @@ export class FileManager {
             pending.spaceKey,
             pending.owner,
             pending.shareSpace,
-            true);
+            true,
+            pending.presentationEpoch);
         this._emit('directory-preparing', {
             dirId: pending.dirId,
             name: pending.entry?.name
@@ -1264,7 +1285,7 @@ export class FileManager {
     }
 
     _queueDirectoryIngest(dirId, entry, spaceKey, owner = null, shareSpace = null,
-        skipReferenceSizedFiles = false) {
+        skipReferenceSizedFiles = false, presentationEpoch = Date.now()) {
         if (this._destroyed || this.localIngests.has(dirId) || !entry) return;
         const ingest = {
             kind: 'directory',
@@ -1272,6 +1293,7 @@ export class FileManager {
             spaceKey,
             owner,
             shareSpace,
+            presentationEpoch,
             skipReferenceSizedFiles: skipReferenceSizedFiles === true,
             fileId: dirId,
             fileIds: [dirId],
@@ -1354,6 +1376,7 @@ export class FileManager {
                 spaceKey: ingest.spaceKey,
                 owner: ingest.owner,
                 shareSpace: ingest.shareSpace,
+                presentationEpoch: ingest.presentationEpoch,
                 skipReferenceSizedFiles: ingest.skipReferenceSizedFiles === true,
                 completedByPath: ingest.completedByPath,
                 rollbackCandidates: ingest.rollbackCandidates,
@@ -1432,6 +1455,12 @@ export class FileManager {
                     cid: crypto.randomUUID(),
                     name: entry.name,
                     isDirectory: true,
+                    ...(Number.isFinite(Number(options.presentationEpoch))
+                        ? {
+                            [PRESENTATION_EPOCH_FIELD]:
+                                Math.max(0, Math.floor(Number(options.presentationEpoch)))
+                        }
+                        : {}),
                     children: await this._ingestDirectoryEntry(entry, stats, options)
                 });
                 continue;
@@ -1442,6 +1471,13 @@ export class FileManager {
                 : null;
             if (completed) {
                 const resumed = { ...completed };
+                if (resumed[PRESENTATION_EPOCH_FIELD] === undefined
+                    && Number.isFinite(Number(options.presentationEpoch))) {
+                    resumed[PRESENTATION_EPOCH_FIELD] = Math.max(
+                        0,
+                        Math.floor(Number(options.presentationEpoch))
+                    );
+                }
                 if (!resumed.shareCapability && this._isValidHash(resumed.hash)) {
                     resumed.shareCapability = await this._createShareCapability(
                         resumed.hash, options.owner, options.shareSpace);
@@ -1517,6 +1553,12 @@ export class FileManager {
                 ...(modelUpAxis ? { modelUpAxis } : {}),
                 hash,
                 owner: options.owner || null,
+                ...(Number.isFinite(Number(options.presentationEpoch))
+                    ? {
+                        [PRESENTATION_EPOCH_FIELD]:
+                            Math.max(0, Math.floor(Number(options.presentationEpoch)))
+                    }
+                    : {}),
                 lastModified: file.lastModified
             };
             child.shareCapability = await this._createShareCapability(

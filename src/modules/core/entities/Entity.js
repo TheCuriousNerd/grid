@@ -1,5 +1,8 @@
 import * as THREE from 'three';
 import { splitSerializedColor } from '../../../core/color.js';
+import {
+    sharedPresentationElapsedSeconds
+} from '../components/SharedPresentationClock.js';
 
 export const DEFAULT_OBJECT_ROTATION_SPEED = 60;
 export const MAX_OBJECT_ROTATION_SPEED = 1440;
@@ -20,11 +23,18 @@ export const OBJECT_ROTATION_AXIS_FLAGS = Object.freeze({
 });
 
 const SPIN_AXES = Object.freeze(['x', 'y', 'z']);
+export const PRESENTATION_EPOCH_FIELD = 'presentationEpoch';
 
 export function normalizeObjectRotationSpeed(value) {
     const numeric = Number(value);
     if (!Number.isFinite(numeric)) return DEFAULT_OBJECT_ROTATION_SPEED;
     return Math.min(MAX_OBJECT_ROTATION_SPEED, Math.max(0, numeric));
+}
+
+export function normalizePresentationEpoch(value, fallback = null) {
+    const numeric = Number(value);
+    if (!Number.isFinite(numeric) || numeric < 0) return fallback;
+    return Math.min(Number.MAX_SAFE_INTEGER, Math.floor(numeric));
 }
 
 function finiteTransformNumber(value, fallback) {
@@ -303,7 +313,7 @@ export class Entity {
      * rotation stays authored, so a spinning object no longer drifts its saved
      * transform and a parented one can spin inside its attachment frame.
      */
-    _advanceAmbientSpin(deltaTime) {
+    _advanceAmbientSpin(deltaTime, sharedElapsed = null) {
         const tumble = this.data?.animate === true;
         // This runs for every object on every frame, so the far more common
         // idle case allocates nothing. The axis list used to be rebuilt by
@@ -323,19 +333,22 @@ export class Entity {
         const spin = this._ambientSpin instanceof THREE.Euler
             ? this._ambientSpin
             : (this._ambientSpin = new THREE.Euler(0, 0, 0));
+        const shared = Number.isFinite(sharedElapsed) && sharedElapsed >= 0;
         const elapsed = Math.max(0, finiteTransformNumber(deltaTime, 0));
+        const phaseTime = shared ? sharedElapsed : elapsed;
+        if (shared) spin.set(0, 0, 0);
         // Preserve the original Spinner behavior: tumble around X and Y at a
         // fixed one radian per second. Existing saved `animate` flags keep
         // exactly the behavior they had before authored rotation speed existed.
         if (tumble) {
-            spin.x += elapsed;
-            spin.y += elapsed;
+            spin.x += phaseTime;
+            spin.y += phaseTime;
         }
         // The general Rotate controls are separate authored spins that share one
         // speed. Store it in degrees/second so the Properties value is readable.
         const step = THREE.MathUtils.degToRad(
             normalizeObjectRotationSpeed(this.data.rotationSpeed)
-        ) * elapsed;
+        ) * phaseTime;
         // A full turn is the identity, so wrapping keeps a long session from
         // losing angular precision to an ever-growing phase.
         const turn = Math.PI * 2;
@@ -352,7 +365,7 @@ export class Entity {
      * visual-only, so a parented object can hover inside its attachment frame
      * without drifting its saved position.
      */
-    _advanceAmbientBob(deltaTime) {
+    _advanceAmbientBob(deltaTime, sharedElapsed = null) {
         if (this.data?.bob !== true) {
             this._ambientBob = 0;
             return 0;
@@ -360,9 +373,30 @@ export class Entity {
         const elapsed = Math.max(0, finiteTransformNumber(deltaTime, 0));
         // A full cycle is the identity, so wrapping keeps a long session from
         // losing precision to an ever-growing phase.
-        this._bobPhase = ((this._bobPhase || 0) + elapsed * BOB_SPEED) % (Math.PI * 2);
+        this._bobPhase = Number.isFinite(sharedElapsed) && sharedElapsed >= 0
+            ? (sharedElapsed * BOB_SPEED) % (Math.PI * 2)
+            : ((this._bobPhase || 0) + elapsed * BOB_SPEED) % (Math.PI * 2);
         this._ambientBob = Math.sin(this._bobPhase) * BOB_AMPLITUDE;
         return this._ambientBob;
+    }
+
+    /**
+     * Resolve periodic ambient presentation against this entity's layer-owner
+     * replicated phase.
+     * A freshly authored epoch restarts motion together on every peer. Legacy
+     * entities without an epoch use the shared daily phase once an authority
+     * anchor arrives. Offline and isolated runtimes retain their historical
+     * accumulated-delta behavior.
+     */
+    _sharedAmbientElapsed() {
+        const components = this.grid?.modules?.get?.('core.components')?.api;
+        const shared = components?.getSharedPresentationTime?.({
+            entityId: this.id
+        });
+        if (shared?.synchronized !== true
+            || !Number.isFinite(Number(shared.time))) return null;
+        const epoch = normalizePresentationEpoch(this.data?.[PRESENTATION_EPOCH_FIELD]);
+        return sharedPresentationElapsedSeconds(shared.time, epoch);
     }
 
     onUpdate(deltaTime) {
@@ -370,8 +404,9 @@ export class Entity {
         // gizmo's mesh write-back can't absorb a spin or bob offset into the
         // real transform.
         const suspended = this._suspendAmbientMotion === true;
-        const spin = suspended ? null : this._advanceAmbientSpin(deltaTime);
-        const bob = suspended ? 0 : this._advanceAmbientBob(deltaTime);
+        const sharedElapsed = suspended ? null : this._sharedAmbientElapsed();
+        const spin = suspended ? null : this._advanceAmbientSpin(deltaTime, sharedElapsed);
+        const bob = suspended ? 0 : this._advanceAmbientBob(deltaTime, sharedElapsed);
 
         // Sync the serialized fallback transform unless Parent / Attachment
         // owns the visual pose. Module reloads can change update order, so the

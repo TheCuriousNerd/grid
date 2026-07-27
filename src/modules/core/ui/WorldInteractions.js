@@ -33,6 +33,7 @@ import { constrainPlanarResizeScale } from '../components/builtins/ResizableComp
 import {
     DEFAULT_OBJECT_ROTATION_SPEED,
     OBJECT_ROTATION_AXIS_FLAGS,
+    PRESENTATION_EPOCH_FIELD,
     normalizeObjectRotationSpeed
 } from '../entities/Entity.js';
 import {
@@ -58,6 +59,9 @@ const SNAP_ROTATION = 15; // degrees
 const SNAP_SCALE = 0.1;
 const DISPLAY_LABEL_MAX_LENGTH = 128;
 const DELETE_SELECTION_ACTION = 'deleteSelection';
+const PRESENTATION_MOTION_KEYS = new Set([
+    'animate', 'rotate', 'rotateX', 'rotateZ', 'bob', 'rotationSpeed'
+]);
 
 const GO_TO_MIN_DISTANCE = 2.25;
 const GO_TO_FRAME_PADDING = 1.15;
@@ -1335,6 +1339,18 @@ export class WorldInteractions {
                 ?.cloneComponents?.(data.components) || data.components;
             this._remapDirectComponentObjectIds(data.components, entityIdMap);
         }
+        if (entity.type === 'core:window' && data.private !== true) {
+            const duplicatedParams = this.windowManager?.duplicateWindowParams?.(
+                data.kind,
+                data.params,
+                { entity }
+            );
+            // A kind may refuse duplication when it cannot safely mint an
+            // independent resource. Never fall back to the source params in
+            // that case: aliasing a live session is the unsafe outcome.
+            if (duplicatedParams === null) return null;
+            if (duplicatedParams !== undefined) data.params = duplicatedParams;
+        }
         data.position = {
             x: entity.position.x + offset.x,
             y: entity.position.y + offset.y,
@@ -1397,7 +1413,7 @@ export class WorldInteractions {
         const plannedRecords = targets.map((target) => ({
             source: target,
             data: this._cloneData(target, offset, plannedIdBySource)
-        }));
+        })).filter(({ data }) => data !== null);
         const componentIdBySourceId = new Map();
         for (const { source, data } of plannedRecords) {
             const sourceComponents = source.data?.components || [];
@@ -3177,6 +3193,10 @@ export class WorldInteractions {
         if (!entity?.data) return;
         if (snapshot.hasValue) entity.data[definition.key] = snapshot.value === true;
         else delete entity.data[definition.key];
+        const restartsPresentation = PRESENTATION_MOTION_KEYS.has(definition.key);
+        if (restartsPresentation) {
+            entity.data[PRESENTATION_EPOCH_FIELD] = this._presentationEpochNow();
+        }
 
         this._applySharedToggleRuntime(entity, definition.key);
 
@@ -3190,6 +3210,9 @@ export class WorldInteractions {
         if (meta) {
             if (snapshot.hasValue) meta[definition.key] = snapshot.value === true;
             else delete meta[definition.key];
+            if (restartsPresentation) {
+                meta[PRESENTATION_EPOCH_FIELD] = entity.data[PRESENTATION_EPOCH_FIELD];
+            }
             parent._commitRoot?.();
             this.grid.modules.emit?.('entity:changed', {
                 id: entity.id,
@@ -3205,6 +3228,23 @@ export class WorldInteractions {
         this.grid.modules.get('core.spaces')?.api?.commitEntityTransform?.(entity.id, {
             propertyOverrides
         });
+    }
+
+    _presentationEpochNow() {
+        const shared = this.grid.modules.get('core.components')?.api
+            ?.getSharedPresentationTime?.();
+        if (shared?.synchronized === true
+            && Number.isFinite(Number(shared.time))) {
+            return Math.min(
+                Number.MAX_SAFE_INTEGER,
+                Math.max(0, Math.floor(Number(shared.time) * 1000))
+            );
+        }
+        const network = this.grid.modules.get('core.network')?.api;
+        const now = Number(network?.getNetworkTime?.(Date.now()));
+        return Number.isFinite(now) && now >= 0
+            ? Math.min(Number.MAX_SAFE_INTEGER, Math.floor(now))
+            : Date.now();
     }
 
     _applySharedToggleRuntime(entity, key) {
@@ -3823,6 +3863,10 @@ export class WorldInteractions {
         // entity commit boundary.
         const commitChildAwareProperty = (key, value, defaultValue) => {
             entity.data[key] = value;
+            const restartsPresentation = PRESENTATION_MOTION_KEYS.has(key);
+            if (restartsPresentation) {
+                entity.data[PRESENTATION_EPOCH_FIELD] = this._presentationEpochNow();
+            }
             const entities = this.grid.modules.get('core.entities');
             const parent = entity.data.parentDir
                 ? entities?.api?.get?.(entity.data.parentDir)
@@ -3834,6 +3878,9 @@ export class WorldInteractions {
             }
             if (Object.is(value, defaultValue)) delete meta[key];
             else meta[key] = value;
+            if (restartsPresentation) {
+                meta[PRESENTATION_EPOCH_FIELD] = entity.data[PRESENTATION_EPOCH_FIELD];
+            }
             parent._commitRoot?.();
         };
 
@@ -4200,6 +4247,73 @@ export class WorldInteractions {
                 e.stopPropagation(); // keep typing away from world hotkeys
             });
             addRow('Volume', volume, readout, ticks);
+        }
+
+        // Media transport rate is authored like loop/volume, while the active
+        // playback runtime re-anchors it on the shared network clock.
+        if (entity.type === 'core:file' && entity.isMediaFile?.()) {
+            const speed = document.createElement('input');
+            speed.type = 'range';
+            speed.min = '25';
+            speed.max = '400';
+            speed.step = '5';
+            speed.disabled = !canModify;
+            speed.style.cssText = 'flex:1;min-width:0;cursor:pointer;';
+            speed.title = 'Playback speed — 100% is normal';
+
+            const readout = document.createElement('input');
+            readout.type = 'number';
+            readout.min = '10';
+            readout.max = '400';
+            readout.step = '5';
+            readout.disabled = !canModify;
+            readout.style.cssText =
+                'width:52px;flex-shrink:0;box-sizing:border-box;text-align:right;background:#222;' +
+                'color:#eee;border:1px solid #555;border-radius:3px;padding:2px 4px;' +
+                'font-variant-numeric:tabular-nums;';
+
+            const currentPct = () => Math.round(
+                (entity.playbackRate?.() ?? entity.data.playbackRate ?? 1) * 100);
+            const syncSpeed = () => {
+                const pct = currentPct();
+                if (document.activeElement !== readout) readout.value = String(pct);
+                if (document.activeElement !== speed) {
+                    speed.value = String(Math.min(400, Math.max(25, pct)));
+                }
+            };
+            const applySpeed = (pct) => {
+                entity.data.playbackRate = Math.min(4, Math.max(0.1, pct / 100));
+                const applied = this.grid.modules.get('core.files')
+                    ?.api?.applyPlaybackRate?.(entity.id);
+                if (!applied) entity.applyPlaybackRate?.();
+                syncSpeed();
+            };
+            syncSpeed();
+            speed.addEventListener('input', () => applySpeed(Number(speed.value)));
+            speed.addEventListener('change', () => {
+                commitChildAwareProperty('playbackRate', entity.data.playbackRate, 1);
+            });
+            readout.addEventListener('input', () => {
+                const pct = Number(readout.value);
+                if (Number.isFinite(pct)) applySpeed(pct);
+            });
+            readout.addEventListener('change', () => {
+                const pct = Number(readout.value);
+                if (!Number.isFinite(pct)) {
+                    syncSpeed();
+                    return;
+                }
+                applySpeed(pct);
+                commitChildAwareProperty('playbackRate', entity.data.playbackRate, 1);
+            });
+            readout.addEventListener('keydown', (event) => {
+                if (event.key === 'Enter') readout.blur();
+                event.stopPropagation();
+            });
+            const unit = document.createElement('span');
+            unit.textContent = '%';
+            unit.style.color = '#999';
+            addRow('Playback speed', speed, readout, unit);
         }
 
         // GIFs use Grid's explicit frame scheduler in the world, so their
@@ -5861,17 +5975,22 @@ export class WorldInteractions {
         let entity = this.grid.modules.get('core.entities')?.api?.get?.(entityId);
         if (!entity || entity.type === 'core:avatar') return;
 
-        // Presses on media control meshes operate the player instead of
-        // grabbing the object. Play and seek stay local. Volume authors the
-        // shared entity level, so it uses the same modify permission as the
-        // Properties slider and consumes unauthorized presses without opening
-        // a control the viewer cannot change.
+        // Presses on media control meshes operate transport instead of grabbing
+        // the object. Shared transport is a Viewer-level runtime permission;
+        // authored volume still requires entity modification. Shared commands
+        // are checked again by the authority.
         const mediaAction = object?.userData?.mediaAction;
         if (mediaAction) {
-            const globalVolumeAction = mediaAction.startsWith('volume');
-            if (globalVolumeAction
-                && !this._canLocally(
-                    'entity:modify', entity.data?.owner, entity.data?.mutationAccess)) return;
+            const changesAuthoredVolume = mediaAction.startsWith('volume');
+            const changesSharedTransport = entity.mediaPlaybackRuntime?.()
+                ?.usesSharedPlayback?.() === true;
+            const requiredAction = changesAuthoredVolume
+                ? 'entity:modify'
+                : changesSharedTransport
+                    ? 'entity:media-control'
+                    : null;
+            if (requiredAction && !this._canLocally(
+                requiredAction, entity.data?.owner, entity.data?.mutationAccess)) return;
             if (entity.mediaControls?.handleMouseDown(object, point)) return;
         }
 
@@ -6386,6 +6505,12 @@ export class WorldInteractions {
         for (const flag of ['animate', 'rotate', 'rotateX', 'rotateZ']) {
             if (data[flag] === true) meta[flag] = true;
         }
+        if (Number.isFinite(Number(data[PRESENTATION_EPOCH_FIELD]))) {
+            meta[PRESENTATION_EPOCH_FIELD] = Math.max(
+                0,
+                Math.floor(Number(data[PRESENTATION_EPOCH_FIELD]))
+            );
+        }
         if (normalizeObjectRotationSpeed(data.rotationSpeed) !== DEFAULT_OBJECT_ROTATION_SPEED) {
             meta.rotationSpeed = normalizeObjectRotationSpeed(data.rotationSpeed);
         }
@@ -6410,6 +6535,12 @@ export class WorldInteractions {
             if (isGifType(data.mimeType, meta.name)
                 && normalizeAnimationSpeed(data.animationSpeed) !== 1) {
                 meta.animationSpeed = normalizeAnimationSpeed(data.animationSpeed);
+            }
+            if ((resolveMimeType(data.mimeType, meta.name).startsWith('video/')
+                || resolveMimeType(data.mimeType, meta.name).startsWith('audio/'))
+                && Number.isFinite(Number(data.playbackRate))
+                && Number(data.playbackRate) !== 1) {
+                meta.playbackRate = Math.min(4, Math.max(0.1, Number(data.playbackRate)));
             }
             if (Number.isFinite(Number(data.volume)) && Number(data.volume) !== 1) {
                 meta.volume = Math.max(0, Number(data.volume));

@@ -54,6 +54,9 @@ import {
     SpaceSkyboxComponentRuntime
 } from '../src/modules/core/components/builtins/SpaceSkyboxComponent.js';
 import {
+    createSharedPlaybackState
+} from '../src/modules/core/components/SharedPlaybackReplication.js';
+import {
     createSpaceGridComponentDefinition,
     normalizeTextureRepeat,
     SpaceGridComponentRuntime
@@ -3410,6 +3413,12 @@ test('Space Skybox keeps a fallback, owns its equirectangular texture, and clean
     assert.deepEqual(definition.targets, ['space']);
     assert.equal(definition.allowMultiple, false);
     assert.equal(definition.defaultProperties.fallbackColor, DEFAULT_SCENE_BACKGROUND_COLOR);
+    assert.equal(definition.defaultProperties.syncPlayback, true);
+    assert.equal(definition.defaultProperties.syncVisualTime, true);
+    assert.equal(definition.replication.runtime.authority, 'layer-owner');
+    assert.deepEqual(Object.keys(definition.replication.commands), [
+        'play', 'pause', 'stop', 'toggle', 'seek', 'replay', 'set-rate', 'set-loop'
+    ]);
     assert.equal(definition.propertySchema.asset.assetKind, 'skybox-media');
     assert.equal(classifySpaceSkyboxAsset({ name: 'still.jpg' }), 'image');
     assert.equal(classifySpaceSkyboxAsset({ name: 'animated.GIF' }), 'animated-image');
@@ -3484,6 +3493,160 @@ test('Space Skybox keeps a fallback, owns its equirectangular texture, and clean
         URL.createObjectURL = originalCreate;
         URL.revokeObjectURL = originalRevoke;
     }
+});
+
+test('Space Skybox animated images bridge authority phase across clock domains', () => {
+    const definition = createSpaceSkyboxComponentDefinition();
+    const component = {
+        id: 'shared-animated-skybox',
+        properties: {
+            ...definition.defaultProperties,
+            asset: {
+                hash: 'shared-skybox-gif',
+                name: 'shared-skybox.gif',
+                mimeType: 'image/gif'
+            }
+        }
+    };
+    const createRuntime = ({ authority, clockId, networkTime }) => {
+        const modules = new Map([
+            ['core.spaces', { api: { getContext: () => ({ type: 'personal' }) } }],
+            ['core.network', { api: {
+                getNetworkTime: () => networkTime,
+                getClockDiagnostics: () => ({ synchronized: true, clockId })
+            } }]
+        ]);
+        const decoded = [];
+        const runtime = new SpaceSkyboxComponentRuntime({
+            getComponent: () => component,
+            grid: { modules: { get: (id) => modules.get(id) } },
+            replication: {
+                isEnabled: () => true,
+                isShared: () => true,
+                isAuthority: () => authority
+            },
+            releaseAsset() {},
+            setStatus() {}
+        });
+        runtime.animatedImage = true;
+        runtime.texture = {};
+        runtime.animatedImageDecoder = {};
+        runtime.animatedImageFrameCount = 8;
+        runtime.animatedImageFrameIndex = 0;
+        runtime.animatedImageFrameDuration = 0.1;
+        runtime.animatedImageUniformFrameDuration = 0.1;
+        runtime.animatedImageRepetitionCount = Infinity;
+        runtime._decodeAnimatedImageFrame = (frameIndex) => {
+            decoded.push(frameIndex);
+            runtime.animatedImageFrameIndex = frameIndex;
+        };
+        return { runtime, decoded };
+    };
+
+    const authority = createRuntime({
+        authority: true,
+        clockId: 'skybox-clock-a',
+        networkTime: 20_000
+    });
+    authority.runtime.updateFrame(0.45);
+    const state = authority.runtime.captureReplicatedState();
+    assert.deepEqual(authority.decoded, [4]);
+
+    const follower = createRuntime({
+        authority: false,
+        clockId: 'skybox-clock-b',
+        networkTime: 8_000_000
+    });
+    assert.equal(follower.runtime.applyReplicatedState(state), true);
+    follower.runtime.updateFrame(0.001);
+    assert.deepEqual(follower.decoded, [4]);
+    assert.ok(follower.runtime.animatedImageSharedElapsed < 1,
+        'a foreign LAN server offset is not interpreted as animation age');
+
+    authority.runtime.destroy();
+    follower.runtime.destroy();
+});
+
+test('Space Skybox keeps replicated video transport pending until bytes arrive', async () => {
+    const definition = createSpaceSkyboxComponentDefinition();
+    const component = {
+        id: 'late-video-skybox',
+        properties: {
+            ...definition.defaultProperties,
+            asset: {
+                hash: 'late-skybox-video',
+                name: 'late-skybox.mp4',
+                mimeType: 'video/mp4'
+            }
+        }
+    };
+    const modules = new Map([
+        ['core.spaces', { api: { getContext: () => ({ type: 'personal' }) } }],
+        ['core.network', { api: {
+            getNetworkTime: () => 5_000,
+            getClockDiagnostics: () => ({
+                synchronized: true,
+                clockId: 'late-skybox-clock'
+            })
+        } }]
+    ]);
+    const runtime = new SpaceSkyboxComponentRuntime({
+        getComponent: () => component,
+        grid: { modules: { get: (id) => modules.get(id) } },
+        replication: {
+            isEnabled: () => true,
+            isShared: () => true,
+            isAuthority: () => false
+        },
+        releaseAsset() {},
+        setStatus() {}
+    });
+    assert.equal(runtime.registerReplicationBeforeStart, true);
+    const state = createSharedPlaybackState({
+        time: 10,
+        playing: true,
+        rate: 1,
+        sampledAt: 1_000,
+        clockSynchronized: true,
+        clockId: 'late-skybox-clock',
+        transportRevision: 3,
+        status: 'playing',
+        loop: true,
+        assetId: 'late-skybox-video'
+    });
+    assert.equal(runtime.applyReplicatedState(state), true);
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.ok(runtime.playback.pendingReplicatedState);
+
+    const listeners = new Map();
+    const video = {
+        readyState: 1,
+        duration: 60,
+        currentTime: 0,
+        paused: true,
+        ended: false,
+        addEventListener(type, listener) {
+            const values = listeners.get(type) || new Set();
+            values.add(listener);
+            listeners.set(type, values);
+        },
+        removeEventListener(type, listener) {
+            listeners.get(type)?.delete(listener);
+        },
+        async play() { this.paused = false; },
+        pause() { this.paused = true; },
+        removeAttribute() {},
+        load() {}
+    };
+    runtime.video = video;
+    runtime.playback.bindElement(video);
+    assert.equal(runtime.playback.retryPending(), true);
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.equal(video.currentTime, 14);
+    assert.equal(video.paused, false);
+    runtime.destroy();
 });
 
 test('Space Skybox starts with its fallback when no asset is configured', async () => {
@@ -3791,6 +3954,103 @@ test('Space Skybox preserves live video for settings edits and rebuilds only for
         if (previousDocument === undefined) delete globalThis.document;
         else globalThis.document = previousDocument;
     }
+});
+
+test('Space Skybox authority publishes rate and loop changes without local bytes', async () => {
+    const definition = createSpaceSkyboxComponentDefinition();
+    const before = {
+        id: 'missing-authority-skybox-video',
+        properties: {
+            ...definition.defaultProperties,
+            asset: {
+                hash: 'missing-authority-skybox',
+                name: 'missing-skybox.mp4',
+                mimeType: 'video/mp4'
+            },
+            playbackRate: 1,
+            loop: true,
+            autoplay: false
+        }
+    };
+    const next = {
+        ...before,
+        properties: {
+            ...before.properties,
+            playbackRate: 1.5,
+            loop: false
+        }
+    };
+    const modules = new Map([
+        ['core.spaces', { api: { getContext: () => ({ type: 'personal' }) } }],
+        ['core.network', { api: {
+            getNetworkTime: () => 9_000,
+            getClockDiagnostics: () => ({
+                synchronized: true,
+                clockId: 'missing-skybox-clock'
+            })
+        } }]
+    ]);
+    const published = [];
+    let authorityComponent = before;
+    const authority = new SpaceSkyboxComponentRuntime({
+        getComponent: () => authorityComponent,
+        grid: { modules: { get: (id) => modules.get(id) } },
+        replication: {
+            isEnabled: () => true,
+            isShared: () => true,
+            isAuthority: () => true,
+            async publishBaseline(state) {
+                published.push(state);
+                return true;
+            }
+        },
+        releaseAsset() {},
+        setStatus() {}
+    });
+    authorityComponent = next;
+    authority._applyVideoSettings(null, { publish: true });
+    assert.equal(authority.video, null);
+    assert.equal(published.length, 1);
+    assert.equal(published[0].rate, 1.5);
+    assert.equal(published[0].loop, false);
+
+    const follower = new SpaceSkyboxComponentRuntime({
+        getComponent: () => next,
+        grid: { modules: { get: (id) => modules.get(id) } },
+        replication: {
+            isEnabled: () => true,
+            isShared: () => true,
+            isAuthority: () => false
+        },
+        releaseAsset() {},
+        setStatus() {}
+    });
+    const video = {
+        readyState: 1,
+        duration: 60,
+        currentTime: 0,
+        paused: true,
+        ended: false,
+        loop: true,
+        playbackRate: 1,
+        defaultPlaybackRate: 1,
+        addEventListener() {},
+        removeEventListener() {},
+        pause() {},
+        removeAttribute() {},
+        load() {}
+    };
+    follower.video = video;
+    follower.playback.bindElement(video);
+    assert.equal(follower.applyReplicatedState(published[0]), true);
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.equal(video.playbackRate, 1.5);
+    assert.equal(video.defaultPlaybackRate, 1.5);
+    assert.equal(video.loop, false);
+
+    authority.destroy();
+    follower.destroy();
 });
 
 test('Space Skybox cancels a pending video decode during hot-reload teardown', async () => {

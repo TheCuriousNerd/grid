@@ -25,8 +25,8 @@ Implemented today:
 - `module:load` and `entity:spawn` filter hooks
 - `core.components` transactional authoring, phased runtime scheduler, budgets,
   and profiler API
-- `core.physics` bounded CPU scene queries, local fixed-step bodies/joints, and
-  capsule controllers
+- `core.physics` bounded CPU scene queries, fixed-step bodies/joints, shared
+  dynamic-body presentation, and local capsule controllers
 
 Still specification/roadmap material:
 
@@ -355,7 +355,7 @@ remapping flow described later in this section is not implemented.
 | `core.presence` | Colocated avatars and presence updates |
 | `core.files` | File/directory entities, blobs, transfers, media |
 | `core.components` | Object/space component registry and runtime |
-| `core.physics` | Spatial queries, local rigid bodies/joints, character controllers |
+| `core.physics` | Spatial queries, authoritative dynamic bodies, local joints/controllers |
 | `core.inventory` | Personal file stash and Prefabs |
 | `core.voice` | WebRTC calls, VAD, and spatial voice |
 

@@ -8,7 +8,9 @@ import {
     resolveModelVertexLimit
 } from '../../assets/ModelAssetLoader.js';
 import { applyMediaElementVolume } from '../../../../core/mediaVolume.js';
-import { Entity } from '../../entities/Entity.js';
+import {
+    Entity
+} from '../../entities/Entity.js';
 import { NameTag } from '../../entities/NameTag.js';
 import { MediaControls } from '../MediaControls.js';
 import {
@@ -19,6 +21,7 @@ import {
     isLoopableAnimationType,
     normalizeAnimationSpeed,
     normalizeModelUpAxis,
+    readGifFrameDurations,
     resolveMimeType
 } from '../FileTypeSupport.js';
 
@@ -29,6 +32,70 @@ export const WORLD_ANIMATED_IMAGE_PREVIEW_MAX_DIMENSION = 1024;
 // Keeping the ordering on this one surface avoids forcing particles above
 // unrelated depth-write-free signs, name tags, and overlays.
 export const WORLD_IMAGE_RENDER_ORDER = -1;
+
+export function resolveAnimatedFrameAtTime(
+    rawDurations,
+    rawTime,
+    { loop = true } = {}
+) {
+    const durations = rawDurations && typeof rawDurations.length === 'number'
+        ? rawDurations
+        : Array.from(rawDurations || []);
+    const count = Math.max(0, Math.floor(Number(durations.length) || 0));
+    if (!count) return { frameIndex: 0, elapsed: 0, complete: false };
+    const durationAt = (index) => Math.max(
+        0.02, Number(durations[index]) || 0.1);
+    let total = 0;
+    for (let index = 0; index < count; index++) total += durationAt(index);
+    const requested = Math.max(0, Number(rawTime) || 0);
+    if (!loop && requested >= total) {
+        return {
+            frameIndex: count - 1,
+            elapsed: durationAt(count - 1),
+            complete: true
+        };
+    }
+    const phase = loop ? requested % total : requested;
+    let cursor = 0;
+    for (let frameIndex = 0; frameIndex < count; frameIndex++) {
+        const next = cursor + durationAt(frameIndex);
+        if (phase < next || frameIndex === count - 1) {
+            return {
+                frameIndex,
+                elapsed: Math.max(0, phase - cursor),
+                complete: false
+            };
+        }
+        cursor = next;
+    }
+    return { frameIndex: count - 1, elapsed: 0, complete: !loop };
+}
+
+function resolveUniformAnimatedFrameAtTime(
+    rawFrameCount,
+    rawFrameDuration,
+    rawTime,
+    { loop = true } = {}
+) {
+    const frameCount = Math.max(1, Math.floor(Number(rawFrameCount) || 1));
+    const frameDuration = Math.max(0.02, Number(rawFrameDuration) || 0.1);
+    const total = frameCount * frameDuration;
+    const requested = Math.max(0, Number(rawTime) || 0);
+    if (!loop && requested >= total) {
+        return {
+            frameIndex: frameCount - 1,
+            elapsed: frameDuration,
+            complete: true
+        };
+    }
+    const phase = loop ? requested % total : requested;
+    const frameIndex = Math.min(frameCount - 1, Math.floor(phase / frameDuration));
+    return {
+        frameIndex,
+        elapsed: Math.max(0, phase - frameIndex * frameDuration),
+        complete: false
+    };
+}
 
 const FRAME_UPDATED_IMAGE_MIME_TYPES = new Set([
     'image/apng',
@@ -146,6 +213,10 @@ export class FileEntity extends Entity {
         if (mimeType.startsWith('video/') && this.data.autoplay === undefined) {
             this.data.autoplay = false;
         }
+        if ((mimeType.startsWith('video/') || mimeType.startsWith('audio/'))
+            && this.data.playbackRate === undefined) {
+            this.data.playbackRate = 1;
+        }
         if (this.supportsAnimationLoop() && this.data.loopAnimation === undefined) {
             this.data.loopAnimation = false;
         }
@@ -234,6 +305,13 @@ export class FileEntity extends Entity {
         // Animation state
         this.hoverOffset = Math.random() * Math.PI * 2;
         this.transferProgress = 0;
+        this._filePresentationTime = {
+            time: 0,
+            delta: 0,
+            synchronized: false,
+            clockId: ''
+        };
+        this._filePresentationSynchronized = false;
 
         // Defer until entities.spawn has registered this object. Remote video
         // autoplay may need to start a transfer, whose FileManager path resolves
@@ -241,7 +319,10 @@ export class FileEntity extends Entity {
         if (this.autoplayEnabled()) {
             this._autoplayTimer = setTimeout(() => {
                 this._autoplayTimer = null;
-                if (!this._destroyed) this.applyAutoplay();
+                if (!this._destroyed) {
+                    this.registerMediaPlaybackReplication();
+                    this.applyAutoplay();
+                }
             }, 0);
         }
     }
@@ -755,8 +836,9 @@ export class FileEntity extends Entity {
         if (Decoder && blob?.arrayBuffer && isGifType(this.data.mimeType, this.data.name)) {
             let decoder = null;
             try {
+                const gifBytes = new Uint8Array(await blob.arrayBuffer());
                 decoder = new Decoder({
-                    data: await blob.arrayBuffer(),
+                    data: gifBytes,
                     type: blob.type || 'image/gif'
                 });
                 await decoder.tracks.ready;
@@ -777,6 +859,17 @@ export class FileEntity extends Entity {
                         0.02
                     );
                     result.image.close();
+                    // GIF delays live in the block stream. Reading them from
+                    // bytes is linear and allocation-bounded; decoding up to
+                    // 4096 full pixel frames here made first paint needlessly
+                    // expensive. Oversized or malformed timing tables use one
+                    // deterministic uniform cadence without allocating an
+                    // entry for every frame.
+                    const durations = readGifFrameDurations(gifBytes);
+                    this._animatedImageFrameDurations =
+                        durations?.length === track.frameCount ? durations : null;
+                    this._animatedImageUniformFrameDuration =
+                        this._animatedImageFrameDuration;
                     decoder = null;
                 }
             } catch (e) {
@@ -816,13 +909,51 @@ export class FileEntity extends Entity {
         body.appendChild(image);
     }
 
-    _updateAnimatedImageTexture(deltaTime = 0) {
+    _sharedFilePresentationElapsed(deltaTime = 0) {
+        const replicated = this.mediaPlaybackRuntime()?.getVisualElapsed?.(deltaTime);
+        if (Number.isFinite(replicated)) {
+            this._filePresentationSynchronized = true;
+            return Math.max(0, replicated);
+        }
+        this._filePresentationSynchronized = false;
+        const elapsed = Number.isFinite(deltaTime) ? Math.max(0, deltaTime) : 0;
+        this._filePresentationTime.time =
+            Math.max(0, Number(this._filePresentationTime.time) || 0) + elapsed;
+        return this._filePresentationTime.time;
+    }
+
+    _updateAnimatedImageTexture(deltaTime = 0, sharedElapsed = null) {
         if (!this._previewNeedsFrameUpdates || this._destroyed || this.data.imageHidden === true) return;
         if (!this.mesh?.visible || !this.imagePlane?.visible) return;
         if (this.imagePlane.material?.map !== this._previewTexture) return;
 
         if (this._animatedImageDecoder) {
             if (this._animatedImageDecodePending) return;
+            const mayUseSharedPhase = this.data.syncVisualTime !== false
+                && Number.isFinite(sharedElapsed)
+                && this._filePresentationSynchronized === true;
+            if (mayUseSharedPhase && this._animatedImageFrameCount > 0) {
+                // The replicated phase is already advanced at the authority's
+                // authored animation rate. Applying the rate again here would
+                // square it and make live speed changes jump with session age.
+                const elapsed = sharedElapsed;
+                const options = { loop: this.animationLoops() };
+                const resolved = this._animatedImageFrameDurations?.length
+                    ? resolveAnimatedFrameAtTime(
+                        this._animatedImageFrameDurations, elapsed, options)
+                    : resolveUniformAnimatedFrameAtTime(
+                        this._animatedImageFrameCount,
+                        this._animatedImageUniformFrameDuration
+                            || this._animatedImageFrameDuration,
+                        elapsed,
+                        options
+                    );
+                this._animatedImageElapsed = resolved.elapsed;
+                if (resolved.frameIndex !== this._animatedImageFrameIndex) {
+                    this._decodeAnimatedImageFrame(resolved.frameIndex);
+                }
+                return;
+            }
             this._animatedImageElapsed += Number.isFinite(deltaTime)
                 ? Math.max(deltaTime, 0) * this.animationSpeed()
                 : 0;
@@ -913,6 +1044,8 @@ export class FileEntity extends Entity {
         this._animatedImageFrameCount = 0;
         this._animatedImageFrameIndex = 0;
         this._animatedImageFrameDuration = 0;
+        this._animatedImageFrameDurations = null;
+        this._animatedImageUniformFrameDuration = 0;
         if (this.imagePlane?.material) {
             this.imagePlane.material.map = null;
             this.imagePlane.material.needsUpdate = true;
@@ -1093,6 +1226,11 @@ export class FileEntity extends Entity {
         return mimeType.startsWith('audio/') || mimeType.startsWith('video/');
     }
 
+    supportsSynchronizedVisualPresentation() {
+        return isGifType(this.data.mimeType, this.data.name)
+            || this.is3DModelFile();
+    }
+
     supportsAnimationLoop() {
         return isLoopableAnimationType(this.data.mimeType, this.data.name);
     }
@@ -1193,6 +1331,20 @@ export class FileEntity extends Entity {
     async _attemptAutoplay(attemptId, { afterTransfer = false } = {}) {
         if (this._destroyed || !this.autoplayEnabled() || attemptId !== this._autoplayAttemptId) {
             return false;
+        }
+        this.registerMediaPlaybackReplication();
+        const synchronized = this.mediaPlaybackRuntime();
+        if (synchronized?.usesSharedPlayback?.()) {
+            if (!synchronized.context?.replication?.isAuthority?.()) {
+                this._setAutoplayState('waiting', 'Waiting for synchronized playback state');
+                return true;
+            }
+            const accepted = await synchronized.requestCommand('play');
+            if (attemptId === this._autoplayAttemptId) {
+                this._setAutoplayState(accepted ? 'idle' : 'failed',
+                    accepted ? '' : 'Synchronized autoplay was rejected');
+            }
+            return accepted;
         }
 
         const ready = await this._ensureMedia({ automatic: true });
@@ -1297,6 +1449,7 @@ export class FileEntity extends Entity {
         if (this.mediaKind === 'video' && this._media?.el) {
             this._media.el.loop = this.animationLoops();
         }
+        this.mediaPlaybackRuntime()?.syncAuthoredSettings?.();
         if (isGifType(this.data.mimeType, this.data.name)) {
             this._reloadImagePreview();
         }
@@ -1305,6 +1458,23 @@ export class FileEntity extends Entity {
     isMediaPlaying() {
         const el = this._media?.el;
         return !!(el && !el.paused && !el.ended);
+    }
+
+    registerMediaPlaybackReplication() {
+        if ((!this.isMediaFile() && !this.supportsSynchronizedVisualPresentation())
+            || this._destroyed) return false;
+        return this.grid?.modules?.get('core.files')?.api
+            ?.registerMediaPlaybackEntity?.(this) === true;
+    }
+
+    unregisterMediaPlaybackReplication() {
+        return this.grid?.modules?.get('core.files')?.api
+            ?.unregisterMediaPlaybackEntity?.(this.id) === true;
+    }
+
+    mediaPlaybackRuntime() {
+        return this.grid?.modules?.get('core.files')?.api
+            ?.getMediaPlaybackRuntime?.(this.id) || null;
     }
 
     _buildMediaControls(group, { width, y, z }) {
@@ -1371,12 +1541,17 @@ export class FileEntity extends Entity {
         // A deliberate Play/Pause action supersedes any pending automatic
         // attempt and clears its transient blocked/waiting state.
         this._cancelAutoplayAttempt();
+        this.registerMediaPlaybackReplication();
+        const runtime = this.mediaPlaybackRuntime();
+        if (runtime?.usesSharedPlayback?.()) {
+            return await runtime.requestCommand('toggle');
+        }
         if (this.isMediaPlaying()) {
             this._media.el.pause();
-            return;
+            return true;
         }
 
-        if (!(await this._ensureMedia())) return;
+        if (!(await this._ensureMedia())) return false;
 
         // Autoplay policy can leave the shared AudioContext suspended until
         // a user gesture — we're inside one right now, so resume it.
@@ -1387,10 +1562,12 @@ export class FileEntity extends Entity {
 
         try {
             await this._media.el.play();
+            return true;
         } catch (e) {
             console.warn('[FileEntity] Media playback failed:', e);
             this.grid?.modules?.get('core.ui')?.api?.showNotification?.(
                 `Could not play ${this.data.name || 'media'}`, 3000);
+            return false;
         }
     }
 
@@ -1413,8 +1590,33 @@ export class FileEntity extends Entity {
         }
 
         if (this._media?.el === el && Number.isFinite(el.duration) && el.duration > 0) {
-            el.currentTime = fraction * el.duration;
+            const seconds = THREE.MathUtils.clamp(Number(fraction) || 0, 0, 1) * el.duration;
+            this.registerMediaPlaybackReplication();
+            const runtime = this.mediaPlaybackRuntime();
+            if (runtime?.usesSharedPlayback?.()) {
+                return await runtime.requestCommand('seek', { seconds });
+            }
+            el.currentTime = seconds;
+            return true;
         }
+        return false;
+    }
+
+    playbackRate() {
+        const rate = Number(this.data.playbackRate ?? 1);
+        return Number.isFinite(rate) ? THREE.MathUtils.clamp(rate, 0.1, 4) : 1;
+    }
+
+    applyPlaybackRate() {
+        const rate = this.playbackRate();
+        this.data.playbackRate = rate;
+        const runtime = this.mediaPlaybackRuntime();
+        if (runtime) runtime.syncAuthoredSettings();
+        else if (this._media?.el) {
+            this._media.el.defaultPlaybackRate = rate;
+            this._media.el.playbackRate = rate;
+        }
+        return rate;
     }
 
     globalPlaybackVolume() {
@@ -1621,6 +1823,7 @@ export class FileEntity extends Entity {
                 return false;
             }
             this._media = resources;
+            this.mediaPlaybackRuntime()?.bindElement?.(el);
             this.applyVolume();
             return true;
         } catch (e) {
@@ -1634,6 +1837,7 @@ export class FileEntity extends Entity {
     _disposeMediaResources(resources) {
         if (!resources) return;
         const { el, url, revokeUrl, audioNode, texture, metadataHandler } = resources;
+        this.mediaPlaybackRuntime()?.unbindElement?.(el);
         if (el && metadataHandler) el.removeEventListener?.('loadedmetadata', metadataHandler);
         try { el?.pause?.(); } catch (e) { /* already gone */ }
         el?.removeAttribute?.('src');
@@ -2178,11 +2382,12 @@ export class FileEntity extends Entity {
     onUpdate(deltaTime) {
         super.onUpdate(deltaTime); // handles the bob (data.bob)
 
-        this._updateAnimatedImageTexture(deltaTime);
+        const sharedElapsed = this._sharedFilePresentationElapsed(deltaTime);
+        this._updateAnimatedImageTexture(deltaTime, sharedElapsed);
 
         // Rotate 3D model preview
         if (this.modelPreview) {
-            this.modelPreview.rotation.y += deltaTime * 0.5;
+            this.modelPreview.rotation.y = (sharedElapsed * 0.5) % (Math.PI * 2);
         }
 
         // Media: keep the control bar and visualizer in sync with playback.
@@ -2299,6 +2504,7 @@ export class FileEntity extends Entity {
 
     onDestroy() {
         this._destroyed = true;
+        this.unregisterMediaPlaybackReplication();
         clearTimeout(this._autoplayTimer);
         this._autoplayTimer = null;
         this._autoplayAttemptId = (this._autoplayAttemptId || 0) + 1;
