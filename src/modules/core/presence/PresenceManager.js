@@ -325,18 +325,25 @@ export class PresenceManager {
         }
     }
 
-    // What a peer needs every tick to place and animate an avatar. Everything
-    // else — who you are and what you look like — changes on human timescales
-    // and rides `_broadcastAppearance` instead.
-    static MOTION_FIELDS = Object.freeze([
-        'userId', 'publicKey', 'position', 'rotation', 'gaze',
-        'speaking', 'audioLevel'
-    ]);
-
     // Appearance is re-sent on a slow heartbeat as well as on change, so a
     // peer that missed both the change and the join event still converges
-    // rather than staying wrong until the next edit.
+    // rather than staying wrong until the next edit. It also doubles as the
+    // liveness signal: nothing sweeps presences by time (removal is
+    // event-driven), so an idle avatar costs one packet per heartbeat, total.
     static APPEARANCE_HEARTBEAT_MS = 5000;
+
+    /**
+     * The identity a motion tick carries. `'04' + 16 hex` is 64 bits of the
+     * key — enough that a room-sized set of honest peers cannot collide, and
+     * grinding a deliberate prefix collision buys nothing presence does not
+     * already give away, since presence broadcasts are not signed either way.
+     * Receivers learn short→full from appearance packets, which still carry
+     * the complete key; a motion tick for an unlearned prefix is dropped
+     * until the heartbeat introduces its owner.
+     */
+    static shortPresenceKey(publicKey) {
+        return typeof publicKey === 'string' ? publicKey.slice(0, 18) : null;
+    }
 
     _broadcastPresence() {
         const network = this.grid.modules.get('core.network');
@@ -367,22 +374,45 @@ export class PresenceManager {
         }
 
         // Motion only. A receiver merges this onto the appearance it already
-        // holds, so nothing here needs to describe the peer.
-        const payload = { timestamp: now };
-        for (const field of PresenceManager.MOTION_FIELDS) {
-            payload[field] = this.localPresence[field];
-        }
+        // holds, so nothing here needs to describe the peer — the short key
+        // identifies, and everything else is what moved.
+        //
         // Serialized doubles are most of a motion tick: an unrounded
         // coordinate is ~19 characters for sub-nanometre precision nobody can
         // see. Millimetres and milliradians are past what the interpolation
         // resolves, and this runs ten times a second per peer.
-        payload.position = roundVector(payload.position, 3);
-        payload.rotation = roundVector(payload.rotation, 4);
-        payload.gaze = payload.gaze && {
-            ...payload.gaze,
-            pitch: roundNumber(payload.gaze.pitch, 4)
+        const gaze = this.localPresence.gaze;
+        const payload = {
+            k: PresenceManager.shortPresenceKey(this.localPresence.publicKey),
+            position: roundVector(this.localPresence.position, 3),
+            rotation: roundVector(this.localPresence.rotation, 4),
+            // Gaze is replaced wholesale by the receiver's shallow merge, so
+            // omitting target/entityId when unset both trims the tick and
+            // clears a target that has since been dropped.
+            gaze: gaze && {
+                pitch: roundNumber(gaze.pitch, 4),
+                ...(gaze.target ? { target: gaze.target } : {}),
+                ...(gaze.entityId ? { entityId: gaze.entityId } : {})
+            },
+            // Speaking must stay explicit: a top-level merge treats an omitted
+            // field as unchanged, and a peer stuck showing speaking rings is
+            // exactly the bug that invites. audioLevel matters only while
+            // speaking — stale stored values are never rendered.
+            speaking: this.localPresence.speaking === true,
+            ...(this.localPresence.speaking
+                ? { audioLevel: roundNumber(this.localPresence.audioLevel, 3) }
+                : {})
         };
-        payload.audioLevel = roundNumber(payload.audioLevel, 3);
+        if (!payload.k) return;
+
+        // An avatar that has not moved has nothing to say ten times a second.
+        // The signature is the rounded wire form, so camera jitter below the
+        // rounding step cannot defeat suppression, and any rendered change —
+        // pose, gaze, speaking — restarts the stream. Liveness rides the
+        // appearance heartbeat.
+        const signature = JSON.stringify(payload);
+        if (signature === this._lastMotionSignature) return;
+        this._lastMotionSignature = signature;
         network.api.broadcast({ type: 'presence', payload });
     }
 
@@ -485,7 +515,30 @@ export class PresenceManager {
     }
 
     _handlePresenceUpdate(presence, fromPeerId) {
-        if (!presence?.publicKey) return;
+        if (!presence) return;
+
+        // Motion ticks identify by short key; the full key arrived on an
+        // appearance packet. A tick for a prefix we have not learned belongs
+        // to a peer we have never been introduced to — drop it, the heartbeat
+        // introduces them within seconds. (A resolved own-tick still exits
+        // through the self check below, same as before the split.)
+        if (!presence.publicKey) {
+            const full = typeof presence.k === 'string'
+                ? this._peerByShortKey?.get(presence.k)
+                : null;
+            if (!full) return;
+            presence = { ...presence, publicKey: full };
+            delete presence.k;
+        } else if (typeof presence.publicKey === 'string') {
+            // Any packet carrying the full key teaches the mapping. Last
+            // writer wins on a prefix collision — 64 bits makes that a
+            // curiosity, and presence is unsigned regardless.
+            if (!this._peerByShortKey) this._peerByShortKey = new Map();
+            this._peerByShortKey.set(
+                PresenceManager.shortPresenceKey(presence.publicKey),
+                presence.publicKey
+            );
+        }
 
         const publicKey = presence.publicKey;
         const previous = this.remotePresences.get(publicKey);
@@ -605,6 +658,10 @@ export class PresenceManager {
 
         const presence = this.remotePresences.get(publicKey);
         this.remotePresences.delete(publicKey);
+        // Forget the short-key introduction too: if this identity returns it
+        // re-introduces itself (reconnect marks appearance dirty), and a map
+        // that only ever grows would leak a room's worth of departed peers.
+        this._peerByShortKey?.delete(PresenceManager.shortPresenceKey(publicKey));
 
         // Remove avatar entity
         this._despawnAvatar(publicKey);
@@ -933,6 +990,7 @@ export class PresenceManager {
         }
 
         this.remotePresences.clear();
+        this._peerByShortKey?.clear();
         this.eventListeners.clear();
     }
 }
