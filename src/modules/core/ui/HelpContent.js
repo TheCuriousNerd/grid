@@ -330,8 +330,11 @@ const BUILT_IN_HELP_PAGES = [
                     layout. Layer an
                     <strong>ambient effect</strong> over any pattern — Bloom, Pulse, Scan, Echo, Flicker,
                     Column, or Satellites — and scale them all with Intensity. Effects run on their own
-                    clock, so a frozen pattern with a live effect is a valid combination. Then tune shell,
-                    secondary glow, forward marker, detail, motion, and Identity glow.
+                    clock, so a frozen pattern with a live effect is a valid combination.
+                    <strong>Animation</strong> sets how the tracks move: Motion is the speed, and Steady,
+                    Sway, Tick, Drift, or Surge is the manner. Direction flips every track at once, and
+                    Hover is how far the disc breathes up and down — take it to zero to sit perfectly
+                    still. Then tune shell, secondary glow, forward marker, detail, and Identity glow.
                     Identity glow colors the primary tracks and public profile color; Shell colors the physical
                     rim; Secondary glow colors supporting data tracks; Forward marker colors the facing dot.
                     Reset disc signature restores Relay with a graphite shell, an Identity-glow-derived secondary

@@ -1,6 +1,8 @@
 import * as THREE from 'three';
 import {
     AVATAR_DISC_CENTER_HEIGHT,
+    applyAvatarDiscMotionStyle,
+    avatarDiscMotionRate,
     buildAvatarDiscLayers,
     normalizeAvatarDisc
 } from '../../../../core/avatarDisc.js';
@@ -974,18 +976,30 @@ export class AvatarEntity extends Entity {
         // Apply position to mesh
         this.mesh.position.copy(this.position);
 
-        // Subtle hover bob
+        // Hover bob, scaled by the authored amount. At 0 the disc sits exactly
+        // on the shared camera-orbit height instead of breathing around it.
         this.hoverOffset += deltaTime * 2;
         this.discGroup.position.y = AVATAR_DISC_CENTER_HEIGHT
-            + Math.sin(this.hoverOffset) * 0.02;
+            + Math.sin(this.hoverOffset) * 0.02 * (this._discAppearance.bob / 100);
 
         // Pattern layers rotate at different rates; motion=0 freezes the disc
-        // completely without changing its authored detail.
+        // completely without changing its authored detail. Each layer keeps its
+        // own accumulated angle so a motion style can map that angle onto a
+        // displayed rotation (stepped, swaying) without losing its place when
+        // the style or direction changes underneath it.
         const motionSpeed = this._discAppearance.motion / 100;
         if (motionSpeed > 0 && this._discVisuals) {
+            const style = this._discAppearance.motionStyle;
+            const direction = this._discAppearance.reverse ? -1 : 1;
+            this._motionPhase = (this._motionPhase || 0) + deltaTime * motionSpeed;
+            const rate = avatarDiscMotionRate(style, this._motionPhase);
+            const advance = deltaTime * motionSpeed * rate * direction;
             this._discVisuals.traverse((child) => {
                 const factor = child.userData?.avatarDiscRotation;
-                if (factor) child.rotation.y += deltaTime * motionSpeed * factor;
+                if (!factor) return;
+                const angle = (child.userData.avatarDiscAngle || 0) + advance * factor;
+                child.userData.avatarDiscAngle = angle;
+                child.rotation.y = applyAvatarDiscMotionStyle(style, angle);
             });
         }
 
