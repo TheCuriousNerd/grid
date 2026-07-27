@@ -2304,7 +2304,7 @@ export default {
             || DEFAULT_THIRD_PERSON_POSITION_OFFSET;
         const rotation = this.thirdPersonRotationOffset
             || DEFAULT_THIRD_PERSON_ROTATION_OFFSET;
-        const hasThirdPersonOffset = [...THIRD_PERSON_OFFSET_AXES].some(
+        const hasThirdPersonOffset = THIRD_PERSON_OFFSET_AXES.some(
             (axis) => Number(position[axis]) !== 0 || Number(rotation[axis]) !== 0
         );
         const enabledForCamera = this.cameraMode === 'third'
