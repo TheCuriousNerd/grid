@@ -7,6 +7,8 @@ import {
     AVATAR_DISC_EFFECTS,
     AVATAR_DISC_STYLES,
     MAX_AVATAR_DISC_VARIANT,
+    avatarDiscSignatureArchetype,
+    avatarDiscSignatureArchetypeLabel,
     buildAvatarDiscLayers,
     getAvatarDiscEffect,
     getAvatarDiscStyle,
@@ -1488,66 +1490,90 @@ export class CyberdeckWindow {
         const layers = buildAvatarDiscLayers(appearance, { seed: options.seed || '' });
         const animated = options.animated === true;
         const colors = { primary: safe, accent: appearance.accent };
-        // Ramanujan's approximation: dash runs have to be expressed in path
-        // length, so segment counts in the preview match the disc's.
-        const perimeter = (rx, ry) => Math.PI *
-            (3 * (rx + ry) - Math.sqrt((3 * rx + ry) * (rx + 3 * ry)));
         const round = (value) => Math.round(value * 100) / 100;
+
+        // The projection of a horizontal circle of radius r is an ellipse with
+        // semi-axes (r·RX, r·RY), and the projection of a circular arc is an
+        // elliptical arc on it. That makes every mark exactly drawable, which
+        // matters now that patterns place marks individually — a dash pattern
+        // could only ever approximate evenly spaced ones.
+        const point = (r, angle, ox, oy) =>
+            `${round(CX + ox + Math.cos(angle) * r * RX)} ` +
+            `${round(CY + oy - Math.sin(angle) * r * RY)}`;
+
+        // An annulus band between two radii over an angular span. SVG sweeps
+        // clockwise on screen, and increasing disc-angle runs counter-clockwise
+        // there, so the outward leg takes sweep-flag 0 and the return leg 1.
+        const band = (inner, outer, start, sweep, ox, oy) => {
+            const rxi = round(inner * RX), ryi = round(inner * RY);
+            const rxo = round(outer * RX), ryo = round(outer * RY);
+            if (sweep >= Math.PI * 2 - 0.01) {
+                // A full annulus cannot be one arc; two half-turns plus the
+                // even-odd rule punches the hole.
+                const half = (r, rx, ry) =>
+                    `M ${point(r, 0, ox, oy)} A ${rx} ${ry} 0 1 0 ${point(r, Math.PI, ox, oy)} ` +
+                    `A ${rx} ${ry} 0 1 0 ${point(r, 0, ox, oy)} Z`;
+                return `${half(outer, rxo, ryo)} ${half(inner, rxi, ryi)}`;
+            }
+            const large = sweep > Math.PI ? 1 : 0;
+            const end = start + sweep;
+            return `M ${point(outer, start, ox, oy)} ` +
+                `A ${rxo} ${ryo} 0 ${large} 0 ${point(outer, end, ox, oy)} ` +
+                `L ${point(inner, end, ox, oy)} ` +
+                `A ${rxi} ${ryi} 0 ${large} 1 ${point(inner, start, ox, oy)} Z`;
+        };
 
         // Seconds per revolution, matching the world disc's `motion * spin`
         // rate. Capped because a 1% motion setting is meant to read as almost
-        // still, not to schedule a two-hour SMIL animation.
-        const spin = (layer) => animated && appearance.motion > 0 && layer.spin
+        // still, not to schedule a two-hour SMIL animation. The preview turns
+        // the layer in the projected plane, which is a likeness of the world
+        // rotation rather than a reprojection of it.
+        const spinFor = (layer) => animated && appearance.motion > 0 && layer.spin
             ? Math.min(90, Math.abs(28 / (layer.spin * appearance.motion / 100)))
             : 0;
 
-        const track = (layer) => {
-            const mid = layer.kind === 'dots'
-                ? layer.radius
-                : (layer.inner + layer.outer) / 2;
-            const rx = round(mid * RX);
-            const ry = round(mid * RY);
-            const length = perimeter(rx, ry);
-            let width = layer.kind === 'dots'
-                ? layer.size * RX * 2
-                : (layer.outer - layer.inner) * RX;
-            width = round(Math.max(1.4, Math.min(17, width * 1.1)));
-            let dash = '';
-            let offset = 0;
-            if (layer.kind === 'dots') {
-                dash = `0.6 ${round(length / layer.count - 0.6)}`;
-                offset = -length * layer.offset / (Math.PI * 2);
-            } else if (layer.kind === 'arcs') {
-                const run = round(length * layer.sweep / (Math.PI * 2));
-                dash = `${run} ${round(length / layer.count - run)}`;
-                offset = -length * layer.offset / (Math.PI * 2);
-            } else if (layer.sweep < Math.PI * 2 - 0.01) {
-                dash = `${round(length * layer.sweep / (Math.PI * 2))} ${round(length)}`;
-                offset = -length * layer.start / (Math.PI * 2);
-            }
-            const duration = spin(layer);
-            return `<ellipse cx="${CX}" cy="${CY}" rx="${rx}" ry="${ry}" fill="none" ` +
-                `stroke="${colors[layer.role]}" stroke-width="${width}" ` +
-                `opacity="${layer.opacity}"` +
-                (layer.kind === 'dots' ? ' stroke-linecap="round"' : '') +
-                (dash ? ` stroke-dasharray="${dash}"` : '') +
-                ` stroke-dashoffset="${round(offset)}">` +
-                (duration
-                    ? '<animate attributeName="stroke-dashoffset" ' +
-                        `values="${round(offset)};${round(offset - Math.sign(layer.spin) * length)}" ` +
-                        `dur="${round(duration)}s" repeatCount="indefinite"/>`
-                    : '') +
-                '</ellipse>';
+        const spinWrap = (layer, body, ox, oy) => {
+            const duration = spinFor(layer);
+            if (!duration) return body;
+            const from = layer.spin > 0 ? 360 : -360;
+            return `<g><animateTransform attributeName="transform" type="rotate" ` +
+                `values="0 ${round(CX + ox)} ${round(CY + oy)};` +
+                `${from} ${round(CX + ox)} ${round(CY + oy)}" ` +
+                `dur="${round(duration)}s" repeatCount="indefinite"/>${body}</g>`;
         };
 
-        const solid = (layer) =>
-            `<ellipse cx="${CX}" cy="${CY}" rx="${round(layer.outer * RX)}" ` +
-            `ry="${round(layer.outer * RY)}" fill="${colors[layer.role]}" ` +
-            `opacity="${layer.opacity}"/>`;
+        const layerMarkup = (layer) => {
+            const ox = (layer.cx || 0) * RX;
+            const oy = -(layer.cz || 0) * RY;
+            let body = '';
+            if (layer.kind === 'disc') {
+                body = `<ellipse cx="${round(CX + ox)}" cy="${round(CY + oy)}" ` +
+                    `rx="${round(layer.outer * RX)}" ry="${round(layer.outer * RY)}" ` +
+                    `fill="${colors[layer.role]}" opacity="${layer.opacity}"/>`;
+            } else if (layer.kind === 'polygon') {
+                const ring = (r) => Array.from({ length: layer.sides }, (_, i) =>
+                    point(r, layer.rotation + i * (Math.PI * 2 / layer.sides), ox, oy)
+                ).join(' L ');
+                body = `<path d="M ${ring(layer.outer)} Z M ${ring(layer.inner)} Z" ` +
+                    `fill="${colors[layer.role]}" fill-rule="evenodd" ` +
+                    `opacity="${layer.opacity}"/>`;
+            } else if (layer.kind === 'dots') {
+                body = layer.marks.map((mark) =>
+                    `<ellipse cx="${round(CX + ox + Math.cos(mark.angle) * mark.radius * RX)}" ` +
+                    `cy="${round(CY + oy - Math.sin(mark.angle) * mark.radius * RY)}" ` +
+                    `rx="${round(Math.max(0.7, mark.size * RX))}" ` +
+                    `ry="${round(Math.max(0.5, mark.size * RY))}" ` +
+                    `fill="${colors[mark.role]}" opacity="${mark.opacity}"/>`).join('');
+            } else if (layer.kind === 'arcs') {
+                body = layer.marks.map((mark) =>
+                    `<path d="${band(mark.inner, mark.outer, mark.start, mark.sweep, ox, oy)}" ` +
+                    `fill="${colors[mark.role]}" fill-rule="evenodd" ` +
+                    `opacity="${mark.opacity}"/>`).join('');
+            }
+            return spinWrap(layer, body, ox, oy);
+        };
 
-        const pattern = layers
-            .map((layer) => layer.kind === 'disc' ? solid(layer) : track(layer))
-            .join('');
+        const pattern = layers.map(layerMarkup).join('');
 
         return this._avatarPreviewEffect(appearance, colors, 'under', animated) +
             `<ellipse cx="${CX}" cy="${CY}" rx="${RX}" ry="${RY}" ` +
@@ -2116,7 +2142,12 @@ export class CyberdeckWindow {
         refreshers.push(() => {
             const identity = getAvatarDiscStyle(currentDisc.style).identity === true;
             signatureRow.hidden = !identity;
-            signatureValue.textContent = `Variant ${currentDisc.variant}`;
+            // Naming the structure turns a reroll into a readable outcome
+            // rather than "the disc changed somehow".
+            const archetype = avatarDiscSignatureArchetypeLabel(
+                avatarDiscSignatureArchetype(seed, currentDisc.variant));
+            signatureValue.textContent =
+                `Variant ${currentDisc.variant} · ${archetype}`;
             resetVariant.disabled = currentDisc.variant === 0;
         });
         form.appendChild(signatureRow);

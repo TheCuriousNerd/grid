@@ -7,6 +7,9 @@ import {
     AVATAR_DISC_EFFECTS,
     AVATAR_DISC_STYLES,
     MAX_AVATAR_DISC_PRIMITIVES,
+    SIGNATURE_ARCHETYPE_IDS,
+    avatarDiscSignatureArchetype,
+    avatarDiscSignatureArchetypeLabel,
     buildAvatarDiscLayers,
     countAvatarDiscPrimitives,
     normalizeAvatarDisc
@@ -2658,13 +2661,17 @@ test('the signature variant control only appears for the identity pattern', (t) 
     pane.querySelectorAll('.cyb-disc-pattern')
         .find((button) => button.dataset.discStyle === 'signature').onclick();
     assert.equal(variantRow.hidden, false);
-    assert.equal(pane.querySelector('.cyb-disc-variant').textContent, 'Variant 0');
+    // The readout names the structure the key landed on, so a reroll reports
+    // what it produced instead of silently redrawing.
+    assert.equal(pane.querySelector('.cyb-disc-variant').textContent,
+        `Variant 0 · ${avatarDiscSignatureArchetypeLabel(
+            avatarDiscSignatureArchetype('04abc123', 0))}`);
     assert.equal(pane.querySelector('.cyb-disc-variant-reset').disabled, true);
 
     const before = pane.querySelector('.cyb-avatar').innerHTML;
     pane.querySelector('.cyb-disc-reroll').onclick();
     assert.equal(commits.at(-1).avatarDisc.variant, 1);
-    assert.equal(pane.querySelector('.cyb-disc-variant').textContent, 'Variant 1');
+    assert.match(pane.querySelector('.cyb-disc-variant').textContent, /^Variant 1 · \w+$/);
     assert.notEqual(pane.querySelector('.cyb-avatar').innerHTML, before,
         'a reroll actually redraws the disc');
 
@@ -2734,20 +2741,72 @@ test('avatar disc patterns compose from one shared layer catalog within a fixed 
             assert.ok(countAvatarDiscPrimitives(layers) <= MAX_AVATAR_DISC_PRIMITIVES,
                 `${style.id} at ${detail}% detail stays inside the primitive budget`);
             for (const layer of layers) {
-                assert.ok(['ring', 'arcs', 'dots', 'disc'].includes(layer.kind));
+                assert.ok(['arcs', 'dots', 'disc', 'polygon'].includes(layer.kind),
+                    `${style.id} emits a known kind, got ${layer.kind}`);
                 assert.ok(['primary', 'accent'].includes(layer.role));
                 assert.ok(layer.opacity > 0 && layer.opacity <= 1);
-                if (layer.kind === 'ring' || layer.kind === 'arcs') {
-                    assert.ok(layer.outer > layer.inner, `${style.id} ${layer.kind} is an annulus`);
-                    assert.ok(layer.outer <= 1, `${style.id} ${layer.kind} stays inside the rim`);
+                assert.ok(Math.abs(layer.cx) <= 0.6 && Math.abs(layer.cz) <= 0.6,
+                    `${style.id} keeps an eccentric layer on the disc`);
+                if (layer.kind === 'polygon') {
+                    assert.ok(layer.sides >= 3 && layer.sides <= 12);
+                    assert.ok(layer.outer > layer.inner);
                 }
-                if (layer.kind === 'arcs') {
-                    // A gap wider than the step must not invert the arc.
-                    assert.ok(layer.sweep > 0 && layer.sweep <= layer.step);
+                for (const mark of layer.marks || []) {
+                    assert.ok(['primary', 'accent'].includes(mark.role));
+                    assert.ok(mark.opacity > 0 && mark.opacity <= 1);
+                    if (layer.kind === 'arcs') {
+                        // A gap wider than the step must not invert the arc.
+                        assert.ok(mark.sweep > 0 && mark.sweep <= Math.PI * 2,
+                            `${style.id} arc sweep stays positive`);
+                        assert.ok(mark.outer > mark.inner,
+                            `${style.id} arc mark is an annulus`);
+                        assert.ok(mark.outer <= 1,
+                            `${style.id} arc mark stays inside the rim`);
+                    }
                 }
             }
         }
     }
+});
+
+test('identity discs vary in structure, not only in degree', () => {
+    const appearance = normalizeAvatarDisc({ style: 'signature' }, '#336699');
+    const keys = Array.from({ length: 400 }, (_, i) => `04sample${i}`);
+
+    // Every archetype must be reachable, or the catalog is carrying dead code.
+    const seen = new Set(keys.map((key) => avatarDiscSignatureArchetype(key, 0)));
+    assert.deepEqual([...seen].sort(), [...SIGNATURE_ARCHETYPE_IDS].sort(),
+        'every archetype is reachable from ordinary keys');
+
+    // The reported archetype has to be the one actually built, or the label
+    // beside the reroll lies about what the user is looking at. `nested` is
+    // the only archetype that emits polygons, which makes it a clean probe:
+    // the label and the geometry have to agree in both directions.
+    for (const key of keys) {
+        const id = avatarDiscSignatureArchetype(key, 0);
+        const hasPolygon = buildAvatarDiscLayers(appearance, { seed: key })
+            .some((layer) => layer.kind === 'polygon');
+        assert.equal(hasPolygon, id === 'nested',
+            `${key} reports ${id}; polygons present: ${hasPolygon}`);
+    }
+
+    // Structures must actually differ across keys — the failure this replaced
+    // was 24 discs that were all concentric bands with a centre dot.
+    const shapes = new Set(keys.map((key) =>
+        buildAvatarDiscLayers(appearance, { seed: key })
+            .map((layer) => `${layer.kind}:${layer.marks?.length ?? 1}`).join('|')));
+    assert.ok(shapes.size > keys.length / 5,
+        `identity discs span many structures (got ${shapes.size} over ${keys.length} keys)`);
+
+    // Density floor: a disc that renders three marks reads as unfinished, and
+    // an unseeded-looking avatar was the whole complaint the archetypes fix.
+    const counts = keys.map((key) =>
+        countAvatarDiscPrimitives(buildAvatarDiscLayers(appearance, { seed: key })));
+    const sparse = counts.filter((count) => count <= 5).length;
+    assert.ok(sparse / counts.length < 0.1,
+        `fewer than 10% of identity discs read as empty (got ${sparse}/${counts.length})`);
+    assert.ok(counts.every((count) => count <= MAX_AVATAR_DISC_PRIMITIVES),
+        'and none of them exceed the primitive budget');
 });
 
 test('the identity pattern is derived from the public key and nothing else', () => {

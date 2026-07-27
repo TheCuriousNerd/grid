@@ -1061,6 +1061,23 @@ in addition to the ordinary panel empirical contracts at the top of this guide.
     from the `publicKey` already in the presence payload, so the seeded RNG has
     to stay synchronous, pure, and engine-stable — hence FNV-1a and mulberry32
     rather than `crypto.subtle`. It is a layout seed, not a security primitive.
+  - Identity discs are built from **structural archetypes**, and the archetype
+    is the FIRST value drawn from the seeded stream. That ordering is load
+    bearing: `avatarDiscSignatureArchetype()` recovers it with a single draw so
+    the Cyberdeck can name what a reroll produced, and a test asserts the label
+    agrees with the geometry. Seeding parameters alone produced discs that all
+    read as concentric bands with a centre dot — variety has to come from
+    different structures, not from more numbers. Two properties are tested and
+    should stay tested: every archetype is reachable, and fewer than 10% of
+    discs fall below the density floor that made them look unfinished.
+  - `sanitizeLayer` lowers every authoring helper into one explicit form —
+    angular layers become a `marks` array whose entries carry their own
+    placement, radii, role, and opacity. Renderers must not re-derive spacing
+    or alternation; that is what lets a pattern place marks irregularly.
+  - The SVG preview draws **exact projected geometry**, not stroked dashes: a
+    horizontal circle projects to an ellipse and a circular arc to an
+    elliptical arc on it, so `A` commands reproduce the disc rather than
+    approximating it. Dash patterns cannot express per-mark placement at all.
   - Non-identity patterns must **ignore the seed**, or two peers would disagree
     about a disc the user authored.
   - `MAX_AVATAR_DISC_PRIMITIVES` is a real budget, not a guideline: the
