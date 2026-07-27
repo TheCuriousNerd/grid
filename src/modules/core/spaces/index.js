@@ -286,6 +286,7 @@ export default {
         this.api.getLoadedEntityIds = this.api.getLoadedEntityIds.bind(this);
         this.api.getLoadedLayerIds = this.api.getLoadedLayerIds.bind(this);
         this.api.getEntityLayerId = this.api.getEntityLayerId.bind(this);
+        this.api.moveEntitiesToLayer = this.api.moveEntitiesToLayer.bind(this);
         this.api.moveEntityToLayer = this.api.moveEntityToLayer.bind(this);
         this.api.getLayerContext = this.api.getLayerContext.bind(this);
         this.api.getRemoteWireEntityId = this.api.getRemoteWireEntityId.bind(this);
@@ -437,6 +438,10 @@ export default {
 
         getEntityLayerId(entityId) {
             return this.manager.getEntityLayerId(entityId);
+        },
+
+        moveEntitiesToLayer(entityIds, targetLayerId) {
+            return this.manager.moveEntitiesToLayer(entityIds, targetLayerId);
         },
 
         moveEntityToLayer(entityId, targetLayerId) {
