@@ -185,6 +185,10 @@ async function fillGeneralPane(grid, pane, { notify }) {
         const row = settingRow(label, description);
         const box = document.createElement('input');
         box.type = 'checkbox';
+        box.className = 'cyb-settings-toggle';
+        box.dataset.settingKey = key;
+        box.title = label;
+        box.setAttribute('aria-label', label);
         box.checked = Object.prototype.hasOwnProperty.call(settings, key)
             ? settings[key] === true
             : defaultValue;
@@ -229,6 +233,18 @@ async function fillGeneralPane(grid, pane, { notify }) {
         'doubleClickMouseLook',
         'Double-click mouse look',
         'Double-click empty space to lock the mouse and steer the camera; Esc or double-click again to release.'
+    );
+    toggleRow(
+        controls,
+        'showTargetingReticle',
+        'First-person targeting reticle',
+        'Show the center targeting reticle while mouse look is locked in first person.'
+    );
+    toggleRow(
+        controls,
+        'showThirdPersonTargetingReticle',
+        'Offset third-person targeting reticle',
+        'Show the center targeting reticle while mouse look is locked in third person and the camera has a position or rotation offset.'
     );
     const touchRow = settingRow(
         'Touch controls',

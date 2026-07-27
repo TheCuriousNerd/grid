@@ -913,6 +913,8 @@ export class StorageManager {
             discoverable: true,
             startupLocation: 'layer0',
             doubleClickMouseLook: true,
+            showTargetingReticle: true,
+            showThirdPersonTargetingReticle: true,
             cameraFov: 75,
             cameraMode: 'first',
             thirdPersonPositionOffset: { x: 0, y: 0, z: 4 },

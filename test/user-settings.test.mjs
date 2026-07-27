@@ -62,6 +62,8 @@ test('getUserSettings upgrades missing defaults without replacing saved or unkno
     assert.equal(settings.cameraMode, 'first');
     assert.deepEqual(settings.thirdPersonPositionOffset, { x: 0, y: 0, z: 4 });
     assert.deepEqual(settings.thirdPersonRotationOffset, { x: 0, y: 0, z: 0 });
+    assert.equal(settings.showTargetingReticle, true);
+    assert.equal(settings.showThirdPersonTargetingReticle, true);
     assert.equal(settings.walkMode, false);
     assert.equal(settings.spawnImagesAndPdfsFlat, false);
     assert.equal(settings.confirmSingleObjectDelete, false);
