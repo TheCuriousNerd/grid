@@ -352,6 +352,13 @@ contextBridge.exposeInMainWorld('gridDesktop', Object.freeze({
         }
     }),
 
+    // Relaunch the desktop app, used by core.update after a self-update
+    // touched server/electron code the running process cannot pick up. Main
+    // revalidates the sender; nothing about the relaunch is parameterized.
+    async relaunchApp() {
+        return await ipcRenderer.invoke('grid:relaunch');
+    },
+
     async startMissingFileSearch(targets) {
         if (Array.isArray(targets) && targets.length > 10_000) {
             throw new Error('Too many missing files were supplied');

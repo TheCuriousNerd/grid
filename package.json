@@ -38,6 +38,8 @@
         "test:prefabs": "node --test test/object-templates.test.mjs",
         "test:templates": "node --test test/object-templates.test.mjs",
         "test:modules": "node --test test/module-manager.test.mjs",
+        "test:update": "GRID_DISABLE_P2P=true node --test test/update-service.test.mjs",
+        "test:legacy": "node --test test/legacy-manager.test.mjs",
         "test:addons": "GRID_DISABLE_P2P=true node --test test/server-addon-loader.test.mjs",
         "test:code-ide": "GRID_DISABLE_P2P=true node --test public/modules/code-ide/test/ide.test.mjs",
         "test:inventory": "node --test test/file-type-support.test.mjs test/cyberdeck-window.test.mjs test/inventory-window.test.mjs",

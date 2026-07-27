@@ -116,6 +116,8 @@ npm run test:users      # Known peers, user settings, and friends UI
 npm run test:prefabs    # Prefabs and legacy Object Template compatibility
 npm run test:templates  # Compatibility alias for existing automation
 npm run test:modules    # Source module loading, reload rollback, hash pins
+npm run test:legacy     # Legacy-format registry and built-in migrations
+npm run test:update     # Self-update service, routes, and guards
 npm run test:addons     # Self-contained server add-on discovery and routing
 npm run test:inventory  # Inventory, module chips, Cyberdeck surfaces
 npm run test:browser    # Browsed-content policy: guest URLs, sessions, panels, menus
@@ -203,10 +205,13 @@ src/
     ├── inventory/                  Per-user file/folder stash window, world drag in/out
     ├── browser/                    Placeable web panels, desktop browser windows
     ├── voice/                      WebRTC voice, VAD, spatial audio
-    └── console/                    In-world console and module commands
+    ├── console/                    In-world console and module commands
+    ├── legacy/                     Registry of deprecated formats and their migrations
+    └── update/                     Self-update surface for source checkouts
 
 electron/main.js                    Electron process and embedded HTTP server
 server/server.js                    Express storage/static API + WebSocket router
+server/update.js                    Git fast-forward self-update service (source checkouts)
 server/addons.js                    Generic lazy server-addon discovery and WS routing
 server/p2p.js                       UDP discovery and inter-server mesh
 vite.config.js                      Build config and PDF runtime asset copying
@@ -231,7 +236,12 @@ Core load order is defined explicitly in `Engine.js`: foundation (`storage`,
 `crypto`, `console`, `users`, `input`), rendering (`scene`, `audio`, `assets`,
 `ui`), collaboration (`network`, `chat`, `permissions`, `entities`, `spaces`,
 `presence`), creator/content systems (`files`, `components`, `physics`,
-`navigation`, `inventory`, `browser`), voice, then installed external modules.
+`navigation`, `inventory`, `browser`), voice, the maintenance leaves (`legacy`,
+`update`), then installed external modules. `core.legacy` is the owner-aware
+registry of deprecated formats: entries detect legacy state and, when a safe
+unattended conversion exists, migrate it (`legacy` console command; other
+modules may register their own entries and they survive a core.legacy reload).
+`core.update` fronts the backend's loopback-only `/api/update` routes.
 Do not reorder it casually. `browser` sits last in the creator/content group
 because it registers a window kind and a console command, and its placed-panel
 owner gate reads `core.users`.
@@ -764,6 +774,17 @@ Storage routes:
   /api/storage/partial/:hash/finalize`, and `DELETE
   /api/storage/partial/:hash`
 
+Self-update routes (`server/update.js`, consumed by `core.update`): `GET
+/api/update/status`, `POST /api/update/check`, and `POST /api/update/apply`.
+They sit behind the same loopback-address + trusted-origin guard as
+`/api/storage`, accept no request parameters at all, and run a fixed
+git/npm command sequence (fetch, `--ff-only` merge, install only when the
+lockfile changed, `vite build` only when renderer sources changed) with one
+job at a time. A dirty tree or diverged history refuses cleanly. Apply
+returns immediately and progress is polled through status, because an
+install/build outlasts HTTP deadlines. Installs without a `.git` checkout
+report `supported: false` rather than mounting an ability they cannot honor.
+
 Blob hashes are lowercase SHA-256 and uploads are verified. Serve blobs relative to `BLOB_DIR`; absolute `sendFile` paths can fail when a checkout lives under a dotted directory.
 
 Native file authority stays out of the renderer HTTP surface. Electron exchanges
@@ -950,6 +971,8 @@ Choose tests based on the changed surface, and report what was not exercised.
 | Remote access/origin guards | `npm run test:remote`; confirm a LAN client is still refused the bundle, the storage API, and the WebSocket upgrade — including one forging an allowlisted `Host` |
 | Touch/input | `npm run test:input`; on a coarse-pointer viewport drive joystick, look, and edge altitude, and confirm release clears every held action |
 | Module lifecycle/registry | `npm run test:modules`; reload self plus `core.network`, `core.ui`, `core.scene`, `core.entities`; unload and disable/enable |
+| Legacy migrations | `npm run test:legacy`; a migration must re-detect before writing, never touch a foreign identity's namespace, and refuse while `legacyFiles` is still pending |
+| Self-update service/routes | `npm run test:update` and `npm run test:remote`; confirm a foreign origin is refused, apply refuses a dirty tree and diverged history, and install/build steps run only when their inputs changed |
 | Entity/world interaction | Spawn, persist/reload, select/raycast, transform, undo/redo, delete/restore |
 | Managed window | `npm run test:windows`; desktop drag/resize/scroll/maximize, public/private placement, wheel, resize, retract, persistence reload, owner unload, and UI reload; a public resize must reach a second profile while private kind/params remain owner-local |
 | Browsed web content | `npm run test:browser`; the panel reload matrix below; right-click, full screen, zoom, and Ctrl/Cmd+Shift shortcuts in both a desktop and a placed panel |
