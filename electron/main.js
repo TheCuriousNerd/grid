@@ -203,6 +203,19 @@ ipcMain.handle('grid:start-missing-file-search', async (event, payload = {}) => 
     }
 });
 
+// Relaunch after a self-update (core.update). The new process re-parses the
+// original argv, so a launch flag the first run spent is spent again — the
+// same thing a user relaunching by hand would get. Only a Grid window's own
+// top-level renderer may ask.
+ipcMain.handle('grid:relaunch', (event) => {
+    if (!authorizedGridWindow(event)) {
+        throw new Error('Relaunch is not authorized');
+    }
+    app.relaunch();
+    app.quit();
+    return true;
+});
+
 app.whenReady().then(async () => {
     try {
         // Vite owns renderer assets during `npm run electron`, so add-on

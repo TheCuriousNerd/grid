@@ -100,6 +100,24 @@ respectively.
 - `net discoverable on|off`
 - `net disconnect <user> --yes`
 
+## Maintenance
+
+| Command | Purpose |
+|---|---|
+| `legacy scan` | Detect which deprecated data formats this install still carries. |
+| `legacy list` | Describe every registered legacy surface and what retiring it unlocks. |
+| `legacy migrate <id\|all>` | Run the safe unattended migrations. Report-only entries (for example a plaintext identity, which needs a password at the profile gate) are listed, never forced. |
+| `update` / `update status` | Show the checkout's branch, commit, and last check result. |
+| `update check` | Fetch the upstream branch and list new commits. |
+| `update apply` | Fast-forward the checkout, reinstall dependencies when they changed, and rebuild the renderer bundle when its sources changed. Refuses a dirty tree or diverged history. |
+| `update restart` | Relaunch the desktop app (or reload the page) to finish an applied update. |
+| `update auto on\|off` | Toggle the periodic background update check. |
+
+`update` only works when Grid runs from a git checkout; packaged builds report
+the self-update as unavailable. The backend performs the privileged steps
+behind loopback-only routes, so only this machine's own renderer can trigger
+them.
+
 ## Extension commands
 
 Modules should register commands with ownership and help metadata so console

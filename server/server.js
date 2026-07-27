@@ -11,6 +11,7 @@ import crypto from 'crypto';
 import { Transform } from 'stream';
 import { pipeline } from 'stream/promises';
 import { createAddonHost, isExpectedGridBrowserRequest } from './addons.js';
+import { createUpdateService } from './update.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DATA_DIR_LOCK_FILE = '.grid-server.lock';
@@ -448,14 +449,14 @@ async function startServerLocked(preferredPort, DATA_DIR, staticDir, releaseData
             callback(null, !origin || isTrustedBrowserOrigin(origin));
         }
     }));
-    app.use('/api/storage', (req, res, next) => {
+    const localRendererOnly = (message) => (req, res, next) => {
         const origin = req.get('origin');
         const fetchSite = req.get('sec-fetch-site');
         // Origin/Host headers are attacker-controlled. The storage API is for
         // the renderer running on this machine, so a LAN client never gets to
         // these routes even if it forges a same-origin-looking request.
         if (!isLoopbackAddress(req.socket.remoteAddress)) {
-            return res.status(403).json({ error: 'Local Grid storage access only' });
+            return res.status(403).json({ error: message });
         }
         // Never trust Origin merely because it matches Host: both values use
         // the attacker's hostname during a DNS-rebinding request to loopback.
@@ -471,8 +472,9 @@ async function startServerLocked(preferredPort, DATA_DIR, staticDir, releaseData
             (!fetchSite || ['same-origin', 'same-site', 'none'].includes(fetchSite)) &&
             isLoopbackHostHeader(req.get('host'));
         if (trustedBrowser || trustedLocalTool) return next();
-        return res.status(403).json({ error: 'Local Grid storage access only' });
-    });
+        return res.status(403).json({ error: message });
+    };
+    app.use('/api/storage', localRendererOnly('Local Grid storage access only'));
     app.use((req, res, next) => {
         const isLongBlobIngest = req.method === 'POST' &&
             /^\/api\/storage\/blob(?:\/[a-f0-9]{64})?\/?$/.test(req.path) &&
@@ -516,6 +518,43 @@ async function startServerLocked(preferredPort, DATA_DIR, staticDir, releaseData
         }, express.static(staticDir));
         console.log(`Serving app from ${staticDir}`);
     }
+
+    // Self-update for source checkouts (core.update): fast-forward this
+    // checkout to its upstream and rebuild. The routes run child processes on
+    // this machine, so they sit behind the same renderer-only guard as
+    // storage, and they accept no request parameters at all — the service
+    // runs a fixed git/npm command sequence. Packaged installs (no .git)
+    // report themselves unsupported instead of mounting an ability they
+    // cannot honor.
+    const updateService = createUpdateService({ repoRoot: path.join(__dirname, '..') });
+    app.use('/api/update', localRendererOnly('Local Grid update access only'));
+    app.get('/api/update/status', async (_req, res) => {
+        try {
+            res.json(await updateService.getStatus());
+        } catch (error) {
+            console.error('[Update] Status failed:', error);
+            res.status(500).json({ error: 'Update status failed' });
+        }
+    });
+    app.post('/api/update/check', async (_req, res) => {
+        try {
+            res.json(await updateService.check());
+        } catch (error) {
+            console.error('[Update] Check failed:', error);
+            res.status(500).json({ error: 'Update check failed' });
+        }
+    });
+    // Starts the job and returns immediately; progress and the outcome are
+    // polled through /api/update/status. An install or build can outlast any
+    // sensible HTTP deadline, so the response never waits for the job.
+    app.post('/api/update/apply', async (_req, res) => {
+        try {
+            res.json(await updateService.apply());
+        } catch (error) {
+            console.error('[Update] Apply failed:', error);
+            res.status(500).json({ error: 'Update apply failed' });
+        }
+    });
 
     // API Routes
     // Generic document storage is intentionally separate from server-owned
@@ -3374,7 +3413,8 @@ async function startServerLocked(preferredPort, DATA_DIR, staticDir, releaseData
                     addonHost,
                     createFileReferenceToken,
                     startMissingFileSearch,
-                    cancelMissingFileSearch
+                    cancelMissingFileSearch,
+                    updateService
                 });
             });
         });
