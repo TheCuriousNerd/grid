@@ -199,13 +199,63 @@ export class AvatarEntity extends Entity {
         setOpacity(this.videoBorder?.material, this._colorAlpha);
     }
 
+    // Fields the update loop reads live every frame. Changing one must not
+    // rebuild anything: a rebuild discards the accumulated angles, so a track
+    // would visibly snap back to its authored start the moment a user changed
+    // direction or manner — the opposite of what the accumulated angle is for.
+    static MOTION_ONLY_FIELDS = ['motion', 'motionStyle', 'reverse', 'bob'];
+
+    // Fields that only retint existing materials.
+    static COLOR_ONLY_FIELDS = ['body', 'accent', 'marker', 'markerAlpha'];
+
     setAvatarDisc(value) {
         const next = normalizeAvatarDisc(value, this._color);
         if (value && typeof value === 'object') this._discAppearanceAuthored = true;
-        if (JSON.stringify(next) === JSON.stringify(this._discAppearance)) return;
+        const previous = this._discAppearance;
+        const changed = Object.keys(next).filter(
+            (key) => JSON.stringify(next[key]) !== JSON.stringify(previous[key]));
+        if (!changed.length) return;
+
         this._discAppearance = next;
         this.data.avatarDisc = { ...next };
+
+        const motionOnly = AvatarEntity.MOTION_ONLY_FIELDS;
+        const colorOnly = AvatarEntity.COLOR_ONLY_FIELDS;
+        if (changed.every((key) => motionOnly.includes(key))) return;
+        if (changed.every((key) => motionOnly.includes(key) || colorOnly.includes(key))) {
+            this._refreshDiscMaterials(new THREE.Color(
+                splitSerializedColor(this._color, '#6366f1').rgb));
+            return;
+        }
         this._buildDiscVisuals(new THREE.Color(splitSerializedColor(this._color, '#6366f1').rgb));
+    }
+
+    // Rotating layers are rebuilt in a stable traversal order, so carrying the
+    // angles across by position keeps a disc's phase through a rebuild that
+    // does have to happen (an effect or detail change). When the structure
+    // itself changed the mapping is arbitrary, which is harmless — any phase
+    // is a valid phase.
+    _captureLayerAngles() {
+        const angles = [];
+        this._discVisuals?.traverse?.((child) => {
+            if (child.userData?.avatarDiscRotation) {
+                angles.push(child.userData.avatarDiscAngle || 0);
+            }
+        });
+        return angles;
+    }
+
+    _restoreLayerAngles(angles) {
+        if (!angles?.length) return;
+        let index = 0;
+        this._discVisuals?.traverse?.((child) => {
+            if (!child.userData?.avatarDiscRotation) return;
+            const angle = angles[index++];
+            if (angle === undefined) return;
+            child.userData.avatarDiscAngle = angle;
+            child.rotation.y = applyAvatarDiscMotionStyle(
+                this._discAppearance.motionStyle, angle);
+        });
     }
 
     // EntityManager invokes this after onCreate for ordinary world objects.
@@ -406,20 +456,24 @@ export class AvatarEntity extends Entity {
 
         const pool = this._layerResources(colors);
         for (const layer of layers) {
+            // The offset group must sit ABOVE the spin group: an eccentric
+            // layer turns about its own centre, not about the disc's. Nesting
+            // them the other way carries the offset around the disc origin,
+            // which is an orbit — and the SVG preview pivots at the layer
+            // centre, so the two renderers would disagree.
             let parent = this._discFaceVisuals;
-            if (layer.spin) {
-                parent = new THREE.Group();
-                parent.userData.avatarDiscRotation = layer.spin;
-                this._discFaceVisuals.add(parent);
-            }
-            // A layer may be eccentric; its own group carries that offset so
-            // the spin still turns about the layer's centre, not the disc's.
             if (layer.cx || layer.cz) {
                 const offset = new THREE.Group();
                 offset.position.x = layer.cx * radius;
                 offset.position.z = layer.cz * radius;
                 parent.add(offset);
                 parent = offset;
+            }
+            if (layer.spin) {
+                const spinner = new THREE.Group();
+                spinner.userData.avatarDiscRotation = layer.spin;
+                parent.add(spinner);
+                parent = spinner;
             }
 
             if (layer.kind === 'disc') {
@@ -462,6 +516,7 @@ export class AvatarEntity extends Entity {
     }
 
     _buildDiscVisuals(primaryColor) {
+        const carriedAngles = this._captureLayerAngles();
         this._disposeDiscVisuals();
         this._discVisuals = new THREE.Group();
         this._discVisuals.name = 'avatar-disc-visuals';
@@ -531,6 +586,7 @@ export class AvatarEntity extends Entity {
         this._buildDiscEffects(colors, patternTop);
         this._collectLuminousMaterials();
         this._refreshDiscMaterials(primaryColor);
+        this._restoreLayerAngles(carriedAngles);
     }
 
     // --- Ambient effects ---
@@ -700,7 +756,11 @@ export class AvatarEntity extends Entity {
                     + echo.userData.avatarDiscEchoPhase) % 1;
                 const scale = 1 + phase * 1.6;
                 echo.scale.set(scale, scale, 1);
-                echo.material.opacity = echo.material.userData.avatarDiscOpacity
+                // Fade from the RESOLVED opacity, which already carries the
+                // identity colour's alpha and any away-state dimming. Reading
+                // the authored value instead makes echo rings the one part of
+                // a translucent or away avatar that stays fully bright.
+                echo.material.opacity = echo.material.userData.avatarDiscResolvedOpacity
                     * Math.max(0, 1 - phase);
             }
         }
@@ -734,9 +794,11 @@ export class AvatarEntity extends Entity {
                     : role === 'glass' ? 0.62 : role === 'body' ? 0.72
                         : role === 'direction' ? 1 : 4 / 9
                 : 1;
-            const colorAlpha = ['primary', 'accent', 'direction'].includes(role)
-                ? this._colorAlpha
-                : 1;
+            // The marker has its own transparency; the luminous tracks take
+            // theirs from the identity colour.
+            const colorAlpha = role === 'direction'
+                ? this._colorAlpha * (this._discAppearance.markerAlpha / 100)
+                : ['primary', 'accent'].includes(role) ? this._colorAlpha : 1;
             const resolved = material.userData.avatarDiscOpacity * awayFactor * colorAlpha;
             // Per-frame effects multiply this cached base rather than
             // re-deriving it, so the two writers cannot drift apart.

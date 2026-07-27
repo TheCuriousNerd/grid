@@ -9,6 +9,7 @@ import {
     AVATAR_DISC_STYLES,
     applyAvatarDiscMotionStyle,
     avatarDiscMotionRate,
+    sampleAvatarDiscMotionCurve,
     MAX_AVATAR_DISC_PRIMITIVES,
     SIGNATURE_ARCHETYPE_IDS,
     avatarDiscSignatureArchetype,
@@ -666,6 +667,20 @@ class FakeElement {
             return this.className.split(/\s+/).includes(selector.slice(1));
         }
         if (selector.startsWith('#')) return this.id === selector.slice(1);
+        // Attribute selectors, including the data-* form the deck uses to name
+        // the scrollers whose offsets survive a rebuild.
+        const attribute = selector.match(/^\[([^\]=]+)(?:="([^"]*)")?\]$/);
+        if (attribute) {
+            const [, name, value] = attribute;
+            const key = name.startsWith('data-')
+                ? name.slice(5).replace(/-([a-z])/g, (_, c) => c.toUpperCase())
+                : null;
+            const actual = key !== null && key in this.dataset
+                ? this.dataset[key]
+                : this.attributes.get(name);
+            if (actual === undefined) return false;
+            return value === undefined || String(actual) === value;
+        }
         return this.tagName === selector.toUpperCase();
     }
 
@@ -2142,6 +2157,51 @@ test('Cyberdeck preserves pane scroll across same-tab live refreshes', (t) => {
         'switching to a different tab starts that tab at the top');
 });
 
+test('Cyberdeck preserves scrollers nested inside a pane, not just the pane', (t) => {
+    const harness = createHarness(t);
+    const root = harness.document.createElement('div');
+    root.className = 'cyb-root';
+    root._cyb = { user: 'peer', tab: 'profile', privateTabs: false };
+    root._cybRenderedTab = 'profile';
+    const oldPane = harness.document.createElement('div');
+    oldPane.className = 'cyb-pane';
+    oldPane.scrollTop = 40;
+    const oldInner = harness.document.createElement('div');
+    oldInner.dataset.cybScroll = 'disc-patterns';
+    oldInner.scrollTop = 150;
+    oldPane.appendChild(oldInner);
+    root.appendChild(oldPane);
+
+    harness.cyberdeck._resolveUser = () => ({
+        isSelf: false, key: 'peer', name: 'Peer',
+        profile: null, presence: null, online: false
+    });
+    // The pattern gallery is a 268px box holding sixteen tiles; restoring only
+    // the pane left it pinned to the top, so picking anything below the fold
+    // threw the user back to the first group.
+    harness.cyberdeck._renderProfilePane = (pane) => {
+        const inner = harness.document.createElement('div');
+        inner.dataset.cybScroll = 'disc-patterns';
+        pane.appendChild(inner);
+    };
+    harness.cyberdeck._render(root);
+
+    const pane = root.querySelector('.cyb-pane');
+    assert.equal(pane.scrollTop, 40);
+    assert.equal(pane.querySelector('[data-cyb-scroll]').scrollTop, 150,
+        'a named nested scroller keeps its offset across the rebuild');
+
+    // A scroller that disappears from the new markup must not throw, and an
+    // unrelated one must not inherit someone else's offset.
+    harness.cyberdeck._renderProfilePane = (paneEl) => {
+        const other = harness.document.createElement('div');
+        other.dataset.cybScroll = 'something-else';
+        paneEl.appendChild(other);
+    };
+    harness.cyberdeck._render(root);
+    assert.equal(root.querySelector('[data-cyb-scroll]').scrollTop, 0);
+});
+
 test('Cyberdeck safe mode requires an explicit confirm before entering', async (t) => {
     const harness = createHarness(t);
     const menus = [];
@@ -2542,6 +2602,7 @@ test('avatar disc controls compose shell, glow, marker, detail, and motion at co
             motionStyle: 'steady',
             reverse: false,
             bob: 100,
+            markerAlpha: 100,
             effect: 'none',
             glow: 0,
             variant: 0
@@ -2649,6 +2710,136 @@ test('avatar effects commit with their own intensity and gate the glow slider', 
     assert.equal(commits.at(-1).avatarDisc.glow, 80);
 });
 
+test('a motion-only change keeps its phase instead of rebuilding the disc', async (t) => {
+    const previousDocument = globalThis.document;
+    globalThis.document = new FakeDocument();
+    t.after(() => {
+        if (previousDocument === undefined) delete globalThis.document;
+        else globalThis.document = previousDocument;
+    });
+
+    const avatar = new AvatarEntity('avatar-phase', 'core:avatar', {
+        name: 'Phase', color: '#336699', publicKey: '04phase',
+        avatarDisc: { style: 'relay', motion: 50, motionStyle: 'steady' }
+    }, { modules: { get: () => null } });
+    await avatar.onCreate();
+
+    const spinners = () => {
+        const found = [];
+        avatar._discVisuals.traverse((child) => {
+            if (child.userData?.avatarDiscRotation) found.push(child);
+        });
+        return found;
+    };
+    for (let i = 0; i < 90; i++) avatar.onUpdate(1 / 60);
+    const before = spinners().map((g) => g.userData.avatarDiscAngle);
+    const identity = spinners()[0];
+    assert.ok(before[0] > 0, 'the disc actually accumulated some angle');
+
+    // Changing manner or direction must not touch geometry — a rebuild would
+    // drop the accumulated angles and snap every track back to its start.
+    avatar.setAvatarDisc({ ...avatar.data.avatarDisc, motionStyle: 'tick' });
+    assert.equal(spinners()[0], identity, 'the rotating groups were not rebuilt');
+    assert.deepEqual(spinners().map((g) => g.userData.avatarDiscAngle), before);
+    avatar.setAvatarDisc({ ...avatar.data.avatarDisc, reverse: true });
+    assert.deepEqual(spinners().map((g) => g.userData.avatarDiscAngle), before);
+    avatar.setAvatarDisc({ ...avatar.data.avatarDisc, bob: 0 });
+    assert.deepEqual(spinners().map((g) => g.userData.avatarDiscAngle), before);
+
+    // A colour change only retints, so it keeps the phase too.
+    avatar.setAvatarDisc({ ...avatar.data.avatarDisc, accent: '#ff8800' });
+    assert.equal(spinners()[0], identity);
+
+    // A change that genuinely alters geometry does rebuild — and still carries
+    // the phase across rather than restarting the animation.
+    avatar.setAvatarDisc({ ...avatar.data.avatarDisc, effect: 'bloom', glow: 50 });
+    assert.notEqual(spinners()[0], identity, 'effect geometry was rebuilt');
+    assert.deepEqual(spinners().map((g) => g.userData.avatarDiscAngle), before,
+        'and the rebuild carried the accumulated angles across');
+
+    avatar.onDestroy();
+});
+
+test('an eccentric layer turns about its own centre, not the disc origin', async (t) => {
+    const previousDocument = globalThis.document;
+    globalThis.document = new FakeDocument();
+    t.after(() => {
+        if (previousDocument === undefined) delete globalThis.document;
+        else globalThis.document = previousDocument;
+    });
+
+    // The offset group has to sit ABOVE the spin group. Nested the other way a
+    // spinning eccentric layer orbits the disc centre in 3D while the SVG
+    // preview — which pivots at the layer centre — shows it spinning in place.
+    const avatar = new AvatarEntity('avatar-ecc', 'core:avatar', {
+        name: 'Ecc', color: '#336699', publicKey: '04ecc'
+    }, { modules: { get: () => null } });
+    await avatar.onCreate();
+
+    const offsetGroup = new THREE.Group();
+    offsetGroup.position.set(0.05, 0, 0.02);
+    const spinner = new THREE.Group();
+    spinner.userData.avatarDiscRotation = 0.5;
+    offsetGroup.add(spinner);
+    avatar._discFaceVisuals.add(offsetGroup);
+
+    let checked = 0;
+    avatar._discVisuals.traverse((child) => {
+        if (!child.userData?.avatarDiscRotation) return;
+        checked++;
+        const parent = child.parent;
+        const offset = Math.abs(parent.position.x) + Math.abs(parent.position.z);
+        if (offset > 0) {
+            assert.equal(child.position.x, 0,
+                'the spin group itself carries no offset');
+            assert.equal(child.position.z, 0);
+        }
+    });
+    assert.ok(checked > 0);
+    avatar.onDestroy();
+});
+
+test('the preview paces drift and surge from the same rate function as the world', () => {
+    for (const style of ['steady', 'sway', 'tick']) {
+        assert.equal(sampleAvatarDiscMotionCurve(style), null,
+            `${style} advances at a constant rate and needs no curve`);
+    }
+    for (const style of ['drift', 'surge']) {
+        const curve = sampleAvatarDiscMotionCurve(style);
+        assert.ok(curve, `${style} has a sampled curve`);
+        assert.equal(curve.values.length, curve.keyTimes.length);
+        assert.equal(curve.values[0], 0);
+        assert.equal(curve.values.at(-1), 1, 'travel is normalized to one turn');
+        // Monotonic: cumulative travel can never go backwards.
+        for (let i = 1; i < curve.values.length; i++) {
+            assert.ok(curve.values[i] >= curve.values[i - 1],
+                `${style} travel never reverses`);
+        }
+        assert.ok(curve.meanRate > 0);
+    }
+    // Drift genuinely averages slower than steady, which is the mismatch the
+    // hand-authored keyframes hid: the preview has to stretch to match.
+    assert.ok(Math.abs(sampleAvatarDiscMotionCurve('drift').meanRate - 0.55) < 0.02,
+        'drift averages the 0.55 multiplier the entity applies');
+});
+
+test('seeded identity opacities come off a ladder so materials stay shared', () => {
+    const appearance = normalizeAvatarDisc({ style: 'signature', detail: 100 }, '#336699');
+    for (let i = 0; i < 120; i++) {
+        const layers = buildAvatarDiscLayers(appearance, { seed: `04ladder${i}` });
+        const opacities = new Set();
+        for (const layer of layers) {
+            for (const mark of layer.marks || [{ opacity: layer.opacity }]) {
+                opacities.add(mark.opacity);
+            }
+        }
+        // Eight rungs per role, and a handful of authored literals the
+        // archetypes still use directly.
+        assert.ok(opacities.size <= 12,
+            `an identity disc uses few distinct opacities (got ${opacities.size})`);
+    }
+});
+
 test('motion styles map an accumulated angle onto a displayed rotation', () => {
     // Both renderers read these two functions, so a style cannot come to mean
     // two different things in the world and in the preview.
@@ -2754,6 +2945,92 @@ test('animation controls set the manner of motion and gate on the speed', (t) =>
     assert.equal(pane.querySelector('.cyb-disc-reverse').disabled, true);
 });
 
+test('saved discs round-trip through profile-local storage', (t) => {
+    const harness = createHarness(t);
+    const commits = [];
+    harness.cyberdeck._commit = (value) => commits.push(value);
+    const store = new Map();
+    harness.cyberdeck.grid.storage = {
+        get: (key, fallback) => store.has(key) ? store.get(key) : fallback,
+        set: (key, value) => store.set(key, value),
+        remove: (key) => store.delete(key)
+    };
+
+    const render = () => {
+        const pane = harness.document.createElement('div');
+        harness.cyberdeck._renderAvatarPane(pane, {
+            isSelf: true, name: 'Local User', key: '04abc123',
+            profile: {
+                name: 'Local User', publicKey: '04abc123', color: '#336699',
+                avatarDisc: { style: 'orbit', effect: 'scan', glow: 70, variant: 3 }
+            }
+        });
+        return pane;
+    };
+
+    let pane = render();
+    assert.ok(pane.querySelector('.cyb-disc-presets-empty'), 'starts with nothing saved');
+
+    pane.querySelector('.cyb-disc-preset-name').value = '  Night Watch  ';
+    pane.querySelector('.cyb-disc-preset-add').onclick();
+    assert.equal(pane.querySelector('.cyb-disc-preset-name').value, '',
+        'the name field clears after a save');
+
+    const saved = store.get('discPresets');
+    assert.equal(saved.length, 1);
+    assert.equal(saved[0].name, 'Night Watch', 'the name is trimmed');
+    assert.equal(saved[0].disc.style, 'orbit');
+    assert.equal(saved[0].disc.variant, 3, 'a saved Signature keeps its variant');
+
+    // A blank name is not a save.
+    pane.querySelector('.cyb-disc-preset-name').value = '   ';
+    pane.querySelector('.cyb-disc-preset-add').onclick();
+    assert.equal(store.get('discPresets').length, 1);
+
+    // Applying publishes the whole configuration in one commit.
+    pane = render();
+    assert.equal(pane.querySelectorAll('.cyb-disc-preset').length, 1);
+    pane.querySelector('.cyb-disc-preset-apply').onclick();
+    assert.equal(commits.at(-1).avatarDisc.style, 'orbit');
+    assert.equal(commits.at(-1).avatarDisc.effect, 'scan');
+    assert.equal(commits.at(-1).avatarDisc.variant, 3);
+
+    // Saving the same name replaces rather than duplicating.
+    pane = render();
+    pane.querySelector('.cyb-disc-preset-name').value = 'night watch';
+    pane.querySelector('.cyb-disc-preset-add').onclick();
+    assert.equal(store.get('discPresets').length, 1, 'a repeat name overwrites');
+
+    pane.querySelector('.cyb-disc-preset-remove').onclick();
+    assert.equal(store.has('discPresets'), false,
+        'the last preset removed clears the key rather than leaving an empty list');
+    assert.ok(pane.querySelector('.cyb-disc-presets-empty'));
+});
+
+test('a preset saved before a schema field existed comes back complete', (t) => {
+    const harness = createHarness(t);
+    const store = new Map([['discPresets', [
+        { name: 'Legacy', disc: { style: 'data', detail: 44, motion: 12 } },
+        { name: 'Broken' },
+        { disc: { style: 'relay' } }
+    ]]]);
+    harness.cyberdeck.grid.storage = {
+        get: (key, fallback) => store.has(key) ? store.get(key) : fallback,
+        set: (key, value) => store.set(key, value),
+        remove: (key) => store.delete(key)
+    };
+
+    const presets = harness.cyberdeck._discPresets();
+    assert.equal(presets.length, 1, 'malformed entries are dropped rather than thrown');
+    assert.equal(presets[0].name, 'Legacy');
+    // Storage is durable, so a preset written before effects or animation
+    // existed has to normalize forward instead of applying an incomplete disc.
+    assert.equal(presets[0].disc.effect, 'none');
+    assert.equal(presets[0].disc.motionStyle, 'steady');
+    assert.equal(presets[0].disc.markerAlpha, 100);
+    assert.equal(presets[0].disc.detail, 44, 'while keeping what it did record');
+});
+
 test('the signature variant control only appears for the identity pattern', (t) => {
     const harness = createHarness(t);
     const commits = [];
@@ -2803,6 +3080,7 @@ test('avatar disc schema normalizes untrusted profile and presence values', () =
         motionStyle: 'wobble',
         reverse: 'yes',
         bob: 'high',
+        markerAlpha: -5,
         effect: 'rm -rf',
         glow: 'bright',
         variant: 1e9
@@ -2816,6 +3094,7 @@ test('avatar disc schema normalizes untrusted profile and presence values', () =
         motionStyle: 'steady',
         reverse: false,
         bob: 100,
+        markerAlpha: 0,
         effect: 'none',
         glow: 0,
         variant: 999
@@ -2833,6 +3112,7 @@ test('avatar disc schema normalizes untrusted profile and presence values', () =
     assert.equal(legacy.motionStyle, 'steady', 'and keeps moving the way it did');
     assert.equal(legacy.reverse, false);
     assert.equal(legacy.bob, 100);
+    assert.equal(legacy.markerAlpha, 100, 'and its marker stays fully opaque');
 
     // Picking an effect adopts that effect's own default intensity.
     assert.equal(normalizeAvatarDisc({ effect: 'bloom' }, '#336699').glow, 55);

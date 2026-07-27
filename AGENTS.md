@@ -1095,10 +1095,28 @@ in addition to the ordinary panel empirical contracts at the top of this guide.
     that is what lets `tick`/`sway` change style or direction mid-flight
     without losing their place. Rates must stay non-negative: direction is the
     `reverse` flag's job, not a rate that goes through zero.
-  - The schema rides the 10 Hz presence broadcast and is now **182 bytes**
-    (~1.8 KB/s per peer). That is the budget: the next field to be added
+  - `setAvatarDisc` classifies what changed before it does anything.
+    Motion fields are read live by the update loop and must NOT rebuild;
+    colour fields only retint. A rebuild discards the accumulated angles, so
+    rebuilding on a motion change snaps every track back to its authored start
+    — the exact thing the accumulated angle exists to prevent. The rebuilds
+    that do have to happen carry the angles across by position.
+  - An eccentric layer's offset group is the PARENT of its spin group. Nested
+    the other way the layer orbits the disc origin in 3D while the SVG preview
+    — which pivots at the layer centre — shows it spinning in place.
+  - Seeded opacity comes off an eight-rung ladder (`alpha()` in the signature
+    context), because renderers share one material per (role, opacity) pair
+    and a continuous draw mints a material per mark. Authored catalog values
+    never pass through it and stay exact.
+  - Saved discs live in core.ui's profile-scoped `grid.storage`, not in the
+    profile, and are re-normalized on read so a preset written before a schema
+    field existed comes back complete.
+  - The schema rides the 10 Hz presence broadcast and is now **~200 bytes**
+    (~2 KB/s per peer). That is the budget: the next field to be added
     should come with sending appearance on change instead of every tick,
-    rather than growing the per-tick payload again.
+    rather than growing the per-tick payload again. A user-composed disc — a
+    builder — cannot ride the per-tick payload at all and needs that work
+    first.
   - An unknown or missing `effect` / `motionStyle` resolves to the inert
     default, so profiles written before either existed keep looking and moving
     exactly the way they did.

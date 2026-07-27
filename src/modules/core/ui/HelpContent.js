@@ -334,7 +334,10 @@ const BUILT_IN_HELP_PAGES = [
                     <strong>Animation</strong> sets how the tracks move: Motion is the speed, and Steady,
                     Sway, Tick, Drift, or Surge is the manner. Direction flips every track at once, and
                     Hover is how far the disc breathes up and down — take it to zero to sit perfectly
-                    still. Then tune shell, secondary glow, forward marker, detail, and Identity glow.
+                    still. Then tune shell, secondary glow, forward marker and its opacity, detail,
+                    and Identity glow. <strong>Saved discs</strong> keeps a configuration you like on
+                    this device — a saved Signature keeps its variant, so it rebuilds exactly, and
+                    nothing is published until you apply one.
                     Identity glow colors the primary tracks and public profile color; Shell colors the physical
                     rim; Secondary glow colors supporting data tracks; Forward marker colors the facing dot.
                     Reset disc signature restores Relay with a graphite shell, an Identity-glow-derived secondary
