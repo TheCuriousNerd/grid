@@ -95,6 +95,7 @@ npm run test:console    # Console manager lifecycle
 npm run test:minimap    # Minimap and Space Map
 npm run test:widgets    # Widget manager and FPS widget
 npm run test:windows    # Managed windows
+npm run test:network    # Network panel, signed identity, mesh routing/recovery
 npm run test:help       # Help registry, module pages, and wiki navigation
 npm run test:objects    # Objects menu/world editing paths
 npm run test:files      # File manager
@@ -107,8 +108,11 @@ npm run test:rendering # Audio mixer, rendering/VFX, shader assets, World UI
 npm run test:physics    # Spatial queries, fixed physics, controllers, component adapters
 npm run test:navigation # Navigation mesh, agents, perception, behavior trees
 npm run test:input      # Input controller
+npm run test:remote     # Remote-origin and loopback access guards
+npm run test:camera     # Camera FOV and third-person behavior
 npm run test:voice      # Voice transmission modes, devices, and levels
 npm run test:profiles   # Profile vault and signed chat
+npm run test:users      # Known peers, user settings, and friends UI
 npm run test:prefabs    # Prefabs and legacy Object Template compatibility
 npm run test:templates  # Compatibility alias for existing automation
 npm run test:modules    # Source module loading, reload rollback, hash pins
@@ -127,8 +131,9 @@ There is no lint script or single catch-all test command. Run the focused script
 for the changed surface plus `npm run build` and/or `npm run smoke:test` as the
 verification matrix requires, then exercise affected UI in the browser or
 Electron. Some tests are not wired into a package script; inspect
-`test/*.test.mjs` for adjacent coverage. `npm run mvp` uses the packaged/static
-HTTP path, so keep `dist/` current with `npm run build` when testing that mode.
+`test/*.test.mjs` and `public/modules/*/test/` for adjacent coverage. `npm run
+mvp` uses the packaged/static HTTP path, so keep `dist/` current with `npm run
+build` when testing that mode.
 
 ## Runtime Topology and Data
 
@@ -142,9 +147,22 @@ HTTP path, so keep `dist/` current with `npm run build` when testing that mode.
   the renderer's Node access.
 - Do not change the packaged app back to `file://`. Workers, blob workers, and the PDF WASM/font assets require an HTTP origin.
 - The backend tries port 312 and increments if it is occupied. Electron passes the selected port in `?serverPort=`.
-- Query parameters support local multi-client testing: `profile`, `serverHost`, `serverPort`, and `serverProtocol=ws|wss`. `profile` isolates localStorage identity/preferences on one browser origin.
+- Query parameters support local multi-client testing: `profile`, `serverHost`,
+  `serverPort`, and `serverProtocol=ws|wss`. `profile` selects the old
+  `grid-<name>` localStorage namespace only as a legacy identity/migration
+  source; it does not select or isolate a modern profile. Once a vault is
+  unlocked, the profile's generated ID owns its server documents and
+  `grid-profile-<id>:` browser preferences.
 - Boot parameters decide how a window starts: `guest=1` opens the guest profile without showing the picker, and `discoverable=1|0` sets how that session connects. Electron maps `--guest` and `--discoverable[=on|off]`/`--hidden` onto them (`electron/launch-flags.js` → `src/core/launchOptions.js`), spends them on the first window, and leaving a session strips both. An unreadable value is ignored on both sides rather than guessed. See `docs/PROFILES.md`.
-- The launch profile picker reads public descriptors and password-encrypted identity vaults from the backend data directory. Profile-scoped browser preferences use namespaced localStorage; spaces, settings, signed message history, machine identity, and content-addressed blobs live under the backend data directory. See `docs/PROFILES.md`.
+- The launch profile picker reads public descriptors and identity vaults from
+  the backend data directory. Full-profile vaults are password-encrypted;
+  passwordless guest vaults can be upgraded in place without changing their
+  profile ID, signing identity, or data. The password protects the private
+  identity vault, not profile documents, browser preferences, Plaza state, or
+  blob bytes. Profile-scoped browser preferences use namespaced localStorage;
+  spaces, settings, signed message history, machine identity, and
+  content-addressed blobs live under the backend data directory. See
+  `docs/PROFILES.md`.
 - `DEV_LOCAL_DATA=true` places Electron data in this repository's `grid_data/`; production Electron uses its application data directory.
 - `GRID_DISABLE_P2P=true` disables the server mesh. `GRID_P2P_NO_UDP=true` keeps a mesh test from using LAN discovery.
 - `GRID_TRUSTED_ORIGINS` is a comma-separated allowlist of extra browser origins that may act as a renderer, empty by default. See "Remote access" below before adding one.
@@ -250,21 +268,41 @@ Every new or changed module must survive its own reload and reloads of its depen
 4. Make `onLoad` re-runnable. Runtime reload may reuse the definition object; Vite HMR may supply a fresh one.
 5. For reloads, return live state from `onUnload(..., { reloading: true })` and restore it from `ctx.previousState`. For a real unload, destroy resources and world objects.
 6. Guard asynchronous work with `ctx.signal` or a destroyed flag so a dead instance cannot mutate the replacement.
-7. Shared registries must tag registrations by owner, purge unloaded owners,
-   and carry foreign registrations across their own reload. Entity types,
-   component/behavior definitions, commands, keybindings, network listeners,
-   window kinds, widget kinds, and Help pages already use this pattern.
+7. Follow each shared registry's actual ownership contract. Entity types,
+   component/behavior definitions, commands, widget kinds, Help pages, and
+   Settings sections are owner-aware and purge dead owners. Managed-window
+   kinds are the exception: they are not owner-tagged or automatically purged,
+   so every caller must pass the returned token-aware disposer to `ctx.use()`.
+   Registry owners that hot-reload must carry valid foreign registrations into
+   the replacement.
 8. Never make an irreversible global patch. Store and restore the original value on unload.
 9. Put module-owned profile data in `grid.storage`, not an unscoped
    `core.storage` key. Uninstall must not erase it. Modules with additional
    server-side state declare `dataLifecycle: true` and implement
    `onClearData(grid)` for the explicit Cyberdeck factory-reset path.
 
-The manager serializes lifecycle work at frame boundaries, rolls back failed reloads, validates manifest dependencies, and disables a module after five consecutive `onUpdate` failures. Lifecycle events include `module:loaded`, `module:before-unload`, `module:unloaded`, `module:reloaded`, `module:enabled`, `module:disabled`, `module:error`, and `modules:ready`.
+Lifecycle work requested during an `onUpdate` pass is deferred until that frame
+ends so the current load-order snapshot is not mutated underneath the loop.
+Those deferred operations run one at a time; lifecycle calls made outside the
+update loop run immediately under the manager's loading/unloading re-entrancy
+guards. The manager also rolls back failed reloads, validates manifest
+dependencies, and disables a module after five consecutive `onUpdate` failures.
+Lifecycle events are `module:loaded`, `module:before-unload`,
+`module:unloaded`, `module:reloaded`, `module:enabled`, `module:disabled`,
+`module:error`, `modules:ready`, `modules:order-changed`, `modules:safe-mode`,
+and `module:data-cleared`.
 
 Disables persist (storage key `disabledModules`): a disabled external is skipped at boot without being evaluated, a disabled core module loads then pauses, and essential modules (`core.storage`, `core.crypto`, `core.console`, `core.users`, `core.input`, `core.scene`, `core.ui`) can only be paused for the session. External load order is user-controllable (Cyberdeck drag/keyboard reorder, `setInstalledOrder`) and auto-sorted against manifest `dependencies`/`loadAfter`, and safe mode — the Cyberdeck button, `mod safemode`, or the session-only `?safeMode=1` boot parameter — recovers a core-only state. See `docs/HOT_RELOAD.md`.
 
-Core hook points currently include the `module:load` filter and `entity:spawn` filter. Hooks can transform a value or veto with `null`.
+Core hook points currently include:
+
+- `module:load` — filter a proposed module load; return `null` to veto.
+- `entity:spawn` — transform serializable spawn data or return `null` to veto.
+- `files:gc-keep` — add live module-owned blob hashes to the supplied keep set,
+  or return `null` when the module cannot safely answer and the entire GC pass
+  must be skipped.
+
+Hook filters keep the prior value when a handler returns `undefined`.
 
 Use the in-game console (backquote) to test lifecycle behavior:
 
@@ -278,7 +316,12 @@ mod unload ext.hello-grid
 mod safemode
 ```
 
-Before shipping module changes, reload the changed module twice and reload `core.network`, `core.ui`, `core.scene`, and `core.entities`. Look for duplicated DOM, handlers, commands, entities, and stale references. Then confirm disable/enable and a real unload clean up correctly.
+Before shipping module changes, run `npm run test:modules` plus the focused
+surface test (`npm run test:windows` and/or `npm run test:widgets` for managed
+UI). Reload the changed module twice and reload `core.network`, `core.ui`,
+`core.scene`, and `core.entities`. Look for duplicated DOM, handlers, commands,
+entities, and stale references. Then confirm disable/enable and a real unload
+clean up correctly.
 
 ## Entities, Editing, and Persistence
 
@@ -305,8 +348,97 @@ Important entity rules:
 - If a subclass adds meshes asynchronously after `spawn()` completes, tag the added meshes with `userData.entityId`; otherwise they will not be picked.
 - Dispose geometry, materials, textures, media nodes, controls, and event listeners in `onDestroy`.
 - Keep `entity.data` serializable. Space persistence and network sync use entity snapshots.
-- Route user-visible world mutations through `WorldInteractions`/`UndoHistory` when possible. History closures must re-resolve entities by id so delete/respawn sequences remain undoable.
+- Module-authored user-visible changes must use the permission-aware active-world
+  actions on `core.ui.api`: `spawnEntityFromData`,
+  `spawnEntityGraphFromData`, `transformEntity`, `renameEntity`,
+  `removeEntity`, and `interactEntity`. `inspectActiveWorld` is the matching
+  sanitized read path. These APIs keep edits in the active layer, enforce
+  layer permissions and per-object `mutationAccess`, reuse undo/persistence,
+  and preserve the owner-authoritative request/validation path when a visitor
+  edits someone else's layer. Do not bypass that boundary with raw registry
+  mutations.
+- History closures must re-resolve entities by id so delete/respawn sequences remain undoable.
 - Transform and property changes must persist/sync at the same commit boundary as the existing move, rotate, scale, rename, duplicate, and delete paths.
+
+### Creator and component runtime
+
+Creator JavaScript assets and version-1 visual graphs execute as data inside a
+dedicated bounded Worker per attachment. They do not receive ambient DOM,
+Three.js, Node/Electron, filesystem, credentials, module facades, network,
+nested-worker, wall-clock, or unrestricted scheduling authority. Source and
+messages are size/schema bounded; dynamic import, `eval`, function
+construction, and ambient network/storage APIs are unavailable. Authored
+grants are allowlisted, checked in the Worker, and checked again by the host.
+
+A completed creator callback proposes one command batch. Component properties,
+creator storage, and object transforms commit through one Tier 8 transaction;
+permission and live-host checks repeat before staging, the live swap, and the
+durable commit. Failure rolls back the whole batch. Disable, deletion,
+replacement, rollback, and module/dependency reload abort pending work,
+terminate the Worker, clear host timers, reject pending queries, and release
+asset references. Keep creator operations structured-cloneable, bounded by the
+persisted quotas, and cancellation-aware.
+
+Component replication is opt-in. Authored configuration persists through
+component transactions and signed world revisions. Transient simulation,
+commands, events, interpolation, and presentation use the Tier 12 replication
+path and must not become per-frame property patches. Definitions default to
+`local-only` runtime behavior unless a trusted adapter declares capture,
+validation, application, authority, and budgets.
+
+Component `runtimeScope` follows layer lifecycle:
+
+- `active` (the default) runs only in the layer the user occupies.
+- `visible` also runs presentation while a retained layer is shown as a Space
+  Map overlay. That overlay is not editable, pickable, or part of active
+  physics/navigation queries.
+- `background` continues while a retained layer runtime is hidden.
+
+Environment, interaction, physics, and navigation components stay active-only.
+The public physics and navigation services likewise require stable caller-owned
+tokens, owner-scoped cleanup, bounded cloneable inputs/results and diagnostics,
+and cancellation for asynchronous navigation builds. Pair registrations with
+their matching remove/owner-unregister calls through `ctx.use()`; never retain
+live Three.js, DOM, or service internals in persisted records.
+
+### Prefabs and portable world saves
+
+Prefab is the current product term; the durable Object Template filename,
+`templates` compatibility projection, APIs, and events remain for older modules
+and rollback builds. Definitions and placement support detached, linked,
+nested, and variant Prefabs:
+
+- Version-2 definitions hold one root and a parent-first graph of serializable
+  nodes, transforms, components, asset dependencies, recorded internal
+  reference paths, explicit external references, and preview/provenance data.
+  Captures do not silently adopt an ineligible or cross-layer descendant.
+- Placement preflights types, assets, permissions, positions, and IDs; assigns
+  fresh world/component/action IDs; remaps recorded internal references; and
+  defers component runtimes until the full graph exists. A child failure removes
+  everything already spawned, and placement/removal uses one undo/redo entry.
+- External reference handling is explicit:
+  `externalPolicy: 'preserve' | 'clear' | 'resolve'` plus an
+  `externalResolutions` map. Grid never guesses a target from its display name.
+- Linked members retain definition/node provenance; roots retain stable node and
+  component maps, source revisions, and property/structural overrides.
+  Reconciliation preserves valid IDs and intentional removals, replaces each
+  affected graph atomically, restarts runtimes only afterward, and uses normal
+  owner-authoritative permission, persistence, replication, and undo paths.
+- Nested mounts and variants retain layered definition/revision/base/mount-path
+  provenance instead of flattening it into storage. Expansion rejects cycles,
+  missing revisions, invalid mounts, more than 8 nested levels, or more than
+  256 expanded objects. A definition keeps the latest 20 source revisions.
+- Blob GC retention recursively includes every node, retained revision, nested
+  dependency, and variant override. A `files:gc-keep` contributor must veto GC
+  with `null` if its library is not ready to provide a complete keep set.
+
+Portable world saves are versioned `.grid-save` JSON envelopes. Import validates
+the envelope and snapshot, caps the UTF-8 file at 32 MiB, accepts only embedded
+JPEG/WebP previews no larger than 640x360 and 64 KiB, and creates a new
+independent local save ID/timestamp rather than adopting the exported record.
+Creating/importing a save does not replace the world. Restore remains
+owner-authoritative: only the active personal-layer owner with
+`space:restore` may atomically replace the layer.
 
 ## Managed Windows and UI
 
@@ -315,13 +447,15 @@ Use `core.ui.api.createWindow()` rather than inventing a new floating panel. A m
 Any window that can be placed or restored must register a stable kind:
 
 ```javascript
-windowManager.registerKind('example-panel', (params) => ({
+const ui = grid.modules.get('core.ui');
+const unregisterWindowKind = ui.api.registerWindowKind('example-panel', (params) => ({
   title: 'Example',
   content: buildFreshContent(params),
   width: 420,
   height: 520,
   resizable: true
 }));
+ctx.use(unregisterWindowKind);
 
 ui.api.createWindow({
   kind: 'example-panel',
@@ -330,7 +464,25 @@ ui.api.createWindow({
 });
 ```
 
-`kind` and serializable `params` are stored on the anchor entity so the view can be reconstructed after persistence, sync, or a UI hot reload. Builders must create fresh DOM and tolerate referenced entities/modules not being ready yet. Unknown kinds remain placeholder panels.
+Window kinds deliberately have no owner field and are not purged automatically
+when their producer unloads. `registerWindowKind()` returns a token-aware
+disposer that resolves the current `core.ui` manager after a UI reload and
+cannot remove a newer builder; always give it to `ctx.use()`. The disposer
+closes desktop windows of that kind and detaches placed live views while leaving
+their placeholder anchors intact. Builders must create fresh DOM and tolerate
+referenced entities/modules not being ready yet. Unknown kinds remain
+placeholder panels.
+
+Public and private placement have different serialization boundaries:
+
+- A public `core:window` anchor stores the real `kind` and serializable
+  `params`, so persistence, replication, or a UI hot reload can reconstruct the
+  view for eligible peers.
+- A private placement still uses a shared spatial anchor, but that anchor has a
+  generic title and `core:private-window` kind, a `private: true` marker, and no
+  real params. Only its owner keeps the real kind/params in profile-local
+  `privateWindowPlacements:v1` storage; foreign clients cannot adopt the live
+  view or learn reconstruction data from the entity snapshot.
 
 Preserve these CSS3D invariants introduced with the in-space viewer work:
 
@@ -339,6 +491,39 @@ Preserve these CSS3D invariants introduced with the in-space viewer work:
 - Placed-window wheel input is intercepted in capture phase and re-hit-tested by `WindowManager`. Do not let world zoom/drag handlers consume a wheel aimed at window content.
 - Keep the native resize handle usable for placed windows and verify both desktop and 3D forms.
 - Store UI listener functions and implement `destroy()`; core UI destroys components in reverse creation order during hot reload.
+
+Managed widgets use a different, owner-aware registry. External modules must
+register a namespaced kind with `{ owner: grid.moduleId }`, give the returned
+disposer to `ctx.use()`, and create instances with stable IDs:
+
+```javascript
+const unregisterWidgetKind = ui.api.registerWidgetKind(
+  'com.example.status',
+  buildFreshWidget,
+  { owner: grid.moduleId, defaultPlacement: 'top-right' }
+);
+ctx.use(unregisterWidgetKind);
+ui.api.createWidget({
+  id: 'com.example.status',
+  kind: 'com.example.status',
+  params: { channel: 'main' }
+});
+```
+
+`WidgetManager` rejects another owner unless `replace: true` is explicit,
+purges kinds and instances on owner unload, and carries foreign definitions
+through a `core.ui` reload. A UI reload replaces every widget handle, so do not
+cache `core.ui`, the manager, or a handle; resolve the live instance by stable
+ID through `grid.modules.get('core.ui')?.api?.getWidget(id)`.
+
+The manager persists visibility, collapse, six-region placement/order, free
+coordinates, movement lock, and corner slot by stable instance ID under
+profile-local `widgetLayout:v1`. Small circular controls should use the shared
+four-corner ordered slot model (`top-left`, `top-right`, `bottom-left`,
+`bottom-right`, with base/horizontal/vertical positions) so occupied slots are
+skipped and resizing stays coherent. Hiding or removing a launcher does not
+erase its saved layout. Any hideable configurable widget must remain listed in
+Cyberdeck → Settings → Widgets so the user can re-enable it.
 
 `WorldInteractions` owns object selection, box selection, move/rotate/free-transform, snapping, copy/paste transforms, align/distribute, duplicate, undo/redo, properties, context menus, and file opening. Extend the existing interaction state machines instead of adding competing global input handlers.
 
@@ -373,6 +558,67 @@ profile session panel; add settings to the deck rather than growing it back.
 The one setting that cannot live there is startup discoverability: it has to be
 decided before a session exists, so the profile picker's switch and
 `--discoverable` write it directly (see `docs/PROFILES.md`).
+
+### Shared browser boundary
+
+`core.browser:shared` is an opt-in, owner-authoritative managed-window kind, not
+a mode of an ordinary browser panel. The Electron owner hosts the one real page;
+eligible colocated viewers receive its active guest as WebRTC video/audio and,
+when the owner enables the global Control switch, may send bounded page input.
+Clicking Share from a private panel opens its current URL in a new temporary
+shared session. It never converts the private panel, exposes its history, or
+reuses its cookies.
+
+Only this descriptor may enter the public, persisted/replicated anchor:
+
+```javascript
+{ version: 1, shareId: '<opaque id>', generation: '<opaque id>' }
+```
+
+The URL (including query/fragment), history, tab state, cookies, Electron
+partition, and surface ID stay owner-local. SDP/ICE, live/control state, and
+input are targeted transient signed messages. Accepted viewers see only the
+guest's page pixels/audio, not the owner's Grid address bar or tab strip.
+Duplicating an anchor mints a fresh descriptor and does not copy browsing
+state.
+
+Hosting requires Electron and a placed world anchor. Plain-browser clients may
+view but cannot host. Before accepting a viewer or continuing input, the owner
+rechecks active colocation, permission to visit the anchor layer, signed actor,
+freshness, share generation, host lifecycle, and current negotiation/input
+generation. Owner IDs on signaling must match the anchor owner. Sequence and
+per-actor rate limits reject replay and floods; Electron independently checks
+the exact surface/descriptor/actor/generation/sequence and input shape before
+CDP dispatch. Pointer coordinates stay in `[0, 1]`, wheel deltas are clamped to
+`[-1000, 1000]`, key/code strings are bounded, and each actor/input generation
+is limited to 120 accepted inputs per second. `Escape` always returns focus to
+Grid and is never forwarded. Control is a strong, global grant to every
+eligible viewer, not a per-viewer permission; do not enable it on sensitive or
+authenticated pages.
+
+Capture uses an exact-frame, exact-surface, owner-bound, one-shot Electron grant
+consumed by the immediately following `getDisplayMedia()` call and expired
+after five seconds. Capture requests target 20 fps with a 30 fps maximum and
+select that guest's video/audio frame rather than the desktop or system audio.
+Each shared guest uses a fresh non-persistent hardened partition, never a
+private-panel or pop-out jar. The main process forces sandbox/context isolation,
+no Node/preloads/nested webviews/plugins/insecure content, web-only network
+schemes with loopback blocking, denied downloads and
+device/media/location/display-capture permissions, and only the small page
+behavior permission set. Guest JavaScript has no Grid bridge.
+
+Retraction, pause, active-tab/surface changes, capture failure/end, loss of
+colocation or layer access, renderer-generation close, real unload, and window
+close fail closed: capture, peers, and input authority are revoked before stale
+state can be reused. A UI or browser-module hot reload may reconnect a surviving
+anchor while carrying the owner's paused/control choice, but it must not revive
+stale negotiations or page state. Persisted descriptors do not recover URL,
+credentials, or the live session after teardown.
+
+Current limits are part of the contract: public STUN but no TURN relay, no
+recording, shared clipboard, file transfer, per-viewer control, or shared
+session recovery. See `docs/SHARED_BROWSER.md` for the detailed signing,
+generation, capture, input, and two-client verification matrix.
 
 ## Files, Media, Models, and PDF
 
@@ -474,26 +720,103 @@ PDF/Electron constraints are deliberate:
 - Keep `plugins: true` in Electron while the browser PDF iframe remains the watchdog fallback.
 - Test real PDFs containing images, not only generated text PDFs; verify open, scroll, resize, place in 3D, close/reopen cache, and fallback behavior.
 
+## Profiles and Local Data Boundaries
+
+Modern full profiles and passwordless guests both use an unlocked generated
+profile ID for server documents and `grid-profile-<id>:` browser preferences.
+The `?profile=<name>` query is only an old localStorage
+`grid-<name>` identity/migration selector; never use it as a modern isolation or
+authorization boundary. Guests have the same signed identity and scoped data as
+full profiles, but their vault has no secret and may be upgraded in place. A
+profile password encrypts only the identity vault, not worlds, messages,
+settings/preferences, Plaza state, or content-addressed blob bytes.
+
+Escape → Delete Profile is intentionally destructive and two-step: the user
+must type the active display name with exact case and separately choose **Yes,
+delete profile**. The manager first shuts the engine down so modules can flush
+spaces and message history, then removes that profile's identity vault,
+profile-scoped server documents, index entry, and browser preferences before
+returning to the picker. It does not directly remove machine-wide
+`plaza_state.json` or shared `blobs/`; normal cross-profile reference/cleanup
+rules own those. Keep the exact-name check in both UI state and
+`ProfileManager.deleteCurrentProfile()`.
+
 ## Storage and Network Server
 
 The Express backend and WebSocket router share one HTTP server. When a static directory is supplied, it also serves the built renderer.
 
 Storage routes:
 
-- `POST /api/storage/save`
-- `GET /api/storage/load/:filename`
-- `GET /api/storage/list`
-- `POST /api/storage/blob/:hash`
-- `GET`/`HEAD /api/storage/blob/:hash`
-- `POST /api/storage/blobs/gc`
+- profile documents: `POST /api/storage/save`, `GET
+  /api/storage/load/:filename`, `DELETE /api/storage/file/:filename`, and `GET
+  /api/storage/list`
+- native-reference jobs: `POST /api/storage/references/jobs`, then `GET` or
+  `DELETE /api/storage/references/jobs/:jobId`
+- missing-file recovery observation/cancellation: `GET` or `DELETE
+  /api/storage/recovery/jobs/:jobId`
+- complete blobs: unknown-hash `POST /api/storage/blob`, verified known-hash
+  `POST /api/storage/blob/:hash`, `GET`/`HEAD /api/storage/blob/:hash`, and
+  `GET /api/storage/blob/:hash/status`
+- blob accounting/deletion: `POST /api/storage/blobs/gc`, `GET
+  /api/storage/blobs/stats`, and `POST /api/storage/blobs/cleanup`
+- resumable downloads: `GET /api/storage/partial/:hash`, `PUT
+  /api/storage/partial/:hash/:seq`, `POST
+  /api/storage/partial/:hash/finalize`, and `DELETE
+  /api/storage/partial/:hash`
 
 Blob hashes are lowercase SHA-256 and uploads are verified. Serve blobs relative to `BLOB_DIR`; absolute `sendFile` paths can fail when a checkout lives under a dotted directory.
 
-WebSocket clients identify before joining the roster. Broadcasts skip unidentified, hidden, and P2P sockets. P2P sockets are tagged `isP2P` and must never re-enter client fan-out, or servers create a broadcast storm. Mesh messages use deduplication, and recent-connection persistence is debounced. Preserve those boundaries when adding message types.
+Native file authority stays out of the renderer HTTP surface. Electron exchanges
+an explicitly user-selected source path for a short-lived one-shot token through
+the direct `createFileReferenceToken` function; HTTP sees only that opaque
+token. Missing-file searches likewise start only through the direct
+`startMissingFileSearch(sourcePath, targets)` authority. HTTP may observe or
+cancel the resulting opaque job ID, but may never submit a local directory for
+the server to scan or receive private absolute paths/fingerprints.
 
 `startServer(preferredPort, dataDir, staticDir)` resolves to `{ server, port, wss,
-getP2P, createFileReferenceToken }`; tests should close upgraded WebSocket/P2P
-resources as well as the HTTP server when they create them.
+getP2P, addonHost, createFileReferenceToken, startMissingFileSearch,
+cancelMissingFileSearch }`; tests should close upgraded WebSocket/P2P/add-on
+resources as well as the HTTP server when they create them. `server.close()`
+callbacks wait for add-on shutdown and data-directory lock release.
+
+Renderer WebSocket clients receive a random challenge and must identify before
+joining the roster or sending other frames. The signed proof must bind that
+challenge and the exact identify payload to the advertised P-256 public key.
+For direct or ping routing, an exact live peer ID wins even if a public-key hint
+differs; public-key fallback is allowed only to a live connection that proved it
+holds that key. Relayed roster proofs are independently signature-checked,
+their wire `publicKeyVerified` claim is ignored, and their signed timestamp must
+be fresh (currently within five minutes). A mesh participant must not be able to
+replace an exact route by replaying a captured proof.
+
+Broadcasts skip unidentified, hidden, add-on, and P2P sockets. P2P sockets are
+tagged `isP2P` and must never re-enter renderer fan-out, or servers create a
+broadcast storm. Mesh messages use deduplication. Outbound mesh sockets live in
+`P2PManager.peers`, outside the main server's inbound `wss.clients` heartbeat
+sweep, so `P2PManager` must ping/pong them itself, terminate dead links, and let
+the discovery prune loop deterministically redial the one designated side (with
+the bounded reverse-direction fallback for one-way inbound blocking).
+Renderer-side recent-connection persistence remains debounced.
+
+### Self-contained server add-ons
+
+Packages under `public/modules/<slug>/` become add-ons only through a validated,
+bounded `addon.json`. Server entries must stay inside the package and reserve
+exactly `/api/addons/<slug>`. Unknown, inexact, invalid, or failed routes close
+without falling through to the renderer/P2P socket. The default `on-demand`
+entry is imported only after loopback and trusted Grid-browser Origin checks;
+`eager` imports at server startup. Activation is single-flight with a bounded
+pending-upgrade queue and timeout.
+
+The factory receives a bounded context and `AbortSignal`, returns
+`handleUpgrade()` plus optional async `close()`, and stays active until server
+shutdown. Grid aborts, drains in-flight handoffs, and awaits add-ons in reverse
+activation order before releasing the data-directory lock. Add-on sockets are
+deliberately separate from renderer identify/roster/broadcast/heartbeat and the
+P2P mesh. Therefore every add-on still owns its own authentication,
+authorization, payload/rate/idle limits, protocol validation, socket cleanup,
+and private state; passing Grid's origin gate is not application authentication.
 
 ### Remote access
 
@@ -568,7 +891,9 @@ Bindings are user-rebindable; register actions through `core.input` rather than 
 
 - W/A/S/D: move; Space: up; Z: down; Left Shift: sprint
 - Q/E: rotate; right-drag: look
-- Escape: profile menu/cancel active interaction; profile switch, create, and lock are all it holds
+- Escape: profile menu/cancel active interaction; profile switch, create, lock,
+  and Delete Profile are the session actions it holds. Deletion requires the
+  exact case-sensitive display name plus the separate Yes action.
 - M: Space Map; O: Objects; I: Inventory; C: Cyberdeck; F: Friends; P: Party; N: Network;
   H: Help; B: Browser; backquote: console
 - Inside a focused browser panel the page owns single keys, so those toggles are
@@ -619,24 +944,29 @@ Choose tests based on the changed surface, and report what was not exercised.
 | Change | Minimum verification |
 |---|---|
 | Any renderer/module code | `npm run build`; reload the changed module twice |
-| Server/network/storage | `npm run smoke:test`; targeted WebSocket/API behavior |
+| Server/network transport | `npm run test:network` and `npm run smoke:test`; signed identify, exact-id/key-fallback routing, relayed-proof rejection, mesh heartbeat/redial, and targeted WebSocket behavior |
+| Storage/reference/recovery | `npm run test:storage` and `npm run smoke:test`; document/blob/partial APIs plus native-token/search authority and cancellation |
+| Self-contained server add-on | `npm run test:addons`; exact-route/trusted-origin activation, bounded waiters, failure closure, socket separation, and awaited shutdown |
 | Remote access/origin guards | `npm run test:remote`; confirm a LAN client is still refused the bundle, the storage API, and the WebSocket upgrade — including one forging an allowlisted `Host` |
 | Touch/input | `npm run test:input`; on a coarse-pointer viewport drive joystick, look, and edge altitude, and confirm release clears every held action |
-| Module lifecycle/registry | Reload self plus `core.network`, `core.ui`, `core.scene`, `core.entities`; unload and disable/enable |
+| Module lifecycle/registry | `npm run test:modules`; reload self plus `core.network`, `core.ui`, `core.scene`, `core.entities`; unload and disable/enable |
 | Entity/world interaction | Spawn, persist/reload, select/raycast, transform, undo/redo, delete/restore |
-| Managed window | Desktop drag/resize/scroll/maximize, place in 3D, wheel, resize, retract, persistence reload; a resize must reach a second profile |
+| Managed window | `npm run test:windows`; desktop drag/resize/scroll/maximize, public/private placement, wheel, resize, retract, persistence reload, owner unload, and UI reload; a public resize must reach a second profile while private kind/params remain owner-local |
 | Browsed web content | `npm run test:browser`; the panel reload matrix below; right-click, full screen, zoom, and Ctrl/Cmd+Shift shortcuts in both a desktop and a placed panel |
-| Managed widget | `npm run test:widgets`; dock/free drag, movement lock, persistence, UI reload |
+| Shared browser | `npm run test:browser`, `npm run build`, and the two-client matrix below; verify the narrow anchor, temporary partition, live/pause/control/revoke/reconnect lifecycle, and full teardown |
+| Managed widget | `npm run test:widgets`; stable-id restore, six-region and four-corner docking, free drag, movement lock, hide/re-enable from Cyberdeck, owner unload, persistence, and UI reload |
 | Help/manual page | `npm run test:help`; links/history/search, cross-module and outbound links, owner unload, UI reload, placed-window restore |
 | Files/models/media | Fresh local bytes, persisted blob restore, remote/transfer path, cleanup |
-| Components/Prefabs/VFX | `npm run test:components` and/or `npm run test:prefabs`; edit, persist/reload, duplicate, sync, cleanup |
+| Components/creator runtime/VFX | `npm run test:components`; transaction rollback, Worker/grant/quota/cancellation boundaries, edit, persist/reload, duplicate, sync, and cleanup |
 | Runtime replication | `npm run test:replication`; two profiles, reconnect/late join, authority transfer, rejection and budget diagnostics |
+| Prefabs | `npm run test:prefabs`; detached/linked/nested/variant placement, explicit references, limits, atomic rollback/reconciliation, undo, legacy projection, and recursive asset retention |
+| Portable world saves/layers | `npm run test:spaces`; `.grid-save` version/size/preview rejection, independent import, owner-only atomic restore, and active/visible/background layer-runtime boundaries |
 | Cameras/animation/timelines | `npm run test:cinematics`; activate/consent, blend, scrub/restore, reverse/loop/seek, missing-target fallback |
 | Navigation/AI | `npm run test:navigation` and `npm run test:physics`; rebuild/cancel, path invalidation, agent budgets, authority fail-closed |
 | Audio/rendering/World UI | `npm run test:rendering`; accessibility fallbacks, renderer/audio budgets, focus/navigation, dependency reload and cleanup |
 | PDF or Electron loading | `npm run build`; packaged/static HTTP path; real image-bearing PDF and fallback |
 | Multiplayer/permissions | At least two isolated profiles; owner and visitor behavior; reconnect/reload |
-| Profiles/identity/chat signing | `npm run test:profiles`; create, wrong-password rejection, unlock, switch/lock, password change, backup/import, legacy migration, and signed-message reload |
+| Profiles/identity/chat signing | `npm run test:profiles`; create/full/guest upgrade, wrong-password rejection, unlock, switch/lock, exact-name two-step deletion and local/shared cleanup boundary, password change, backup/import, legacy migration, and signed-message reload |
 | Profile launch flags/discoverability | `npm run test:profiles`; `--guest` with and without `--discoverable=off`, the picker switch across views, and a relaunch that keeps the state |
 
 The automated smoke suite covers server boot, peer discovery, room broadcast, direct-message routing, and voice signaling. It is not a UI or Electron end-to-end suite.
@@ -667,6 +997,42 @@ webview calling `attachShadow` in the main world (which is the only reason
 `src/core/guestIsolation.js` exists — with the lock removed, main-world code can
 capture the element and read the guest's cookies).
 
+### The shared-browser two-client matrix
+
+Automated browser tests cover policy, panels, and sharing together:
+
+```bash
+npm run test:browser
+npm run build
+git diff --check
+```
+
+They do not prove real capture, WebRTC media, or Electron input dispatch. Use an
+Electron owner and a second isolated profile in the same space:
+
+1. Run `browse shared https://example.com`, place the shared window, and verify
+   the viewer receives the page's video and guest audio.
+2. Inspect the anchor and confirm `params` contains only `version`, `shareId`,
+   and `generation`.
+3. Navigate and switch tabs on the owner. The viewer must follow the active
+   guest and must not remain on the old tab after a failed replacement.
+4. Pause/resume LIVE and confirm tracks stop and reconnect. Rebuild
+   `core.browser` and `core.ui` while live and while paused; live reconnects,
+   while paused must stay paused.
+5. Enable Control and exercise pointer, wheel, and keyboard input. `Escape` must
+   return focus locally without reaching the guest.
+6. Revoke Control, then leave active colocation or the permitted layer. Input
+   must be rejected and the peer stream must close.
+7. Rejoin/reconnect and require a fresh stream/negotiation rather than reusing
+   stale input or capture authority.
+8. Close/retract the shared window and confirm tracks, peers, capture grants,
+   and input gates are gone. A new share must start signed out in a new
+   temporary partition.
+
+On every Electron bump, remeasure both the shared guest's
+`will-attach-webview` partition rewrite and exact-frame `WebFrameMain` capture,
+in addition to the ordinary panel empirical contracts at the top of this guide.
+
 ## Recent PR Invariants to Preserve
 
 - PR #23 added runtime hot loading, module contexts, hook ownership, dependency checks, HMR, state carry-over, and fault isolation. New code must follow the hot-reload rules above.
@@ -696,3 +1062,10 @@ capture the element and read the guest's cookies).
   guest's whole full-screen cycle; no context-menu item may use a `role`; and the
   forwarded-key allowlist stays in the main process so a module cannot ask it to
   relay arbitrary keystrokes out of a page.
+- PR #220 added the separate `core.browser:shared` owner-authoritative stream.
+  Preserve ordinary-panel privacy, the three-field public descriptor,
+  owner-local URL/session/surface state, fresh non-persistent shared partitions,
+  signed/bounded signaling and input, one-shot exact-frame capture grants, and
+  fail-closed revocation on pause, retract, surface change, permission loss,
+  reload, and teardown. Do not imply the current product has TURN, recording,
+  shared clipboard/file transfer, per-viewer control, or session recovery.
