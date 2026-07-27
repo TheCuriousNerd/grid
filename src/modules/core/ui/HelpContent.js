@@ -312,7 +312,8 @@ const BUILT_IN_HELP_PAGES = [
         icon: '🖥️',
         title: 'Cyberdeck',
         blurb: 'Your profile, avatar, camera, settings, keybinds, live modules, and local data.',
-        keywords: ['cyberdeck', 'profile', 'avatar', 'camera', 'fov', 'field of view', 'first person',
+        keywords: ['cyberdeck', 'profile', 'avatar', 'disc', 'pattern', 'signature', 'effect', 'glow',
+            'bloom', 'camera', 'fov', 'field of view', 'first person',
             'third person', 'walk mode', 'fly mode', 'module manager', 'install', 'reload', 'data',
             'storage', 'transfer', 'settings', 'preferences', 'keybinds', 'rebind', 'widgets',
             'module settings', 'startup', 'plaza', 'sound', 'volume', 'audio', 'microphone',
@@ -323,8 +324,24 @@ const BUILT_IN_HELP_PAGES = [
             <ul>
                 <li><strong>Profile</strong> — edit your display name and bio, inspect your public identity,
                     upgrade a passwordless guest, change your password, or export an encrypted profile backup.</li>
-                <li><strong>Avatar</strong> — shape your identity disc with Classic, Data, Relay, or Orbit
-                    patterns; tune its shell, secondary glow, forward marker, detail, motion, and Identity glow.
+                <li><strong>Avatar</strong> — shape your identity disc from a gallery of patterns, each
+                    previewed in your own colors. <strong>Signature</strong> is generated from your public
+                    key, so no other identity can produce it. Your key first picks a structure — Telemetry,
+                    Bold, Weave, Strata, Burst, Constellation, Orbital, Sector, Nested, or Split — and then
+                    fills in its details, so two people usually differ in kind rather than only in degree.
+                    The variant readout names the structure you landed on; rerolling walks to a different
+                    arrangement of the same key, and peers rebuild it locally rather than receiving the
+                    layout. Layer an
+                    <strong>ambient effect</strong> over any pattern — Bloom, Pulse, Scan, Echo, Flicker,
+                    Column, or Satellites — and scale them all with Intensity. Effects run on their own
+                    clock, so a frozen pattern with a live effect is a valid combination.
+                    <strong>Animation</strong> sets how the tracks move: Motion is the speed, and Steady,
+                    Sway, Tick, Drift, or Surge is the manner. Direction flips every track at once, and
+                    Hover is how far the disc breathes up and down — take it to zero to sit perfectly
+                    still. Then tune shell, secondary glow, forward marker and its opacity, detail,
+                    and Identity glow. <strong>Saved discs</strong> keeps a configuration you like on
+                    this device — a saved Signature keeps its variant, so it rebuilds exactly, and
+                    nothing is published until you apply one.
                     Identity glow colors the primary tracks and public profile color; Shell colors the physical
                     rim; Secondary glow colors supporting data tracks; Forward marker colors the facing dot.
                     Reset disc signature restores Relay with a graphite shell, an Identity-glow-derived secondary

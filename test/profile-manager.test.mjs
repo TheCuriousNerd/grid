@@ -256,7 +256,10 @@ test('encrypted profile backups import without exposing or changing the identity
             accent: '#00ffaa',
             marker: '#ff00ff',
             detail: 120,
-            motion: -4
+            motion: -4,
+            effect: 'scan',
+            glow: 140,
+            variant: 12
         }
     });
     const backup = await source.exportCurrentProfile();
@@ -275,7 +278,14 @@ test('encrypted profile backups import without exposing or changing the identity
         accent: '#00ffaa',
         marker: '#ff00ff',
         detail: 100,
-        motion: 0
+        motion: 0,
+        motionStyle: 'steady',
+        reverse: false,
+        bob: 100,
+        markerAlpha: 100,
+        effect: 'scan',
+        glow: 100,
+        variant: 12
     });
     assert.equal(destination._getRuntimeIdentity().publicKeyHex, original.profile.publicKey);
     assert.ok(!JSON.stringify(backup).includes('privateKeyJwk'));

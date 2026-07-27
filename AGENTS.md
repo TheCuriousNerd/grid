@@ -1050,6 +1050,95 @@ in addition to the ordinary panel empirical contracts at the top of this guide.
   material-shader, and camera-effect systems. GC must consider every local
   profile and fail closed; custom shaders remain default-off, opt-in, bounded
   renderer inputs rather than general script execution.
+- The avatar-disc rework replaced two parallel drawing routines with one
+  catalog. `src/core/avatarDisc.js` owns the pattern styles, the ambient
+  effects, and `buildAvatarDiscLayers()`, which returns renderer-agnostic layer
+  descriptors; `AvatarEntity` rasterizes them into Three.js meshes and the
+  Cyberdeck preview rasterizes the same descriptors into SVG. Adding a pattern
+  is a catalog entry, never a second drawing routine. Preserve:
+  - The **`signature` pattern is derived from the owner's public key** (plus a
+    small `variant` integer) and must never be transmitted. Peers rebuild it
+    from the `publicKey` already in the presence payload, so the seeded RNG has
+    to stay synchronous, pure, and engine-stable — hence FNV-1a and mulberry32
+    rather than `crypto.subtle`. It is a layout seed, not a security primitive.
+  - Identity discs are built from **structural archetypes**, and the archetype
+    is the FIRST value drawn from the seeded stream. That ordering is load
+    bearing: `avatarDiscSignatureArchetype()` recovers it with a single draw so
+    the Cyberdeck can name what a reroll produced, and a test asserts the label
+    agrees with the geometry. Seeding parameters alone produced discs that all
+    read as concentric bands with a centre dot — variety has to come from
+    different structures, not from more numbers. Two properties are tested and
+    should stay tested: every archetype is reachable, and fewer than 10% of
+    discs fall below the density floor that made them look unfinished.
+  - `sanitizeLayer` lowers every authoring helper into one explicit form —
+    angular layers become a `marks` array whose entries carry their own
+    placement, radii, role, and opacity. Renderers must not re-derive spacing
+    or alternation; that is what lets a pattern place marks irregularly.
+  - The SVG preview draws **exact projected geometry**, not stroked dashes: a
+    horizontal circle projects to an ellipse and a circular arc to an
+    elliptical arc on it, so `A` commands reproduce the disc rather than
+    approximating it. Dash patterns cannot express per-mark placement at all.
+  - Non-identity patterns must **ignore the seed**, or two peers would disagree
+    about a disc the user authored.
+  - `MAX_AVATAR_DISC_PRIMITIVES` is a real budget, not a guideline: the
+    composed face is cloned onto the underside, so every primitive is drawn
+    twice on every disc in the room. Layers share one geometry and one material
+    per role; do not go back to a material per segment.
+  - Catalog order **is** the gallery's layout — the Cyberdeck emits a group
+    heading whenever the group changes as it walks the list, so a style filed
+    away from its group strands a heading. A test holds this.
+  - Motion has a speed (`motion`) and a manner (`motionStyle`), and the two
+    are separate on purpose. `applyAvatarDiscMotionStyle` maps an accumulated
+    angle onto a displayed rotation and `avatarDiscMotionRate` shapes the rate;
+    both renderers call them, so a style cannot come to mean two things. Layers
+    keep their own accumulated angle rather than their displayed rotation —
+    that is what lets `tick`/`sway` change style or direction mid-flight
+    without losing their place. Rates must stay non-negative: direction is the
+    `reverse` flag's job, not a rate that goes through zero.
+  - `setAvatarDisc` classifies what changed before it does anything.
+    Motion fields are read live by the update loop and must NOT rebuild;
+    colour fields only retint. A rebuild discards the accumulated angles, so
+    rebuilding on a motion change snaps every track back to its authored start
+    — the exact thing the accumulated angle exists to prevent. The rebuilds
+    that do have to happen carry the angles across by position.
+  - An eccentric layer's offset group is the PARENT of its spin group. Nested
+    the other way the layer orbits the disc origin in 3D while the SVG preview
+    — which pivots at the layer centre — shows it spinning in place.
+  - Seeded opacity comes off an eight-rung ladder (`alpha()` in the signature
+    context), because renderers share one material per (role, opacity) pair
+    and a continuous draw mints a material per mark. Authored catalog values
+    never pass through it and stay exact.
+  - Saved discs live in core.ui's profile-scoped `grid.storage`, not in the
+    profile, and are re-normalized on read so a preset written before a schema
+    field existed comes back complete.
+  - Appearance no longer rides the 10 Hz tick. `PresenceManager` splits the
+    broadcast: a motion tick carries `MOTION_FIELDS` only, and the complete
+    presence goes out on change, when a peer joins, on reconnect, and on the
+    `APPEARANCE_HEARTBEAT_MS` heartbeat. Measured 10.1 KB/s → 3.7 KB/s per
+    peer, and — the reason it was done — appearance size no longer multiplies
+    by ten, so the disc schema is free to grow.
+    Three invariants hold this together:
+    - **The receiver MERGES.** `_handlePresenceUpdate` folds each payload onto
+      the stored record. Replacing would blank a peer's name, colour, disc and
+      activity nine ticks in ten — and `activity` is what decides both avatar
+      visibility and whether a peer may re-seed bytes (`_mayReseedInSpace`).
+    - **The first broadcast of a session is always complete**, as is the first
+      one after a reconnect. A peer cannot interpolate someone it has never
+      been introduced to.
+    - **No revision counter on the wire.** A per-session counter resets when
+      the manager is rebuilt — a module reload is enough — so a receiver
+      cannot treat it as monotonic. If appearance ever outgrows what a
+      heartbeat should carry (a user-composed disc would), the answer is a
+      content hash plus a request for the body, not a counter.
+    Motion coordinates are rounded on the wire (millimetres, milliradians);
+    an unrounded double is ~19 characters of precision nothing resolves.
+    The remaining per-tick cost is dominated by `publicKey`, 132 characters
+    on every packet. Replacing it with a session-scoped id is the next lever,
+    and it is a protocol change: presence is keyed by public key throughout,
+    including across the mesh relay.
+  - An unknown or missing `effect` / `motionStyle` resolves to the inert
+    default, so profiles written before either existed keep looking and moving
+    exactly the way they did.
 - PR #155 added the in-Grid browser panel: a real `<webview>` guest in a managed
   window that composites and hit-tests through the CSS3D underlay. The follow-up
   work moved it to `core.browser`, took Electron to 43, and added full screen
