@@ -3,6 +3,7 @@
 // every name here, which is the surface other code and the tests use.
 
 export const DEFAULT_START_URL = 'https://duckduckgo.com/';
+export const DEFAULT_SEARCH_URL = 'https://duckduckgo.com/?q=';
 
 // Mirrors electron/browser-urls.js sanitizeBrowserUrl. The Electron main
 // process re-validates authoritatively either way; this copy exists because the
@@ -28,6 +29,37 @@ export function normalizeWebUrl(input) {
     } catch {
         return null;
     }
+}
+
+// Resolve text submitted through the browser's address bar. Explicit web URLs,
+// recognizable hostnames, IP literals, localhost, and host:port shorthand
+// navigate directly. Everything else becomes a DuckDuckGo query, matching the
+// behavior users expect from a browser omnibox without weakening the URL
+// sanitizer used by persistence and privileged open paths.
+export function resolveBrowserInput(input) {
+    if (typeof input !== 'string') return null;
+    const trimmed = input.trim();
+    if (!trimmed || trimmed.length > 2048) return null;
+
+    const normalized = normalizeWebUrl(trimmed);
+    if (normalized) {
+        const explicitWebScheme = /^https?:\/\//i.test(trimmed);
+        const hostPortShorthand = /^[^/?#@\s]+:\d+(?:[/?#]|$)/.test(trimmed);
+        let recognizableHost = false;
+        try {
+            const { hostname } = new URL(normalized);
+            recognizableHost = hostname === 'localhost'
+                || hostname.endsWith('.localhost')
+                || hostname.includes('.')
+                || hostname.startsWith('[');
+        } catch {
+            // normalizeWebUrl already parsed this value; this only keeps the
+            // address-bar resolver fail-closed if that contract ever changes.
+        }
+        if (explicitWebScheme || hostPortShorthand || recognizableHost) return normalized;
+    }
+
+    return normalizeWebUrl(`${DEFAULT_SEARCH_URL}${encodeURIComponent(trimmed)}`);
 }
 
 // Does this address name the local machine? A browser panel refuses those —

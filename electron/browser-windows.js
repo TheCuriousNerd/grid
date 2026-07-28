@@ -20,7 +20,7 @@ import { fileURLToPath } from 'url';
 
 import { copyGuestText, showGuestContextMenu } from './browser-menu.js';
 import { isMaterialPopupDisposition, takePopupToken } from './browser-popup-policy.js';
-import { sanitizeBrowserUrl, sanitizeGuestUrl } from './browser-urls.js';
+import { resolveBrowserInput, sanitizeBrowserUrl, sanitizeGuestUrl } from './browser-urls.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -408,7 +408,7 @@ export function setupExternalBrowserWindows({
         if (!contents || contents.isDestroyed()) return shellState(shell);
         switch (payload.action) {
             case 'navigate': {
-                const url = sanitizeBrowserUrl(payload.url);
+                const url = resolveBrowserInput(payload.url);
                 if (url) {
                     shell.lastError = null;
                     loadContentUrl(shell, url);

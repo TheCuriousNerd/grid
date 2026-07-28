@@ -30,6 +30,7 @@
 //     cannot replace this and this cannot replace the PAC.
 
 const MAX_URL_LENGTH = 2048;
+export const DEFAULT_SEARCH_URL = 'https://duckduckgo.com/?q=';
 
 // Accept only web URLs. Scheme-less input ("example.com", "localhost:5173")
 // is promoted to https://; every other scheme (javascript:, file:, data:,
@@ -59,6 +60,36 @@ export function sanitizeBrowserUrl(input) {
     if (url.protocol !== 'http:' && url.protocol !== 'https:') return null;
     if (!url.hostname) return null;
     return url.toString();
+}
+
+// User-entered toolbar text is an omnibox input, not a privileged open
+// request. Navigate recognizable web addresses directly and safely turn plain
+// text into a search URL. Callers that already require an address must continue
+// to use sanitizeBrowserUrl().
+export function resolveBrowserInput(input) {
+    if (typeof input !== 'string') return null;
+    const trimmed = input.trim();
+    if (!trimmed || trimmed.length > MAX_URL_LENGTH) return null;
+
+    const normalized = sanitizeBrowserUrl(trimmed);
+    if (normalized) {
+        const explicitWebScheme = /^https?:\/\//i.test(trimmed);
+        const hostPortShorthand = /^[^/?#@\s]+:\d+(?:[/?#]|$)/.test(trimmed);
+        let recognizableHost = false;
+        try {
+            const { hostname } = new URL(normalized);
+            recognizableHost = hostname === 'localhost'
+                || hostname.endsWith('.localhost')
+                || hostname.includes('.')
+                || hostname.startsWith('[');
+        } catch {
+            // sanitizeBrowserUrl already parsed this value; keep this resolver
+            // fail-closed if that contract changes.
+        }
+        if (explicitWebScheme || hostPortShorthand || recognizableHost) return normalized;
+    }
+
+    return sanitizeBrowserUrl(`${DEFAULT_SEARCH_URL}${encodeURIComponent(trimmed)}`);
 }
 
 // Parse an IPv4 literal the way inet_aton (and therefore Chromium) does:
