@@ -65,7 +65,7 @@ jobs:
         if: steps.build.outcome == 'success'
         id: diff
         continue-on-error: true
-        run: git diff --check >> pr239-workflow.log 2>&1
+        run: git diff --check -- . ':(exclude)pr239-workflow.log' >> pr239-workflow.log 2>&1
       - name: Record outcome
         if: always()
         shell: bash
