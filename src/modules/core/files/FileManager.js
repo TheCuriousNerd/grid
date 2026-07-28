@@ -5007,8 +5007,8 @@ export class FileManager {
         const rates = { upload: 0, download: 0 };
         for (const sample of this._rateSamples) rates[sample.direction] += sample.bytes / 5;
         // Usage totals only need manifests. Avoid one HEAD request per file on
-        // every Overview refresh; availability is resolved by Space Files on
-        // its slower cache cycle.
+        // every Overview refresh; availability is resolved by the file runtime
+        // on its slower cache cycle.
         const files = this._collectCurrentSpaceFileManifests();
         const unique = new Map();
         let logical = 0;

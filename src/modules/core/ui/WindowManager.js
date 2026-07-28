@@ -1,6 +1,11 @@
 import * as THREE from 'three';
 import { CSS3DRenderer, CSS3DObject } from 'three/addons/renderers/CSS3DRenderer.js';
 import { WINDOW_WORLD_SCALE } from '../entities/default/WindowEntity.js';
+import {
+    DEFAULT_MAXIMIZE_WINDOWS_EDGE_TO_EDGE,
+    MAXIMIZE_WINDOWS_EDGE_TO_EDGE_SETTING,
+    normalizeMaximizeWindowsEdgeToEdge
+} from './WindowPreferences.js';
 
 export const PRIVATE_WINDOW_ANCHOR_KIND = 'core:private-window';
 // Punch meshes render only on this layer, enabled solely on the main render
@@ -16,6 +21,11 @@ const DESKTOP_WINDOW_MARGIN = 20;
 // Long enough that a resize drag is one commit rather than one per frame, short
 // enough that letting go feels like it took effect.
 const WINDOW_RESIZE_COMMIT_DELAY = 200;
+const WINDOW_EDGE_RESIZE_HANDLE_SIZE = 7;
+// Electron guests need measured clearance from a press target or Chromium
+// reroutes the subsequent motion into the guest process.
+const ELECTRON_GUEST_RESIZE_CLEARANCE = 9;
+const WINDOW_BODY_VERTICAL_PADDING = ELECTRON_GUEST_RESIZE_CLEARANCE + 1;
 const MAXIMIZE_ICON =
     '<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" ' +
     'stroke-width="2.5" stroke-linejoin="round" aria-hidden="true">' +
@@ -223,7 +233,7 @@ function projectedWindowBounds(position, rect, camera) {
  * ui.api.createWindow({ title, content, x, y, width, resizable,
  * placeable, privatePlacement }) returns a
  * handle. Every window gets the same chrome: a draggable title bar, focus
- * z-ordering, an optional native resize handle, minimize and close buttons,
+ * z-ordering, optional edge/native-corner resize handles, minimize and close buttons,
  * and a cube-shaped toggle that places the window into 3D space as a
  * core:window entity — synced like any other entity, so other users see it
  * (as a titled placeholder panel). Minimized desktop windows become compact
@@ -321,6 +331,8 @@ export class WindowManager {
         // so the UI never gains a visible taskbar/background strip.
         this.minimizedDock = null;
         this.styleEl = null;
+        this.maximizeWindowsEdgeToEdge = DEFAULT_MAXIMIZE_WINDOWS_EDGE_TO_EDGE;
+        this.maximizeWindowSettingRevision = 0;
     }
 
     // previousKinds: window-kind registry carried across a ui hot reload,
@@ -396,6 +408,22 @@ export class WindowManager {
             }
         };
         window.addEventListener('resize', this._onResize);
+
+        const loadedSettingRevision = this.maximizeWindowSettingRevision;
+        Promise.resolve(
+            this.grid.modules.get('core.storage')?.api?.getUserSettings?.()
+        ).then((settings) => {
+            if (this._destroyed
+                || this.maximizeWindowSettingRevision !== loadedSettingRevision) return;
+            this._setMaximizeWindowsEdgeToEdge(
+                settings?.[MAXIMIZE_WINDOWS_EDGE_TO_EDGE_SETTING]
+            );
+        }).catch(() => {});
+        this.grid.modules.on('settings:changed', ({ key, value } = {}) => {
+            if (key !== MAXIMIZE_WINDOWS_EDGE_TO_EDGE_SETTING) return;
+            this.maximizeWindowSettingRevision++;
+            this._setMaximizeWindowsEdgeToEdge(value);
+        });
 
         // Capture phase so the world (camera zoom, drag distance) never
         // sees wheel input aimed at a placed window.
@@ -2125,19 +2153,41 @@ export class WindowManager {
         // below its content size, at which point overflow:auto kicks in.
         const body = document.createElement('div');
         body.className = 'grid-window-body';
-        body.style.cssText = 'padding:10px 12px;overflow:auto;flex:1 1 auto;min-height:0;';
+        // Reserve an actual frame strip for resizable-window grips so they do
+        // not cover the body's own scrollbars. The body's 10px/12px padding
+        // then keeps embedded Electron guests beyond the measured clearance.
+        const resizeFrame = resizable
+            ? `margin:0 ${WINDOW_EDGE_RESIZE_HANDLE_SIZE}px ${WINDOW_EDGE_RESIZE_HANDLE_SIZE}px;`
+            : '';
+        body.style.cssText =
+            `padding:${WINDOW_BODY_VERTICAL_PADDING}px 12px;${resizeFrame}` +
+            'overflow:auto;flex:1 1 auto;min-height:0;';
         if (content) body.appendChild(content);
         el.appendChild(body);
 
+        const resizeHandles = {};
         if (resizable) {
+            // Keep Chromium's familiar bottom-right native corner while adding
+            // full edge targets. CSS `resize` cannot expose the other edges.
             el.style.resize = 'both';
             el.style.overflow = 'hidden';
             el.style.minWidth = `${minWidth}px`;
             el.style.minHeight = `${minHeight}px`;
+            for (const edge of ['left', 'right', 'bottom']) {
+                const handle = document.createElement('div');
+                handle.className = 'grid-window-resize-handle';
+                handle.dataset.edge = edge;
+                handle.setAttribute('role', 'separator');
+                handle.setAttribute('aria-label', `Resize window from ${edge} edge`);
+                handle.setAttribute('aria-orientation', edge === 'bottom' ? 'horizontal' : 'vertical');
+                el.appendChild(handle);
+                resizeHandles[edge] = handle;
+            }
         }
 
         const win = {
             el, body, header, titleEl, title, resizable, kind, params,
+            minWidth, minHeight, resizeHandles,
             desktopWidth: width,
             desktopHeight: height || 200,
             placeable: isPlaceable,
@@ -2149,11 +2199,13 @@ export class WindowManager {
             prev2D: null,
             minimized: false,
             minimizedEl: null,
-            // Resizing is the native CSS `resize` handle, which has no JS event
-            // and no gesture end. A ResizeObserver plus a trailing debounce is
-            // how a settled size becomes a commit; see _onWindowElementResize.
+            // The native CSS corner has no JS gesture end. A ResizeObserver
+            // plus a trailing debounce commits that path; explicit edge grips
+            // commit on release through the same size boundary.
             resizeObserver: null,
             resizeTimer: null,
+            resizeShield: null,
+            finishEdgeResize: null,
             // The rect to go back to when a maximized window is restored. Its
             // presence IS the maximized flag.
             preMaximize: null,
@@ -2358,6 +2410,11 @@ export class WindowManager {
 
         document.body.appendChild(el);
         this.windows.add(win);
+        for (const [edge, handle] of Object.entries(resizeHandles)) {
+            handle.addEventListener('mousedown', (event) => {
+                this._beginEdgeResize(win, edge, event);
+            });
+        }
         this._clampDesktopWindow(win);
         // Observed for the window's whole life, not only while placed: a desktop
         // resize has to refresh the fallback dimensions too, and one
@@ -2378,8 +2435,170 @@ export class WindowManager {
         return win;
     }
 
-    // The native resize handle produces no JS event and no gesture end, so a
-    // settled size is inferred from the observer going quiet. Trailing debounce,
+    _placedWindowResizePoint(win, clientX, clientY) {
+        if (!win?.cssObj || !win.entityId) return null;
+        const scene = this.grid.modules.get('core.scene');
+        const camera = scene?.api?.getRenderCamera?.() || scene?.renderCamera || scene?.camera;
+        if (!camera) return null;
+        const canvas = scene?.renderer?.domElement || this.fallbackCanvas;
+        const bounds = canvas?.getBoundingClientRect?.() || {
+            left: 0,
+            top: 0,
+            width: window.innerWidth,
+            height: window.innerHeight
+        };
+        const viewportWidth = finiteDimension(bounds.width, window.innerWidth);
+        const viewportHeight = finiteDimension(bounds.height, window.innerHeight);
+        const x = ((Number(clientX) - (Number(bounds.left) || 0)) / viewportWidth) * 2 - 1;
+        const y = -((Number(clientY) - (Number(bounds.top) || 0)) / viewportHeight) * 2 + 1;
+
+        camera.updateWorldMatrix?.(true, false);
+        this.placedWindowRaycaster.setFromCamera(new THREE.Vector2(x, y), camera);
+        win.cssObj.updateMatrixWorld?.(true);
+        const matrix = win.cssObj.matrixWorld;
+        if (!matrix || Math.abs(matrix.determinant?.() ?? 0) < 1e-12) return null;
+
+        this.placedWindowInverseMatrix.copy(matrix).invert();
+        this.placedWindowLocalOrigin.copy(this.placedWindowRaycaster.ray.origin)
+            .applyMatrix4(this.placedWindowInverseMatrix);
+        this.placedWindowLocalDirection.copy(this.placedWindowRaycaster.ray.direction)
+            .transformDirection(this.placedWindowInverseMatrix);
+        const denominator = this.placedWindowLocalDirection.z;
+        if (Math.abs(denominator) < 1e-9) return null;
+        const distanceAlongLocalRay = -this.placedWindowLocalOrigin.z / denominator;
+        if (distanceAlongLocalRay < 0) return null;
+        this.placedWindowLocalPoint.copy(this.placedWindowLocalDirection)
+            .multiplyScalar(distanceAlongLocalRay)
+            .add(this.placedWindowLocalOrigin);
+        return {
+            x: this.placedWindowLocalPoint.x,
+            // DOM pixels grow downward while the CSS3D plane's local Y grows up.
+            y: -this.placedWindowLocalPoint.y
+        };
+    }
+
+    _beginEdgeResize(win, edge, event) {
+        if (!win?.resizable || !this.windows.has(win) || win.preMaximize !== null
+            || event?.button !== 0) return false;
+        event.preventDefault?.();
+        event.stopPropagation?.();
+
+        const rect = win.el.getBoundingClientRect?.() || {};
+        const startWidth = finiteDimension(
+            win.el.offsetWidth,
+            win.el.clientWidth,
+            Number.parseFloat(win.el.style.width),
+            win.desktopWidth
+        );
+        const startHeight = finiteDimension(
+            win.el.offsetHeight,
+            win.el.clientHeight,
+            Number.parseFloat(win.el.style.height),
+            win.desktopHeight
+        );
+        const startLeft = Number.isFinite(Number(rect.left))
+            ? Number(rect.left)
+            : Number.parseFloat(win.el.style.left) || 0;
+        const startScreen = {
+            x: Number(event.clientX) || 0,
+            y: Number(event.clientY) || 0
+        };
+        const startPlaced = win.entityId
+            ? this._placedWindowResizePoint(win, startScreen.x, startScreen.y)
+            : null;
+        const cursor = edge === 'bottom' ? 'ns-resize' : 'ew-resize';
+
+        // A browser guest can steal all motion after the initial edge press.
+        // A temporary top-level shield owns the rest of this one gesture in
+        // both desktop and CSS3D forms, then disappears on release.
+        win.finishEdgeResize?.();
+        const shield = document.createElement('div');
+        shield.className = 'grid-window-resize-shield';
+        shield.style.cursor = cursor;
+        document.body.appendChild(shield);
+        win.resizeShield = shield;
+
+        const move = (moveEvent) => {
+            if (!this.windows.has(win)) return;
+            moveEvent.preventDefault?.();
+            moveEvent.stopPropagation?.();
+            let deltaX = (Number(moveEvent.clientX) || 0) - startScreen.x;
+            let deltaY = (Number(moveEvent.clientY) || 0) - startScreen.y;
+            if (win.entityId && startPlaced) {
+                const current = this._placedWindowResizePoint(
+                    win,
+                    moveEvent.clientX,
+                    moveEvent.clientY
+                );
+                if (current) {
+                    // A CSS3DObject is centered on its anchor. Doubling the
+                    // local-plane delta keeps the dragged edge under the
+                    // pointer while the opposite edge expands symmetrically.
+                    deltaX = (current.x - startPlaced.x) * 2;
+                    deltaY = (current.y - startPlaced.y) * 2;
+                }
+            }
+
+            const maxWidth = Math.max(
+                win.minWidth,
+                Number.parseFloat(win.el.style.maxWidth)
+                    || window.innerWidth - DESKTOP_WINDOW_MARGIN * 2
+            );
+            const maxHeight = Math.max(
+                win.minHeight,
+                Number.parseFloat(win.el.style.maxHeight)
+                    || window.innerHeight - DESKTOP_WINDOW_MARGIN * 2
+            );
+            if (edge === 'left' || edge === 'right') {
+                const requested = edge === 'left'
+                    ? startWidth - deltaX
+                    : startWidth + deltaX;
+                const width = THREE.MathUtils.clamp(requested, win.minWidth, maxWidth);
+                win.el.style.width = `${Math.round(width)}px`;
+                if (!win.entityId && edge === 'left') {
+                    win.el.style.left = `${Math.round(startLeft + startWidth - width)}px`;
+                }
+            } else {
+                const height = THREE.MathUtils.clamp(
+                    startHeight + deltaY,
+                    win.minHeight,
+                    maxHeight
+                );
+                win.el.style.height = `${Math.round(height)}px`;
+            }
+            this.placedWindowOcclusionDirty = true;
+        };
+
+        const finish = () => {
+            window.removeEventListener('mousemove', move);
+            window.removeEventListener('mouseup', finish);
+            window.removeEventListener('blur', finish);
+            shield.removeEventListener?.('mousemove', move);
+            shield.removeEventListener?.('mouseup', finish);
+            shield.remove();
+            if (win.resizeShield === shield) win.resizeShield = null;
+            if (win.finishEdgeResize === finish) win.finishEdgeResize = null;
+            if (!this.windows.has(win)) return;
+            this._cancelWindowSizeCommit(win);
+            this._commitWindowSize(win);
+            if (!win.entityId) this._clampDesktopWindow(win);
+        };
+
+        win.finishEdgeResize = finish;
+        shield.addEventListener('mousemove', move);
+        shield.addEventListener('mouseup', finish);
+        window.addEventListener('mousemove', move);
+        window.addEventListener('mouseup', finish);
+        // A mouse release outside the app is not guaranteed to return to this
+        // window. Blur is the cancellation seam that prevents the full-screen
+        // guest shield from surviving an abandoned gesture.
+        window.addEventListener('blur', finish);
+        return true;
+    }
+
+    // The native corner produces no JS event and no gesture end, so a settled
+    // size is inferred from the observer going quiet. Edge grips finish
+    // explicitly but share this path while moving. Trailing debounce,
     // in the house style (cf. SpaceManager._schedulePersist): a drag collapses to
     // one commit, which matters because every broadcast bumps a world revision
     // and peers hard-fail on revision gaps.
@@ -2400,8 +2619,8 @@ export class WindowManager {
 
     // Fill the viewport, or go back to the previous rect. Only for desktop
     // windows: a placed window's size is its shape in the world, and "the
-    // viewport" means nothing to it — the 3D form keeps the native handle and
-    // the maximize control is hidden while placed, exactly like minimize.
+    // viewport" means nothing to it — the 3D form keeps its resize grips and
+    // native corner, while the maximize control is hidden exactly like minimize.
     _toggleMaximize(win, { maximized = null } = {}) {
         if (!win?.el || !this.windows.has(win) || !win.resizable) return false;
         if (win.entityId) return false;
@@ -2437,16 +2656,49 @@ export class WindowManager {
     // Fill the viewport, inset by the same margin _clampDesktopWindow uses so
     // maximized and clamped agree on how large a window may be.
     _applyMaximizedRect(win) {
-        win.el.style.left = `${DESKTOP_WINDOW_MARGIN}px`;
-        win.el.style.top = `${DESKTOP_WINDOW_MARGIN}px`;
-        win.el.style.width = `${Math.max(80, window.innerWidth - DESKTOP_WINDOW_MARGIN * 2)}px`;
-        win.el.style.height = `${Math.max(80, window.innerHeight - DESKTOP_WINDOW_MARGIN * 2)}px`;
+        const margin = this.maximizeWindowsEdgeToEdge ? 0 : DESKTOP_WINDOW_MARGIN;
+        const width = Math.max(80, window.innerWidth - margin * 2);
+        const height = Math.max(80, window.innerHeight - margin * 2);
+        win.el.style.left = `${margin}px`;
+        win.el.style.top = `${margin}px`;
+        win.el.style.width = `${width}px`;
+        win.el.style.height = `${height}px`;
+        // The ordinary desktop limits reserve the standard margin. Override
+        // them while maximized so the edge-to-edge option can truly reach the
+        // viewport boundary rather than being capped at the inset size.
+        win.el.style.maxWidth = `${width}px`;
+        win.el.style.maxHeight = `${height}px`;
+        win.el.dataset.gridWindowEdgeToEdge = String(
+            this.maximizeWindowsEdgeToEdge
+        );
+    }
+
+    _setMaximizeWindowsEdgeToEdge(value) {
+        const next = normalizeMaximizeWindowsEdgeToEdge(value);
+        if (next === this.maximizeWindowsEdgeToEdge) return false;
+        this.maximizeWindowsEdgeToEdge = next;
+        for (const win of this.windows) {
+            if (win.preMaximize !== null && !win.entityId && !win.minimized) {
+                this._applyMaximizedRect(win);
+            }
+        }
+        return true;
     }
 
     _syncMaximizeChrome(win) {
         const button = win?.maximizeBtn;
         if (!button) return;
         const maximized = win.preMaximize !== null;
+        if (win.el?.dataset) win.el.dataset.gridWindowMaximized = String(maximized);
+        if (!maximized && win.el?.dataset) win.el.dataset.gridWindowEdgeToEdge = 'false';
+        // The custom grips are disabled through CSS while maximized. Keep the
+        // native bottom-right corner in the same state so it cannot produce a
+        // resized-but-still-maximized intermediate rect.
+        if (win.el?.style) {
+            win.el.style.resize = maximized
+                ? 'none'
+                : win.resizable ? 'both' : 'none';
+        }
         button.innerHTML = maximized ? RESTORE_ICON : MAXIMIZE_ICON;
         button.title = maximized ? 'Restore' : 'Maximize';
         button.setAttribute('aria-label', button.title);
@@ -2540,6 +2792,47 @@ export class WindowManager {
         style.textContent = `
             .grid-window { display: flex; flex-direction: column; }
             .grid-window[hidden] { display: none; }
+            .grid-window-resize-handle {
+                position: absolute;
+                z-index: 2147483646;
+                display: block;
+                touch-action: none;
+                user-select: none;
+            }
+            .grid-window-resize-handle[data-edge="left"] {
+                top: 6px;
+                bottom: 16px;
+                left: 0;
+                width: ${WINDOW_EDGE_RESIZE_HANDLE_SIZE}px;
+                cursor: ew-resize;
+            }
+            .grid-window-resize-handle[data-edge="right"] {
+                top: 6px;
+                right: 0;
+                bottom: 16px;
+                width: ${WINDOW_EDGE_RESIZE_HANDLE_SIZE}px;
+                cursor: ew-resize;
+            }
+            .grid-window-resize-handle[data-edge="bottom"] {
+                right: 16px;
+                bottom: 0;
+                left: ${WINDOW_EDGE_RESIZE_HANDLE_SIZE}px;
+                height: ${WINDOW_EDGE_RESIZE_HANDLE_SIZE}px;
+                cursor: ns-resize;
+            }
+            .grid-window[data-grid-window-maximized="true"] > .grid-window-resize-handle {
+                pointer-events: none;
+            }
+            .grid-window[data-grid-window-edge-to-edge="true"] {
+                border-radius: 0 !important;
+            }
+            .grid-window-resize-shield {
+                position: fixed;
+                inset: 0;
+                z-index: 2147483647;
+                background: transparent;
+                user-select: none;
+            }
             .grid-window-body,
             .grid-window-body * {
                 scrollbar-width: thin;
@@ -2678,7 +2971,11 @@ export class WindowManager {
 
         if (win.minimized) this._restoreMinimized(win);
         else {
-            this._clampDesktopWindow(win);
+            if (win.preMaximize !== null && !win.entityId) {
+                this._applyMaximizedRect(win);
+            } else {
+                this._clampDesktopWindow(win);
+            }
             win.el.style.zIndex = `${++this.zCounter}`;
         }
         return true;
@@ -2772,6 +3069,7 @@ export class WindowManager {
         // window, and destroy() during a core.ui reload routes every window
         // through here.
         this._cancelWindowSizeCommit(win);
+        win.finishEdgeResize?.();
         win.resizeObserver?.disconnect?.();
         win.resizeObserver = null;
         this.placedWindowOcclusionDirty = true;
@@ -2897,7 +3195,7 @@ export class WindowManager {
             // depth. Move it farther from the camera until the larger free
             // region can contain the full projected panel, then cascade into
             // that region. This preserves both windows' controls without
-            // clipping the new panel's resize handle.
+            // clipping the new panel's resize edges.
             const highestHeaderTop = Math.min(...overlappingHeaders.map((headerRect) => headerRect.top));
             const lowestHeaderBottom = Math.max(...overlappingHeaders.map((headerRect) => headerRect.bottom));
             const availableAbove = highestHeaderTop - PLACED_WINDOW_HEADER_GAP - minTop;
@@ -3051,6 +3349,12 @@ export class WindowManager {
 
     _attachTo3D(win, entity) {
         if (win.minimized) this._restoreMinimized(win, { focus: false });
+        // Every attachment path must establish the same invariant as the place
+        // button: a world panel is never still marked as desktop-maximized.
+        // Adoption/undo can call this seam directly.
+        if (win.preMaximize !== null && !win.entityId) {
+            this._toggleMaximize(win, { maximized: false });
+        }
         // A measurement taken as a desktop window must not land as a placed one
         // (or the reverse, in _restoreTo2D): the two mean different things —
         // desktop fallbacks versus a replicated anchor size.
@@ -3065,9 +3369,9 @@ export class WindowManager {
         win.prev2D = { left: win.el.style.left, top: win.el.style.top };
         // Screen-position offsets would displace the element inside the 3D
         // transform space; CSS3DObject positions it via transform alone.
-        // The native resize handle keeps working under the 3D transform
-        // (hit-testing is transform-aware), so resizable windows stay
-        // resizable in the world — dragging it changes the element's pixel
+        // Resize grips remain live under the 3D transform and translate screen
+        // movement through the window's local plane; the native bottom-right
+        // corner remains available too. Either path changes the element's pixel
         // size, which is the window's shape in space.
         win.el.style.left = '';
         win.el.style.top = '';
@@ -3084,8 +3388,8 @@ export class WindowManager {
         win.privacyBtn.hidden = true;
         win.privacyBtn.disabled = true;
         win.minimizeBtn.hidden = true;
-        // A placed window is sized by its native handle; "fill the viewport"
-        // has no meaning for a plane in the world.
+        // A placed window is sized by its edges/corner; "fill the viewport" has
+        // no meaning for a plane in the world.
         win.maximizeBtn.hidden = true;
         win.maximizeBtn.disabled = true;
 

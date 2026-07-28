@@ -701,8 +701,8 @@ async function candidateFromModuleDrop(snapshot) {
  *   uninstall for external modules, and install-from-URL. Rows drag out
  *   into the space as core:module "chips" (ModuleEntity) that behave like
  *   regular objects; drag a chip back onto the tab to reclaim it.
- * - Data: local-only traffic, storage, current-space file progress, model
- *   preview limits, cache cleanup, and automatic download/storage-cap settings.
+ * - Data: local-only traffic and storage, model preview limits, cache cleanup,
+ *   and automatic download/storage-cap settings.
  *
  * Opened for another user (View Profile anywhere) it shows their profile
  * read-only, built from the roster and live presence.

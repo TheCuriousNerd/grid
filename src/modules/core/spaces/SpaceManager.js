@@ -3275,7 +3275,7 @@ export class SpaceManager {
         }
 
         // A placed window's pixel size travels on EVERY commit, not only the one
-        // that changed it. The owner resizes with the native resize handle, which
+        // that changed it. The owner can resize with the native corner, which
         // has no discrete gesture end, so a size commit is debounced and can be
         // missed — by a peer that was offline, or one whose delta was dropped.
         // Carrying the current size on every ordinary move/rotate/scale commit

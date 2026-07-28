@@ -58,6 +58,9 @@ import {
 } from '../src/core/mediaVolume.js';
 import { SettingsRegistry } from '../src/modules/core/ui/SettingsRegistry.js';
 import {
+    MAXIMIZE_WINDOWS_EDGE_TO_EDGE_SETTING
+} from '../src/modules/core/ui/WindowPreferences.js';
+import {
     MAX_ACTIONS_PER_OWNER,
     ModuleActionsRegistry
 } from '../src/modules/core/ui/ModuleActionsRegistry.js';
@@ -4226,6 +4229,37 @@ test('Cyberdeck Settings persists custom shader consent and flat image/PDF place
             payload: { key: 'spawnImagesAndPdfsFlat', value: true }
         }
     ]);
+});
+
+test('Cyberdeck General persists edge-to-edge maximized windows', async (t) => {
+    const harness = settingsHarness(t, {
+        settings: { [MAXIMIZE_WINDOWS_EDGE_TO_EDGE_SETTING]: true }
+    });
+    const pane = createGeneralPane(harness.grid);
+    await pane._ready;
+
+    const toggle = pane.querySelectorAll('input').find(
+        (input) => input.dataset.settingKey === MAXIMIZE_WINDOWS_EDGE_TO_EDGE_SETTING
+    );
+    const text = pane.querySelectorAll('div').map((element) => element.textContent);
+    assert.ok(text.includes('Windows'));
+    assert.ok(text.includes('Edge-to-edge maximized windows'));
+    assert.equal(toggle.checked, true);
+
+    toggle.checked = false;
+    toggle.dispatch('change');
+    await flush();
+    assert.deepEqual(harness.writes, [{
+        key: MAXIMIZE_WINDOWS_EDGE_TO_EDGE_SETTING,
+        value: false
+    }]);
+    assert.deepEqual(harness.events, [{
+        event: 'settings:changed',
+        payload: {
+            key: MAXIMIZE_WINDOWS_EDGE_TO_EDGE_SETTING,
+            value: false
+        }
+    }]);
 });
 
 test('Cyberdeck General exposes the persisted touch-control mode', async (t) => {
