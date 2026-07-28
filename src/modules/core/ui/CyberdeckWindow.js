@@ -3415,7 +3415,8 @@ export class CyberdeckWindow {
                 helpPages: helpPagesByOwner.get(row.id),
                 moduleActions: actionsByOwner.get(row.id),
                 violations: violationsById.get(row.id),
-                scan: this.grid.modules.getScanResult?.(row.id)
+                scan: this.grid.modules.getScanResult?.(row.id),
+                sourceScan: this.grid.modules.getInstalledSourceScanResult?.(row.id)
             }));
         }
         if (!externalRows.length) {
@@ -3437,7 +3438,8 @@ export class CyberdeckWindow {
                 helpPages: helpPagesByOwner.get(row.id),
                 moduleActions: actionsByOwner.get(row.id),
                 violations: violationsById.get(row.id),
-                scan: this.grid.modules.getScanResult?.(row.id)
+                scan: this.grid.modules.getScanResult?.(row.id),
+                sourceScan: this.grid.modules.getInstalledSourceScanResult?.(row.id)
             }));
         }
         if (!disabledRows.length) {
@@ -3881,6 +3883,27 @@ export class CyberdeckWindow {
                 .join('\n');
             nameLine.appendChild(badge);
         }
+        // A manual rescan of a loaded URL describes what that URL would load
+        // next, not necessarily the bytes running now. Show it separately so
+        // it can never clear or rewrite the live module's risk badge.
+        const sourceScanFindings = options.sourceScan?.findings;
+        if (sourceScanFindings?.some((finding) => finding.severity !== 'info')) {
+            const high = sourceScanFindings.filter(
+                (finding) => finding.severity === 'high').length;
+            const badge = document.createElement('span');
+            badge.className = 'cyb-mod-badge cyb-mod-badge-scan ' +
+                'cyb-mod-badge-source-scan ' +
+                (high ? 'cyb-mod-badge-error' : 'cyb-mod-badge-warn');
+            badge.textContent = high
+                ? `⚠ source: ${high} high-risk`
+                : '⚠ source scan';
+            badge.title =
+                'Latest installed URL source rescan (may differ from the module running now):\n' +
+                sourceScanFindings
+                    .map((finding) => `[${finding.severity}] ${finding.message}`)
+                    .join('\n');
+            nameLine.appendChild(badge);
+        }
 
         const sub = document.createElement('div');
         sub.className = 'cyb-mod-sub';
@@ -4134,10 +4157,12 @@ export class CyberdeckWindow {
     async _rescanModule(row) {
         await this._moduleOp(async () => {
             const result = await this.grid.modules.rescanInstalled(row.id);
-            this._notify(
-                `${row.id} rescan complete — ${summarizeScanFindings(result.findings)}`,
-                4000
-            );
+            const separateFromRuntime = row.installKind === 'url' &&
+                (row.state === 'active' || row.state === 'disabled');
+            this._notify(`${row.id} ${separateFromRuntime
+                ? 'installed URL rescan complete'
+                : 'rescan complete'} — ${summarizeScanFindings(result.findings)}` +
+                (separateFromRuntime ? '; running-module scan unchanged' : ''), 4000);
         });
     }
 
