@@ -54,7 +54,7 @@ export class VoiceManager {
         this.transmitMode = 'voice-activity';
         this.pushToTalkHeld = false;
 
-        // Devices and levels from Settings → Sound. An empty id means the
+        // Devices and levels from Settings → Hardware → Sound. An empty id means the
         // system default.
         this.inputDeviceId = '';
         this.outputDeviceId = '';
@@ -318,7 +318,7 @@ export class VoiceManager {
 
     // --- Devices and levels ---
 
-    /** Apply the device's stored sound preferences (Settings → Sound). */
+    /** Apply the device's stored sound preferences (Settings → Hardware → Sound). */
     applySoundPreferences(preferences = {}) {
         this.setMasterVolume(voiceOutputLevel(preferences));
         this.setTransmitMode(preferences[VOICE_TRANSMIT_MODE_SETTING]);
@@ -909,7 +909,7 @@ export class VoiceManager {
         this._applyRemoteVolume(peerId);
     }
 
-    // The device's voice level, from Settings → Sound. Multiplies whatever
+    // The device's voice level, from Settings → Hardware → Sound. Multiplies whatever
     // each peer was individually set to.
     setMasterVolume(volume) {
         const level = Number(volume);

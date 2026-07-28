@@ -495,8 +495,8 @@ test('module spawns and tracks desktop windows through the bridge', async (t) =>
     const closed = [];
     let nextId = 1;
     globalThis.gridDesktop = {
-        async openBrowserWindow(url) {
-            opened.push(url);
+        async openBrowserWindow(url, options = {}) {
+            opened.push({ url, options });
             return { id: nextId++, url };
         },
         async closeBrowserWindow(id) {
@@ -515,7 +515,9 @@ test('module spawns and tracks desktop windows through the bridge', async (t) =>
     await webBrowser.api.open('http://localhost:312/index.html', { mode: 'window' });
     await webBrowser.api.open(null, { mode: 'window' });
     assert.deepEqual(opened, [
-        'https://example.com/', 'http://localhost:312/index.html', DEFAULT_START_URL
+        { url: 'https://example.com/', options: { restore: false } },
+        { url: 'http://localhost:312/index.html', options: { restore: false } },
+        { url: DEFAULT_START_URL, options: { restore: true } }
     ]);
 
     await assert.rejects(() => webBrowser.api.open('file:///etc/passwd'), /http\(s\)/);
@@ -1002,6 +1004,8 @@ function createPanelDocument() {
 function createPanelBridge({ createFails = false, deferCreate = false } = {}) {
     const calls = { created: [], mounted: [], commands: [], destroyed: [], forgotten: [], cleared: 0 };
     const listeners = new Map();
+    const openTabListeners = new Map();
+    const pageActivatedListeners = new Map();
     const deferred = [];
     let counter = 0;
     const bridge = {
@@ -1021,6 +1025,10 @@ function createPanelBridge({ createFails = false, deferCreate = false } = {}) {
                     if (bridge.popOutFails) throw new Error('Too many browser windows are open');
                     return { poppedOut: true, id: 7, url: payload?.url || 'https://example.com/' };
                 }
+                if (action === 'open-window') {
+                    if (bridge.openWindowFails) throw new Error('Too many browser windows are open');
+                    return { openedWindow: true, id: 8, url: payload?.url || 'https://example.com/' };
+                }
                 return { attached: true };
             },
             async destroy(surfaceId) { calls.destroyed.push(surfaceId); return { destroyed: true }; },
@@ -1029,14 +1037,27 @@ function createPanelBridge({ createFails = false, deferCreate = false } = {}) {
             onState(surfaceId, callback) {
                 listeners.set(surfaceId, callback);
                 return () => listeners.delete(surfaceId);
+            },
+            onOpenTab(surfaceId, callback) {
+                openTabListeners.set(surfaceId, callback);
+                return () => openTabListeners.delete(surfaceId);
+            },
+            onPageActivated(surfaceId, callback) {
+                pageActivatedListeners.set(surfaceId, callback);
+                return () => pageActivatedListeners.delete(surfaceId);
             }
         },
         calls,
         popOutFails: false,
+        openWindowFails: false,
         /** Resolve every create() that is waiting, in order. */
         flushCreates() { for (const resolve of deferred.splice(0)) resolve(); },
         /** Push a main-process state object at a surface. */
         push(surfaceId, state) { listeners.get(surfaceId)?.(state); },
+        /** Ask the source surface to open a sanitized URL in its panel. */
+        openTab(surfaceId, url) { openTabListeners.get(surfaceId)?.(url); },
+        /** Report a mouse press inside the out-of-process guest. */
+        activatePage(surfaceId) { pageActivatedListeners.get(surfaceId)?.(); },
         surfaces: () => [...listeners.keys()]
     };
     return bridge;
@@ -1101,6 +1122,33 @@ test('a panel opens with tabs, and each tab is its own guest', async (t) => {
     assert.deepEqual(readPanelSession(grid).tabs, ['https://example.com/page']);
     assert.equal(readBrowsingHistory(grid)[0].title, 'Example');
 
+    await content._gridBrowserPanel.release();
+});
+
+test('links that request a new browsing context open as tabs in the same panel', async (t) => {
+    const { grid } = createStorageGrid();
+    globalThis.grid = grid;
+    t.after(() => { delete globalThis.grid; });
+    const bridge = createPanelBridge();
+    const content = buildBrowserGuestContent(
+        { url: 'https://source.example/' },
+        createPanelDocument(),
+        bridge
+    );
+    await settle();
+
+    bridge.openTab('surface-1', 'https://target.example/path');
+    await settle();
+    assert.deepEqual(bridge.calls.created.map((call) => ({
+        url: call.url,
+        persist: call.persist
+    })), [
+        { url: 'https://source.example/', persist: true },
+        { url: 'https://target.example/path', persist: true }
+    ]);
+    const hosts = content.findAll((node) => node.getAttribute('data-grid-browser-host'));
+    assert.deepEqual(hosts.map((host) => host.style.display), ['none', 'block']);
+    assert.equal(content._gridBrowserPanel.tabCount, 2);
     await content._gridBrowserPanel.release();
 });
 
@@ -1341,12 +1389,15 @@ test('a shared panel is ephemeral and exposes separate sharing and control toggl
         shareGeneration: 'generation_1234567890abcdef'
     }]);
     assert.deepEqual(activeSurfaces, ['surface-1']);
-    // The ⋯ menu remains, but a shared page cannot mint a private incognito
-    // tab, be handed to a private desktop window, or clear jars that are not
-    // its own — those items are present and dead.
+    // The ⋯ menu remains. A shared page cannot mint a private incognito tab,
+    // move its authenticated guest into a private jar, or clear other jars.
+    // The local owner may explicitly open only the current URL in a fresh
+    // desktop window; no shared cookies or device grants cross with it.
     const sharedIncognito = await browserMenuItem(content, 'New incognito tab');
     assert.equal(sharedIncognito.disabled, true);
-    const sharedPopOut = await browserMenuItem(content, 'Open in a desktop browser window');
+    const sharedNewWindow = await browserMenuItem(content, 'New browser window');
+    assert.equal(sharedNewWindow.disabled, false);
+    const sharedPopOut = await browserMenuItem(content, 'Move current tab to a browser window');
     assert.equal(sharedPopOut.disabled, true);
     const sharedClear = await browserMenuItem(content, 'Clear browsing data…');
     assert.equal(sharedClear.disabled, true);
@@ -1399,10 +1450,69 @@ test('a panel restores the pages it had open instead of a blank address bar', as
     await settle();
 
     assert.deepEqual(bridge.calls.created.map((c) => c.url),
-        ['https://one.example/', 'https://two.example/', 'https://three.example/']);
+        ['https://three.example/'],
+        'only the selected startup tab receives a guest');
     const hosts = content.findAll((node) => node.getAttribute('data-grid-browser-host'));
     // The tab the user was last looking at is the one shown.
     assert.deepEqual(hosts.map((node) => node.style.display), ['none', 'none', 'block']);
+
+    // A background tab gets its first guest at the moment the user selects it.
+    const chips = content.findAll((node) => node.getAttribute('role') === 'tab');
+    await chips[0].fire('click');
+    await settle();
+    assert.deepEqual(bridge.calls.created.map((c) => c.url),
+        ['https://three.example/', 'https://one.example/']);
+    assert.deepEqual(hosts.map((node) => node.style.display), ['block', 'none', 'none']);
+    await content._gridBrowserPanel.release();
+});
+
+test('the browser menu uses a centered zoom scrubber and closes when the page regains focus', async (t) => {
+    const { grid } = createStorageGrid();
+    globalThis.grid = grid;
+    t.after(() => { delete globalThis.grid; });
+    const doc = createPanelDocument();
+    const bridge = createPanelBridge();
+    const content = buildBrowserGuestContent({ url: 'https://example.com/' }, doc, bridge);
+    await settle();
+    bridge.push('surface-1', { url: 'https://example.com/', zoom: 0 });
+
+    await content.button('Browser menu').fire('click');
+    const menu = content.find((node) => node.getAttribute('role') === 'menu'
+        && node.getAttribute('aria-label') === 'Browser menu');
+    const slider = content.find((node) => node.getAttribute('aria-label') === 'Adjust page zoom');
+    assert.ok(menu);
+    assert.ok(slider);
+    assert.equal(slider.value, '0', 'the relative control starts centered');
+
+    await slider.fire('pointerdown');
+    slider.value = '50';
+    await slider.fire('input');
+    assert.deepEqual(bridge.calls.commands.at(-1), {
+        surfaceId: 'surface-1',
+        action: 'set-zoom',
+        payload: { level: 1 }
+    });
+    assert.equal(content.find((node) => node.textContent === 'Zoom — 120%') !== null, true);
+    await slider.fire('pointerup');
+    assert.equal(slider.value, '0', 'the thumb springs back after the scrub');
+
+    const reset = content.find((node) => node.textContent === 'Reset zoom');
+    assert.equal(reset.disabled, false);
+    await reset.fire('click');
+    assert.deepEqual(bridge.calls.commands.at(-1), {
+        surfaceId: 'surface-1',
+        action: 'set-zoom',
+        payload: { level: 0 }
+    });
+    assert.ok(content.find((node) => node.getAttribute('role') === 'menu'
+        && node.getAttribute('aria-label') === 'Browser menu'),
+        'zoom controls stay available while they are being used');
+
+    // Guest pointer events do not enter the embedder document, so main reports
+    // only the press to the owning surface.
+    bridge.activatePage('surface-1');
+    assert.equal(content.find((node) => node.getAttribute('role') === 'menu'
+        && node.getAttribute('aria-label') === 'Browser menu'), null);
     await content._gridBrowserPanel.release();
 });
 
@@ -1514,6 +1624,33 @@ test('history lists visited pages and opens them again', async (t) => {
     await content._gridBrowserPanel.release();
 });
 
+test('New browser window keeps the source tab and sends the current page', async (t) => {
+    const { grid } = createStorageGrid();
+    globalThis.grid = grid;
+    t.after(() => { delete globalThis.grid; });
+    const bridge = createPanelBridge();
+    const content = buildBrowserGuestContent(
+        { url: 'https://example.com/current' },
+        createPanelDocument(),
+        bridge
+    );
+    await settle();
+    bridge.push('surface-1', { url: 'https://example.com/current' });
+
+    await (await browserMenuItem(content, 'New browser window')).fire('click');
+    await settle();
+
+    assert.deepEqual(bridge.calls.commands.at(-1), {
+        surfaceId: 'surface-1',
+        action: 'open-window',
+        payload: { url: 'https://example.com/current' }
+    });
+    assert.deepEqual(bridge.calls.destroyed, []);
+    assert.deepEqual(bridge.calls.forgotten, []);
+    assert.equal(content.findAll((node) => node.getAttribute('data-grid-browser-host')).length, 1);
+    await content._gridBrowserPanel.release();
+});
+
 test('a pop-out that fails keeps the tab instead of emptying the panel', async (t) => {
     const { grid } = createStorageGrid();
     globalThis.grid = grid;
@@ -1524,7 +1661,7 @@ test('a pop-out that fails keeps the tab instead of emptying the panel', async (
     bridge.push('surface-1', { url: 'https://example.com/' });
 
     bridge.popOutFails = true;
-    await (await browserMenuItem(content, 'Open in a desktop browser window')).fire('click');
+    await (await browserMenuItem(content, 'Move current tab to a browser window')).fire('click');
     await settle();
     // The surface is intact — main opens the window before it gives it up — so
     // the tab stays and the panel says what happened.
@@ -1537,7 +1674,7 @@ test('a pop-out that fails keeps the tab instead of emptying the panel', async (
     // When it works, the tab is handed over: main released the surface, so the
     // bridge is told to drop its side too.
     bridge.popOutFails = false;
-    await (await browserMenuItem(content, 'Open in a desktop browser window')).fire('click');
+    await (await browserMenuItem(content, 'Move current tab to a browser window')).fire('click');
     await settle();
     assert.deepEqual(bridge.calls.forgotten, ['surface-1']);
     // An empty panel with a window handle closes; this one has none, so it opens
@@ -1556,7 +1693,7 @@ test('the pop-out asks for a page even when the panel never navigated', async (t
 
     // The case that used to destroy the panel and open nothing: press B, pop
     // the tab out from the ⋯ menu, with the panel still on about:blank.
-    await (await browserMenuItem(content, 'Open in a desktop browser window')).fire('click');
+    await (await browserMenuItem(content, 'Move current tab to a browser window')).fire('click');
     await settle();
     const popOut = bridge.calls.commands.find((call) => call.action === 'pop-out');
     assert.equal(popOut.payload.url, DEFAULT_START_URL);
@@ -1797,9 +1934,13 @@ test('a tab context menu can mute, move and close the tab', async (t) => {
     assert.ok(menu);
     assert.equal(menu.style.left, '46px');
     assert.equal(menu.style.maxWidth, 'calc(100% - 8px)');
+    const commandCount = bridge.calls.commands.length;
     await content.find((node) => node.textContent === 'Mute tab').fire('click');
-    assert.deepEqual(bridge.calls.commands.at(-1),
-        { surfaceId: 'surface-2', action: 'set-muted', payload: { muted: true } });
+    assert.equal(bridge.calls.created.length, 1,
+        'muting an unselected restored tab must not load it');
+    assert.equal(bridge.calls.commands.length, commandCount,
+        'the mute intent is applied when that tab is eventually loaded');
+    assert.ok(content.button('Unmute this tab'));
 
     await chips()[0].fire('contextmenu');
     await content.find((node) => node.textContent === 'Move tab right').fire('click');

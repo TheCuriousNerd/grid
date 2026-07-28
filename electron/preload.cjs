@@ -49,6 +49,8 @@ function supportedPathFor(file) {
 //     receiving a proxy of it.
 const panelSurfaces = new Map();   // surfaceId -> { partition, element, host }
 const panelStateListeners = new Map(); // surfaceId -> Set<callback>
+const panelOpenTabListeners = new Map(); // surfaceId -> Set<callback>
+const panelPageActivatedListeners = new Map(); // surfaceId -> Set<callback>
 // A closed shadow root is unreachable by design — `host.shadowRoot` is always
 // null, even to the code that created it — so a host can never be asked
 // whether it already has one. attachShadow() throws on a second call, which
@@ -118,6 +120,22 @@ ipcRenderer.on('grid:browser-surface-state', (_event, payload = {}) => {
     if (!listeners) return;
     for (const callback of listeners) {
         try { callback(payload.state); } catch { /* a listener must not break the rest */ }
+    }
+});
+
+ipcRenderer.on('grid:browser-surface-open-tab', (_event, payload = {}) => {
+    const listeners = panelOpenTabListeners.get(payload.surfaceId);
+    if (!listeners || typeof payload.url !== 'string') return;
+    for (const callback of listeners) {
+        try { callback(payload.url); } catch { /* a listener must not break the rest */ }
+    }
+});
+
+ipcRenderer.on('grid:browser-surface-page-activated', (_event, payload = {}) => {
+    const listeners = panelPageActivatedListeners.get(payload.surfaceId);
+    if (!listeners) return;
+    for (const callback of listeners) {
+        try { callback(); } catch { /* a listener must not break the rest */ }
     }
 });
 
@@ -203,8 +221,11 @@ contextBridge.exposeInMainWorld('gridDesktop', Object.freeze({
     // Spawn a real desktop browser window (core.browser). The URL
     // is validated in the main process; only http(s) pages can be opened and
     // the content runs in an isolated session with no bridge of its own.
-    async openBrowserWindow(url) {
-        return await ipcRenderer.invoke('grid:browser-open', { url });
+    async openBrowserWindow(url, options = {}) {
+        return await ipcRenderer.invoke('grid:browser-open', {
+            url,
+            restore: options.restore === true
+        });
     },
 
     async closeBrowserWindow(id) {
@@ -329,6 +350,8 @@ contextBridge.exposeInMainWorld('gridDesktop', Object.freeze({
             const surface = panelSurfaces.get(surfaceId);
             panelSurfaces.delete(surfaceId);
             panelStateListeners.delete(surfaceId);
+            panelOpenTabListeners.delete(surfaceId);
+            panelPageActivatedListeners.delete(surfaceId);
             if (surface?.element) surface.element.remove();
             return { forgotten: !!surface };
         },
@@ -339,6 +362,28 @@ contextBridge.exposeInMainWorld('gridDesktop', Object.freeze({
             if (!listeners) {
                 listeners = new Set();
                 panelStateListeners.set(surfaceId, listeners);
+            }
+            listeners.add(callback);
+            return () => { listeners.delete(callback); };
+        },
+
+        onOpenTab(surfaceId, callback) {
+            if (typeof callback !== 'function') return () => {};
+            let listeners = panelOpenTabListeners.get(surfaceId);
+            if (!listeners) {
+                listeners = new Set();
+                panelOpenTabListeners.set(surfaceId, listeners);
+            }
+            listeners.add(callback);
+            return () => { listeners.delete(callback); };
+        },
+
+        onPageActivated(surfaceId, callback) {
+            if (typeof callback !== 'function') return () => {};
+            let listeners = panelPageActivatedListeners.get(surfaceId);
+            if (!listeners) {
+                listeners = new Set();
+                panelPageActivatedListeners.set(surfaceId, listeners);
             }
             listeners.add(callback);
             return () => { listeners.delete(callback); };

@@ -5,11 +5,28 @@ const { contextBridge, ipcRenderer } = require('electron');
 // process validates the sender against the shells it created, so this bridge
 // grants no authority beyond the window's own chrome.
 contextBridge.exposeInMainWorld('gridBrowserShell', Object.freeze({
-    async command(action, url = null) {
-        return await ipcRenderer.invoke('grid:browser-shell-command', { action, url });
+    async command(action, payload = {}) {
+        const details = payload && typeof payload === 'object' && !Array.isArray(payload)
+            ? payload
+            : { url: payload };
+        return await ipcRenderer.invoke('grid:browser-shell-command', { action, ...details });
     },
     onState(callback) {
-        if (typeof callback !== 'function') return;
-        ipcRenderer.on('grid:browser-shell-state', (_event, state) => callback(state));
+        if (typeof callback !== 'function') return () => {};
+        const handler = (_event, state) => callback(state);
+        ipcRenderer.on('grid:browser-shell-state', handler);
+        return () => ipcRenderer.removeListener('grid:browser-shell-state', handler);
+    },
+    onPageActivated(callback) {
+        if (typeof callback !== 'function') return () => {};
+        const handler = () => callback();
+        ipcRenderer.on('grid:browser-shell-page-activated', handler);
+        return () => ipcRenderer.removeListener('grid:browser-shell-page-activated', handler);
+    },
+    onShortcut(callback) {
+        if (typeof callback !== 'function') return () => {};
+        const handler = (_event, shortcut) => callback(shortcut);
+        ipcRenderer.on('grid:browser-shell-shortcut', handler);
+        return () => ipcRenderer.removeListener('grid:browser-shell-shortcut', handler);
     }
 }));

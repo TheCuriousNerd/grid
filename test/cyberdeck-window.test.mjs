@@ -43,6 +43,7 @@ import {
     wouldStrandProtectedAction
 } from '../src/modules/core/ui/SettingsView.js';
 import {
+    CAMERA_INPUT_DEVICE_SETTING,
     createSoundPane,
     describeDevices,
     volumeToPercent
@@ -4095,6 +4096,9 @@ function settingsHarness(t, {
     canSelectOutputDevice = true,
     microphoneEnabled = false,
     microphoneError = null,
+    cameraAvailable = false,
+    cameraError = null,
+    cameraDeferred = false,
     voiceLoaded = true,
     touchControlsMode = 'auto',
     mobileAccess = null,
@@ -4111,11 +4115,31 @@ function settingsHarness(t, {
     // Node exposes navigator through an accessor, so it can only be swapped by
     // redefining the property.
     const previousNavigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+    const cameraCalls = [];
+    const cameraTracks = [];
+    const cameraResolvers = [];
     Object.defineProperty(globalThis, 'navigator', {
         configurable: true,
         writable: true,
         value: audioDevices
-            ? { mediaDevices: { enumerateDevices: async () => audioDevices.map((d) => ({ ...d })) } }
+            ? { mediaDevices: {
+                enumerateDevices: async () => audioDevices.map((d) => ({ ...d })),
+                ...(cameraAvailable ? {
+                    async getUserMedia(constraints) {
+                        cameraCalls.push(constraints);
+                        if (cameraError) throw new Error(cameraError);
+                        if (cameraDeferred) {
+                            await new Promise((resolve) => cameraResolvers.push(resolve));
+                        }
+                        const track = {
+                            stopped: false,
+                            stop() { this.stopped = true; }
+                        };
+                        cameraTracks.push(track);
+                        return { getTracks: () => [track] };
+                    }
+                } : {})
+            } }
             : {}
     });
     t.after(() => {
@@ -4244,7 +4268,8 @@ function settingsHarness(t, {
 
     return {
         grid, document, writes, events, widgetCalls, bindingCalls, notifications,
-        voiceCalls, mobileAccessCalls, inputApi,
+        voiceCalls, mobileAccessCalls, inputApi, cameraCalls, cameraTracks,
+        releaseCamera: () => cameraResolvers.shift()?.(),
         loadVoice: () => {
             voiceUp = true;
             grid.modules.emit('module:loaded', { id: 'core.voice' });
@@ -4871,7 +4896,7 @@ test('Cyberdeck Settings sub-tabs report the selection so a placed deck can rest
     });
     const tabs = view.querySelectorAll('.cyb-subtab');
     assert.deepEqual(tabs.map((tab) => tab.textContent),
-        ['General', 'Keybinds', 'Sound', 'Widgets', 'Module Settings']);
+        ['General', 'Keybinds', 'Hardware', 'Widgets', 'Module Settings']);
     assert.deepEqual(seen, ['general'], 'the default selection is reported once');
     assert.equal(tabs[0].getAttribute('aria-selected'), 'true');
 
@@ -4882,6 +4907,14 @@ test('Cyberdeck Settings sub-tabs report the selection so a placed deck can rest
     // An unknown stored sub-tab falls back rather than rendering nothing.
     const restored = createSettingsView(harness.grid, { initialTab: 'nope' });
     assert.equal(restored.querySelectorAll('.cyb-subtab')[0].getAttribute('aria-selected'), 'true');
+
+    const migrated = [];
+    const oldSound = createSettingsView(harness.grid, {
+        initialTab: 'sound',
+        onTabChange: (tab) => migrated.push(tab)
+    });
+    assert.equal(oldSound.querySelectorAll('.cyb-subtab')[2].getAttribute('aria-selected'), 'true');
+    assert.deepEqual(migrated, ['hardware']);
 });
 
 // --- Settings → Keybinds and Settings → Sound ---
@@ -4964,6 +4997,69 @@ test('Sound offers the audio devices it can see and keeps one it cannot', async 
     output.dispatch('change');
     await flush();
     assert.deepEqual(harness.writes, [{ key: 'audioOutputDeviceId', value: 'speakers-a' }]);
+});
+
+test('Hardware offers cameras and stops its local preview when the pane closes', async (t) => {
+    const harness = settingsHarness(t, {
+        settings: { [CAMERA_INPUT_DEVICE_SETTING]: 'cam-b' },
+        cameraAvailable: true,
+        audioDevices: [
+            { deviceId: 'cam-a', kind: 'videoinput', label: 'Built-in camera' },
+            { deviceId: 'cam-b', kind: 'videoinput', label: 'Desk camera' }
+        ]
+    });
+    const pane = createSoundPane(harness.grid);
+    await pane._ready;
+    await flush();
+
+    assert.deepEqual(
+        pane.querySelectorAll('.cyb-hardware-group-heading').map((heading) => heading.textContent),
+        ['Sound', 'Camera']
+    );
+    const camera = pane.querySelectorAll('.cyb-sound-device')
+        .find((select) => select.dataset.settingKey === CAMERA_INPUT_DEVICE_SETTING);
+    assert.equal(camera.value, 'cam-b');
+    assert.deepEqual(camera.children.map((option) => option.textContent),
+        ['System default', 'Built-in camera', 'Desk camera']);
+
+    const testButton = pane.querySelector('.cyb-hardware-camera-test');
+    assert.equal(testButton.disabled, false);
+    testButton.dispatch('click');
+    await flush();
+    assert.deepEqual(harness.cameraCalls, [{
+        audio: false,
+        video: { deviceId: { exact: 'cam-b' } }
+    }]);
+    assert.equal(testButton.textContent, 'Stop camera test');
+    assert.equal(harness.cameraTracks[0].stopped, false);
+
+    pane._dispose();
+    assert.equal(harness.cameraTracks[0].stopped, true);
+    assert.equal(pane.querySelector('.cyb-hardware-camera-preview').hidden, true);
+});
+
+test('Hardware stops a camera stream that resolves after its pane closes', async (t) => {
+    const harness = settingsHarness(t, {
+        cameraAvailable: true,
+        cameraDeferred: true,
+        audioDevices: [{ deviceId: 'cam-a', kind: 'videoinput', label: 'Camera' }]
+    });
+    const pane = createSoundPane(harness.grid);
+    await pane._ready;
+    await flush();
+
+    pane.querySelector('.cyb-hardware-camera-test').dispatch('click');
+    await flush();
+    assert.equal(harness.cameraCalls.length, 1);
+    assert.equal(harness.cameraTracks.length, 0);
+
+    pane._dispose();
+    harness.releaseCamera();
+    await flush();
+
+    assert.equal(harness.cameraTracks.length, 1);
+    assert.equal(harness.cameraTracks[0].stopped, true);
+    assert.equal(pane.querySelector('.cyb-hardware-camera-preview').srcObject, null);
 });
 
 test('Sound says so when this build cannot pick an output device', async (t) => {

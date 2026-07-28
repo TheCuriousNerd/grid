@@ -4,22 +4,73 @@
 <meta charset="utf-8">
 <title>Browser</title>
 <style>
-    /* The toolbar height must stay in sync with TOOLBAR_HEIGHT in
-       electron/browser-windows.js; the BrowserView content is laid out
-       directly beneath it. */
-    html, body { margin: 0; height: 100%; background: #101418; }
+    :root {
+        color-scheme: dark;
+        font-family: system-ui, sans-serif;
+    }
+    * { box-sizing: border-box; }
+    html, body { margin: 0; min-height: 100%; background: #101418; color: #e8eef5; }
+    button, input { font: inherit; }
+    #chrome {
+        position: relative;
+        z-index: 1;
+        background: #181d24;
+        border-bottom: 1px solid #2a3138;
+        font-size: 12px;
+    }
+    #tabs {
+        height: 34px;
+        display: flex;
+        align-items: end;
+        gap: 3px;
+        padding: 4px 8px 0;
+        background: #11161c;
+        overflow: hidden;
+    }
+    .tab {
+        min-width: 76px;
+        max-width: 220px;
+        height: 30px;
+        display: flex;
+        align-items: center;
+        gap: 4px;
+        padding: 0 5px 0 9px;
+        border: 1px solid #2a3138;
+        border-bottom: none;
+        border-radius: 7px 7px 0 0;
+        background: #171d24;
+        color: #aeb9c7;
+        cursor: default;
+    }
+    .tab.active { flex: 1 1 180px; background: #242c36; color: #fff; }
+    .tab.incognito { border-color: #604b91; color: #cbbcff; }
+    .tab-title {
+        flex: 1;
+        min-width: 0;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+    }
+    .tab-icon, .tab-close, #new-tab {
+        width: 22px;
+        height: 22px;
+        padding: 0;
+        border: none;
+        border-radius: 4px;
+        background: transparent;
+        color: inherit;
+        cursor: pointer;
+    }
+    .tab-icon:hover, .tab-close:hover, #new-tab:hover { background: #35404c; }
+    #new-tab { flex: none; margin: 0 0 4px 2px; color: #cfd8e3; font-size: 17px; }
     #toolbar {
-        box-sizing: border-box;
         height: 44px;
         display: flex;
         align-items: center;
         gap: 6px;
         padding: 0 8px;
-        background: #181d24;
-        border-bottom: 1px solid #2a3138;
-        font-family: system-ui, sans-serif;
     }
-    button {
+    .nav {
         flex: none;
         width: 30px;
         height: 30px;
@@ -36,7 +87,6 @@
         flex: 1;
         min-width: 0;
         height: 30px;
-        box-sizing: border-box;
         padding: 0 10px;
         border: 1px solid #2a3138;
         border-radius: 15px;
@@ -46,71 +96,710 @@
         outline: none;
     }
     #address:focus { border-color: #3d7bd9; }
-    #error {
-        position: fixed;
-        left: 0; right: 0; top: 44px;
-        padding: 10px 14px;
+    #find {
+        min-height: 38px;
+        display: none;
+        align-items: center;
+        gap: 6px;
+        padding: 4px 8px;
+        border-top: 1px solid #2a3138;
+    }
+    #find-input {
+        flex: 1;
+        min-width: 0;
+        height: 28px;
+        padding: 0 9px;
+        border: 1px solid #2a3138;
+        border-radius: 6px;
+        background: #0d1116;
+        color: #e8eef5;
+    }
+    #find-count { min-width: 62px; text-align: right; color: #8b97a6; }
+    #drawer {
+        display: none;
+        max-height: 310px;
+        border-top: 1px solid #2a3138;
+        background: #11151b;
+        overflow: auto;
+    }
+    .drawer-header {
+        position: sticky;
+        top: 0;
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        padding: 7px 9px;
+        background: #11151b;
+        border-bottom: 1px solid #2a3138;
+    }
+    .drawer-header strong { flex: 1; }
+    .menu-row {
+        width: 100%;
+        display: block;
+        padding: 7px 10px;
+        border: none;
+        border-radius: 5px;
+        background: transparent;
+        color: #e8eef5;
+        text-align: left;
+        cursor: pointer;
+    }
+    .menu-row:hover:enabled { background: #262e38; }
+    .menu-row.divider { border-top: 1px solid #2a3138; border-radius: 0; }
+    .history-row {
+        display: flex;
+        gap: 8px;
+        align-items: baseline;
+    }
+    .history-row span:first-child {
+        flex: 1;
+        min-width: 0;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+    }
+    .muted { color: #8b97a6; }
+    .zoom {
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+        padding: 8px 10px;
+        border-top: 1px solid #2a3138;
+    }
+    .zoom-line { display: flex; align-items: center; gap: 7px; }
+    .zoom-line input { flex: 1; min-width: 0; accent-color: #7aa2f7; cursor: ew-resize; }
+    #message {
+        display: none;
+        padding: 6px 10px;
+        border-top: 1px solid #592e2e;
         background: #3a1d1d;
         color: #ffb4b4;
-        font: 13px system-ui, sans-serif;
-        display: none;
     }
 </style>
 </head>
 <body>
-<div id="toolbar">
-    <button id="back" title="Back" disabled>&#8592;</button>
-    <button id="forward" title="Forward" disabled>&#8594;</button>
-    <button id="reload" title="Reload">&#8635;</button>
-    <input id="address" type="text" spellcheck="false" autocomplete="off"
-           placeholder="Search or enter a web address">
-    <button id="popin" title="Open this page in a Grid browser panel">&#8690;</button>
+<div id="chrome">
+    <div id="tabs"></div>
+    <div id="toolbar">
+        <button class="nav" id="back" title="Back" disabled>←</button>
+        <button class="nav" id="forward" title="Forward" disabled>→</button>
+        <button class="nav" id="reload" title="Reload">↻</button>
+        <button class="nav" id="home" title="Home — right-click for options">⌂</button>
+        <input id="address" type="text" spellcheck="false" autocomplete="off"
+               placeholder="Search or enter a web address">
+        <button class="nav" id="popin" title="Move this tab into a Grid browser panel">⇲</button>
+        <button class="nav" id="menu" title="Browser menu">⋯</button>
+    </div>
+    <div id="find">
+        <input id="find-input" type="text" spellcheck="false" placeholder="Find on page">
+        <span id="find-count"></span>
+        <button class="nav" id="find-prev" title="Previous match">‹</button>
+        <button class="nav" id="find-next" title="Next match">›</button>
+        <button class="nav" id="find-close" title="Close find">×</button>
+    </div>
+    <div id="drawer"></div>
+    <div id="message"></div>
 </div>
-<div id="error"></div>
 <script>
+(() => {
     const bridge = window.gridBrowserShell;
-    const back = document.getElementById('back');
-    const forward = document.getElementById('forward');
-    const reload = document.getElementById('reload');
-    const address = document.getElementById('address');
-    const popin = document.getElementById('popin');
-    const error = document.getElementById('error');
-    let loading = false;
+    const byId = (id) => document.getElementById(id);
+    const chrome = byId('chrome');
+    const tabsNode = byId('tabs');
+    const back = byId('back');
+    const forward = byId('forward');
+    const reload = byId('reload');
+    const home = byId('home');
+    const address = byId('address');
+    const popin = byId('popin');
+    const menu = byId('menu');
+    const findRow = byId('find');
+    const findInput = byId('find-input');
+    const findCount = byId('find-count');
+    const findPrev = byId('find-prev');
+    const findNext = byId('find-next');
+    const findClose = byId('find-close');
+    const drawer = byId('drawer');
+    const message = byId('message');
 
-    const apply = (state) => {
-        if (!state) return;
-        loading = !!state.loading;
-        back.disabled = !state.canGoBack;
-        forward.disabled = !state.canGoForward;
-        reload.textContent = loading ? '✕' : '↻';
-        reload.title = loading ? 'Stop' : 'Reload';
-        if (document.activeElement !== address && state.url) address.value = state.url;
-        error.textContent = state.error || '';
-        error.style.display = state.error ? 'block' : 'none';
+    const DEFAULT_HOME = 'https://www.google.com/';
+    const VERSION = 1;
+    const MAX_HISTORY = 300;
+    const MAX_URL = 4096;
+    const ZOOM_BASE = 1.2;
+    const MIN_ZOOM = Math.log(0.25) / Math.log(ZOOM_BASE);
+    const MAX_ZOOM = Math.log(5) / Math.log(ZOOM_BASE);
+    const ZOOM_STEP = 0.5;
+    const ZOOM_SPAN = ZOOM_STEP * 4;
+    let state = null;
+    let initializing = false;
+    let findOpen = false;
+    let drawerKind = null;
+    let lastReportedHeight = 0;
+    const appliedZoomHost = new Map();
+
+    const safeUrl = (value) => {
+        if (typeof value !== 'string' || value.length > MAX_URL) return null;
+        try {
+            const url = new URL(value);
+            return (url.protocol === 'http:' || url.protocol === 'https:') ? url.href : null;
+        } catch {
+            return null;
+        }
+    };
+    const activeTab = () => state?.tabs?.find((tab) => tab.id === state.activeId) || null;
+    const scopeKey = (kind) => `grid-external-browser:${state?.storageScope || 'none'}:${kind}:v1`;
+    const readJson = (kind, fallback) => {
+        try {
+            const parsed = JSON.parse(localStorage.getItem(scopeKey(kind)) || 'null');
+            return parsed?.version === VERSION ? parsed : fallback;
+        } catch {
+            return fallback;
+        }
+    };
+    const writeJson = (kind, value) => {
+        try {
+            localStorage.setItem(scopeKey(kind), JSON.stringify({ version: VERSION, ...value }));
+            return true;
+        } catch {
+            return false;
+        }
+    };
+    const homeUrl = () => safeUrl(readJson('home', {})?.url) || DEFAULT_HOME;
+    const syncHomeTitle = () => {
+        home.title = safeUrl(readJson('home', {})?.url)
+            ? 'Home — custom page (right-click for options)'
+            : 'Home — right-click for options';
+    };
+    const setHomeUrl = (url) => {
+        if (safeUrl(url)) writeJson('home', { url: safeUrl(url) });
+        else localStorage.removeItem(scopeKey('home'));
+        syncHomeTitle();
+    };
+    const readHistory = () => {
+        const entries = readJson('history', {})?.entries;
+        if (!Array.isArray(entries)) return [];
+        return entries.map((entry) => ({
+            url: safeUrl(entry?.url),
+            title: typeof entry?.title === 'string' ? entry.title.slice(0, 300) : '',
+            at: Number(entry?.at) || 0
+        })).filter((entry) => entry.url).slice(0, MAX_HISTORY);
+    };
+    const recordVisit = (tab) => {
+        if (!tab || tab.incognito || !safeUrl(tab.url)) return;
+        const entries = readHistory();
+        const index = entries.findIndex((entry) => entry.url === tab.url);
+        const prior = index >= 0 ? entries.splice(index, 1)[0] : null;
+        if (index === 0 && (tab.title || prior?.title || '') === (prior?.title || '')) return;
+        entries.unshift({
+            url: tab.url,
+            title: tab.title || prior?.title || '',
+            at: Date.now()
+        });
+        writeJson('history', { entries: entries.slice(0, MAX_HISTORY) });
+    };
+    const clearHistory = () => localStorage.removeItem(scopeKey('history'));
+    const readZoomMap = () => {
+        const map = readJson('zoom', {})?.hosts;
+        return map && typeof map === 'object' && !Array.isArray(map) ? map : {};
+    };
+    const rememberZoom = (host, level) => {
+        if (!host) return;
+        const map = { ...readZoomMap() };
+        if (level === 0) delete map[host];
+        else map[host] = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, Number(level) || 0));
+        const hosts = Object.keys(map);
+        for (const stale of hosts.slice(0, Math.max(0, hosts.length - 200))) delete map[stale];
+        writeJson('zoom', { hosts: map });
+    };
+    const tabHost = (tab) => {
+        try { return new URL(tab?.url || '').hostname || null; } catch { return null; }
+    };
+    const formatZoom = (level) =>
+        Math.round(ZOOM_BASE ** Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, Number(level) || 0)) * 100);
+    const labelForTab = (tab) => {
+        if (tab?.title) return tab.title;
+        try { return new URL(tab?.url || '').hostname || 'New tab'; } catch { return 'New tab'; }
+    };
+    const relativeTime = (at) => {
+        const minutes = Math.max(0, Math.round((Date.now() - at) / 60000));
+        if (minutes < 1) return 'now';
+        if (minutes < 60) return `${minutes}m`;
+        const hours = Math.round(minutes / 60);
+        return hours < 24 ? `${hours}h` : `${Math.round(hours / 24)}d`;
+    };
+    const call = (action, payload = {}) =>
+        bridge.command(action, payload).then(apply).catch((error) => {
+            showMessage(error?.message || 'Browser action failed');
+        });
+    const showMessage = (text = '') => {
+        message.textContent = text;
+        message.style.display = text ? 'block' : 'none';
+        reportHeight();
+    };
+    const reportHeight = () => requestAnimationFrame(() => {
+        const height = Math.ceil(chrome.getBoundingClientRect().height);
+        if (!height || height === lastReportedHeight) return;
+        lastReportedHeight = height;
+        bridge.command('chrome-height', { height }).catch(() => {});
+    });
+    const closeDrawer = () => {
+        drawerKind = null;
+        drawer.style.display = 'none';
+        drawer.replaceChildren();
+        reportHeight();
+    };
+    const openDrawer = (kind, build) => {
+        if (drawerKind === kind) return closeDrawer();
+        drawerKind = kind;
+        drawer.replaceChildren();
+        build(drawer);
+        drawer.style.display = 'block';
+        reportHeight();
+    };
+    const menuButton = (label, run, { enabled = true, divider = false } = {}) => {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = `menu-row${divider ? ' divider' : ''}`;
+        button.textContent = label;
+        button.disabled = !enabled;
+        button.addEventListener('click', () => {
+            closeDrawer();
+            if (enabled) run();
+        });
+        return button;
+    };
+    const drawerHeader = (title, onClear = null) => {
+        const header = document.createElement('div');
+        header.className = 'drawer-header';
+        const strong = document.createElement('strong');
+        strong.textContent = title;
+        header.appendChild(strong);
+        if (onClear) {
+            const clear = menuButton('Clear', onClear);
+            clear.style.width = 'auto';
+            header.appendChild(clear);
+        }
+        const close = menuButton('×', closeDrawer);
+        close.style.width = '30px';
+        header.appendChild(close);
+        return header;
     };
 
-    if (bridge) {
-        bridge.onState(apply);
-        back.addEventListener('click', () => bridge.command('back').then(apply));
-        forward.addEventListener('click', () => bridge.command('forward').then(apply));
-        reload.addEventListener('click', () =>
-            bridge.command(loading ? 'stop' : 'reload').then(apply));
-        address.addEventListener('keydown', (event) => {
-            if (event.key !== 'Enter') return;
-            bridge.command('navigate', address.value).then(apply);
-            address.blur();
+    const persistSession = () => {
+        if (!state?.initialized) return;
+        const ordinary = state.tabs.filter((tab) => !tab.incognito && safeUrl(tab.url));
+        if (!ordinary.length) {
+            localStorage.removeItem(scopeKey('session'));
+            return;
+        }
+        const active = activeTab();
+        const activeIndex = Math.max(0, ordinary.findIndex((tab) => tab.id === active?.id));
+        writeJson('session', {
+            tabs: ordinary.map((tab) => ({ url: tab.url })),
+            activeIndex
         });
-        // Hand the page back to a Grid browser panel, which can be placed in
-        // the world. Only the address travels: the panel browses in its own
-        // session, so a signed-in page will not arrive signed in.
-        popin.addEventListener('click', () => {
-            popin.disabled = true;
-            bridge.command('pop-in').catch(() => { popin.disabled = false; });
+    };
+
+    const renderTabs = () => {
+        tabsNode.replaceChildren();
+        for (const [index, tab] of (state?.tabs || []).entries()) {
+            const chip = document.createElement('div');
+            chip.className = `tab${tab.id === state.activeId ? ' active' : ''}` +
+                `${tab.incognito ? ' incognito' : ''}`;
+            chip.draggable = true;
+            chip.title = tab.incognito ? `Incognito — ${tab.url}` : tab.url;
+            chip.addEventListener('click', () => call('activate-tab', { tabId: tab.id }));
+            chip.addEventListener('contextmenu', (event) => {
+                event.preventDefault();
+                openTabMenu(tab, index);
+            });
+            chip.addEventListener('dragstart', (event) => {
+                event.dataTransfer?.setData('text/plain', String(tab.id));
+            });
+            chip.addEventListener('dragover', (event) => event.preventDefault());
+            chip.addEventListener('drop', (event) => {
+                event.preventDefault();
+                const id = Number(event.dataTransfer?.getData('text/plain'));
+                if (Number.isInteger(id)) call('move-tab', { tabId: id, index });
+            });
+
+            if (tab.audible || tab.muted) {
+                const audio = document.createElement('button');
+                audio.type = 'button';
+                audio.className = 'tab-icon';
+                audio.textContent = tab.muted ? '🔇' : '🔊';
+                audio.title = tab.muted ? 'Unmute tab' : 'Mute tab';
+                audio.addEventListener('click', (event) => {
+                    event.stopPropagation();
+                    call('set-muted', { tabId: tab.id, muted: !tab.muted });
+                });
+                chip.appendChild(audio);
+            }
+            const title = document.createElement('span');
+            title.className = 'tab-title';
+            title.textContent = labelForTab(tab);
+            chip.appendChild(title);
+            const close = document.createElement('button');
+            close.type = 'button';
+            close.className = 'tab-close';
+            close.textContent = '×';
+            close.title = 'Close tab';
+            close.addEventListener('click', (event) => {
+                event.stopPropagation();
+                call('close-tab', { tabId: tab.id });
+            });
+            chip.appendChild(close);
+            tabsNode.appendChild(chip);
+        }
+        const plus = document.createElement('button');
+        plus.id = 'new-tab';
+        plus.type = 'button';
+        plus.textContent = '+';
+        plus.title = 'New tab — right-click for incognito';
+        plus.disabled = (state?.tabs?.length || 0) >= (state?.maxTabs || 8);
+        plus.addEventListener('click', () => call('new-tab', { url: homeUrl() }));
+        plus.addEventListener('contextmenu', (event) => {
+            event.preventDefault();
+            call('new-incognito-tab', { url: homeUrl() });
         });
-    } else {
-        error.textContent = 'This page is the Grid browser toolbar and only works inside a Grid browser window.';
-        error.style.display = 'block';
+        tabsNode.appendChild(plus);
+    };
+
+    const openTabMenu = (tab, index) => openDrawer('tab', (root) => {
+        root.append(
+            drawerHeader('Tab options'),
+            menuButton(tab.muted ? 'Unmute tab' : 'Mute tab',
+                () => call('set-muted', { tabId: tab.id, muted: !tab.muted })),
+            menuButton('New incognito tab',
+                () => call('new-incognito-tab', { url: homeUrl() }),
+                { enabled: state.tabs.length < state.maxTabs }),
+            menuButton('Move tab left',
+                () => call('move-tab', { tabId: tab.id, index: index - 1 }),
+                { enabled: index > 0 }),
+            menuButton('Move tab right',
+                () => call('move-tab', { tabId: tab.id, index: index + 1 }),
+                { enabled: index < state.tabs.length - 1 }),
+            menuButton('Close tab',
+                () => call('close-tab', { tabId: tab.id }),
+                { divider: true }),
+            menuButton('Close other tabs', () => {
+                for (const other of state.tabs) {
+                    if (other.id !== tab.id) call('close-tab', { tabId: other.id });
+                }
+            }, { enabled: state.tabs.length > 1 }),
+            menuButton('Close tabs to the right', () => {
+                for (const other of state.tabs.slice(index + 1)) {
+                    call('close-tab', { tabId: other.id });
+                }
+            }, { enabled: index < state.tabs.length - 1 })
+        );
+    });
+
+    const openHistory = () => openDrawer('history', (root) => {
+        root.appendChild(drawerHeader('History', () => {
+            clearHistory();
+            closeDrawer();
+        }));
+        const entries = readHistory();
+        if (!entries.length) {
+            const empty = document.createElement('p');
+            empty.className = 'muted';
+            empty.style.padding = '0 10px';
+            empty.textContent = 'Nothing here yet.';
+            root.appendChild(empty);
+        }
+        for (const entry of entries) {
+            const row = menuButton('', () => call('navigate', { url: entry.url }));
+            row.classList.add('history-row');
+            row.title = entry.url;
+            const title = document.createElement('span');
+            title.textContent = entry.title || entry.url;
+            const host = document.createElement('span');
+            try { host.textContent = new URL(entry.url).hostname; } catch { host.textContent = ''; }
+            host.className = 'muted';
+            const when = document.createElement('span');
+            when.textContent = relativeTime(entry.at);
+            when.className = 'muted';
+            row.replaceChildren(title, host, when);
+            root.appendChild(row);
+        }
+    });
+
+    const setZoom = (level) => {
+        const tab = activeTab();
+        if (!tab) return;
+        const next = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, Number(level) || 0));
+        const host = tabHost(tab);
+        if (!tab.incognito) rememberZoom(host, next);
+        // Optimistic for the spring-loaded scrubber: the thumb recenters before
+        // main's round trip, so its baseline and readout must already reflect
+        // the level this gesture chose.
+        tab.zoom = next;
+        call('set-zoom', { level: next });
+    };
+
+    const zoomControl = () => {
+        const section = document.createElement('div');
+        section.className = 'zoom';
+        const readout = document.createElement('span');
+        const line = document.createElement('div');
+        line.className = 'zoom-line';
+        const out = document.createElement('span');
+        out.textContent = '−';
+        const slider = document.createElement('input');
+        slider.type = 'range';
+        slider.min = '-100';
+        slider.max = '100';
+        slider.step = '1';
+        slider.value = '0';
+        slider.setAttribute('aria-label', 'Adjust page zoom');
+        slider.title = 'Drag left to zoom out or right to zoom in';
+        const into = document.createElement('span');
+        into.textContent = '+';
+        line.append(out, slider, into);
+        const reset = menuButton('Reset zoom', () => setZoom(0));
+        reset.style.textAlign = 'center';
+        let baseline = activeTab()?.zoom || 0;
+        const sync = () => {
+            const level = activeTab()?.zoom || baseline || 0;
+            readout.textContent = `Zoom — ${formatZoom(level)}%`;
+            reset.disabled = level === 0;
+        };
+        slider.addEventListener('pointerdown', () => { baseline = activeTab()?.zoom || 0; });
+        slider.addEventListener('input', () => {
+            const offset = Number(slider.value);
+            if (Number.isFinite(offset)) setZoom(baseline + (offset / 100) * ZOOM_SPAN);
+            sync();
+        });
+        const recenter = () => {
+            slider.value = '0';
+            baseline = activeTab()?.zoom || 0;
+            sync();
+        };
+        for (const type of ['pointerup', 'pointercancel', 'change']) {
+            slider.addEventListener(type, recenter);
+        }
+        slider.addEventListener('keydown', (event) => {
+            const direction = ['ArrowRight', 'ArrowUp'].includes(event.key)
+                ? 1
+                : ['ArrowLeft', 'ArrowDown'].includes(event.key) ? -1 : 0;
+            if (!direction) return;
+            event.preventDefault();
+            setZoom((activeTab()?.zoom || 0) + direction * ZOOM_STEP);
+            recenter();
+        });
+        section.append(readout, line, reset);
+        sync();
+        return section;
+    };
+
+    const openBrowserMenu = () => openDrawer('browser', (root) => {
+        const tab = activeTab();
+        root.append(
+            drawerHeader('Browser menu'),
+            menuButton('New browser window',
+                () => call('new-window', { url: tab?.url || homeUrl() })),
+            menuButton('New incognito tab',
+                () => call('new-incognito-tab', { url: homeUrl() }),
+                { enabled: state.tabs.length < state.maxTabs }),
+            menuButton('Find on page', () => toggleFind(true), { divider: true }),
+            menuButton('History', openHistory)
+        );
+        root.appendChild(zoomControl());
+        root.append(
+            menuButton('Move current tab to a Grid panel',
+                () => call('pop-in'), { divider: true }),
+            menuButton('Clear browsing data…', openClearConfirm, { divider: true })
+        );
+    });
+
+    const openClearConfirm = () => openDrawer('clear', (root) => {
+        root.append(
+            drawerHeader('Clear browsing data'),
+            menuButton('Sign out of every site and clear data', () => {
+                call('clear-data').then(() => showMessage('Browsing data cleared'));
+            }),
+            menuButton('Keep browsing data', closeDrawer)
+        );
+    });
+
+    const openHomeMenu = () => openDrawer('home', (root) => {
+        const tab = activeTab();
+        root.append(
+            drawerHeader('Home page options'),
+            menuButton('Set current page as home', () => setHomeUrl(tab?.url),
+                { enabled: !!safeUrl(tab?.url) }),
+            menuButton('Open home page in a new tab',
+                () => call('new-tab', { url: homeUrl() }),
+                { enabled: state.tabs.length < state.maxTabs }),
+            menuButton('Use the default home page', () => setHomeUrl(null),
+                { enabled: !!safeUrl(readJson('home', {})?.url) })
+        );
+    });
+
+    const openHistoryMenu = (direction) => openDrawer(direction, (root) => {
+        const entries = direction === 'back' ? state.backEntries : state.forwardEntries;
+        root.appendChild(drawerHeader(direction === 'back' ? 'Go back to' : 'Go forward to'));
+        for (const entry of entries || []) {
+            root.appendChild(menuButton(
+                (entry.title || entry.url).slice(0, 90),
+                () => call('go-history', { index: entry.index })
+            ));
+        }
+    });
+
+    const syncFind = () => {
+        const query = findInput.value.trim();
+        if (!query) findCount.textContent = '';
+        else if (!state?.findMatches) findCount.textContent = 'No results';
+        else findCount.textContent = `${state.findActive || 0}/${state.findMatches}`;
+        findPrev.disabled = !query || !state?.findMatches;
+        findNext.disabled = findPrev.disabled;
+    };
+    const runFind = ({ forward = true, step = false } = {}) => {
+        const query = findInput.value.trim();
+        call(query ? 'find' : 'stop-find', { query, forward, step });
+    };
+    const toggleFind = (open = !findOpen) => {
+        findOpen = open;
+        findRow.style.display = open ? 'flex' : 'none';
+        closeDrawer();
+        if (open) {
+            findInput.focus();
+            if (findInput.value.trim()) runFind();
+        } else {
+            call('stop-find');
+        }
+        syncFind();
+        reportHeight();
+    };
+
+    const syncToolbar = () => {
+        const tab = activeTab();
+        back.disabled = !state?.canGoBack;
+        forward.disabled = !state?.canGoForward;
+        reload.textContent = state?.loading ? '×' : '↻';
+        reload.title = state?.loading ? 'Stop' : 'Reload';
+        popin.disabled = !tab?.url;
+        menu.disabled = !tab;
+        if (document.activeElement !== address && typeof state?.url === 'string') {
+            address.value = state.url;
+        }
+        showMessage(state?.error || (state?.blockedPopups
+            ? `${state.blockedPopups} popup${state.blockedPopups === 1 ? '' : 's'} blocked`
+            : ''));
+        syncFind();
+        syncHomeTitle();
+    };
+
+    function apply(next) {
+        if (!next) return;
+        state = next;
+        if (!state.initialized && !initializing) {
+            initializing = true;
+            const saved = state.restoreRequested ? readJson('session', {}) : {};
+            const tabs = Array.isArray(saved?.tabs) ? saved.tabs : [];
+            bridge.command('initialize', {
+                tabs,
+                activeIndex: Number(saved?.activeIndex) || 0
+            }).then((initialized) => {
+                initializing = false;
+                apply(initialized);
+            }).catch((error) => {
+                initializing = false;
+                showMessage(error?.message || 'Could not start browser');
+            });
+            return;
+        }
+        renderTabs();
+        syncToolbar();
+        const tab = activeTab();
+        recordVisit(tab);
+        persistSession();
+        const host = tabHost(tab);
+        if (host && appliedZoomHost.get(tab.id) !== host) {
+            appliedZoomHost.set(tab.id, host);
+            const stored = Number(readZoomMap()[host]);
+            if (Number.isFinite(stored) && stored !== tab.zoom) {
+                bridge.command('set-zoom', { level: stored }).catch(() => {});
+            }
+        }
+        reportHeight();
     }
+
+    if (!bridge) {
+        showMessage('This toolbar only works inside a Grid browser window.');
+        return;
+    }
+
+    bridge.onState(apply);
+    bridge.onPageActivated(() => closeDrawer());
+    bridge.onShortcut((shortcut) => {
+        if (shortcut === 'l') { closeDrawer(); address.focus(); address.select(); }
+        if (shortcut === 't') call('new-tab', { url: homeUrl() });
+        if (shortcut === 'w') call('close-tab', { tabId: state?.activeId });
+        if (shortcut === 'f') toggleFind(true);
+    });
+
+    back.addEventListener('click', () => call('back'));
+    forward.addEventListener('click', () => call('forward'));
+    for (const [button, direction] of [[back, 'back'], [forward, 'forward']]) {
+        button.addEventListener('contextmenu', (event) => {
+            event.preventDefault();
+            const entries = direction === 'back' ? state?.backEntries : state?.forwardEntries;
+            if (entries?.length) openHistoryMenu(direction);
+        });
+    }
+    reload.addEventListener('click', () => call(state?.loading ? 'stop' : 'reload'));
+    home.addEventListener('click', () => call('navigate', { url: homeUrl() }));
+    home.addEventListener('contextmenu', (event) => {
+        event.preventDefault();
+        openHomeMenu();
+    });
+    address.addEventListener('keydown', (event) => {
+        if (event.key !== 'Enter') return;
+        call('navigate', { url: address.value });
+        address.blur();
+    });
+    popin.addEventListener('click', () => call('pop-in'));
+    menu.addEventListener('click', openBrowserMenu);
+    findInput.addEventListener('input', () => runFind());
+    findInput.addEventListener('keydown', (event) => {
+        if (event.key === 'Escape') return toggleFind(false);
+        if (event.key === 'Enter') {
+            runFind({ forward: !event.shiftKey, step: true });
+        }
+    });
+    findPrev.addEventListener('click', () => runFind({ forward: false, step: true }));
+    findNext.addEventListener('click', () => runFind({ forward: true, step: true }));
+    findClose.addEventListener('click', () => toggleFind(false));
+
+    window.addEventListener('keydown', (event) => {
+        const modifier = navigator.platform.includes('Mac') ? event.metaKey : event.ctrlKey;
+        if (!modifier || event.altKey) return;
+        const key = event.key.toLowerCase();
+        if (key === 'l') {
+            event.preventDefault();
+            closeDrawer();
+            address.focus();
+            address.select();
+        } else if (key === 't') {
+            event.preventDefault();
+            call('new-tab', { url: homeUrl() });
+        } else if (key === 'w') {
+            event.preventDefault();
+            call('close-tab', { tabId: state?.activeId });
+        } else if (key === 'f') {
+            event.preventDefault();
+            toggleFind(true);
+        } else if (key === 'n' && event.shiftKey) {
+            event.preventDefault();
+            call('new-incognito-tab', { url: homeUrl() });
+        }
+    }, true);
+    window.addEventListener('blur', closeDrawer);
+})();
 </script>
 </body>
 </html>

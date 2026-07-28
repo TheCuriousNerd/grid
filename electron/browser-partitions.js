@@ -35,3 +35,9 @@ export function incognitoPanelPartition(scope, token) {
     if (!checkedToken) throw new TypeError('A valid incognito partition token is required');
     return `grid-panel-browser-incognito-${checkedScope(scope)}-${checkedToken}`;
 }
+
+export function incognitoExternalBrowserPartition(scope, token) {
+    const checkedToken = typeof token === 'string' && PARTITION_TOKEN.test(token) ? token : null;
+    if (!checkedToken) throw new TypeError('A valid incognito partition token is required');
+    return `grid-external-browser-incognito-${checkedScope(scope)}-${checkedToken}`;
+}

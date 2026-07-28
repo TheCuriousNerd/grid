@@ -634,9 +634,11 @@ export default {
                 <p>A shared browser always uses a fresh, temporary sign-in session.
                 It never reuses this private panel's cookies, and its public anchor
                 contains opaque sharing ids only — no URL, query string, history,
-                cookies or surface id. Downloads, device access and local-machine
-                addresses remain unavailable. Closing the shared window stops its
-                streams and clears that temporary session.</p>
+                cookies or surface id. Downloads and local-machine addresses remain
+                unavailable. A shared page can request a microphone, camera or
+                screen, but only the local owner can approve the native prompt or
+                source picker. Closing the shared window stops its streams and
+                clears that temporary session.</p>
                 <p>In the desktop app the panel hosts real browsing sessions, so
                 sites that refuse to be embedded in a frame still render, and you
                 can sign in. In a plain browser the panel falls back to a
@@ -648,9 +650,15 @@ export default {
                 with its own page and history. Ordinary tabs share one signed-in
                 browsing session, so signing in to a site in one tab signs every
                 panel in the current Grid profile in. Other profiles use separate
-                browser storage. Background tabs keep running but stop drawing. Drag a
-                tab to reorder it, or right-click one to mute, move or close
-                tabs.</p>
+                browser storage. On startup only the selected tab loads; the
+                others wait until you click them. Tabs already opened in this run
+                keep running when backgrounded but stop drawing. Drag a tab to
+                reorder it, or right-click one to mute, move or close tabs.</p>
+                <p>Links that ask to open a new window stay inside the panel as
+                a new tab. Right-click a link or image when you explicitly want
+                a separate browser window instead. The page cannot create one
+                without that local choice, and cannot create another piece of
+                placeable world geometry.</p>
                 <p><strong>Incognito tabs.</strong> <strong>New incognito tab</strong>
                 in the ⋯ menu — or right-clicking <strong>+</strong> — opens an
                 incognito tab in violet. It browses in a separate throwaway session: no sign-in,
@@ -663,13 +671,19 @@ export default {
                 back. Audio and video keep playing while a panel is hidden or on a
                 layer you have switched away from — the speaker is how you find
                 what is making the noise, and how you stop it.</p>
+                <p><strong>Hardware and screen sharing.</strong> A site can request
+                a microphone, camera, both together, or a screen in a panel,
+                shared browser or desktop browser window. Grid names the site and
+                asks locally before granting hardware; screen capture additionally
+                requires choosing a source. A remote participant can cause the
+                request to appear in a shared browser, but cannot approve it.</p>
                 <p><strong>Home.</strong> <strong>⌂</strong> goes to your home page.
                 Right-click it to set the current page as home, open home in a new
                 tab, or go back to the default.</p>
                 <p><strong>The ⋯ menu</strong> on the toolbar's right holds
-                everything that is not navigation: a new incognito tab, find on
-                page, history, zoom, handing the tab to a desktop browser
-                window, and clearing browsing data.</p>
+                everything that is not navigation: a new browser window, a new
+                incognito tab, find on page, history, zoom, moving the current tab
+                to a desktop browser window, and clearing browsing data.</p>
                 <p><strong>Back and forward</strong> step through the pages a tab
                 has visited; <strong>right-click</strong> either arrow for a list
                 of them, so going back several pages is one choice rather than
@@ -729,10 +743,11 @@ export default {
                 toolbar on its own always shows the way back. While a window has a
                 browser panel in it, that window cannot itself be put into full
                 screen — maximizing still works.</p>
-                <p>Zoom with Ctrl/Cmd and the scroll wheel, or the ⋯ menu's zoom
-                items — Reset zoom shows the current level and returns to 100%.
-                A site's zoom is remembered per site, for this profile, and
-                applies the next time you open it.</p>
+                <p>Zoom with Ctrl/Cmd and the scroll wheel, or drag the ⋯ menu's
+                centered zoom control left or right. It springs back to the middle
+                so you can scrub again; Reset zoom underneath returns to 100%.
+                A site's zoom is remembered per site, for this profile, and applies
+                the next time you open it.</p>
                 <p>While a panel has focus its page receives your typing, so Grid's
                 single-key shortcuts belong to the page. Grid's window shortcuts
                 are still reachable as Ctrl/Cmd+Shift with the same key — so
@@ -746,15 +761,20 @@ export default {
                 window instead of a panel. A panel browses in a session that is
                 deliberately cut off from the local machine, so your dev server
                 would not load in one.</p>
-                <p>In the desktop app, the ⋯ menu's <strong>Open in a desktop
-                browser window</strong> — or
+                <p>In the desktop app, the ⋯ menu's <strong>New browser window</strong>
+                opens the current address without closing its tab.
+                <strong>Move current tab to a browser window</strong> — or
                 <code>browse window &lt;url&gt;</code> — hands the tab to a real
-                browser window with its own toolbar and an isolated cookie session,
-                separate both from Grid and from the panel's. It renders
-                frame-refusing sites too, and links that open new tabs spawn
-                additional browser windows. A page can be handed either way between
-                the two surfaces, but the cookie jars are deliberately never
-                shared, so it arrives signed out.</p>
+                browser window with an isolated cookie session, separate both from
+                Grid and from the panel's. The desktop window has the same tab
+                strip, lazy tab restore, incognito tabs, per-tab mute, home page,
+                history, find, centered zoom scrubber, clearing controls, hardware
+                permissions and link/new-window choices as the in-Grid browser.
+                Links that request another browsing context stay in that window as
+                a new tab; use the page context menu or ⋯ menu when you explicitly
+                want another desktop window. A tab can be moved back into a Grid
+                panel, but only its address crosses the boundary — the cookie jars
+                are deliberately never shared, so it arrives signed out.</p>
             `
         }, { owner: grid.moduleId }));
 
@@ -824,7 +844,12 @@ export default {
                 if (requested && !url) throw new Error('Only http(s) web addresses can be opened');
                 const openDesktopWindow = async () => {
                     const target = url || readHomeUrl() || DEFAULT_START_URL;
-                    const opened = await globalThis.gridDesktop.openBrowserWindow(target);
+                    const opened = await globalThis.gridDesktop.openBrowserWindow(target, {
+                        // An explicit address means "open this". With no address,
+                        // the desktop browser gets the same carry-on behavior as
+                        // the in-Grid panel and lazily restores its tab strip.
+                        restore: !requested
+                    });
                     if (opened?.id != null) self.desktopWindowIds.add(opened.id);
                     return { desktop: true, url: opened?.url || target, id: opened?.id };
                 };
