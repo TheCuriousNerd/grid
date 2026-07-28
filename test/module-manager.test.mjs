@@ -1271,6 +1271,25 @@ test('rescanning a live URL keeps the running scan and stores next-load source s
         { origin: 'reload', findings: [] });
 });
 
+test('rescanInstalled bounds changed URL source before scanning or previewing it', async (t) => {
+    const url = 'https://example.test/oversized.js';
+    const { manager } = managerWithStorage([{ id: 'ext.oversized', url }]);
+    const previousFetch = globalThis.fetch;
+    t.after(() => {
+        if (previousFetch === undefined) delete globalThis.fetch;
+        else globalThis.fetch = previousFetch;
+    });
+    globalThis.fetch = async () =>
+        new Response('x'.repeat((1024 * 1024) + 1), { status: 200 });
+
+    await assert.rejects(
+        manager.rescanInstalled('ext.oversized'),
+        /too large \(maximum 1 MiB\)/
+    );
+    assert.equal(manager.getScanResult('ext.oversized'), null);
+    assert.equal(manager.getInstalledSourceScanResult('ext.oversized'), null);
+});
+
 test('rescanInstalled refuses tampered pinned source before recording a new result', async () => {
     const code = 'export default {};';
     const { manager } = managerWithStorage([

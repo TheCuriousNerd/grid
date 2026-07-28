@@ -1290,6 +1290,62 @@ test('installed external rows can rescan source and stop without uninstalling', 
     assert.deepEqual(unloaded, ['ext.utility']);
 });
 
+test('module source line jumps use rendered metrics and accessible line grammar', (t) => {
+    const { cyberdeck } = createHarness(t);
+    const previousGetComputedStyle = globalThis.getComputedStyle;
+    t.after(() => {
+        if (previousGetComputedStyle === undefined) delete globalThis.getComputedStyle;
+        else globalThis.getComputedStyle = previousGetComputedStyle;
+    });
+    globalThis.getComputedStyle = (element) => {
+        assert.equal(element.className, 'cyb-mod-review-source');
+        return { lineHeight: '20px', paddingTop: '11px' };
+    };
+
+    const source = cyberdeck._buildModuleSourceViewer('one\ntwo\nthree\nfour');
+    assert.equal(source.viewer.getAttribute('aria-label'), 'Module source, 4 lines');
+    source.jumpToLine(4);
+    assert.equal(source.viewer.dataset.activeLine, '4');
+    assert.equal(source.viewer.scrollTop, 71);
+    const activeLine = source.viewer.querySelector('.cyb-mod-source-active-line');
+    assert.equal(activeLine.style.top, '71px');
+    assert.equal(activeLine.style.height, '20px');
+
+    const singleLine = cyberdeck._buildModuleSourceViewer('export default {};');
+    assert.equal(singleLine.viewer.getAttribute('aria-label'), 'Module source, 1 line');
+});
+
+test('a completed rescan cannot open a popup after Cyberdeck teardown', async (t) => {
+    const { cyberdeck, grid, windowManager } = createHarness(t);
+    let finishRescan;
+    grid.modules.rescanInstalled = () => new Promise((resolve) => {
+        finishRescan = resolve;
+    });
+
+    const pending = cyberdeck._rescanModule({
+        id: 'ext.slow-scan',
+        state: 'active',
+        installKind: 'url',
+        source: '/modules/slow-scan.js'
+    });
+    await Promise.resolve();
+    cyberdeck.destroy();
+    finishRescan({
+        origin: 'rescan',
+        source: 'export default {};',
+        findings: []
+    });
+    await pending;
+
+    assert.equal(windowManager.windows.size, 0);
+    assert.equal(windowManager.lastCreated, undefined);
+    assert.equal(cyberdeck._openModuleScanPopup({
+        moduleId: 'ext.slow-scan',
+        source: 'export default {};',
+        findings: []
+    }), null);
+});
+
 function makeTextFile(name, source, webkitRelativePath = '') {
     return {
         name,

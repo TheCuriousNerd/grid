@@ -751,6 +751,7 @@ export class CyberdeckWindow {
         this._moduleReviewWindow = null;
         this._moduleScanWindow = null;
         this._moduleImportBusy = false;
+        this._destroyed = false;
         this._keyCapture = false; // a Settings keybind slot is awaiting a key
     }
 
@@ -883,6 +884,7 @@ export class CyberdeckWindow {
     }
 
     destroy() {
+        this._destroyed = true;
         const input = this.grid.modules.get('core.input');
         if (input?.api && this._toggleHandler) {
             input.api.off('toggleCyberdeck', this._toggleHandler);
@@ -3204,7 +3206,10 @@ export class CyberdeckWindow {
         viewer.className = 'cyb-mod-review-source-viewer';
         viewer.tabIndex = 0;
         viewer.setAttribute('role', 'region');
-        viewer.setAttribute('aria-label', `Module source, ${lineCount} lines`);
+        viewer.setAttribute(
+            'aria-label',
+            `Module source, ${lineCount} ${lineCount === 1 ? 'line' : 'lines'}`
+        );
 
         const activeLine = document.createElement('div');
         activeLine.className = 'cyb-mod-source-active-line';
@@ -3227,8 +3232,18 @@ export class CyberdeckWindow {
 
         const jumpToLine = (requestedLine) => {
             const line = Math.min(lineCount, Math.max(1, Number(requestedLine) || 1));
-            const lineHeight = 14.5;
-            const paddingTop = 7;
+            const styles = typeof globalThis.getComputedStyle === 'function'
+                ? globalThis.getComputedStyle(code)
+                : null;
+            const computedLineHeight = Number.parseFloat(styles?.lineHeight);
+            const computedPaddingTop = Number.parseFloat(styles?.paddingTop);
+            const lineHeight = Number.isFinite(computedLineHeight) &&
+                computedLineHeight > 0
+                ? computedLineHeight
+                : 14.5;
+            const paddingTop = Number.isFinite(computedPaddingTop)
+                ? computedPaddingTop
+                : 7;
             const targetTop = paddingTop + ((line - 1) * lineHeight);
             const viewportHeight = Number(viewer.clientHeight) || 0;
             viewer.scrollTop = Math.max(
@@ -3238,6 +3253,7 @@ export class CyberdeckWindow {
             viewer.dataset.activeLine = String(line);
             activeLine.hidden = false;
             activeLine.style.top = `${targetTop}px`;
+            activeLine.style.height = `${lineHeight}px`;
             viewer.focus({ preventScroll: true });
         };
 
@@ -3401,7 +3417,8 @@ export class CyberdeckWindow {
     }
 
     _openModuleScanPopup(candidate) {
-        if (!candidate || typeof this.windowManager?.create !== 'function') return null;
+        if (this._destroyed || !candidate ||
+            typeof this.windowManager?.create !== 'function') return null;
         this._moduleScanWindow?.close?.();
 
         let win = null;
@@ -4301,12 +4318,14 @@ export class CyberdeckWindow {
     async _rescanModule(row) {
         await this._moduleOp(async () => {
             const result = await this.grid.modules.rescanInstalled(row.id);
+            if (this._destroyed) return;
             const separateFromRuntime = row.installKind === 'url' &&
                 (row.state === 'active' || row.state === 'disabled');
             if (typeof result.source !== 'string') {
                 throw new Error(`Rescan of '${row.id}' returned no source preview`);
             }
             const integrity = await computeCodeIntegrity(result.source);
+            if (this._destroyed) return;
             this._openModuleScanPopup(Object.freeze({
                 moduleId: row.id,
                 origin: row.source || 'installed source',
@@ -4530,9 +4549,9 @@ export class CyberdeckWindow {
         try {
             await fn();
         } catch (e) {
-            this._notify(e?.message || String(e), 4000);
+            if (!this._destroyed) this._notify(e?.message || String(e), 4000);
         }
-        this._refreshAll();
+        if (!this._destroyed) this._refreshAll();
     }
 
     _notify(text, duration = 2500) {
