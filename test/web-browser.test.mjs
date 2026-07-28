@@ -159,7 +159,12 @@ test('browser address input navigates web addresses and searches plain text', ()
     const cases = new Map([
         ['example.com', 'https://example.com/'],
         ['localhost:5173/page', 'https://localhost:5173/page'],
+        ['[::1]', 'https://[::1]/'],
+        ['[2001:db8::1]:8080/path', 'https://[2001:db8::1]:8080/path'],
         ['https://example.com/a?q=1', 'https://example.com/a?q=1'],
+        ['https://alice@example.com/', 'https://alice@example.com/'],
+        ['example.com/account@work', 'https://example.com/account@work'],
+        ['alice@example.com', `${DEFAULT_SEARCH_URL}alice%40example.com`],
         ['capybaras wearing hats', `${DEFAULT_SEARCH_URL}capybaras%20wearing%20hats`],
         ['capybaras', `${DEFAULT_SEARCH_URL}capybaras`],
         ['', null]
@@ -167,6 +172,14 @@ test('browser address input navigates web addresses and searches plain text', ()
     for (const [input, expected] of cases) {
         assert.equal(resolveBrowserInput(input), expected, input);
         assert.equal(resolveElectronBrowserInput(input), expected, input);
+    }
+
+    const longQuery = '🦦 '.repeat(2048);
+    for (const resolve of [resolveBrowserInput, resolveElectronBrowserInput]) {
+        const result = resolve(longQuery);
+        assert.ok(result.startsWith(DEFAULT_SEARCH_URL));
+        assert.ok(result.length <= 2048);
+        assert.match(new URL(result).searchParams.get('q'), /^(🦦 )+🦦?$/u);
     }
 });
 
@@ -246,6 +259,27 @@ test('panel content embeds a hardened iframe at the requested URL', () => {
         assert.equal(blank.children[1].children[0].src, undefined);
         assert.equal(blank.children[0].children[0].value, undefined);
     }
+});
+
+test('the iframe fallback opens searches in a top-level browser tab', () => {
+    const doc = createStubDocument();
+    const opened = [];
+    const container = buildBrowserPanelContent(
+        { url: 'example.com' },
+        doc,
+        { openSearch: (url) => opened.push(url) }
+    );
+    const [bar, frameHost] = container.children;
+    const [address, go] = bar.children;
+    const iframe = frameHost.children[0];
+
+    address.value = 'river otters';
+    go.listeners.get('click')();
+
+    assert.deepEqual(opened, [`${DEFAULT_SEARCH_URL}river%20otters`]);
+    assert.equal(address.value, 'river otters');
+    assert.equal(iframe.src, 'https://example.com/',
+        'the unframeable search page never replaces the working iframe');
 });
 
 test('placed browser panels are owner-only and never publish the browsed address', async (t) => {
