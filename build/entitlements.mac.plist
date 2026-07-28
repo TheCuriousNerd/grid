@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Entitlements for the signed, hardened-runtime macOS build.
+
+  allow-jit and allow-unsigned-executable-memory are what let Electron's V8
+  run under the hardened runtime at all. audio-input is voice chat
+  (core.voice) and browsed-page microphone grants; camera is the browser
+  panels' user-approved camera access (see NSCameraUsageDescription).
+  Without these a signed build's getUserMedia fails silently even though the
+  unsigned dev build worked. Keep this list minimal - every entitlement here
+  is an argument notarization review can ask about.
+-->
+<plist version="1.0">
+<dict>
+    <key>com.apple.security.cs.allow-jit</key>
+    <true/>
+    <key>com.apple.security.cs.allow-unsigned-executable-memory</key>
+    <true/>
+    <key>com.apple.security.device.audio-input</key>
+    <true/>
+    <key>com.apple.security.device.camera</key>
+    <true/>
+</dict>
+</plist>

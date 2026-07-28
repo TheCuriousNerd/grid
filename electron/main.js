@@ -1,9 +1,12 @@
 import crypto from 'crypto';
 import { app, BrowserWindow, desktopCapturer, dialog, ipcMain, session } from 'electron';
+import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import electronUpdater from 'electron-updater';
 
 import { startServer } from '../server/server.js';
+import { createReleaseUpdater, releaseUpdaterSupport } from './release-updater.js';
 import {
     registerBrowserPanelIpc,
     releaseBrowserPanelGeneration,
@@ -315,6 +318,63 @@ ipcMain.handle('grid:start-missing-file-search', async (event, payload = {}) => 
         // the native dialog result or a raw filesystem error back to the page.
         throw new Error(error?.message || 'Could not search the selected folder');
     }
+});
+
+// Relaunch after a self-update (core.update). The new process re-parses the
+// original argv, so a launch flag the first run spent is spent again — the
+// same thing a user relaunching by hand would get. Only a Grid window's own
+// top-level renderer may ask.
+ipcMain.handle('grid:relaunch', (event) => {
+    if (!authorizedGridWindow(event)) {
+        throw new Error('Relaunch is not authorized');
+    }
+    app.relaunch();
+    app.quit();
+    return true;
+});
+
+// Packaged-build updates (core.update's release channel). Replacing the
+// installed app is main-process authority; the renderer only sees a bounded
+// state machine and a closed set of verbs. Unsupported builds (dev runs, the
+// Windows portable target) report why instead of pretending.
+// The autoUpdater export is a lazy getter that constructs against the live
+// Electron app; guard it so an exotic environment degrades to "unsupported"
+// instead of failing startup.
+let autoUpdaterInstance = null;
+try {
+    autoUpdaterInstance = electronUpdater.autoUpdater;
+} catch (error) {
+    console.warn('electron-updater unavailable:', error?.message || error);
+}
+const releaseUpdater = createReleaseUpdater({
+    autoUpdater: autoUpdaterInstance,
+    support: releaseUpdaterSupport({
+        isPackaged: app.isPackaged,
+        resourcesPath: process.resourcesPath,
+        existsSync: fs.existsSync,
+        joinPath: path.join
+    })
+});
+releaseUpdater.onChange((state) => {
+    for (const win of gridWindows) {
+        try {
+            win.webContents.send('grid:release-update-state', state);
+        } catch { /* the window may be mid-teardown */ }
+    }
+});
+const RELEASE_UPDATE_ACTIONS = new Set(['state', 'check', 'download', 'install']);
+ipcMain.handle('grid:release-update', async (event, payload = {}) => {
+    if (!authorizedGridWindow(event)) {
+        throw new Error('Release update is not authorized');
+    }
+    const action = payload.action;
+    if (!RELEASE_UPDATE_ACTIONS.has(action)) {
+        throw new Error('Unknown release update action');
+    }
+    if (action === 'state') return releaseUpdater.getState();
+    if (action === 'check') return await releaseUpdater.check();
+    if (action === 'download') return await releaseUpdater.download();
+    return releaseUpdater.install();
 });
 
 app.whenReady().then(async () => {

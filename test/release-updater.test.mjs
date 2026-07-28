@@ -1,0 +1,130 @@
+import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
+import test from 'node:test';
+
+import { createReleaseUpdater, releaseUpdaterSupport } from '../electron/release-updater.js';
+
+const quietLogger = { log() {}, warn() {}, error() {} };
+
+// electron-updater's surface as the wrapper sees it: an event emitter with
+// the three verbs. Each verb records calls and lets the test drive events.
+function makeAutoUpdater() {
+    const updater = new EventEmitter();
+    updater.autoDownload = true;
+    updater.autoInstallOnAppQuit = false;
+    updater.calls = [];
+    updater.checkForUpdates = async () => { updater.calls.push('check'); };
+    updater.downloadUpdate = async () => { updater.calls.push('download'); };
+    updater.quitAndInstall = (...args) => { updater.calls.push(['install', ...args]); };
+    return updater;
+}
+
+function makeSupport({ isPackaged = true, hasConfig = true } = {}) {
+    return releaseUpdaterSupport({
+        isPackaged,
+        resourcesPath: '/fake/resources',
+        existsSync: () => hasConfig,
+        joinPath: (...parts) => parts.join('/')
+    });
+}
+
+test('support detection names why a build cannot self-replace', () => {
+    assert.deepEqual(makeSupport({ isPackaged: false }),
+        { supported: false, reason: 'not-packaged' });
+    assert.deepEqual(makeSupport({ hasConfig: false }),
+        { supported: false, reason: 'no-update-config' });
+    assert.deepEqual(makeSupport(), { supported: true });
+});
+
+test('an unsupported updater refuses every verb without touching electron-updater', async () => {
+    const autoUpdater = makeAutoUpdater();
+    const updater = createReleaseUpdater({
+        autoUpdater,
+        support: { supported: false, reason: 'not-packaged' },
+        logger: quietLogger
+    });
+
+    assert.equal(updater.getState().supported, false);
+    assert.equal(updater.getState().reason, 'not-packaged');
+    await updater.check();
+    await updater.download();
+    updater.install();
+    assert.deepEqual(autoUpdater.calls, [], 'no verb reaches electron-updater');
+});
+
+test('a supported updater configures explicit downloads and walks the state machine', async () => {
+    const autoUpdater = makeAutoUpdater();
+    const updater = createReleaseUpdater({
+        autoUpdater,
+        support: { supported: true },
+        logger: quietLogger
+    });
+    const phases = [];
+    updater.onChange((state) => phases.push(state.phase));
+
+    assert.equal(autoUpdater.autoDownload, false, 'a check must never silently start a download');
+    assert.equal(autoUpdater.autoInstallOnAppQuit, true);
+
+    await updater.check();
+    autoUpdater.emit('checking-for-update');
+    autoUpdater.emit('update-available', { version: '0.2.0', releaseDate: '2026-07-01' });
+    let state = updater.getState();
+    assert.equal(state.phase, 'available');
+    assert.equal(state.available.version, '0.2.0');
+    assert.equal(state.upToDate, false);
+
+    await updater.download();
+    autoUpdater.emit('download-progress', { percent: 41.239, transferred: 10, total: 24, bytesPerSecond: 5 });
+    state = updater.getState();
+    assert.equal(state.phase, 'downloading');
+    assert.equal(state.progress.percent, 41.2);
+
+    autoUpdater.emit('update-downloaded');
+    state = updater.getState();
+    assert.equal(state.phase, 'downloaded');
+    assert.equal(state.progress, null);
+
+    updater.install();
+    assert.deepEqual(autoUpdater.calls.at(-1), ['install', false, true]);
+    assert.deepEqual(phases, ['checking', 'available', 'downloading', 'downloading', 'downloaded']);
+});
+
+test('up to date and error paths report instead of hanging', async () => {
+    const autoUpdater = makeAutoUpdater();
+    const updater = createReleaseUpdater({
+        autoUpdater,
+        support: { supported: true },
+        logger: quietLogger
+    });
+
+    autoUpdater.emit('update-not-available');
+    let state = updater.getState();
+    assert.equal(state.phase, 'idle');
+    assert.equal(state.upToDate, true);
+    assert.ok(state.lastCheckedAt);
+
+    autoUpdater.emit('error', new Error('Could not get code signature for running application'));
+    state = updater.getState();
+    assert.equal(state.phase, 'error');
+    assert.match(state.error, /code signature/);
+    assert.match(state.hint, /signed app/i, 'unsigned macOS failures explain the manual path');
+
+    // install is refused while nothing is downloaded
+    updater.install();
+    assert.ok(!autoUpdater.calls.some((call) => Array.isArray(call) && call[0] === 'install'));
+});
+
+test('a rejecting check or download surfaces as the error state', async () => {
+    const autoUpdater = makeAutoUpdater();
+    autoUpdater.checkForUpdates = async () => { throw new Error('HttpError: 404'); };
+    const updater = createReleaseUpdater({
+        autoUpdater,
+        support: { supported: true },
+        logger: quietLogger
+    });
+
+    const state = await updater.check();
+    assert.equal(state.phase, 'error');
+    assert.match(state.error, /404/);
+    assert.match(state.hint, /latest\*\.yml|release feed/i);
+});

@@ -116,6 +116,8 @@ npm run test:users      # Known peers, user settings, and friends UI
 npm run test:prefabs    # Prefabs and legacy Object Template compatibility
 npm run test:templates  # Compatibility alias for existing automation
 npm run test:modules    # Source module loading, reload rollback, hash pins
+npm run test:legacy     # Legacy-format registry and built-in migrations
+npm run test:update     # Self-update service, routes, and guards
 npm run test:addons     # Self-contained server add-on discovery and routing
 npm run test:inventory  # Inventory, module chips, Cyberdeck surfaces
 npm run test:browser    # Browsed-content policy: guest URLs, sessions, panels, menus
@@ -203,10 +205,14 @@ src/
     ├── inventory/                  Per-user file/folder stash window, world drag in/out
     ├── browser/                    Placeable web panels, desktop browser windows
     ├── voice/                      WebRTC voice, VAD, spatial audio
-    └── console/                    In-world console and module commands
+    ├── console/                    In-world console and module commands
+    ├── legacy/                     Registry of deprecated formats and their migrations
+    └── update/                     Self-update surface for source checkouts
 
 electron/main.js                    Electron process and embedded HTTP server
+electron/release-updater.js         Packaged-build update state machine (electron-updater)
 server/server.js                    Express storage/static API + WebSocket router
+server/update.js                    Self-update service: git fast-forward + release checks
 server/addons.js                    Generic lazy server-addon discovery and WS routing
 server/p2p.js                       UDP discovery and inter-server mesh
 vite.config.js                      Build config and PDF runtime asset copying
@@ -231,7 +237,12 @@ Core load order is defined explicitly in `Engine.js`: foundation (`storage`,
 `crypto`, `console`, `users`, `input`), rendering (`scene`, `audio`, `assets`,
 `ui`), collaboration (`network`, `chat`, `permissions`, `entities`, `spaces`,
 `presence`), creator/content systems (`files`, `components`, `physics`,
-`navigation`, `inventory`, `browser`), voice, then installed external modules.
+`navigation`, `inventory`, `browser`), voice, the maintenance leaves (`legacy`,
+`update`), then installed external modules. `core.legacy` is the owner-aware
+registry of deprecated formats: entries detect legacy state and, when a safe
+unattended conversion exists, migrate it (`legacy` console command; other
+modules may register their own entries and they survive a core.legacy reload).
+`core.update` fronts the backend's loopback-only `/api/update` routes.
 Do not reorder it casually. `browser` sits last in the creator/content group
 because it registers a window kind and a console command, and its placed-panel
 owner gate reads `core.users`.
@@ -785,6 +796,65 @@ Storage routes:
   /api/storage/partial/:hash/finalize`, and `DELETE
   /api/storage/partial/:hash`
 
+Self-update routes (`server/update.js`, consumed by `core.update`): `GET
+/api/update/status`, `POST /api/update/check`, and `POST /api/update/apply`.
+Status and check sit behind the same renderer guard as `/api/storage` (which
+admits Mobile access and allowlisted proxied clients), so any trusted
+renderer can see update state. **Apply is host-machine only**: it runs child
+processes and replaces the host's code, so it uses the same strict
+loopback-address + loopback-Origin guard as the app-settings write
+(`isHostMachineWriteRequest`) — a phone or proxied renderer can read update
+state and never trigger one. Two channels exist and the default is
+automatic: a git checkout follows **commits**, a packaged install follows
+**releases**.
+
+- **Commits (source) channel.** The routes accept no free-form parameters
+  (check takes one closed channel enum) and run a fixed git/npm command
+  sequence (fetch, `--ff-only` merge, install only when the lockfile changed,
+  `vite build` only when renderer sources changed) with one job at a time. A
+  dirty tree or diverged history refuses cleanly. Apply returns immediately
+  and progress is polled through status, because an install/build outlasts
+  HTTP deadlines. Installs without a `.git` checkout report
+  `supported: false` rather than mounting an ability they cannot honor.
+- **Releases channel.** The server only performs the read-only version check
+  against the GitHub Releases API (repo from package.json `repository`, own
+  version from package.json `version`). Replacing a packaged build is the
+  Electron main process's authority: `electron/release-updater.js` wraps
+  electron-updater behind the gated `grid:release-update` IPC verb set
+  (state/check/download/install; downloads are explicit, never automatic)
+  and streams a bounded state machine to the renderer via
+  `gridDesktop.releaseUpdates`. Builds that cannot self-replace — dev runs,
+  the Windows portable target (no `app-update.yml`), unsigned macOS builds
+  (Squirrel refuses at install) — report why, and the renderer falls back to
+  opening the release page.
+
+Cutting an auto-updatable release requires: bump package.json `version`, then
+`npm run publish:mac` / `publish:win` with `GH_TOKEN` set (electron-builder
+uploads the artifacts AND the `latest*.yml` feed files the updater reads — a
+hand-made release without those yml files is invisible to it). The NSIS
+Windows target and the mac zip target exist for the updater; dmg and portable
+remain for manual installs.
+
+While the repository is PRIVATE, the publish config carries `private: true`
+(baked into `app-update.yml`) and every updating machine needs `GH_TOKEN` with
+repo read access in its environment — the server-side release check reads the
+same variable. Do not embed a token in a distributed build: anyone can extract
+it, and it grants repo read. Before distributing to real users, either make
+the repository (and its releases) public — then REMOVE `private: true` and
+rebuild — or publish artifacts to a separate public releases-only repository
+and point `build.publish` (and package.json `repository`) at it.
+
+macOS signing: `mac.hardenedRuntime` is on with
+`build/entitlements.mac.plist` (allow-jit + unsigned-executable-memory for
+V8, audio-input for voice — a signed build without that entitlement silently
+loses the microphone even though unsigned dev builds worked) and a
+`NSMicrophoneUsageDescription`. With the Developer ID certificate in the
+keychain, electron-builder signs automatically; setting `APPLE_ID`,
+`APPLE_APP_SPECIFIC_PASSWORD`, and `APPLE_TEAM_ID` in the publish
+environment additionally notarizes, which Gatekeeper requires for
+distribution. Signing is also what makes macOS in-place updates possible at
+all — Squirrel.Mac refuses unsigned builds at install time.
+
 Blob hashes are lowercase SHA-256 and uploads are verified. Serve blobs relative to `BLOB_DIR`; absolute `sendFile` paths can fail when a checkout lives under a dotted directory.
 
 Native file authority stays out of the renderer HTTP surface. Electron exchanges
@@ -1086,6 +1156,9 @@ Choose tests based on the changed surface, and report what was not exercised.
 | Remote access/origin guards | `npm run test:remote`; confirm a LAN client is still refused the bundle, storage API, CA download, and WebSocket upgrade — including one forging an allowlisted `Host` — with Mobile access off; with it on, verify a trusted direct TLS handshake, HTTPS storage, `wss://`, stable CA across restart, and that a remote client still cannot write `/api/app-settings` |
 | Touch/input | `npm run test:input`; on a coarse-pointer viewport drive joystick, look, and edge altitude, and confirm release clears every held action; long-press an object and empty ground for both context menus; double-tap empty space into interact mode, drag an object and box-select, and swap modes mid-drag |
 | Module lifecycle/registry | `npm run test:modules`; reload self plus `core.network`, `core.ui`, `core.scene`, `core.entities`; unload and disable/enable |
+| Legacy migrations | `npm run test:legacy`; a migration must re-detect before writing, never touch a foreign identity's namespace, and refuse while `legacyFiles` is still pending |
+| Self-update service/routes | `npm run test:update` and `npm run test:remote`; confirm a foreign origin is refused, apply refuses a dirty tree and diverged history, install/build steps run only when their inputs changed, and an invalid channel is a 400 |
+| Packaged release updates | `npm run test:update`; support detection must name why a build cannot self-replace, downloads stay explicit, and errors (unsigned macOS, missing feed) surface with their hint instead of hanging |
 | Entity/world interaction | Spawn, persist/reload, select/raycast, transform, undo/redo, delete/restore |
 | Managed window | `npm run test:windows`; desktop drag/resize/scroll/maximize, public/private placement, wheel, resize, retract, persistence reload, owner unload, and UI reload; a public resize must reach a second profile while private kind/params remain owner-local |
 | Browsed web content | `npm run test:browser`; the panel reload matrix below; right-click, full screen, zoom, and Ctrl/Cmd+Shift shortcuts in both a desktop and a placed panel |

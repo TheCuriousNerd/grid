@@ -101,10 +101,15 @@ export function resolveServerEndpoint(location = globalThis.location, saved = {}
     };
 }
 
-// Base URL for /api/storage. Returns a root-relative path behind a proxy, an
-// absolute loopback URL otherwise; both interpolate the same way at call sites.
-export function resolveStorageApiBase(location = globalThis.location) {
+// Base URL for a server API prefix. Returns a root-relative path behind a
+// proxy, an absolute loopback URL otherwise; both interpolate the same way at
+// call sites.
+export function resolveServerApiBase(prefix, location = globalThis.location) {
     const endpoint = resolveServerEndpoint(location);
-    if (endpoint.sameOrigin) return '/api/storage';
-    return `${endpoint.httpProtocol}//${endpoint.host}:${endpoint.port}/api/storage`;
+    if (endpoint.sameOrigin) return prefix;
+    return `${endpoint.httpProtocol}//${endpoint.host}:${endpoint.port}${prefix}`;
+}
+
+export function resolveStorageApiBase(location = globalThis.location) {
+    return resolveServerApiBase('/api/storage', location);
 }

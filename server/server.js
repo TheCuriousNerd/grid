@@ -13,6 +13,7 @@ import crypto from 'crypto';
 import { Transform } from 'stream';
 import { pipeline } from 'stream/promises';
 import { createAddonHost, isExpectedGridBrowserRequest } from './addons.js';
+import { createUpdateService, UPDATE_CHANNELS } from './update.js';
 import {
     collectLocalHttpsNames,
     ensureLocalHttpsIdentity
@@ -709,14 +710,14 @@ async function startServerLocked(
         console.log(`Serving app from ${staticDir}`);
     }
 
-    // Machine-wide application settings, shared across every profile — today
-    // just the Mobile access switch the profile picker shows. Reading follows
-    // the ordinary renderer rules so a connected phone can display the state;
-    // writing is strictly the host machine's: the request must arrive from
-    // loopback with a loopback browser Origin (or as a genuine no-Origin local
-    // tool). A proxied phone arrives over loopback too, but its Origin is the
-    // proxy's name, so it can read the switch and never flip it — a remote
-    // client must not be able to widen, or slam shut, its own door.
+    // Writes that alter the HOST MACHINE — applying an update, flipping
+    // machine-wide settings — belong to the machine's owner alone. Unlike the
+    // renderer predicate above, this refuses Mobile access clients and
+    // proxied origins: the request must arrive from loopback with a loopback
+    // browser Origin, or as a genuine no-Origin local tool carrying no proxy
+    // metadata. A proxied or mobile renderer arrives over loopback too, but
+    // its Origin is the proxy's or tailnet's name, so it can read host state
+    // and never mutate it.
     const isLoopbackBrowserOrigin = (origin = '') => {
         try {
             const url = new URL(origin);
@@ -726,6 +727,75 @@ async function startServerLocked(
             return false;
         }
     };
+    const isHostMachineWriteRequest = (req) => {
+        if (!isLoopbackAddress(req.socket.remoteAddress)) return false;
+        const origin = req.get('origin');
+        const fetchSite = req.get('sec-fetch-site');
+        const forwarded = ['forwarded', 'x-forwarded-for', 'x-forwarded-host', 'x-forwarded-proto']
+            .some((name) => req.headers[name] !== undefined);
+        const localBrowser = origin && isLoopbackBrowserOrigin(origin);
+        const localTool = !origin && !forwarded &&
+            (!fetchSite || ['same-origin', 'same-site', 'none'].includes(fetchSite)) &&
+            isBuiltInLoopbackHostHeader(req.get('host'));
+        return !!(localBrowser || localTool);
+    };
+
+    // Self-update (core.update): fast-forward this checkout to its upstream
+    // and rebuild, or answer release-channel version checks. Status and check
+    // follow the ordinary renderer rules so a phone or proxied client can see
+    // update state; APPLY runs child processes and replaces the host's code,
+    // so it requires the strict host-machine guard above. No free-form
+    // parameters anywhere — the service runs a fixed git/npm command
+    // sequence, and packaged installs (no .git) report the source channel
+    // unsupported instead of mounting an ability they cannot honor.
+    const updateService = createUpdateService({ repoRoot: path.join(__dirname, '..') });
+    app.use('/api/update', (req, res, next) => {
+        if (isAuthorizedRendererHttpRequest(req)) return next();
+        return res.status(403).json({ error: 'Local Grid update access only' });
+    });
+    app.get('/api/update/status', async (_req, res) => {
+        try {
+            res.json(await updateService.getStatus());
+        } catch (error) {
+            console.error('[Update] Status failed:', error);
+            res.status(500).json({ error: 'Update status failed' });
+        }
+    });
+    // The one accepted parameter is a closed channel enum — it selects which
+    // fixed read-only check runs (git fetch vs a GitHub Releases lookup) and
+    // never reaches a command line.
+    app.post('/api/update/check', async (req, res) => {
+        const channel = req.body?.channel;
+        if (channel !== undefined && !UPDATE_CHANNELS.includes(channel)) {
+            return res.status(400).json({ error: 'Unknown update channel' });
+        }
+        try {
+            res.json(await updateService.check({ channel }));
+        } catch (error) {
+            console.error('[Update] Check failed:', error);
+            res.status(500).json({ error: 'Update check failed' });
+        }
+    });
+    // Starts the job and returns immediately; progress and the outcome are
+    // polled through /api/update/status. An install or build can outlast any
+    // sensible HTTP deadline, so the response never waits for the job.
+    app.post('/api/update/apply', async (req, res) => {
+        if (!isHostMachineWriteRequest(req)) {
+            return res.status(403).json({ error: 'Updates can only be applied from this machine' });
+        }
+        try {
+            res.json(await updateService.apply());
+        } catch (error) {
+            console.error('[Update] Apply failed:', error);
+            res.status(500).json({ error: 'Update apply failed' });
+        }
+    });
+
+    // Machine-wide application settings, shared across every profile — today
+    // just the Mobile access switch the profile picker shows. Reading follows
+    // the ordinary renderer rules so a connected phone can display the state;
+    // writing uses the strict host-machine guard above — a remote client must
+    // not be able to widen, or slam shut, its own door.
     app.get('/api/app-settings', (req, res) => {
         if (!isAuthorizedRendererHttpRequest(req)) {
             return res.status(403).json({ error: 'Local Grid access only' });
@@ -759,18 +829,7 @@ async function startServerLocked(
         return res.send(localHttpsState.material.caDer);
     });
     app.put('/api/app-settings', (req, res) => {
-        if (!isLoopbackAddress(req.socket.remoteAddress)) {
-            return res.status(403).json({ error: 'App settings can only be changed on this machine' });
-        }
-        const origin = req.get('origin');
-        const fetchSite = req.get('sec-fetch-site');
-        const forwarded = ['forwarded', 'x-forwarded-for', 'x-forwarded-host', 'x-forwarded-proto']
-            .some((name) => req.headers[name] !== undefined);
-        const localBrowser = origin && isLoopbackBrowserOrigin(origin);
-        const localTool = !origin && !forwarded &&
-            (!fetchSite || ['same-origin', 'same-site', 'none'].includes(fetchSite)) &&
-            isBuiltInLoopbackHostHeader(req.get('host'));
-        if (!localBrowser && !localTool) {
+        if (!isHostMachineWriteRequest(req)) {
             return res.status(403).json({ error: 'App settings can only be changed on this machine' });
         }
         if (typeof req.body?.mobileAccess !== 'boolean') {
@@ -3730,7 +3789,8 @@ async function startServerLocked(
                     addonHost,
                     createFileReferenceToken,
                     startMissingFileSearch,
-                    cancelMissingFileSearch
+                    cancelMissingFileSearch,
+                    updateService
                 });
             });
         });
