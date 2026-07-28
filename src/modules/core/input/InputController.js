@@ -709,9 +709,7 @@ export class InputController {
             return;
         }
 
-        // console.log('InputController: KeyDown', event.code);
         if (action) {
-            console.log(`InputController: Triggering action '${action}' for key '${event.code}'`);
             if (!this.heldKeys.has(action)) this.heldKeys.set(action, new Set());
             this.heldKeys.get(action).add(event?.code);
             // Update state after recording the key so multiple bindings for
@@ -721,15 +719,8 @@ export class InputController {
             // Trigger listeners
             const callbacks = this.listeners.get(action);
             if (callbacks) {
-                console.log(`InputController: Found ${callbacks.size} listeners for '${action}'`);
                 callbacks.forEach(cb => cb(event));
-            } else if (!(action in this.keys)) {
-                // Held movement actions are consumed through getKeys() polling,
-                // so they intentionally have no event listener.
-                console.warn(`InputController: No listeners for action '${action}'`);
             }
-        } else {
-            // console.log(`InputController: No binding for '${event.code}'`);
         }
     }
 
