@@ -1203,7 +1203,7 @@ test('module rows surface registered actions as a launch button and right-click 
 });
 
 test('installed external rows can rescan source and stop without uninstalling', async (t) => {
-    const { cyberdeck, grid } = createHarness(t);
+    const { cyberdeck, grid, windowManager } = createHarness(t);
     let menu = null;
     const rescanned = [];
     const unloaded = [];
@@ -1224,6 +1224,11 @@ test('installed external rows can rescan source and stop without uninstalling', 
         rescanned.push(id);
         return {
             origin: 'rescan',
+            source: [
+                'export default {',
+                '    onLoad() { fetch("https://example.test"); }',
+                '};'
+            ].join('\n'),
             findings: [{
                 rule: 'network', severity: 'caution',
                 message: 'Talks to the network.', count: 1, lines: [2]
@@ -1257,6 +1262,23 @@ test('installed external rows can rescan source and stop without uninstalling', 
     assert.ok(notifications.some((text) =>
         /ext\.utility installed URL rescan complete — 1 caution; running-module scan unchanged/
             .test(text)));
+    const scanWindow = windowManager.lastCreated;
+    assert.equal(scanWindow.title, 'Source scan — ext.utility');
+    assert.equal(scanWindow.placeable, false);
+    const scanReview = scanWindow.content;
+    assert.equal(scanReview.getAttribute('role'), 'document');
+    assert.match(scanReview.querySelector('.cyb-mod-review-note').textContent,
+        /may differ from the JavaScript currently in memory/i);
+    assert.match(scanReview.querySelector('.cyb-mod-review-source').textContent,
+        /fetch\("https:\/\/example\.test"\)/);
+    assert.equal(scanReview.querySelector('.cyb-mod-source-gutter').textContent,
+        '1\n2\n3');
+    const scanLine = scanReview.querySelector('.cyb-mod-scan-line');
+    assert.equal(scanLine.textContent, '2');
+    scanLine.click();
+    const sourceViewer = scanReview.querySelector('.cyb-mod-review-source-viewer');
+    assert.equal(sourceViewer.dataset.activeLine, '2');
+    assert.ok(sourceViewer.scrollTop > 0);
 
     const stopButton = row.querySelectorAll('.cyb-btn-icon')
         .find((button) => button.textContent === '⏹');
@@ -1266,6 +1288,62 @@ test('installed external rows can rescan source and stop without uninstalling', 
     stopButton.onclick({ stopPropagation() {} });
     await new Promise((resolve) => setImmediate(resolve));
     assert.deepEqual(unloaded, ['ext.utility']);
+});
+
+test('module source line jumps use rendered metrics and accessible line grammar', (t) => {
+    const { cyberdeck } = createHarness(t);
+    const previousGetComputedStyle = globalThis.getComputedStyle;
+    t.after(() => {
+        if (previousGetComputedStyle === undefined) delete globalThis.getComputedStyle;
+        else globalThis.getComputedStyle = previousGetComputedStyle;
+    });
+    globalThis.getComputedStyle = (element) => {
+        assert.equal(element.className, 'cyb-mod-review-source');
+        return { lineHeight: '20px', paddingTop: '11px' };
+    };
+
+    const source = cyberdeck._buildModuleSourceViewer('one\ntwo\nthree\nfour');
+    assert.equal(source.viewer.getAttribute('aria-label'), 'Module source, 4 lines');
+    source.jumpToLine(4);
+    assert.equal(source.viewer.dataset.activeLine, '4');
+    assert.equal(source.viewer.scrollTop, 71);
+    const activeLine = source.viewer.querySelector('.cyb-mod-source-active-line');
+    assert.equal(activeLine.style.top, '71px');
+    assert.equal(activeLine.style.height, '20px');
+
+    const singleLine = cyberdeck._buildModuleSourceViewer('export default {};');
+    assert.equal(singleLine.viewer.getAttribute('aria-label'), 'Module source, 1 line');
+});
+
+test('a completed rescan cannot open a popup after Cyberdeck teardown', async (t) => {
+    const { cyberdeck, grid, windowManager } = createHarness(t);
+    let finishRescan;
+    grid.modules.rescanInstalled = () => new Promise((resolve) => {
+        finishRescan = resolve;
+    });
+
+    const pending = cyberdeck._rescanModule({
+        id: 'ext.slow-scan',
+        state: 'active',
+        installKind: 'url',
+        source: '/modules/slow-scan.js'
+    });
+    await Promise.resolve();
+    cyberdeck.destroy();
+    finishRescan({
+        origin: 'rescan',
+        source: 'export default {};',
+        findings: []
+    });
+    await pending;
+
+    assert.equal(windowManager.windows.size, 0);
+    assert.equal(windowManager.lastCreated, undefined);
+    assert.equal(cyberdeck._openModuleScanPopup({
+        moduleId: 'ext.slow-scan',
+        source: 'export default {};',
+        findings: []
+    }), null);
 });
 
 function makeTextFile(name, source, webkitRelativePath = '') {
@@ -1540,7 +1618,16 @@ test('review popup surfaces risk-scan findings for the exact staged bytes', asyn
         'high risk');
     const firstMessage = rows[0].querySelector('.cyb-mod-scan-message').textContent;
     assert.match(firstMessage, /eval/);
-    assert.match(firstMessage, /line 4/);
+    const firstLineLink = rows[0].querySelector('.cyb-mod-scan-line');
+    assert.equal(firstLineLink.textContent, '4');
+    assert.equal(firstLineLink.getAttribute('aria-label'), 'Show source line 4');
+    const viewer = review.querySelector('.cyb-mod-review-source-viewer');
+    firstLineLink.click();
+    assert.equal(viewer.dataset.activeLine, '4');
+    assert.ok(viewer.scrollTop > 0,
+        'clicking a finding line scrolls the numbered source preview');
+    assert.equal(review.querySelector('.cyb-mod-source-gutter').textContent,
+        '1\n2\n3\n4\n5\n6\n7');
     const messages = rows.map((row) =>
         row.querySelector('.cyb-mod-scan-message').textContent).join('\n');
     assert.match(messages, /collector\.example/);
