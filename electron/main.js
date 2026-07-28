@@ -10,8 +10,17 @@ import {
     releaseBrowserPanelsForWindow,
     setupBrowserPanels
 } from './browser-panels.js';
+import { normalizeBrowserProfileScope } from './browser-partitions.js';
 import { createBrowsedSessionHardener } from './browser-session.js';
-import { openExternalBrowser, setupExternalBrowserWindows } from './browser-windows.js';
+import {
+    configureWebAuthnPlatformAuthenticator,
+    installWebAuthnAccountPicker
+} from './browser-webauthn.js';
+import {
+    openExternalBrowser,
+    releaseExternalBrowsersForWindow,
+    setupExternalBrowserWindows
+} from './browser-windows.js';
 import { launchQueryParams, parseLaunchFlags, spendLaunchFlags } from './launch-flags.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -43,12 +52,25 @@ const gridWindows = new Set();
 const gridWindowOrigins = new Map();
 const missingFileJobsByWindow = new Map();
 const gridWindowGenerations = new Map();
+const gridWindowBrowserProfiles = new WeakMap();
+const browserProfileForWindow = (win) => gridWindowBrowserProfiles.get(win) || null;
 
 // One hardener for the whole app, so its per-partition memo is shared by every
 // browsed-content surface.
 const hardenBrowsedSession = createBrowsedSessionHardener({
-    fromPartition: (partition) => session.fromPartition(partition)
+    fromPartition: (partition) => session.fromPartition(partition),
+    // The dev UA carries only an Electron token, but a packaged build's also
+    // carries the app-name token; both mark an embedded browser to sign-in
+    // flows, so both go.
+    userAgentProducts: [app.getName()],
+    // Passkeys: without this picker, an authenticator holding two accounts
+    // for one site has the whole sign-in cancelled (see browser-webauthn.js).
+    prepare: (ses) => installWebAuthnAccountPicker(ses)
 });
+
+// macOS Touch ID passkeys — inert until a signed build supplies the keychain
+// access group its entitlement grants (GRID_WEBAUTHN_KEYCHAIN_GROUP).
+configureWebAuthnPlatformAuthenticator(app);
 
 const authorizedGridWindow = (event) => {
     try {
@@ -85,6 +107,19 @@ const gridWindowForContents = (contents) => {
 };
 
 const gridWindowGeneration = (win) => gridWindowGenerations.get(win) ?? -1;
+
+ipcMain.handle('grid:browser-profile-bind', (event, payload = {}) => {
+    const win = authorizedGridWindow(event);
+    if (!win) throw new Error('Browser profile binding is not authorized');
+    const scope = normalizeBrowserProfileScope(payload.profileId);
+    if (!scope) throw new Error('Browser profile identity is invalid');
+    const current = browserProfileForWindow(win);
+    if (current && current !== scope) {
+        throw new Error('This Grid window is already bound to another browser profile');
+    }
+    gridWindowBrowserProfiles.set(win, scope);
+    return { bound: true };
+});
 
 // Downloads from a browsed page. Nothing is written without the user choosing
 // a destination in the system save dialog — Electron shows it whenever a
@@ -229,6 +264,7 @@ app.whenReady().then(async () => {
             ? 'http://localhost:5173/browser-shell.html'
             : `http://localhost:${serverPort}/browser-shell.html`,
         authorizedGridWindow,
+        browserProfileForWindow,
         hardenBrowsedSession
     });
 
@@ -236,6 +272,7 @@ app.whenReady().then(async () => {
     // window does, or a guest could attach before there is anything to veto it.
     const panels = setupBrowserPanels({
         gridWindowForContents,
+        browserProfileForWindow,
         hardenBrowsedSession,
         openExternalBrowser,
         onDownload: onBrowsedDownload,
@@ -283,6 +320,8 @@ const createWindow = () => {
     win.webContents.on('did-start-navigation', (_event, _url, _isInPlace, isMainFrame) => {
         if (!isMainFrame) return;
         retireWindowMissingFileSearches(win);
+        gridWindowBrowserProfiles.delete(win);
+        releaseExternalBrowsersForWindow(win);
         // The reloading renderer can no longer address the surfaces the old
         // one held, so they would otherwise sit in the registry occupying the
         // window's cap until the window closed.
@@ -290,11 +329,15 @@ const createWindow = () => {
     });
     win.webContents.on('render-process-gone', () => {
         retireWindowMissingFileSearches(win);
+        gridWindowBrowserProfiles.delete(win);
+        releaseExternalBrowsersForWindow(win);
         releaseBrowserPanelGeneration(win, gridWindowGeneration(win));
     });
     win.once('closed', () => {
         retireWindowMissingFileSearches(win);
         releaseBrowserPanelsForWindow(win);
+        releaseExternalBrowsersForWindow(win);
+        gridWindowBrowserProfiles.delete(win);
         gridWindows.delete(win);
         gridWindowOrigins.delete(win);
         gridWindowGenerations.delete(win);

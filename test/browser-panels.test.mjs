@@ -41,8 +41,26 @@ import {
     parseGuestSignal
 } from '../electron/browser-fullscreen.js';
 import { isMaterialPopupDisposition, takePopupToken } from '../electron/browser-popup-policy.js';
-import { createBrowsedSessionHardener } from '../electron/browser-session.js';
+import {
+    createBrowsedSessionHardener,
+    normalizeBrowsedUserAgent
+} from '../electron/browser-session.js';
+import {
+    chromeUserAgentMetadata,
+    chromeVersionsFromUserAgent
+} from '../electron/browser-identity.js';
+import { createEphemeralPartitionPool } from '../electron/browser-partition-pool.js';
+import {
+    externalBrowserPartition,
+    incognitoPanelPartition,
+    normalizeBrowserProfileScope,
+    persistentPanelPartition
+} from '../electron/browser-partitions.js';
 import { isLoopbackHostname, sanitizeBrowserUrl, sanitizeGuestUrl } from '../electron/browser-urls.js';
+import {
+    buildWebAuthnAccountMenuTemplate,
+    configureWebAuthnPlatformAuthenticator
+} from '../electron/browser-webauthn-policy.js';
 import { startServer } from '../server/server.js';
 
 process.env.GRID_DISABLE_P2P = 'true';
@@ -103,6 +121,21 @@ test('guest navigation refuses the local machine while module-initiated opens ke
     );
 });
 
+test('sign-in-sized redirect URLs pass; only the runaway bound refuses', () => {
+    // Google's YouTube login ends in a SetSID redirect measured at ~3000
+    // characters. Refusing it mid-flow is the bug the bound used to cause, so
+    // this pins a real-shaped 3 KiB URL as ACCEPTED.
+    const setSid = 'https://accounts.youtube.com/accounts/SetSID?ssdc=1&sidt='
+        + 'A'.repeat(2600) + '&continue=' + encodeURIComponent('https://www.youtube.com/signin?next=/');
+    assert.ok(setSid.length > 2048, 'the fixture reproduces the failing length');
+    assert.equal(sanitizeGuestUrl(setSid), setSid);
+
+    // The bound that remains is a runaway brake, not a shape judgment.
+    const runaway = 'https://example.com/?q=' + 'A'.repeat(16384);
+    assert.equal(sanitizeGuestUrl(runaway), null);
+    assert.equal(sanitizeBrowserUrl(runaway), null);
+});
+
 function fakeSession() {
     const calls = { permissionRequest: 0, permissionCheck: 0, device: 0, displayMedia: 0, before: 0 };
     const listeners = new Map();
@@ -115,10 +148,190 @@ function fakeSession() {
         setDisplayMediaRequestHandler(fn) { calls.displayMedia++; this.display = fn; },
         on(event, fn) { listeners.set(event, fn); },
         webRequest: {
-            onBeforeRequest(fn) { calls.before++; this.handler = fn; }
+            onBeforeRequest(fn) { calls.before++; this.handler = fn; },
+            onBeforeSendHeaders(fn) { this.headersHandler = fn; }
         }
     };
 }
+
+test('a browsed session advertises a Chrome UA with the embedder tokens gone', () => {
+    // The measured Electron 43 dev UA, plus the app-name token a packaged
+    // build adds. Google's sign-in refuses embedded browsers on these tokens,
+    // and real Chrome sends the REDUCED Chrome version, so the result is
+    // exactly what a real Chrome 150 puts on the wire.
+    assert.equal(
+        normalizeBrowsedUserAgent(
+            'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 '
+            + '(KHTML, like Gecko) grid/0.1.0 Chrome/150.0.7871.129 Electron/43.2.0 Safari/537.36',
+            ['grid']
+        ),
+        'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 '
+        + '(KHTML, like Gecko) Chrome/150.0.0.0 Safari/537.36'
+    );
+    // Nothing to strip is not an error, and junk input is refused rather than set.
+    assert.equal(
+        normalizeBrowsedUserAgent('Mozilla/5.0 Chrome/150.0.0.0 Safari/537.36', ['grid']),
+        'Mozilla/5.0 Chrome/150.0.0.0 Safari/537.36'
+    );
+    assert.equal(normalizeBrowsedUserAgent('', ['grid']), null);
+    assert.equal(normalizeBrowsedUserAgent(undefined, ['grid']), null);
+
+    // The hardener applies it to the session it prepares.
+    const ses = {
+        ...fakeSession(),
+        userAgent: 'Mozilla/5.0 (X) Chrome/150.0.0.0 Electron/43.2.0 Safari/537.36',
+        getUserAgent() { return this.userAgent; },
+        setUserAgent(next) { this.userAgent = next; }
+    };
+    const harden = createBrowsedSessionHardener({
+        fromPartition: () => ses,
+        userAgentProducts: ['grid']
+    });
+    harden('grid-panel-browser', {});
+    assert.equal(ses.userAgent, 'Mozilla/5.0 (X) Chrome/150.0.0.0 Safari/537.36');
+});
+
+test('a browsed guest presents one Chrome identity, string and metadata agreeing', () => {
+    // The version comes from the UA string the session already advertises, so
+    // the two can never drift apart.
+    assert.deepEqual(
+        chromeVersionsFromUserAgent(
+            'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 '
+            + '(KHTML, like Gecko) Chrome/150.0.0.0 Safari/537.36', '150.0.7871.129'),
+        { majorVersion: '150', fullVersion: '150.0.7871.129' }
+    );
+    // No Chrome token at all (a Firefox string, say) means nothing to derive.
+    assert.equal(chromeVersionsFromUserAgent('Mozilla/5.0 Firefox/140.0'), null);
+    // A nonsense full version falls back rather than being passed through.
+    assert.equal(
+        chromeVersionsFromUserAgent('Chrome/150.0.0.0', 'not-a-version').fullVersion,
+        '150.0.0.0'
+    );
+
+    const metadata = chromeUserAgentMetadata({
+        majorVersion: '150',
+        fullVersion: '150.0.7871.129',
+        platform: 'darwin',
+        architecture: 'arm64'
+    });
+    // The measured contradiction this exists to remove: Electron's own
+    // metadata reports Chromium with NO "Google Chrome" brand, which no real
+    // Chrome does — the tell that survived every UA-string fix.
+    const brands = metadata.brands.map((entry) => entry.brand);
+    assert.ok(brands.includes('Google Chrome'), 'a real Chrome reports itself');
+    assert.ok(brands.includes('Chromium'));
+    assert.equal(metadata.brands.every((entry) => entry.brand === 'Not;A=Brand'
+        || entry.version === '150'), true, 'every brand agrees with the UA string');
+    assert.equal(metadata.fullVersionList.find((entry) => entry.brand === 'Google Chrome').version,
+        '150.0.7871.129');
+    assert.equal(metadata.mobile, false);
+    for (const key of ['fullVersion', 'uaFullVersion', 'platform', 'platformVersion',
+        'architecture', 'model', 'bitness', 'wow64']) {
+        assert.equal(Object.hasOwn(metadata, key), false, key);
+    }
+});
+
+test('browser partitions are stable per profile and isolated across profiles', () => {
+    const first = normalizeBrowserProfileScope('11111111-1111-4111-8111-111111111111');
+    const same = normalizeBrowserProfileScope('11111111-1111-4111-8111-111111111111');
+    const second = normalizeBrowserProfileScope('22222222-2222-4222-8222-222222222222');
+    assert.equal(first, same);
+    assert.notEqual(first, second);
+    assert.match(first, /^[a-f0-9]{32}$/);
+    assert.notEqual(persistentPanelPartition(first), persistentPanelPartition(second));
+    assert.notEqual(externalBrowserPartition(first), externalBrowserPartition(second));
+    assert.notEqual(
+        incognitoPanelPartition(first, 'epoch-token-a'),
+        incognitoPanelPartition(first, 'epoch-token-b')
+    );
+    assert.equal(normalizeBrowserProfileScope('bad'), null);
+});
+
+test('the last incognito lease retires its epoch before asynchronous cleanup', async () => {
+    let serial = 0;
+    let finishCleanup;
+    const pool = createEphemeralPartitionPool({
+        createPartition: (scope) => `${scope}-epoch-${++serial}`,
+        prepare: (partition) => ({ partition }),
+        clear: () => new Promise((resolve) => { finishCleanup = resolve; })
+    });
+    const first = pool.acquire('profile-a');
+    const overlapping = pool.acquire('profile-a');
+    assert.equal(first.partition, overlapping.partition);
+    assert.equal(pool.current('profile-a').count, 2);
+    assert.equal(pool.release(first).retired, false);
+    const retired = pool.release(overlapping);
+    assert.equal(retired.retired, true);
+    assert.equal(pool.current('profile-a'), null);
+    const next = pool.acquire('profile-a');
+    assert.notEqual(next.partition, first.partition);
+    await Promise.resolve();
+    finishCleanup();
+    await retired.cleanup;
+    assert.equal(pool.current('profile-a').partition, next.partition);
+});
+
+test('the passkey account menu is bounded, filtered, and routes the chosen credential', () => {
+    const chosen = [];
+    const template = buildWebAuthnAccountMenuTemplate({
+        relyingPartyId: 'google.com',
+        accounts: [
+            { credentialId: 'cred-a', name: 'alex@example.com', displayName: 'Alex' },
+            { credentialId: 'cred-b', name: 'x'.repeat(300) },
+            { credentialId: 'cred-c', name: 'Line one\n\tLine two\u0000' },
+            { credentialId: '', name: 'no-credential' },
+            { name: 'also-no-credential' }
+        ]
+    }, (id) => chosen.push(id));
+
+    // Heading and separator, then only the accounts that can be chosen.
+    assert.equal(template[0].enabled, false);
+    assert.equal(template[0].label, 'Sign in to google.com as…');
+    assert.equal(template[1].type, 'separator');
+    assert.equal(template.length, 5);
+    assert.equal(template[2].label, 'Alex (alex@example.com)');
+    // Page-controlled text is clipped, and no descriptor carries a role.
+    assert.ok(template[3].label.length <= 80);
+    assert.equal(template[4].label, 'Line one Line two');
+    assert.equal(template.some((item) => 'role' in item), false);
+
+    template[2].click();
+    template[3].click();
+    template[4].click();
+    assert.deepEqual(chosen, ['cred-a', 'cred-b', 'cred-c']);
+
+    // No usable accounts leaves just the heading rows — the caller declines.
+    assert.equal(buildWebAuthnAccountMenuTemplate({ accounts: [] }, () => {}).length, 2);
+});
+
+test('the Touch ID authenticator is configured only where it can function', () => {
+    const calls = [];
+    const app = { configureWebAuthn: (options) => calls.push(options) };
+
+    // Not macOS, no API, or no entitlement group: inert.
+    assert.equal(configureWebAuthnPlatformAuthenticator(app, {
+        platform: 'win32', keychainAccessGroup: 'T.com.grid.app.webauthn'
+    }), false);
+    assert.equal(configureWebAuthnPlatformAuthenticator({}, {
+        platform: 'darwin', keychainAccessGroup: 'T.com.grid.app.webauthn'
+    }), false);
+    assert.equal(configureWebAuthnPlatformAuthenticator(app, {
+        platform: 'darwin', keychainAccessGroup: '   '
+    }), false);
+    assert.equal(calls.length, 0);
+
+    // macOS with a group from the signing environment: configured, trimmed.
+    assert.equal(configureWebAuthnPlatformAuthenticator(app, {
+        platform: 'darwin', keychainAccessGroup: ' T.com.grid.app.webauthn '
+    }), true);
+    assert.equal(calls[0].touchID.keychainAccessGroup, 'T.com.grid.app.webauthn');
+    assert.ok(calls[0].touchID.promptReason.includes('$1'));
+
+    // A refusing runtime is reported, not thrown.
+    assert.equal(configureWebAuthnPlatformAuthenticator({
+        configureWebAuthn() { throw new Error('unsigned build'); }
+    }, { platform: 'darwin', keychainAccessGroup: 'T.g' }), false);
+});
 
 test('session hardening is memoized per partition, not globally', () => {
     const made = new Map();
@@ -307,6 +520,20 @@ test('surface authorization checks window, panel and renderer generation', () =>
     registry.mint(other, 0);
     assert.equal(registry.releaseOwner(other).length, 1);
     assert.equal(registry.size, 1);
+});
+
+test('the registry enumerates live records for whole-jar operations', () => {
+    const { registry } = makeRegistry();
+    const first = registry.mint('window-a', 1);
+    const second = registry.mint('window-b', 1);
+    assert.deepEqual(
+        registry.all().map((record) => record.surfaceId).sort(),
+        [first.surfaceId, second.surfaceId].sort()
+    );
+    // A copy: releasing while walking the snapshot must be safe, and the
+    // released record no longer appears on the next ask.
+    for (const record of registry.all()) registry.release(record.surfaceId);
+    assert.deepEqual(registry.all(), []);
 });
 
 test('surface caps are enforced per window and globally', () => {

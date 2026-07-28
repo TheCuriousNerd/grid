@@ -1196,3 +1196,45 @@ in addition to the ordinary panel empirical contracts at the top of this guide.
   fail-closed revocation on pause, retract, surface change, permission loss,
   reload, and teardown. Do not imply the current product has TURN, recording,
   shared clipboard/file transfer, per-viewer control, or session recovery.
+- The sign-in follow-up flipped panel persistence: ordinary tabs share a
+  profile-scoped `persist:grid-panel-browser-<opaque scope>` partition by default
+  (so one login covers every panel in that unlocked profile but never another
+  Grid profile), and a random per-profile epoch became the incognito jar — per-tab
+  incognito surfaces (`persist: false`), excluded from session restore,
+  browsing history and per-site zoom writes. Overlapping tabs lease one random
+  epoch; the last release retires that partition synchronously before asynchronous
+  storage/cache/auth cleanup, so an immediate reopen cannot reuse or race it. The ⋯
+  menu's "Clear browsing data…" is the user-facing way out of the kept
+  session: a window-authorized IPC (`grid:browser-clear-data`) empties the
+  active profile's persistent jar and current incognito epoch, then reloads
+  only that profile's live non-shared guests, behind an in-chrome confirmation
+  menu. Preserve: panel, pop-out, and shared-browser partitions remain isolated
+  from one another; a browsed guest presents ONE coherent Chrome identity —
+  `normalizeBrowsedUserAgent` strips the Electron and app tokens and reduces
+  the version to real Chrome's `x.0.0.0` wire form, and
+  `applyBrowsedIdentity` (electron/browser-identity.js) sets that string,
+  `navigator.userAgentData` and the `Sec-CH-UA` headers together through CDP's
+  `Emulation.setUserAgentOverride`, because `session.setUserAgent` changes the
+  string alone and leaves the metadata reporting Chromium with no
+  `Google Chrome` brand, which no real Chrome does. A panel webview mounts on
+  `about:blank`; main waits for this override before its first real navigation. Do not reintroduce the
+  per-host Firefox impersonation this replaced: measured on the live sign-in
+  page, a Firefox UA string is contradicted in one line of JavaScript each by
+  `navigator.userAgentData` (Chromium-only), `navigator.vendor` and
+  `window.chrome`, and imitating a different ENGINE cannot be finished — V8
+  stack formats and WebGL strings are not shimmable. Sign-in itself is NOT
+  guaranteed and no claim here should imply it is: Google does not support
+  embedded browsers, and its refusal is a background risk verdict — measured
+  landing on `/v3/signin/rejected` with the identifier field still empty, and
+  a session that passed once (through 2-Step Verification) was refused later.
+  Sign-in pages (`isSignInFlowUrl`) are never written into the panel session
+  record — a restored accounts tab can only re-show a dead flow's rejection
+  screen. The URL bound is a runaway brake at
+  16 KiB, not a shape judgment — Google's post-login
+  `accounts.youtube.com/accounts/SetSID` redirect measured ~3 KiB and the old
+  2 KiB cap was exactly the "address cannot be opened in a browser panel"
+  login bug; and every browsed session gets the `select-webauthn-account`
+  picker (electron/browser-webauthn.js) — without a listener, Chromium
+  cancels multi-account passkey sign-ins outright. macOS Touch ID passkeys
+  stay env-gated (`GRID_WEBAUTHN_KEYCHAIN_GROUP`) until a signed build's
+  `keychain-access-groups` entitlement carries the same group.

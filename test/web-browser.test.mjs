@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { sanitizeBrowserUrl } from '../electron/browser-urls.js';
+import {
+    resolveBrowserInput as resolveElectronBrowserInput,
+    sanitizeBrowserUrl
+} from '../electron/browser-urls.js';
 import webBrowser, {
     MAX_PANEL_TABS,
     PANEL_HISTORY_KEY,
@@ -27,6 +30,7 @@ import webBrowser, {
     readHostZoom,
     rememberHostZoom,
     CORE_BROWSER_WINDOW_KIND,
+    DEFAULT_SEARCH_URL,
     DEFAULT_START_URL,
     LEGACY_MODULE_ID,
     LEGACY_WEB_BROWSER_WINDOW_KIND,
@@ -34,7 +38,9 @@ import webBrowser, {
     buildBrowserPanelContent,
     hasDesktopBrowserBridge,
     isLoopbackWebUrl,
-    normalizeWebUrl
+    isSignInFlowUrl,
+    normalizeWebUrl,
+    resolveBrowserInput
 } from '../src/modules/core/browser/index.js';
 
 function createStubDocument() {
@@ -138,7 +144,13 @@ test('browser URL sanitizer accepts only web addresses', () => {
     assert.equal(sanitizeBrowserUrl(''), null);
     assert.equal(sanitizeBrowserUrl('   '), null);
     assert.equal(sanitizeBrowserUrl(null), null);
-    assert.equal(sanitizeBrowserUrl(`https://example.com/${'a'.repeat(2100)}`), null);
+    // Sign-in redirects legitimately run past 2 KiB (Google's SetSID was
+    // measured at ~3 KiB), so the runaway bound sits far above them.
+    assert.equal(
+        sanitizeBrowserUrl(`https://example.com/${'a'.repeat(3000)}`),
+        `https://example.com/${'a'.repeat(3000)}`
+    );
+    assert.equal(sanitizeBrowserUrl(`https://example.com/${'a'.repeat(16400)}`), null);
 });
 
 test('module URL normalization matches the Electron sanitizer', () => {
@@ -147,6 +159,36 @@ test('module URL normalization matches the Electron sanitizer', () => {
         'http://example.com/a?b=c', 'not a url', 'about:blank', ''
     ]) {
         assert.equal(normalizeWebUrl(input), sanitizeBrowserUrl(input), input);
+    }
+});
+
+test('browser address input navigates web addresses and searches plain text', () => {
+    const cases = new Map([
+        ['example.com', 'https://example.com/'],
+        ['localhost:5173/page', 'https://localhost:5173/page'],
+        ['[::1]', 'https://[::1]/'],
+        ['[2001:db8::1]:8080/path', 'https://[2001:db8::1]:8080/path'],
+        ['https://example.com/a?q=1', 'https://example.com/a?q=1'],
+        ['https://alice@example.com/', 'https://alice@example.com/'],
+        ['example.com/account@work', 'https://example.com/account@work'],
+        ['alice@example.com', `${DEFAULT_SEARCH_URL}alice%40example.com`],
+        ['capybaras wearing hats', `${DEFAULT_SEARCH_URL}capybaras%20wearing%20hats`],
+        ['capybaras', `${DEFAULT_SEARCH_URL}capybaras`],
+        ['', null]
+    ]);
+    for (const [input, expected] of cases) {
+        assert.equal(resolveBrowserInput(input), expected, input);
+        assert.equal(resolveElectronBrowserInput(input), expected, input);
+    }
+
+    // A runaway query is truncated into the shared URL bound (16 KiB — the
+    // same MAX_URL_LENGTH real sign-in redirects moved), never ignored.
+    const longQuery = '🦦 '.repeat(16384);
+    for (const resolve of [resolveBrowserInput, resolveElectronBrowserInput]) {
+        const result = resolve(longQuery);
+        assert.ok(result.startsWith(DEFAULT_SEARCH_URL));
+        assert.ok(result.length <= 16384);
+        assert.match(new URL(result).searchParams.get('q'), /^(🦦 )+🦦?$/u);
     }
 });
 
@@ -226,6 +268,27 @@ test('panel content embeds a hardened iframe at the requested URL', () => {
         assert.equal(blank.children[1].children[0].src, undefined);
         assert.equal(blank.children[0].children[0].value, undefined);
     }
+});
+
+test('the iframe fallback opens searches in a top-level browser tab', () => {
+    const doc = createStubDocument();
+    const opened = [];
+    const container = buildBrowserPanelContent(
+        { url: 'example.com' },
+        doc,
+        { openSearch: (url) => opened.push(url) }
+    );
+    const [bar, frameHost] = container.children;
+    const [address, go] = bar.children;
+    const iframe = frameHost.children[0];
+
+    address.value = 'river otters';
+    go.listeners.get('click')();
+
+    assert.deepEqual(opened, [`${DEFAULT_SEARCH_URL}river%20otters`]);
+    assert.equal(address.value, 'river otters');
+    assert.equal(iframe.src, 'https://example.com/',
+        'the unframeable search page never replaces the working iframe');
 });
 
 test('placed browser panels are owner-only and never publish the browsed address', async (t) => {
@@ -727,6 +790,16 @@ test('browsing history is capped, deduped, and kept out of everything replicated
     assert.equal(entries.length, 300);
     assert.equal(entries[0].url, 'https://n399.example/');
 
+    for (let i = 0; i < 300; i++) {
+        recordBrowsingHistory({
+            url: `https://budget-${i}.example/${'x'.repeat(3500)}`,
+            title: `budget-${i}`
+        }, grid);
+    }
+    assert.ok(Buffer.byteLength(JSON.stringify(documents.get(PANEL_HISTORY_KEY)), 'utf8')
+        <= 512 * 1024);
+    assert.ok(readBrowsingHistory(grid).length < 300);
+
     clearBrowsingHistory(grid);
     assert.deepEqual(readBrowsingHistory(grid), []);
     assert.equal(documents.has(PANEL_HISTORY_KEY), false);
@@ -770,6 +843,17 @@ test('a panel remembers the pages it had open, per profile and per anchor', () =
     // Oldest-written anchors go first.
     assert.equal(Object.hasOwn(panels, 'entity-1'), false);
     assert.equal(Object.hasOwn(panels, 'bulk-39'), true);
+
+    for (let i = 0; i < 40; i++) {
+        writePlacedTabs(`large-${i}`, {
+            tabs: Array.from({ length: MAX_PANEL_TABS }, (_, tab) =>
+                `https://large-${i}-${tab}.example/${'y'.repeat(3500)}`),
+            activeIndex: 0
+        }, grid);
+    }
+    const bounded = documents.get(PANEL_PLACED_TABS_KEY);
+    assert.ok(Buffer.byteLength(JSON.stringify(bounded), 'utf8') <= 512 * 1024);
+    assert.equal(Object.hasOwn(bounded.panels, 'large-39'), true);
 });
 
 // A DOM with the surface buildBrowserGuestContent actually uses. Deliberately
@@ -916,7 +1000,7 @@ function createPanelDocument() {
 
 // A bridge that records everything and lets a test push main-process state.
 function createPanelBridge({ createFails = false, deferCreate = false } = {}) {
-    const calls = { created: [], mounted: [], commands: [], destroyed: [], forgotten: [] };
+    const calls = { created: [], mounted: [], commands: [], destroyed: [], forgotten: [], cleared: 0 };
     const listeners = new Map();
     const deferred = [];
     let counter = 0;
@@ -941,6 +1025,7 @@ function createPanelBridge({ createFails = false, deferCreate = false } = {}) {
             },
             async destroy(surfaceId) { calls.destroyed.push(surfaceId); return { destroyed: true }; },
             forget(surfaceId) { calls.forgotten.push(surfaceId); return { forgotten: true }; },
+            async clearData() { calls.cleared++; return { cleared: true, reloaded: 0 }; },
             onState(surfaceId, callback) {
                 listeners.set(surfaceId, callback);
                 return () => listeners.delete(surfaceId);
@@ -959,6 +1044,14 @@ function createPanelBridge({ createFails = false, deferCreate = false } = {}) {
 
 const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
 
+// Open the toolbar's ⋯ menu and return the entry with this label. The menu is
+// rebuilt per open, so callers re-fetch after every click.
+async function browserMenuItem(content, label) {
+    await content.button('Browser menu').fire('click');
+    return content.findAll((node) => node.getAttribute('role') === 'menuitem')
+        .find((node) => node.textContent === label) || null;
+}
+
 test('a panel opens with tabs, and each tab is its own guest', async (t) => {
     const { grid } = createStorageGrid();
     globalThis.grid = grid;
@@ -970,8 +1063,9 @@ test('a panel opens with tabs, and each tab is its own guest', async (t) => {
     await settle();
 
     // One surface, mounted into a host the preload can find by attribute.
+    // Persistence is the default: signing in is expected to stick.
     assert.equal(bridge.calls.created.length, 1);
-    assert.deepEqual(bridge.calls.created[0], { url: 'https://example.com/', persist: false });
+    assert.deepEqual(bridge.calls.created[0], { url: 'https://example.com/', persist: true });
     assert.equal(bridge.calls.mounted.length, 1);
     const host = content.find((node) => node.getAttribute('data-grid-browser-host'));
     assert.equal(bridge.calls.mounted[0].hostId, host.getAttribute('data-grid-browser-host'));
@@ -1006,6 +1100,205 @@ test('a panel opens with tabs, and each tab is its own guest', async (t) => {
     await new Promise((resolve) => setTimeout(resolve, 450));
     assert.deepEqual(readPanelSession(grid).tabs, ['https://example.com/page']);
     assert.equal(readBrowsingHistory(grid)[0].title, 'Example');
+
+    await content._gridBrowserPanel.release();
+});
+
+test('an incognito tab is ephemeral and leaves no session, history or zoom record', async (t) => {
+    const { grid } = createStorageGrid();
+    globalThis.grid = grid;
+    t.after(() => { delete globalThis.grid; });
+    const doc = createPanelDocument();
+    const bridge = createPanelBridge();
+
+    const content = buildBrowserGuestContent({ url: 'https://example.com/' }, doc, bridge);
+    await settle();
+    assert.equal(bridge.calls.created[0].persist, true);
+
+    // The ⋯ menu opens a tab whose surface is created ephemeral.
+    await (await browserMenuItem(content, 'New incognito tab')).fire('click');
+    await settle();
+    assert.equal(bridge.calls.created.length, 2);
+    assert.equal(bridge.calls.created[1].persist, false);
+
+    // Its visits reach neither the session record nor the browsing history.
+    bridge.push('surface-1', { url: 'https://example.com/kept', title: 'Kept' });
+    bridge.push('surface-2', { url: 'https://secret.example/page', title: 'Secret' });
+    await new Promise((resolve) => setTimeout(resolve, 450));
+    assert.deepEqual(readPanelSession(grid).tabs, ['https://example.com/kept'],
+        'the incognito address must not be restorable');
+
+    // A sign-in page is not restorable either: its flow lived in query-string
+    // tokens the panel never stores, so reopening it can only show a dead
+    // flow's error page.
+    assert.equal(isSignInFlowUrl('https://accounts.google.com/v3/signin/rejected'), true);
+    assert.equal(isSignInFlowUrl('https://accounts.youtube.com/accounts/SetSID'), true);
+    assert.equal(isSignInFlowUrl('https://www.youtube.com/signin'), false);
+    bridge.push('surface-1', { url: 'https://accounts.google.com/v3/signin/identifier', title: 'Sign in' });
+    await new Promise((resolve) => setTimeout(resolve, 450));
+    assert.equal(readPanelSession(grid), null,
+        'a tab parked on a sign-in page leaves no restorable session entry');
+    bridge.push('surface-1', { url: 'https://example.com/kept', title: 'Kept' });
+    await new Promise((resolve) => setTimeout(resolve, 450));
+
+    assert.equal(readBrowsingHistory(grid).some((entry) => /secret/.test(entry.url)), false,
+        'the incognito visit must not enter history');
+
+    // An ephemeral module panel opens every tab incognito, and says so.
+    const ephemeral = buildBrowserGuestContent(
+        { url: 'https://example.com/', persist: false }, doc, createPanelBridge());
+    await settle();
+    const chip = ephemeral.find((node) => node.getAttribute?.('role') === 'tab');
+    assert.ok(chip.title.startsWith('Incognito tab'),
+        'an ephemeral panel tab presents itself as incognito');
+    await ephemeral._gridBrowserPanel.release();
+
+    await content._gridBrowserPanel.release();
+});
+
+test('right-clicking back or forward walks several pages at once', async (t) => {
+    const { grid } = createStorageGrid();
+    globalThis.grid = grid;
+    t.after(() => { delete globalThis.grid; });
+    const bridge = createPanelBridge();
+    const content = buildBrowserGuestContent({ url: 'https://example.com/d' },
+        createPanelDocument(), bridge);
+    await settle();
+
+    // Main reports its own walkable stack, newest step first each way.
+    bridge.push('surface-1', {
+        url: 'https://example.com/d',
+        canGoBack: true,
+        canGoForward: true,
+        backEntries: [
+            { index: 2, url: 'https://example.com/c' },
+            { index: 1, url: 'https://example.com/b' },
+            { index: 0, url: 'https://example.com/a' }
+        ],
+        forwardEntries: [{ index: 4, url: 'https://example.com/e' }]
+    });
+
+    const back = content.button('Back');
+    await back.fire('contextmenu');
+    const entries = content.findAll((node) => node.getAttribute('role') === 'menuitem');
+    // Host and path, so entries on one site are told apart.
+    assert.deepEqual(entries.map((node) => node.textContent), [
+        'example.com/c', 'example.com/b', 'example.com/a'
+    ]);
+    // Choosing the oldest jumps straight there rather than stepping.
+    await entries[2].fire('click');
+    assert.deepEqual(bridge.calls.commands.at(-1), {
+        surfaceId: 'surface-1',
+        action: 'go-history',
+        payload: { index: 0 }
+    });
+
+    await content.button('Forward').fire('contextmenu');
+    const forwardEntries = content.findAll((node) => node.getAttribute('role') === 'menuitem');
+    assert.deepEqual(forwardEntries.map((node) => node.textContent), ['example.com/e']);
+
+    // Nothing that way, nothing to show — no empty menu.
+    bridge.push('surface-1', {
+        url: 'https://example.com/a',
+        canGoBack: false,
+        backEntries: [],
+        forwardEntries: []
+    });
+    await content.button('Back').fire('contextmenu');
+    assert.deepEqual(content.findAll((node) => node.getAttribute('role') === 'menuitem'), []);
+
+    await content._gridBrowserPanel.release();
+});
+
+test('an unwritable active tab does not reshuffle which tab reopens', async (t) => {
+    const { grid } = createStorageGrid();
+    globalThis.grid = grid;
+    t.after(() => { delete globalThis.grid; });
+    const doc = createPanelDocument();
+    const bridge = createPanelBridge();
+    const content = buildBrowserGuestContent({ url: 'https://first.example/' }, doc, bridge);
+    await settle();
+
+    // Two ordinary tabs, then an incognito one on top — so the active tab is
+    // one that is never written to the session record.
+    await content.button('New tab — right-click for a new incognito tab').fire('click');
+    await settle();
+    await (await browserMenuItem(content, 'New incognito tab')).fire('click');
+    await settle();
+    bridge.push('surface-1', { url: 'https://first.example/' });
+    bridge.push('surface-2', { url: 'https://second.example/' });
+    bridge.push('surface-3', { url: 'https://secret.example/' });
+    await new Promise((resolve) => setTimeout(resolve, 450));
+
+    const session = readPanelSession(grid);
+    assert.deepEqual(session.tabs, ['https://first.example/', 'https://second.example/']);
+    // The nearest restorable tab before the incognito one — NOT index 0, which
+    // would mean opening an incognito tab silently moved the user's place.
+    assert.equal(session.activeIndex, 1);
+
+    await content._gridBrowserPanel.release();
+});
+
+test('clear browsing data asks twice, and only the destructive answer reaches main', async (t) => {
+    const { grid } = createStorageGrid();
+    globalThis.grid = grid;
+    t.after(() => { delete globalThis.grid; });
+    const doc = createPanelDocument();
+    const bridge = createPanelBridge();
+    const content = buildBrowserGuestContent({ url: 'https://example.com/' }, doc, bridge);
+    await settle();
+
+    // The menu item opens a confirmation menu rather than clearing anything.
+    await (await browserMenuItem(content, 'Clear browsing data…')).fire('click');
+    assert.equal(bridge.calls.cleared, 0, 'the first click must not clear');
+    const confirm = content.findAll((node) => node.getAttribute('role') === 'menuitem')
+        .find((node) => node.textContent === 'Sign out of every site and clear data');
+    assert.ok(confirm, 'the confirmation menu is showing');
+    await confirm.fire('click');
+    await settle();
+    assert.equal(bridge.calls.cleared, 1);
+
+    // The polite way out clears nothing.
+    await (await browserMenuItem(content, 'Clear browsing data…')).fire('click');
+    const keep = content.findAll((node) => node.getAttribute('role') === 'menuitem')
+        .find((node) => node.textContent === 'Keep browsing data');
+    await keep.fire('click');
+    await settle();
+    assert.equal(bridge.calls.cleared, 1);
+
+    await content._gridBrowserPanel.release();
+});
+
+test('the panel address bar searches text submitted with Enter or Go', async (t) => {
+    const { grid } = createStorageGrid();
+    globalThis.grid = grid;
+    t.after(() => { delete globalThis.grid; });
+    const bridge = createPanelBridge();
+    const content = buildBrowserGuestContent(
+        { url: 'https://example.com/' },
+        createPanelDocument(),
+        bridge
+    );
+    await settle();
+
+    const address = content.find((node) =>
+        node.placeholder === 'Search or enter a web address');
+    address.value = 'red pandas';
+    await address.fire('keydown', { key: 'Enter' });
+    assert.deepEqual(bridge.calls.commands.at(-1), {
+        surfaceId: 'surface-1',
+        action: 'navigate',
+        payload: { url: `${DEFAULT_SEARCH_URL}red%20pandas` }
+    });
+
+    address.value = 'giant otters';
+    const go = content.find((node) => node.textContent === 'Go');
+    await go.fire('click');
+    assert.deepEqual(bridge.calls.commands.at(-1), {
+        surfaceId: 'surface-1',
+        action: 'navigate',
+        payload: { url: `${DEFAULT_SEARCH_URL}giant%20otters` }
+    });
 
     await content._gridBrowserPanel.release();
 });
@@ -1048,8 +1341,15 @@ test('a shared panel is ephemeral and exposes separate sharing and control toggl
         shareGeneration: 'generation_1234567890abcdef'
     }]);
     assert.deepEqual(activeSurfaces, ['surface-1']);
-    assert.equal(content.button('Stay signed in on this panel').style.display, 'none');
-    assert.equal(content.button('Open in a desktop browser window').style.display, 'none');
+    // The ⋯ menu remains, but a shared page cannot mint a private incognito
+    // tab, be handed to a private desktop window, or clear jars that are not
+    // its own — those items are present and dead.
+    const sharedIncognito = await browserMenuItem(content, 'New incognito tab');
+    assert.equal(sharedIncognito.disabled, true);
+    const sharedPopOut = await browserMenuItem(content, 'Open in a desktop browser window');
+    assert.equal(sharedPopOut.disabled, true);
+    const sharedClear = await browserMenuItem(content, 'Clear browsing data…');
+    assert.equal(sharedClear.disabled, true);
 
     const sharing = content.button('Live browser sharing is on — click to pause');
     await sharing.fire('click');
@@ -1197,8 +1497,7 @@ test('history lists visited pages and opens them again', async (t) => {
     const content = buildBrowserGuestContent({ url: 'https://example.com/' }, createPanelDocument(), bridge);
     await settle();
 
-    const historyButton = content.button('History');
-    await historyButton.fire('click');
+    await (await browserMenuItem(content, 'History')).fire('click');
     const row = content.find((node) => node.title === 'https://visited.example/page');
     assert.ok(row, 'the visited page is listed');
     await row.fire('click');
@@ -1206,8 +1505,8 @@ test('history lists visited pages and opens them again', async (t) => {
         { surfaceId: 'surface-1', action: 'navigate', payload: { url: 'https://visited.example/page' } });
 
     // Clearing empties the list rather than leaving stale rows on screen.
-    await historyButton.fire('click');
-    await historyButton.fire('click');
+    // Opening from the menu always re-renders the overlay's rows.
+    await (await browserMenuItem(content, 'History')).fire('click');
     const clear = content.button('Clear browsing history');
     await clear.fire('click');
     assert.deepEqual(readBrowsingHistory(grid), []);
@@ -1225,8 +1524,7 @@ test('a pop-out that fails keeps the tab instead of emptying the panel', async (
     bridge.push('surface-1', { url: 'https://example.com/' });
 
     bridge.popOutFails = true;
-    const popOut = content.button('Open in a desktop browser window');
-    await popOut.fire('click');
+    await (await browserMenuItem(content, 'Open in a desktop browser window')).fire('click');
     await settle();
     // The surface is intact — main opens the window before it gives it up — so
     // the tab stays and the panel says what happened.
@@ -1239,7 +1537,7 @@ test('a pop-out that fails keeps the tab instead of emptying the panel', async (
     // When it works, the tab is handed over: main released the surface, so the
     // bridge is told to drop its side too.
     bridge.popOutFails = false;
-    await popOut.fire('click');
+    await (await browserMenuItem(content, 'Open in a desktop browser window')).fire('click');
     await settle();
     assert.deepEqual(bridge.calls.forgotten, ['surface-1']);
     // An empty panel with a window handle closes; this one has none, so it opens
@@ -1256,9 +1554,9 @@ test('the pop-out asks for a page even when the panel never navigated', async (t
     const content = buildBrowserGuestContent({}, createPanelDocument(), bridge);
     await settle();
 
-    // The case that used to destroy the panel and open nothing: press B, click
-    // the pop-out button, with the panel still on about:blank.
-    await content.button('Open in a desktop browser window').fire('click');
+    // The case that used to destroy the panel and open nothing: press B, pop
+    // the tab out from the ⋯ menu, with the panel still on about:blank.
+    await (await browserMenuItem(content, 'Open in a desktop browser window')).fire('click');
     await settle();
     const popOut = bridge.calls.commands.find((call) => call.action === 'pop-out');
     assert.equal(popOut.payload.url, DEFAULT_START_URL);
@@ -1276,7 +1574,7 @@ test('find on page reaches the main-process search that had no UI at all', async
 
     const findRow = content.children[0].children[2];
     assert.equal(findRow.style.display, 'none', 'closed until asked for');
-    await content.button('Find on page').fire('click');
+    await (await browserMenuItem(content, 'Find on page')).fire('click');
     assert.equal(findRow.style.display, 'flex');
 
     const input = findRow.children[0];
@@ -1314,7 +1612,7 @@ test('find on page reaches the main-process search that had no UI at all', async
     input.value = 'again';
     await input.fire('keydown', { key: 'Escape' });
     assert.equal(findRow.style.display, 'none');
-    await content.button('Find on page').fire('click');
+    await (await browserMenuItem(content, 'Find on page')).fire('click');
     assert.equal(findRow.style.display, 'flex');
     const newTab = content.find((node) => node.getAttribute('aria-label') === 'New tab');
     await newTab.fire('click');
