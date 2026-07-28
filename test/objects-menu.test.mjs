@@ -7,6 +7,7 @@ import {
     OBJECTS_MENU_ENTITY_DRAG_MIME,
     ObjectsMenu,
     arrangeObjectMenuHierarchy,
+    describeEntityIssues,
     describeEntityMedia,
     formatFileSize,
     getEntityCategory,
@@ -15,6 +16,7 @@ import {
     getEntityTags,
     matchesEntityQuery,
     mediaActivityLabel,
+    sortObjectLibraryItems,
     sortObjectMenuEntities
 } from '../src/modules/core/ui/ObjectsMenu.js';
 import { BASIC_OBJECT_LIBRARY_ITEMS } from '../src/modules/core/ui/ObjectLibrary.js';
@@ -3123,6 +3125,41 @@ test('entity metadata supports core, player, extension, and normalized tags', ()
     assert.equal(getEntityLabel(labelled), 'Main Airlock');
 });
 
+test('entity issue descriptions cover missing rendering, file content, parents, and components',
+    () => {
+        const entity = makeEntity('broken', 'core:file', { name: 'Broken model' });
+        delete entity.mesh;
+        entity.data.state = 'unavailable';
+        entity.data.components = [{
+            id: 'missing-renderer',
+            type: 'ext.example:model-renderer',
+            properties: {}
+        }, {
+            id: 'disabled',
+            type: 'ext.example:disabled',
+            enabled: false,
+            properties: {}
+        }, {
+            id: 'parent',
+            type: 'parent-attachment',
+            properties: { parentObjectId: 'gone-parent' }
+        }];
+
+        assert.deepEqual(describeEntityIssues(entity, {
+            getEntity: () => null,
+            getComponentStatus(component) {
+                return component.id === 'missing-renderer'
+                    ? { state: 'unknown', message: 'Renderer module is not installed' }
+                    : { state: 'ready' };
+            }
+        }), [
+            'Object is not rendering',
+            "Parent object 'gone-parent' is missing",
+            'File content is unavailable',
+            'Renderer module is not installed'
+        ]);
+});
+
 test('search matches names, types, ids, owners, tags, and scoped tokens', () => {
     const entity = makeEntity('entity-ABC-123', 'ext.notes:sticky-note', {
         name: 'Launch Checklist',
@@ -3194,6 +3231,20 @@ test('sorting is stable and deterministic by name or type in both directions', (
             .map((entity) => entity.id),
         ['b', 'c', 'a'],
         'custom labels are the primary name-sort key'
+    );
+});
+
+test('Library sorting preserves catalog order by default and supports name direction', () => {
+    assert.deepEqual(
+        sortObjectLibraryItems(BASIC_OBJECT_LIBRARY_ITEMS).map((item) => item.label),
+        ['Cube', 'Sphere', 'Pyramid', 'Cylinder', 'Plane', 'Capsule', 'Torus']
+    );
+    assert.deepEqual(
+        sortObjectLibraryItems(BASIC_OBJECT_LIBRARY_ITEMS, {
+            sortBy: 'name',
+            sortDirection: 'desc'
+        }).map((item) => item.label),
+        ['Torus', 'Sphere', 'Pyramid', 'Plane', 'Cylinder', 'Cube', 'Capsule']
     );
 });
 
@@ -3277,6 +3328,88 @@ test('Objects window separates the hierarchy and spawn library into accessible t
     tabs[1].dispatch('keydown', { key: 'ArrowLeft' });
     assert.equal(root._objectsMenuState.activeTab, 'objects');
     assert.equal(harness.document.activeElement, tabs[0]);
+});
+
+test('double-clicking an Objects hierarchy row opens that object Properties', (t) => {
+    const object = makeEntity('lamp', 'core:cube', { name: 'Lamp' });
+    const harness = createHarness(t, { entities: [object], activeIds: [object.id] });
+    const opened = [];
+    harness.modulesById.get('core.ui').worldInteractions = {
+        selection: new Map(),
+        _showProperties(entity, x, y) {
+            opened.push({ entity, x, y });
+            return {};
+        }
+    };
+    const root = harness.menu._buildOptions().content;
+    harness.document.body.appendChild(root);
+    const row = root.querySelector('.objects-menu-row');
+
+    row.dispatch('dblclick');
+
+    assert.deepEqual(opened, [{ entity: object, x: 210, y: 28 }]);
+});
+
+test('Objects View can isolate missing or errored items and labels their issues', (t) => {
+    const healthy = makeEntity('healthy', 'core:cube', { name: 'Healthy' });
+    const unavailable = makeEntity('unavailable', 'core:file', { name: 'Lost texture' });
+    unavailable.data.state = 'unavailable';
+    const harness = createHarness(t, {
+        entities: [healthy, unavailable],
+        activeIds: [healthy.id, unavailable.id]
+    });
+    const root = harness.menu._buildOptions().content;
+    harness.document.body.appendChild(root);
+
+    const issueRow = root.querySelectorAll('.objects-menu-row')
+        .find((row) => row.dataset.entityId === unavailable.id);
+    assert.equal(issueRow.classList.contains('has-issues'), true);
+    assert.equal(issueRow.querySelector('.objects-menu-issue-badge').textContent, '!');
+    assert.match(issueRow.querySelector('.objects-menu-issue-badge').title, /unavailable/i);
+
+    root.querySelector('.objects-menu-view-button').dispatch('click');
+    const onlyIssues = harness.contextMenus.at(-1).items
+        .find((item) => item.label?.startsWith('Problem Items'));
+    assert.equal(onlyIssues.checked, false);
+    assert.equal(onlyIssues.disabled, false);
+    onlyIssues.action();
+
+    assert.equal(harness.menu.preferences.issuesOnly, true);
+    assert.deepEqual(
+        root.querySelectorAll('.objects-menu-row').map((row) => row.dataset.entityId),
+        [unavailable.id]
+    );
+    assert.match(root.querySelector('.objects-menu-summary-scope').textContent, /problem items/);
+    assert.equal(harness.storageWrites.at(-1).value.issuesOnly, true);
+});
+
+test('Library has persistent sort and grid/list controls', (t) => {
+    const harness = createHarness(t);
+    const root = harness.menu._buildOptions().content;
+    harness.document.body.appendChild(root);
+    root.querySelectorAll('.objects-menu-tab')[1].dispatch('click');
+
+    const sort = root.querySelector('.objects-menu-library-sort-button');
+    const view = root.querySelector('.objects-menu-library-view-button');
+    const grid = root.querySelector('.objects-menu-library-grid');
+    assert.equal(sort.getAttribute('aria-label'), 'Library sort: default order');
+    assert.equal(view.getAttribute('aria-label'), 'Switch to list view');
+    assert.equal(grid.dataset.view, 'grid');
+
+    sort.dispatch('click');
+    harness.contextMenus.at(-1).items.find((item) => item.label === 'Name').action();
+    sort.dispatch('click');
+    harness.contextMenus.at(-1).items.find((item) => item.label === 'Descending').action();
+    assert.deepEqual(
+        root.querySelectorAll('.objects-menu-library-name').map((item) => item.textContent),
+        ['Torus', 'Sphere', 'Pyramid', 'Plane', 'Cylinder', 'Cube', 'Capsule']
+    );
+
+    view.dispatch('click');
+    assert.equal(grid.dataset.view, 'list');
+    assert.equal(view.getAttribute('aria-label'), 'Switch to grid view');
+    assert.equal(harness.menu.preferences.libraryView, 'list');
+    assert.equal(harness.storageWrites.at(-1).value.libraryView, 'list');
 });
 
 test('Objects toolbar opens the Component List through the live components module', (t) => {
@@ -6578,11 +6711,15 @@ test('default hierarchy view preserves the prior objects-and-extensions listing'
         includeFiles: true,
         includePlayers: false,
         includeOtherEntities: true,
+        issuesOnly: false,
         showTags: true,
         showMediaActivity: true,
         highlightOnHover: true,
         sortBy: 'name',
-        sortDirection: 'asc'
+        sortDirection: 'asc',
+        librarySortBy: 'catalog',
+        librarySortDirection: 'asc',
+        libraryView: 'grid'
     });
 });
 

@@ -107,15 +107,21 @@ export const DEFAULT_OBJECTS_MENU_VIEW = Object.freeze({
     // Retain this persisted key so existing view preferences keep working.
     includePlayers: false,
     includeOtherEntities: true,
+    issuesOnly: false,
     showTags: true,
     showMediaActivity: true,
     highlightOnHover: true,
     sortBy: 'name',
-    sortDirection: 'asc'
+    sortDirection: 'asc',
+    librarySortBy: 'catalog',
+    librarySortDirection: 'asc',
+    libraryView: 'grid'
 });
 
 const VALID_SORTS = new Set(['manual', 'name', 'type', 'size']);
 const VALID_DIRECTIONS = new Set(['asc', 'desc']);
+const VALID_LIBRARY_SORTS = new Set(['catalog', 'name', 'type']);
+const VALID_LIBRARY_VIEWS = new Set(['grid', 'list']);
 
 function normalizeViewPreferences(value = {}) {
     return {
@@ -131,6 +137,9 @@ function normalizeViewPreferences(value = {}) {
         includeOtherEntities: typeof value.includeOtherEntities === 'boolean'
             ? value.includeOtherEntities
             : DEFAULT_OBJECTS_MENU_VIEW.includeOtherEntities,
+        issuesOnly: typeof value.issuesOnly === 'boolean'
+            ? value.issuesOnly
+            : DEFAULT_OBJECTS_MENU_VIEW.issuesOnly,
         showTags: typeof value.showTags === 'boolean'
             ? value.showTags
             : DEFAULT_OBJECTS_MENU_VIEW.showTags,
@@ -145,7 +154,16 @@ function normalizeViewPreferences(value = {}) {
             : DEFAULT_OBJECTS_MENU_VIEW.sortBy,
         sortDirection: VALID_DIRECTIONS.has(value.sortDirection)
             ? value.sortDirection
-            : DEFAULT_OBJECTS_MENU_VIEW.sortDirection
+            : DEFAULT_OBJECTS_MENU_VIEW.sortDirection,
+        librarySortBy: VALID_LIBRARY_SORTS.has(value.librarySortBy)
+            ? value.librarySortBy
+            : DEFAULT_OBJECTS_MENU_VIEW.librarySortBy,
+        librarySortDirection: VALID_DIRECTIONS.has(value.librarySortDirection)
+            ? value.librarySortDirection
+            : DEFAULT_OBJECTS_MENU_VIEW.librarySortDirection,
+        libraryView: VALID_LIBRARY_VIEWS.has(value.libraryView)
+            ? value.libraryView
+            : DEFAULT_OBJECTS_MENU_VIEW.libraryView
     };
 }
 
@@ -528,6 +546,78 @@ export function sortObjectMenuEntities(entities, preferences, labelFor = getEnti
     });
 }
 
+export function sortObjectLibraryItems(items, {
+    sortBy = DEFAULT_OBJECTS_MENU_VIEW.librarySortBy,
+    sortDirection = DEFAULT_OBJECTS_MENU_VIEW.librarySortDirection
+} = {}) {
+    const source = [...(items || [])];
+    if (sortBy === 'catalog') return source;
+    const direction = sortDirection === 'desc' ? -1 : 1;
+    return source.sort((left, right) => {
+        let result = sortBy === 'type'
+            ? compareText(left?.type, right?.type)
+            : compareText(left?.label, right?.label);
+        if (result === 0) result = compareText(left?.label, right?.label);
+        if (result === 0) result = compareText(left?.type, right?.type);
+        return result * direction;
+    });
+}
+
+/**
+ * Describe recoverable entity problems without turning intentional states
+ * such as hidden objects, disabled components, or in-progress transfers into
+ * false alarms.
+ */
+export function describeEntityIssues(entity, {
+    getEntity = null,
+    getComponentStatus = null
+} = {}) {
+    if (!entity || entity.data?.listOnly) return [];
+    const issues = [];
+    const add = (message) => {
+        const clean = String(message || '').trim().slice(0, 240);
+        if (clean && !issues.includes(clean)) issues.push(clean);
+    };
+
+    if (!entity.mesh) add('Object is not rendering');
+
+    const parentId = getEntityHierarchyParentId(entity);
+    if (parentId && typeof getEntity === 'function' && !getEntity(parentId)) {
+        add(`Parent object '${parentId}' is missing`);
+    }
+
+    if (entity.type === 'core:file') {
+        const state = String(entity.data?.state || '').toLocaleLowerCase();
+        if (state === 'remote') add('File content is not available locally');
+        else if (state === 'unavailable') add('File content is unavailable');
+        else if (state === 'failed') add('File transfer failed');
+    }
+
+    for (const key of ['renderError', 'loadError']) {
+        if (entity.data?.[key]) add(entity.data[key]);
+    }
+
+    if (typeof getComponentStatus === 'function') {
+        for (const component of entity.data?.components || []) {
+            if (!component || component.enabled === false) continue;
+            let status = null;
+            try {
+                status = getComponentStatus(component);
+            } catch (error) {
+                add(error?.message || 'Component status is unavailable');
+                continue;
+            }
+            if (!status) continue;
+            const state = String(status.state || '').toLocaleLowerCase();
+            if (!['error', 'unknown', 'unsupported', 'missing', 'blocked'].includes(state)
+                && !status.error) continue;
+            add(status.message || status.error ||
+                `Component '${component.type || component.id || 'unknown'}' has an issue`);
+        }
+    }
+    return issues;
+}
+
 export class ObjectsMenu {
     constructor(grid, windowManager) {
         this.grid = grid;
@@ -537,6 +627,7 @@ export class ObjectsMenu {
         this._refreshTimer = null;
         this._mediaElapsed = 0;
         this._presenceApi = null;
+        this._filesApi = null;
         this._localSelection = new Map();
         this._hoverHighlight = null;
         this._draggedEntityIds = [];
@@ -580,10 +671,14 @@ export class ObjectsMenu {
             if (id === 'core.presence') {
                 this._bindPresence();
                 this._scheduleRefresh();
+            } else if (id === 'core.files') {
+                this._bindFiles();
+                this._scheduleRefresh();
             }
         });
         this.grid.modules.on('module:before-unload', ({ id }) => {
             if (id === 'core.presence') this._unbindPresence();
+            else if (id === 'core.files') this._unbindFiles();
         });
         this.grid.modules.on('settings:changed', ({ key, value } = {}) => {
             if (key !== SELECTION_HIGHLIGHT_COLOR_SETTING || !this._hoverHighlight) return;
@@ -592,6 +687,7 @@ export class ObjectsMenu {
             );
         });
         this._bindPresence();
+        this._bindFiles();
     }
 
     _injectStyles() {
@@ -657,10 +753,45 @@ export class ObjectsMenu {
                 scrollbar-width: thin;
                 scrollbar-color: #555 transparent;
             }
+            .objects-menu-library-toolbar {
+                display: flex;
+                align-items: center;
+                gap: 6px;
+                min-height: 32px;
+            }
             .objects-menu-library-heading {
-                margin: 2px 2px 3px;
+                flex: 1 1 auto;
+                min-width: 0;
+                margin: 0 2px;
                 color: #d9d9e2;
                 font: 650 12px system-ui, sans-serif;
+            }
+            .objects-menu-library-control {
+                display: inline-flex;
+                align-items: center;
+                justify-content: center;
+                gap: 5px;
+                height: 30px;
+                box-sizing: border-box;
+                padding: 0 8px;
+                border: 1px solid rgba(255,255,255,0.13);
+                border-radius: 6px;
+                background: rgba(255,255,255,0.045);
+                color: #b9b9c5;
+                cursor: pointer;
+                font: 600 10px system-ui, sans-serif;
+            }
+            .objects-menu-library-control:hover,
+            .objects-menu-library-control.active {
+                color: #fff;
+                border-color: rgba(68,170,255,0.58);
+                background: rgba(68,170,255,0.13);
+            }
+            .objects-menu-library-control svg { width: 13px; height: 13px; }
+            .objects-menu-library-view-button {
+                width: 30px;
+                flex: 0 0 30px;
+                padding: 0;
             }
             .objects-menu-library-detail {
                 margin: 0 2px 11px;
@@ -671,6 +802,18 @@ export class ObjectsMenu {
                 display: grid;
                 grid-template-columns: repeat(2, minmax(0, 1fr));
                 gap: 7px;
+            }
+            .objects-menu-library-grid[data-view="list"] {
+                grid-template-columns: minmax(0, 1fr);
+                gap: 5px;
+            }
+            .objects-menu-library-grid[data-view="list"] .objects-menu-library-item {
+                min-height: 48px;
+                padding: 6px 8px;
+            }
+            .objects-menu-library-grid[data-view="list"] .objects-menu-library-icon {
+                width: 30px;
+                height: 30px;
             }
             .objects-menu-library-item {
                 display: grid;
@@ -952,6 +1095,25 @@ export class ObjectsMenu {
             .objects-menu-media[data-playing="true"] .objects-menu-media-bar:nth-child(3) {
                 animation-delay: 300ms;
             }
+            .objects-menu-issue-badge {
+                display: inline-flex;
+                align-items: center;
+                justify-content: center;
+                flex: 0 0 auto;
+                min-width: 14px;
+                height: 14px;
+                box-sizing: border-box;
+                padding: 0 3px;
+                border: 1px solid rgba(251,191,36,0.42);
+                border-radius: 4px;
+                background: rgba(251,191,36,0.12);
+                color: #fbbf24;
+                font: 700 9px/1 system-ui, sans-serif;
+            }
+            .objects-menu-row.has-issues:not(.selected):not(:hover) {
+                border-color: rgba(251,191,36,0.25);
+                background: rgba(251,191,36,0.055);
+            }
             @keyframes objects-menu-media-pulse {
                 0%, 100% { height: 4px; }
                 50% { height: 10px; }
@@ -1192,6 +1354,7 @@ export class ObjectsMenu {
         this._clearDragClasses();
         this._localSelection.clear();
         this._unbindPresence();
+        this._unbindFiles();
         this._disposeKind?.();
         this._disposeKind = null;
         this._refreshHandler = null;
@@ -1460,9 +1623,37 @@ export class ObjectsMenu {
         const panel = document.createElement('div');
         panel.className = 'objects-menu-panel objects-menu-library';
 
+        const toolbar = document.createElement('div');
+        toolbar.className = 'objects-menu-library-toolbar';
+
         const heading = document.createElement('div');
         heading.className = 'objects-menu-library-heading';
         heading.textContent = 'Basic shapes';
+
+        const sort = document.createElement('button');
+        sort.className = 'objects-menu-library-control objects-menu-library-sort-button';
+        sort.type = 'button';
+        sort.innerHTML =
+            '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" ' +
+            'stroke-linecap="round" aria-hidden="true"><path d="M7 5h10M9 12h6M11 19h2"/></svg>' +
+            '<span>Sort</span>';
+        sort.addEventListener('click', (event) => {
+            event.preventDefault();
+            event.stopPropagation();
+            this._showLibrarySortMenu(sort);
+        });
+
+        const view = document.createElement('button');
+        view.className = 'objects-menu-library-control objects-menu-library-view-button';
+        view.type = 'button';
+        view.addEventListener('click', (event) => {
+            event.preventDefault();
+            event.stopPropagation();
+            this._updatePreferences({
+                libraryView: this.preferences.libraryView === 'grid' ? 'list' : 'grid'
+            });
+        });
+        toolbar.append(heading, sort, view);
 
         const detail = document.createElement('div');
         detail.className = 'objects-menu-library-detail';
@@ -1470,7 +1661,31 @@ export class ObjectsMenu {
 
         const grid = document.createElement('div');
         grid.className = 'objects-menu-library-grid';
-        for (const item of BASIC_OBJECT_LIBRARY_ITEMS) {
+        const permission = document.createElement('div');
+        permission.className = 'objects-menu-library-permission';
+        permission.textContent = 'You do not have permission to add objects to this space.';
+        panel.append(toolbar, detail, grid, permission);
+        this._renderLibraryItems(root, grid);
+        return panel;
+    }
+
+    _renderLibraryItems(root, grid = root?.querySelector?.('.objects-menu-library-grid')) {
+        if (!grid) return;
+        const signature = [
+            this.preferences.librarySortBy,
+            this.preferences.librarySortDirection,
+            this.preferences.libraryView
+        ].join(':');
+        if (grid.dataset.librarySignature === signature) return;
+
+        grid.dataset.librarySignature = signature;
+        grid.dataset.view = this.preferences.libraryView;
+        grid.replaceChildren();
+        const items = sortObjectLibraryItems(BASIC_OBJECT_LIBRARY_ITEMS, {
+            sortBy: this.preferences.librarySortBy,
+            sortDirection: this.preferences.librarySortDirection
+        });
+        for (const item of items) {
             const button = document.createElement('button');
             button.className = 'objects-menu-library-item';
             button.type = 'button';
@@ -1503,21 +1718,43 @@ export class ObjectsMenu {
             });
             grid.appendChild(button);
         }
-
-        const permission = document.createElement('div');
-        permission.className = 'objects-menu-library-permission';
-        permission.textContent = 'You do not have permission to add objects to this space.';
-        panel.append(heading, detail, grid, permission);
-        return panel;
     }
 
     _refreshLibraryState(root) {
+        this._renderLibraryItems(root);
         const canSpawn = this._canSpawnInActiveLayer();
         for (const item of root.querySelectorAll('.objects-menu-library-item')) {
             if (!item.classList.contains('busy')) item.disabled = !canSpawn;
         }
         const permission = root.querySelector('.objects-menu-library-permission');
         if (permission) permission.hidden = canSpawn;
+        const sort = root.querySelector('.objects-menu-library-sort-button');
+        if (sort) {
+            const sortLabel = this.preferences.librarySortBy === 'catalog'
+                ? 'default order'
+                : `${this.preferences.librarySortBy} ${this.preferences.librarySortDirection === 'asc' ? 'ascending' : 'descending'}`;
+            sort.title = `Library sort: ${sortLabel}`;
+            sort.setAttribute('aria-label', sort.title);
+            sort.classList.toggle(
+                'active',
+                this.preferences.librarySortBy !== DEFAULT_OBJECTS_MENU_VIEW.librarySortBy
+            );
+        }
+        const view = root.querySelector('.objects-menu-library-view-button');
+        if (view) {
+            const gridView = this.preferences.libraryView === 'grid';
+            view.title = gridView ? 'Switch to list view' : 'Switch to grid view';
+            view.setAttribute('aria-label', view.title);
+            view.innerHTML = gridView
+                ? '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">' +
+                    '<path d="M4 4h7v7H4zM13 4h7v7h-7zM4 13h7v7H4zM13 13h7v7h-7z"/></svg>'
+                : '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">' +
+                    '<path d="M4 5h3v3H4zM9 5h11v3H9zM4 10.5h3v3H4zM9 10.5h11v3H9zM4 16h3v3H4zM9 16h11v3H9z"/></svg>';
+            view.classList.toggle(
+                'active',
+                this.preferences.libraryView !== DEFAULT_OBJECTS_MENU_VIEW.libraryView
+            );
+        }
     }
 
     _canSpawnInActiveLayer() {
@@ -1663,6 +1900,52 @@ export class ObjectsMenu {
         this._presenceApi = null;
     }
 
+    _bindFiles() {
+        const api = this.grid.modules.get('core.files')?.api;
+        if (!api?.on || api === this._filesApi) return;
+        this._unbindFiles();
+        this._filesApi = api;
+        this._filesHandler ||= () => this._scheduleRefresh();
+        for (const event of [
+            'transfer-started',
+            'transfer-complete',
+            'transfer-unavailable',
+            'transfer-blocked',
+            'transfer-failed',
+            'transfer-cancelled',
+            'missing-file-restored',
+            'missing-files-restored',
+            'storage-changed'
+        ]) {
+            api.on(event, this._filesHandler);
+        }
+    }
+
+    _unbindFiles() {
+        if (!this._filesApi?.off || !this._filesHandler) {
+            this._filesApi = null;
+            return;
+        }
+        for (const event of [
+            'transfer-started',
+            'transfer-complete',
+            'transfer-unavailable',
+            'transfer-blocked',
+            'transfer-failed',
+            'transfer-cancelled',
+            'missing-file-restored',
+            'missing-files-restored',
+            'storage-changed'
+        ]) {
+            try {
+                this._filesApi.off(event, this._filesHandler);
+            } catch (error) {
+                // The foreign module may already be partway through unload.
+            }
+        }
+        this._filesApi = null;
+    }
+
     _savePreferences() {
         this.grid.modules.get('core.storage')?.api?.set?.(
             OBJECTS_MENU_VIEW_KEY,
@@ -1685,8 +1968,66 @@ export class ObjectsMenu {
     }
 
     _isDefaultView() {
-        return Object.keys(DEFAULT_OBJECTS_MENU_VIEW).every(
+        const hierarchyKeys = [
+            'includeObjects',
+            'includeFiles',
+            'includePlayers',
+            'includeOtherEntities',
+            'issuesOnly',
+            'showTags',
+            'showMediaActivity',
+            'highlightOnHover',
+            'sortBy',
+            'sortDirection'
+        ];
+        return hierarchyKeys.every(
             (key) => this.preferences[key] === DEFAULT_OBJECTS_MENU_VIEW[key]
+        );
+    }
+
+    _showLibrarySortMenu(button) {
+        const ui = this.grid.modules.get('core.ui');
+        if (!ui?.api?.showContextMenu) return;
+        const checked = (value) => value ? '✓' : '';
+        const rect = button.getBoundingClientRect();
+        const items = [
+            { header: 'Sort Library by' },
+            ...[
+                ['catalog', 'Default order'],
+                ['name', 'Name'],
+                ['type', 'Type']
+            ].map(([value, label]) => ({
+                label,
+                icon: checked(this.preferences.librarySortBy === value),
+                role: 'menuitemradio',
+                checked: this.preferences.librarySortBy === value,
+                action: () => this._updatePreferences({ librarySortBy: value })
+            }))
+        ];
+        if (this.preferences.librarySortBy !== 'catalog') {
+            items.push(
+                { separator: true },
+                {
+                    label: 'Ascending',
+                    icon: checked(this.preferences.librarySortDirection === 'asc'),
+                    role: 'menuitemradio',
+                    checked: this.preferences.librarySortDirection === 'asc',
+                    action: () => this._updatePreferences({ librarySortDirection: 'asc' })
+                },
+                {
+                    label: 'Descending',
+                    icon: checked(this.preferences.librarySortDirection === 'desc'),
+                    role: 'menuitemradio',
+                    checked: this.preferences.librarySortDirection === 'desc',
+                    action: () => this._updatePreferences({ librarySortDirection: 'desc' })
+                }
+            );
+        }
+        ui.api.showContextMenu(
+            rect.right,
+            rect.bottom + 4,
+            items,
+            { source: 'objects-library' }
         );
     }
 
@@ -1695,8 +2036,14 @@ export class ObjectsMenu {
         if (!ui?.api?.showContextMenu) return;
 
         const counts = { object: 0, file: 0, player: 0, other: 0 };
-        for (const entity of this._getCurrentEntities()) {
+        let issueCount = 0;
+        const current = this._getCurrentEntities();
+        const currentById = new Map(
+            current.map((entity) => [String(entity.id), entity])
+        );
+        for (const entity of current) {
             counts[getEntityCategory(entity)]++;
+            if (this._entityIssues(entity, currentById).length) issueCount++;
         }
 
         const checked = (value) => value ? '✓' : '';
@@ -1731,6 +2078,14 @@ export class ObjectsMenu {
                 role: 'menuitemcheckbox',
                 checked: this.preferences.includeOtherEntities,
                 action: toggle('includeOtherEntities')
+            },
+            {
+                label: `Problem Items (${issueCount})`,
+                icon: checked(this.preferences.issuesOnly),
+                role: 'menuitemcheckbox',
+                checked: this.preferences.issuesOnly,
+                disabled: issueCount === 0 && !this.preferences.issuesOnly,
+                action: toggle('issuesOnly')
             },
             {
                 label: 'Show tag chips',
@@ -1811,12 +2166,38 @@ export class ObjectsMenu {
                 {
                     label: 'Reset view options',
                     icon: '↺',
-                    action: () => this._updatePreferences(DEFAULT_OBJECTS_MENU_VIEW)
+                    action: () => this._updatePreferences({
+                        includeObjects: DEFAULT_OBJECTS_MENU_VIEW.includeObjects,
+                        includeFiles: DEFAULT_OBJECTS_MENU_VIEW.includeFiles,
+                        includePlayers: DEFAULT_OBJECTS_MENU_VIEW.includePlayers,
+                        includeOtherEntities: DEFAULT_OBJECTS_MENU_VIEW.includeOtherEntities,
+                        issuesOnly: DEFAULT_OBJECTS_MENU_VIEW.issuesOnly,
+                        showTags: DEFAULT_OBJECTS_MENU_VIEW.showTags,
+                        showMediaActivity: DEFAULT_OBJECTS_MENU_VIEW.showMediaActivity,
+                        highlightOnHover: DEFAULT_OBJECTS_MENU_VIEW.highlightOnHover,
+                        sortBy: DEFAULT_OBJECTS_MENU_VIEW.sortBy,
+                        sortDirection: DEFAULT_OBJECTS_MENU_VIEW.sortDirection
+                    })
                 }
             );
         }
 
         ui.api.showContextMenu(rect.right, rect.bottom + 4, items, { source: 'objects-menu' });
+    }
+
+    _entityIssues(entity, currentById = null) {
+        const components = this.grid.modules.get('core.components')?.api;
+        return describeEntityIssues(entity, {
+            getEntity: (entityId) => currentById instanceof Map
+                ? currentById.get(String(entityId)) || null
+                : this._getEntity(entityId),
+            getComponentStatus: typeof components?.getComponentStatus === 'function'
+                ? (component) => components.getComponentStatus(
+                    { kind: 'object', id: entity.id },
+                    component.id
+                )
+                : null
+        });
     }
 
     _getCurrentEntities() {
@@ -1918,9 +2299,20 @@ export class ObjectsMenu {
         list.innerHTML = '';
         const query = root._objectsMenuState?.query || '';
         const current = this._getCurrentEntities();
+        const currentById = new Map(
+            current.map((entity) => [String(entity.id), entity])
+        );
+        const issuesById = new Map(
+            current.map((entity) => [
+                String(entity.id),
+                this._entityIssues(entity, currentById)
+            ])
+        );
         const filtered = sortObjectMenuEntities(
             current.filter((entity) =>
                 this._categoryEnabled(getEntityCategory(entity))
+                && (!this.preferences.issuesOnly
+                    || issuesById.get(String(entity.id))?.length > 0)
                 && matchesEntityQuery(entity, query)
             ),
             { ...this.preferences, manualOrder: this.manualOrder }
@@ -1942,7 +2334,9 @@ export class ObjectsMenu {
         const directionLabel = this.preferences.sortBy === 'manual'
             ? ''
             : ` ${this.preferences.sortDirection === 'asc' ? '↑' : '↓'}`;
-        scope.textContent = `${visibleKinds.join(' + ') || 'nothing'} · ${sortLabel}${directionLabel}`;
+        const issueLabel = this.preferences.issuesOnly ? ' · problem items' : '';
+        scope.textContent =
+            `${visibleKinds.join(' + ') || 'nothing'} · ${sortLabel}${directionLabel}${issueLabel}`;
         scope.title = scope.textContent;
         viewButton?.classList.toggle('active', !this._isDefaultView());
         if (sortDirectionButton) {
@@ -1962,7 +2356,12 @@ export class ObjectsMenu {
         }
 
         if (filtered.length === 0) {
-            this._renderEmptyState(list, current.length === 0, !!query);
+            this._renderEmptyState(
+                list,
+                current.length === 0,
+                !!query,
+                this.preferences.issuesOnly
+            );
             restoreScroll();
             return;
         }
@@ -1982,7 +2381,8 @@ export class ObjectsMenu {
             const hasChildren = parentIds.has(entityId);
             list.appendChild(this._buildEntityRow(entity, root, depth, parentId, {
                 hasChildren,
-                expanded: hasChildren && !collapsedIds.has(entityId)
+                expanded: hasChildren && !collapsedIds.has(entityId),
+                issues: issuesById.get(entityId) || []
             }));
         }
         this._updateSelectionSummary(root);
@@ -2035,7 +2435,7 @@ export class ObjectsMenu {
         return target || null;
     }
 
-    _renderEmptyState(list, spaceIsEmpty, hasQuery) {
+    _renderEmptyState(list, spaceIsEmpty, hasQuery, issuesOnly = false) {
         const empty = document.createElement('div');
         empty.className = 'objects-menu-empty';
 
@@ -2053,6 +2453,8 @@ export class ObjectsMenu {
             ? 'Placed objects and nearby users will appear here.'
             : hasQuery
                 ? 'Try another name, type, id, or tag.'
+                : issuesOnly
+                    ? 'No missing, unavailable, or errored items were found.'
                 : 'Turn on another category from View.';
 
         empty.append(icon, title, detail);
@@ -2061,7 +2463,8 @@ export class ObjectsMenu {
 
     _buildEntityRow(entity, root, depth = 0, parentId = null, {
         hasChildren = false,
-        expanded = false
+        expanded = false,
+        issues = []
     } = {}) {
         const row = document.createElement('div');
         row.className = 'objects-menu-row';
@@ -2075,7 +2478,12 @@ export class ObjectsMenu {
         const selected = this._selectionMap().has(String(entity.id));
         row.classList.toggle('selected', selected);
         row.setAttribute('aria-selected', String(selected));
-        row.setAttribute('aria-label', `${getEntityLabel(entity)}, ${entity.type}`);
+        row.classList.toggle('has-issues', issues.length > 0);
+        row.setAttribute(
+            'aria-label',
+            `${getEntityLabel(entity)}, ${entity.type}` +
+                (issues.length ? `, ${issues.length} ${issues.length === 1 ? 'issue' : 'issues'}` : '')
+        );
         if (hasChildren) row.setAttribute('aria-expanded', String(expanded));
         row.title = 'Right-click or use the menu button for actions';
 
@@ -2110,6 +2518,17 @@ export class ObjectsMenu {
         // once per row build; only its playing state is polled afterwards.
         const media = this._mediaStateFor(entity);
         if (media.media) meta.appendChild(this._buildMediaBadge());
+        if (issues.length) {
+            const issue = document.createElement('span');
+            issue.className = 'objects-menu-issue-badge';
+            issue.textContent = issues.length > 1 ? String(issues.length) : '!';
+            issue.title = issues.join('\n');
+            issue.setAttribute(
+                'aria-label',
+                `${issues.length} ${issues.length === 1 ? 'issue' : 'issues'}: ${issues.join('; ')}`
+            );
+            meta.appendChild(issue);
+        }
 
         const type = document.createElement('span');
         type.className = 'objects-menu-type';
@@ -2262,6 +2681,20 @@ export class ObjectsMenu {
                 this._handleRowSelection(entity, row, root, event);
             });
         }
+        if (!entity.data?.listOnly && entity.type !== 'core:avatar') {
+            row.addEventListener('dblclick', (event) => {
+                if (event.target?.closest?.('button')) return;
+                event.preventDefault();
+                event.stopPropagation();
+                const rect = row.getBoundingClientRect();
+                this._worldInteractions()?._showProperties?.(
+                    entity,
+                    rect.right,
+                    rect.top + 8
+                );
+            });
+            row.title = `${row.title}. Double-click to open Properties`;
+        }
         if (hoverable) {
             row.addEventListener('pointerenter', () => this._showHoverHighlight(entity));
             row.addEventListener('pointerleave', () => {
@@ -2273,7 +2706,9 @@ export class ObjectsMenu {
 
         if (parentable) {
             row.draggable = true;
-            row.title = 'Click to select. Drop near a row edge to reorder; drop in its center to parent; drop on empty space to unparent.';
+            row.title = 'Click to select; double-click to open Properties. '
+                + 'Drop near a row edge to reorder; drop in its center to parent; '
+                + 'drop on empty space to unparent.';
             row.addEventListener('dragstart', (event) => {
                 const entityIds = this._dragIdsForEntity(entity, root);
                 if (!entityIds.length) {
