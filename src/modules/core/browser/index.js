@@ -60,6 +60,7 @@ import {
     DEFAULT_START_URL,
     hostOfPanelUrl,
     isLoopbackWebUrl,
+    isSignInFlowUrl,
     labelForUrl,
     normalizeWebUrl,
     resolveBrowserInput
@@ -84,6 +85,7 @@ export {
     formatZoomPercent,
     hostOfPanelUrl,
     isLoopbackWebUrl,
+    isSignInFlowUrl,
     labelForUrl,
     normalizeWebUrl,
     resolveBrowserInput,

@@ -38,6 +38,7 @@ import webBrowser, {
     buildBrowserPanelContent,
     hasDesktopBrowserBridge,
     isLoopbackWebUrl,
+    isSignInFlowUrl,
     normalizeWebUrl,
     resolveBrowserInput
 } from '../src/modules/core/browser/index.js';
@@ -1107,6 +1108,19 @@ test('an incognito tab is ephemeral and leaves no session, history or zoom recor
     await new Promise((resolve) => setTimeout(resolve, 450));
     assert.deepEqual(readPanelSession(grid).tabs, ['https://example.com/kept'],
         'the incognito address must not be restorable');
+
+    // A sign-in page is not restorable either: its flow lived in query-string
+    // tokens the panel never stores, so reopening it can only show a dead
+    // flow's error page.
+    assert.equal(isSignInFlowUrl('https://accounts.google.com/v3/signin/rejected'), true);
+    assert.equal(isSignInFlowUrl('https://accounts.youtube.com/accounts/SetSID'), true);
+    assert.equal(isSignInFlowUrl('https://www.youtube.com/signin'), false);
+    bridge.push('surface-1', { url: 'https://accounts.google.com/v3/signin/identifier', title: 'Sign in' });
+    await new Promise((resolve) => setTimeout(resolve, 450));
+    assert.equal(readPanelSession(grid), null,
+        'a tab parked on a sign-in page leaves no restorable session entry');
+    bridge.push('surface-1', { url: 'https://example.com/kept', title: 'Kept' });
+    await new Promise((resolve) => setTimeout(resolve, 450));
     assert.equal(readBrowsingHistory(grid).some((entry) => /secret/.test(entry.url)), false,
         'the incognito visit must not enter history');
 
