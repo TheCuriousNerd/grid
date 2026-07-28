@@ -18,6 +18,7 @@ import {
     isTextEntryTarget,
     resolveListClickSelection
 } from './ListSelection.js';
+import { BASIC_OBJECT_LIBRARY_ITEMS } from './ObjectLibrary.js';
 
 /**
  * ObjectsMenu - a hierarchy-style window (O key) for the current space.
@@ -540,6 +541,7 @@ export class ObjectsMenu {
         this._hoverHighlight = null;
         this._draggedEntityIds = [];
         this._listMarquee = null;
+        this._rootSerial = 0;
     }
 
     init() {
@@ -605,6 +607,145 @@ export class ObjectsMenu {
                 min-height: 0;
                 color: #e7e7ee;
             }
+            .objects-menu-tabs {
+                display: flex;
+                align-items: center;
+                gap: 4px;
+                flex: 0 0 auto;
+                padding: 3px;
+                border: 1px solid rgba(255,255,255,0.09);
+                border-radius: 8px;
+                background: rgba(0,0,0,0.2);
+            }
+            .objects-menu-tab {
+                flex: 1 1 0;
+                min-width: 0;
+                height: 30px;
+                border: 0;
+                border-radius: 6px;
+                background: transparent;
+                color: #9292a0;
+                cursor: pointer;
+                font: 600 12px system-ui, sans-serif;
+                transition: color 120ms ease, background 120ms ease, box-shadow 120ms ease;
+            }
+            .objects-menu-tab:hover {
+                color: #d8d8e0;
+                background: rgba(255,255,255,0.045);
+            }
+            .objects-menu-tab[aria-selected="true"] {
+                color: #fff;
+                background: rgba(68,170,255,0.17);
+                box-shadow: inset 0 0 0 1px rgba(68,170,255,0.4);
+            }
+            .objects-menu-tab:focus-visible {
+                outline: 2px solid rgba(68,170,255,0.72);
+                outline-offset: 1px;
+            }
+            .objects-menu-panel {
+                display: flex;
+                flex: 1 1 auto;
+                flex-direction: column;
+                gap: 8px;
+                min-height: 0;
+            }
+            .objects-menu-panel[hidden] { display: none; }
+            .objects-menu-library {
+                overflow-y: auto;
+                margin: 0 -4px;
+                padding: 2px 4px 6px;
+                scrollbar-width: thin;
+                scrollbar-color: #555 transparent;
+            }
+            .objects-menu-library-heading {
+                margin: 2px 2px 3px;
+                color: #d9d9e2;
+                font: 650 12px system-ui, sans-serif;
+            }
+            .objects-menu-library-detail {
+                margin: 0 2px 11px;
+                color: #858594;
+                font: 10px/1.45 system-ui, sans-serif;
+            }
+            .objects-menu-library-grid {
+                display: grid;
+                grid-template-columns: repeat(2, minmax(0, 1fr));
+                gap: 7px;
+            }
+            .objects-menu-library-item {
+                display: grid;
+                grid-template-columns: 34px minmax(0, 1fr) 16px;
+                align-items: center;
+                gap: 8px;
+                min-height: 58px;
+                box-sizing: border-box;
+                padding: 8px;
+                border: 1px solid rgba(255,255,255,0.1);
+                border-radius: 8px;
+                background: rgba(255,255,255,0.035);
+                color: #e4e4ea;
+                cursor: pointer;
+                text-align: left;
+            }
+            .objects-menu-library-item:hover:not(:disabled),
+            .objects-menu-library-item:focus-visible {
+                border-color: rgba(68,170,255,0.52);
+                background: rgba(68,170,255,0.11);
+            }
+            .objects-menu-library-item:focus-visible {
+                outline: 2px solid rgba(68,170,255,0.62);
+                outline-offset: 1px;
+            }
+            .objects-menu-library-item:disabled {
+                cursor: not-allowed;
+                opacity: 0.45;
+            }
+            .objects-menu-library-item.busy { cursor: progress; }
+            .objects-menu-library-icon {
+                display: inline-flex;
+                align-items: center;
+                justify-content: center;
+                width: 34px;
+                height: 34px;
+                border-radius: 7px;
+                background: rgba(0,0,0,0.26);
+                font-size: 18px;
+            }
+            .objects-menu-library-copy {
+                min-width: 0;
+            }
+            .objects-menu-library-name {
+                display: block;
+                overflow: hidden;
+                color: #efeff4;
+                font: 650 11px system-ui, sans-serif;
+                text-overflow: ellipsis;
+                white-space: nowrap;
+            }
+            .objects-menu-library-description {
+                display: block;
+                overflow: hidden;
+                margin-top: 3px;
+                color: #838391;
+                font: 9px system-ui, sans-serif;
+                text-overflow: ellipsis;
+                white-space: nowrap;
+            }
+            .objects-menu-library-add {
+                color: #70bdff;
+                font: 500 18px/1 system-ui, sans-serif;
+                text-align: center;
+            }
+            .objects-menu-library-permission {
+                margin: 11px 2px 0;
+                padding: 8px 9px;
+                border: 1px solid rgba(255,190,92,0.25);
+                border-radius: 6px;
+                background: rgba(255,190,92,0.08);
+                color: #d7b778;
+                font: 10px/1.4 system-ui, sans-serif;
+            }
+            .objects-menu-library-permission[hidden] { display: none; }
             .objects-menu-toolbar {
                 display: flex;
                 align-items: center;
@@ -681,6 +822,17 @@ export class ObjectsMenu {
                 cursor: default;
             }
             .objects-menu-view-button svg { width: 14px; height: 14px; }
+            .objects-menu-components-button {
+                width: 32px;
+                flex: 0 0 32px;
+                padding: 0;
+            }
+            .objects-menu-components-button:disabled {
+                color: #626270;
+                border-color: rgba(255,255,255,0.08);
+                background: rgba(255,255,255,0.025);
+                cursor: default;
+            }
             .objects-menu-summary {
                 display: flex;
                 justify-content: space-between;
@@ -1073,8 +1225,55 @@ export class ObjectsMenu {
         root._objectsMenuState = {
             query: '',
             selectionAnchorId: null,
-            collapsedEntityIds: new Set()
+            collapsedEntityIds: new Set(),
+            activeTab: 'objects'
         };
+
+        const rootId = `objects-menu-${++this._rootSerial}`;
+        const tabs = document.createElement('div');
+        tabs.className = 'objects-menu-tabs';
+        tabs.setAttribute('role', 'tablist');
+        tabs.setAttribute('aria-label', 'Objects window sections');
+
+        const objectsTab = document.createElement('button');
+        objectsTab.className = 'objects-menu-tab';
+        objectsTab.type = 'button';
+        objectsTab.dataset.tab = 'objects';
+        objectsTab.textContent = 'Objects';
+        objectsTab.id = `${rootId}-objects-tab`;
+        objectsTab.setAttribute('role', 'tab');
+        objectsTab.setAttribute('aria-controls', `${rootId}-objects-panel`);
+
+        const libraryTab = document.createElement('button');
+        libraryTab.className = 'objects-menu-tab';
+        libraryTab.type = 'button';
+        libraryTab.dataset.tab = 'library';
+        libraryTab.textContent = 'Library';
+        libraryTab.id = `${rootId}-library-tab`;
+        libraryTab.setAttribute('role', 'tab');
+        libraryTab.setAttribute('aria-controls', `${rootId}-library-panel`);
+
+        const selectTab = (tab, focus = false) => this._setActiveTab(root, tab, { focus });
+        objectsTab.addEventListener('click', () => selectTab('objects'));
+        libraryTab.addEventListener('click', () => selectTab('library'));
+        for (const tab of [objectsTab, libraryTab]) {
+            tab.addEventListener('keydown', (event) => {
+                let next = null;
+                if (event.key === 'ArrowLeft' || event.key === 'Home') next = 'objects';
+                if (event.key === 'ArrowRight' || event.key === 'End') next = 'library';
+                if (!next) return;
+                event.preventDefault();
+                selectTab(next, true);
+            });
+        }
+        tabs.append(objectsTab, libraryTab);
+
+        const objectsPanel = document.createElement('div');
+        objectsPanel.className = 'objects-menu-panel objects-menu-objects-panel';
+        objectsPanel.dataset.tab = 'objects';
+        objectsPanel.id = `${rootId}-objects-panel`;
+        objectsPanel.setAttribute('role', 'tabpanel');
+        objectsPanel.setAttribute('aria-labelledby', objectsTab.id);
 
         const toolbar = document.createElement('div');
         toolbar.className = 'objects-menu-toolbar';
@@ -1135,7 +1334,26 @@ export class ObjectsMenu {
             });
         });
 
-        toolbar.append(searchWrap, viewButton, sortDirectionButton);
+        const componentsButton = document.createElement('button');
+        componentsButton.className =
+            'objects-menu-view-button objects-menu-components-button';
+        componentsButton.type = 'button';
+        componentsButton.disabled = false;
+        componentsButton.title = 'Open the Component List';
+        componentsButton.setAttribute('aria-label', 'Open Component List');
+        componentsButton.innerHTML =
+            '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" ' +
+            'stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+            '<path d="M8 4h8l4 4v8l-4 4H8l-4-4V8z"/>' +
+            '<path d="M9 9h6M9 12h6M9 15h4"/></svg>';
+        componentsButton.addEventListener('click', (event) => {
+            event.preventDefault();
+            event.stopPropagation();
+            const opened = this.grid.modules.get('core.components')?.api?.openComponentList?.();
+            if (!opened) this._notify('The Component List is temporarily unavailable');
+        });
+
+        toolbar.append(searchWrap, viewButton, sortDirectionButton, componentsButton);
 
         const summary = document.createElement('div');
         summary.className = 'objects-menu-summary';
@@ -1189,15 +1407,24 @@ export class ObjectsMenu {
             this._showListMenu(event, root);
         });
 
-        root.append(toolbar, summary, list);
+        objectsPanel.append(toolbar, summary, list);
+        const libraryPanel = this._buildLibraryPanel(root);
+        libraryPanel.dataset.tab = 'library';
+        libraryPanel.id = `${rootId}-library-panel`;
+        libraryPanel.setAttribute('role', 'tabpanel');
+        libraryPanel.setAttribute('aria-labelledby', libraryTab.id);
+        root.append(tabs, objectsPanel, libraryPanel);
         // Form controls, rows, and tag/action buttons own their keystrokes.
         // Do not let O/WASD/Space bubble into InputController while this
         // hierarchy has keyboard focus.
         root.addEventListener('keydown', (event) => {
             event.stopPropagation();
-            this._handleListShortcut(event, root);
+            if (objectsPanel.contains(event.target)) {
+                this._handleListShortcut(event, root);
+            }
         });
         root.addEventListener('keyup', (event) => event.stopPropagation());
+        this._setActiveTab(root, 'objects');
         this._renderRoot(root);
 
         return {
@@ -1208,6 +1435,152 @@ export class ObjectsMenu {
             minWidth: 320,
             minHeight: 240
         };
+    }
+
+    _setActiveTab(root, tab, { focus = false } = {}) {
+        if (!root?._objectsMenuState) return false;
+        const activeTab = tab === 'library' ? 'library' : 'objects';
+        root._objectsMenuState.activeTab = activeTab;
+        for (const button of root.querySelectorAll('.objects-menu-tab')) {
+            const active = button.dataset.tab === activeTab;
+            button.setAttribute('aria-selected', String(active));
+            button.tabIndex = active ? 0 : -1;
+            if (active && focus) button.focus?.();
+        }
+        for (const panel of root.querySelectorAll('.objects-menu-panel')) {
+            const active = panel.dataset.tab === activeTab;
+            panel.hidden = !active;
+            panel.setAttribute('aria-hidden', String(!active));
+        }
+        if (activeTab === 'library') this._refreshLibraryState(root);
+        return true;
+    }
+
+    _buildLibraryPanel(root) {
+        const panel = document.createElement('div');
+        panel.className = 'objects-menu-panel objects-menu-library';
+
+        const heading = document.createElement('div');
+        heading.className = 'objects-menu-library-heading';
+        heading.textContent = 'Basic shapes';
+
+        const detail = document.createElement('div');
+        detail.className = 'objects-menu-library-detail';
+        detail.textContent = 'Choose an item to place it three metres in front of you.';
+
+        const grid = document.createElement('div');
+        grid.className = 'objects-menu-library-grid';
+        for (const item of BASIC_OBJECT_LIBRARY_ITEMS) {
+            const button = document.createElement('button');
+            button.className = 'objects-menu-library-item';
+            button.type = 'button';
+            button.dataset.objectType = item.type;
+            button.title = `Add ${item.label} to the current space`;
+            button.setAttribute('aria-label', `Add ${item.label}`);
+
+            const icon = document.createElement('span');
+            icon.className = 'objects-menu-library-icon';
+            icon.textContent = item.icon;
+            icon.setAttribute('aria-hidden', 'true');
+
+            const copy = document.createElement('span');
+            copy.className = 'objects-menu-library-copy';
+            const name = document.createElement('span');
+            name.className = 'objects-menu-library-name';
+            name.textContent = item.label;
+            const description = document.createElement('span');
+            description.className = 'objects-menu-library-description';
+            description.textContent = item.description;
+            copy.append(name, description);
+
+            const add = document.createElement('span');
+            add.className = 'objects-menu-library-add';
+            add.textContent = '+';
+            add.setAttribute('aria-hidden', 'true');
+            button.append(icon, copy, add);
+            button.addEventListener('click', () => {
+                void this._spawnLibraryItem(item, button, root);
+            });
+            grid.appendChild(button);
+        }
+
+        const permission = document.createElement('div');
+        permission.className = 'objects-menu-library-permission';
+        permission.textContent = 'You do not have permission to add objects to this space.';
+        panel.append(heading, detail, grid, permission);
+        return panel;
+    }
+
+    _refreshLibraryState(root) {
+        const canSpawn = this._canSpawnInActiveLayer();
+        for (const item of root.querySelectorAll('.objects-menu-library-item')) {
+            if (!item.classList.contains('busy')) item.disabled = !canSpawn;
+        }
+        const permission = root.querySelector('.objects-menu-library-permission');
+        if (permission) permission.hidden = canSpawn;
+    }
+
+    _canSpawnInActiveLayer() {
+        const permissions = this.grid.modules.get('core.permissions')?.api;
+        if (!permissions?.can) return true;
+        const layerId = this.grid.modules.get('core.spaces')?.api?.getActiveLayer?.() ?? 0;
+        return permissions.can('entity:spawn', { layerId });
+    }
+
+    _librarySpawnPosition() {
+        const scene = this.grid.modules.get('core.scene');
+        const camera = scene?.api?.getInteractionCamera?.()
+            || scene?.renderCamera
+            || scene?.camera;
+        const cameraPosition = camera?.position;
+        const coordinates = [
+            Number(cameraPosition?.x),
+            Number(cameraPosition?.y),
+            Number(cameraPosition?.z)
+        ];
+        if (!coordinates.every(Number.isFinite)) return { x: 0, y: 1, z: -3 };
+
+        const direction = new THREE.Vector3(0, 0, -1);
+        camera.getWorldDirection?.(direction);
+        if (![direction.x, direction.y, direction.z].every(Number.isFinite)
+            || direction.lengthSq() < 1e-8) {
+            direction.set(0, 0, -1);
+        } else {
+            direction.normalize();
+        }
+        return {
+            x: coordinates[0] + direction.x * 3,
+            y: coordinates[1] + direction.y * 3,
+            z: coordinates[2] + direction.z * 3
+        };
+    }
+
+    async _spawnLibraryItem(item, button, root) {
+        if (!item?.type || button?.classList.contains('busy')) return null;
+        if (!this._canSpawnInActiveLayer()) {
+            this._refreshLibraryState(root);
+            this._notify('You do not have permission to add objects to this space');
+            return null;
+        }
+
+        button?.classList.add('busy');
+        if (button) button.disabled = true;
+        try {
+            const entity = await this.grid.modules.get('core.ui')?.api?.spawnEntityFromData?.(
+                item.type,
+                { position: this._librarySpawnPosition() },
+                `add ${item.label.toLowerCase()}`
+            );
+            if (entity) this._notify(`Added ${item.label}`);
+            return entity || null;
+        } catch (error) {
+            console.warn('[ObjectsMenu] Library spawn failed:', error);
+            this._notify(error?.message || `Unable to add ${item.label}`);
+            return null;
+        } finally {
+            button?.classList.remove('busy');
+            if (button) button.disabled = !this._canSpawnInActiveLayer();
+        }
     }
 
     _refreshAll() {
@@ -1532,6 +1905,7 @@ export class ObjectsMenu {
         const viewButton = root.querySelector('.objects-menu-view-button');
         const sortDirectionButton = root.querySelector('.objects-menu-sort-direction-button');
         if (!list || !count || !scope) return;
+        this._refreshLibraryState(root);
 
         const activeFocus = this._captureListFocus(list, document.activeElement);
         const contextMenu = this.grid.modules.get('core.ui')?.contextMenu;
