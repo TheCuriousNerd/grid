@@ -17,6 +17,7 @@ import {
     mediaActivityLabel,
     sortObjectMenuEntities
 } from '../src/modules/core/ui/ObjectsMenu.js';
+import { BASIC_OBJECT_LIBRARY_ITEMS } from '../src/modules/core/ui/ObjectLibrary.js';
 import { ContextMenu } from '../src/modules/core/ui/ContextMenu.js';
 import {
     WorldInteractions,
@@ -3234,6 +3235,107 @@ test('sort direction is directly toggleable from the Objects toolbar', (t) => {
     assert.equal(direction.getAttribute('aria-label'),
         'Sort direction unavailable for manual order');
 });
+
+test('Objects window separates the hierarchy and spawn library into accessible tabs', (t) => {
+    const harness = createHarness(t);
+    const root = harness.menu._buildOptions().content;
+    harness.document.body.appendChild(root);
+
+    const tabs = root.querySelectorAll('.objects-menu-tab');
+    const panels = root.querySelectorAll('.objects-menu-panel');
+    assert.deepEqual(tabs.map((tab) => tab.textContent), ['Objects', 'Library']);
+    assert.equal(tabs[0].getAttribute('role'), 'tab');
+    assert.equal(tabs[0].getAttribute('aria-selected'), 'true');
+    assert.equal(tabs[1].getAttribute('aria-selected'), 'false');
+    assert.equal(panels[0].hidden, false);
+    assert.equal(panels[1].hidden, true);
+
+    tabs[1].dispatch('click');
+    assert.equal(root._objectsMenuState.activeTab, 'library');
+    assert.equal(tabs[0].getAttribute('aria-selected'), 'false');
+    assert.equal(tabs[1].getAttribute('aria-selected'), 'true');
+    assert.equal(panels[0].hidden, true);
+    assert.equal(panels[1].hidden, false);
+    assert.deepEqual(
+        root.querySelectorAll('.objects-menu-library-name').map((item) => item.textContent),
+        ['Cube', 'Sphere', 'Pyramid', 'Cylinder', 'Plane', 'Capsule', 'Torus']
+    );
+    assert.deepEqual(
+        root.querySelectorAll('.objects-menu-library-item')
+            .map((item) => item.dataset.objectType),
+        [
+            'core:cube',
+            'core:sphere',
+            'core:pyramid',
+            'core:cylinder',
+            'core:plane',
+            'core:capsule',
+            'core:torus'
+        ]
+    );
+
+    tabs[1].dispatch('keydown', { key: 'ArrowLeft' });
+    assert.equal(root._objectsMenuState.activeTab, 'objects');
+    assert.equal(harness.document.activeElement, tabs[0]);
+});
+
+test('Objects toolbar opens the Component List through the live components module', (t) => {
+    const harness = createHarness(t);
+    let opens = 0;
+    harness.modulesById.set('core.components', {
+        api: {
+            openComponentList() {
+                opens++;
+                return {};
+            }
+        }
+    });
+    const root = harness.menu._buildOptions().content;
+    harness.document.body.appendChild(root);
+    const button = root.querySelector('.objects-menu-components-button');
+
+    assert.equal(button.getAttribute('aria-label'), 'Open Component List');
+    assert.equal(button.disabled, false);
+    button.dispatch('click');
+    assert.equal(opens, 1);
+});
+
+test('Objects library places primitives three metres in front through the undoable UI API',
+    async (t) => {
+        const harness = createHarness(t);
+        const spawnCalls = [];
+        harness.modulesById.set('core.scene', {
+            camera: {
+                position: new THREE.Vector3(1, 2, 3),
+                getWorldDirection(target) {
+                    return target.set(0, 0, -1);
+                }
+            }
+        });
+        harness.modulesById.get('core.ui').api.spawnEntityFromData =
+            async (type, data, historyLabel) => {
+                spawnCalls.push({ type, data, historyLabel });
+                return { id: 'spawned-shape', type };
+            };
+        const root = harness.menu._buildOptions().content;
+        harness.document.body.appendChild(root);
+        const sphere = root.querySelectorAll('.objects-menu-library-item')[1];
+
+        const entity = await harness.menu._spawnLibraryItem(
+            BASIC_OBJECT_LIBRARY_ITEMS[1],
+            sphere,
+            root
+        );
+
+        assert.equal(entity.id, 'spawned-shape');
+        assert.deepEqual(spawnCalls, [{
+            type: 'core:sphere',
+            data: { position: { x: 1, y: 2, z: 0 } },
+            historyLabel: 'add sphere'
+        }]);
+        assert.equal(sphere.disabled, false);
+        assert.equal(sphere.classList.contains('busy'), false);
+    });
 
 test('file-size sorting is numeric, preserves zero, and keeps unknown sizes last', () => {
     const entities = [
