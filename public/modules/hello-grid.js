@@ -100,33 +100,50 @@ export default {
         // A console command, owner-tagged so it disappears on unload.
         const consoleApi = grid.modules.get('core.console')?.api;
         consoleApi?.registerCommand?.('hello', async () => {
-            const entities = grid.modules.get('core.entities');
-            const scene = grid.modules.get('core.scene');
-            if (!entities || !scene?.camera) return;
-
-            const center = scene.camera.position;
-            const THREE = window.THREE;
-            const dir = scene.camera.getWorldDirection(new THREE.Vector3());
-
-            for (let i = 0; i < 6; i++) {
-                const angle = (i / 6) * Math.PI * 2;
-                const entity = await entities.api.spawn('core:cube', {
-                    position: {
-                        x: center.x + dir.x * 6 + Math.cos(angle) * 2,
-                        y: Math.max(0.5, center.y + dir.y * 6),
-                        z: center.z + dir.z * 6 + Math.sin(angle) * 2,
-                    },
-                });
-                if (entity) this.spawnedIds.add(entity.id);
-            }
+            await this._spawnRing();
             consoleApi.log('Spawned a hello ring — unload me and it disappears', '#0f8');
         }, 'Spawn a ring of cubes in front of the camera', { owner: grid.moduleId });
+
+        // The same entry point on the module's own Cyberdeck → Modules row.
+        // Actions are an owner-aware registry like Help pages: `primary: true`
+        // makes this the row's launch button, every action appears in the
+        // row's right-click menu, and the disposer removes it on unload.
+        ctx.use(ui?.registerModuleAction?.({
+            id: `${grid.moduleId}:spawn-ring`,
+            label: 'Spawn hello ring',
+            icon: '👋',
+            description: 'Spawn the demo cube ring in front of the camera',
+            primary: true,
+            run: () => this._spawnRing()
+        }, { owner: grid.moduleId }));
 
         // Bus listeners registered through the scoped grid are cleaned up
         // automatically when this module unloads.
         grid.modules.on('entity:removed', ({ id }) => {
             this.spawnedIds.delete(id);
         });
+    },
+
+    async _spawnRing() {
+        const entities = this.grid.modules.get('core.entities');
+        const scene = this.grid.modules.get('core.scene');
+        if (!entities || !scene?.camera) return;
+
+        const center = scene.camera.position;
+        const THREE = window.THREE;
+        const dir = scene.camera.getWorldDirection(new THREE.Vector3());
+
+        for (let i = 0; i < 6; i++) {
+            const angle = (i / 6) * Math.PI * 2;
+            const entity = await entities.api.spawn('core:cube', {
+                position: {
+                    x: center.x + dir.x * 6 + Math.cos(angle) * 2,
+                    y: Math.max(0.5, center.y + dir.y * 6),
+                    z: center.z + dir.z * 6 + Math.sin(angle) * 2,
+                },
+            });
+            if (entity) this.spawnedIds.add(entity.id);
+        }
     },
 
     // Runs every frame while the module is active (mod disable pauses it).

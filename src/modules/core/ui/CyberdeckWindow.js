@@ -816,6 +816,9 @@ export class CyberdeckWindow {
         // Modules tab: a module's manual button appears and disappears with the
         // Help pages it registers.
         this.grid.modules.on('help:pages-changed', this._refreshHandler);
+        // Modules tab: launcher buttons and right-click entries follow the
+        // module-action registry the same way.
+        this.grid.modules.on('module-actions:changed', this._refreshHandler);
         this.grid.modules.on('widget:visibility-changed', ({ id, visible } = {}) =>
             this._syncWidgetVisibility(id, visible));
 
@@ -3290,6 +3293,7 @@ export class CyberdeckWindow {
 
         const rows = this._moduleRows();
         const helpPagesByOwner = this._helpPagesByOwner();
+        const actionsByOwner = this._moduleActionsByOwner();
         const violations = this.grid.modules.checkInstalledOrder?.() || [];
         const violationsById = new Map();
         for (const violation of violations) {
@@ -3409,6 +3413,7 @@ export class CyberdeckWindow {
                 orderableIds,
                 root: rootEl,
                 helpPages: helpPagesByOwner.get(row.id),
+                moduleActions: actionsByOwner.get(row.id),
                 violations: violationsById.get(row.id),
                 scan: this.grid.modules.getScanResult?.(row.id)
             }));
@@ -3430,6 +3435,7 @@ export class CyberdeckWindow {
             disabledSection.appendChild(this._buildModuleRow(row, {
                 section: 'disabled',
                 helpPages: helpPagesByOwner.get(row.id),
+                moduleActions: actionsByOwner.get(row.id),
                 violations: violationsById.get(row.id),
                 scan: this.grid.modules.getScanResult?.(row.id)
             }));
@@ -3456,6 +3462,7 @@ export class CyberdeckWindow {
             coreSection.appendChild(this._buildModuleRow(row, {
                 section: 'core',
                 helpPages: helpPagesByOwner.get(row.id),
+                moduleActions: actionsByOwner.get(row.id),
                 violations: violationsById.get(row.id)
             }));
         }
@@ -3552,6 +3559,38 @@ export class CyberdeckWindow {
             byOwner.get(page.owner).push(page);
         }
         return byOwner;
+    }
+
+    // Launcher actions grouped by the module that registered them (an action
+    // only ever appears on its owner's row). The registry sorts primary
+    // first, so index 0 of a module's list is its headline "open the main
+    // window" entry.
+    _moduleActionsByOwner() {
+        const actions = this.grid.modules.get('core.ui')?.api?.listModuleActions?.() || [];
+        const byOwner = new Map();
+        for (const action of actions) {
+            if (!action.owner) continue;
+            if (!byOwner.has(action.owner)) byOwner.set(action.owner, []);
+            byOwner.get(action.owner).push(action);
+        }
+        return byOwner;
+    }
+
+    // Runs through the live registry rather than a captured closure: core.ui
+    // may have reloaded since this row rendered, and the registry itself
+    // refuses an action whose owner is no longer ACTIVE. The paused case is
+    // told apart first — a menu opened just before a disable elsewhere should
+    // say "paused", not claim the action is gone.
+    _runModuleAction(action) {
+        const state = this.grid.modules.getState?.(action.owner);
+        if (state !== undefined && state !== 'active') {
+            this._notify(`${action.owner} is paused — enable it to use “${action.label}”`);
+            return;
+        }
+        const api = this.grid.modules.get('core.ui')?.api;
+        if (!api?.runModuleAction?.(action.id)) {
+            this._notify(`“${action.label}” is no longer available`);
+        }
     }
 
     _sectionEmpty(text) {
@@ -3693,7 +3732,8 @@ export class CyberdeckWindow {
             row.manifest?.name,
             row.manifest?.version,
             row.source,
-            row.state
+            row.state,
+            ...(options.moduleActions || []).map((action) => action.label)
         ].filter(Boolean).join(' ').toLowerCase();
 
         el.addEventListener('dragstart', (e) => {
@@ -3881,6 +3921,19 @@ export class CyberdeckWindow {
             return btn;
         };
 
+        // The module's own entry points, registered through
+        // core.ui.api.registerModuleAction. A paused or unloaded module keeps
+        // its registrations but must not run them, so only an ACTIVE row
+        // offers actions; the top one (primary first) doubles as a launch
+        // button on the row — same affordance rule as the 📖 manual button.
+        const rowActions = row.state === 'active' ? (options.moduleActions || []) : [];
+        if (rowActions.length) {
+            const top = rowActions[0];
+            actions.appendChild(actionBtn(top.icon,
+                top.description ? `${top.label} — ${top.description}` : top.label,
+                () => this._runModuleAction(top)));
+        }
+
         // A module that documents itself in the manual is reachable from the
         // row that manages it, not only from Help's own index and search.
         const helpPages = options.helpPages || [];
@@ -3893,20 +3946,44 @@ export class CyberdeckWindow {
         }
 
         const isEssential = ESSENTIAL_MODULES.includes(row.id);
-        if (!row.isCore) {
-            el.addEventListener('contextmenu', (event) => {
-                event.preventDefault();
-                event.stopPropagation();
-                const ui = this.grid.modules.get('core.ui')?.api;
-                ui?.showContextMenu?.(event.clientX, event.clientY, [
-                    {
-                        label: `Clear related data for ${row.id}…`,
-                        icon: '🧹',
-                        action: () => void this._clearModuleData(row)
-                    }
-                ]);
-            });
-        }
+        // Right-click: everything the module hooks onto its row — launcher
+        // actions, then manual pages, then row maintenance. A row with
+        // nothing to offer keeps the browser's own menu.
+        el.addEventListener('contextmenu', (event) => {
+            const items = [];
+            // No render-side trim: the registry bounds registrations per
+            // owner, so every action that exists is reachable from here.
+            for (const action of rowActions) {
+                items.push({
+                    label: action.label,
+                    icon: action.icon,
+                    action: () => this._runModuleAction(action)
+                });
+            }
+            if (helpPages.length) {
+                if (items.length) items.push({ separator: true });
+                for (const page of helpPages.slice(0, 12)) {
+                    items.push({
+                        label: page.title,
+                        icon: page.icon || '📖',
+                        action: () => this._openModuleManual([page], el)
+                    });
+                }
+            }
+            if (!row.isCore) {
+                if (items.length) items.push({ separator: true });
+                items.push({
+                    label: `Clear related data for ${row.id}…`,
+                    icon: '🧹',
+                    action: () => void this._clearModuleData(row)
+                });
+            }
+            if (!items.length) return;
+            event.preventDefault();
+            event.stopPropagation();
+            this.grid.modules.get('core.ui')?.api?.showContextMenu?.(
+                event.clientX, event.clientY, [{ header: row.id }, ...items]);
+        });
         if (row.state === 'active' || row.state === 'disabled') {
             if (row.state === 'active') {
                 if (row.disabledPersistent) {
