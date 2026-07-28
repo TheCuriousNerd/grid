@@ -43,6 +43,7 @@ import {
     wouldStrandProtectedAction
 } from '../src/modules/core/ui/SettingsView.js';
 import {
+    CAMERA_INPUT_DEVICE_SETTING,
     createSoundPane,
     describeDevices,
     volumeToPercent
@@ -57,6 +58,13 @@ import {
     setMediaVolume
 } from '../src/core/mediaVolume.js';
 import { SettingsRegistry } from '../src/modules/core/ui/SettingsRegistry.js';
+import {
+    MAXIMIZE_WINDOWS_EDGE_TO_EDGE_SETTING
+} from '../src/modules/core/ui/WindowPreferences.js';
+import {
+    MAX_ACTIONS_PER_OWNER,
+    ModuleActionsRegistry
+} from '../src/modules/core/ui/ModuleActionsRegistry.js';
 import { AvatarEntity } from '../src/modules/core/presence/entities/AvatarEntity.js';
 import { PresenceManager } from '../src/modules/core/presence/PresenceManager.js';
 
@@ -1081,12 +1089,262 @@ test('right-clicking an external module exposes a confirmed related-data reset',
     });
     const event = row.dispatch('contextmenu', { clientX: 12, clientY: 34 });
     assert.equal(event.defaultPrevented, true);
-    assert.match(menu?.[0]?.label || '', /Clear related data for ext\.durable/);
+    assert.equal(menu?.[0]?.header, 'ext.durable');
+    const clearItem = menu.find((item) =>
+        /Clear related data for ext\.durable/.test(item.label || ''));
+    assert.ok(clearItem);
 
-    menu[0].action();
+    clearItem.action();
     await new Promise((resolve) => setImmediate(resolve));
     assert.equal(clearedId, 'ext.durable');
     assert.ok(notifications.some((text) => /related data cleared/.test(text)));
+});
+
+test('module rows surface registered actions as a launch button and right-click entries', (t) => {
+    const { cyberdeck, grid } = createHarness(t);
+    let menu = null;
+    const ran = [];
+    const notifications = [];
+    const originalGet = grid.modules.get.bind(grid.modules);
+    grid.modules.get = (id) => {
+        if (id === 'core.ui') {
+            return {
+                api: {
+                    showContextMenu(_x, _y, items) { menu = items; },
+                    showNotification(text) { notifications.push(text); },
+                    // The deck resolves the run through the live registry;
+                    // 'ext.tool:gone' plays a stale entry that vanished.
+                    runModuleAction(actionId) {
+                        ran.push(actionId);
+                        return actionId !== 'ext.tool:gone';
+                    }
+                }
+            };
+        }
+        return originalGet(id);
+    };
+
+    const moduleActions = [
+        {
+            id: 'ext.tool:open', label: 'Open Tool', icon: '🚀',
+            description: 'The main window', primary: true, order: 1000, owner: 'ext.tool'
+        },
+        {
+            id: 'ext.tool:gone', label: 'Old Action', icon: '⚙',
+            description: '', primary: false, order: 1000, owner: 'ext.tool'
+        }
+    ];
+    const rowData = {
+        id: 'ext.tool',
+        state: 'active',
+        manifest: { type: 'user' },
+        isCore: false,
+        installKind: 'url',
+        source: '/modules/tool.js',
+        installed: true
+    };
+    const row = cyberdeck._buildModuleRow(rowData, { moduleActions });
+
+    // Rows without a reorder handle are [dot, main, actions]; the launch
+    // button for the top (primary) action leads the action strip.
+    const launch = row.children[2].children[0];
+    assert.equal(launch.textContent, '🚀');
+    assert.equal(launch.title, 'Open Tool — The main window');
+    assert.match(row.dataset.searchText, /open tool/);
+    launch.onclick({ stopPropagation() {} });
+    assert.deepEqual(ran, ['ext.tool:open']);
+
+    const event = row.dispatch('contextmenu', { clientX: 5, clientY: 6 });
+    assert.equal(event.defaultPrevented, true);
+    assert.equal(menu[0].header, 'ext.tool');
+    assert.equal(menu[1].label, 'Open Tool');
+    assert.equal(menu[2].label, 'Old Action');
+    assert.equal(menu[3].separator, true);
+    assert.equal(menu[4].label, 'Rescan source');
+    assert.equal(menu[5].label, 'Stop now (keep installed)');
+    assert.match(menu[6].label, /Clear related data for ext\.tool/);
+
+    // A stale entry reports instead of silently doing nothing.
+    menu[2].action();
+    assert.deepEqual(ran, ['ext.tool:open', 'ext.tool:gone']);
+    assert.ok(notifications.some((text) => /no longer available/.test(text)));
+
+    // The race: a menu opened moments before the owner was disabled
+    // elsewhere says "paused" — it does not claim the action is gone and
+    // does not reach the registry.
+    grid.modules.getState = (id) => id === 'ext.tool' ? 'disabled' : 'active';
+    menu[1].action();
+    assert.deepEqual(ran, ['ext.tool:open', 'ext.tool:gone'],
+        'a paused owner is caught before the registry is asked to run');
+    assert.ok(notifications.some((text) =>
+        /ext\.tool is paused — enable it to use “Open Tool”/.test(text)));
+    delete grid.modules.getState;
+
+    // A paused module keeps its registrations, but its row stops offering
+    // them: no launch button, and the menu falls back to maintenance only.
+    const paused = cyberdeck._buildModuleRow(
+        { ...rowData, state: 'disabled' }, { moduleActions });
+    assert.equal(paused.children[2].children[0].textContent, '▶');
+    paused.dispatch('contextmenu', { clientX: 5, clientY: 6 });
+    assert.equal(menu[0].header, 'ext.tool');
+    assert.equal(menu[1].label, 'Rescan source');
+    assert.equal(menu[2].label, 'Stop now (keep installed)');
+    assert.match(menu[3].label, /Clear related data/);
+
+    // A core row with nothing registered keeps the browser's own menu.
+    const bare = cyberdeck._buildModuleRow({
+        id: 'core.scene',
+        state: 'active',
+        manifest: {},
+        isCore: true,
+        installed: false
+    }, {});
+    const bareEvent = bare.dispatch('contextmenu', { clientX: 5, clientY: 6 });
+    assert.equal(bareEvent.defaultPrevented, false);
+});
+
+test('installed external rows can rescan source and stop without uninstalling', async (t) => {
+    const { cyberdeck, grid, windowManager } = createHarness(t);
+    let menu = null;
+    const rescanned = [];
+    const unloaded = [];
+    const notifications = [];
+    const originalGet = grid.modules.get.bind(grid.modules);
+    grid.modules.get = (id) => {
+        if (id === 'core.ui') {
+            return {
+                api: {
+                    showContextMenu(_x, _y, items) { menu = items; },
+                    showNotification(text) { notifications.push(text); }
+                }
+            };
+        }
+        return originalGet(id);
+    };
+    grid.modules.rescanInstalled = async (id) => {
+        rescanned.push(id);
+        return {
+            origin: 'rescan',
+            source: [
+                'export default {',
+                '    onLoad() { fetch("https://example.test"); }',
+                '};'
+            ].join('\n'),
+            findings: [{
+                rule: 'network', severity: 'caution',
+                message: 'Talks to the network.', count: 1, lines: [2]
+            }]
+        };
+    };
+    grid.modules.unloadModule = async (id) => {
+        unloaded.push(id);
+    };
+    cyberdeck._moduleOp = async (fn) => fn();
+
+    const row = cyberdeck._buildModuleRow({
+        id: 'ext.utility',
+        state: 'active',
+        manifest: { type: 'user' },
+        isCore: false,
+        installKind: 'url',
+        source: '/modules/utility.js',
+        installed: true
+    });
+    row.dispatch('contextmenu', { clientX: 4, clientY: 8 });
+
+    const rescan = menu.find((item) => item.label === 'Rescan source');
+    const stop = menu.find((item) => item.label === 'Stop now (keep installed)');
+    assert.ok(rescan, 'right-click exposes a scan-only source refresh');
+    assert.ok(stop, 'right-click also exposes the runtime stop');
+
+    rescan.action();
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(rescanned, ['ext.utility']);
+    assert.ok(notifications.some((text) =>
+        /ext\.utility installed URL rescan complete — 1 caution; running-module scan unchanged/
+            .test(text)));
+    const scanWindow = windowManager.lastCreated;
+    assert.equal(scanWindow.title, 'Source scan — ext.utility');
+    assert.equal(scanWindow.placeable, false);
+    const scanReview = scanWindow.content;
+    assert.equal(scanReview.getAttribute('role'), 'document');
+    assert.match(scanReview.querySelector('.cyb-mod-review-note').textContent,
+        /may differ from the JavaScript currently in memory/i);
+    assert.match(scanReview.querySelector('.cyb-mod-review-source').textContent,
+        /fetch\("https:\/\/example\.test"\)/);
+    assert.equal(scanReview.querySelector('.cyb-mod-source-gutter').textContent,
+        '1\n2\n3');
+    const scanLine = scanReview.querySelector('.cyb-mod-scan-line');
+    assert.equal(scanLine.textContent, '2');
+    scanLine.click();
+    const sourceViewer = scanReview.querySelector('.cyb-mod-review-source-viewer');
+    assert.equal(sourceViewer.dataset.activeLine, '2');
+    assert.ok(sourceViewer.scrollTop > 0);
+
+    const stopButton = row.querySelectorAll('.cyb-btn-icon')
+        .find((button) => button.textContent === '⏹');
+    assert.ok(stopButton, 'the row has a visible stop button');
+    assert.match(stopButton.title, /fully unload this session/i);
+    assert.match(stopButton.title, /keep installed/i);
+    stopButton.onclick({ stopPropagation() {} });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(unloaded, ['ext.utility']);
+});
+
+test('module source line jumps use rendered metrics and accessible line grammar', (t) => {
+    const { cyberdeck } = createHarness(t);
+    const previousGetComputedStyle = globalThis.getComputedStyle;
+    t.after(() => {
+        if (previousGetComputedStyle === undefined) delete globalThis.getComputedStyle;
+        else globalThis.getComputedStyle = previousGetComputedStyle;
+    });
+    globalThis.getComputedStyle = (element) => {
+        assert.equal(element.className, 'cyb-mod-review-source');
+        return { lineHeight: '20px', paddingTop: '11px' };
+    };
+
+    const source = cyberdeck._buildModuleSourceViewer('one\ntwo\nthree\nfour');
+    assert.equal(source.viewer.getAttribute('aria-label'), 'Module source, 4 lines');
+    source.jumpToLine(4);
+    assert.equal(source.viewer.dataset.activeLine, '4');
+    assert.equal(source.viewer.scrollTop, 71);
+    const activeLine = source.viewer.querySelector('.cyb-mod-source-active-line');
+    assert.equal(activeLine.style.top, '71px');
+    assert.equal(activeLine.style.height, '20px');
+
+    const singleLine = cyberdeck._buildModuleSourceViewer('export default {};');
+    assert.equal(singleLine.viewer.getAttribute('aria-label'), 'Module source, 1 line');
+});
+
+test('a completed rescan cannot open a popup after Cyberdeck teardown', async (t) => {
+    const { cyberdeck, grid, windowManager } = createHarness(t);
+    let finishRescan;
+    grid.modules.rescanInstalled = () => new Promise((resolve) => {
+        finishRescan = resolve;
+    });
+
+    const pending = cyberdeck._rescanModule({
+        id: 'ext.slow-scan',
+        state: 'active',
+        installKind: 'url',
+        source: '/modules/slow-scan.js'
+    });
+    await Promise.resolve();
+    cyberdeck.destroy();
+    finishRescan({
+        origin: 'rescan',
+        source: 'export default {};',
+        findings: []
+    });
+    await pending;
+
+    assert.equal(windowManager.windows.size, 0);
+    assert.equal(windowManager.lastCreated, undefined);
+    assert.equal(cyberdeck._openModuleScanPopup({
+        moduleId: 'ext.slow-scan',
+        source: 'export default {};',
+        findings: []
+    }), null);
 });
 
 function makeTextFile(name, source, webkitRelativePath = '') {
@@ -1287,6 +1545,16 @@ test('dropping source only stages exact bytes; explicit review Install evaluates
         /renderer\/module authority/);
     assert.equal(review.querySelector('.cyb-mod-review-source').textContent, source);
 
+    // A clean module still shows the scan block, and the block says plainly
+    // that an empty result is not a guarantee.
+    assert.deepEqual(candidate.scan, []);
+    const scanSection = review.querySelector('.cyb-mod-scan');
+    assert.match(scanSection.querySelector('.cyb-mod-scan-heading').textContent,
+        /no risky patterns detected/);
+    assert.equal(scanSection.querySelectorAll('.cyb-mod-scan-finding').length, 0);
+    assert.match(scanSection.querySelector('.cyb-mod-scan-disclaimer').textContent,
+        /not a safety guarantee/);
+
     const install = review.querySelector('.cyb-mod-review-install');
     await install.onclick();
     const integrity = await computeCodeIntegrity(source);
@@ -1315,6 +1583,57 @@ test('dropping source only stages exact bytes; explicit review Install evaluates
     assert.equal(await storedFiles[0].text(), source);
     assert.equal(harness.cyberdeck._moduleReview, null);
     assert.equal(reviewWindow.closed, true);
+});
+
+test('review popup surfaces risk-scan findings for the exact staged bytes', async (t) => {
+    const harness = createHarness(t);
+    harness.cyberdeck._notify = () => {};
+    const source = [
+        "export const manifest = { id: 'ext.sketchy' };",
+        'export default {',
+        '    onLoad() {',
+        "        eval('1 + 1');",
+        "        fetch('https://collector.example/beacon');",
+        '    }',
+        '};'
+    ].join('\n');
+
+    const candidate = await harness.cyberdeck._stageNativeModuleImport({
+        kind: 'files',
+        files: [makeTextFile('sketchy.js', source)]
+    });
+    assert.equal(candidate.moduleId, 'ext.sketchy');
+    assert.ok(candidate.scan.some((finding) => finding.severity === 'high'),
+        'staging scans without evaluating the module');
+
+    const review = harness.windowManager.lastCreated.content;
+    const section = review.querySelector('.cyb-mod-scan');
+    assert.match(section.querySelector('.cyb-mod-scan-heading').textContent,
+        /1 high-risk/);
+
+    const rows = section.querySelectorAll('.cyb-mod-scan-finding');
+    assert.ok(rows.length >= 3, 'dynamic code, network, and endpoints all render');
+    assert.equal(rows[0].dataset.severity, 'high',
+        'most severe findings render first');
+    assert.equal(rows[0].querySelector('.cyb-mod-scan-severity').textContent,
+        'high risk');
+    const firstMessage = rows[0].querySelector('.cyb-mod-scan-message').textContent;
+    assert.match(firstMessage, /eval/);
+    const firstLineLink = rows[0].querySelector('.cyb-mod-scan-line');
+    assert.equal(firstLineLink.textContent, '4');
+    assert.equal(firstLineLink.getAttribute('aria-label'), 'Show source line 4');
+    const viewer = review.querySelector('.cyb-mod-review-source-viewer');
+    firstLineLink.click();
+    assert.equal(viewer.dataset.activeLine, '4');
+    assert.ok(viewer.scrollTop > 0,
+        'clicking a finding line scrolls the numbered source preview');
+    assert.equal(review.querySelector('.cyb-mod-source-gutter').textContent,
+        '1\n2\n3\n4\n5\n6\n7');
+    const messages = rows.map((row) =>
+        row.querySelector('.cyb-mod-scan-message').textContent).join('\n');
+    assert.match(messages, /collector\.example/);
+    assert.match(section.querySelector('.cyb-mod-scan-disclaimer').textContent,
+        /read the source before installing/i);
 });
 
 test('Cyberdeck stages Inventory and local stored files through the review popup', async (t) => {
@@ -1863,6 +2182,76 @@ test('Cyberdeck modules pane splits rows into Core, External load-order, and Dis
         'the enabled-externals section is wired as a drop target');
 });
 
+test('module rows badge risky scan results but stay quiet for info-only scans', (t) => {
+    const harness = createHarness(t);
+    harness.grid.modules.list = () => [
+        { id: 'ext.risky', state: 'active', manifest: { id: 'ext.risky', type: 'user' } },
+        { id: 'ext.linked', state: 'active', manifest: { id: 'ext.linked', type: 'user' } },
+        { id: 'ext.changed', state: 'active', manifest: { id: 'ext.changed', type: 'user' } }
+    ];
+    harness.grid.modules.getInstalled = () => [
+        { id: 'ext.risky', url: '/modules/risky.js' },
+        { id: 'ext.linked', url: '/modules/linked.js' },
+        { id: 'ext.changed', url: '/modules/changed.js' }
+    ];
+    const scans = new Map([
+        ['ext.risky', {
+            origin: 'boot',
+            findings: [
+                {
+                    rule: 'dynamic-code', severity: 'high',
+                    message: 'Builds and runs code at runtime (eval).',
+                    count: 2, lines: [3, 9]
+                },
+                {
+                    rule: 'network', severity: 'caution',
+                    message: 'Talks to the network (fetch).',
+                    count: 1, lines: [4]
+                }
+            ]
+        }],
+        ['ext.linked', {
+            origin: 'boot',
+            findings: [{
+                rule: 'external-endpoints', severity: 'info',
+                message: 'References external endpoints: example.org.',
+                count: 1, lines: [1]
+            }]
+        }]
+    ]);
+    harness.grid.modules.getScanResult = (id) => scans.get(id) || null;
+    harness.grid.modules.getInstalledSourceScanResult = (id) =>
+        id === 'ext.changed'
+            ? {
+                origin: 'rescan',
+                findings: [{
+                    rule: 'network', severity: 'caution',
+                    message: 'Talks to the network (fetch).',
+                    count: 1, lines: [5]
+                }]
+            }
+            : null;
+
+    const pane = renderModulesPane(harness);
+
+    const badges = moduleRowByName(pane, 'ext.risky')
+        .querySelectorAll('.cyb-mod-badge-scan');
+    assert.equal(badges.length, 1);
+    assert.equal(badges[0].textContent, '⚠ 1 high-risk');
+    assert.match(badges[0].title, /\[high\] Builds and runs code/);
+    assert.match(badges[0].title, /\[caution\] Talks to the network/);
+
+    assert.deepEqual(moduleRowByName(pane, 'ext.linked')
+        .querySelectorAll('.cyb-mod-badge-scan'), [],
+        'info-only findings (a docs link) do not badge the row');
+
+    const sourceBadge = moduleRowByName(pane, 'ext.changed')
+        .querySelector('.cyb-mod-badge-source-scan');
+    assert.equal(sourceBadge.textContent, '⚠ source scan');
+    assert.match(sourceBadge.title, /installed URL source rescan/i);
+    assert.match(sourceBadge.title, /may differ from the module running now/i);
+});
+
 test('Cyberdeck module filter reveals matching core rows without permanently expanding Core', (t) => {
     const harness = createHarness(t);
     harness.grid.modules.list = () => [
@@ -2334,13 +2723,19 @@ test('Cyberdeck module rows open the manual pages their module registered', (t) 
     assert.deepEqual(menus, [], 'and needs no menu');
 
     manualBtn('ext.multi').click();
-    assert.deepEqual(menus.at(-1).items.map((item) => item.label), ['Multi', 'Tuning'],
+    assert.deepEqual(menus.at(-1).items.map((item) => item.label),
+        ['Help page: Multi', 'Help page: Tuning'],
         'several pages are offered; an unlisted subpage is not an entry point');
 
     menus.at(-1).items[1].action();
     assert.deepEqual(opened, ['ext.solo:manual', 'ext.multi:tuning']);
     assert.ok(notifications.some((text) => /“Tuning” is no longer registered/.test(text)),
         'a page that vanished between the render and the click is reported');
+
+    moduleRowByName(pane, 'ext.solo')
+        .dispatch('contextmenu', { clientX: 9, clientY: 10 });
+    assert.ok(menus.at(-1).items.some((item) => item.label === 'Help page: Solo'),
+        'right-click identifies a module manual destination as a Help page');
 });
 
 test('Cyberdeck Walk Mode uses the live scene API and synchronizes every open copy', (t) => {
@@ -2840,60 +3235,73 @@ test('seeded identity opacities come off a ladder so materials stay shared', () 
     }
 });
 
-test('presence sends appearance on change, not on every tick', () => {
-    const sent = [];
+const PRESENCE_TEST_KEY = '04' + 'abcd0123'.repeat(16);
+
+function makePresenceSender(sent, statusRef = { value: 'connected' }) {
     const manager = new PresenceManager({
         modules: {
             get: (id) => id === 'core.network' ? {
                 api: {
-                    getConnectionStatus: () => 'connected',
+                    getConnectionStatus: () => statusRef.value,
                     broadcast: (message) => sent.push(structuredClone(message.payload))
                 }
             } : null
         }
     });
     manager.localPresence = {
-        publicKey: '04sender', userId: 'sender', name: 'Sender', color: '#aa2244',
+        publicKey: PRESENCE_TEST_KEY, userId: 'sender', name: 'Sender', color: '#aa2244',
         avatarDisc: normalizeAvatarDisc({ style: 'orbit' }, '#aa2244'),
         bio: 'hello', availability: 'online', status: 'online',
         activity: { context: 'plaza' },
         position: { x: 1.23456789, y: 0.3, z: 2 }, rotation: { y: 0.123456789 },
-        gaze: { pitch: 0.98765432, target: null }, speaking: false, audioLevel: 0.5555
+        gaze: { pitch: 0.98765432, target: null, entityId: null },
+        speaking: false, audioLevel: 0.5555
     };
     manager._updateLocalPositionFromCamera = () => {};
     manager._getLayerListSnapshot = () => [];
+    return manager;
+}
+
+test('presence sends appearance on change, not on every tick', () => {
+    const sent = [];
+    const manager = makePresenceSender(sent);
 
     // The first broadcast has to be complete — a peer cannot interpolate
     // someone it has never been introduced to.
     manager._broadcastPresence();
     assert.equal(sent[0].name, 'Sender');
     assert.ok(sent[0].avatarDisc, 'first broadcast carries appearance');
+    assert.equal(sent[0].publicKey, PRESENCE_TEST_KEY,
+        'and the full key, which is what introduces the short one');
 
-    // Subsequent ticks carry motion only.
-    for (let i = 0; i < 12; i++) manager._broadcastPresence();
-    const ticks = sent.slice(1);
-    assert.equal(ticks.length, 12);
-    for (const tick of ticks) {
-        assert.equal(tick.name, undefined, 'a motion tick carries no appearance');
-        assert.equal(tick.avatarDisc, undefined);
-        assert.equal(tick.bio, undefined);
-        assert.equal(tick.activity, undefined);
-        assert.ok(tick.publicKey && tick.position, 'but still identifies and places');
-    }
-    // Coordinates are rounded on the wire: nine ticks in ten are floats, and
-    // an unrounded double is ~19 characters of invisible precision.
-    assert.equal(ticks[0].position.x, 1.235);
-    assert.equal(ticks[0].rotation.y, 0.1235);
-    assert.equal(ticks[0].gaze.pitch, 0.9877);
-    assert.equal(ticks[0].gaze.target, null, 'and the rest of gaze survives rounding');
+    // Subsequent ticks carry motion only, identified by the short key alone.
+    manager._broadcastPresence();
+    const tick = sent[1];
+    assert.equal(tick.name, undefined, 'a motion tick carries no appearance');
+    assert.equal(tick.avatarDisc, undefined);
+    assert.equal(tick.bio, undefined);
+    assert.equal(tick.activity, undefined);
+    assert.equal(tick.publicKey, undefined,
+        'the 132-character key does not ride ten times a second');
+    assert.equal(tick.userId, undefined);
+    assert.equal(tick.timestamp, undefined, 'nothing reads a tick timestamp');
+    assert.equal(tick.k, PRESENCE_TEST_KEY.slice(0, 18));
+
+    // Coordinates are rounded on the wire — an unrounded double is ~19
+    // characters of invisible precision — and unset gaze target/entityId are
+    // omitted rather than serialized as nulls.
+    assert.equal(tick.position.x, 1.235);
+    assert.equal(tick.rotation.y, 0.1235);
+    assert.equal(tick.gaze.pitch, 0.9877);
+    assert.ok(!('target' in tick.gaze) && !('entityId' in tick.gaze));
+    assert.equal(tick.speaking, false, 'speaking stays explicit — merge cannot clear it');
+    assert.ok(!('audioLevel' in tick), 'audioLevel only matters while speaking');
 
     // An appearance edit puts the whole presence on the very next tick.
     sent.length = 0;
     manager._onProfileUpdated({ name: 'Renamed' });
     manager._broadcastPresence();
     assert.equal(sent[0].name, 'Renamed');
-    manager._broadcastPresence();
-    assert.equal(sent[1].name, undefined, 'and then goes quiet again');
 
     // So does a peer arriving, who has never heard any of it.
     sent.length = 0;
@@ -2902,27 +3310,54 @@ test('presence sends appearance on change, not on every tick', () => {
     assert.equal(sent[0].name, 'Renamed');
 });
 
+test('an unmoving avatar sends no motion ticks at all', () => {
+    const sent = [];
+    const manager = makePresenceSender(sent);
+
+    manager._broadcastPresence(); // introduction
+    manager._broadcastPresence(); // first motion tick sets the signature
+    assert.equal(sent.length, 2);
+
+    // Ten seconds of standing still is a hundred identical payloads. Liveness
+    // rides the appearance heartbeat, so none of them need to exist.
+    for (let i = 0; i < 100; i++) manager._broadcastPresence();
+    assert.equal(sent.length, 2, 'unchanged pose broadcasts nothing');
+
+    // Any rendered change restarts the stream: pose...
+    manager.localPresence.position = { x: 5, y: 0.3, z: 2 };
+    manager._broadcastPresence();
+    assert.equal(sent.length, 3);
+    assert.equal(sent[2].position.x, 5);
+
+    // ...sub-rounding camera jitter does not (the signature is the wire form)...
+    manager.localPresence.position = { x: 5.0001, y: 0.3, z: 2 };
+    manager._broadcastPresence();
+    assert.equal(sent.length, 3, 'jitter below the rounding step stays suppressed');
+
+    // ...speaking does, in both directions, carrying audioLevel only while on...
+    manager.localPresence.speaking = true;
+    manager.localPresence.audioLevel = 0.42;
+    manager._broadcastPresence();
+    assert.equal(sent.length, 4);
+    assert.equal(sent[3].audioLevel, 0.42);
+    manager.localPresence.speaking = false;
+    manager._broadcastPresence();
+    assert.equal(sent[4].speaking, false);
+
+    // ...and a gaze target does, disappearing from the wire when dropped so
+    // the receiver's wholesale gaze replace clears it.
+    manager.localPresence.gaze.target = 'entity-9';
+    manager._broadcastPresence();
+    assert.equal(sent[5].gaze.target, 'entity-9');
+    manager.localPresence.gaze.target = null;
+    manager._broadcastPresence();
+    assert.ok(!('target' in sent[6].gaze));
+});
+
 test('presence re-introduces itself after a reconnect and on a slow heartbeat', (t) => {
     const sent = [];
-    let status = 'connected';
-    const manager = new PresenceManager({
-        modules: {
-            get: (id) => id === 'core.network' ? {
-                api: {
-                    getConnectionStatus: () => status,
-                    broadcast: (message) => sent.push(structuredClone(message.payload))
-                }
-            } : null
-        }
-    });
-    manager.localPresence = {
-        publicKey: '04sender', userId: 'sender', name: 'Sender', color: '#aa2244',
-        avatarDisc: normalizeAvatarDisc(null, '#aa2244'), availability: 'online',
-        position: { x: 0, y: 0.3, z: 0 }, rotation: { y: 0 }, gaze: {},
-        speaking: false, audioLevel: 0
-    };
-    manager._updateLocalPositionFromCamera = () => {};
-    manager._getLayerListSnapshot = () => [];
+    const status = { value: 'connected' };
+    const manager = makePresenceSender(sent, status);
 
     manager._broadcastPresence();
     manager._broadcastPresence();
@@ -2932,10 +3367,10 @@ test('presence re-introduces itself after a reconnect and on a slow heartbeat', 
     // A reconnect hands us a fresh set of listeners who know nothing about us,
     // and the room may have turned over while we were gone.
     sent.length = 0;
-    status = 'disconnected';
+    status.value = 'disconnected';
     manager._broadcastPresence();
     assert.equal(sent.length, 0, 'nothing goes out while disconnected');
-    status = 'connected';
+    status.value = 'connected';
     manager._broadcastPresence();
     assert.equal(sent[0].name, 'Sender', 'the first tick back is a full introduction');
 
@@ -2945,10 +3380,12 @@ test('presence re-introduces itself after a reconnect and on a slow heartbeat', 
     manager._broadcastPresence();
     assert.equal(sent[0].name, 'Sender');
     manager._broadcastPresence();
-    assert.equal(sent[1].name, undefined, 'and the heartbeat resets after it fires');
+    assert.equal(sent.length, 1,
+        'after the heartbeat the unchanged pose goes back to silence');
 });
 
 test('a motion tick merges onto stored appearance instead of replacing it', () => {
+    const PEER_KEY = '04' + 'fe98'.repeat(32);
     const manager = new PresenceManager({
         modules: {
             get: (id) => id === 'core.users'
@@ -2959,25 +3396,38 @@ test('a motion tick merges onto stored appearance instead of replacing it', () =
     manager._spawnAvatar = () => {};
     manager._updateAvatar = () => {};
 
+    // A motion tick for a prefix we have never been introduced to says
+    // nothing we can use — no name, no disc, no idea who it is. It must be
+    // dropped, not turned into a ghost record keyed by a prefix.
     manager._handlePresenceUpdate({
-        publicKey: '04peer', userId: 'peer', name: 'Peer', color: '#336699',
+        k: PEER_KEY.slice(0, 18),
+        position: { x: 1, y: 0.3, z: 0 }
+    }, 'peer-1');
+    assert.equal(manager.remotePresences.size, 0,
+        'an unintroduced motion tick is dropped');
+
+    manager._handlePresenceUpdate({
+        publicKey: PEER_KEY, userId: 'peer', name: 'Peer', color: '#336699',
         avatarDisc: { style: 'signature', markerAlpha: 40 },
         bio: 'about me', activity: { context: 'plaza' },
         position: { x: 0, y: 0.3, z: 0 }
     }, 'peer-1');
 
-    // Nine ticks in ten carry motion only. Replacing rather than merging would
-    // blank the peer's name, colour, disc and activity — and activity is what
-    // decides whether they are visible and whether they may re-seed bytes.
+    // Nine ticks in ten carry motion only, keyed by the short prefix.
+    // Replacing rather than merging would blank the peer's name, colour, disc
+    // and activity — and activity is what decides whether they are visible
+    // and whether they may re-seed bytes.
     for (let i = 1; i <= 20; i++) {
         manager._handlePresenceUpdate({
-            publicKey: '04peer', userId: 'peer',
+            k: PEER_KEY.slice(0, 18),
             position: { x: i, y: 0.3, z: 0 }, rotation: { y: 0.1 },
-            speaking: false, audioLevel: 0
+            speaking: false
         }, 'peer-1');
     }
 
-    const stored = manager.remotePresences.get('04peer');
+    const stored = manager.remotePresences.get(PEER_KEY);
+    assert.ok(stored, 'motion ticks resolve to the full key, never the prefix');
+    assert.equal(stored.k, undefined, 'the wire key does not leak into the record');
     assert.equal(stored.name, 'Peer');
     assert.equal(stored.color, '#336699');
     assert.equal(stored.avatarDisc.style, 'signature');
@@ -2988,14 +3438,43 @@ test('a motion tick merges onto stored appearance instead of replacing it', () =
 
     // And a later appearance broadcast still overrides what it carries.
     manager._handlePresenceUpdate({
-        publicKey: '04peer', userId: 'peer', name: 'Renamed', color: '#ff8800',
+        publicKey: PEER_KEY, userId: 'peer', name: 'Renamed', color: '#ff8800',
         avatarDisc: { style: 'relay' }, bio: '', activity: { context: 'personal' },
         position: { x: 21, y: 0.3, z: 0 }
     }, 'peer-1');
-    const updated = manager.remotePresences.get('04peer');
+    const updated = manager.remotePresences.get(PEER_KEY);
     assert.equal(updated.name, 'Renamed');
     assert.equal(updated.avatarDisc.style, 'relay');
     assert.equal(updated.bio, '', 'including clearing a field back to empty');
+
+    // A silent tick omits audioLevel, so the merge alone would carry the last
+    // spoken level forever — and the party HUD meters that level without
+    // consulting `speaking`. The boundary enforces: not speaking IS level 0.
+    manager._handlePresenceUpdate({
+        k: PEER_KEY.slice(0, 18),
+        position: { x: 20, y: 0.3, z: 0 },
+        speaking: true, audioLevel: 0.8
+    }, 'peer-1');
+    assert.equal(manager.remotePresences.get(PEER_KEY).audioLevel, 0.8);
+    manager._handlePresenceUpdate({
+        k: PEER_KEY.slice(0, 18),
+        position: { x: 20, y: 0.3, z: 0 },
+        speaking: false
+    }, 'peer-1');
+    assert.equal(manager.remotePresences.get(PEER_KEY).speaking, false);
+    assert.equal(manager.remotePresences.get(PEER_KEY).audioLevel, 0,
+        'a peer that stopped speaking does not hold a frozen voice meter');
+
+    // Departure forgets the introduction: a returning peer re-introduces
+    // itself (reconnect marks its appearance dirty), and a map that only
+    // grows would hold a room's worth of departed identities.
+    manager._removeRemotePresence(PEER_KEY);
+    manager._handlePresenceUpdate({
+        k: PEER_KEY.slice(0, 18),
+        position: { x: 99, y: 0.3, z: 0 }
+    }, 'peer-1');
+    assert.equal(manager.remotePresences.size, 0,
+        'after peer-left, its prefix no longer resolves');
 });
 
 test('motion styles map an accumulated angle onto a displayed rotation', () => {
@@ -3617,8 +4096,13 @@ function settingsHarness(t, {
     canSelectOutputDevice = true,
     microphoneEnabled = false,
     microphoneError = null,
+    cameraAvailable = false,
+    cameraError = null,
+    cameraDeferred = false,
     voiceLoaded = true,
-    touchControlsMode = 'auto'
+    touchControlsMode = 'auto',
+    mobileAccess = null,
+    mobileAccessError = null
 } = {}) {
     const previousDocument = globalThis.document;
     const document = new FakeDocument();
@@ -3631,11 +4115,31 @@ function settingsHarness(t, {
     // Node exposes navigator through an accessor, so it can only be swapped by
     // redefining the property.
     const previousNavigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+    const cameraCalls = [];
+    const cameraTracks = [];
+    const cameraResolvers = [];
     Object.defineProperty(globalThis, 'navigator', {
         configurable: true,
         writable: true,
         value: audioDevices
-            ? { mediaDevices: { enumerateDevices: async () => audioDevices.map((d) => ({ ...d })) } }
+            ? { mediaDevices: {
+                enumerateDevices: async () => audioDevices.map((d) => ({ ...d })),
+                ...(cameraAvailable ? {
+                    async getUserMedia(constraints) {
+                        cameraCalls.push(constraints);
+                        if (cameraError) throw new Error(cameraError);
+                        if (cameraDeferred) {
+                            await new Promise((resolve) => cameraResolvers.push(resolve));
+                        }
+                        const track = {
+                            stopped: false,
+                            stop() { this.stopped = true; }
+                        };
+                        cameraTracks.push(track);
+                        return { getTracks: () => [track] };
+                    }
+                } : {})
+            } }
             : {}
     });
     t.after(() => {
@@ -3651,6 +4155,7 @@ function settingsHarness(t, {
     const notifications = [];
     const stored = { ...settings };
     const voiceCalls = [];
+    const mobileAccessCalls = [];
     const voiceListeners = new Map();
     let startup = startupPreference;
     let micOn = microphoneEnabled;
@@ -3682,6 +4187,15 @@ function settingsHarness(t, {
     let inputApi = makeInputApi();
 
     const grid = {
+        profileManager: mobileAccess === null ? null : {
+            readMobileAccess: async () => mobileAccess,
+            setMobileAccess: async (enabled) => {
+                mobileAccessCalls.push(enabled === true);
+                if (mobileAccessError) throw new Error(mobileAccessError);
+                mobileAccess = enabled === true;
+                return mobileAccess;
+            }
+        },
         modules: {
             get(id) {
                 if (id === 'core.storage') {
@@ -3754,7 +4268,8 @@ function settingsHarness(t, {
 
     return {
         grid, document, writes, events, widgetCalls, bindingCalls, notifications,
-        voiceCalls, inputApi,
+        voiceCalls, mobileAccessCalls, inputApi, cameraCalls, cameraTracks,
+        releaseCamera: () => cameraResolvers.shift()?.(),
         loadVoice: () => {
             voiceUp = true;
             grid.modules.emit('module:loaded', { id: 'core.voice' });
@@ -3840,6 +4355,37 @@ test('Cyberdeck Settings persists custom shader consent and flat image/PDF place
     ]);
 });
 
+test('Cyberdeck General persists edge-to-edge maximized windows', async (t) => {
+    const harness = settingsHarness(t, {
+        settings: { [MAXIMIZE_WINDOWS_EDGE_TO_EDGE_SETTING]: true }
+    });
+    const pane = createGeneralPane(harness.grid);
+    await pane._ready;
+
+    const toggle = pane.querySelectorAll('input').find(
+        (input) => input.dataset.settingKey === MAXIMIZE_WINDOWS_EDGE_TO_EDGE_SETTING
+    );
+    const text = pane.querySelectorAll('div').map((element) => element.textContent);
+    assert.ok(text.includes('Windows'));
+    assert.ok(text.includes('Edge-to-edge maximized windows'));
+    assert.equal(toggle.checked, true);
+
+    toggle.checked = false;
+    toggle.dispatch('change');
+    await flush();
+    assert.deepEqual(harness.writes, [{
+        key: MAXIMIZE_WINDOWS_EDGE_TO_EDGE_SETTING,
+        value: false
+    }]);
+    assert.deepEqual(harness.events, [{
+        event: 'settings:changed',
+        payload: {
+            key: MAXIMIZE_WINDOWS_EDGE_TO_EDGE_SETTING,
+            value: false
+        }
+    }]);
+});
+
 test('Cyberdeck General exposes the persisted touch-control mode', async (t) => {
     const harness = settingsHarness(t, { touchControlsMode: 'off' });
     const pane = createGeneralPane(harness.grid, {
@@ -3857,6 +4403,103 @@ test('Cyberdeck General exposes the persisted touch-control mode', async (t) => 
     select.dispatch('change');
     assert.deepEqual(harness.bindingCalls, [{ op: 'touch', mode: 'on' }]);
     assert.equal(harness.notifications.at(-1), 'Touch controls: on');
+});
+
+test('Cyberdeck General exposes the machine-wide Mobile access switch', async (t) => {
+    const harness = settingsHarness(t, { mobileAccess: false });
+    const pane = createGeneralPane(harness.grid, {
+        notify: (message) => harness.notifications.push(message)
+    });
+    await pane._ready;
+
+    const box = pane.querySelector('.cyb-mobile-access-toggle');
+    assert.ok(box);
+    assert.equal(box.checked, false);
+    assert.equal(box.disabled, false);
+    assert.match(
+        pane.querySelector('.cyb-mobile-access-status').textContent,
+        /only this machine/i
+    );
+
+    box.checked = true;
+    box.dispatch('change');
+    await flush();
+
+    assert.deepEqual(harness.mobileAccessCalls, [true]);
+    assert.equal(box.checked, true);
+    assert.equal(box.getAttribute('aria-checked'), 'true');
+    assert.match(
+        pane.querySelector('.cyb-mobile-access-status').textContent,
+        /Mobile access is on/i
+    );
+    assert.equal(harness.notifications.at(-1), 'Mobile access: on');
+});
+
+test('Cyberdeck Mobile access stays synchronized across every open General pane', async (t) => {
+    const harness = settingsHarness(t, { mobileAccess: false });
+    const firstPane = createGeneralPane(harness.grid);
+    const secondPane = createGeneralPane(harness.grid);
+    await Promise.all([firstPane._ready, secondPane._ready]);
+
+    const firstBox = firstPane.querySelector('.cyb-mobile-access-toggle');
+    const secondBox = secondPane.querySelector('.cyb-mobile-access-toggle');
+    firstBox.checked = true;
+    firstBox.dispatch('change');
+    await flush();
+
+    assert.equal(firstBox.checked, true);
+    assert.equal(secondBox.checked, true,
+        'a placed or second desktop copy follows the confirmed machine-wide state');
+
+    secondBox.checked = false;
+    secondBox.dispatch('change');
+    await flush();
+
+    assert.deepEqual(harness.mobileAccessCalls, [true, false]);
+    assert.equal(firstBox.checked, false,
+        'the first copy follows a later change made in the second copy');
+    assert.equal(secondBox.checked, false);
+
+    firstPane._dispose();
+    secondBox.checked = true;
+    secondBox.dispatch('change');
+    await flush();
+    assert.equal(firstBox.checked, false,
+        'a pane releases its synchronization listener when it leaves');
+    assert.equal(secondBox.checked, true);
+});
+
+test('Cyberdeck Mobile access hides when unsupported and reverts refused writes', async (t) => {
+    const unsupported = settingsHarness(t);
+    const unsupportedPane = createGeneralPane(unsupported.grid);
+    await unsupportedPane._ready;
+    assert.equal(unsupportedPane.querySelector('.cyb-mobile-access-toggle'), null);
+
+    const refused = settingsHarness(t, {
+        mobileAccess: false,
+        mobileAccessError: 'App settings can only be changed on this machine'
+    });
+    const refusedPane = createGeneralPane(refused.grid, {
+        notify: (message) => refused.notifications.push(message)
+    });
+    await refusedPane._ready;
+
+    const box = refusedPane.querySelector('.cyb-mobile-access-toggle');
+    box.checked = true;
+    box.dispatch('change');
+    await flush();
+
+    assert.deepEqual(refused.mobileAccessCalls, [true]);
+    assert.equal(box.checked, false);
+    assert.equal(box.disabled, false);
+    assert.equal(
+        refusedPane.querySelector('.cyb-mobile-access-status').textContent,
+        'App settings can only be changed on this machine'
+    );
+    assert.equal(
+        refused.notifications.at(-1),
+        'App settings can only be changed on this machine'
+    );
 });
 
 test('Cyberdeck Settings owns the startup space that used to live in Spaces & Layers', async (t) => {
@@ -4253,7 +4896,7 @@ test('Cyberdeck Settings sub-tabs report the selection so a placed deck can rest
     });
     const tabs = view.querySelectorAll('.cyb-subtab');
     assert.deepEqual(tabs.map((tab) => tab.textContent),
-        ['General', 'Keybinds', 'Sound', 'Widgets', 'Module Settings']);
+        ['General', 'Keybinds', 'Hardware', 'Widgets', 'Module Settings']);
     assert.deepEqual(seen, ['general'], 'the default selection is reported once');
     assert.equal(tabs[0].getAttribute('aria-selected'), 'true');
 
@@ -4264,6 +4907,14 @@ test('Cyberdeck Settings sub-tabs report the selection so a placed deck can rest
     // An unknown stored sub-tab falls back rather than rendering nothing.
     const restored = createSettingsView(harness.grid, { initialTab: 'nope' });
     assert.equal(restored.querySelectorAll('.cyb-subtab')[0].getAttribute('aria-selected'), 'true');
+
+    const migrated = [];
+    const oldSound = createSettingsView(harness.grid, {
+        initialTab: 'sound',
+        onTabChange: (tab) => migrated.push(tab)
+    });
+    assert.equal(oldSound.querySelectorAll('.cyb-subtab')[2].getAttribute('aria-selected'), 'true');
+    assert.deepEqual(migrated, ['hardware']);
 });
 
 // --- Settings → Keybinds and Settings → Sound ---
@@ -4346,6 +4997,69 @@ test('Sound offers the audio devices it can see and keeps one it cannot', async 
     output.dispatch('change');
     await flush();
     assert.deepEqual(harness.writes, [{ key: 'audioOutputDeviceId', value: 'speakers-a' }]);
+});
+
+test('Hardware offers cameras and stops its local preview when the pane closes', async (t) => {
+    const harness = settingsHarness(t, {
+        settings: { [CAMERA_INPUT_DEVICE_SETTING]: 'cam-b' },
+        cameraAvailable: true,
+        audioDevices: [
+            { deviceId: 'cam-a', kind: 'videoinput', label: 'Built-in camera' },
+            { deviceId: 'cam-b', kind: 'videoinput', label: 'Desk camera' }
+        ]
+    });
+    const pane = createSoundPane(harness.grid);
+    await pane._ready;
+    await flush();
+
+    assert.deepEqual(
+        pane.querySelectorAll('.cyb-hardware-group-heading').map((heading) => heading.textContent),
+        ['Sound', 'Camera']
+    );
+    const camera = pane.querySelectorAll('.cyb-sound-device')
+        .find((select) => select.dataset.settingKey === CAMERA_INPUT_DEVICE_SETTING);
+    assert.equal(camera.value, 'cam-b');
+    assert.deepEqual(camera.children.map((option) => option.textContent),
+        ['System default', 'Built-in camera', 'Desk camera']);
+
+    const testButton = pane.querySelector('.cyb-hardware-camera-test');
+    assert.equal(testButton.disabled, false);
+    testButton.dispatch('click');
+    await flush();
+    assert.deepEqual(harness.cameraCalls, [{
+        audio: false,
+        video: { deviceId: { exact: 'cam-b' } }
+    }]);
+    assert.equal(testButton.textContent, 'Stop camera test');
+    assert.equal(harness.cameraTracks[0].stopped, false);
+
+    pane._dispose();
+    assert.equal(harness.cameraTracks[0].stopped, true);
+    assert.equal(pane.querySelector('.cyb-hardware-camera-preview').hidden, true);
+});
+
+test('Hardware stops a camera stream that resolves after its pane closes', async (t) => {
+    const harness = settingsHarness(t, {
+        cameraAvailable: true,
+        cameraDeferred: true,
+        audioDevices: [{ deviceId: 'cam-a', kind: 'videoinput', label: 'Camera' }]
+    });
+    const pane = createSoundPane(harness.grid);
+    await pane._ready;
+    await flush();
+
+    pane.querySelector('.cyb-hardware-camera-test').dispatch('click');
+    await flush();
+    assert.equal(harness.cameraCalls.length, 1);
+    assert.equal(harness.cameraTracks.length, 0);
+
+    pane._dispose();
+    harness.releaseCamera();
+    await flush();
+
+    assert.equal(harness.cameraTracks.length, 1);
+    assert.equal(harness.cameraTracks[0].stopped, true);
+    assert.equal(pane.querySelector('.cyb-hardware-camera-preview').srcObject, null);
 });
 
 test('Sound says so when this build cannot pick an output device', async (t) => {
@@ -4633,6 +5347,176 @@ test('Settings sections require an owner and a usable definition', (t) => {
         { id: 'ext.demo:options', label: 'Second', render: () => {} }, { owner: 'ext.other' }),
     null, 'a second owner cannot silently take over a section id');
     assert.equal(registry.getSection('ext.demo:options').label, 'First');
+});
+
+function moduleActionsGrid() {
+    const unloadListeners = new Set();
+    const emitted = [];
+    const notifications = [];
+    const states = new Map();
+    const grid = {
+        modules: {
+            get: (id) => id === 'core.ui'
+                ? { api: { showNotification: (text) => notifications.push(text) } }
+                : null,
+            getState: (id) => states.get(id),
+            on: (event, listener) => {
+                if (event === 'module:unloaded') unloadListeners.add(listener);
+            },
+            off: (event, listener) => unloadListeners.delete(listener),
+            emit: (event, payload) => emitted.push({ event, payload })
+        }
+    };
+    return { grid, unloadListeners, emitted, notifications, states };
+}
+
+test('Module actions survive a core.ui reload, gate on an active owner, and leave with their module', (t) => {
+    const { grid, unloadListeners, emitted, states } = moduleActionsGrid(t);
+    states.set('ext.demo', 'active');
+
+    const registry = new ModuleActionsRegistry(grid);
+    registry.init();
+    let runs = 0;
+    registry.registerAction({
+        id: 'ext.demo:open',
+        label: 'Open Demo',
+        primary: true,
+        run: () => { runs++; }
+    }, { owner: 'ext.demo' });
+    assert.deepEqual(emitted.at(-1), {
+        event: 'module-actions:changed',
+        payload: { type: 'registered', id: 'ext.demo:open', owner: 'ext.demo' }
+    });
+
+    assert.equal(registry.runAction('ext.demo:open'), true);
+    assert.equal(runs, 1);
+
+    // Disable keeps the registration but must refuse to run it.
+    states.set('ext.demo', 'disabled');
+    assert.equal(registry.runAction('ext.demo:open'), false);
+    assert.equal(runs, 1);
+    states.set('ext.demo', 'active');
+
+    // core.ui hot reload: the module never re-registers, so the entry must
+    // ride across on captured state and stay runnable.
+    const carried = registry.captureState();
+    registry.destroy();
+    const reloaded = new ModuleActionsRegistry(grid);
+    reloaded.init(carried);
+    assert.deepEqual(reloaded.listSummaries().map((action) => action.id), ['ext.demo:open']);
+    assert.equal(reloaded.runAction('ext.demo:open'), true);
+    assert.equal(runs, 2);
+
+    // The owning module unloading takes its actions with it.
+    for (const listener of unloadListeners) listener({ id: 'ext.demo' });
+    assert.deepEqual(reloaded.listActions(), []);
+    assert.equal(reloaded.runAction('ext.demo:open'), false);
+});
+
+test('Module actions require an owner and a usable definition, and sort primary first', (t) => {
+    const { grid } = moduleActionsGrid(t);
+    const registry = new ModuleActionsRegistry(grid);
+    registry.init();
+
+    assert.throws(() => registry.registerAction(
+        { id: 'ext.demo:open', label: 'Open', run: () => {} }),
+    /require an exact owner module id/);
+    assert.throws(() => registry.registerAction(
+        { id: 'ext.demo:open', label: 'Open' }, { owner: 'ext.demo' }),
+    /requires a run/);
+    assert.throws(() => registry.registerAction(
+        { id: 'ext.demo:open', run: () => {} }, { owner: 'ext.demo' }),
+    /requires a label/);
+    assert.throws(() => registry.registerAction(
+        { id: 'Ext.Demo', label: 'Open', run: () => {} }, { owner: 'ext.demo' }),
+    /action ids must be lowercase/);
+    assert.throws(() => registry.registerAction(
+        { id: 'ext.demo:open', label: 'Open', run: () => {} }, { owner: 'core.ui' }),
+    /reserved/);
+
+    registry.registerAction(
+        { id: 'ext.demo:open', label: 'First', run: () => {} }, { owner: 'ext.demo' });
+    assert.equal(registry.registerAction(
+        { id: 'ext.demo:open', label: 'Second', run: () => {} }, { owner: 'ext.other' }),
+    null, 'a second owner cannot silently take over an action id');
+    assert.equal(registry.getAction('ext.demo:open').label, 'First');
+
+    // The primary action leads regardless of order, so the deck's launch
+    // button is always the module's headline entry.
+    registry.registerAction(
+        { id: 'ext.demo:early', label: 'Early', order: 1, run: () => {} },
+        { owner: 'ext.demo' });
+    registry.registerAction(
+        { id: 'ext.demo:main', label: 'Main', primary: true, run: () => {} },
+        { owner: 'ext.demo' });
+    assert.deepEqual(registry.listActions().map((action) => action.id),
+        ['ext.demo:main', 'ext.demo:early', 'ext.demo:open']);
+});
+
+test('Module actions are bounded per owner at registration and carry-over, never trimmed at render', (t) => {
+    const { grid } = moduleActionsGrid(t);
+    const registry = new ModuleActionsRegistry(grid);
+    registry.init();
+
+    for (let i = 0; i < MAX_ACTIONS_PER_OWNER; i++) {
+        assert.equal(typeof registry.registerAction(
+            { id: `ext.demo:a${i}`, label: `A${i}`, run: () => {} },
+            { owner: 'ext.demo' }), 'function');
+    }
+    assert.equal(registry.registerAction(
+        { id: 'ext.demo:overflow', label: 'Too many', run: () => {} },
+        { owner: 'ext.demo' }),
+    null, 'the registration past the bound is refused, not trimmed later');
+    // Replacing an already-registered id does not grow the count and stays
+    // allowed at the bound; another owner has its own budget.
+    assert.equal(typeof registry.registerAction(
+        { id: 'ext.demo:a0', label: 'A0 again', run: () => {} },
+        { owner: 'ext.demo' }), 'function');
+    assert.equal(typeof registry.registerAction(
+        { id: 'ext.other:open', label: 'Other', run: () => {} },
+        { owner: 'ext.other' }), 'function');
+
+    // A carried state written before the bound existed is re-checked on init.
+    const carried = registry.captureState();
+    carried.set('ext.demo:smuggled', {
+        action: Object.freeze({
+            id: 'ext.demo:smuggled', label: 'Smuggled', description: '',
+            icon: '⚡', order: 1000, primary: false, run: () => {}, owner: 'ext.demo'
+        }),
+        owner: 'ext.demo'
+    });
+    const reloaded = new ModuleActionsRegistry(grid);
+    reloaded.init(carried);
+    assert.equal(reloaded.listActions()
+        .filter((action) => action.owner === 'ext.demo').length, MAX_ACTIONS_PER_OWNER);
+    assert.equal(reloaded.getAction('ext.demo:smuggled'), null);
+    assert.equal(reloaded.getAction('ext.other:open')?.label, 'Other');
+});
+
+test('A module action that throws or rejects is contained and reported', async (t) => {
+    const { grid, notifications, states } = moduleActionsGrid(t);
+    states.set('ext.demo', 'active');
+    const registry = new ModuleActionsRegistry(grid);
+    registry.init();
+
+    registry.registerAction({
+        id: 'ext.demo:sync',
+        label: 'Sync Boom',
+        run: () => { throw new Error('sync failure'); }
+    }, { owner: 'ext.demo' });
+    registry.registerAction({
+        id: 'ext.demo:async',
+        label: 'Async Boom',
+        run: async () => { throw new Error('async failure'); }
+    }, { owner: 'ext.demo' });
+
+    assert.equal(registry.runAction('ext.demo:sync'), true,
+        'the action existed and was invoked; the failure is contained');
+    assert.ok(notifications.some((text) => /Sync Boom failed: sync failure/.test(text)));
+
+    assert.equal(registry.runAction('ext.demo:async'), true);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.ok(notifications.some((text) => /Async Boom failed: async failure/.test(text)));
 });
 
 test('Escape menu exposes session actions and gates profile deletion on the exact display name', async (t) => {

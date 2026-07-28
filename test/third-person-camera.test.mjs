@@ -185,15 +185,19 @@ test('targeting reticle preferences independently cover first person and offset 
         'the first-person preference can hide the reticle');
 
     scene.api.setCameraMode('third', { persist: false });
+    assert.equal(scene.crosshair.style.display, 'none',
+        'the default pull-back distance alone never counts as an aim offset');
+
+    scene.api.setThirdPersonPositionOffset({ x: 0.6 }, { persist: false });
     assert.equal(scene.crosshair.style.display, 'block',
-        'the independent third-person preference shows the reticle for the default offset');
+        'the independent third-person preference shows the reticle once the aim is offset');
 
     scene.showThirdPersonTargetingReticle = false;
     assert.equal(scene._updateTargetingReticleVisibility(), false);
     assert.equal(scene.crosshair.style.display, 'none');
 });
 
-test('third-person targeting reticle requires a position or rotation offset and locked look', () => {
+test('third-person targeting reticle requires an X/Y or rotation offset and locked look', () => {
     const { scene } = createHarness();
     scene.api.setCameraMode('third', { persist: false });
     scene.freeLookActive = true;
@@ -202,6 +206,23 @@ test('third-person targeting reticle requires a position or rotation offset and 
 
     assert.equal(scene._updateTargetingReticleVisibility(), false);
     assert.equal(scene.crosshair.style.display, 'none');
+
+    scene.api.setThirdPersonPositionOffset({ z: 12 }, { persist: false });
+    assert.equal(scene._updateTargetingReticleVisibility(), false);
+    assert.equal(scene.crosshair.style.display, 'none',
+        'position Z is the camera distance, not an aim offset');
+
+    scene.api.setThirdPersonPositionOffset({ x: 0.4 }, { persist: false });
+    assert.equal(scene.crosshair.style.display, 'block',
+        'a lateral position offset moves the aim off the avatar');
+
+    scene.api.setThirdPersonPositionOffset({ x: 0, y: 1.5 }, { persist: false });
+    assert.equal(scene.crosshair.style.display, 'block',
+        'a vertical position offset also counts');
+
+    scene.api.setThirdPersonPositionOffset({ y: 0 }, { persist: false });
+    assert.equal(scene.crosshair.style.display, 'none',
+        'clearing the X/Y offsets hides the reticle even at a far distance');
 
     scene.api.setThirdPersonRotationOffset({ y: 5 }, { persist: false });
     assert.equal(scene.crosshair.style.display, 'block',

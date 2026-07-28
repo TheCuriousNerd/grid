@@ -29,7 +29,32 @@
 //     proxy bypass sends those DIRECT without ever consulting a PAC, so the PAC
 //     cannot replace this and this cannot replace the PAC.
 
-const MAX_URL_LENGTH = 2048;
+// Generous but bounded. 2048 was the original cap and it broke real sign-ins:
+// Google's YouTube login ends by redirecting through
+// `accounts.youtube.com/accounts/SetSID?ssdc=1&sidt=<signed token>&continue=…`,
+// measured at 2980 and 3048 characters on a real login — the refusal the user
+// sees as "That address cannot be opened in a browser panel" mid-flow. SAML and
+// OAuth redirects carry whole signed assertions in the query string, so any cap
+// tight enough to feel principled will eventually eat one. This bound exists
+// only so a hostile page cannot grow panel history records without limit
+// (history keeps at most 50 entries per surface, so 16 KiB × 50 is the worst
+// case), not to model what a "reasonable" URL looks like.
+const MAX_URL_LENGTH = 16384;
+export const DEFAULT_SEARCH_URL = 'https://duckduckgo.com/?q=';
+
+function buildSearchUrl(query) {
+    // Fill the remaining URL budget one complete code point at a time so a
+    // long or heavily encoded query is truncated safely instead of ignored.
+    let remaining = MAX_URL_LENGTH - DEFAULT_SEARCH_URL.length;
+    let encoded = '';
+    for (const character of query) {
+        const part = encodeURIComponent(character);
+        if (part.length > remaining) break;
+        encoded += part;
+        remaining -= part.length;
+    }
+    return encoded ? sanitizeBrowserUrl(`${DEFAULT_SEARCH_URL}${encoded}`) : null;
+}
 
 // Accept only web URLs. Scheme-less input ("example.com", "localhost:5173")
 // is promoted to https://; every other scheme (javascript:, file:, data:,
@@ -59,6 +84,41 @@ export function sanitizeBrowserUrl(input) {
     if (url.protocol !== 'http:' && url.protocol !== 'https:') return null;
     if (!url.hostname) return null;
     return url.toString();
+}
+
+// User-entered toolbar text is an omnibox input, not a privileged open
+// request. Navigate recognizable web addresses directly and safely turn plain
+// text into a search URL. Callers that already require an address must continue
+// to use sanitizeBrowserUrl().
+export function resolveBrowserInput(input) {
+    if (typeof input !== 'string') return null;
+    const trimmed = input.trim();
+    if (!trimmed) return null;
+
+    const normalized = sanitizeBrowserUrl(trimmed);
+    if (normalized) {
+        const explicitWebScheme = /^https?:\/\//i.test(trimmed);
+        const hostPortShorthand = /^[^/?#@\s]+:\d+(?:[/?#]|$)/.test(trimmed);
+        const schemeLessUserInfo = !explicitWebScheme
+            && trimmed.split(/[/?#]/, 1)[0].includes('@');
+        const ipv6Literal = /^\[[0-9a-f:.]+\](?::\d+)?(?:[/?#]|$)/i.test(trimmed);
+        let recognizableHost = false;
+        try {
+            const { hostname } = new URL(normalized);
+            recognizableHost = hostname === 'localhost'
+                || hostname.endsWith('.localhost')
+                || hostname.includes('.');
+        } catch {
+            // sanitizeBrowserUrl already parsed this value; keep this resolver
+            // fail-closed if that contract changes.
+        }
+        if (explicitWebScheme || hostPortShorthand
+            || (!schemeLessUserInfo && (recognizableHost || ipv6Literal))) {
+            return normalized;
+        }
+    }
+
+    return buildSearchUrl(trimmed);
 }
 
 // Parse an IPv4 literal the way inet_aton (and therefore Chromium) does:

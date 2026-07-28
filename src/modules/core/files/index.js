@@ -466,8 +466,9 @@ export default {
         },
 
         // Spawn a file entity from a File object
-        async spawnFileEntity(file, position) {
-            return await this.manager.spawnFileEntity(file, position);
+        async spawnFileEntity(file, position, options = {}) {
+            const safeOptions = options && typeof options === 'object' ? options : {};
+            return await this.manager.spawnFileEntity(file, position, safeOptions);
         },
 
         async storeFile(file) {

@@ -53,6 +53,21 @@ state it last left. Two places set it:
 A launch flag overrides the stored value for the profile it opens and is saved
 there, so the next launch without flags keeps that state.
 
+Above the Discoverable switch sits **Mobile access**, which is a different kind
+of setting: machine-wide rather than per profile. It tells the running server
+whether phones and other devices on this machine's own network or tailnet may
+connect as Grid renderers. Packaged/static launches provide direct HTTPS on a
+companion port: the phone's plain-HTTP warning screen downloads the
+installation's local CA and links to the exact secure address. Installing and
+trusting that CA is a one-time action for this Grid data directory; Tailscale
+Serve remains the alternative that uses a publicly trusted certificate. The
+setting is stored in `app_settings.json` beside the profile documents, shared
+by every profile, applied live without a restart, and only ever writable from
+the machine itself: a remotely connected picker can see the switch but the
+server refuses its writes in both directions. The switch appears only when the
+backend supports the setting. The trust model and exact guard behavior are
+documented in `AGENTS.md` → Remote access → Mobile access.
+
 Hidden fails closed at every step. When the hidden setting cannot be written,
 Grid refuses to enter the profile rather than connecting more visibly than
 asked, and when the settings document cannot be read back at connect time,
@@ -82,6 +97,8 @@ The important entries are:
 | `profile_<id>_<file>` | Profile-scoped spaces, settings, inventory manifests, signed message history, and other server documents | No |
 | `blobs/` | Content-addressed file bytes shared for machine-wide deduplication | No |
 | `plaza_state.json` | Machine-wide public Plaza state | No |
+| `app_settings.json` | Machine-wide app settings (the Mobile access switch) | No |
+| `.grid-local-https/` | Host-only local CA/server keys and generated certificates for direct mobile HTTPS | No; private keys are protected by filesystem permissions |
 
 Guest profiles use the same profile-scoped files and signed identity as full
 profiles, but their vault has no secret. Anyone who can access the local Grid

@@ -280,12 +280,12 @@ Every new or changed module must survive its own reload and reloads of its depen
 5. For reloads, return live state from `onUnload(..., { reloading: true })` and restore it from `ctx.previousState`. For a real unload, destroy resources and world objects.
 6. Guard asynchronous work with `ctx.signal` or a destroyed flag so a dead instance cannot mutate the replacement.
 7. Follow each shared registry's actual ownership contract. Entity types,
-   component/behavior definitions, commands, widget kinds, Help pages, and
-   Settings sections are owner-aware and purge dead owners. Managed-window
-   kinds are the exception: they are not owner-tagged or automatically purged,
-   so every caller must pass the returned token-aware disposer to `ctx.use()`.
-   Registry owners that hot-reload must carry valid foreign registrations into
-   the replacement.
+   component/behavior definitions, commands, widget kinds, Help pages,
+   Settings sections, and Cyberdeck module actions are owner-aware and purge
+   dead owners. Managed-window kinds are the exception: they are not
+   owner-tagged or automatically purged, so every caller must pass the
+   returned token-aware disposer to `ctx.use()`. Registry owners that
+   hot-reload must carry valid foreign registrations into the replacement.
 8. Never make an irreversible global patch. Store and restore the original value on unload.
 9. Put module-owned profile data in `grid.storage`, not an unscoped
    `core.storage` key. Uninstall must not erase it. Modules with additional
@@ -300,8 +300,18 @@ guards. The manager also rolls back failed reloads, validates manifest
 dependencies, and disables a module after five consecutive `onUpdate` failures.
 Lifecycle events are `module:loaded`, `module:before-unload`,
 `module:unloaded`, `module:reloaded`, `module:enabled`, `module:disabled`,
-`module:error`, `modules:ready`, `modules:order-changed`, `modules:safe-mode`,
-and `module:data-cleared`.
+`module:error`, `module:scan`, `modules:ready`, `modules:order-changed`,
+`modules:safe-mode`, and `module:data-cleared`.
+
+Every external source or URL load is risk-scanned (`src/core/ModuleScanner.js`)
+before the bytes are evaluated: a lexical, advisory pass that warns about
+potential issues and high-risk code — dynamic code execution, runtime code
+loading, capture APIs, network use, storage/facade bypasses, Grid-internal
+persistence keys, and obfuscation. Findings never veto a load (that is the
+`module:load` hook's job); they are recorded per id (`getScanResult`), emitted
+as `module:scan`, summarized on the console, shown in the Cyberdeck review
+popup and row badges, and printable via `mod scan <id>` without evaluating
+anything. Core modules ship in the bundle and are not scanned.
 
 Disables persist (storage key `disabledModules`): a disabled external is skipped at boot without being evaluated, a disabled core module loads then pauses, and essential modules (`core.storage`, `core.crypto`, `core.console`, `core.users`, `core.input`, `core.scene`, `core.ui`) can only be paused for the session. External load order is user-controllable (Cyberdeck drag/keyboard reorder, `setInstalledOrder`) and auto-sorted against manifest `dependencies`/`loadAfter`, and safe mode — the Cyberdeck button, `mod safemode`, or the session-only `?safeMode=1` boot parameter — recovers a core-only state. See `docs/HOT_RELOAD.md`.
 
@@ -547,6 +557,17 @@ scoped grid and must return fresh DOM. Foreign pages survive a core.ui reload,
 disappear on owner unload, and may remain in a Help tab history as an
 unavailable page until their module returns. A module with listed pages also
 gets a 📖 button on its Cyberdeck → Modules row.
+
+A module's own entry points live on that same row through
+`core.ui.api.registerModuleAction(action, { owner: grid.moduleId })` — the same
+owner/disposer/hot-reload contract as Help pages. The top action (`primary`
+first, then `order`) becomes a launch button on the row and every action
+appears in the row's right-click menu, so "open this module's main window"
+is one click from where the module is managed. `run()` receives no arguments,
+must close over the module's own scoped grid, and is refused while the owner
+is paused; failures are contained and reported as a notification.
+Registrations are bounded to 12 per owner and refused past the bound — never
+trimmed at render, so an accepted action always has an entry point.
 
 Help claims every link a page renders (`HelpMenu._helpLinkTarget`): `#help/<id>`
 navigates the manual, a bare `#section` scrolls inside the page being read, and
@@ -838,11 +859,13 @@ token. Missing-file searches likewise start only through the direct
 cancel the resulting opaque job ID, but may never submit a local directory for
 the server to scan or receive private absolute paths/fingerprints.
 
-`startServer(preferredPort, dataDir, staticDir)` resolves to `{ server, port, wss,
-getP2P, addonHost, createFileReferenceToken, startMissingFileSearch,
-cancelMissingFileSearch }`; tests should close upgraded WebSocket/P2P/add-on
-resources as well as the HTTP server when they create them. `server.close()`
-callbacks wait for add-on shutdown and data-directory lock release.
+`startServer(preferredPort, dataDir, staticDir, options)` resolves to `{ server,
+port, httpsServer, httpsPort, httpsCaFingerprint, wss, getP2P, addonHost,
+createFileReferenceToken, startMissingFileSearch, cancelMissingFileSearch }`.
+`options.localHttps` enables the companion listener. Tests should close upgraded
+WebSocket/P2P/add-on resources as well as the HTTP server when they create them.
+`server.close()` closes companion HTTPS first and its callback waits for add-on
+shutdown and data-directory lock release.
 
 Renderer WebSocket clients receive a random challenge and must identify before
 joining the roster or sending other frames. The signed proof must bind that
@@ -898,9 +921,91 @@ guards keep Grid loopback-only anyway, and they split into two kinds:
 safe: a reverse proxy such as `tailscale serve` terminates remotely and dials
 this server over loopback, so it passes the address guards on its own merit and
 needs only its name trusted. A direct LAN client still fails, including one that
-forges the allowlisted `Host`. Never relax the address guards to reach a client.
+forges the allowlisted `Host`. Never relax the address guards to reach a client
+outside the Mobile access switch below — and never, under any mechanism, to the
+public internet.
 No-Origin renderer WebSockets are reserved for direct loopback tools; proxy
 requests need the allowlisted browser `Origin`, even if a proxy rewrites `Host`.
+
+#### Mobile access
+
+The profile picker's **Mobile access** switch (above Discoverable) is the
+counterpart of `GRID_TRUSTED_ORIGINS` for the common case: "let my own phone
+open the Grid running on this machine, over my LAN or my tailnet". It is
+machine-wide app state, shared by every profile, persisted by the server in
+`app_settings.json` under the data directory, served through `GET/PUT
+/api/app-settings`, and consulted live — flipping it needs no restart.
+Packaged/static launches keep the existing localhost HTTP listener and add a
+companion HTTPS listener (normally the next port). The HTTP insecure-context
+screen exposes the exact secure address and the per-install CA certificate the
+phone must explicitly trust once.
+
+While it is ON, the guards widen by exactly this much:
+
+- **Address** — renderer surfaces (bundle, storage API, WebSocket upgrade,
+  `/api/app-settings` reads) also accept clients from private networks:
+  RFC 1918, CGNAT `100.64/10` (Tailscale), link-local, and IPv6 ULA
+  (`isPrivateNetworkAddress`). The public internet is never accepted.
+- **Name** — `Host` values that are rebinding-proof without an allowlist are
+  accepted: **private-network** literal IPs (no DNS involved, nothing to
+  rebind; the private-range restriction exists because a reverse proxy dials
+  over loopback, so a public literal would otherwise hand a publicly exposed
+  proxy renderer access) and `*.ts.net` (resolves only through Tailscale's
+  DNS to Tailscale-assigned addresses, so a tailnet owner cannot point one at
+  loopback or a victim's LAN). Origins must additionally be `https:`, for the
+  same two reasons the env allowlist is HTTPS-only: the profile gate needs a
+  secure context, and a rebinding attempt against an HTTPS origin cannot
+  authenticate a certificate for the attacker's name. The generated direct
+  certificate contains only localhost, current private interface addresses,
+  the machine hostname, and exact `GRID_HTTPS_HOSTS` additions. Any other DNS
+  name still requires `GRID_TRUSTED_ORIGINS`.
+
+Three invariants deliberately survive the switch: no-Origin WebSockets remain
+strictly loopback native tools; **writing** `/api/app-settings` requires a
+loopback address plus a loopback browser `Origin` (or a genuine no-Origin
+local tool) — a Tailscale-proxied phone arrives over loopback too, but its
+Origin is the proxy's name, so a remote client can read the switch and never
+flip it in either direction; and `app_settings.json` is in
+`RESERVED_STORAGE_FILES`, so the generic `/api/storage` filename API cannot
+read, list, write, or delete it — the loopback-gated route is its only
+writer, and a connected renderer cannot rewrite the next boot's state by
+filename. The live flag moves only after a successful persist, so a failed
+write cannot leave the guards wider than the stored state and the picker's
+display. Boot with a missing or unreadable settings file fails closed to
+loopback-only. `GET /api/local-https-ca.cer` follows the ordinary renderer read
+guard and serves only the public CA certificate, never either private key.
+
+Direct HTTPS uses a persistent CA and a renewable leaf under
+`<data-dir>/.grid-local-https/`. The directory and private keys are
+host-readable only; the CA remains stable across restarts so a phone trusts it
+once, while the leaf is reissued when its private-IP/DNS SAN set changes or it
+nears expiry. `node-forge` creates the cross-platform X.509 material, and Node's
+HTTPS server must enforce at least TLS 1.2. Keep the HTTP and HTTPS transports
+on the same Express app, origin/address guards, timeout policy, WebSocket
+upgrade handler, and shutdown lifecycle. A CA/certificate error may leave local
+Electron HTTP usable, but must be reported and must not advertise a dead secure
+port.
+
+What this enables, concretely: with the switch ON, a phone first opens
+`http://<private-ip>:<http-port>`, downloads and explicitly trusts its own Grid
+CA from the warning screen, then follows the shown
+`https://<private-ip>:<https-port>` link. That origin carries the renderer,
+storage API, and `wss://` socket together. `GRID_HTTPS_PORT` selects the secure
+port; `GRID_HTTPS_HOSTS` adds exact names or IPs to the leaf certificate, and a
+network-address change requires a restart to reissue the leaf. A phone opening
+plain HTTP still cannot boot Grid — `crypto.subtle` needs a secure context — so
+the gate remains onboarding only rather than failing inside key derivation.
+
+With `tailscale serve` fronting the HTTP port, a phone can instead open
+`https://<machine>.<tailnet>.ts.net` without installing Grid's CA — including a
+phone on the same LAN, which Tailscale connects peer-to-peer at LAN speed. An
+operator-managed HTTPS proxy on the LAN works the same way.
+
+The switch is an availability decision, not an authentication layer: like the
+env allowlist, it deliberately adds no user login, so whoever your network
+policy lets reach the port gets what a local renderer gets. Tailscale ACLs (or
+the LAN's own membership) remain the remote authorization boundary, exactly as
+above. Turn it on only on networks where that is acceptable.
 
 `npm run server` is backend-only and does not serve the renderer. Use the
 dedicated built/static path behind the proxy:
@@ -916,9 +1021,10 @@ tailscale serve 312
 ```
 
 `serve:remote` builds `dist/`, then serves the renderer, storage API, and
-renderer WebSocket from the same Grid process. It fails rather than incrementing
-to another port when `GRID_PORT` is occupied, because a proxy left on the old
-port could otherwise reach the wrong process. By default it uses this checkout's
+renderer WebSocket from the same Grid process over HTTP and companion HTTPS.
+It fails rather than incrementing either configured port when `GRID_PORT` or
+`GRID_HTTPS_PORT` is occupied, because a proxy/link left on the old port could
+otherwise reach the wrong process. By default it uses this checkout's
 `grid_data/`; set `GRID_DATA_DIR` to an explicit directory when that is not the
 intended data set. The data-directory lock prevents sharing one directory with
 another running Grid server or Electron instance.
@@ -983,6 +1089,17 @@ once at touchstart from where the finger landed and keep that role until it
 lifts; only touches whose target is the world renderer canvas are claimed, so
 windows and menus keep their own pointer handling.
 
+Touch has two modes, swapped by double-tapping empty world space or the
+bottom-center MOVE/INTERACT button (the overlay's one interactive element).
+The empty-space double-tap is routed in `core.scene`'s `onCanvasDoubleClick`:
+when the touch layer is active it toggles interact mode where a desktop
+pointer would toggle free-look, because pointer lock is meaningless without a
+hover pointer. Interact mode is session state like free-look, but it survives
+a `core.input` hot reload via `touchInteractMode` in the module's carried
+state.
+
+Move mode (the base posture):
+
 - Tap the world: select through the existing scene click path. Moving more
   than the tap slop, holding too long, adding a second finger, or cancellation
   suppresses the click.
@@ -995,11 +1112,30 @@ windows and menus keep their own pointer handling.
 - Either screen edge: slide up or down for altitude (fly mode; `up`/`down` are
   already no-ops in walk mode).
 
+Interact mode: every owned touch is a synthetic mouse cursor, one at a time.
+A drag past the tap slop dispatches `mousedown` (at the original touch point,
+so it grabs what the finger first covered), a `mousemove` stream carrying both
+client coordinates and movement deltas, then `mouseup` and the click the drag
+state machines expect to swallow — so carry-drags, box select, and DOM drops
+run unchanged. Taps and double-taps keep the replay-at-release path. A second
+finger never becomes a second cursor and never drops an active drag; mode
+swaps and disable close a live drag with its `mouseup` rather than stranding
+`WorldInteractions` mid-carry.
+
+Long press (both modes): a touch that stays inside the tap slop for
+`LONG_PRESS_MS` replays the desktop right-click contract on the canvas — an
+untraveled `mousedown`/`mouseup` button-2 pair, then `contextmenu` — which is
+how touch reaches the entity and world context menus. It releases whatever
+control the still finger was parked on (joystick, edge strip) before the menu
+opens, consumes the touch, and suppresses the tap click.
+
 The joystick reports a 360° vector through `getMoveAxis()`, whose length is a
 throttle, and mirrors onto the four movement booleans so `getKeys()` consumers
 still see motion. `core.scene` reads movement from the module object, not from
 `module.api` — a reader added only to `api` reads as undefined there and
 silently disables analog input without any other symptom.
+`getTouchControls()` also reports `interactMode`, toggled through
+`setTouchInteractMode` / `toggleTouchInteractMode` on the api.
 
 ## Verification Matrix
 
@@ -1011,8 +1147,8 @@ Choose tests based on the changed surface, and report what was not exercised.
 | Server/network transport | `npm run test:network` and `npm run smoke:test`; signed identify, exact-id/key-fallback routing, relayed-proof rejection, mesh heartbeat/redial, and targeted WebSocket behavior |
 | Storage/reference/recovery | `npm run test:storage` and `npm run smoke:test`; document/blob/partial APIs plus native-token/search authority and cancellation |
 | Self-contained server add-on | `npm run test:addons`; exact-route/trusted-origin activation, bounded waiters, failure closure, socket separation, and awaited shutdown |
-| Remote access/origin guards | `npm run test:remote`; confirm a LAN client is still refused the bundle, the storage API, and the WebSocket upgrade — including one forging an allowlisted `Host` |
-| Touch/input | `npm run test:input`; on a coarse-pointer viewport drive joystick, look, and edge altitude, and confirm release clears every held action |
+| Remote access/origin guards | `npm run test:remote`; confirm a LAN client is still refused the bundle, storage API, CA download, and WebSocket upgrade — including one forging an allowlisted `Host` — with Mobile access off; with it on, verify a trusted direct TLS handshake, HTTPS storage, `wss://`, stable CA across restart, and that a remote client still cannot write `/api/app-settings` |
+| Touch/input | `npm run test:input`; on a coarse-pointer viewport drive joystick, look, and edge altitude, and confirm release clears every held action; long-press an object and empty ground for both context menus; double-tap empty space into interact mode, drag an object and box-select, and swap modes mid-drag |
 | Module lifecycle/registry | `npm run test:modules`; reload self plus `core.network`, `core.ui`, `core.scene`, `core.entities`; unload and disable/enable |
 | Legacy migrations | `npm run test:legacy`; a migration must re-detect before writing, never touch a foreign identity's namespace, and refuse while `legacyFiles` is still pending |
 | Self-update service/routes | `npm run test:update` and `npm run test:remote`; confirm a foreign origin is refused, apply refuses a dirty tree and diverged history, install/build steps run only when their inputs changed, and an invalid channel is a 400 |
@@ -1179,12 +1315,12 @@ in addition to the ordinary panel empirical contracts at the top of this guide.
     profile, and are re-normalized on read so a preset written before a schema
     field existed comes back complete.
   - Appearance no longer rides the 10 Hz tick. `PresenceManager` splits the
-    broadcast: a motion tick carries `MOTION_FIELDS` only, and the complete
-    presence goes out on change, when a peer joins, on reconnect, and on the
-    `APPEARANCE_HEARTBEAT_MS` heartbeat. Measured 10.1 KB/s → 3.7 KB/s per
-    peer, and — the reason it was done — appearance size no longer multiplies
-    by ten, so the disc schema is free to grow.
-    Three invariants hold this together:
+    broadcast: a motion tick carries pose/gaze/speaking plus a short identity
+    key, and the complete presence goes out on change, when a peer joins, on
+    reconnect, and on the `APPEARANCE_HEARTBEAT_MS` heartbeat. The reason it
+    was done: appearance size no longer multiplies by ten, so the disc schema
+    is free to grow.
+    Invariants that hold this together:
     - **The receiver MERGES.** `_handlePresenceUpdate` folds each payload onto
       the stored record. Replacing would blank a peer's name, colour, disc and
       activity nine ticks in ten — and `activity` is what decides both avatar
@@ -1192,6 +1328,27 @@ in addition to the ordinary panel empirical contracts at the top of this guide.
     - **The first broadcast of a session is always complete**, as is the first
       one after a reconnect. A peer cannot interpolate someone it has never
       been introduced to.
+    - **Motion ticks identify by `k`**, `shortPresenceKey(publicKey)` — the
+      `'04' + 16 hex` prefix, 64 bits. Receivers learn short→full from any
+      packet carrying the full key and DROP ticks for unlearned prefixes (the
+      heartbeat introduces their owner within seconds); departure forgets the
+      mapping. Presence broadcasts are unsigned either way, so the prefix
+      weakens nothing. The mapping never keys a record — `remotePresences`
+      stays keyed by the full public key.
+    - **An unmoving avatar sends no motion ticks.** The tick is suppressed
+      when its rounded wire form is unchanged; the signature is the serialized
+      payload, so camera jitter below the rounding step cannot defeat it and
+      any rendered change (pose, gaze, speaking) restarts the stream. Nothing
+      sweeps presences by time — removal is event-driven — so the appearance
+      heartbeat is the only liveness an idle peer needs.
+    - **Speaking stays explicit on every tick.** Under merge semantics an
+      omitted field means "unchanged", so omitting `speaking:false` would
+      leave a peer's rings on forever. Gaze, by contrast, is replaced
+      wholesale, which is what lets an unset target be omitted AND clear.
+      `audioLevel` rides only while speaking, so the receive boundary enforces
+      the pairing: merging a `speaking:false` payload zeroes the stored level.
+      The party HUD meters that stored level without consulting `speaking`,
+      and the merge alone would freeze it at the last spoken value.
     - **No revision counter on the wire.** A per-session counter resets when
       the manager is rebuilt — a module reload is enough — so a receiver
       cannot treat it as monotonic. If appearance ever outgrows what a
@@ -1199,10 +1356,6 @@ in addition to the ordinary panel empirical contracts at the top of this guide.
       content hash plus a request for the body, not a counter.
     Motion coordinates are rounded on the wire (millimetres, milliradians);
     an unrounded double is ~19 characters of precision nothing resolves.
-    The remaining per-tick cost is dominated by `publicKey`, 132 characters
-    on every packet. Replacing it with a session-scoped id is the next lever,
-    and it is a protocol change: presence is keyed by public key throughout,
-    including across the mesh relay.
   - An unknown or missing `effect` / `motionStyle` resolves to the inert
     default, so profiles written before either existed keep looking and moving
     exactly the way they did.
@@ -1225,3 +1378,45 @@ in addition to the ordinary panel empirical contracts at the top of this guide.
   fail-closed revocation on pause, retract, surface change, permission loss,
   reload, and teardown. Do not imply the current product has TURN, recording,
   shared clipboard/file transfer, per-viewer control, or session recovery.
+- The sign-in follow-up flipped panel persistence: ordinary tabs share a
+  profile-scoped `persist:grid-panel-browser-<opaque scope>` partition by default
+  (so one login covers every panel in that unlocked profile but never another
+  Grid profile), and a random per-profile epoch became the incognito jar — per-tab
+  incognito surfaces (`persist: false`), excluded from session restore,
+  browsing history and per-site zoom writes. Overlapping tabs lease one random
+  epoch; the last release retires that partition synchronously before asynchronous
+  storage/cache/auth cleanup, so an immediate reopen cannot reuse or race it. The ⋯
+  menu's "Clear browsing data…" is the user-facing way out of the kept
+  session: a window-authorized IPC (`grid:browser-clear-data`) empties the
+  active profile's persistent jar and current incognito epoch, then reloads
+  only that profile's live non-shared guests, behind an in-chrome confirmation
+  menu. Preserve: panel, pop-out, and shared-browser partitions remain isolated
+  from one another; a browsed guest presents ONE coherent Chrome identity —
+  `normalizeBrowsedUserAgent` strips the Electron and app tokens and reduces
+  the version to real Chrome's `x.0.0.0` wire form, and
+  `applyBrowsedIdentity` (electron/browser-identity.js) sets that string,
+  `navigator.userAgentData` and the `Sec-CH-UA` headers together through CDP's
+  `Emulation.setUserAgentOverride`, because `session.setUserAgent` changes the
+  string alone and leaves the metadata reporting Chromium with no
+  `Google Chrome` brand, which no real Chrome does. A panel webview mounts on
+  `about:blank`; main waits for this override before its first real navigation. Do not reintroduce the
+  per-host Firefox impersonation this replaced: measured on the live sign-in
+  page, a Firefox UA string is contradicted in one line of JavaScript each by
+  `navigator.userAgentData` (Chromium-only), `navigator.vendor` and
+  `window.chrome`, and imitating a different ENGINE cannot be finished — V8
+  stack formats and WebGL strings are not shimmable. Sign-in itself is NOT
+  guaranteed and no claim here should imply it is: Google does not support
+  embedded browsers, and its refusal is a background risk verdict — measured
+  landing on `/v3/signin/rejected` with the identifier field still empty, and
+  a session that passed once (through 2-Step Verification) was refused later.
+  Sign-in pages (`isSignInFlowUrl`) are never written into the panel session
+  record — a restored accounts tab can only re-show a dead flow's rejection
+  screen. The URL bound is a runaway brake at
+  16 KiB, not a shape judgment — Google's post-login
+  `accounts.youtube.com/accounts/SetSID` redirect measured ~3 KiB and the old
+  2 KiB cap was exactly the "address cannot be opened in a browser panel"
+  login bug; and every browsed session gets the `select-webauthn-account`
+  picker (electron/browser-webauthn.js) — without a listener, Chromium
+  cancels multi-account passkey sign-ins outright. macOS Touch ID passkeys
+  stay env-gated (`GRID_WEBAUTHN_KEYCHAIN_GROUP`) until a signed build's
+  `keychain-access-groups` entitlement carries the same group.

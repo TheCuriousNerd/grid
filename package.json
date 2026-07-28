@@ -19,7 +19,7 @@
         "smoke:test": "GRID_DISABLE_P2P=true node scripts/smoke-test.mjs",
         "test:console": "node --test test/console-manager.test.mjs",
         "test:minimap": "node --test test/minimap.test.mjs",
-        "test:widgets": "node --test test/widget-manager.test.mjs test/fps-counter.test.mjs test/push-to-talk-widget.test.mjs",
+        "test:widgets": "node --test test/widget-manager.test.mjs test/fps-counter.test.mjs test/push-to-talk-widget.test.mjs test/mobile-keyboard-widget.test.mjs",
         "test:windows": "node --test test/window-manager.test.mjs test/party-window.test.mjs",
         "test:network": "GRID_P2P_NO_UDP=true node --test test/network-panel.test.mjs test/network-mesh-routing.test.mjs test/network-diagnostics.test.mjs test/network-identify-handshake.test.mjs test/mesh-identity-relay.test.mjs test/p2p-mesh-recovery.test.mjs test/space-network-console.test.mjs",
         "test:help": "node --test test/help-menu.test.mjs",
@@ -41,13 +41,13 @@
         "test:users": "node --test test/known-peers.test.mjs test/user-settings.test.mjs test/friends-window.test.mjs",
         "test:prefabs": "node --test test/object-templates.test.mjs",
         "test:templates": "node --test test/object-templates.test.mjs",
-        "test:modules": "node --test test/module-manager.test.mjs",
+        "test:modules": "node --test test/module-manager.test.mjs test/module-scanner.test.mjs test/module-scanner-hardening.test.mjs test/hello-grid-module.test.mjs",
         "test:update": "GRID_DISABLE_P2P=true node --test test/update-service.test.mjs test/release-updater.test.mjs",
         "test:legacy": "node --test test/legacy-manager.test.mjs",
         "test:addons": "GRID_DISABLE_P2P=true node --test test/server-addon-loader.test.mjs",
         "test:code-ide": "GRID_DISABLE_P2P=true node --test public/modules/code-ide/test/ide.test.mjs",
         "test:inventory": "node --test test/file-type-support.test.mjs test/cyberdeck-window.test.mjs test/inventory-window.test.mjs",
-        "test:browser": "GRID_DISABLE_P2P=true node --test test/web-browser.test.mjs test/browser-panels.test.mjs test/browser-sharing.test.mjs",
+        "test:browser": "GRID_DISABLE_P2P=true node --test test/web-browser.test.mjs test/browser-panels.test.mjs test/browser-sharing.test.mjs test/browser-window-shell.test.mjs",
         "build": "vite build",
         "preview": "vite preview",
         "electron": "concurrently -k \"vite\" \"wait-on tcp:5173 && electron electron/main.js\"",
@@ -73,6 +73,7 @@
         "express": "^5.2.1",
         "hash-wasm": "^4.12.0",
         "marked": "^15.0.12",
+        "node-forge": "^1.4.0",
         "pdfjs-dist": "^6.1.200",
         "three": "^0.160.0",
         "ws": "^8.18.3"
@@ -106,7 +107,9 @@
             "entitlements": "build/entitlements.mac.plist",
             "entitlementsInherit": "build/entitlements.mac.plist",
             "extendInfo": {
-                "NSMicrophoneUsageDescription": "Grid uses the microphone for voice chat in shared spaces."
+                "NSMicrophoneUsageDescription": "Grid uses the microphone for voice chat and when you allow a website to record audio.",
+                "NSCameraUsageDescription": "Grid uses the camera when you test it in Hardware settings or allow a website to use video.",
+                "NSAudioCaptureUsageDescription": "Grid captures system audio only when you explicitly share a screen with audio."
             }
         },
         "win": {

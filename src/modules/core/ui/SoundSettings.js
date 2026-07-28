@@ -1,7 +1,9 @@
 /**
- * SoundSettings - the Cyberdeck's Settings → Sound sub-tab.
+ * Hardware settings for the Cyberdeck's Settings → Hardware sub-tab.
  *
- * Two things live here: how loud everything you hear is, and how you talk.
+ * Sound controls how loud everything is and how voice chat talks. Camera
+ * enumerates video devices and provides a deliberately local preview/test;
+ * browser sites still choose their own device after Grid's per-site prompt.
  * The levels are three scalars — master, everything-but-voice, and voice —
  * because those are the three signal paths Grid can actually attenuate
  * separately. Every one of them is applied by core.audio and core.voice off
@@ -30,6 +32,7 @@ import {
 } from '../../../core/soundPreferences.js';
 
 const SYSTEM_DEFAULT_LABEL = 'System default';
+export const CAMERA_INPUT_DEVICE_SETTING = 'cameraInputDeviceId';
 
 /** Percent for people, 0..1 for storage. */
 export function volumeToPercent(value, fallback = 1) {
@@ -56,7 +59,9 @@ export function describeDevices(devices = [], kind = 'audioinput') {
         label: String(device.label || '').trim()
             || (device.deviceId === 'default'
                 ? SYSTEM_DEFAULT_LABEL
-                : `${kind === 'audioinput' ? 'Microphone' : 'Speakers'} ${index + 1}`)
+                : `${kind === 'audioinput'
+                    ? 'Microphone'
+                    : kind === 'videoinput' ? 'Camera' : 'Speakers'} ${index + 1}`)
     })).filter((device) => device.deviceId !== '');
 }
 
@@ -68,18 +73,26 @@ export function pushToTalkKeys(grid) {
         .map(({ key }) => key);
 }
 
-export function createSoundPane(grid, { notify = null } = {}) {
+export function createHardwarePane(grid, { notify = null } = {}) {
     const pane = document.createElement('div');
-    pane.className = 'cyb-settings-pane cyb-sound';
-    // Assigned by the async fill below and read at call time, so a dispose
-    // that lands before the settings load still reaches the subscriptions.
-    pane._dispose = () => pane._disposeSound?.();
-    pane._ready = fillSoundPane(grid, pane, { notify });
+    pane.className = 'cyb-settings-pane cyb-hardware cyb-sound';
+    // A pane can be replaced while its settings read is still pending. Mark it
+    // immediately so the async fill never attaches controls/subscriptions late.
+    pane._dispose = () => {
+        pane._hardwareDisposed = true;
+        pane._disposeHardware?.();
+    };
+    pane._ready = fillHardwarePane(grid, pane, { notify });
     return pane;
 }
 
-async function fillSoundPane(grid, pane, { notify }) {
+// Compatibility for modules/tests that imported the old helper by name. The
+// persisted Settings tab id is migrated separately in SettingsView.
+export const createSoundPane = createHardwarePane;
+
+async function fillHardwarePane(grid, pane, { notify }) {
     const settings = await grid.modules.get('core.storage')?.api?.getUserSettings?.() || {};
+    if (pane._hardwareDisposed) return;
     // Resolved at call time: these listeners outlive a core.storage reload,
     // and a captured module would write into the dead instance.
     const write = (key, value) =>
@@ -90,14 +103,25 @@ async function fillSoundPane(grid, pane, { notify }) {
         else grid.modules.get('core.ui')?.api?.showNotification?.(message, duration);
     };
 
-    const makeSection = (heading) => {
+    const makeGroup = (heading) => {
+        const group = document.createElement('div');
+        group.className = 'cyb-hardware-group';
+        const label = document.createElement('div');
+        label.className = 'cyb-hardware-group-heading';
+        label.textContent = heading;
+        group.appendChild(label);
+        pane.appendChild(group);
+        return group;
+    };
+
+    const makeSection = (group, heading) => {
         const section = document.createElement('div');
         section.className = 'cyb-settings-section';
         const label = document.createElement('div');
         label.className = 'cyb-settings-heading';
         label.textContent = heading;
         section.appendChild(label);
-        pane.appendChild(section);
+        group.appendChild(section);
         return section;
     };
 
@@ -134,7 +158,8 @@ async function fillSoundPane(grid, pane, { notify }) {
         return slider;
     };
 
-    const levels = makeSection('Volume');
+    const soundGroup = makeGroup('Sound');
+    const levels = makeSection(soundGroup, 'Volume');
     levelRow(
         levels,
         MASTER_VOLUME_SETTING,
@@ -156,7 +181,7 @@ async function fillSoundPane(grid, pane, { notify }) {
         'How loud other people are in a call. Your own microphone level is not affected.'
     );
 
-    const devices = makeSection('Devices');
+    const devices = makeSection(soundGroup, 'Devices');
     const inputSelect = deviceRow(
         devices,
         AUDIO_INPUT_DEVICE_SETTING,
@@ -173,7 +198,7 @@ async function fillSoundPane(grid, pane, { notify }) {
     devicesNote.className = 'cyb-settings-description cyb-sound-devices-note';
     devices.appendChild(devicesNote);
 
-    const voice = makeSection('Voice Chat');
+    const voice = makeSection(soundGroup, 'Voice Chat');
     const modeRow = settingRow(
         'Transmission',
         'Voice activated opens the microphone whenever you speak. '
@@ -230,14 +255,34 @@ async function fillSoundPane(grid, pane, { notify }) {
         }
     });
 
-    pane._disposeSound = appendMicrophoneToggle(grid, voice, { say });
+    const disposeMicrophone = appendMicrophoneToggle(grid, voice, { say });
+
+    const cameraGroup = makeGroup('Camera');
+    const cameras = makeSection(cameraGroup, 'Video device');
+    const cameraSelect = deviceRow(
+        cameras,
+        CAMERA_INPUT_DEVICE_SETTING,
+        'Camera',
+        'Choose the camera used by the local test below. Browser pages ask separately '
+        + 'and can offer their own device picker.'
+    );
+    const cameraNote = document.createElement('div');
+    cameraNote.className = 'cyb-settings-description cyb-hardware-camera-note';
+    cameras.appendChild(cameraNote);
+    const disposeCamera = appendCameraTest(cameraGroup, cameraSelect, { say });
+    pane._disposeHardware = () => {
+        disposeCamera();
+        disposeMicrophone();
+    };
 
     // Devices last: enumerating them is the only asynchronous part, and the
     // rest of the pane should not wait behind a permission prompt.
     await fillDeviceSelects(grid, {
         inputSelect,
         outputSelect,
+        cameraSelect,
         devicesNote,
+        cameraNote,
         settings,
         write,
         announce
@@ -285,7 +330,9 @@ function deviceRow(section, key, label, description) {
 async function fillDeviceSelects(grid, {
     inputSelect,
     outputSelect,
+    cameraSelect,
     devicesNote,
+    cameraNote,
     settings,
     write,
     announce
@@ -296,7 +343,8 @@ async function fillDeviceSelects(grid, {
 
     if (typeof media?.enumerateDevices !== 'function') {
         devicesNote.textContent =
-            'This build cannot list audio devices, so Grid uses whatever the system picked.';
+            'This build cannot list hardware devices, so Grid uses whatever the system picked.';
+        cameraNote.textContent = 'This build cannot list cameras.';
         return;
     }
 
@@ -304,7 +352,8 @@ async function fillDeviceSelects(grid, {
     try {
         devices = await media.enumerateDevices();
     } catch (error) {
-        devicesNote.textContent = `Audio devices could not be listed: ${error?.message || error}`;
+        devicesNote.textContent = `Hardware devices could not be listed: ${error?.message || error}`;
+        cameraNote.textContent = devicesNote.textContent;
         return;
     }
 
@@ -346,6 +395,7 @@ async function fillDeviceSelects(grid, {
 
     const inputs = fill(inputSelect, 'audioinput', AUDIO_INPUT_DEVICE_SETTING, true);
     fill(outputSelect, 'audiooutput', AUDIO_OUTPUT_DEVICE_SETTING, canSelectOutput);
+    const cameras = fill(cameraSelect, 'videoinput', CAMERA_INPUT_DEVICE_SETTING, true);
 
     const notes = [];
     if (!canSelectOutput) {
@@ -356,6 +406,89 @@ async function fillDeviceSelects(grid, {
         notes.push('Turn the microphone on once to see real device names.');
     }
     devicesNote.textContent = notes.join(' ');
+    cameraNote.textContent = cameras.length === 0
+        ? 'No camera is currently available.'
+        : 'Testing is local to this Settings pane and stops when you leave it.';
+}
+
+/**
+ * A local camera preview gives the Hardware choice an honest consumer without
+ * granting any site access. Capture starts only on this button and every track
+ * is stopped when the test ends or the pane is replaced.
+ */
+function appendCameraTest(section, cameraSelect, { say }) {
+    const row = settingRow(
+        'Camera test',
+        'Preview the selected camera locally. Nothing is sent or recorded.'
+    );
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'cyb-hardware-camera-test';
+    button.textContent = 'Test camera';
+    button.disabled = typeof globalThis.navigator?.mediaDevices?.getUserMedia !== 'function';
+    row.appendChild(button);
+
+    const preview = document.createElement('video');
+    preview.className = 'cyb-hardware-camera-preview';
+    preview.autoplay = true;
+    preview.muted = true;
+    preview.playsInline = true;
+    preview.hidden = true;
+    section.append(row, preview);
+
+    let stream = null;
+    let disposed = false;
+    let requestGeneration = 0;
+    const stopTracks = (target) => {
+        for (const track of target?.getTracks?.() || []) {
+            try { track.stop(); } catch { /* already ended */ }
+        }
+    };
+    const stop = () => {
+        requestGeneration++;
+        stopTracks(stream);
+        stream = null;
+        preview.srcObject = null;
+        preview.hidden = true;
+        button.textContent = 'Test camera';
+    };
+
+    button.addEventListener('click', async () => {
+        if (stream) {
+            stop();
+            return;
+        }
+        const media = globalThis.navigator?.mediaDevices;
+        if (typeof media?.getUserMedia !== 'function') return;
+        const generation = ++requestGeneration;
+        button.disabled = true;
+        try {
+            const deviceId = normalizeDeviceId(cameraSelect.value);
+            const nextStream = await media.getUserMedia({
+                audio: false,
+                video: deviceId ? { deviceId: { exact: deviceId } } : true
+            });
+            if (disposed || generation !== requestGeneration) {
+                stopTracks(nextStream);
+                return;
+            }
+            stream = nextStream;
+            preview.srcObject = stream;
+            preview.hidden = false;
+            button.textContent = 'Stop camera test';
+            await preview.play?.();
+        } catch (error) {
+            stop();
+            if (!disposed) say(`Camera unavailable: ${error?.message || error}`, 4000);
+        } finally {
+            if (!disposed) button.disabled = false;
+        }
+    });
+
+    return () => {
+        disposed = true;
+        stop();
+    };
 }
 
 /**

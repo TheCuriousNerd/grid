@@ -22,6 +22,13 @@ Implemented today:
 - owner-scoped event listeners, hooks, DOM listeners, timers, RAF, and disposers
 - reload state carry-over, rollback, and per-frame fault isolation
 - external modules loaded from URL or source code
+- an advisory pre-evaluation risk scan of every external source/URL load
+  (warnings about eval/dynamic imports, capture APIs, network use, storage
+  and facade bypasses, Grid-internal keys, and obfuscation), surfaced in the
+  Cyberdeck review popup, module rows, `module:scan` events,
+  `modules.getScanResult(id)`, and `mod scan <id>` — see
+  [HOT_RELOAD.md](./HOT_RELOAD.md); findings inform the user and never block
+  a load
 - `module:load` and `entity:spawn` filter hooks
 - `core.components` transactional authoring, phased runtime scheduler, budgets,
   and profiler API
@@ -194,6 +201,14 @@ Complete manifest with all options:
 > in the Cyberdeck's Settings → Module Settings sub-tab. The manifest's
 > `settings.schema` above is not read by anything. See
 > [EXTENSION_API.md](./EXTENSION_API.md#module-settings).
+
+> **Implemented:** a module's own entry points ("open my main window" and
+> other one-click commands) are likewise contributed imperatively at runtime
+> with `core.ui`'s `registerModuleAction(action, { owner })`, which surfaces
+> them on the module's Cyberdeck → Modules row as a launch button plus
+> right-click menu entries. The manifest `ui` block above is not read by
+> anything. See
+> [EXTENSION_API.md](./EXTENSION_API.md#module-launcher-actions).
 
 > **Implemented:** `loadAfter` is a soft ordering hint for installed external
 > modules — an array of module ids this module prefers to load after. Unlike

@@ -113,6 +113,30 @@ test('OS file drops spawn three metres in front of the camera', async () => {
     );
 });
 
+test('core.files spawn API normalizes invalid options before forwarding', async () => {
+    const calls = [];
+    const file = { name: 'clipboard.gif' };
+    const position = { x: 1, y: 2, z: 3 };
+    const context = {
+        manager: {
+            async spawnFileEntity(...args) {
+                calls.push(args);
+                return 'spawned';
+            }
+        }
+    };
+
+    assert.equal(
+        await CoreFiles.api.spawnFileEntity.call(context, file, position, null),
+        'spawned'
+    );
+    assert.deepEqual(calls[0], [file, position, {}]);
+
+    const options = { referenceEligible: true };
+    await CoreFiles.api.spawnFileEntity.call(context, file, position, options);
+    assert.equal(calls[1][2], options, 'valid option objects retain their identity');
+});
+
 test('video autoplay reports one policy block and manual Play clears it', async () => {
     const notifications = [];
     const emitted = [];

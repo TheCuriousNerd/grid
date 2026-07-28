@@ -39,7 +39,7 @@ export class AudioManager {
         this.listenerPolicy = 'local-navigation-camera';
         this.defaultVoiceLimit = this.mixer.limits.maxVoices;
         this.spatialPolicyListeners = new Set();
-        // The device's own level, from Settings → Sound. Deliberately not part
+        // The device's own level, from Settings → Hardware → Sound. Deliberately not part
         // of the mixer bus graph: a space owns that graph through
         // applyConfiguration, and a space must never be able to turn the
         // user's volume back up. The listener gain sits downstream of every

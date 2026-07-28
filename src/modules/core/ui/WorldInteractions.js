@@ -20,7 +20,10 @@ import {
     selectionColorRgba
 } from './SelectionAppearance.js';
 import { shouldConfirmObjectDelete } from './DeletionPreferences.js';
-import { keyboardEventTargetsInteractiveUI } from '../input/InputController.js';
+import {
+    keyboardEventTargetsEditableUI,
+    keyboardEventTargetsInteractiveUI
+} from '../input/InputController.js';
 import { createModelGLTFLoader } from '../assets/ModelAssetLoader.js';
 import { hydrateMarkdownView, isMarkdownFile, renderMarkdown } from './MarkdownRenderer.js';
 import { openOutboundLink } from './OutboundLinks.js';
@@ -53,6 +56,11 @@ import {
     resolveModelUpAxis,
     resolveMimeType
 } from '../files/FileTypeSupport.js';
+import {
+    readClipboardPayload,
+    snapshotClipboardData
+} from '../files/ClipboardIngest.js';
+import { BASIC_OBJECT_LIBRARY_ITEMS } from './ObjectLibrary.js';
 
 const SNAP_POSITION = 0.5;
 const SNAP_ROTATION = 15; // degrees
@@ -220,16 +228,6 @@ export function normalizeFileViewerTarget(target) {
  * user's layer the owner is authoritative and denials roll the change back.
  * Avatar entities are handled by core.presence and are skipped here.
  */
-const SPAWNABLE = [
-    { label: 'Cube', icon: '⬛', type: 'core:cube' },
-    { label: 'Sphere', icon: '⚪', type: 'core:sphere' },
-    { label: 'Pyramid', icon: '🔺', type: 'core:pyramid' },
-    { label: 'Cylinder', icon: '🛢️', type: 'core:cylinder' },
-    { label: 'Plane', icon: '⬜', type: 'core:plane' },
-    { label: 'Capsule', icon: '💊', type: 'core:capsule' },
-    { label: 'Torus', icon: '🍩', type: 'core:torus' }
-];
-
 // Boolean controls that can be mass-edited when every selected object exposes
 // the same control in its ordinary Properties pane. A mixed selection gets the
 // intersection of these definitions, not a lowest-common-denominator clone of
@@ -373,6 +371,7 @@ export class WorldInteractions {
         this._onFreeTransformKeyDown = this._onFreeTransformKeyDown.bind(this);
         this._onFreeTransformKeyUp = this._onFreeTransformKeyUp.bind(this);
         this._onGlobalKeyDown = this._onGlobalKeyDown.bind(this);
+        this._onClipboardPaste = this._onClipboardPaste.bind(this);
         this._onDeleteSelection = this._onDeleteSelection.bind(this);
         this._onEntityPickKeyDown = this._onEntityPickKeyDown.bind(this);
 
@@ -464,6 +463,7 @@ export class WorldInteractions {
         // Global shortcuts: Ctrl/Cmd+Z undo, Ctrl/Cmd+Shift+Z / Ctrl+Y redo,
         // Ctrl/Cmd+D duplicate selection.
         window.addEventListener('keydown', this._onGlobalKeyDown);
+        window.addEventListener('paste', this._onClipboardPaste);
 
         // Window kind so placed/persisted properties windows can be rebuilt
         // live from their anchor entity (on reload, or by other users).
@@ -502,6 +502,7 @@ export class WorldInteractions {
         }
 
         window.removeEventListener('keydown', this._onGlobalKeyDown);
+        window.removeEventListener('paste', this._onClipboardPaste);
         this.grid.modules.get('core.input')?.api?.off?.(
             DELETE_SELECTION_ACTION,
             this._onDeleteSelection
@@ -1746,7 +1747,7 @@ export class WorldInteractions {
                 label: 'Shapes',
                 icon: '⬛',
                 disabled: !canSpawn,
-                submenu: SPAWNABLE.map(({ label, icon, type }) => ({
+                submenu: BASIC_OBJECT_LIBRARY_ITEMS.map(({ label, icon, type }) => ({
                     label,
                     icon,
                     disabled: !canSpawn,
@@ -1781,58 +1782,138 @@ export class WorldInteractions {
         ui.api.showContextMenu(screenX, screenY, items, { point });
     }
 
-    // Paste clipboard content into the world: images become image file
-    // entities, text becomes a .txt file entity.
-    async _pasteFromClipboard(point) {
-        const files = this.grid.modules.get('core.files');
+    _clipboardHotkeyPosition() {
+        const scene = this.grid.modules.get('core.scene');
+        const camera = interactionCamera(scene);
+        if (!camera?.position || typeof camera.getWorldDirection !== 'function') {
+            return { x: 0, y: 1, z: -3 };
+        }
+        const position = new THREE.Vector3(
+            Number(camera.position.x) || 0,
+            Number(camera.position.y) || 0,
+            Number(camera.position.z) || 0
+        );
+        const direction = camera.getWorldDirection(new THREE.Vector3());
+        position.addScaledVector(direction, 3);
+        return {
+            x: position.x,
+            y: Math.max(position.y, 0.5),
+            z: position.z
+        };
+    }
+
+    _onClipboardPaste(event) {
+        if (keyboardEventTargetsEditableUI(event)) return false;
+
+        const payload = snapshotClipboardData(event?.clipboardData);
+        if (!payload.files.length && !payload.text.trim()) return false;
+
+        event.preventDefault?.();
+        if (!this._canLocally('entity:spawn')) {
+            this.grid.modules.get('core.ui')?.api?.showNotification?.(
+                'You do not have permission to paste files here', 2500);
+            return false;
+        }
+
+        return this._pasteClipboardPayload(payload, this._clipboardHotkeyPosition());
+    }
+
+    async _pasteClipboardPayload(payload, point) {
+        if (this._destroyed) return 0;
         const ui = this.grid.modules.get('core.ui');
-        if (!files?.api?.spawnFileEntity) return;
-
-        const basePosition = { x: point.x, y: 1, z: point.z };
+        const basePosition = {
+            x: Number(point?.x) || 0,
+            y: Number.isFinite(Number(point?.y)) ? Number(point.y) : 1,
+            z: Number(point?.z) || 0
+        };
         let spawned = 0;
+        let failed = 0;
 
-        const spawnText = async (text) => {
-            if (!text?.trim()) return;
-            const file = new File([text], `pasted-${Date.now()}.txt`, { type: 'text/plain' });
-            await files.api.spawnFileEntity(file, {
+        const spawnFile = async (file, index) => {
+            const files = this.grid.modules.get('core.files');
+            if (!files?.api?.spawnFileEntity || this._destroyed ||
+                !this._canLocally('entity:spawn')) return null;
+            let referenceEligible = false;
+            try {
+                referenceEligible = globalThis.window?.gridDesktop
+                    ?.canReferenceFile?.(file) === true;
+            } catch {
+                // Synthetic clipboard Files and browser mode use managed copy.
+            }
+            return await files.api.spawnFileEntity(file, {
                 ...basePosition,
-                x: basePosition.x + spawned * 1.2
-            });
-            spawned++;
+                x: basePosition.x + (index % 4) * 1.2,
+                z: basePosition.z + Math.floor(index / 4) * 1.2
+            }, { referenceEligible });
         };
 
-        try {
-            const items = await navigator.clipboard.read();
-            for (const item of items) {
-                const imageType = item.types.find(t => t.startsWith('image/'));
-                if (imageType) {
-                    const blob = await item.getType(imageType);
-                    const ext = imageType.split('/')[1].split('+')[0];
-                    const file = new File([blob], `pasted-${Date.now()}.${ext}`, { type: imageType });
-                    await files.api.spawnFileEntity(file, {
-                        ...basePosition,
-                        x: basePosition.x + spawned * 1.2
-                    });
-                    spawned++;
-                } else if (item.types.includes('text/plain')) {
-                    const blob = await item.getType('text/plain');
-                    await spawnText(await blob.text());
+        // A rich/file representation always wins. Clipboard providers commonly
+        // include a filename or source URL as text beside the actual media.
+        if (payload.files.length) {
+            for (const [index, file] of payload.files.entries()) {
+                if (this._destroyed) break;
+                try {
+                    if (await spawnFile(file, index)) spawned++;
+                    else failed++;
+                } catch (error) {
+                    failed++;
+                    console.warn('[WorldInteractions] Clipboard file paste failed:', error);
                 }
             }
-        } catch (e) {
-            // clipboard.read() needs permission and rich types; plain text
-            // read is more widely available as a fallback.
+        } else if (payload.text?.trim()) {
+            const now = Date.now();
+            const file = new File(
+                [payload.text],
+                `pasted-${now}.txt`,
+                { type: 'text/plain', lastModified: now }
+            );
             try {
-                await spawnText(await navigator.clipboard.readText());
-            } catch (e2) {
-                ui?.api?.showNotification?.('Clipboard access denied', 2500);
-                return;
+                if (await spawnFile(file, 0)) spawned++;
+                else failed++;
+            } catch (error) {
+                failed++;
+                console.warn('[WorldInteractions] Clipboard text paste failed:', error);
             }
         }
 
-        if (!spawned) {
+        if (this._destroyed) return spawned;
+        if (!spawned && failed) {
+            ui?.api?.showNotification?.('Could not paste clipboard content', 3000);
+        } else if (!spawned) {
             ui?.api?.showNotification?.('Clipboard is empty or unsupported', 2500);
         }
+        return spawned;
+    }
+
+    // Paste clipboard content into the world. Any binary/file representation
+    // uses Grid's normal file pipeline; plain text is only the fallback when
+    // the clipboard truly has no file payload.
+    async _pasteFromClipboard(point, clipboard = globalThis.navigator?.clipboard) {
+        if (!this._canLocally('entity:spawn')) {
+            this.grid.modules.get('core.ui')?.api?.showNotification?.(
+                'You do not have permission to paste files here', 2500);
+            return 0;
+        }
+        let payload;
+        try {
+            payload = await readClipboardPayload(clipboard);
+        } catch (error) {
+            this.grid.modules.get('core.ui')?.api?.showNotification?.(
+                error?.message === 'Clipboard access is unavailable'
+                    ? 'Clipboard access is unavailable'
+                    : 'Clipboard access denied or unreadable',
+                2500
+            );
+            return 0;
+        }
+        if (this._destroyed || !this._canLocally('entity:spawn')) return 0;
+
+        const basePosition = {
+            x: Number(point?.x) || 0,
+            y: 1,
+            z: Number(point?.z) || 0
+        };
+        return await this._pasteClipboardPayload(payload, basePosition);
     }
 
     _onEntityRightClick({ entityId, screenX, screenY, source }) {

@@ -109,8 +109,9 @@ function buildControlsPage(grid) {
         <table class="help-table">
             <tr><td class="help-keys-cell"><kbd>Left click</kbd></td><td>Select / interact with objects and UI</td></tr>
             <tr><td class="help-keys-cell"><kbd>Right drag</kbd></td><td>Look around (hold and move)</td></tr>
-            <tr><td class="help-keys-cell"><kbd>Right click</kbd></td><td>Context menu on objects</td></tr>
-            <tr><td class="help-keys-cell"><kbd>Double click</kbd></td><td>Free-look mode on empty space (pointer lock — <kbd>ESC</kbd> exits)</td></tr>
+            <tr><td class="help-keys-cell"><kbd>Right click</kbd></td><td>Context menu on objects (touch: long-press)</td></tr>
+            <tr><td class="help-keys-cell"><kbd>Double click</kbd></td><td>Free-look mode on empty space (pointer lock — <kbd>ESC</kbd> exits).
+                On touch, double-tap empty space swaps Move / Interact mode instead</td></tr>
         </table>
         <p class="help-note">This list is live: it shows your current layout, including any keys you have
         rebound. To change a binding, open the Cyberdeck (<kbd>C</kbd>) and go to
@@ -163,7 +164,8 @@ const BUILT_IN_HELP_PAGES = [
             + 'sprint rotate camera. Profile menu space map objects menu inventory cyberdeck settings keybinds rebind widgets '
             + 'module settings friends list network panel console '
             + 'help window. Left click select interact, right drag look around, right click context menu, '
-            + 'double Jump Fly Up toggles walk fly, double click free look pointer lock.',
+            + 'double Jump Fly Up toggles walk fly, double click free look pointer lock. '
+            + 'Touch long press right click context menu, double tap move interact mode, drag objects.',
         build: buildControlsPage
     },
     {
@@ -172,7 +174,8 @@ const BUILT_IN_HELP_PAGES = [
         title: 'Movement & Camera',
         blurb: 'Walking, jumping, flying, and controlling your view.',
         keywords: ['move', 'walk', 'jump', 'gravity', 'fly', 'camera', 'look', 'sprint', 'rotate',
-            'pointer lock', 'navigation', 'touch', 'joystick', 'phone', 'tablet'],
+            'pointer lock', 'navigation', 'touch', 'joystick', 'phone', 'tablet',
+            'interact mode', 'long press', 'drag', 'mobile'],
         html: `
             <h3>Moving</h3>
             <p><strong>Fly Mode</strong> lets you move freely in every direction. Double-tap your
@@ -196,7 +199,8 @@ const BUILT_IN_HELP_PAGES = [
                 <li><strong>Targeting reticle</strong> — under
                     <strong>Cyberdeck → Settings → General → Controls</strong>, choose whether locked
                     mouse look shows it in first person and, independently, when the third-person
-                    camera has a position or rotation offset.</li>
+                    camera has an X/Y position offset or a rotation offset (camera distance alone
+                    does not count).</li>
                 <li>Looking up or down stops just short of straight vertical in both first and third
                     person, so the view never rolls over and reverses your mouse.</li>
             </ul>
@@ -204,17 +208,37 @@ const BUILT_IN_HELP_PAGES = [
             <p>On a coarse-pointer phone or tablet, touch controls turn on automatically. Change
                 <strong>Cyberdeck → Settings → General → Controls → Touch controls</strong> to
                 On or Off when you want to override detection.</p>
+            <p>Touch has two modes, shown on the button at the bottom of the screen.
+                <strong>Move</strong> drives your avatar; <strong>Interact</strong> turns your finger
+                into the mouse cursor so you can grab, drag, and box-select like on a desktop.
+                <strong>Double-tap empty world space</strong> — or tap the button — to swap between
+                them, the touch counterpart of double-click free-look.</p>
+            <p>In <strong>Move</strong> mode:</p>
             <ul>
                 <li><strong>Tap the world</strong> — select an object.</li>
-                <li><strong>Double-tap</strong> — open or activate the object when it has a
+                <li><strong>Double-tap an object</strong> — open or activate it when it has a
                     double-click action.</li>
+                <li><strong>Long-press</strong> — hold still for a moment to open the right-click
+                    context menu on an object or on empty ground.</li>
                 <li><strong>Left half</strong> — drag a joystick from where your thumb lands; push it
                     near full deflection to sprint.</li>
                 <li><strong>Right half</strong> — drag to look around.</li>
                 <li><strong>Either screen edge</strong> — slide up or down for altitude in Fly Mode.</li>
             </ul>
+            <p>In <strong>Interact</strong> mode:</p>
+            <ul>
+                <li><strong>Drag an object</strong> — pick it up and carry it, exactly like a left-button
+                    mouse drag.</li>
+                <li><strong>Drag empty space</strong> — box-select.</li>
+                <li><strong>Tap / double-tap / long-press</strong> — click, double-click, and
+                    right-click menus, same as Move mode.</li>
+            </ul>
             <p>Only touches that begin on the 3D world are claimed, so windows keep their normal
                 controls and scrolling. A paired keyboard can be used at the same time as the joystick.</p>
+            <p>While touch controls are active, the round <strong>keyboard button</strong> opens the
+                phone or tablet's software keyboard for normal Grid shortcuts. Tap anywhere else on
+                the page to dismiss the keyboard and restore the button. Hide, show, or reposition it
+                under <strong>Cyberdeck → Settings → Widgets</strong>.</p>
             <h3>Camera view</h3>
             <p>Press <kbd>C</kbd> and open <strong>Avatar</strong> to switch between first- and third-person
             view, edit the third-person camera's XYZ position and rotation offsets, adjust the camera's
@@ -279,10 +303,10 @@ const BUILT_IN_HELP_PAGES = [
         title: 'Widgets & Screen Layout',
         blurb: 'Arrange persistent screen-space tools without turning them into windows.',
         keywords: ['widget', 'screen', 'layout', 'dock', 'drag', 'lock', 'minimap', 'fps',
-            'network status', 'settings', 'visibility', 'collapse'],
+            'network status', 'mobile keyboard', 'touch', 'settings', 'visibility', 'collapse'],
         html: `
             <p><strong>Widgets</strong> are persistent screen-space tools such as the minimap, FPS counter,
-            and network status. They stay out of the 3D world while keeping useful
+            mobile keyboard launcher, and network status. They stay out of the 3D world while keeping useful
             status and actions close at hand.</p>
             <h3>Arrange widgets</h3>
             <ul>
@@ -314,9 +338,11 @@ const BUILT_IN_HELP_PAGES = [
         blurb: 'Your profile, avatar, camera, settings, keybinds, live modules, and local data.',
         keywords: ['cyberdeck', 'profile', 'avatar', 'disc', 'pattern', 'signature', 'effect', 'glow',
             'bloom', 'camera', 'fov', 'field of view', 'first person',
-            'third person', 'walk mode', 'fly mode', 'module manager', 'install', 'reload', 'data',
+            'third person', 'walk mode', 'fly mode', 'module manager', 'install', 'reload',
+            'module actions', 'launch', 'data',
             'storage', 'transfer', 'settings', 'preferences', 'keybinds', 'rebind', 'widgets',
-            'module settings', 'startup', 'plaza', 'sound', 'volume', 'audio', 'microphone',
+            'module settings', 'startup', 'plaza', 'hardware', 'sound', 'volume', 'audio',
+            'microphone', 'camera', 'webcam',
             'speakers', 'push to talk', 'voice activation', 'mute'],
         html: `
             <p>Press <kbd>C</kbd> to open your <strong>Cyberdeck</strong>. It collects the controls and
@@ -355,19 +381,23 @@ const BUILT_IN_HELP_PAGES = [
                 <li><strong>Settings</strong> — everything the <kbd>ESC</kbd> menu used to hold, in five
                     sub-tabs. <strong>General</strong> covers mouse and touch controls, visual effects, selection colors,
                     placement, inventory, object deletion, and which space Grid starts in.
-                    <strong>Keybinds</strong> is the key layout. <strong>Sound</strong> holds output
-                    levels, your microphone and speakers, and whether you talk on voice activation or
-                    push to talk — the round microphone button above the chat bubble does the same
-                    job on screen, and right-clicking it switches modes or hides it.
+                    <strong>Keybinds</strong> is the key layout. <strong>Hardware</strong> has a
+                    Sound section for output levels, microphone, speakers, voice activation and
+                    push to talk, plus a Camera section for choosing and locally testing a camera.
+                    The round microphone button above the chat bubble does the same voice job on
+                    screen, and right-clicking it switches modes or hides it.
                     <strong>Widgets</strong> shows, hides, and docks managed screen widgets.
                     <strong>Module Settings</strong> collects the settings installed modules contribute.</li>
                 <li><strong>Modules</strong> — inspect live module state; enable, disable, reload, install, or
-                    uninstall external modules. Drag a file or folder onto this tab to review its client entry
+                    uninstall external modules. A module can hook its own entry points onto its row: the
+                    leading row button opens its main surface (the IDE window, for example) and
+                    right-clicking the row lists every command it registered, alongside its manual pages
+                    and maintenance actions. Drag a file or folder onto this tab to review its client entry
                     before install, and export portable source from external-module rows. Drag a module row into
                     the world to make a module chip; double-click the chip to read its generated documentation
                     and exact source artifact when available, or drag the chip back onto this tab to reclaim it.</li>
-                <li><strong>Data</strong> — review transfer/storage usage and current-space files, inspect
-                    previews, set automatic download/cache rules, and configure large-file storage.</li>
+                <li><strong>Data</strong> — review transfer/storage usage, inspect previews, set automatic
+                    download/cache rules, and configure large-file storage.</li>
             </ul>
             <p class="help-note">Import backups from the profile picker. Profile switching, locking, and
             creating another profile live in the <kbd>ESC</kbd> menu. Your private Cyberdeck tabs are local-only;
@@ -442,7 +472,10 @@ const BUILT_IN_HELP_PAGES = [
             <h3>Spawning</h3>
             <p>Right-click empty ground and choose <strong>Go To</strong> to teleport to that location while keeping
             your current height and view direction. The same menu can spawn a cube, sphere, pyramid, or folder, or
-            paste text or an image from the system clipboard directly into the world.</p>
+            paste files and text from the system clipboard directly into the world. With focus outside a text
+            field or browser panel, <kbd>Cmd</kbd>/<kbd>Ctrl</kbd>+<kbd>V</kbd> places copied images, GIFs,
+            videos, audio, models, documents, and other files in front of you. A real file payload takes
+            precedence over filename or source text supplied alongside it.</p>
             <h3>Objects menu (<kbd>O</kbd>)</h3>
             <p>Opens a hierarchy of entities in the current space. Search by name, type, id, owner, tag, or
             file metadata; use <code>file:pdf</code>, <code>mime:image</code>, <code>ext:glb</code>,
@@ -617,9 +650,9 @@ const BUILT_IN_HELP_PAGES = [
             double-click them, choose preview <strong>Open</strong>, or choose
             <strong>Download &amp; Open Externally</strong>. Open <strong>Properties → Data</strong> to inspect
             progress, available chunks, speed, and transfer controls.</p>
-            <p>Your Cyberdeck has a private <strong>Data</strong> tab for upload/download usage, current-space
-            files, automatic download rules, the remote-cache cap, and clearing old remote data. Other users
-            viewing your Cyberdeck never see these local metrics or settings.</p>
+            <p>Your Cyberdeck has a private <strong>Data</strong> tab for upload/download usage, automatic
+            download rules, the remote-cache cap, and clearing old remote data. Other users viewing your
+            Cyberdeck never see these local metrics or settings.</p>
             <p><strong>Data → Previews</strong> controls what Grid renders automatically: the largest 3D model
             file it will parse in-world (up to 5 GiB) and the vertex budget that model may use, plus the largest
             image file it will decode and the texture resolution still and animated pictures are resampled to.

@@ -22,13 +22,64 @@ export async function importFromCode(code) {
     }
 }
 
-export async function importFromURL(url) {
+// Fetch a module's source text without evaluating it, so callers can
+// inspect/scan the exact bytes before anything runs.
+export async function fetchModuleText(url, { maxBytes = Infinity } = {}) {
     const response = await fetch(url, { cache: 'no-store' });
     if (!response.ok) {
         throw new Error(`Failed to fetch module from ${url}: ${response.status}`);
     }
-    const code = await response.text();
-    return importFromCode(code);
+    if (!Number.isFinite(maxBytes)) return response.text();
+
+    const declaredLength = Number(response.headers?.get?.('content-length'));
+    if (Number.isFinite(declaredLength) && declaredLength > maxBytes) {
+        throw moduleSourceTooLargeError(url, maxBytes);
+    }
+
+    // Read bounded responses incrementally so a changed URL cannot force the
+    // renderer to buffer an arbitrarily large body before the limit is checked.
+    const reader = response.body?.getReader?.();
+    if (reader) {
+        const decoder = new TextDecoder();
+        const parts = [];
+        let totalBytes = 0;
+        while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            totalBytes += value.byteLength;
+            if (totalBytes > maxBytes) {
+                try {
+                    await reader.cancel();
+                } catch {
+                    // The size error below is the useful result even if the
+                    // transport has already closed while cancellation races.
+                }
+                throw moduleSourceTooLargeError(url, maxBytes);
+            }
+            parts.push(decoder.decode(value, { stream: true }));
+        }
+        parts.push(decoder.decode());
+        return parts.join('');
+    }
+
+    // Lightweight test doubles and older fetch implementations may expose
+    // only text(). Keep the same byte-accurate limit in that fallback.
+    const text = await response.text();
+    if (new TextEncoder().encode(text).byteLength > maxBytes) {
+        throw moduleSourceTooLargeError(url, maxBytes);
+    }
+    return text;
+}
+
+function moduleSourceTooLargeError(url, maxBytes) {
+    const maximum = maxBytes === 1024 * 1024
+        ? '1 MiB'
+        : `${Math.round(maxBytes / 1024)} KiB`;
+    return new Error(`Module source from ${url} is too large (maximum ${maximum})`);
+}
+
+export async function importFromURL(url) {
+    return importFromCode(await fetchModuleText(url));
 }
 
 function normalize(ns) {

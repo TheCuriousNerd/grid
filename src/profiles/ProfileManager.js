@@ -151,6 +151,28 @@ function validateVault(raw) {
 export class HttpProfileTransport {
     constructor(location = window.location) {
         this.apiBase = resolveStorageApiBase(location);
+        // The machine-wide settings route lives beside /api/storage on the
+        // same server, so it shares the storage base's origin resolution.
+        this.appSettingsUrl = this.apiBase.replace(/\/api\/storage$/, '/api/app-settings');
+    }
+
+    async loadAppSettings() {
+        const response = await fetch(this.appSettingsUrl);
+        if (!response.ok) throw new Error(`App settings returned ${response.status}`);
+        return await response.json();
+    }
+
+    async saveAppSettings(settings) {
+        const response = await fetch(this.appSettingsUrl, {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(settings)
+        });
+        const result = await response.json().catch(() => ({}));
+        if (!response.ok || result.error) {
+            throw new Error(result.error || `App settings returned ${response.status}`);
+        }
+        return result;
     }
 
     async load(filename) {
@@ -267,6 +289,72 @@ export class ProfileManager {
 
     getLastUsedProfileId() {
         return this.index.lastUsedId || null;
+    }
+
+    // --- Machine-wide app settings ---
+    //
+    // Mobile access configures the running server itself — whether phones on
+    // the user's own network or tailnet may connect while Grid runs — so it is
+    // one document for the whole install, shared by every profile, and
+    // deliberately not part of any profile's settings.
+
+    // True/false when the backend answered; null when it could not (an older
+    // server, or no reachable transport), which hides the gate's switch.
+    async readMobileAccess() {
+        const settings = await this.readMobileAccessInfo();
+        return settings === null ? null : settings.mobileAccess === true;
+    }
+
+    // The insecure-context screen uses the same read-only document to show
+    // the exact companion HTTPS port and the per-install CA download. Keep
+    // this optional so an older backend still gets the proxy guidance.
+    async readMobileAccessInfo() {
+        if (typeof this.transport?.loadAppSettings !== 'function') return null;
+        try {
+            const settings = await this.transport.loadAppSettings();
+            const localHttps = settings?.localHttps;
+            return {
+                mobileAccess: settings?.mobileAccess === true,
+                localHttps: Number.isInteger(localHttps?.port)
+                    && localHttps.port > 0
+                    && localHttps.port <= 65535
+                    && typeof localHttps.caPath === 'string'
+                    ? {
+                        port: localHttps.port,
+                        caPath: localHttps.caPath,
+                        caFingerprint: typeof localHttps.caFingerprint === 'string'
+                            ? localHttps.caFingerprint
+                            : '',
+                        certificateHosts: {
+                            dns: Array.isArray(localHttps.certificateHosts?.dns)
+                                ? localHttps.certificateHosts.dns
+                                    .filter((value) => typeof value === 'string')
+                                    .slice(0, 64)
+                                : [],
+                            ips: Array.isArray(localHttps.certificateHosts?.ips)
+                                ? localHttps.certificateHosts.ips
+                                    .filter((value) => typeof value === 'string')
+                                    .slice(0, 64)
+                                : []
+                        }
+                    }
+                    : null
+            };
+        } catch {
+            return null;
+        }
+    }
+
+    // Throws when the backend refuses — a remote client may read the switch
+    // but only the host machine's own renderer may flip it.
+    async setMobileAccess(enabled) {
+        if (typeof this.transport?.saveAppSettings !== 'function') {
+            throw new Error('App settings are unavailable');
+        }
+        const result = await this.transport.saveAppSettings({
+            mobileAccess: enabled === true
+        });
+        return result?.mobileAccess === true;
     }
 
     // --- Startup discoverability ---
@@ -1036,9 +1124,14 @@ export class ProfileManager {
         // Before the session exists, so core.network's first identify frame
         // already carries the discoverability the user asked for.
         await this._applyPendingDiscoverable(descriptor);
+        const validatedIdentity = runtimeIdentity || await this._validateIdentityPair(payload.identity);
+        const bindBrowserProfile = globalThis.window?.gridDesktop?.browserPanel?.bindProfile;
+        if (typeof bindBrowserProfile === 'function') {
+            await bindBrowserProfile(descriptor.id);
+        }
         this.#vaultKey = key;
         this.#vaultPayload = clone(payload);
-        this.#runtimeIdentity = runtimeIdentity || await this._validateIdentityPair(payload.identity);
+        this.#runtimeIdentity = validatedIdentity;
         this.session = {
             profileId: descriptor.id,
             profile: clone(payload.profile),

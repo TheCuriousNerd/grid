@@ -5,9 +5,11 @@
 
   allow-jit and allow-unsigned-executable-memory are what let Electron's V8
   run under the hardened runtime at all. audio-input is voice chat
-  (core.voice); without it a signed build's getUserMedia fails silently even
-  though the unsigned dev build worked. Keep this list minimal - every
-  entitlement here is an argument notarization review can ask about.
+  (core.voice) and browsed-page microphone grants; camera is the browser
+  panels' user-approved camera access (see NSCameraUsageDescription).
+  Without these a signed build's getUserMedia fails silently even though the
+  unsigned dev build worked. Keep this list minimal - every entitlement here
+  is an argument notarization review can ask about.
 -->
 <plist version="1.0">
 <dict>
@@ -16,6 +18,8 @@
     <key>com.apple.security.cs.allow-unsigned-executable-memory</key>
     <true/>
     <key>com.apple.security.device.audio-input</key>
+    <true/>
+    <key>com.apple.security.device.camera</key>
     <true/>
 </dict>
 </plist>

@@ -41,11 +41,37 @@ import {
     parseGuestSignal
 } from '../electron/browser-fullscreen.js';
 import { isMaterialPopupDisposition, takePopupToken } from '../electron/browser-popup-policy.js';
-import { createBrowsedSessionHardener } from '../electron/browser-session.js';
+import {
+    createBrowsedSessionHardener,
+    normalizeBrowsedUserAgent,
+    supportsBrowsedDisplayLoopback
+} from '../electron/browser-session.js';
+import {
+    chromeUserAgentMetadata,
+    chromeVersionsFromUserAgent
+} from '../electron/browser-identity.js';
+import { createEphemeralPartitionPool } from '../electron/browser-partition-pool.js';
+import {
+    externalBrowserPartition,
+    incognitoExternalBrowserPartition,
+    incognitoPanelPartition,
+    normalizeBrowserProfileScope,
+    persistentPanelPartition
+} from '../electron/browser-partitions.js';
 import { isLoopbackHostname, sanitizeBrowserUrl, sanitizeGuestUrl } from '../electron/browser-urls.js';
+import {
+    buildWebAuthnAccountMenuTemplate,
+    configureWebAuthnPlatformAuthenticator
+} from '../electron/browser-webauthn-policy.js';
 import { startServer } from '../server/server.js';
 
 process.env.GRID_DISABLE_P2P = 'true';
+
+test('display capture offers Electron loopback audio only on Windows', () => {
+    assert.equal(supportsBrowsedDisplayLoopback('win32'), true);
+    assert.equal(supportsBrowsedDisplayLoopback('darwin'), false);
+    assert.equal(supportsBrowsedDisplayLoopback('linux'), false);
+});
 
 test('loopback detection sees through every spelling of the local machine', () => {
     for (const hostname of [
@@ -103,6 +129,21 @@ test('guest navigation refuses the local machine while module-initiated opens ke
     );
 });
 
+test('sign-in-sized redirect URLs pass; only the runaway bound refuses', () => {
+    // Google's YouTube login ends in a SetSID redirect measured at ~3000
+    // characters. Refusing it mid-flow is the bug the bound used to cause, so
+    // this pins a real-shaped 3 KiB URL as ACCEPTED.
+    const setSid = 'https://accounts.youtube.com/accounts/SetSID?ssdc=1&sidt='
+        + 'A'.repeat(2600) + '&continue=' + encodeURIComponent('https://www.youtube.com/signin?next=/');
+    assert.ok(setSid.length > 2048, 'the fixture reproduces the failing length');
+    assert.equal(sanitizeGuestUrl(setSid), setSid);
+
+    // The bound that remains is a runaway brake, not a shape judgment.
+    const runaway = 'https://example.com/?q=' + 'A'.repeat(16384);
+    assert.equal(sanitizeGuestUrl(runaway), null);
+    assert.equal(sanitizeBrowserUrl(runaway), null);
+});
+
 function fakeSession() {
     const calls = { permissionRequest: 0, permissionCheck: 0, device: 0, displayMedia: 0, before: 0 };
     const listeners = new Map();
@@ -112,13 +153,206 @@ function fakeSession() {
         setPermissionRequestHandler(fn) { calls.permissionRequest++; this.permission = fn; },
         setPermissionCheckHandler(fn) { calls.permissionCheck++; this.check = fn; },
         setDevicePermissionHandler(fn) { calls.device++; this.device = fn; },
-        setDisplayMediaRequestHandler(fn) { calls.displayMedia++; this.display = fn; },
+        setDisplayMediaRequestHandler(fn, options) {
+            calls.displayMedia++;
+            this.display = fn;
+            this.displayOptions = options;
+        },
         on(event, fn) { listeners.set(event, fn); },
         webRequest: {
-            onBeforeRequest(fn) { calls.before++; this.handler = fn; }
+            onBeforeRequest(fn) { calls.before++; this.handler = fn; },
+            onBeforeSendHeaders(fn) { this.headersHandler = fn; }
         }
     };
 }
+
+test('a browsed session advertises a Chrome UA with the embedder tokens gone', () => {
+    // The measured Electron 43 dev UA, plus the app-name token a packaged
+    // build adds. Google's sign-in refuses embedded browsers on these tokens,
+    // and real Chrome sends the REDUCED Chrome version, so the result is
+    // exactly what a real Chrome 150 puts on the wire.
+    assert.equal(
+        normalizeBrowsedUserAgent(
+            'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 '
+            + '(KHTML, like Gecko) grid/0.1.0 Chrome/150.0.7871.129 Electron/43.2.0 Safari/537.36',
+            ['grid']
+        ),
+        'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 '
+        + '(KHTML, like Gecko) Chrome/150.0.0.0 Safari/537.36'
+    );
+    // Nothing to strip is not an error, and junk input is refused rather than set.
+    assert.equal(
+        normalizeBrowsedUserAgent('Mozilla/5.0 Chrome/150.0.0.0 Safari/537.36', ['grid']),
+        'Mozilla/5.0 Chrome/150.0.0.0 Safari/537.36'
+    );
+    assert.equal(normalizeBrowsedUserAgent('', ['grid']), null);
+    assert.equal(normalizeBrowsedUserAgent(undefined, ['grid']), null);
+
+    // The hardener applies it to the session it prepares.
+    const ses = {
+        ...fakeSession(),
+        userAgent: 'Mozilla/5.0 (X) Chrome/150.0.0.0 Electron/43.2.0 Safari/537.36',
+        getUserAgent() { return this.userAgent; },
+        setUserAgent(next) { this.userAgent = next; }
+    };
+    const harden = createBrowsedSessionHardener({
+        fromPartition: () => ses,
+        userAgentProducts: ['grid']
+    });
+    harden('grid-panel-browser', {});
+    assert.equal(ses.userAgent, 'Mozilla/5.0 (X) Chrome/150.0.0.0 Safari/537.36');
+});
+
+test('a browsed guest presents one Chrome identity, string and metadata agreeing', () => {
+    // The version comes from the UA string the session already advertises, so
+    // the two can never drift apart.
+    assert.deepEqual(
+        chromeVersionsFromUserAgent(
+            'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 '
+            + '(KHTML, like Gecko) Chrome/150.0.0.0 Safari/537.36', '150.0.7871.129'),
+        { majorVersion: '150', fullVersion: '150.0.7871.129' }
+    );
+    // No Chrome token at all (a Firefox string, say) means nothing to derive.
+    assert.equal(chromeVersionsFromUserAgent('Mozilla/5.0 Firefox/140.0'), null);
+    // A nonsense full version falls back rather than being passed through.
+    assert.equal(
+        chromeVersionsFromUserAgent('Chrome/150.0.0.0', 'not-a-version').fullVersion,
+        '150.0.0.0'
+    );
+
+    const metadata = chromeUserAgentMetadata({
+        majorVersion: '150',
+        fullVersion: '150.0.7871.129',
+        platform: 'darwin',
+        architecture: 'arm64'
+    });
+    // The measured contradiction this exists to remove: Electron's own
+    // metadata reports Chromium with NO "Google Chrome" brand, which no real
+    // Chrome does — the tell that survived every UA-string fix.
+    const brands = metadata.brands.map((entry) => entry.brand);
+    assert.ok(brands.includes('Google Chrome'), 'a real Chrome reports itself');
+    assert.ok(brands.includes('Chromium'));
+    assert.equal(metadata.brands.every((entry) => entry.brand === 'Not;A=Brand'
+        || entry.version === '150'), true, 'every brand agrees with the UA string');
+    assert.equal(metadata.fullVersionList.find((entry) => entry.brand === 'Google Chrome').version,
+        '150.0.7871.129');
+    assert.equal(metadata.mobile, false);
+    for (const key of ['fullVersion', 'uaFullVersion', 'platform', 'platformVersion',
+        'architecture', 'model', 'bitness', 'wow64']) {
+        assert.equal(Object.hasOwn(metadata, key), false, key);
+    }
+});
+
+test('browser partitions are stable per profile and isolated across profiles', () => {
+    const first = normalizeBrowserProfileScope('11111111-1111-4111-8111-111111111111');
+    const same = normalizeBrowserProfileScope('11111111-1111-4111-8111-111111111111');
+    const second = normalizeBrowserProfileScope('22222222-2222-4222-8222-222222222222');
+    assert.equal(first, same);
+    assert.notEqual(first, second);
+    assert.match(first, /^[a-f0-9]{32}$/);
+    assert.notEqual(persistentPanelPartition(first), persistentPanelPartition(second));
+    assert.notEqual(externalBrowserPartition(first), externalBrowserPartition(second));
+    assert.notEqual(
+        incognitoPanelPartition(first, 'epoch-token-a'),
+        incognitoPanelPartition(first, 'epoch-token-b')
+    );
+    assert.notEqual(
+        incognitoExternalBrowserPartition(first, 'epoch-token-a'),
+        incognitoExternalBrowserPartition(first, 'epoch-token-b')
+    );
+    assert.notEqual(
+        incognitoExternalBrowserPartition(first, 'epoch-token-a'),
+        incognitoPanelPartition(first, 'epoch-token-a'),
+        'panel and desktop incognito jars never meet'
+    );
+    assert.equal(normalizeBrowserProfileScope('bad'), null);
+});
+
+test('the last incognito lease retires its epoch before asynchronous cleanup', async () => {
+    let serial = 0;
+    let finishCleanup;
+    const pool = createEphemeralPartitionPool({
+        createPartition: (scope) => `${scope}-epoch-${++serial}`,
+        prepare: (partition) => ({ partition }),
+        clear: () => new Promise((resolve) => { finishCleanup = resolve; })
+    });
+    const first = pool.acquire('profile-a');
+    const overlapping = pool.acquire('profile-a');
+    assert.equal(first.partition, overlapping.partition);
+    assert.equal(pool.current('profile-a').count, 2);
+    assert.equal(pool.release(first).retired, false);
+    const retired = pool.release(overlapping);
+    assert.equal(retired.retired, true);
+    assert.equal(pool.current('profile-a'), null);
+    const next = pool.acquire('profile-a');
+    assert.notEqual(next.partition, first.partition);
+    await Promise.resolve();
+    finishCleanup();
+    await retired.cleanup;
+    assert.equal(pool.current('profile-a').partition, next.partition);
+});
+
+test('the passkey account menu is bounded, filtered, and routes the chosen credential', () => {
+    const chosen = [];
+    const template = buildWebAuthnAccountMenuTemplate({
+        relyingPartyId: 'google.com',
+        accounts: [
+            { credentialId: 'cred-a', name: 'alex@example.com', displayName: 'Alex' },
+            { credentialId: 'cred-b', name: 'x'.repeat(300) },
+            { credentialId: 'cred-c', name: 'Line one\n\tLine two\u0000' },
+            { credentialId: '', name: 'no-credential' },
+            { name: 'also-no-credential' }
+        ]
+    }, (id) => chosen.push(id));
+
+    // Heading and separator, then only the accounts that can be chosen.
+    assert.equal(template[0].enabled, false);
+    assert.equal(template[0].label, 'Sign in to google.com as…');
+    assert.equal(template[1].type, 'separator');
+    assert.equal(template.length, 5);
+    assert.equal(template[2].label, 'Alex (alex@example.com)');
+    // Page-controlled text is clipped, and no descriptor carries a role.
+    assert.ok(template[3].label.length <= 80);
+    assert.equal(template[4].label, 'Line one Line two');
+    assert.equal(template.some((item) => 'role' in item), false);
+
+    template[2].click();
+    template[3].click();
+    template[4].click();
+    assert.deepEqual(chosen, ['cred-a', 'cred-b', 'cred-c']);
+
+    // No usable accounts leaves just the heading rows — the caller declines.
+    assert.equal(buildWebAuthnAccountMenuTemplate({ accounts: [] }, () => {}).length, 2);
+});
+
+test('the Touch ID authenticator is configured only where it can function', () => {
+    const calls = [];
+    const app = { configureWebAuthn: (options) => calls.push(options) };
+
+    // Not macOS, no API, or no entitlement group: inert.
+    assert.equal(configureWebAuthnPlatformAuthenticator(app, {
+        platform: 'win32', keychainAccessGroup: 'T.com.grid.app.webauthn'
+    }), false);
+    assert.equal(configureWebAuthnPlatformAuthenticator({}, {
+        platform: 'darwin', keychainAccessGroup: 'T.com.grid.app.webauthn'
+    }), false);
+    assert.equal(configureWebAuthnPlatformAuthenticator(app, {
+        platform: 'darwin', keychainAccessGroup: '   '
+    }), false);
+    assert.equal(calls.length, 0);
+
+    // macOS with a group from the signing environment: configured, trimmed.
+    assert.equal(configureWebAuthnPlatformAuthenticator(app, {
+        platform: 'darwin', keychainAccessGroup: ' T.com.grid.app.webauthn '
+    }), true);
+    assert.equal(calls[0].touchID.keychainAccessGroup, 'T.com.grid.app.webauthn');
+    assert.ok(calls[0].touchID.promptReason.includes('$1'));
+
+    // A refusing runtime is reported, not thrown.
+    assert.equal(configureWebAuthnPlatformAuthenticator({
+        configureWebAuthn() { throw new Error('unsigned build'); }
+    }, { platform: 'darwin', keychainAccessGroup: 'T.g' }), false);
+});
 
 test('session hardening is memoized per partition, not globally', () => {
     const made = new Map();
@@ -148,12 +382,22 @@ test('session hardening is memoized per partition, not globally', () => {
     assert.equal(first, harden('persist:one'));
 });
 
-test('session policy knobs match what each browsed surface needs', () => {
+test('session policy knobs match what each browsed surface needs', async () => {
     const made = new Map();
+    const mediaPrompts = [];
+    const displayPrompts = [];
     const harden = createBrowsedSessionHardener({
         fromPartition(partition) {
             if (!made.has(partition)) made.set(partition, fakeSession());
             return made.get(partition);
+        },
+        async requestMediaPermission(request) {
+            mediaPrompts.push(request);
+            return request.origin !== 'https://blocked.example';
+        },
+        async requestDisplayMedia(request) {
+            displayPrompts.push(request);
+            return { video: { id: 'screen:1:0', name: 'Screen 1' } };
         }
     });
 
@@ -161,13 +405,132 @@ test('session policy knobs match what each browsed surface needs', () => {
     // (its content view runs Chromium's PDF plugin, and browsing a local dev
     // server through it is supported).
     const popout = harden('persist:popout', {
-        allowFullscreen: true, blockLoopback: false, denyDownloads: false, restrictSchemes: false
+        allowFullscreen: true, allowMicrophone: true, allowCamera: true,
+        allowDisplayCapture: true,
+        blockLoopback: false, denyDownloads: false, restrictSchemes: false
     });
     assert.equal(popout.listeners.has('will-download'), false);
     assert.equal(popout.calls.before, 0);
     let granted = null;
     popout.permission(null, 'fullscreen', (value) => { granted = value; });
     assert.equal(granted, true);
+    popout.permission(
+        { getURL: () => 'https://calls.example/room' },
+        'media',
+        (value) => { granted = value; },
+        { mediaTypes: ['audio'], requestingUrl: 'https://calls.example/room' }
+    );
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(granted, true);
+    assert.equal(mediaPrompts.length, 1);
+    granted = null;
+    popout.permission(
+        null,
+        'media',
+        (value) => { granted = value; },
+        { mediaTypes: ['audio'], requestingUrl: 'https://calls.example/another-room' }
+    );
+    assert.equal(granted, true, 'an allowed origin does not prompt again this session');
+    assert.equal(mediaPrompts.length, 1);
+    assert.equal(mediaPrompts[0].origin, 'https://calls.example');
+    assert.deepEqual(mediaPrompts[0].mediaTypes, ['audio']);
+    assert.equal(
+        popout.check(null, 'media', 'https://calls.example', { mediaType: 'audio' }),
+        true,
+        'the allowed origin can keep using its microphone in this session'
+    );
+    assert.equal(
+        popout.check(null, 'media', 'https://other.example', { mediaType: 'audio' }),
+        false,
+        'a grant never crosses origins'
+    );
+    // Camera gets its own grant. Once audio and video are both granted, a mixed
+    // call request proceeds without a third prompt.
+    popout.permission(
+        null,
+        'media',
+        (value) => { granted = value; },
+        { mediaTypes: ['video'], requestingUrl: 'https://calls.example/room' }
+    );
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(granted, true);
+    assert.equal(mediaPrompts.length, 2);
+    assert.deepEqual(mediaPrompts[1].mediaTypes, ['video']);
+    assert.equal(
+        popout.check(null, 'media', 'https://calls.example', { mediaType: 'video' }),
+        true
+    );
+    popout.permission(
+        null,
+        'media',
+        (value) => { granted = value; },
+        { mediaTypes: ['audio', 'video'], requestingUrl: 'https://calls.example/room' }
+    );
+    assert.equal(granted, true);
+    assert.equal(mediaPrompts.length, 2);
+
+    // A fresh origin requesting both devices gets one combined local decision.
+    popout.permission(
+        null,
+        'media',
+        (value) => { granted = value; },
+        { mediaTypes: ['audio', 'video'], requestingUrl: 'https://meeting.example/room' }
+    );
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(granted, true);
+    assert.deepEqual(mediaPrompts.at(-1).mediaTypes, ['audio', 'video']);
+
+    // Empty and unknown media requests fail closed.
+    for (const mediaTypes of [[], undefined, ['audio', 'speaker']]) {
+        granted = null;
+        popout.permission(
+            null,
+            'media',
+            (value) => { granted = value; },
+            { mediaTypes, requestingUrl: 'https://calls.example/room' }
+        );
+        assert.equal(granted, false, JSON.stringify(mediaTypes));
+    }
+    assert.equal(mediaPrompts.length, 3);
+
+    // Display capture is a separate, gesture-bound source picker.
+    let displayStreams = null;
+    popout.display({
+        securityOrigin: 'https://calls.example',
+        userGesture: false,
+        videoRequested: true,
+        audioRequested: true
+    }, (value) => { displayStreams = value; });
+    assert.deepEqual(displayStreams, {}, 'a script-only display request never opens the picker');
+    popout.display({
+        securityOrigin: 'https://calls.example',
+        userGesture: true,
+        videoRequested: true,
+        audioRequested: true
+    }, (value) => { displayStreams = value; });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(displayStreams, { video: { id: 'screen:1:0', name: 'Screen 1' } });
+    assert.equal(displayPrompts.length, 1);
+    assert.equal(popout.displayOptions.useSystemPicker, true);
+
+    const deniedMicrophone = harden('persist:denied-microphone', { allowMicrophone: true });
+    deniedMicrophone.permission(
+        null,
+        'media',
+        (value) => { granted = value; },
+        { mediaTypes: ['audio'], requestingUrl: 'https://blocked.example/call' }
+    );
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(granted, false);
+    assert.equal(mediaPrompts.length, 4);
+    deniedMicrophone.permission(
+        null,
+        'media',
+        (value) => { granted = value; },
+        { mediaTypes: ['audio'], requestingUrl: 'https://blocked.example/retry' }
+    );
+    assert.equal(granted, false, 'a blocked site cannot spam native permission dialogs');
+    assert.equal(mediaPrompts.length, 4);
 
     // Every knob is independent, so a surface that refuses fullscreen still gets
     // the rest of the hardening. (The real panel now GRANTS fullscreen and
@@ -307,6 +670,20 @@ test('surface authorization checks window, panel and renderer generation', () =>
     registry.mint(other, 0);
     assert.equal(registry.releaseOwner(other).length, 1);
     assert.equal(registry.size, 1);
+});
+
+test('the registry enumerates live records for whole-jar operations', () => {
+    const { registry } = makeRegistry();
+    const first = registry.mint('window-a', 1);
+    const second = registry.mint('window-b', 1);
+    assert.deepEqual(
+        registry.all().map((record) => record.surfaceId).sort(),
+        [first.surfaceId, second.surfaceId].sort()
+    );
+    // A copy: releasing while walking the snapshot must be safe, and the
+    // released record no longer appears on the next ask.
+    for (const record of registry.all()) registry.release(record.surfaceId);
+    assert.deepEqual(registry.all(), []);
 });
 
 test('surface caps are enforced per window and globally', () => {
@@ -577,18 +954,23 @@ test('the guest context menu offers a link group only for a URL a guest may open
     // written to the clipboard and handed to the window opener.
     const template = buildGuestMenuTemplate({ linkURL: 'example.com/x' }, PANEL_SURFACE);
     assert.equal(menuItem(template, GUEST_MENU_ITEM.OPEN_LINK).url, 'https://example.com/x');
+    assert.equal(menuItem(template, GUEST_MENU_ITEM.OPEN_LINK).label, 'Open link in new tab');
+    assert.equal(
+        menuItem(template, GUEST_MENU_ITEM.OPEN_LINK_WINDOW).label,
+        'Open link in new browser window'
+    );
     assert.equal(menuItem(template, GUEST_MENU_ITEM.COPY_LINK).url, 'https://example.com/x');
-    // Deliberately no "open in a new panel": a panel is placeable geometry, and
-    // the popup handler already refuses to let a page mint one.
+    // A tab stays inside the existing panel; page content still cannot mint
+    // another placeable panel in the user's world.
     assert.equal(menuIds(template).some((id) => /panel/.test(id)), false);
 });
 
-test('a shared guest cannot escape its temporary session through external-open menu items', () => {
+test('a shared guest opens links as tabs without escaping its temporary session', () => {
     const surface = {
         ...PANEL_SURFACE,
         canPopOut: false,
         allowDownloads: false,
-        allowExternalOpen: false
+        allowOpen: true
     };
     const template = buildGuestMenuTemplate({
         linkURL: 'https://example.com/account',
@@ -596,8 +978,16 @@ test('a shared guest cannot escape its temporary session through external-open m
         hasImageContents: true,
         srcURL: 'https://example.com/private.png'
     }, surface);
-    assert.equal(menuItem(template, GUEST_MENU_ITEM.OPEN_LINK), undefined);
-    assert.equal(menuItem(template, GUEST_MENU_ITEM.OPEN_IMAGE), undefined);
+    assert.equal(menuItem(template, GUEST_MENU_ITEM.OPEN_LINK).label, 'Open link in new tab');
+    assert.equal(menuItem(template, GUEST_MENU_ITEM.OPEN_IMAGE).label, 'Open image in new tab');
+    assert.equal(
+        menuItem(template, GUEST_MENU_ITEM.OPEN_LINK_WINDOW).label,
+        'Open link in new browser window'
+    );
+    assert.equal(
+        menuItem(template, GUEST_MENU_ITEM.OPEN_IMAGE_WINDOW).label,
+        'Open image in new browser window'
+    );
     assert.equal(menuItem(template, GUEST_MENU_ITEM.POP_OUT), undefined);
     assert.equal(menuItem(template, GUEST_MENU_ITEM.SAVE_IMAGE), undefined);
     assert.notEqual(menuItem(template, GUEST_MENU_ITEM.COPY_LINK), undefined);
@@ -608,6 +998,10 @@ test('the image group needs a real image, and Save obeys the download policy', (
     const image = { mediaType: 'image', hasImageContents: true, srcURL: 'https://cdn.example/a.png' };
     const shown = buildGuestMenuTemplate(image, PANEL_SURFACE);
     assert.equal(menuItem(shown, GUEST_MENU_ITEM.OPEN_IMAGE).url, 'https://cdn.example/a.png');
+    assert.equal(
+        menuItem(shown, GUEST_MENU_ITEM.OPEN_IMAGE_WINDOW).url,
+        'https://cdn.example/a.png'
+    );
     assert.equal(menuItem(shown, GUEST_MENU_ITEM.COPY_IMAGE_ADDRESS).url, 'https://cdn.example/a.png');
     assert.equal(menuItem(shown, GUEST_MENU_ITEM.SAVE_IMAGE).url, 'https://cdn.example/a.png');
 
@@ -682,6 +1076,32 @@ test('each browsed surface offers only its own handoff', () => {
     });
     assert.notEqual(menuItem(popOut, GUEST_MENU_ITEM.POP_IN), undefined);
     assert.equal(menuItem(popOut, GUEST_MENU_ITEM.POP_OUT), undefined);
+});
+
+test('a desktop browser context menu offers both a tab and an explicit window', () => {
+    const template = buildGuestMenuTemplate({
+        linkURL: 'https://example.com/page',
+        mediaType: 'image',
+        hasImageContents: true,
+        srcURL: 'https://example.com/image.png'
+    }, {
+        kind: 'window',
+        canGoBack: false,
+        canGoForward: false,
+        canPopIn: true,
+        allowDownloads: true,
+        allowOpenWindow: true
+    });
+    assert.equal(menuItem(template, GUEST_MENU_ITEM.OPEN_LINK).label, 'Open link in new tab');
+    assert.equal(
+        menuItem(template, GUEST_MENU_ITEM.OPEN_LINK_WINDOW).label,
+        'Open link in new browser window'
+    );
+    assert.equal(menuItem(template, GUEST_MENU_ITEM.OPEN_IMAGE).label, 'Open image in new tab');
+    assert.equal(
+        menuItem(template, GUEST_MENU_ITEM.OPEN_IMAGE_WINDOW).label,
+        'Open image in new browser window'
+    );
 });
 
 test('no menu descriptor ever carries a role', () => {

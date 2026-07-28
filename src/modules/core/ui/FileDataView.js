@@ -1377,7 +1377,6 @@ export function createDataManagerView(grid, {
     root.className = 'file-data-manager';
     const tabs = [
         ['overview', 'Overview'],
-        ['space-files', 'Space Files'],
         ['previews', 'Previews'],
         ['storage-rules', 'Storage Rules']
     ];
@@ -1399,8 +1398,7 @@ export function createDataManagerView(grid, {
             tabButton.tabIndex = tabId === current ? 0 : -1;
         }
         body.firstElementChild?._disposeFileDataView?.();
-        if (current === 'space-files') body.replaceChildren(createSpaceFilesPane(grid));
-        else if (current === 'previews') body.replaceChildren(createPreviewSettingsPane(grid, notify));
+        if (current === 'previews') body.replaceChildren(createPreviewSettingsPane(grid, notify));
         else if (current === 'storage-rules') body.replaceChildren(createStorageRulesPane(grid, notify));
         else body.replaceChildren(createOverviewPane(grid));
         onTabChange?.(current);
