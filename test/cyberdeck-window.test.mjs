@@ -57,6 +57,7 @@ import {
     setMediaVolume
 } from '../src/core/mediaVolume.js';
 import { SettingsRegistry } from '../src/modules/core/ui/SettingsRegistry.js';
+import { ModuleActionsRegistry } from '../src/modules/core/ui/ModuleActionsRegistry.js';
 import { AvatarEntity } from '../src/modules/core/presence/entities/AvatarEntity.js';
 import { PresenceManager } from '../src/modules/core/presence/PresenceManager.js';
 
@@ -1081,12 +1082,101 @@ test('right-clicking an external module exposes a confirmed related-data reset',
     });
     const event = row.dispatch('contextmenu', { clientX: 12, clientY: 34 });
     assert.equal(event.defaultPrevented, true);
-    assert.match(menu?.[0]?.label || '', /Clear related data for ext\.durable/);
+    assert.equal(menu?.[0]?.header, 'ext.durable');
+    assert.match(menu?.[1]?.label || '', /Clear related data for ext\.durable/);
 
-    menu[0].action();
+    menu[1].action();
     await new Promise((resolve) => setImmediate(resolve));
     assert.equal(clearedId, 'ext.durable');
     assert.ok(notifications.some((text) => /related data cleared/.test(text)));
+});
+
+test('module rows surface registered actions as a launch button and right-click entries', (t) => {
+    const { cyberdeck, grid } = createHarness(t);
+    let menu = null;
+    const ran = [];
+    const notifications = [];
+    const originalGet = grid.modules.get.bind(grid.modules);
+    grid.modules.get = (id) => {
+        if (id === 'core.ui') {
+            return {
+                api: {
+                    showContextMenu(_x, _y, items) { menu = items; },
+                    showNotification(text) { notifications.push(text); },
+                    // The deck resolves the run through the live registry;
+                    // 'ext.tool:gone' plays a stale entry that vanished.
+                    runModuleAction(actionId) {
+                        ran.push(actionId);
+                        return actionId !== 'ext.tool:gone';
+                    }
+                }
+            };
+        }
+        return originalGet(id);
+    };
+
+    const moduleActions = [
+        {
+            id: 'ext.tool:open', label: 'Open Tool', icon: '🚀',
+            description: 'The main window', primary: true, order: 1000, owner: 'ext.tool'
+        },
+        {
+            id: 'ext.tool:gone', label: 'Old Action', icon: '⚙',
+            description: '', primary: false, order: 1000, owner: 'ext.tool'
+        }
+    ];
+    const rowData = {
+        id: 'ext.tool',
+        state: 'active',
+        manifest: { type: 'user' },
+        isCore: false,
+        installKind: 'url',
+        source: '/modules/tool.js',
+        installed: true
+    };
+    const row = cyberdeck._buildModuleRow(rowData, { moduleActions });
+
+    // Rows without a reorder handle are [dot, main, actions]; the launch
+    // button for the top (primary) action leads the action strip.
+    const launch = row.children[2].children[0];
+    assert.equal(launch.textContent, '🚀');
+    assert.equal(launch.title, 'Open Tool — The main window');
+    assert.match(row.dataset.searchText, /open tool/);
+    launch.onclick({ stopPropagation() {} });
+    assert.deepEqual(ran, ['ext.tool:open']);
+
+    const event = row.dispatch('contextmenu', { clientX: 5, clientY: 6 });
+    assert.equal(event.defaultPrevented, true);
+    assert.equal(menu[0].header, 'ext.tool');
+    assert.equal(menu[1].label, 'Open Tool');
+    assert.equal(menu[2].label, 'Old Action');
+    assert.equal(menu[3].separator, true);
+    assert.match(menu[4].label, /Clear related data for ext\.tool/);
+
+    // A stale entry reports instead of silently doing nothing.
+    menu[2].action();
+    assert.deepEqual(ran, ['ext.tool:open', 'ext.tool:gone']);
+    assert.ok(notifications.some((text) => /no longer available/.test(text)));
+
+    // A paused module keeps its registrations, but its row stops offering
+    // them: no launch button, and the menu falls back to maintenance only.
+    const paused = cyberdeck._buildModuleRow(
+        { ...rowData, state: 'disabled' }, { moduleActions });
+    assert.equal(paused.children[2].children[0].textContent, '▶');
+    paused.dispatch('contextmenu', { clientX: 5, clientY: 6 });
+    assert.equal(menu[0].header, 'ext.tool');
+    assert.match(menu[1].label, /Clear related data/);
+
+    // A core row with nothing registered keeps the browser's own menu.
+    const bare = cyberdeck._buildModuleRow({
+        id: 'core.scene',
+        state: 'active',
+        manifest: {},
+        isCore: true,
+        installed: false
+    }, {});
+    const bareEvent = bare.dispatch('contextmenu', { clientX: 5, clientY: 6 });
+    assert.equal(bareEvent.defaultPrevented, false);
 });
 
 function makeTextFile(name, source, webkitRelativePath = '') {
@@ -4717,6 +4807,136 @@ test('Settings sections require an owner and a usable definition', (t) => {
         { id: 'ext.demo:options', label: 'Second', render: () => {} }, { owner: 'ext.other' }),
     null, 'a second owner cannot silently take over a section id');
     assert.equal(registry.getSection('ext.demo:options').label, 'First');
+});
+
+function moduleActionsGrid() {
+    const unloadListeners = new Set();
+    const emitted = [];
+    const notifications = [];
+    const states = new Map();
+    const grid = {
+        modules: {
+            get: (id) => id === 'core.ui'
+                ? { api: { showNotification: (text) => notifications.push(text) } }
+                : null,
+            getState: (id) => states.get(id),
+            on: (event, listener) => {
+                if (event === 'module:unloaded') unloadListeners.add(listener);
+            },
+            off: (event, listener) => unloadListeners.delete(listener),
+            emit: (event, payload) => emitted.push({ event, payload })
+        }
+    };
+    return { grid, unloadListeners, emitted, notifications, states };
+}
+
+test('Module actions survive a core.ui reload, gate on an active owner, and leave with their module', (t) => {
+    const { grid, unloadListeners, emitted, states } = moduleActionsGrid(t);
+    states.set('ext.demo', 'active');
+
+    const registry = new ModuleActionsRegistry(grid);
+    registry.init();
+    let runs = 0;
+    registry.registerAction({
+        id: 'ext.demo:open',
+        label: 'Open Demo',
+        primary: true,
+        run: () => { runs++; }
+    }, { owner: 'ext.demo' });
+    assert.deepEqual(emitted.at(-1), {
+        event: 'module-actions:changed',
+        payload: { type: 'registered', id: 'ext.demo:open', owner: 'ext.demo' }
+    });
+
+    assert.equal(registry.runAction('ext.demo:open'), true);
+    assert.equal(runs, 1);
+
+    // Disable keeps the registration but must refuse to run it.
+    states.set('ext.demo', 'disabled');
+    assert.equal(registry.runAction('ext.demo:open'), false);
+    assert.equal(runs, 1);
+    states.set('ext.demo', 'active');
+
+    // core.ui hot reload: the module never re-registers, so the entry must
+    // ride across on captured state and stay runnable.
+    const carried = registry.captureState();
+    registry.destroy();
+    const reloaded = new ModuleActionsRegistry(grid);
+    reloaded.init(carried);
+    assert.deepEqual(reloaded.listSummaries().map((action) => action.id), ['ext.demo:open']);
+    assert.equal(reloaded.runAction('ext.demo:open'), true);
+    assert.equal(runs, 2);
+
+    // The owning module unloading takes its actions with it.
+    for (const listener of unloadListeners) listener({ id: 'ext.demo' });
+    assert.deepEqual(reloaded.listActions(), []);
+    assert.equal(reloaded.runAction('ext.demo:open'), false);
+});
+
+test('Module actions require an owner and a usable definition, and sort primary first', (t) => {
+    const { grid } = moduleActionsGrid(t);
+    const registry = new ModuleActionsRegistry(grid);
+    registry.init();
+
+    assert.throws(() => registry.registerAction(
+        { id: 'ext.demo:open', label: 'Open', run: () => {} }),
+    /require an exact owner module id/);
+    assert.throws(() => registry.registerAction(
+        { id: 'ext.demo:open', label: 'Open' }, { owner: 'ext.demo' }),
+    /requires a run/);
+    assert.throws(() => registry.registerAction(
+        { id: 'ext.demo:open', run: () => {} }, { owner: 'ext.demo' }),
+    /requires a label/);
+    assert.throws(() => registry.registerAction(
+        { id: 'Ext.Demo', label: 'Open', run: () => {} }, { owner: 'ext.demo' }),
+    /action ids must be lowercase/);
+    assert.throws(() => registry.registerAction(
+        { id: 'ext.demo:open', label: 'Open', run: () => {} }, { owner: 'core.ui' }),
+    /reserved/);
+
+    registry.registerAction(
+        { id: 'ext.demo:open', label: 'First', run: () => {} }, { owner: 'ext.demo' });
+    assert.equal(registry.registerAction(
+        { id: 'ext.demo:open', label: 'Second', run: () => {} }, { owner: 'ext.other' }),
+    null, 'a second owner cannot silently take over an action id');
+    assert.equal(registry.getAction('ext.demo:open').label, 'First');
+
+    // The primary action leads regardless of order, so the deck's launch
+    // button is always the module's headline entry.
+    registry.registerAction(
+        { id: 'ext.demo:early', label: 'Early', order: 1, run: () => {} },
+        { owner: 'ext.demo' });
+    registry.registerAction(
+        { id: 'ext.demo:main', label: 'Main', primary: true, run: () => {} },
+        { owner: 'ext.demo' });
+    assert.deepEqual(registry.listActions().map((action) => action.id),
+        ['ext.demo:main', 'ext.demo:early', 'ext.demo:open']);
+});
+
+test('A module action that throws or rejects is contained and reported', async (t) => {
+    const { grid, notifications, states } = moduleActionsGrid(t);
+    states.set('ext.demo', 'active');
+    const registry = new ModuleActionsRegistry(grid);
+    registry.init();
+
+    registry.registerAction({
+        id: 'ext.demo:sync',
+        label: 'Sync Boom',
+        run: () => { throw new Error('sync failure'); }
+    }, { owner: 'ext.demo' });
+    registry.registerAction({
+        id: 'ext.demo:async',
+        label: 'Async Boom',
+        run: async () => { throw new Error('async failure'); }
+    }, { owner: 'ext.demo' });
+
+    assert.equal(registry.runAction('ext.demo:sync'), true,
+        'the action existed and was invoked; the failure is contained');
+    assert.ok(notifications.some((text) => /Sync Boom failed: sync failure/.test(text)));
+
+    assert.equal(registry.runAction('ext.demo:async'), true);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.ok(notifications.some((text) => /Async Boom failed: async failure/.test(text)));
 });
 
 test('Escape menu exposes session actions and gates profile deletion on the exact display name', async (t) => {
