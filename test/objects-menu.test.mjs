@@ -3337,6 +3337,32 @@ test('Objects library places primitives three metres in front through the undoab
         assert.equal(sphere.classList.contains('busy'), false);
     });
 
+test('Objects library spawn position preserves the full three-metre camera ray', (t) => {
+    const harness = createHarness(t);
+    harness.modulesById.set('core.scene', {
+        camera: {
+            position: new THREE.Vector3(1, 1.6, 3),
+            getWorldDirection(target) {
+                return target.set(1, -2, -2);
+            }
+        }
+    });
+
+    const position = harness.menu._librarySpawnPosition();
+    const offset = new THREE.Vector3(
+        position.x - 1,
+        position.y - 1.6,
+        position.z - 3
+    );
+
+    assert.ok(Math.abs(offset.length() - 3) < 1e-12);
+    assert.ok(offset.clone().normalize().distanceTo(
+        new THREE.Vector3(1, -2, -2).normalize()
+    ) < 1e-12);
+    assert.ok(position.y < 0.5,
+        'downward camera rays are not moved off-axis by a floor clamp');
+});
+
 test('file-size sorting is numeric, preserves zero, and keeps unknown sizes last', () => {
     const entities = [
         makeEntity('unknown-file', 'core:file', { name: 'Alpha unknown' }),
@@ -3588,6 +3614,25 @@ test('object rows synchronize click, modifier, shift-range, marquee, and drag se
     assert.equal(prevented, 3,
         'the list and the shared delete handler both consume the destructive key');
 
+    // Library controls still block world input, but never run hierarchy actions.
+    root.querySelectorAll('.objects-menu-tab')[1].dispatch('click');
+    const libraryItem = root.querySelector('.objects-menu-library-item');
+    root.dispatch('keydown', {
+        key: 'Delete', code: 'Delete', target: libraryItem, preventDefault() { prevented++; }
+    });
+    assert.deepEqual(deleteRequests, [['a', 'b', 'c']],
+        'Delete from the Library does not remove the hierarchy selection');
+    harness.menu._setSelectedEntityIds([]);
+    root.dispatch('keydown', {
+        key: 'a', ctrlKey: true, target: libraryItem, preventDefault() { prevented++; }
+    });
+    assert.deepEqual([...selection.keys()], [],
+        'Ctrl/Cmd+A from the Library does not select hidden hierarchy rows');
+
+    root.querySelectorAll('.objects-menu-tab')[0].dispatch('click');
+    root.dispatch('keydown', {
+        key: 'a', ctrlKey: true, target: list, preventDefault() { prevented++; }
+    });
     root.dispatch('keydown', { key: 'a', ctrlKey: true, shiftKey: true, target: list });
     assert.deepEqual([...selection.keys()], []);
     assert.equal(root._objectsMenuState.selectionAnchorId, null);
