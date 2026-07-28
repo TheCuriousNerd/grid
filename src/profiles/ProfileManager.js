@@ -151,6 +151,28 @@ function validateVault(raw) {
 export class HttpProfileTransport {
     constructor(location = window.location) {
         this.apiBase = resolveStorageApiBase(location);
+        // The machine-wide settings route lives beside /api/storage on the
+        // same server, so it shares the storage base's origin resolution.
+        this.appSettingsUrl = this.apiBase.replace(/\/api\/storage$/, '/api/app-settings');
+    }
+
+    async loadAppSettings() {
+        const response = await fetch(this.appSettingsUrl);
+        if (!response.ok) throw new Error(`App settings returned ${response.status}`);
+        return await response.json();
+    }
+
+    async saveAppSettings(settings) {
+        const response = await fetch(this.appSettingsUrl, {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(settings)
+        });
+        const result = await response.json().catch(() => ({}));
+        if (!response.ok || result.error) {
+            throw new Error(result.error || `App settings returned ${response.status}`);
+        }
+        return result;
     }
 
     async load(filename) {
@@ -267,6 +289,37 @@ export class ProfileManager {
 
     getLastUsedProfileId() {
         return this.index.lastUsedId || null;
+    }
+
+    // --- Machine-wide app settings ---
+    //
+    // Mobile access configures the running server itself — whether phones on
+    // the user's own network or tailnet may connect while Grid runs — so it is
+    // one document for the whole install, shared by every profile, and
+    // deliberately not part of any profile's settings.
+
+    // True/false when the backend answered; null when it could not (an older
+    // server, or no reachable transport), which hides the gate's switch.
+    async readMobileAccess() {
+        if (typeof this.transport?.loadAppSettings !== 'function') return null;
+        try {
+            const settings = await this.transport.loadAppSettings();
+            return settings?.mobileAccess === true;
+        } catch {
+            return null;
+        }
+    }
+
+    // Throws when the backend refuses — a remote client may read the switch
+    // but only the host machine's own renderer may flip it.
+    async setMobileAccess(enabled) {
+        if (typeof this.transport?.saveAppSettings !== 'function') {
+            throw new Error('App settings are unavailable');
+        }
+        const result = await this.transport.saveAppSettings({
+            mobileAccess: enabled === true
+        });
+        return result?.mobileAccess === true;
     }
 
     // --- Startup discoverability ---

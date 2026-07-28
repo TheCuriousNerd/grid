@@ -30,6 +30,11 @@ const TAP_SLOP_PX = 10;
 const TAP_MAX_MS = 500;
 const DOUBLE_TAP_SLOP_PX = 24;
 const DOUBLE_TAP_MAX_MS = 500;
+// A touch that stays put this long is a deliberate press, not a slow tap. It
+// replays the desktop right-click contract, which is how touch reaches the
+// world context menus. Long enough that a hesitant tap or a thumb settling
+// onto the joystick does not open a menu; short enough to not feel stuck.
+const LONG_PRESS_MS = 550;
 
 // Which control a touch drives, decided from its starting point.
 export function classifyTouchZone(x, y, width, height, edgeStrip = EDGE_STRIP_PX) {
@@ -72,13 +77,18 @@ export class TouchControls {
         lookSensitivity = 1,
         resolveCanvas = null,
         now = () => globalThis.performance?.now?.() ?? Date.now(),
-        createMouseEvent = null
+        createMouseEvent = null,
+        setTimeoutFn = (...args) => globalThis.setTimeout?.(...args),
+        clearTimeoutFn = (...args) => globalThis.clearTimeout?.(...args)
     } = {}) {
         this.controller = controller;
         this.document = documentRef;
         this.view = view;
         this.lookSensitivity = lookSensitivity;
         this.now = now;
+        // Injected so tests can fire a long press without waiting on a clock.
+        this.setTimeoutFn = setTimeoutFn;
+        this.clearTimeoutFn = clearTimeoutFn;
         this.createMouseEvent = createMouseEvent || ((type, init) => {
             const MouseEventCtor = this.view?.MouseEvent || globalThis.MouseEvent;
             return MouseEventCtor ? new MouseEventCtor(type, init) : null;
@@ -87,6 +97,14 @@ export class TouchControls {
         // core.scene, so there is no renderer to point at during construction.
         this.resolveCanvas = resolveCanvas;
         this.enabled = false;
+
+        // Interact mode turns the whole screen into a synthetic mouse: one
+        // touch drives mousedown/mousemove/mouseup drags so objects can be
+        // grabbed, box-selected, and dropped exactly like the desktop pointer.
+        // Navigation gestures are parked while it is on. The mobile
+        // counterpart of the desktop free-look toggle, and toggled the same
+        // way — double-tap on empty world space — plus the on-screen button.
+        this.interactMode = false;
 
         // touch identifier -> gesture. Tracking by identifier is what lets the
         // joystick and a look drag coexist; indexing into event.touches would
@@ -98,6 +116,7 @@ export class TouchControls {
         this.stickBase = null;
         this.stickKnob = null;
         this.liftBadge = null;
+        this.modeButton = null;
         this.styleTag = null;
 
         this._onTouchStart = this._handleTouchStart.bind(this);
@@ -136,6 +155,7 @@ export class TouchControls {
         this.stickBase = null;
         this.stickKnob = null;
         this.liftBadge = null;
+        this.modeButton = null;
         this.styleTag = null;
     }
 
@@ -172,7 +192,7 @@ export class TouchControls {
             // multi-touch intent; otherwise lifting the first finger would
             // replay an unintended world click behind the UI.
             for (const gesture of this.gestures.values()) {
-                gesture.tapEligible = false;
+                this._suppressGesture(gesture);
             }
             return;
         }
@@ -181,7 +201,8 @@ export class TouchControls {
         const candidates = [...event.changedTouches]
             .map((touch) => ({
                 touch,
-                kind: classifyTouchZone(
+                // Interact mode has no zones: every owned touch is the cursor.
+                kind: this.interactMode ? 'cursor' : classifyTouchZone(
                     touch.clientX,
                     touch.clientY,
                     width,
@@ -198,27 +219,42 @@ export class TouchControls {
         if (multiTouchIntent) {
             this.lastTap = null;
             for (const gesture of this.gestures.values()) {
-                gesture.tapEligible = false;
+                this._suppressGesture(gesture);
             }
         }
 
         for (const { touch, kind } of candidates) {
             // One gesture of each kind at a time. A second finger in the look
             // zone is a pinch we do not implement; ignoring it is better than
-            // letting it fight the first for the camera.
+            // letting it fight the first for the camera. In interact mode the
+            // same rule leaves exactly one finger holding the cursor.
             if ([...this.gestures.values()].some((g) => g.kind === kind)) continue;
 
-            this.gestures.set(touch.identifier, {
+            const gesture = {
                 kind,
                 startX: touch.clientX,
                 startY: touch.clientY,
                 startedAt: this.now(),
                 tapEligible: !multiTouchIntent,
+                // Multi-touch intent also rules out promoting this touch into
+                // a synthetic drag later; tapEligible alone cannot carry that,
+                // because ordinary drag movement clears it too.
+                suppressed: multiTouchIntent,
+                dragging: false,
+                longPressed: false,
+                longPressTimer: null,
                 originX: touch.clientX,
                 originY: touch.clientY,
                 lastX: touch.clientX,
                 lastY: touch.clientY
-            });
+            };
+            this.gestures.set(touch.identifier, gesture);
+            if (gesture.tapEligible) {
+                gesture.longPressTimer = this.setTimeoutFn(
+                    () => this._fireLongPress(touch.identifier),
+                    LONG_PRESS_MS
+                );
+            }
 
             if (kind === 'move') this._showStick(touch.clientX, touch.clientY);
         }
@@ -226,7 +262,7 @@ export class TouchControls {
         // Cover two tracked control zones in case a future caller supplies no
         // event.touches list and candidates were classified separately.
         if (this.gestures.size > 1) {
-            for (const gesture of this.gestures.values()) gesture.tapEligible = false;
+            for (const gesture of this.gestures.values()) this._suppressGesture(gesture);
         }
 
         if (this.gestures.size > 0) {
@@ -255,10 +291,21 @@ export class TouchControls {
                 touch.clientY - gesture.startY
             ) > TAP_SLOP_PX) {
                 gesture.tapEligible = false;
+                // Real movement means a drag, not a press.
+                this._cancelLongPress(gesture);
+            }
+
+            // A fired long press consumed this touch: the context menu is up
+            // and the finger resting on the glass must not keep steering.
+            if (gesture.longPressed) {
+                gesture.lastX = touch.clientX;
+                gesture.lastY = touch.clientY;
+                continue;
             }
 
             if (gesture.kind === 'move') this._updateStick(gesture, touch);
             else if (gesture.kind === 'look') this._updateLook(gesture, touch);
+            else if (gesture.kind === 'cursor') this._updateCursor(gesture, touch);
             else this._updateLift(gesture, touch);
 
             gesture.lastX = touch.clientX;
@@ -277,6 +324,7 @@ export class TouchControls {
             if (!gesture) continue;
             claimed = true;
             this.gestures.delete(touch.identifier);
+            this._cancelLongPress(gesture);
             const endedAt = this.now();
             const shouldClick = event.type !== 'touchcancel' &&
                 gesture.tapEligible &&
@@ -290,6 +338,22 @@ export class TouchControls {
                 this.controller?.setActionState('up', false);
                 this.controller?.setActionState('down', false);
                 this._hideLift();
+            } else if (gesture.kind === 'cursor' && gesture.dragging) {
+                // The desktop drag contract ends in mouseup and then a click
+                // on the same element, which the drag state machines expect
+                // and swallow. touchcancel gets the same closure: leaving a
+                // drag without its mouseup would strand the carried object on
+                // the cursor until some later unrelated press.
+                this._dispatchCursorEvent('mouseup', touch.clientX, touch.clientY, {
+                    button: 0,
+                    buttons: 0
+                });
+                this._dispatchCursorEvent('click', touch.clientX, touch.clientY, {
+                    button: 0,
+                    buttons: 0
+                });
+                this.lastTap = null;
+                continue;
             }
 
             if (shouldClick) this._dispatchTap(touch, endedAt);
@@ -349,6 +413,136 @@ export class TouchControls {
         }
     }
 
+    // Swap between driving the avatar and driving a synthetic mouse cursor.
+    // Session state on purpose: navigation is the base posture, exactly like
+    // desktop free-look, so a fresh boot always starts in it.
+    setInteractMode(enabled) {
+        const next = enabled === true;
+        if (next === this.interactMode) return;
+        // End whatever the old mode was holding first — including an active
+        // synthetic drag, which must not survive into the other mode.
+        this._releaseAll();
+        this.interactMode = next;
+        this._paintModeButton();
+    }
+
+    // A gesture that can no longer be a tap, a long press, or become a drag —
+    // another finger arrived, or UI was touched mid-sequence. Already-running
+    // drags keep running: a second knuckle brushing the glass must not drop
+    // the object being carried.
+    _suppressGesture(gesture) {
+        gesture.tapEligible = false;
+        if (!gesture.dragging) gesture.suppressed = true;
+        this._cancelLongPress(gesture);
+    }
+
+    _cancelLongPress(gesture) {
+        if (gesture.longPressTimer === null || gesture.longPressTimer === undefined) return;
+        this.clearTimeoutFn(gesture.longPressTimer);
+        gesture.longPressTimer = null;
+    }
+
+    _fireLongPress(identifier) {
+        const gesture = this.gestures.get(identifier);
+        if (!gesture || !gesture.tapEligible || gesture.longPressed) return;
+        gesture.longPressed = true;
+        gesture.tapEligible = false;
+        gesture.longPressTimer = null;
+        gesture.suppressed = true;
+        // The still finger may be parked on the joystick or an edge strip.
+        // Release those holds before the menu opens over them.
+        this._releaseGestureControls(gesture);
+        this.lastTap = null;
+        this._dispatchRightClick(gesture.lastX, gesture.lastY);
+        // A menu appearing under a finger that never moved needs an
+        // acknowledgment the eyes may miss. No-op where unsupported.
+        this.view?.navigator?.vibrate?.(20);
+    }
+
+    _releaseGestureControls(gesture) {
+        if (gesture.kind === 'move') {
+            this.controller?.setMoveAxis(0, 0);
+            this.controller?.setActionState('sprint', false);
+            this._hideStick();
+        } else if (gesture.kind === 'lift') {
+            this.controller?.setActionState('up', false);
+            this.controller?.setActionState('down', false);
+            this._hideLift();
+        }
+    }
+
+    // The desktop world menus open on a right mousedown/mouseup pair whose
+    // pointer never traveled, dispatched on the canvas; contextmenu follows
+    // for anyone observing the native sequence. Replaying exactly that keeps
+    // the scene's raycast, the entity/world menu split, and every listener
+    // order identical to a physical right click.
+    _dispatchRightClick(x, y) {
+        const canvas = this.resolveCanvas?.();
+        if (!canvas?.dispatchEvent) return;
+        const common = {
+            bubbles: true,
+            cancelable: true,
+            view: this.view,
+            detail: 1,
+            clientX: x,
+            clientY: y,
+            button: 2
+        };
+        for (const [type, buttons] of [
+            ['mousedown', 2],
+            ['mouseup', 0],
+            ['contextmenu', 0]
+        ]) {
+            const event = this.createMouseEvent?.(type, { ...common, buttons });
+            if (event) canvas.dispatchEvent(event);
+        }
+    }
+
+    // Interact mode's finger-as-mouse. The mousedown is deferred until the
+    // touch commits to being a drag: a tap keeps the established replay-at-
+    // release path, and a long press must not have already pressed a button
+    // when the menu opens. When the drag does start, the mousedown lands on
+    // the original touch point so it grabs what the finger first covered.
+    _updateCursor(gesture, touch) {
+        if (!gesture.dragging) {
+            if (gesture.suppressed) return;
+            const moved = Math.hypot(
+                touch.clientX - gesture.startX,
+                touch.clientY - gesture.startY
+            ) > TAP_SLOP_PX;
+            if (!moved) return;
+            gesture.dragging = true;
+            this.lastTap = null;
+            this._dispatchCursorEvent('mousedown', gesture.startX, gesture.startY, {
+                button: 0,
+                buttons: 1
+            });
+        }
+        this._dispatchCursorEvent('mousemove', touch.clientX, touch.clientY, {
+            button: 0,
+            buttons: 1,
+            // Some interaction paths read movement deltas rather than client
+            // coordinates; give the synthetic stream both.
+            movementX: touch.clientX - gesture.lastX,
+            movementY: touch.clientY - gesture.lastY
+        });
+    }
+
+    _dispatchCursorEvent(type, x, y, extra = {}) {
+        const canvas = this.resolveCanvas?.();
+        if (!canvas?.dispatchEvent) return;
+        const event = this.createMouseEvent?.(type, {
+            bubbles: true,
+            cancelable: true,
+            view: this.view,
+            detail: 1,
+            clientX: x,
+            clientY: y,
+            ...extra
+        });
+        if (event) canvas.dispatchEvent(event);
+    }
+
     _updateStick(gesture, touch) {
         // Follow the thumb once it passes full deflection. Without this the
         // stick runs out of travel exactly when the player is trying hardest
@@ -388,6 +582,22 @@ export class TouchControls {
     }
 
     _releaseAll() {
+        for (const gesture of this.gestures.values()) {
+            this._cancelLongPress(gesture);
+            // Close out a live synthetic drag: the drag state machines listen
+            // for a real mouseup and would otherwise keep carrying the object
+            // after a disable or mode swap mid-drag.
+            if (gesture.kind === 'cursor' && gesture.dragging) {
+                this._dispatchCursorEvent('mouseup', gesture.lastX, gesture.lastY, {
+                    button: 0,
+                    buttons: 0
+                });
+                this._dispatchCursorEvent('click', gesture.lastX, gesture.lastY, {
+                    button: 0,
+                    buttons: 0
+                });
+            }
+        }
         this.gestures.clear();
         this.lastTap = null;
         this.controller?.setMoveAxis(0, 0);
@@ -429,6 +639,21 @@ export class TouchControls {
                 background: rgba(0,0,0,0.35); color: rgba(255,255,255,0.9);
                 font: 600 20px/40px system-ui, sans-serif; text-align: center;
             }
+            .grid-touch-mode {
+                position: absolute; left: 50%;
+                bottom: calc(14px + env(safe-area-inset-bottom, 0px));
+                transform: translateX(-50%);
+                pointer-events: auto;
+                min-height: 36px; padding: 7px 16px; border-radius: 999px;
+                border: 2px solid rgba(255,255,255,0.30);
+                background: rgba(0,0,0,0.38); color: rgba(255,255,255,0.85);
+                font: 700 12px/1 system-ui, sans-serif; letter-spacing: 0.12em;
+                touch-action: manipulation;
+            }
+            .grid-touch-mode.interact {
+                border-color: rgba(120,220,255,0.75);
+                background: rgba(30,90,120,0.45); color: rgba(190,240,255,0.95);
+            }
         `;
         this.document.head?.appendChild(style);
         this.styleTag = style;
@@ -445,8 +670,31 @@ export class TouchControls {
         this.stickBase = make('grid-touch-stick');
         this.stickKnob = make('grid-touch-knob');
         this.liftBadge = make('grid-touch-lift');
-        this.overlay.append(this.stickBase, this.stickKnob, this.liftBadge);
+        // The one interactive element in an otherwise pass-through overlay.
+        // Its target is the button, never the canvas, so the world-touch
+        // claim above ignores it and a plain click handler is enough.
+        const button = this.document.createElement('button');
+        button.type = 'button';
+        button.className = 'grid-touch-mode';
+        button.setAttribute('role', 'switch');
+        button.title = 'Swap between driving and interacting. '
+            + 'Double-tap empty world space does the same.';
+        button.addEventListener('click', () => this.setInteractMode(!this.interactMode));
+        this.modeButton = button;
+        this._paintModeButton();
+        this.overlay.append(this.stickBase, this.stickKnob, this.liftBadge, button);
         this.document.body?.appendChild(this.overlay);
+    }
+
+    _paintModeButton() {
+        const button = this.modeButton;
+        if (!button) return;
+        button.className = `grid-touch-mode${this.interactMode ? ' interact' : ''}`;
+        button.textContent = this.interactMode ? 'INTERACT' : 'MOVE';
+        button.setAttribute('aria-checked', this.interactMode ? 'true' : 'false');
+        button.setAttribute('aria-label', this.interactMode
+            ? 'Interact mode: touches grab and drag the world. Tap to drive instead.'
+            : 'Move mode: joystick and look. Tap to interact with the world instead.');
     }
 
     _showStick(x, y) {

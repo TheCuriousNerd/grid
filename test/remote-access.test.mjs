@@ -13,6 +13,9 @@ import {
     isAuthorizedRendererUpgrade,
     isAuthorizedStaticRequest,
     isLoopbackAddress,
+    isMobileTrustedBrowserOrigin,
+    isMobileTrustedHostHeader,
+    isPrivateNetworkAddress,
     parseTrustedOrigins
 } from '../server/server.js';
 import { startBuiltServer } from '../scripts/serve-built.mjs';
@@ -27,13 +30,13 @@ import { NetworkManager } from '../src/modules/core/network/NetworkManager.js';
 const quietLogger = { warn() {} };
 const testDir = path.dirname(fileURLToPath(import.meta.url));
 
-function request(port, pathname, headers = {}) {
+function request(port, pathname, headers = {}, { method = 'GET', body = null } = {}) {
     return new Promise((resolve, reject) => {
         const outgoing = http.request({
             hostname: '127.0.0.1',
             port,
             path: pathname,
-            method: 'GET',
+            method,
             headers
         }, (response) => {
             const chunks = [];
@@ -45,7 +48,7 @@ function request(port, pathname, headers = {}) {
             }));
         });
         outgoing.once('error', reject);
-        outgoing.end();
+        outgoing.end(body === null ? undefined : body);
     });
 }
 
@@ -283,6 +286,92 @@ test('no-Origin renderer sockets are reserved for direct loopback tools', () => 
     assert.equal(upgrade({ host: '127.0.0.1:312' }, '192.168.1.20'), false);
 });
 
+test('private-network classification admits LAN and tailnet, never the internet', () => {
+    for (const address of [
+        '10.0.0.5', '172.16.4.1', '172.31.255.9', '192.168.1.20',
+        '100.64.0.2', '100.127.3.4',          // CGNAT — Tailscale addresses
+        '169.254.10.10',                       // IPv4 link-local
+        '::ffff:192.168.1.20',                 // v4-mapped, as Node reports it
+        'fd7a:115c:a1e0::1', 'fc00::1',        // ULA, incl. Tailscale's range
+        'fe80::1', 'fe80::1%eth0'              // IPv6 link-local, with zone id
+    ]) {
+        assert.equal(isPrivateNetworkAddress(address), true, address);
+    }
+    for (const address of [
+        '8.8.8.8', '100.63.0.1', '100.128.0.1', '172.15.0.1', '172.32.0.1',
+        '193.168.1.1', '2001:4860:4860::8888', '::ffff:8.8.8.8',
+        '127.0.0.1', '::1',                    // loopback is its own guard
+        '', 'not-an-address', 'evil.example'
+    ]) {
+        assert.equal(isPrivateNetworkAddress(address), false, address || '(empty)');
+    }
+});
+
+test('mobile trust accepts only rebinding-proof names', () => {
+    // Literal IPs involve no DNS; *.ts.net resolves only through Tailscale.
+    for (const host of [
+        '192.168.1.5', '192.168.1.5:312', '100.115.92.2:41400',
+        '[fd7a:115c:a1e0::1]', '[fe80::1]:312',
+        'mac.tailnet.ts.net', 'mac.tailnet.ts.net:8443'
+    ]) {
+        assert.equal(isMobileTrustedHostHeader(host), true, host);
+    }
+    for (const host of [
+        'ts.net', 'evil.example', 'mac.tailnet.ts.net.evil.example',
+        'localhost:312', '127.0.0.1.nip.io', '', null
+    ]) {
+        assert.equal(isMobileTrustedHostHeader(host), false, String(host));
+    }
+
+    // Origins additionally require HTTPS: a rebinding attempt against an
+    // https origin dies in the TLS handshake with this plaintext server, and
+    // a plaintext page cannot boot the profile gate anyway.
+    assert.equal(isMobileTrustedBrowserOrigin('https://192.168.1.5:312'), true);
+    assert.equal(isMobileTrustedBrowserOrigin('https://mac.tailnet.ts.net'), true);
+    assert.equal(isMobileTrustedBrowserOrigin('http://192.168.1.5:312'), false);
+    assert.equal(isMobileTrustedBrowserOrigin('http://mac.tailnet.ts.net'), false);
+    assert.equal(isMobileTrustedBrowserOrigin('file:///etc/passwd'), false);
+    assert.equal(isMobileTrustedBrowserOrigin('not a url'), false);
+});
+
+test('a widened client-address policy still keeps no-Origin sockets loopback-only', () => {
+    const relaxed = (address) => isLoopbackAddress(address) || isPrivateNetworkAddress(address);
+    const trustedOrigin = (origin) => origin === 'https://mac.tailnet.ts.net';
+    const upgrade = (headers, remoteAddress) => isAuthorizedRendererUpgrade(
+        { headers, socket: { remoteAddress } },
+        trustedOrigin,
+        relaxed
+    );
+
+    // A browser on the LAN with a trusted Origin may now upgrade…
+    assert.equal(upgrade({
+        host: 'mac.tailnet.ts.net',
+        origin: 'https://mac.tailnet.ts.net'
+    }, '192.168.1.20'), true);
+    // …but the native-tool exception never leaves the machine: a LAN client
+    // forging a loopback Host and omitting Origin stays out, whatever the
+    // injected address policy admits.
+    assert.equal(upgrade({ host: 'localhost:312' }, '192.168.1.20'), false);
+    assert.equal(upgrade({ host: '127.0.0.1:312' }, '100.64.0.2'), false);
+    assert.equal(upgrade({ host: '127.0.0.1:312' }, '127.0.0.1'), true);
+    // The public internet is refused before names are even considered.
+    assert.equal(upgrade({
+        host: 'mac.tailnet.ts.net',
+        origin: 'https://mac.tailnet.ts.net'
+    }, '203.0.113.9'), false);
+
+    // The static bundle follows the same address policy.
+    const trustedHost = (host) => host === 'mac.tailnet.ts.net';
+    assert.equal(isAuthorizedStaticRequest({
+        socket: { remoteAddress: '192.168.1.20' },
+        headers: { host: 'mac.tailnet.ts.net' }
+    }, trustedHost, relaxed), true);
+    assert.equal(isAuthorizedStaticRequest({
+        socket: { remoteAddress: '203.0.113.9' },
+        headers: { host: 'mac.tailnet.ts.net' }
+    }, trustedHost, relaxed), false);
+});
+
 test('loopback pages address the server by its own port, not the page port', () => {
     // Vite dev: page on 5173, server on 312. Inferring from the page would
     // point the client at a port Grid does not listen on.
@@ -498,6 +587,129 @@ test('the built remote path serves the app, storage, and authorized WebSocket to
     } finally {
         try {
             await closeStartedServer(started, sockets);
+        } finally {
+            if (previousTrustedOrigins === undefined) delete process.env.GRID_TRUSTED_ORIGINS;
+            else process.env.GRID_TRUSTED_ORIGINS = previousTrustedOrigins;
+            if (previousDisableP2P === undefined) delete process.env.GRID_DISABLE_P2P;
+            else process.env.GRID_DISABLE_P2P = previousDisableP2P;
+            await fs.rm(root, { recursive: true, force: true });
+        }
+    }
+});
+
+test('the mobile access switch relaxes the guards at runtime and persists', {
+    timeout: 30_000
+}, async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'grid-mobile-access-'));
+    const dataDir = path.join(root, 'data');
+    const staticDir = path.join(root, 'dist');
+    const indexBody = '<!doctype html><title>mobile-grid-test</title>';
+    await fs.mkdir(staticDir, { recursive: true });
+    await fs.writeFile(path.join(staticDir, 'index.html'), indexBody);
+
+    // No allowlist: everything admitted below must come from the switch alone.
+    const previousTrustedOrigins = process.env.GRID_TRUSTED_ORIGINS;
+    const previousDisableP2P = process.env.GRID_DISABLE_P2P;
+    delete process.env.GRID_TRUSTED_ORIGINS;
+    process.env.GRID_DISABLE_P2P = 'true';
+
+    // The shape a Tailscale-proxied phone produces: same-origin GETs carry
+    // the ts.net Host and no Origin; upgrades and mutations carry the Origin.
+    const phoneGet = { Host: 'mac.tailnet.ts.net', 'Sec-Fetch-Site': 'same-origin' };
+    const phoneOrigin = { Host: 'mac.tailnet.ts.net', Origin: 'https://mac.tailnet.ts.net' };
+    const putSettings = (port, value, headers) => request(port, '/api/app-settings', {
+        'Content-Type': 'application/json',
+        ...headers
+    }, { method: 'PUT', body: JSON.stringify({ mobileAccess: value }) });
+
+    let started;
+    let restarted;
+    const sockets = [];
+    try {
+        started = await startBuiltServer({ port: 0, dataDir, staticDir });
+        const port = started.port;
+        const localOrigin = { Host: `127.0.0.1:${port}`, Origin: `http://127.0.0.1:${port}` };
+
+        // Off by default: without GRID_TRUSTED_ORIGINS the proxied names are
+        // refused everywhere, exactly as before the switch existed.
+        assert.equal((await request(port, '/index.html', phoneGet)).status, 403);
+        assert.equal((await request(port, '/api/storage/list', phoneGet)).status, 403);
+        const refusedSocket = await tryRendererSocket(port, phoneOrigin);
+        sockets.push(refusedSocket.socket);
+        assert.equal(refusedSocket.connected, false);
+
+        // The switch is readable locally and never writable remotely.
+        const initial = await request(port, '/api/app-settings', localOrigin);
+        assert.equal(initial.status, 200);
+        assert.deepEqual(JSON.parse(initial.body), { mobileAccess: false });
+        assert.equal((await putSettings(port, true, phoneOrigin)).status, 403,
+            'a proxied client must not open its own door');
+        assert.equal((await putSettings(port, true, {
+            Host: `localhost:${port}`,
+            'X-Forwarded-For': '100.64.0.2'
+        })).status, 403, 'forwarding metadata excludes the no-Origin local-tool path');
+        assert.equal((await request(port, '/index.html', phoneGet)).status, 403,
+            'refused writes leave the guards closed');
+
+        // The machine's own renderer flips it, live.
+        const enabled = await putSettings(port, true, localOrigin);
+        assert.equal(enabled.status, 200);
+        assert.deepEqual(JSON.parse(enabled.body), { mobileAccess: true });
+
+        // A proxied phone now works end to end with zero configuration…
+        const app = await request(port, '/index.html', phoneGet);
+        assert.equal(app.status, 200);
+        assert.equal(app.body, indexBody);
+        assert.equal((await request(port, '/api/storage/list', phoneGet)).status, 200);
+        const phoneSettings = await request(port, '/api/app-settings', phoneGet);
+        assert.equal(phoneSettings.status, 200,
+            'a connected phone may read the switch state');
+        const phoneSocket = await tryRendererSocket(port, phoneOrigin);
+        sockets.push(phoneSocket.socket);
+        assert.equal(phoneSocket.connected, true);
+
+        // …as does a literal-IP authority, the LAN HTTPS-proxy shape.
+        assert.equal((await request(port, '/index.html', {
+            Host: `192.168.1.5:${port}`,
+            'Sec-Fetch-Site': 'same-origin'
+        })).status, 200);
+
+        // What stays closed while the switch is on: plaintext origins,
+        // arbitrary DNS names, and remote writes.
+        const plaintextSocket = await tryRendererSocket(port, {
+            Host: 'mac.tailnet.ts.net',
+            Origin: 'http://mac.tailnet.ts.net'
+        });
+        sockets.push(plaintextSocket.socket);
+        assert.equal(plaintextSocket.connected, false,
+            'a plaintext origin cannot boot Grid and stays untrusted');
+        assert.equal((await request(port, '/index.html', {
+            Host: 'evil.example',
+            'Sec-Fetch-Site': 'same-origin'
+        })).status, 403, 'a rebindable DNS name still needs the explicit allowlist');
+        assert.equal((await putSettings(port, false, phoneOrigin)).status, 403,
+            'a connected phone cannot slam the door either');
+
+        // The setting is machine state: it survives a restart from disk.
+        const persisted = JSON.parse(
+            await fs.readFile(path.join(dataDir, 'app_settings.json'), 'utf8')
+        );
+        assert.deepEqual(persisted, { mobileAccess: true });
+        await closeStartedServer(started, sockets.splice(0));
+        started = null;
+
+        restarted = await startBuiltServer({ port: 0, dataDir, staticDir });
+        const laterState = await request(restarted.port, '/api/app-settings', {
+            Host: `127.0.0.1:${restarted.port}`,
+            Origin: `http://127.0.0.1:${restarted.port}`
+        });
+        assert.deepEqual(JSON.parse(laterState.body), { mobileAccess: true });
+        assert.equal((await request(restarted.port, '/index.html', phoneGet)).status, 200,
+            'the reopened server honors the persisted switch immediately');
+    } finally {
+        try {
+            await closeStartedServer(started, sockets);
+            await closeStartedServer(restarted, []);
         } finally {
             if (previousTrustedOrigins === undefined) delete process.env.GRID_TRUSTED_ORIGINS;
             else process.env.GRID_TRUSTED_ORIGINS = previousTrustedOrigins;
