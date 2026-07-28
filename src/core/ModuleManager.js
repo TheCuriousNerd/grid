@@ -804,6 +804,8 @@ export class ModuleManager {
     // without importing, evaluating, reloading, enabling, or unloading it.
     // Pinned source is integrity-checked first so a tampered install never
     // gets presented as though its changed bytes were the reviewed artifact.
+    // The exact scanned bytes are returned to the caller for an immediate
+    // review UI, but are not retained in the scan-result maps.
     async rescanInstalled(id) {
         const entry = this._installedEntries().find((item) => item.id === id);
         if (!entry) {
@@ -821,7 +823,9 @@ export class ModuleManager {
             if (typeof entry.url !== 'string' || !entry.url) {
                 throw new Error(`Installed source for '${id}' is invalid`);
             }
-            code = await fetchModuleText(entry.url);
+            code = await fetchModuleText(entry.url, {
+                maxBytes: MAX_PERSISTED_CODE_BYTES
+            });
         }
 
         const findings = scanModuleSource(code);
@@ -830,10 +834,16 @@ export class ModuleManager {
         if (liveURLMayDiffer) {
             this.installedSourceScanResults.set(id, { origin: 'rescan', findings });
             this.emit('module:source-scan', { id, origin: 'rescan', findings });
-            return this.getInstalledSourceScanResult(id);
+            return {
+                ...this.getInstalledSourceScanResult(id),
+                source: code
+            };
         }
         this._recordScan(id, findings, 'rescan');
-        return this.getScanResult(id);
+        return {
+            ...this.getScanResult(id),
+            source: code
+        };
     }
 
     // URL-loaded modules are external by definition: like _prepareCode's
