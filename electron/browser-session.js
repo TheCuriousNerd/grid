@@ -86,6 +86,37 @@ export function loopbackBlackholePacUrl(encode = (value) => Buffer.from(value).t
     return `data:application/x-ns-proxy-autoconfig;base64,${encode(LOOPBACK_BLACKHOLE_PAC)}`;
 }
 
+// What a browsed page reads in `navigator.userAgent`. Electron's default
+// carries an `Electron/x.y.z` product token (and, in packaged builds, an
+// app-name token), and identity providers refuse embedded browsers by exactly
+// that kind of token — Google's "This browser or app may not be secure" is the
+// canonical case. A browsed page has no legitimate use for knowing it is
+// inside Grid, so every browsed session advertises the plain Chrome UA that
+// remains once the embedder tokens are gone. Measured on Electron 43: the
+// guest UA was `Mozilla/5.0 (...) Chrome/150.0.7871.129 Electron/43.2.0
+// Safari/537.36`, and Google served its real sign-in flow once only the
+// Chrome tokens were left. Grid's own renderer windows are untouched — this
+// runs only per browsed partition, never on the app default session.
+export function normalizeBrowsedUserAgent(userAgent, products = []) {
+    if (typeof userAgent !== 'string' || userAgent === '') return null;
+    let cleaned = userAgent;
+    for (const product of ['Electron', ...products]) {
+        if (typeof product !== 'string' || product === '') continue;
+        const escaped = product.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        cleaned = cleaned.replace(new RegExp(`\\s?\\b${escaped}/\\S+`, 'gi'), '');
+    }
+    // Real Chrome has sent a REDUCED version in the UA string since Chromium's
+    // UA-reduction shipped — `Chrome/150.0.0.0` — with the full build version
+    // available only through client hints. Electron leaves the full build in
+    // the string, and "full version in the UA, reduced-format everywhere real
+    // Chrome roams" is exactly the kind of inconsistency sign-in bot checks
+    // key on. Measured on Google's rejected page: the string carried
+    // 150.0.7871.129 where a real Chrome says 150.0.0.0.
+    cleaned = cleaned.replace(/\b(Chrome\/\d+)\.\d+\.\d+\.\d+/, '$1.0.0.0');
+    cleaned = cleaned.replace(/ {2,}/g, ' ').trim();
+    return cleaned || null;
+}
+
 // Browsed pages are arbitrary. Grant only capabilities that cannot reach
 // devices, location, notifications, or the user's screen.
 const BASE_ALLOWED_PERMISSIONS = ['pointerLock', 'clipboard-sanitized-write'];
@@ -95,7 +126,14 @@ const BASE_ALLOWED_PERMISSIONS = ['pointerLock', 'clipboard-sanitized-write'];
 // loopback check below is what keeps a page off Grid's own WebSocket router.
 const NETWORK_SCHEMES = new Set(['http:', 'https:', 'ws:', 'wss:']);
 
-export function createBrowsedSessionHardener({ fromPartition }) {
+export function createBrowsedSessionHardener({
+    fromPartition,
+    userAgentProducts = [],
+    // Called once per fresh partition, after the policy above is installed.
+    // This is where the caller attaches Electron-flavored extras this pure
+    // module cannot know about (today: the WebAuthn account picker).
+    prepare = null
+}) {
     if (typeof fromPartition !== 'function') {
         throw new TypeError('createBrowsedSessionHardener needs a fromPartition function');
     }
@@ -122,6 +160,12 @@ export function createBrowsedSessionHardener({ fromPartition }) {
 
         const ses = fromPartition(partition);
         hardened.set(partition, ses);
+
+        // Every browsed surface presents the same clean Chrome UA; see
+        // normalizeBrowsedUserAgent for why.
+        const cleanedUserAgent = normalizeBrowsedUserAgent(
+            ses.getUserAgent?.(), userAgentProducts);
+        if (cleanedUserAgent) ses.setUserAgent?.(cleanedUserAgent);
 
         const allowed = new Set(
             allowFullscreen ? [...BASE_ALLOWED_PERMISSIONS, 'fullscreen'] : BASE_ALLOWED_PERMISSIONS
@@ -164,6 +208,14 @@ export function createBrowsedSessionHardener({ fromPartition }) {
                 console.error(
                     `[Browser] Could not blackhole resolved loopback for '${partition}':`, error);
             });
+        }
+
+        if (typeof prepare === 'function') {
+            try {
+                prepare(ses, partition);
+            } catch (error) {
+                console.error(`[Browser] Session prepare hook failed for '${partition}':`, error);
+            }
         }
 
         if (restrictSchemes || blockLoopback) {

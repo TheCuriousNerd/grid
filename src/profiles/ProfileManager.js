@@ -1036,9 +1036,14 @@ export class ProfileManager {
         // Before the session exists, so core.network's first identify frame
         // already carries the discoverability the user asked for.
         await this._applyPendingDiscoverable(descriptor);
+        const validatedIdentity = runtimeIdentity || await this._validateIdentityPair(payload.identity);
+        const bindBrowserProfile = globalThis.window?.gridDesktop?.browserPanel?.bindProfile;
+        if (typeof bindBrowserProfile === 'function') {
+            await bindBrowserProfile(descriptor.id);
+        }
         this.#vaultKey = key;
         this.#vaultPayload = clone(payload);
-        this.#runtimeIdentity = runtimeIdentity || await this._validateIdentityPair(payload.identity);
+        this.#runtimeIdentity = validatedIdentity;
         this.session = {
             profileId: descriptor.id,
             profile: clone(payload.profile),

@@ -138,6 +138,23 @@ test('profile vault encrypts identity, rejects a wrong password, and rotates pas
     assert.equal(manager._getRuntimeIdentity().publicKeyHex, runtimeIdentity.publicKeyHex);
 });
 
+test('profile activation binds the desktop browser scope before the session returns', async (t) => {
+    const bound = [];
+    globalThis.window = {
+        gridDesktop: { browserPanel: { bindProfile: async (id) => { bound.push(id); } } }
+    };
+    t.after(() => { delete globalThis.window; });
+    const transport = new MemoryTransport();
+    const manager = makeManager(transport);
+    await manager._loadIndex();
+    const session = await manager.createProfile({
+        name: 'Scoped',
+        password: 'a sufficiently long password'
+    });
+    assert.deepEqual(bound, [session.profileId]);
+    assert.equal(globalThis.window.gridProfileSession.profileId, session.profileId);
+});
+
 test('guest profile opens without a password and upgrades in place', async () => {
     const transport = new MemoryTransport();
     const manager = makeManager(transport);

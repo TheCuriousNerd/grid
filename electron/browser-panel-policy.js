@@ -211,6 +211,12 @@ export function createSurfaceRegistry({
             return count;
         },
 
+        // For whole-jar operations (clearing browsing data reloads every live
+        // panel). A copy, so callers can release records while walking it.
+        all() {
+            return [...surfaces.values()];
+        },
+
         mint(ownerKey, generation, url = null) {
             if (!ownerKey) return null;
             if (surfaces.size >= maxGlobal) return null;

@@ -214,10 +214,17 @@ contextBridge.exposeInMainWorld('gridDesktop', Object.freeze({
     browserPanel: Object.freeze({
         available: true,
 
+        async bindProfile(profileId) {
+            return await ipcRenderer.invoke('grid:browser-profile-bind', { profileId });
+        },
+
         async create(options = {}) {
             const surface = await ipcRenderer.invoke('grid:browser-surface-create', {
                 url: options.url || null,
-                persist: options.persist === true,
+                // Persistence is the default; only an explicit false (an
+                // incognito tab, or a module asking for an ephemeral panel)
+                // opts out. Keep this in step with the main-process default.
+                persist: options.persist !== false,
                 shared: options.shared === true,
                 shareId: options.shared === true ? options.shareId : null,
                 shareGeneration: options.shared === true ? options.shareGeneration : null
@@ -252,7 +259,8 @@ contextBridge.exposeInMainWorld('gridDesktop', Object.freeze({
             }
             const view = document.createElement('webview');
             view.setAttribute('partition', surface.partition);
-            view.setAttribute('src', surface.url || 'about:blank');
+            // Main owns the first real navigation after installing the browser identity.
+            view.setAttribute('src', 'about:blank');
             // Without this a <webview> drops window.open and target=_blank on
             // the floor and never consults setWindowOpenHandler, so links that
             // open a new tab silently do nothing. It has to be the element
@@ -338,6 +346,13 @@ contextBridge.exposeInMainWorld('gridDesktop', Object.freeze({
 
         async count() {
             return await ipcRenderer.invoke('grid:browser-surface-count');
+        },
+
+        // Empty both panel jars — the shared signed-in session and the
+        // incognito one. Main clears the sessions and reloads every affected
+        // guest itself; this only carries the ask.
+        async clearData() {
+            return await ipcRenderer.invoke('grid:browser-clear-data');
         },
 
         // A pop-out window asking to become a panel again. Only the address
