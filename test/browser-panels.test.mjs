@@ -43,11 +43,12 @@ import {
 import { isMaterialPopupDisposition, takePopupToken } from '../electron/browser-popup-policy.js';
 import {
     createBrowsedSessionHardener,
-    googleAccountsUserAgent,
-    installGoogleAccountsUaSwap,
-    isGoogleAccountsUrl,
     normalizeBrowsedUserAgent
 } from '../electron/browser-session.js';
+import {
+    chromeUserAgentMetadata,
+    chromeVersionsFromUserAgent
+} from '../electron/browser-identity.js';
 import { isLoopbackHostname, sanitizeBrowserUrl, sanitizeGuestUrl } from '../electron/browser-urls.js';
 import {
     buildWebAuthnAccountMenuTemplate,
@@ -183,113 +184,45 @@ test('a browsed session advertises a Chrome UA with the embedder tokens gone', (
     assert.equal(ses.userAgent, 'Mozilla/5.0 (X) Chrome/150.0.0.0 Safari/537.36');
 });
 
-test('google sign-in hosts ride a Firefox UA; the rest of the web keeps Chrome', () => {
-    // The hosts that actually appear in Google sign-in chains…
-    for (const url of [
-        'https://accounts.google.com/v3/signin/identifier?x=1',
-        'https://accounts.youtube.com/accounts/SetSID?y=2',
-        'https://accounts.google.co.uk/ServiceLogin',
-        'https://accounts.google.de/'
-    ]) assert.equal(isGoogleAccountsUrl(url), true, url);
-    // …and nothing that merely wears the name.
-    for (const url of [
-        'https://www.youtube.com/',
-        'https://google.com/',
-        'https://accounts.google.evil.example/',
-        'https://accounts.google.com.attacker.example/',
-        'not a url'
-    ]) assert.equal(isGoogleAccountsUrl(url), false, url);
-
-    // The swapped UA is a plain Firefox — no Chrome, Safari or Electron token
-    // for Google's checks to trip on.
-    const firefox = googleAccountsUserAgent('darwin');
-    assert.match(firefox, /^Mozilla\/5\.0 \(Macintosh.*\) Gecko\/20100101 Firefox\/\d+\.\d+$/);
-    assert.equal(/Chrome|Safari|Electron/.test(firefox), false);
-
-    // The webContents swap follows main-frame navigation in and out, and an
-    // iframe never flips its embedder's UA.
-    const events = new Map();
-    const contents = {
-        userAgent: 'ChromeUA',
-        on(name, fn) { events.set(name, fn); },
-        getUserAgent() { return this.userAgent; },
-        setUserAgent(next) { this.userAgent = next; }
-    };
-    installGoogleAccountsUaSwap(contents, { accountsUserAgent: 'FirefoxUA' });
-    events.get('will-navigate')({ url: 'https://accounts.google.com/ServiceLogin' });
-    assert.equal(contents.userAgent, 'FirefoxUA');
-    events.get('did-start-navigation')(null, 'https://www.google.com/recaptcha/api2/frame', false, false);
-    assert.equal(contents.userAgent, 'FirefoxUA', 'a subframe must not flip the page UA');
-
-    // Leaving the flow does NOT flip identity mid-hop: a sign-in ends by
-    // redirecting off the accounts host, and changing UA while that request is
-    // being made stalls the handshake completing the login (the measured
-    // 2-Step Verification hang). The whole redirect chain stays Firefox…
-    events.get('will-redirect')({ url: 'https://www.youtube.com/signin?next=/' });
-    assert.equal(contents.userAgent, 'FirefoxUA');
-    // …and Chrome returns only once the next document has committed.
-    events.get('did-navigate')(null, 'https://www.youtube.com/');
-    assert.equal(contents.userAgent, 'ChromeUA');
-    // Committing ON an accounts page keeps Firefox, so a multi-step flow
-    // (identifier → password → 2-Step Verification) never wavers.
-    events.get('did-navigate')(null, 'https://accounts.google.com/v3/signin/challenge/dp');
-    assert.equal(contents.userAgent, 'ChromeUA', 'no swap-in from a commit alone');
-    events.get('will-navigate')({ url: 'https://accounts.google.com/v3/signin/challenge/pwd' });
-    events.get('did-navigate')(null, 'https://accounts.google.com/v3/signin/challenge/pwd');
-    assert.equal(contents.userAgent, 'FirefoxUA');
-
-    // The header layer agrees: main-frame documents to accounts hosts carry
-    // the Firefox header, everything else is passed through untouched.
-    const ses = fakeSession();
-    createBrowsedSessionHardener({ fromPartition: () => ses })('grid-panel-browser', {});
-    const answers = [];
-    ses.webRequest.headersHandler(
-        {
-            url: 'https://accounts.google.com/signin',
-            resourceType: 'mainFrame',
-            requestHeaders: {
-                'User-Agent': 'ChromeUA',
-                'sec-ch-ua': '"Chromium";v="150"',
-                'sec-ch-ua-mobile': '?0',
-                'sec-ch-ua-platform': '"macOS"'
-            }
-        },
-        (response) => answers.push(response)
+test('a browsed guest presents one Chrome identity, string and metadata agreeing', () => {
+    // The version comes from the UA string the session already advertises, so
+    // the two can never drift apart.
+    assert.deepEqual(
+        chromeVersionsFromUserAgent(
+            'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 '
+            + '(KHTML, like Gecko) Chrome/150.0.0.0 Safari/537.36', '150.0.7871.129'),
+        { majorVersion: '150', fullVersion: '150.0.7871.129' }
     );
-    ses.webRequest.headersHandler(
-        {
-            url: 'https://accounts.google.com/gsi/button',
-            resourceType: 'subFrame',
-            requestHeaders: { 'User-Agent': 'ChromeUA', 'sec-ch-ua': '"Chromium";v="150"' }
-        },
-        (response) => answers.push(response)
+    // No Chrome token at all (a Firefox string, say) means nothing to derive.
+    assert.equal(chromeVersionsFromUserAgent('Mozilla/5.0 Firefox/140.0'), null);
+    // A nonsense full version falls back rather than being passed through.
+    assert.equal(
+        chromeVersionsFromUserAgent('Chrome/150.0.0.0', 'not-a-version').fullVersion,
+        '150.0.0.0'
     );
-    // A request that presents Firefox presents ONLY Firefox: real Firefox
-    // sends no client-hint brands, and Chromium brands beside a Firefox UA
-    // string are exactly the spoof signature a sign-in risk check reads.
-    ses.webRequest.headersHandler(
-        {
-            url: 'https://ssl.gstatic.com/accounts/static/styles.css',
-            resourceType: 'stylesheet',
-            requestHeaders: {
-                'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:140.0) '
-                    + 'Gecko/20100101 Firefox/140.0',
-                'sec-ch-ua': '"Chromium";v="150"',
-                'Accept': 'text/css'
-            }
-        },
-        (response) => answers.push(response)
-    );
-    assert.match(answers[0].requestHeaders['User-Agent'], /Firefox/);
-    assert.equal(Object.keys(answers[0].requestHeaders)
-        .some((name) => name.toLowerCase().startsWith('sec-ch-ua')), false);
-    assert.equal(answers[1].requestHeaders['User-Agent'], 'ChromeUA');
-    assert.equal(answers[1].requestHeaders['sec-ch-ua'], '"Chromium";v="150"',
-        'Chrome-presenting requests keep their client hints');
-    assert.equal(Object.keys(answers[2].requestHeaders)
-        .some((name) => name.toLowerCase().startsWith('sec-ch-ua')), false,
-        'a Firefox-presenting subresource sheds its Chromium hints');
-    assert.equal(answers[2].requestHeaders.Accept, 'text/css');
+
+    const metadata = chromeUserAgentMetadata({
+        majorVersion: '150',
+        fullVersion: '150.0.7871.129',
+        platform: 'darwin',
+        architecture: 'arm64'
+    });
+    // The measured contradiction this exists to remove: Electron's own
+    // metadata reports Chromium with NO "Google Chrome" brand, which no real
+    // Chrome does — the tell that survived every UA-string fix.
+    const brands = metadata.brands.map((entry) => entry.brand);
+    assert.ok(brands.includes('Google Chrome'), 'a real Chrome reports itself');
+    assert.ok(brands.includes('Chromium'));
+    assert.equal(metadata.brands.every((entry) => entry.brand === 'Not;A=Brand'
+        || entry.version === '150'), true, 'every brand agrees with the UA string');
+    // Real Chrome reduces the string and keeps the true build in the hints.
+    assert.equal(metadata.uaFullVersion, '150.0.7871.129');
+    assert.equal(metadata.platform, 'macOS');
+    assert.equal(metadata.architecture, 'arm');
+    assert.equal(metadata.mobile, false);
+    assert.equal(chromeUserAgentMetadata({ majorVersion: '150', platform: 'win32' }).platform,
+        'Windows');
+    assert.equal(chromeUserAgentMetadata({}), null);
 });
 
 test('the passkey account menu is bounded, filtered, and routes the chosen credential', () => {

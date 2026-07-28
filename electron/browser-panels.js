@@ -44,10 +44,7 @@ import {
     isSharedBrowserActorId,
     isSharedBrowserOpaqueId
 } from './browser-sharing-policy.js';
-import {
-    googleAccountsUserAgent,
-    installGoogleAccountsUaSwap
-} from './browser-session.js';
+import { applyBrowsedIdentity } from './browser-identity.js';
 import { sanitizeBrowserUrl, sanitizeGuestUrl } from './browser-urls.js';
 
 // The incognito jar. No `persist:` prefix, so it is in-memory and dies with
@@ -551,10 +548,11 @@ function wireGuest(record, guest) {
         });
     }
 
-    // Google's sign-in refuses Electron's runtime however Chrome-shaped the
-    // UA is, so its accounts hosts ride a Firefox UA instead — swapped per
-    // main-frame navigation; see browser-session.js for the measurements.
-    installGoogleAccountsUaSwap(guest, { accountsUserAgent: googleAccountsUserAgent() });
+    // One coherent Chrome identity — UA string, client-hint metadata and
+    // navigator.userAgentData from a single description, so they cannot
+    // disagree. browser-identity.js has the measurements, including why the
+    // per-host Firefox impersonation this replaced could never hold.
+    void applyBrowsedIdentity(guest, { userAgent: guest.getUserAgent?.() || '' });
 
     // The real enforcement point. Setting `webview.src` is a programmatic
     // guest loadURL, which none of the will-* events observe, so a `file://`
