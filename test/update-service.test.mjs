@@ -427,6 +427,34 @@ test('release check reports current, missing releases, and missing config honest
     assert.match(failed.detail, /network unreachable/);
 });
 
+test('a release check authenticates with a token when one is configured, and not otherwise', async (t) => {
+    const savedGh = process.env.GH_TOKEN;
+    const savedGithub = process.env.GITHUB_TOKEN;
+    delete process.env.GH_TOKEN;
+    delete process.env.GITHUB_TOKEN;
+    t.after(() => {
+        if (savedGh !== undefined) process.env.GH_TOKEN = savedGh;
+        if (savedGithub !== undefined) process.env.GITHUB_TOKEN = savedGithub;
+    });
+
+    const root = await makePackagedRoot(t);
+    const seen = [];
+    const fetchImpl = async (_url, init) => {
+        seen.push(init.headers.Authorization || null);
+        return releaseResponse({ tag_name: 'v0.2.0', html_url: 'https://x', assets: [] });
+    };
+
+    const withToken = createUpdateService({
+        repoRoot: root, logger: quietLogger, fetchImpl, githubToken: 'test-token'
+    });
+    await withToken.check({ channel: 'release' });
+    assert.equal(seen[0], 'Bearer test-token');
+
+    const withoutToken = createUpdateService({ repoRoot: root, logger: quietLogger, fetchImpl });
+    await withoutToken.check({ channel: 'release' });
+    assert.equal(seen[1], null, 'no token means no Authorization header');
+});
+
 test('a git checkout keeps the source channel as default but can check releases explicitly', async (t) => {
     const { installDir } = await makeRepos(t);
     const update = createUpdateService({

@@ -118,12 +118,17 @@ function classifyChangedFiles(files) {
     return result;
 }
 
-export function createUpdateService({ repoRoot, logger = console, fetchImpl = null } = {}) {
+export function createUpdateService({ repoRoot, logger = console, fetchImpl = null, githubToken = null } = {}) {
     const root = path.resolve(repoRoot || process.cwd());
     // .git is a directory in a normal clone and a file in a worktree; both are
     // a usable checkout.
     const isCheckout = fs.existsSync(path.join(root, '.git'));
     const fetchFn = fetchImpl || globalThis.fetch;
+    // A private repository's releases are invisible to unauthenticated API
+    // calls. The owner's own machines can supply a token through the
+    // environment; distributed builds must not embed one (see AGENTS.md on
+    // private-repo updates).
+    const token = githubToken || process.env.GH_TOKEN || process.env.GITHUB_TOKEN || null;
 
     // This install's own identity for the release channel: the version and
     // repository slug of the package.json it runs from (in a packaged app
@@ -260,16 +265,18 @@ export function createUpdateService({ repoRoot, logger = console, fetchImpl = nu
         if (typeof fetchFn !== 'function') {
             return { channel: 'release', supported: false, reason: 'fetch-unavailable', checkedAt };
         }
+        const headers = {
+            Accept: 'application/vnd.github+json',
+            'X-GitHub-Api-Version': '2022-11-28',
+            'User-Agent': 'grid-self-update'
+        };
+        if (token) headers.Authorization = `Bearer ${token}`;
         let response;
         try {
             response = await fetchFn(
                 `https://api.github.com/repos/${info.slug.owner}/${info.slug.repo}/releases/latest`,
                 {
-                    headers: {
-                        Accept: 'application/vnd.github+json',
-                        'X-GitHub-Api-Version': '2022-11-28',
-                        'User-Agent': 'grid-self-update'
-                    },
+                    headers,
                     signal: AbortSignal.timeout(RELEASE_CHECK_TIMEOUT_MS)
                 }
             );
@@ -289,7 +296,10 @@ export function createUpdateService({ repoRoot, logger = console, fetchImpl = nu
                 channel: 'release', supported: true,
                 appVersion: info.version,
                 reason: 'no-releases',
-                detail: `${info.slug.owner}/${info.slug.repo} has no published releases (or they are not publicly visible)`,
+                detail: `${info.slug.owner}/${info.slug.repo} has no published releases` +
+                    (token
+                        ? ' visible to the configured token'
+                        : ' (a private repository needs GH_TOKEN set for this machine to see them)'),
                 checkedAt
             };
             state.lastReleaseCheck = result;

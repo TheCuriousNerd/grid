@@ -26,7 +26,11 @@ const INSTALL_ERROR_HINTS = [
     },
     {
         match: /HttpError: 404|status 404/i,
-        hint: 'The release feed was not found. Releases must be published with electron-builder (which uploads latest*.yml) and be publicly downloadable.'
+        hint: 'The release feed was not found. Releases must be published with electron-builder (which uploads latest*.yml); a private repository additionally needs GH_TOKEN set on this machine.'
+    },
+    {
+        match: /HttpError: 401|HttpError: 403|status 40[13]/i,
+        hint: 'GitHub refused the release download. For a private repository, set GH_TOKEN on this machine to a token with repo read access.'
     }
 ];
 
