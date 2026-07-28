@@ -2311,12 +2311,23 @@ export class WindowManager {
             return true;
         };
 
+        // The chrome controls own their presses; title-bar gestures (drag,
+        // double-click, context menu) must never also fire from inside them.
+        const onChromeButton = (target) => [
+            closeBtn, minimizeBtn, maximizeBtn, toggle3dBtn, privacyBtn, move3dBtn
+        ].some((btn) => btn.contains(target));
+
         header.addEventListener('mousedown', (e) => {
-            const chromeButtons = [
-                closeBtn, minimizeBtn, maximizeBtn, toggle3dBtn, privacyBtn, move3dBtn
-            ];
-            if (e.button !== 0 || chromeButtons.some((btn) => btn.contains(e.target))) return;
+            if (e.button !== 0 || onChromeButton(e.target)) return;
             beginWindowDrag(e);
+        });
+
+        // Double-click on the title bar toggles maximize, the desktop-OS
+        // convention. toggleMaximize itself refuses placed and fixed-size
+        // windows, so a 3D title bar keeps meaning "drag to move".
+        header.addEventListener('dblclick', (e) => {
+            if (onChromeButton(e.target)) return;
+            win.toggleMaximize();
         });
 
         // The dedicated grip makes the 3D move path visible instead of
@@ -2334,10 +2345,7 @@ export class WindowManager {
         // the body untouched because its content may own context menus of its
         // own (the Objects hierarchy is one example).
         header.addEventListener('contextmenu', (e) => {
-            const chromeButtons = [
-                closeBtn, minimizeBtn, maximizeBtn, toggle3dBtn, privacyBtn, move3dBtn
-            ];
-            if (!win.entityId || chromeButtons.some((btn) => btn.contains(e.target))) return;
+            if (!win.entityId || onChromeButton(e.target)) return;
             e.preventDefault();
             e.stopPropagation();
             this.grid.modules.emit('entity:rightclicked', {

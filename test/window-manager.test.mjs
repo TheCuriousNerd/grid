@@ -1563,6 +1563,41 @@ test('a resizable window maximizes to the viewport and restores its old rect', (
     assert.equal(win.maximizeBtn.title, 'Maximize');
 });
 
+test('double-clicking the title bar toggles maximize on a desktop window', (t) => {
+    const { manager } = createHarness(t);
+    const win = manager.create({ title: 'Notes', width: 300, height: 200, resizable: true });
+    win.el.style.left = '140px';
+    win.el.style.top = '90px';
+    win.el.getBoundingClientRect = () => ({ width: 300, height: 200, left: 140, top: 90 });
+
+    win.header.dispatch('dblclick');
+    assert.equal(win.isMaximized(), true);
+
+    win.header.dispatch('dblclick');
+    assert.equal(win.isMaximized(), false);
+    assert.equal(win.el.style.left, '140px');
+    assert.equal(win.el.style.top, '90px');
+    assert.equal(win.el.style.width, '300px');
+    assert.equal(win.el.style.height, '200px');
+
+    // A fast double-press on a chrome control is two clicks on that control,
+    // not a title-bar gesture.
+    win.header.dispatch('dblclick', { target: win.minimizeBtn });
+    assert.equal(win.isMaximized(), false);
+
+    // Placed in the world, the title bar is the 3D drag handle; the gesture
+    // must not fill the viewport behind the scene.
+    manager._attachTo3D(win, {
+        id: 'anchor-dblclick',
+        data: {},
+        position: new THREE.Vector3(),
+        rotation: new THREE.Euler(),
+        scale: new THREE.Vector3(1, 1, 1)
+    });
+    win.header.dispatch('dblclick');
+    assert.equal(win.isMaximized(), false);
+});
+
 test('maximize is offered only where it means something', (t) => {
     const { manager } = createHarness(t);
     // A fixed-size window would show a control that visibly does nothing.
