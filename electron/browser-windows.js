@@ -4,8 +4,8 @@
 // from the same trusted HTTP origin as the Grid renderer) draws the toolbar,
 // and the web content itself lives in a separate WebContentsView beneath it.
 // The content view runs fully sandboxed with no preload and its own persistent
-// session partition, so browsed pages never share cookies, storage, or any
-// bridge surface with the Grid renderer.
+// profile-scoped session partition, so browsed pages never share cookies,
+// storage, or any bridge surface with the Grid renderer or another profile.
 //
 // WebContentsView, not BrowserView: the latter has been deprecated since
 // Electron 30. The shapes are close but not identical — the child is attached

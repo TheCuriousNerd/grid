@@ -1312,13 +1312,12 @@ export function registerBrowserPanelIpc({ authorizedGridWindow, gridWindowGenera
         return { count: registry.countForOwner(owner), total: registry.size };
     });
 
-    // "Clear browsing data…": empty both panel jars — the shared signed-in
-    // one and the incognito one — then reload every live panel guest so no
-    // page keeps rendering a session that no longer exists. Window-authorized
-    // rather than surface-authorized on purpose: the jars are shared by every
-    // panel in every window, so no single surface owns the operation. Shared
-    // browsers are untouched; each has its own temporary partition with its
-    // own lifecycle.
+    // "Clear browsing data…": empty the active profile's persistent panel
+    // jar and current incognito epoch, then reload that profile's live panel
+    // guests so no page keeps rendering a session that no longer exists.
+    // Window-authorized rather than surface-authorized on purpose: each jar is
+    // shared by that profile's panels across windows, so no one surface owns
+    // the operation. Other profiles and shared browsers are untouched.
     ipcMain.handle('grid:browser-clear-data', async (event) => {
         const owner = authorizedGridWindow(event);
         if (!owner) throw new Error('Browser panel request is not authorized');
