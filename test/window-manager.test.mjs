@@ -408,6 +408,95 @@ test('managed window creation clamps click-positioned panels to the viewport', (
     assert.equal(win.el.style.top, '220px');
 });
 
+test('managed windows resize from their left, right, and bottom edges', (t) => {
+    const { manager } = createHarness(t);
+    const listeners = new Map();
+    window.addEventListener = (type, listener) => {
+        if (!listeners.has(type)) listeners.set(type, new Set());
+        listeners.get(type).add(listener);
+    };
+    window.removeEventListener = (type, listener) => listeners.get(type)?.delete(listener);
+    const dispatchWindow = (type, event) => {
+        for (const listener of [...(listeners.get(type) || [])]) listener(event);
+    };
+    const pointer = (clientX, clientY = 0) => ({
+        button: 0,
+        clientX,
+        clientY,
+        preventDefault() {},
+        stopPropagation() {}
+    });
+
+    const win = manager.create({
+        title: 'Resizable',
+        x: 120,
+        y: 100,
+        width: 300,
+        height: 200,
+        minWidth: 180,
+        minHeight: 80
+    });
+    assert.deepEqual(Object.keys(win.resizeHandles), ['left', 'right', 'bottom']);
+    assert.equal(win.resizeHandles.left.getAttribute('aria-label'), 'Resize window from left edge');
+    assert.equal(win.resizeHandles.right.getAttribute('aria-label'), 'Resize window from right edge');
+    assert.equal(win.resizeHandles.bottom.getAttribute('aria-label'), 'Resize window from bottom edge');
+    assert.equal(win.el.style.resize, 'both', 'the native bottom-right corner remains available');
+
+    win.resizeHandles.left.dispatch('mousedown', pointer(120));
+    dispatchWindow('mousemove', pointer(80));
+    assert.equal(win.el.style.width, '340px');
+    assert.equal(win.el.style.left, '80px', 'left resizing keeps the desktop right edge fixed');
+    dispatchWindow('mouseup', pointer(80));
+    assert.equal(win.resizeShield, null);
+
+    win.resizeHandles.right.dispatch('mousedown', pointer(420));
+    dispatchWindow('mousemove', pointer(460));
+    assert.equal(win.el.style.width, '380px');
+    dispatchWindow('mouseup', pointer(460));
+
+    win.resizeHandles.bottom.dispatch('mousedown', pointer(200, 300));
+    dispatchWindow('mousemove', pointer(200, 350));
+    assert.equal(win.el.style.height, '250px');
+    dispatchWindow('mouseup', pointer(200, 350));
+});
+
+test('placed windows translate edge drags through their CSS3D plane', (t) => {
+    const { manager } = createHarness(t);
+    const listeners = new Map();
+    window.addEventListener = (type, listener) => {
+        if (!listeners.has(type)) listeners.set(type, new Set());
+        listeners.get(type).add(listener);
+    };
+    window.removeEventListener = (type, listener) => listeners.get(type)?.delete(listener);
+    const dispatchWindow = (type, event) => {
+        for (const listener of [...(listeners.get(type) || [])]) listener(event);
+    };
+    const pointer = (clientX, clientY = 0) => ({
+        button: 0,
+        clientX,
+        clientY,
+        preventDefault() {},
+        stopPropagation() {}
+    });
+
+    const win = manager.create({ title: 'Placed', width: 300, height: 200 });
+    win.entityId = 'placed-anchor';
+    win.cssObj = {};
+    manager._placedWindowResizePoint = (_win, x, y) => ({ x, y });
+
+    win.resizeHandles.right.dispatch('mousedown', pointer(100, 100));
+    dispatchWindow('mousemove', pointer(120, 100));
+    assert.equal(win.el.style.width, '340px',
+        'the centered CSS3D plane keeps its dragged right edge under the pointer');
+    dispatchWindow('mouseup', pointer(120, 100));
+
+    win.resizeHandles.bottom.dispatch('mousedown', pointer(120, 100));
+    dispatchWindow('mousemove', pointer(120, 125));
+    assert.equal(win.el.style.height, '250px',
+        'the bottom edge uses local plane pixels instead of raw screen scale');
+    dispatchWindow('mouseup', pointer(120, 125));
+});
+
 test('managed window roots stay opaque for punch-through compositing', (t) => {
     const { manager } = createHarness(t);
     const win = manager.create({ title: 'Opaque root' });
@@ -1409,7 +1498,7 @@ test('a window placeholder can be resized after it is built', async (t) => {
         else globalThis.document = previousDocument;
     });
 
-    // The owner resizes a placed window with the native resize handle, so a
+    // The owner resizes a placed window from its edges or native corner, so a
     // peer's placeholder has to follow. Size was previously consumed only in
     // onCreate, which made a resize invisible to everyone else forever.
     const entity = new WindowEntity('shared-window', 'core:window', {
@@ -1606,7 +1695,7 @@ test('maximize is offered only where it means something', (t) => {
     assert.equal(fixed.toggleMaximize(), false);
     assert.equal(fixed.isMaximized(), false);
 
-    // A placed window is sized by its native handle in the world, where "fill
+    // A placed window is sized by its edges/corner in the world, where "fill
     // the viewport" means nothing — hidden while placed, like minimize.
     const placed = manager.create({ title: 'Notes', width: 300, height: 200, resizable: true });
     placed.el.getBoundingClientRect = () => ({ width: 300, height: 200, left: 0, top: 0 });

@@ -36,7 +36,7 @@ export class WindowEntity extends Entity {
     /**
      * (Re)build the placeholder at the size in `data`. Called on create, and
      * again whenever a width/height change arrives — the owner resizes a placed
-     * window with the native resize handle, and peers must follow, so this
+     * window from its edges or native corner, and peers must follow, so this
      * cannot be create-time-only work.
      *
      * Both the geometry AND the title canvas depend on the size: the canvas is
