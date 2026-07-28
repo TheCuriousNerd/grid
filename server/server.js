@@ -1,5 +1,6 @@
 import express from 'express';
 import http from 'http';
+import https from 'https';
 import cors from 'cors';
 import bodyParser from 'body-parser';
 import fs from 'fs';
@@ -12,6 +13,10 @@ import crypto from 'crypto';
 import { Transform } from 'stream';
 import { pipeline } from 'stream/promises';
 import { createAddonHost, isExpectedGridBrowserRequest } from './addons.js';
+import {
+    collectLocalHttpsNames,
+    ensureLocalHttpsIdentity
+} from './local-https.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DATA_DIR_LOCK_FILE = '.grid-server.lock';
@@ -331,8 +336,9 @@ export function isMobileTrustedHostHeader(host) {
 
 // Origins Mobile access accepts as a Grid renderer. HTTPS only, for the same
 // two reasons GRID_TRUSTED_ORIGINS is HTTPS-only: the profile gate needs a
-// secure context to boot at all, and a rebinding attempt against an https
-// origin dies in the TLS handshake with this plaintext server.
+// secure context to boot at all, and a rebinding attempt cannot authenticate a
+// certificate for the attacker's HTTPS name. That remains true whether TLS is
+// terminated by Grid's local listener or by a trusted private proxy.
 export function isMobileTrustedBrowserOrigin(origin = '') {
     try {
         const url = new URL(origin);
@@ -437,11 +443,22 @@ export function parseTrustedOrigins(raw = '', logger = console) {
     return { origins, hosts };
 }
 
-export function startServer(preferredPort = 312, customDataDir = null, staticDir = null) {
+export function startServer(
+    preferredPort = 312,
+    customDataDir = null,
+    staticDir = null,
+    options = {}
+) {
     const dataDir = resolveDataDirectory(customDataDir);
     const dataDirLock = acquireDataDirectoryLock(dataDir);
     try {
-        const starting = startServerLocked(preferredPort, dataDir, staticDir, dataDirLock.release);
+        const starting = startServerLocked(
+            preferredPort,
+            dataDir,
+            staticDir,
+            dataDirLock.release,
+            options
+        );
         return Promise.resolve(starting).catch((error) => {
             dataDirLock.release();
             throw error;
@@ -452,7 +469,13 @@ export function startServer(preferredPort = 312, customDataDir = null, staticDir
     }
 }
 
-async function startServerLocked(preferredPort, DATA_DIR, staticDir, releaseDataDirLock) {
+async function startServerLocked(
+    preferredPort,
+    DATA_DIR,
+    staticDir,
+    releaseDataDirLock,
+    options = {}
+) {
     const app = express();
     // Identifies this server clock for the lifetime of this server instance.
     // Clients on one server may exchange signed messages with clients reached
@@ -504,6 +527,35 @@ async function startServerLocked(preferredPort, DATA_DIR, staticDir, releaseData
     const isRendererClientAddress = (address) =>
         isLoopbackAddress(address) ||
         (mobileAccessEnabled() && isPrivateNetworkAddress(address));
+
+    // Packaged/static launches may ask this process to terminate HTTPS
+    // directly as well as keeping the ordinary localhost HTTP listener.
+    // A persistent per-install CA lets a phone trust this Grid once; the
+    // server leaf is then reissued as private LAN/tailnet addresses change.
+    const localHttpsOptions = options?.localHttps === true
+        ? {}
+        : (options?.localHttps || null);
+    const localHttpsState = {
+        material: null,
+        server: null,
+        port: null,
+        error: null
+    };
+    if (localHttpsOptions) {
+        try {
+            const names = collectLocalHttpsNames({
+                extraHosts: localHttpsOptions.hosts
+                    ?? process.env.GRID_HTTPS_HOSTS
+                    ?? '',
+                allowAddress: (address) =>
+                    isLoopbackAddress(address) || isPrivateNetworkAddress(address)
+            });
+            localHttpsState.material = ensureLocalHttpsIdentity(DATA_DIR, names);
+        } catch (error) {
+            localHttpsState.error = error;
+            console.warn(`[Grid] Local HTTPS is unavailable: ${error.message}`);
+        }
+    }
 
     const isTrustedBrowserOrigin = (origin = '') => {
         try {
@@ -678,7 +730,33 @@ async function startServerLocked(preferredPort, DATA_DIR, staticDir, releaseData
         if (!isAuthorizedRendererHttpRequest(req)) {
             return res.status(403).json({ error: 'Local Grid access only' });
         }
-        return res.json({ mobileAccess: mobileAccessEnabled() });
+        const localHttps = localHttpsState.material && localHttpsState.port
+            ? {
+                port: localHttpsState.port,
+                caPath: '/api/local-https-ca.cer',
+                caFingerprint: localHttpsState.material.caFingerprint,
+                certificateHosts: localHttpsState.material.names
+            }
+            : null;
+        return res.json({
+            mobileAccess: mobileAccessEnabled(),
+            localHttps
+        });
+    });
+    app.get('/api/local-https-ca.cer', (req, res) => {
+        if (!isAuthorizedRendererHttpRequest(req)) {
+            return res.status(403).json({ error: 'Local Grid access only' });
+        }
+        if (!localHttpsState.material || !localHttpsState.port) {
+            return res.status(404).json({ error: 'Local HTTPS is unavailable' });
+        }
+        res.set({
+            'Cache-Control': 'no-store',
+            'Content-Type': 'application/x-x509-ca-cert',
+            'Content-Disposition': 'attachment; filename="grid-local-https-ca.cer"',
+            'X-Content-Type-Options': 'nosniff'
+        });
+        return res.send(localHttpsState.material.caDer);
     });
     app.put('/api/app-settings', (req, res) => {
         if (!isLoopbackAddress(req.socket.remoteAddress)) {
@@ -3324,19 +3402,128 @@ async function startServerLocked(preferredPort, DATA_DIR, staticDir, releaseData
         return null;
     };
 
+    const handleUpgrade = (request, socket, head) => {
+        try { new URL(request.url || '/', 'http://localhost'); } catch {
+            socket.destroy();
+            return;
+        }
+        if (addonHost.handleUpgrade(request, socket, head)) return;
+        const isP2P = request.headers['x-grid-p2p'] === 'true';
+
+        // Mesh links come from LAN peers and carry a header no browser can
+        // set, so they are gated by that header alone and keep their existing
+        // reach. Everything else is a renderer socket and belongs to this
+        // machine: a page on the public web (or on the LAN) must not be able
+        // to upgrade here, get a welcome frame, and then ride `broadcast` and
+        // `broadcastToMesh`.
+        if (!isP2P && !isAuthorizedRendererUpgrade(
+            request,
+            isTrustedBrowserOrigin,
+            isRendererClientAddress
+        )) {
+            socket.destroy();
+            return;
+        }
+
+        wss.handleUpgrade(request, socket, head, (ws) => {
+            if (isP2P && p2pManager) {
+                // P2P sockets bypass the normal connection handler, so they
+                // need their own heartbeat bookkeeping or the liveness sweep
+                // terminates them after one interval. They still land in
+                // wss.clients, so client fan-out must skip them.
+                ws.isP2P = true;
+                ws.isAlive = true;
+                ws.on('pong', () => { ws.isAlive = true; });
+                p2pManager.handleConnection(ws, request);
+            } else if (isP2P) {
+                // Dynamic mesh initialization is brief. Do not let an early
+                // server link fall through as an unidentified renderer
+                // client; discovery will reconnect it.
+                ws.close(1013, 'Mesh is still starting');
+            } else {
+                wss.emit('connection', ws, request);
+            }
+        });
+    };
+
+    const configureRequestServer = (server) => {
+        server.setTimeout(HTTP_REQUEST_INACTIVITY_TIMEOUT_MS, (socket) => {
+            socket.destroy();
+        });
+        server.on('upgrade', handleUpgrade);
+        return server;
+    };
+
+    const nextAvailableHttpsPort = (current, httpPort) => {
+        let next = current >= 65535 ? 1024 : current + 1;
+        if (next === httpPort) next = next >= 65535 ? 1024 : next + 1;
+        return next;
+    };
+
+    const listenLocalHttps = (httpPort) => {
+        if (!localHttpsState.material) return Promise.resolve(null);
+        const configured = Number(localHttpsOptions?.port);
+        let preferred = localHttpsOptions?.port === 0
+            ? 0
+            : (Number.isInteger(configured) && configured > 0 && configured <= 65535
+                ? configured
+                : (httpPort >= 65535 ? httpPort - 1 : httpPort + 1));
+        if (preferred === httpPort) preferred = nextAvailableHttpsPort(preferred, httpPort);
+
+        const trySecurePort = (port, attempts = 0) => new Promise((resolve, reject) => {
+            if (attempts >= 100) {
+                reject(new Error('Could not find an available local HTTPS port'));
+                return;
+            }
+            // Large requests need the same timeout policy under TLS as they do
+            // on the localhost HTTP listener. Both servers dispatch into the
+            // same app and WebSocket router.
+            const secureServer = configureRequestServer(https.createServer({
+                key: localHttpsState.material.key,
+                cert: localHttpsState.material.cert,
+                minVersion: 'TLSv1.2',
+                requestTimeout: 0,
+                headersTimeout: HTTP_HEADERS_TIMEOUT_MS
+            }, app));
+
+            const onStartupError = (error) => {
+                if (error.code === 'EADDRINUSE' && port !== 0) {
+                    resolve(trySecurePort(
+                        nextAvailableHttpsPort(port, httpPort),
+                        attempts + 1
+                    ));
+                    return;
+                }
+                reject(error);
+            };
+            secureServer.once('error', onStartupError);
+            secureServer.listen(port, () => {
+                secureServer.removeListener('error', onStartupError);
+                secureServer.on('error', (error) => {
+                    console.warn(`[Grid] Local HTTPS listener error: ${error.message}`);
+                });
+                const listeningPort = Number(secureServer.address()?.port) || port;
+                console.log(`Grid HTTPS running on port ${listeningPort}`);
+                console.log(
+                    `[Grid] Local HTTPS CA fingerprint: ${localHttpsState.material.caFingerprint}`
+                );
+                resolve({ server: secureServer, port: listeningPort });
+            });
+        });
+
+        return trySecurePort(preferred);
+    };
+
     const tryListen = (port) => {
         return new Promise((resolve, reject) => {
             // Large local blob ingests may remain actively streaming for many
             // hours, so an absolute parser deadline would reject valid TiB
             // files. Header parsing remains bounded, and the socket-level
             // inactivity timeout below resets whenever traffic makes progress.
-            const server = http.createServer({
+            const server = configureRequestServer(http.createServer({
                 requestTimeout: 0,
                 headersTimeout: HTTP_HEADERS_TIMEOUT_MS
-            }, app);
-            server.setTimeout(HTTP_REQUEST_INACTIVITY_TIMEOUT_MS, (socket) => {
-                socket.destroy();
-            });
+            }, app));
 
             server.on('error', (e) => {
                 if (e.code === 'EADDRINUSE') {
@@ -3348,57 +3535,18 @@ async function startServerLocked(preferredPort, DATA_DIR, staticDir, releaseData
                 }
             });
 
-            server.on('upgrade', (request, socket, head) => {
-                try { new URL(request.url || '/', 'http://localhost'); } catch {
-                    socket.destroy();
-                    return;
-                }
-                if (addonHost.handleUpgrade(request, socket, head)) return;
-                const isP2P = request.headers['x-grid-p2p'] === 'true';
-
-                // Mesh links come from LAN peers and carry a header no browser
-                // can set, so they are gated by that header alone and keep
-                // their existing reach. Everything else is a renderer socket
-                // and belongs to this machine: a page on the public web (or on
-                // the LAN) must not be able to upgrade here, get a welcome
-                // frame, and then ride `broadcast` and `broadcastToMesh`.
-                if (!isP2P && !isAuthorizedRendererUpgrade(
-                    request,
-                    isTrustedBrowserOrigin,
-                    isRendererClientAddress
-                )) {
-                    socket.destroy();
-                    return;
-                }
-
-                wss.handleUpgrade(request, socket, head, (ws) => {
-                    if (isP2P && p2pManager) {
-                        // P2P sockets bypass the normal connection handler, so
-                        // they need their own heartbeat bookkeeping or the
-                        // liveness sweep terminates them after one interval.
-                        // They still land in wss.clients (ws tracks every
-                        // upgraded socket), so client fan-out must skip them —
-                        // otherwise every broadcast re-enters the mesh and
-                        // ping-pongs between servers forever.
-                        ws.isP2P = true;
-                        ws.isAlive = true;
-                        ws.on('pong', () => { ws.isAlive = true; });
-                        p2pManager.handleConnection(ws, request);
-                    } else if (isP2P) {
-                        // Dynamic mesh initialization is brief. Do not let an
-                        // early server link fall through as an unidentified
-                        // renderer client; discovery will reconnect it.
-                        ws.close(1013, 'Mesh is still starting');
-                    } else {
-                        wss.emit('connection', ws, request);
-                    }
-                });
-            });
-
-            server.listen(port, () => {
+            server.listen(port, async () => {
                 const listeningPort = Number(server.address()?.port) || port;
                 console.log(`Grid Server running on port ${listeningPort}`);
                 console.log(`Storage backend: ${DATA_DIR}`);
+                try {
+                    const secure = await listenLocalHttps(listeningPort);
+                    localHttpsState.server = secure?.server || null;
+                    localHttpsState.port = secure?.port || null;
+                } catch (error) {
+                    localHttpsState.error = error;
+                    console.warn(`[Grid] Local HTTPS failed to listen: ${error.message}`);
+                }
                 let resolveCloseCleanup;
                 const closeCleanup = new Promise((resolve) => {
                     resolveCloseCleanup = resolve;
@@ -3425,6 +3573,12 @@ async function startServerLocked(preferredPort, DATA_DIR, staticDir, releaseData
                     if (!gracefulClose) {
                         gracefulClose = (async () => {
                             await addonHost.close();
+                            if (localHttpsState.server?.listening) {
+                                await new Promise((resolveHttps, rejectHttps) => {
+                                    localHttpsState.server.close((error) =>
+                                        error ? rejectHttps(error) : resolveHttps());
+                                });
+                            }
                             await new Promise((resolve, reject) => {
                                 closeHttpServer((error) => error ? reject(error) : resolve());
                             });
@@ -3568,6 +3722,9 @@ async function startServerLocked(preferredPort, DATA_DIR, staticDir, releaseData
                 resolve({
                     server,
                     port: listeningPort,
+                    httpsServer: localHttpsState.server,
+                    httpsPort: localHttpsState.port,
+                    httpsCaFingerprint: localHttpsState.material?.caFingerprint || null,
                     wss,
                     getP2P: () => p2pManager,
                     addonHost,

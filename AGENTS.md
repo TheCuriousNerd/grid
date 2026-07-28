@@ -795,11 +795,13 @@ token. Missing-file searches likewise start only through the direct
 cancel the resulting opaque job ID, but may never submit a local directory for
 the server to scan or receive private absolute paths/fingerprints.
 
-`startServer(preferredPort, dataDir, staticDir)` resolves to `{ server, port, wss,
-getP2P, addonHost, createFileReferenceToken, startMissingFileSearch,
-cancelMissingFileSearch }`; tests should close upgraded WebSocket/P2P/add-on
-resources as well as the HTTP server when they create them. `server.close()`
-callbacks wait for add-on shutdown and data-directory lock release.
+`startServer(preferredPort, dataDir, staticDir, options)` resolves to `{ server,
+port, httpsServer, httpsPort, httpsCaFingerprint, wss, getP2P, addonHost,
+createFileReferenceToken, startMissingFileSearch, cancelMissingFileSearch }`.
+`options.localHttps` enables the companion listener. Tests should close upgraded
+WebSocket/P2P/add-on resources as well as the HTTP server when they create them.
+`server.close()` closes companion HTTPS first and its callback waits for add-on
+shutdown and data-directory lock release.
 
 Renderer WebSocket clients receive a random challenge and must identify before
 joining the roster or sending other frames. The signed proof must bind that
@@ -864,12 +866,15 @@ requests need the allowlisted browser `Origin`, even if a proxy rewrites `Host`.
 #### Mobile access
 
 The profile picker's **Mobile access** switch (above Discoverable) is the
-zero-configuration counterpart of `GRID_TRUSTED_ORIGINS` for the common case:
-"let my own phone open the Grid running on this machine, over my LAN or my
-tailnet". It is machine-wide app state, shared by every profile, persisted by
-the server in `app_settings.json` under the data directory, served through
-`GET/PUT /api/app-settings`, and consulted live — flipping it needs no
-restart.
+counterpart of `GRID_TRUSTED_ORIGINS` for the common case: "let my own phone
+open the Grid running on this machine, over my LAN or my tailnet". It is
+machine-wide app state, shared by every profile, persisted by the server in
+`app_settings.json` under the data directory, served through `GET/PUT
+/api/app-settings`, and consulted live — flipping it needs no restart.
+Packaged/static launches keep the existing localhost HTTP listener and add a
+companion HTTPS listener (normally the next port). The HTTP insecure-context
+screen exposes the exact secure address and the per-install CA certificate the
+phone must explicitly trust once.
 
 While it is ON, the guards widen by exactly this much:
 
@@ -885,9 +890,11 @@ While it is ON, the guards widen by exactly this much:
   DNS to Tailscale-assigned addresses, so a tailnet owner cannot point one at
   loopback or a victim's LAN). Origins must additionally be `https:`, for the
   same two reasons the env allowlist is HTTPS-only: the profile gate needs a
-  secure context, and a rebinding attempt against an https origin dies in the
-  TLS handshake with this plaintext server. Any other DNS name still requires
-  `GRID_TRUSTED_ORIGINS`.
+  secure context, and a rebinding attempt against an HTTPS origin cannot
+  authenticate a certificate for the attacker's name. The generated direct
+  certificate contains only localhost, current private interface addresses,
+  the machine hostname, and exact `GRID_HTTPS_HOSTS` additions. Any other DNS
+  name still requires `GRID_TRUSTED_ORIGINS`.
 
 Three invariants deliberately survive the switch: no-Origin WebSockets remain
 strictly loopback native tools; **writing** `/api/app-settings` requires a
@@ -901,16 +908,34 @@ writer, and a connected renderer cannot rewrite the next boot's state by
 filename. The live flag moves only after a successful persist, so a failed
 write cannot leave the guards wider than the stored state and the picker's
 display. Boot with a missing or unreadable settings file fails closed to
-loopback-only.
+loopback-only. `GET /api/local-https-ca.cer` follows the ordinary renderer read
+guard and serves only the public CA certificate, never either private key.
 
-What this enables, concretely: with the switch ON and `tailscale serve`
-fronting the port, a phone opens `https://<machine>.<tailnet>.ts.net` with no
-environment configuration at all — including a phone on the same LAN, which
-Tailscale connects peer-to-peer at LAN speed. An HTTPS proxy on the LAN
-terminating for a private literal-IP origin works the same way. A phone opening plain
-`http://<lan-ip>:312` still cannot boot Grid — `crypto.subtle` needs a secure
-context — so the profile gate detects the insecure context and explains the
-HTTPS path instead of failing inside key derivation.
+Direct HTTPS uses a persistent CA and a renewable leaf under
+`<data-dir>/.grid-local-https/`. The directory and private keys are
+host-readable only; the CA remains stable across restarts so a phone trusts it
+once, while the leaf is reissued when its private-IP/DNS SAN set changes or it
+nears expiry. `node-forge` creates the cross-platform X.509 material, and Node's
+HTTPS server must enforce at least TLS 1.2. Keep the HTTP and HTTPS transports
+on the same Express app, origin/address guards, timeout policy, WebSocket
+upgrade handler, and shutdown lifecycle. A CA/certificate error may leave local
+Electron HTTP usable, but must be reported and must not advertise a dead secure
+port.
+
+What this enables, concretely: with the switch ON, a phone first opens
+`http://<private-ip>:<http-port>`, downloads and explicitly trusts its own Grid
+CA from the warning screen, then follows the shown
+`https://<private-ip>:<https-port>` link. That origin carries the renderer,
+storage API, and `wss://` socket together. `GRID_HTTPS_PORT` selects the secure
+port; `GRID_HTTPS_HOSTS` adds exact names or IPs to the leaf certificate, and a
+network-address change requires a restart to reissue the leaf. A phone opening
+plain HTTP still cannot boot Grid — `crypto.subtle` needs a secure context — so
+the gate remains onboarding only rather than failing inside key derivation.
+
+With `tailscale serve` fronting the HTTP port, a phone can instead open
+`https://<machine>.<tailnet>.ts.net` without installing Grid's CA — including a
+phone on the same LAN, which Tailscale connects peer-to-peer at LAN speed. An
+operator-managed HTTPS proxy on the LAN works the same way.
 
 The switch is an availability decision, not an authentication layer: like the
 env allowlist, it deliberately adds no user login, so whoever your network
@@ -932,9 +957,10 @@ tailscale serve 312
 ```
 
 `serve:remote` builds `dist/`, then serves the renderer, storage API, and
-renderer WebSocket from the same Grid process. It fails rather than incrementing
-to another port when `GRID_PORT` is occupied, because a proxy left on the old
-port could otherwise reach the wrong process. By default it uses this checkout's
+renderer WebSocket from the same Grid process over HTTP and companion HTTPS.
+It fails rather than incrementing either configured port when `GRID_PORT` or
+`GRID_HTTPS_PORT` is occupied, because a proxy/link left on the old port could
+otherwise reach the wrong process. By default it uses this checkout's
 `grid_data/`; set `GRID_DATA_DIR` to an explicit directory when that is not the
 intended data set. The data-directory lock prevents sharing one directory with
 another running Grid server or Electron instance.
@@ -1057,7 +1083,7 @@ Choose tests based on the changed surface, and report what was not exercised.
 | Server/network transport | `npm run test:network` and `npm run smoke:test`; signed identify, exact-id/key-fallback routing, relayed-proof rejection, mesh heartbeat/redial, and targeted WebSocket behavior |
 | Storage/reference/recovery | `npm run test:storage` and `npm run smoke:test`; document/blob/partial APIs plus native-token/search authority and cancellation |
 | Self-contained server add-on | `npm run test:addons`; exact-route/trusted-origin activation, bounded waiters, failure closure, socket separation, and awaited shutdown |
-| Remote access/origin guards | `npm run test:remote`; confirm a LAN client is still refused the bundle, the storage API, and the WebSocket upgrade — including one forging an allowlisted `Host` — with Mobile access off, and that a remote client cannot write `/api/app-settings` with it on |
+| Remote access/origin guards | `npm run test:remote`; confirm a LAN client is still refused the bundle, storage API, CA download, and WebSocket upgrade — including one forging an allowlisted `Host` — with Mobile access off; with it on, verify a trusted direct TLS handshake, HTTPS storage, `wss://`, stable CA across restart, and that a remote client still cannot write `/api/app-settings` |
 | Touch/input | `npm run test:input`; on a coarse-pointer viewport drive joystick, look, and edge altitude, and confirm release clears every held action; long-press an object and empty ground for both context menus; double-tap empty space into interact mode, drag an object and box-select, and swap modes mid-drag |
 | Module lifecycle/registry | `npm run test:modules`; reload self plus `core.network`, `core.ui`, `core.scene`, `core.entities`; unload and disable/enable |
 | Entity/world interaction | Spawn, persist/reload, select/raycast, transform, undo/redo, delete/restore |
