@@ -976,13 +976,25 @@ test('the mode button and module api swap and report interact mode', async () =>
     assert.equal(touch.interactMode, false);
 
     // The module surface reports and restores it across a reload.
-    const gridMock = { modules: { get: () => null, on: () => {} } };
+    const changes = [];
+    const gridMock = {
+        modules: {
+            get: () => null,
+            on: () => {},
+            emit: (event, payload) => changes.push({ event, payload })
+        }
+    };
     const mod = { ...CoreInput, api: { ...CoreInput.api } };
     await withFakeWindow(() => mod.onLoad(gridMock, {
         previousState: { touchInteractMode: true }
     }));
     assert.equal(mod.touch.interactMode, true, 'a reload keeps the chosen mode');
     assert.equal(mod.api.getTouchControls().interactMode, true);
+    assert.equal(mod.api.setTouchControls('off').active, false);
+    assert.deepEqual(changes, [{
+        event: 'touch-controls:changed',
+        payload: { mode: 'off', active: false, interactMode: true }
+    }], 'mobile UI receives the resolved active state immediately');
     const carried = withFakeWindow(() => mod.onUnload(gridMock, { reloading: true }));
     assert.equal(carried.touchInteractMode, true);
 });
