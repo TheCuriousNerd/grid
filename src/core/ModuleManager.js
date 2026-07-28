@@ -823,7 +823,9 @@ export class ModuleManager {
             if (typeof entry.url !== 'string' || !entry.url) {
                 throw new Error(`Installed source for '${id}' is invalid`);
             }
-            code = await fetchModuleText(entry.url);
+            code = await fetchModuleText(entry.url, {
+                maxBytes: MAX_PERSISTED_CODE_BYTES
+            });
         }
 
         const findings = scanModuleSource(code);
