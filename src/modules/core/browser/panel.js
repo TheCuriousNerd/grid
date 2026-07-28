@@ -129,7 +129,6 @@ export function buildBrowserGuestContent(
     go.textContent = 'Go';
     go.style.cssText = `padding:5px 12px;${BUTTON_CSS}`;
 
-    const newIncognito = navButton(doc, '🕶', 'New incognito tab');
     const shareLive = navButton(
         doc,
         sharedMode ? 'LIVE' : '◉',
@@ -142,20 +141,15 @@ export function buildBrowserGuestContent(
         'View only — remote control is off',
         { width: 46 }
     );
-    // Find, history, zoom and the desktop-browser handoff live behind one ⋯
-    // menu on the right, so the toolbar row stays navigation plus address.
+    // Everything that is not navigation or the address lives behind one ⋯ menu
+    // on the right — find, history, zoom, incognito, the desktop-browser
+    // handoff and clearing data — so the toolbar row stays as narrow as the
+    // panel can be dragged.
     const menuButton = navButton(doc, '⋯', 'Browser menu');
 
-    bar.append(back, forward, reload, home, address, go, newIncognito,
+    bar.append(back, forward, reload, home, address, go,
         shareLive, allowControl, menuButton);
     allowControl.style.display = sharedMode ? '' : 'none';
-    if (sharedMode) {
-        // Shared browsing always uses a new ephemeral main-process partition,
-        // so keeping a signed-in jar apart makes no sense across it. The ⋯
-        // menu stays — find, history and zoom all apply to a shared page —
-        // and its pop-out item disables itself there.
-        newIncognito.style.display = 'none';
-    }
 
     // Find on page. The main process has had findInPage and its match counts all
     // along with nothing in the renderer to reach them.
@@ -576,19 +570,11 @@ export function buildBrowserGuestContent(
         newTab.addEventListener('contextmenu', (event) => {
             event.preventDefault();
             event.stopPropagation();
-            void openTab({ url: homeUrl(), activate: true, incognito: true });
+            openIncognitoTab();
         });
         newTabButton = newTab;
         nodes.push(newTab);
         tabStrip.replaceChildren(...nodes);
-        // The toolbar's incognito button obeys the same cap as +.
-        if (!sharedMode) {
-            newIncognito.disabled = capped;
-            newIncognito.title = capped
-                ? `A panel holds up to ${MAX_PANEL_TABS} tabs`
-                : 'New incognito tab — nothing it does is saved';
-            newIncognito.setAttribute('aria-label', newIncognito.title);
-        }
     };
 
     const syncToolbar = () => {
@@ -700,6 +686,10 @@ export function buildBrowserGuestContent(
         tab.loading = !!state.loading;
         tab.canGoBack = !!state.canGoBack;
         tab.canGoForward = !!state.canGoForward;
+        // Main's walkable stack, already reduced to origin+pathname, for the
+        // back/forward menus. Absent in older state payloads, so default.
+        tab.backEntries = Array.isArray(state.backEntries) ? state.backEntries : [];
+        tab.forwardEntries = Array.isArray(state.forwardEntries) ? state.forwardEntries : [];
         tab.error = state.error || null;
         tab.findMatches = state.findMatches || 0;
         tab.findActive = state.findActive || 0;
@@ -783,6 +773,8 @@ export function buildBrowserGuestContent(
             audible: false,
             muted: false,
             error: null,
+            backEntries: [],
+            forwardEntries: [],
             unsubscribe: null,
             // An ephemeral-panel tab IS an incognito tab and says so, rather
             // than quietly behaving like one.
@@ -993,7 +985,7 @@ export function buildBrowserGuestContent(
                 {
                     label: 'New incognito tab',
                     enabled: panel.tabs.length < MAX_PANEL_TABS && !sharedMode,
-                    run: () => { void openTab({ url: homeUrl(), activate: true, incognito: true }); }
+                    run: openIncognitoTab
                 },
                 {
                     label: 'Move tab left',
@@ -1189,6 +1181,38 @@ export function buildBrowserGuestContent(
     });
     back.addEventListener('click', () => send(activeTab(), 'back'));
     forward.addEventListener('click', () => send(activeTab(), 'forward'));
+
+    // Right-click either arrow for the pages that way, so going back four
+    // steps is one gesture rather than four. The entries — and the indices the
+    // command takes — are main's, against the history Grid keeps itself
+    // (a placed panel's guest loses its own on every re-parent).
+    const openHistoryMenu = (button, direction) => {
+        const tab = activeTab();
+        const entries = (direction === 'back' ? tab?.backEntries : tab?.forwardEntries) || [];
+        // Nothing that way: no empty menu, and whatever menu was open is
+        // dismissed rather than left standing over an unrelated click.
+        if (entries.length === 0) { closeMenu?.(); return; }
+        openChromeMenu({
+            label: direction === 'back' ? 'Go back to' : 'Go forward to',
+            left: Math.max(4, button.offsetLeft || 4),
+            top: (bar.offsetTop || 0) + (bar.offsetHeight || 34),
+            // Host AND path: every entry in one panel's history is usually the
+            // same site, so a host-only label would list the same word N times.
+            // The scheme goes because it is never what tells two entries apart.
+            items: entries.map((entry) => ({
+                label: entry.url.replace(/^https?:\/\//, '').slice(0, 64) || entry.url,
+                enabled: true,
+                run: () => send(activeTab(), 'go-history', { index: entry.index })
+            }))
+        });
+    };
+    for (const [button, direction] of [[back, 'back'], [forward, 'forward']]) {
+        button.addEventListener('contextmenu', (event) => {
+            event.preventDefault();
+            event.stopPropagation();
+            openHistoryMenu(button, direction);
+        });
+    }
     reload.addEventListener('click', () => {
         const tab = activeTab();
         send(tab, tab?.loading ? 'stop' : 'reload');
@@ -1222,8 +1246,14 @@ export function buildBrowserGuestContent(
             top: (bar.offsetTop || 0) + (bar.offsetHeight || 34),
             items: [
                 {
+                    label: 'New incognito tab',
+                    enabled: !sharedMode && panel.tabs.length < MAX_PANEL_TABS,
+                    run: openIncognitoTab
+                },
+                {
                     label: 'Find on page',
                     enabled: true,
+                    divider: true,
                     run: () => toggleFind(true)
                 },
                 {
@@ -1348,11 +1378,11 @@ export function buildBrowserGuestContent(
     // the last incognito surface anywhere closes. This replaced the old
     // per-panel "stay signed in" toggle when persistence became the default —
     // per tab is both what browsers trained everyone to expect and a smaller
-    // boundary to reason about than a whole panel flipping jars at once.
-    newIncognito.style.color = '#a78bfa';
-    newIncognito.addEventListener('click', () => {
+    // boundary to reason about than a whole panel flipping jars at once. It is
+    // reached from the ⋯ menu, from the tab menu, and by right-clicking +.
+    const openIncognitoTab = () => {
         void openTab({ url: homeUrl(), activate: true, incognito: true });
-    });
+    };
 
     const syncSharingChrome = () => {
         if (!sharedMode) return;

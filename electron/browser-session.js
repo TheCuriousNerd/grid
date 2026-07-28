@@ -170,23 +170,37 @@ export function installGoogleAccountsUaSwap(contents, {
     if (!contents?.on || typeof contents.setUserAgent !== 'function') return;
     if (typeof accountsUserAgent !== 'string' || accountsUserAgent === '') return;
     const defaultUserAgent = contents.getUserAgent?.() || '';
-    const apply = (url) => {
-        const wanted = isAccountsUrl(url) ? accountsUserAgent : defaultUserAgent;
+    const set = (wanted) => {
         if (!wanted) return;
         if ((contents.getUserAgent?.() || '') !== wanted) contents.setUserAgent(wanted);
     };
+    // Entering the flow happens before the request goes out; LEAVING it waits
+    // for the new document to commit. That asymmetry is the point. A sign-in
+    // ends by redirecting off the accounts host (Google's lands on
+    // youtube.com/google.com), and flipping the UA back at the start of that
+    // hop changes identity in the middle of the handshake that is completing
+    // the login — measured symptom: the 2-Step Verification page sits on its
+    // progress bar forever while the sign-in has in fact succeeded, and a
+    // manual reload shows the user signed in. Every request belonging to the
+    // flow, redirects included, therefore carries the same Firefox identity,
+    // and the return to Chrome happens only once the next document is safely
+    // committed.
+    const enter = (url) => { if (isAccountsUrl(url)) set(accountsUserAgent); };
     for (const event of ['will-navigate', 'will-redirect']) {
         contents.on(event, (details) => {
             // will-navigate is main-frame by definition; will-redirect carries
             // the flag. An iframe must never flip its embedder's UA.
             if (details?.isMainFrame === false) return;
-            if (typeof details?.url === 'string') apply(details.url);
+            if (typeof details?.url === 'string') enter(details.url);
         });
     }
     // A programmatic src assignment reaches neither will-* event, but its
     // subresources still follow the webContents UA set here.
     contents.on('did-start-navigation', (_event, url, _isInPlace, isMainFrame) => {
-        if (isMainFrame && typeof url === 'string') apply(url);
+        if (isMainFrame && typeof url === 'string') enter(url);
+    });
+    contents.on('did-navigate', (_event, url) => {
+        if (typeof url === 'string' && !isAccountsUrl(url)) set(defaultUserAgent);
     });
 }
 

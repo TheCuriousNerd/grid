@@ -650,9 +650,9 @@ export default {
                 panel in. Background tabs keep running but stop drawing. Drag a
                 tab to reorder it, or right-click one to mute, move or close
                 tabs.</p>
-                <p><strong>Incognito tabs.</strong> The <strong>🕶</strong> button —
-                or right-clicking <strong>+</strong> — opens an incognito tab in
-                violet. It browses in a separate throwaway session: no sign-in,
+                <p><strong>Incognito tabs.</strong> <strong>New incognito tab</strong>
+                in the ⋯ menu — or right-clicking <strong>+</strong> — opens an
+                incognito tab in violet. It browses in a separate throwaway session: no sign-in,
                 page data or history entry outlives it, and it never touches the
                 signed-in session your other tabs share. Incognito tabs that are
                 open at the same time share that throwaway session with each
@@ -665,9 +665,14 @@ export default {
                 <p><strong>Home.</strong> <strong>⌂</strong> goes to your home page.
                 Right-click it to set the current page as home, open home in a new
                 tab, or go back to the default.</p>
-                <p><strong>The ⋯ menu</strong> on the toolbar's right holds the
-                page tools: find on page, history, zoom, and handing the tab to a
-                desktop browser window.</p>
+                <p><strong>The ⋯ menu</strong> on the toolbar's right holds
+                everything that is not navigation: a new incognito tab, find on
+                page, history, zoom, handing the tab to a desktop browser
+                window, and clearing browsing data.</p>
+                <p><strong>Back and forward</strong> step through the pages a tab
+                has visited; <strong>right-click</strong> either arrow for a list
+                of them, so going back several pages is one choice rather than
+                several clicks.</p>
                 <p><strong>Find on page</strong> (⋯ menu) opens a find bar
                 with the match count; Enter steps forward, Shift+Enter back, and
                 Escape closes it. A find belongs to its tab.</p>

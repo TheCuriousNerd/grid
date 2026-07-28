@@ -361,27 +361,51 @@ function exitGuestFullscreen(record) {
 // same tick — which is exactly what restoring two placed panels at boot does.
 const pendingAttach = new Map(); // embedder webContents id -> [record]
 
+// State carries origin + pathname only. The full address is the panel's own
+// chrome to render; query and fragment are where single-use tokens live, and
+// everything in the renderer is equally privileged. Only http(s) has a
+// meaningful origin+pathname — `about:blank`, which this file loads on the
+// refusal path, has a null origin, and the join produced the literal string
+// "nullblank" that the panel then wrote into its address bar.
+function statePathFor(url) {
+    try {
+        if (!url) return '';
+        const parsed = new URL(url);
+        return parsed.protocol === 'http:' || parsed.protocol === 'https:'
+            ? `${parsed.origin}${parsed.pathname}`
+            : '';
+    } catch {
+        return '';
+    }
+}
+
+// How many entries either way the back/forward menus can offer. Chromium's own
+// menus stop at 12ish; the whole stack is at most MAX_HISTORY anyway, and this
+// keeps the state message a bounded size no matter how a page navigates.
+const HISTORY_MENU_DEPTH = 12;
+
+// The walkable history around where the panel is now, newest step first in each
+// direction, as {index, url} against Grid's own stack — the index is what the
+// `go-history` command takes, so the renderer never has to model the stack.
+function historyEntriesFor(record, direction) {
+    const entries = [];
+    const step = direction === 'back' ? -1 : 1;
+    for (let offset = 1; offset <= HISTORY_MENU_DEPTH; offset++) {
+        const index = record.historyIndex + step * offset;
+        if (index < 0 || index > record.history.length - 1) break;
+        const url = statePathFor(record.history[index]);
+        if (!url) continue;
+        entries.push({ index, url });
+    }
+    return entries;
+}
+
 function pushState(record, extra = {}) {
     const owner = record.ownerKey;
     if (!owner || owner.isDestroyed?.() || owner.webContents?.isDestroyed?.()) return;
     const guest = record.guest;
     const live = guest && !guest.isDestroyed();
-    let url = record.currentUrl || '';
-    // State carries origin + pathname only. The full address is the panel's
-    // own chrome to render; query and fragment are where single-use tokens
-    // live, and everything in the renderer is equally privileged.
-    try {
-        if (url) {
-            const parsed = new URL(url);
-            // Only http(s) has a meaningful origin+pathname. `about:blank` — which
-            // this file loads on the refusal path — has a null origin, so the
-            // join produced the literal string "nullblank" and the panel wrote
-            // that into its address bar.
-            url = parsed.protocol === 'http:' || parsed.protocol === 'https:'
-                ? `${parsed.origin}${parsed.pathname}`
-                : '';
-        }
-    } catch { url = ''; }
+    const url = statePathFor(record.currentUrl || '');
     owner.webContents.send('grid:browser-surface-state', {
         surfaceId: record.surfaceId,
         state: {
@@ -393,6 +417,10 @@ function pushState(record, extra = {}) {
             // so guest.canGoBack() drops to false the moment a panel is placed.
             canGoBack: record.historyIndex > 0,
             canGoForward: record.historyIndex < record.history.length - 1,
+            // The same stack as a walkable list, so right-clicking back or
+            // forward can offer more than one step at a time.
+            backEntries: historyEntriesFor(record, 'back'),
+            forwardEntries: historyEntriesFor(record, 'forward'),
             attached: !!live,
             // Reported so a hidden panel can be seen to have gone quiet.
             muted: live ? guest.isAudioMuted() : false,
@@ -1174,6 +1202,19 @@ export function registerBrowserPanelIpc({ authorizedGridWindow, gridWindowGenera
             }
             case 'back': stepGuestHistory(record, -1); break;
             case 'forward': stepGuestHistory(record, 1); break;
+            // Jump several steps at once, from the back/forward menus. The
+            // index is Grid's own stack position, re-checked here rather than
+            // trusted: the renderer's copy can be a frame stale, and the stack
+            // it names is the same one the URL policy already governs.
+            case 'go-history': {
+                const index = Number(payload.index);
+                if (!Number.isInteger(index)) break;
+                if (index < 0 || index > record.history.length - 1) break;
+                if (index === record.historyIndex) break;
+                record.lastError = null;
+                replayHistory(record, index);
+                break;
+            }
             case 'reload': record.lastError = null; guest.reload(); break;
             case 'stop': guest.stop(); break;
             case 'set-visible':
