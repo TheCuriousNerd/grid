@@ -784,6 +784,35 @@ export class ModuleManager {
         };
     }
 
+    // Re-read an installed external module and update its advisory scan
+    // without importing, evaluating, reloading, enabling, or unloading it.
+    // Pinned source is integrity-checked first so a tampered install never
+    // gets presented as though its changed bytes were the reviewed artifact.
+    async rescanInstalled(id) {
+        const entry = this._installedEntries().find((item) => item.id === id);
+        if (!entry) {
+            throw new Error(`Module '${id}' is not installed`);
+        }
+
+        let code;
+        if (entry.kind === 'code' || Object.hasOwn(entry, 'code')) {
+            if (typeof entry.code !== 'string') {
+                throw new Error(`Installed source for '${id}' is invalid`);
+            }
+            await verifyCodeIntegrity(entry.code, entry.integrity);
+            code = entry.code;
+        } else {
+            if (typeof entry.url !== 'string' || !entry.url) {
+                throw new Error(`Installed source for '${id}' is invalid`);
+            }
+            code = await fetchModuleText(entry.url);
+        }
+
+        const findings = scanModuleSource(code);
+        this._recordScan(id, findings, 'rescan');
+        return this.getScanResult(id);
+    }
+
     // URL-loaded modules are external by definition: like _prepareCode's
     // externalOnly gate, refuse a core id or a module-authored 'core' type
     // before anything runs (a spoofed type would otherwise dodge safe
