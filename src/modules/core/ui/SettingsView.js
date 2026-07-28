@@ -35,6 +35,10 @@ import {
     DEFAULT_CONFIRM_GROUP_OBJECT_DELETE,
     DEFAULT_CONFIRM_SINGLE_OBJECT_DELETE
 } from './DeletionPreferences.js';
+import {
+    DEFAULT_MAXIMIZE_WINDOWS_EDGE_TO_EDGE,
+    MAXIMIZE_WINDOWS_EDGE_TO_EDGE_SETTING
+} from './WindowPreferences.js';
 
 // Two bindings may never be cleared away, because each one is the door to a
 // surface nothing else opens directly. The Cyberdeck holds this editor, so
@@ -302,6 +306,15 @@ async function fillGeneralPane(grid, pane, { notify }) {
         'Custom shaders',
         'Allow spaces to run authored material and camera GLSL on this device. Keep this off unless you trust the space.',
         { defaultValue: false }
+    );
+
+    const windows = makeSection('Windows');
+    toggleRow(
+        windows,
+        MAXIMIZE_WINDOWS_EDGE_TO_EDGE_SETTING,
+        'Edge-to-edge maximized windows',
+        'Let maximized desktop windows cover the full screen instead of leaving a gap around the edges.',
+        { defaultValue: DEFAULT_MAXIMIZE_WINDOWS_EDGE_TO_EDGE }
     );
 
     const selectionAppearance = makeSection('Selection Appearance');

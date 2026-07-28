@@ -390,8 +390,8 @@ const BUILT_IN_HELP_PAGES = [
                     before install, and export portable source from external-module rows. Drag a module row into
                     the world to make a module chip; double-click the chip to read its generated documentation
                     and exact source artifact when available, or drag the chip back onto this tab to reclaim it.</li>
-                <li><strong>Data</strong> — review transfer/storage usage and current-space files, inspect
-                    previews, set automatic download/cache rules, and configure large-file storage.</li>
+                <li><strong>Data</strong> — review transfer/storage usage, inspect previews, set automatic
+                    download/cache rules, and configure large-file storage.</li>
             </ul>
             <p class="help-note">Import backups from the profile picker. Profile switching, locking, and
             creating another profile live in the <kbd>ESC</kbd> menu. Your private Cyberdeck tabs are local-only;
@@ -641,9 +641,9 @@ const BUILT_IN_HELP_PAGES = [
             double-click them, choose preview <strong>Open</strong>, or choose
             <strong>Download &amp; Open Externally</strong>. Open <strong>Properties → Data</strong> to inspect
             progress, available chunks, speed, and transfer controls.</p>
-            <p>Your Cyberdeck has a private <strong>Data</strong> tab for upload/download usage, current-space
-            files, automatic download rules, the remote-cache cap, and clearing old remote data. Other users
-            viewing your Cyberdeck never see these local metrics or settings.</p>
+            <p>Your Cyberdeck has a private <strong>Data</strong> tab for upload/download usage, automatic
+            download rules, the remote-cache cap, and clearing old remote data. Other users viewing your
+            Cyberdeck never see these local metrics or settings.</p>
             <p><strong>Data → Previews</strong> controls what Grid renders automatically: the largest 3D model
             file it will parse in-world (up to 5 GiB) and the vertex budget that model may use, plus the largest
             image file it will decode and the texture resolution still and animated pictures are resampled to.
