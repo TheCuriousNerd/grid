@@ -104,13 +104,41 @@ application data directory.
 ### Private phone or tablet access
 
 The profile picker's **Mobile access** switch (above Discoverable) is the
-simplest path: turn it on, run `tailscale serve 312` (or another HTTPS proxy on
-your own network), and open `https://<machine>.<tailnet>.ts.net` on the phone —
-no environment variables needed. The switch is one machine-wide setting shared
-by every profile, applies while Grid runs, and can only be changed on the
-machine itself. A phone on the same LAN with Tailscale installed connects
-peer-to-peer at LAN speed. Plain `http://<lan-ip>` can never work — profiles
-need a secure (HTTPS) origin — so remote devices always come in through HTTPS.
+simplest direct path. Turn it on, open the HTTP address once (normally
+`http://<lan-or-tailscale-ip>:312`), and use the warning screen to:
+
+1. Download and explicitly trust this Grid installation's local certificate
+   authority on the phone.
+2. Open the secure address it shows (normally
+   `https://<lan-or-tailscale-ip>:313`).
+
+Grid keeps localhost HTTP for Electron and adds the companion HTTPS listener for
+phones. The local CA is generated once inside Grid's data directory; its private
+key never leaves the host, while server certificates are reissued for the
+machine's current private LAN and Tailscale IP addresses. The warning page shows
+the CA's SHA-256 fingerprint. Install only the certificate downloaded from your
+own Grid, and restart Grid after a network-address change so a new leaf
+certificate includes it.
+
+The switch is one machine-wide setting shared by every profile, applies while
+Grid runs, and can only be changed on the machine itself. Plain
+`http://<lan-ip>` intentionally stops at the warning because profiles need a
+secure context; the trusted HTTPS address carries the renderer, storage API, and
+secure WebSocket together.
+
+Set `GRID_HTTPS_PORT` to choose the companion port. `GRID_HTTPS_HOSTS` may list
+additional exact DNS names/IPs for the generated certificate:
+
+```bash
+GRID_PORT=312 GRID_HTTPS_PORT=8443 \
+GRID_HTTPS_HOSTS="my-mac.tailnet.ts.net" \
+npm run serve:remote
+```
+
+Tailscale Serve remains the no-certificate-install alternative. Turn Mobile
+access on, run `tailscale serve 312`, and open
+`https://<machine>.<tailnet>.ts.net` on the phone. A phone on the same LAN with
+Tailscale installed normally connects peer-to-peer at LAN speed.
 
 `GRID_TRUSTED_ORIGINS` remains the explicit-allowlist alternative for origins
 the switch does not cover:

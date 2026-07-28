@@ -443,13 +443,65 @@ test('an insecure context explains the HTTPS path instead of a crypto failure', 
             'Grid needs a secure connection'
         );
         assert.ok(findNode(document, (node) =>
-            node.textContent?.includes?.('tailscale serve')));
+            node.textContent?.toLowerCase?.().includes?.('tailscale serve')));
         // Neither switch pretends to work where no profile can open.
         assert.equal(gate.discoverSwitch, null);
         assert.equal(gate.mobileSwitch, null);
     } finally {
         if (hadOwn) globalThis.isSecureContext = previous;
         else delete globalThis.isSecureContext;
+    }
+});
+
+test('the insecure screen links the phone to the generated CA and HTTPS port', async () => {
+    const hadSecure = Object.prototype.hasOwnProperty.call(globalThis, 'isSecureContext');
+    const previousSecure = globalThis.isSecureContext;
+    const hadLocation = Object.prototype.hasOwnProperty.call(globalThis, 'location');
+    const previousLocation = globalThis.location;
+    globalThis.isSecureContext = false;
+    globalThis.location = {
+        href: 'http://mac.tailnet.ts.net:312/index.html'
+    };
+    try {
+        const document = new FakeDocument();
+        const manager = makeManagerStub({
+            profiles: [makeProfile('aaaaaaaa', 'Alex')]
+        });
+        manager.readMobileAccessInfo = async () => ({
+            mobileAccess: true,
+            localHttps: {
+                port: 313,
+                caPath: '/api/local-https-ca.cer',
+                caFingerprint: 'AA:BB:CC',
+                certificateHosts: {
+                    dns: ['localhost'],
+                    ips: ['127.0.0.1', '192.168.1.8', '100.92.10.4']
+                }
+            }
+        });
+        const gate = new ProfileGate(manager, document);
+        gate.open({});
+        await settle();
+
+        const certificate = findNode(document, (node) =>
+            node.textContent === '1. Download local certificate');
+        const secure = findNode(document, (node) =>
+            node.textContent === '2. Open secure Grid');
+        assert.equal(
+            certificate?.href,
+            'http://mac.tailnet.ts.net:312/api/local-https-ca.cer'
+        );
+        assert.equal(
+            secure?.href,
+            'https://100.92.10.4:313/index.html'
+        );
+        assert.ok(findNode(document, (node) =>
+            node.textContent?.includes?.('AA:BB:CC')));
+    } finally {
+        if (hadSecure) globalThis.isSecureContext = previousSecure;
+        else delete globalThis.isSecureContext;
+        if (hadLocation) globalThis.location = previousLocation;
+        else delete globalThis.location;
     }
 });
 

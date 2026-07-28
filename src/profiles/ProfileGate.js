@@ -204,13 +204,100 @@ export class ProfileGate {
         );
         const advice = this.document.createElement('p');
         advice.className = 'profile-note';
-        advice.textContent = 'Open Grid through an HTTPS origin instead — for example '
-            + 'tailscale serve on the machine running Grid, or another HTTPS proxy '
-            + 'that forwards to it. On the machine itself, http://localhost works too.';
+        advice.textContent = 'This Grid can provide a direct HTTPS connection. '
+            + 'Trust its private local certificate on this device once, then open '
+            + 'the secure address below. Tailscale Serve remains an alternative '
+            + 'that needs no certificate installation.';
         this.panel.appendChild(advice);
+        const localHttps = this.document.createElement('div');
+        localHttps.className = 'profile-local-https';
+        localHttps.style.display = 'none';
+        this.panel.appendChild(localHttps);
+        void this._loadLocalHttpsAdvice(localHttps);
         const retry = this._button('Retry', 'primary');
         retry.onclick = () => globalThis.location?.reload?.();
         this.panel.appendChild(retry);
+    }
+
+    async _loadLocalHttpsAdvice(container) {
+        const info = await Promise.resolve(this.manager?.readMobileAccessInfo?.())
+            .catch(() => null);
+        if (!container?.parentElement || !info?.localHttps) return;
+
+        let current;
+        try {
+            current = new URL(globalThis.location?.href);
+        } catch {
+            return;
+        }
+        const secure = new URL(current.href);
+        const currentHostname = current.hostname
+            .replace(/^\[|\]$/g, '')
+            .toLowerCase();
+        const certificateDns = info.localHttps.certificateHosts?.dns || [];
+        const certificateIps = info.localHttps.certificateHosts?.ips || [];
+        const certificateNames = new Set(
+            [...certificateDns, ...certificateIps].map((value) =>
+                String(value).toLowerCase())
+        );
+        let changedHostname = false;
+        if (!certificateNames.has(currentHostname)) {
+            const nonLoopback = certificateIps.filter((address) =>
+                address !== '127.0.0.1' && address !== '::1');
+            const tailnetAddress = nonLoopback.find((address) => {
+                if (address.toLowerCase().startsWith('fd7a:115c:a1e0:')) return true;
+                const parts = address.split('.').map(Number);
+                return parts.length === 4
+                    && parts[0] === 100
+                    && parts[1] >= 64
+                    && parts[1] <= 127;
+            });
+            const fallback = currentHostname.endsWith('.ts.net')
+                ? (tailnetAddress || nonLoopback[0])
+                : nonLoopback[0];
+            if (!fallback) return;
+            secure.hostname = fallback.includes(':') ? `[${fallback}]` : fallback;
+            changedHostname = true;
+        }
+        secure.protocol = 'https:';
+        secure.port = String(info.localHttps.port);
+        const caUrl = new URL(info.localHttps.caPath, current.href);
+
+        const steps = this.document.createElement('p');
+        steps.className = 'profile-note profile-local-https-copy';
+        steps.textContent = 'Install and explicitly trust the Grid Local HTTPS CA, '
+            + 'then return here and open secure Grid. The CA private key stays in '
+            + 'this Grid installation.'
+            + (changedHostname
+                ? ' The secure link uses a private IP covered by the certificate.'
+                : '');
+        const deviceHelp = this.document.createElement('p');
+        deviceHelp.className = 'profile-note profile-local-https-help';
+        deviceHelp.textContent = 'iPhone/iPad: install the downloaded profile in '
+            + 'Settings → General → VPN & Device Management, then enable full trust '
+            + 'in Settings → General → About → Certificate Trust Settings. On other '
+            + 'devices, use the system CA-certificate install flow.';
+
+        const actions = this.document.createElement('div');
+        actions.className = 'profile-actions';
+        const certificate = this.document.createElement('a');
+        certificate.className = 'profile-button secondary';
+        certificate.href = caUrl.href;
+        certificate.textContent = '1. Download local certificate';
+        const openSecure = this.document.createElement('a');
+        openSecure.className = 'profile-button primary';
+        openSecure.href = secure.href;
+        openSecure.textContent = '2. Open secure Grid';
+        actions.append(certificate, openSecure);
+
+        container.replaceChildren(steps, deviceHelp, actions);
+        if (info.localHttps.caFingerprint) {
+            const fingerprint = this.document.createElement('p');
+            fingerprint.className = 'profile-ca-fingerprint';
+            fingerprint.textContent = `CA SHA-256 ${info.localHttps.caFingerprint}`;
+            container.appendChild(fingerprint);
+        }
+        container.style.display = '';
     }
 
     // The switch lives outside the panel so it survives every view change, and
@@ -670,6 +757,7 @@ export class ProfileGate {
             .profile-card-used { flex-shrink:0;font-family:inherit; }
             .profile-actions { display:flex;flex-wrap:wrap;gap:10px;margin-top:14px; }
             .profile-button { min-height:38px;padding:8px 14px;border:1px solid rgba(255,255,255,.16);border-radius:7px;background:rgba(255,255,255,.07);color:#fff;font:600 13px inherit;cursor:pointer; }
+            a.profile-button { box-sizing:border-box;display:inline-flex;align-items:center;justify-content:center;text-decoration:none; }
             .profile-button:hover:not(:disabled),.profile-button:focus-visible { background:rgba(255,255,255,.14);outline:none; }
             .profile-button.primary { background:#6366f1;border-color:#6366f1; }
             .profile-button.primary:hover:not(:disabled) { background:#4f46e5; }
@@ -685,6 +773,10 @@ export class ProfileGate {
             .profile-status:empty { display:none; }
             .profile-status.success { color:#86efac;margin-bottom:12px; }
             .profile-note { margin:18px 0 0;color:rgba(255,255,255,.4);font-size:12px;line-height:1.5; }
+            .profile-local-https { margin:14px 0 18px;padding:14px;border:1px solid rgba(99,102,241,.3);border-radius:9px;background:rgba(99,102,241,.08); }
+            .profile-local-https-copy { margin:0;color:rgba(255,255,255,.62); }
+            .profile-local-https-help { margin:8px 0 0;color:rgba(255,255,255,.46); }
+            .profile-ca-fingerprint { overflow-wrap:anywhere;margin:10px 0 0;color:rgba(255,255,255,.38);font:10px/1.45 ui-monospace,SFMono-Regular,Menlo,monospace; }
             .profile-guest-action { display:flex;align-items:center;gap:12px;margin-top:4px; }
             .profile-guest-action::before,.profile-guest-action::after { content:'';height:1px;flex:1;background:rgba(255,255,255,.1); }
             .profile-guest-action span { color:rgba(255,255,255,.35);font-size:12px; }
