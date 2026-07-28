@@ -210,8 +210,9 @@ src/
     └── update/                     Self-update surface for source checkouts
 
 electron/main.js                    Electron process and embedded HTTP server
+electron/release-updater.js         Packaged-build update state machine (electron-updater)
 server/server.js                    Express storage/static API + WebSocket router
-server/update.js                    Git fast-forward self-update service (source checkouts)
+server/update.js                    Self-update service: git fast-forward + release checks
 server/addons.js                    Generic lazy server-addon discovery and WS routing
 server/p2p.js                       UDP discovery and inter-server mesh
 vite.config.js                      Build config and PDF runtime asset copying
@@ -777,13 +778,37 @@ Storage routes:
 Self-update routes (`server/update.js`, consumed by `core.update`): `GET
 /api/update/status`, `POST /api/update/check`, and `POST /api/update/apply`.
 They sit behind the same loopback-address + trusted-origin guard as
-`/api/storage`, accept no request parameters at all, and run a fixed
-git/npm command sequence (fetch, `--ff-only` merge, install only when the
-lockfile changed, `vite build` only when renderer sources changed) with one
-job at a time. A dirty tree or diverged history refuses cleanly. Apply
-returns immediately and progress is polled through status, because an
-install/build outlasts HTTP deadlines. Installs without a `.git` checkout
-report `supported: false` rather than mounting an ability they cannot honor.
+`/api/storage`. Two channels exist and the default is automatic: a git
+checkout follows **commits**, a packaged install follows **releases**.
+
+- **Commits (source) channel.** The routes accept no free-form parameters
+  (check takes one closed channel enum) and run a fixed git/npm command
+  sequence (fetch, `--ff-only` merge, install only when the lockfile changed,
+  `vite build` only when renderer sources changed) with one job at a time. A
+  dirty tree or diverged history refuses cleanly. Apply returns immediately
+  and progress is polled through status, because an install/build outlasts
+  HTTP deadlines. Installs without a `.git` checkout report
+  `supported: false` rather than mounting an ability they cannot honor.
+- **Releases channel.** The server only performs the read-only version check
+  against the GitHub Releases API (repo from package.json `repository`, own
+  version from package.json `version`). Replacing a packaged build is the
+  Electron main process's authority: `electron/release-updater.js` wraps
+  electron-updater behind the gated `grid:release-update` IPC verb set
+  (state/check/download/install; downloads are explicit, never automatic)
+  and streams a bounded state machine to the renderer via
+  `gridDesktop.releaseUpdates`. Builds that cannot self-replace — dev runs,
+  the Windows portable target (no `app-update.yml`), unsigned macOS builds
+  (Squirrel refuses at install) — report why, and the renderer falls back to
+  opening the release page.
+
+Cutting an auto-updatable release requires: bump package.json `version`, then
+`npm run publish:mac` / `publish:win` (electron-builder uploads the artifacts
+AND the `latest*.yml` feed files the updater reads — a hand-made release
+without those yml files is invisible to it). Release assets must be publicly
+downloadable (or the updater configured with credentials) and macOS in-place
+updates additionally need a signed app. The NSIS Windows target and the mac
+zip target exist for the updater; dmg and portable remain for manual
+installs.
 
 Blob hashes are lowercase SHA-256 and uploads are verified. Serve blobs relative to `BLOB_DIR`; absolute `sendFile` paths can fail when a checkout lives under a dotted directory.
 
@@ -972,7 +997,8 @@ Choose tests based on the changed surface, and report what was not exercised.
 | Touch/input | `npm run test:input`; on a coarse-pointer viewport drive joystick, look, and edge altitude, and confirm release clears every held action |
 | Module lifecycle/registry | `npm run test:modules`; reload self plus `core.network`, `core.ui`, `core.scene`, `core.entities`; unload and disable/enable |
 | Legacy migrations | `npm run test:legacy`; a migration must re-detect before writing, never touch a foreign identity's namespace, and refuse while `legacyFiles` is still pending |
-| Self-update service/routes | `npm run test:update` and `npm run test:remote`; confirm a foreign origin is refused, apply refuses a dirty tree and diverged history, and install/build steps run only when their inputs changed |
+| Self-update service/routes | `npm run test:update` and `npm run test:remote`; confirm a foreign origin is refused, apply refuses a dirty tree and diverged history, install/build steps run only when their inputs changed, and an invalid channel is a 400 |
+| Packaged release updates | `npm run test:update`; support detection must name why a build cannot self-replace, downloads stay explicit, and errors (unsigned macOS, missing feed) surface with their hint instead of hanging |
 | Entity/world interaction | Spawn, persist/reload, select/raycast, transform, undo/redo, delete/restore |
 | Managed window | `npm run test:windows`; desktop drag/resize/scroll/maximize, public/private placement, wheel, resize, retract, persistence reload, owner unload, and UI reload; a public resize must reach a second profile while private kind/params remain owner-local |
 | Browsed web content | `npm run test:browser`; the panel reload matrix below; right-click, full screen, zoom, and Ctrl/Cmd+Shift shortcuts in both a desktop and a placed panel |

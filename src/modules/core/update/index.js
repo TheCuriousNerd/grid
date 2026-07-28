@@ -34,7 +34,22 @@ export default {
                 } else if (sub === 'check') {
                     consoleLog('Checking for updates...');
                     const result = await manager.check();
-                    if (!result.supported) {
+                    if (result.channel === 'release') {
+                        if (!result.supported || result.reason) {
+                            consoleLog(`Release check: ${result.reason || 'unavailable'}` +
+                                (result.detail ? ` — ${result.detail}` : ''), '#ffbd66');
+                        } else if (result.newer) {
+                            consoleLog(`Release ${result.latest.tag} is available (you have ${result.appVersion}).`);
+                            if (result.latest.name && result.latest.name !== result.latest.tag) {
+                                consoleLog(`  ${result.latest.name}`);
+                            }
+                            consoleLog('Run `update apply` to update.');
+                        } else {
+                            consoleLog(result.latest?.tag
+                                ? `Up to date; newest release is ${result.latest.tag}.`
+                                : 'Up to date.');
+                        }
+                    } else if (!result.supported) {
                         consoleLog(manager.describeStatus(result), '#ffbd66');
                     } else if (Number.isInteger(result.behind) && result.behind > 0) {
                         consoleLog(`${result.behind} new commit${result.behind === 1 ? '' : 's'} on ${result.upstream}:`);
@@ -48,14 +63,28 @@ export default {
                         consoleLog(`Up to date with ${result.upstream}.`);
                     }
                 } else if (sub === 'apply') {
-                    consoleLog('Updating; progress follows...');
-                    const outcome = await manager.apply({ onProgress: (line) => consoleLog(`  ${line}`) });
-                    if (!outcome.started) {
-                        consoleLog(outcome.busy
-                            ? `An update is already ${outcome.busy}.`
-                            : manager.describeStatus(outcome), '#ffbd66');
+                    const status = await manager.getStatus();
+                    const pref = manager.getChannel();
+                    const resolved = pref === 'auto'
+                        ? (status.defaultChannel || 'source')
+                        : (pref === 'commits' ? 'source' : 'release');
+                    if (resolved === 'release') {
+                        consoleLog('Updating from releases; progress follows...');
+                        const outcome = await manager.applyRelease({
+                            onProgress: (line) => consoleLog(`  ${line}`)
+                        });
+                        consoleLog(manager.describeReleaseOutcome(outcome),
+                            outcome.started ? undefined : '#ffbd66');
                     } else {
-                        consoleLog(manager.describeResult(outcome.job));
+                        consoleLog('Updating from commits; progress follows...');
+                        const outcome = await manager.apply({ onProgress: (line) => consoleLog(`  ${line}`) });
+                        if (!outcome.started) {
+                            consoleLog(outcome.busy
+                                ? `An update is already ${outcome.busy}.`
+                                : manager.describeStatus(outcome), '#ffbd66');
+                        } else {
+                            consoleLog(manager.describeResult(outcome.job));
+                        }
                     }
                 } else if (sub === 'restart') {
                     consoleLog('Restarting Grid...');
@@ -66,18 +95,27 @@ export default {
                         manager.setAutoCheckEnabled(value === 'on');
                     }
                     consoleLog(`Automatic update checks are ${manager.isAutoCheckEnabled() ? 'on' : 'off'}.`);
+                } else if (sub === 'channel') {
+                    const value = (args[1] || '').toLowerCase();
+                    if (['auto', 'commits', 'releases'].includes(value)) {
+                        manager.setChannel(value);
+                    } else if (value) {
+                        consoleLog('Channels: auto, commits, releases', '#ffbd66');
+                    }
+                    consoleLog(`Update channel: ${manager.getChannel()} ` +
+                        '(auto follows commits on a checkout, releases on a packaged build).');
                 } else {
-                    consoleLog('Usage: update [status|check|apply|restart|auto on|off]', '#ffbd66');
+                    consoleLog('Usage: update [status|check|apply|restart|auto on|off|channel auto|commits|releases]', '#ffbd66');
                 }
             } catch (error) {
                 if (!ctx.signal.aborted) {
                     consoleLog(`Update command failed: ${error?.message || error}`, '#ff6666');
                 }
             }
-        }, 'Check for and apply Grid updates from the git upstream', {
+        }, 'Check for and apply Grid updates from git commits or GitHub releases', {
             owner: grid.moduleId,
-            usage: 'update [status|check|apply|restart|auto on|off]',
-            examples: ['update', 'update check', 'update apply'],
+            usage: 'update [status|check|apply|restart|auto on|off|channel auto|commits|releases]',
+            examples: ['update', 'update check', 'update apply', 'update channel releases'],
             category: 'System'
         }));
 
@@ -91,20 +129,26 @@ export default {
             order: 900,
             keywords: ['update', 'upgrade', 'git', 'version', 'restart', 'rebuild'],
             html: `
-                <p>When Grid runs from a git checkout, it can update itself: the
-                backend fetches the checkout's upstream branch, fast-forwards to
-                it, reinstalls dependencies when they changed, and rebuilds the
-                renderer bundle when its sources changed.</p>
+                <p>Grid updates on two channels. <strong>Commits</strong>: a git
+                checkout fast-forwards to its upstream branch, reinstalls
+                dependencies when they changed, and rebuilds the renderer
+                bundle when its sources changed. <strong>Releases</strong>: a
+                packaged build compares its version against the newest GitHub
+                release and — where the build supports it — downloads and
+                installs the new version in place. The default channel is
+                automatic: checkouts follow commits, packaged builds follow
+                releases; <code>update channel</code> overrides it.</p>
                 <p>Use the <code>update</code> console command
                 (<code>update check</code>, <code>update apply</code>,
                 <code>update restart</code>) or Cyberdeck → Settings →
                 Module Settings → Updates. An automatic check runs in the
-                background and notifies when new commits are available; turn it
-                off with <code>update auto off</code>.</p>
+                background and notifies once per new commit set or release;
+                turn it off with <code>update auto off</code>.</p>
                 <p>Updates never touch local work: a checkout with uncommitted
                 changes or local commits is left alone and reported instead.
-                Packaged (installed) builds do not run from a checkout and
-                update by replacing the app.</p>
+                A packaged build that cannot replace itself — the portable
+                Windows build, or an unsigned macOS build — opens the release
+                page for a manual download instead.</p>
             `
         }, { owner: grid.moduleId }));
         ctx.use(ui?.api?.registerSettingsSection?.({
@@ -140,6 +184,22 @@ export default {
         status.style.whiteSpace = 'pre-wrap';
         status.textContent = 'Loading update status...';
 
+        const channelRow = document.createElement('label');
+        channelRow.style.cssText = 'display:flex;gap:6px;align-items:center;margin-top:10px;';
+        const channelSelect = document.createElement('select');
+        for (const [value, label] of [
+            ['auto', 'Auto (commits on a checkout, releases when packaged)'],
+            ['commits', 'Commits (git upstream)'],
+            ['releases', 'Releases (GitHub)']
+        ]) {
+            const option = document.createElement('option');
+            option.value = value;
+            option.textContent = label;
+            channelSelect.appendChild(option);
+        }
+        channelSelect.value = manager.getChannel();
+        channelRow.append(document.createTextNode('Follow:'), channelSelect);
+
         const controls = document.createElement('div');
         controls.style.cssText = 'display:flex;gap:8px;margin-top:10px;flex-wrap:wrap;';
 
@@ -165,17 +225,30 @@ export default {
         log.style.cssText = 'margin-top:10px;max-height:180px;overflow:auto;font-size:11px;' +
             'white-space:pre-wrap;display:none;';
 
-        container.append(status, controls, autoRow, log);
+        container.append(status, channelRow, controls, autoRow, log);
 
         let disposed = false;
+        const resolvedChannel = (snapshot) => {
+            const pref = manager.getChannel();
+            if (pref === 'commits') return 'source';
+            if (pref === 'releases') return 'release';
+            return snapshot?.defaultChannel || 'source';
+        };
         const refresh = async () => {
             try {
                 const snapshot = await manager.getStatus();
                 if (disposed) return;
                 status.textContent = manager.describeStatus(snapshot);
-                const unsupported = !snapshot.supported;
-                checkButton.disabled = unsupported || snapshot.phase !== 'idle';
-                applyButton.disabled = unsupported || snapshot.phase !== 'idle' || snapshot.dirty === true;
+                const channel = resolvedChannel(snapshot);
+                const sourceOk = snapshot.channels?.source?.supported === true;
+                const releaseOk = snapshot.channels?.release?.configured === true;
+                if (channel === 'release') {
+                    checkButton.disabled = !releaseOk;
+                    applyButton.disabled = !releaseOk;
+                } else {
+                    checkButton.disabled = !sourceOk || snapshot.phase !== 'idle';
+                    applyButton.disabled = !sourceOk || snapshot.phase !== 'idle' || snapshot.dirty === true;
+                }
                 const result = snapshot.job?.result;
                 const finishedUpdate = result?.ok && result.reason === 'updated';
                 restartButton.style.display = finishedUpdate ? '' : 'none';
@@ -191,6 +264,12 @@ export default {
             }
         };
 
+        channelSelect.addEventListener('change', () => {
+            try {
+                manager.setChannel(channelSelect.value);
+            } catch { /* the select only offers valid values */ }
+            refresh();
+        });
         autoToggle.addEventListener('change', () => {
             manager.setAutoCheckEnabled(autoToggle.checked);
         });
@@ -206,11 +285,22 @@ export default {
             checkButton.disabled = true;
             log.style.display = '';
             log.textContent = 'Starting update...';
+            const appendLog = (line) => { log.textContent += `\n${line}`; };
             try {
-                const outcome = await manager.apply();
-                if (!disposed && outcome.job) {
-                    this.grid.modules.get('core.ui')?.api?.showNotification?.(
-                        manager.describeResult(outcome.job), 10000);
+                const snapshot = await manager.getStatus();
+                if (resolvedChannel(snapshot) === 'release') {
+                    const outcome = await manager.applyRelease({ onProgress: appendLog });
+                    if (!disposed) {
+                        appendLog(manager.describeReleaseOutcome(outcome));
+                        this.grid.modules.get('core.ui')?.api?.showNotification?.(
+                            manager.describeReleaseOutcome(outcome), 10000);
+                    }
+                } else {
+                    const outcome = await manager.apply({ onProgress: appendLog });
+                    if (!disposed && outcome.job) {
+                        this.grid.modules.get('core.ui')?.api?.showNotification?.(
+                            manager.describeResult(outcome.job), 10000);
+                    }
                 }
             } catch (error) {
                 if (!disposed) log.textContent += `\nUpdate failed: ${error?.message || error}`;
