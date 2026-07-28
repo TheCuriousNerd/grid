@@ -42,6 +42,22 @@ export const MAX_HISTORY_ENTRIES = 300;
 export const MAX_PANEL_TABS = 8;
 // Placed panels whose tabs are remembered. Oldest-written entity goes first.
 const MAX_PLACED_PANELS = 32;
+const MAX_PERSISTED_URL_LENGTH = 4096;
+const MAX_HISTORY_RECORD_BYTES = 512 * 1024;
+const MAX_PLACED_TABS_RECORD_BYTES = 512 * 1024;
+
+function serializedBytes(value) {
+    try {
+        return new TextEncoder().encode(JSON.stringify(value)).byteLength;
+    } catch {
+        return Number.POSITIVE_INFINITY;
+    }
+}
+
+function normalizePersistedUrl(value) {
+    const normalized = normalizeWebUrl(value);
+    return normalized && normalized.length <= MAX_PERSISTED_URL_LENGTH ? normalized : null;
+}
 
 // Resolved live per call, never cached: core.storage may hot-swap underneath us,
 // and a panel outlives any single instance of it.
@@ -59,7 +75,12 @@ function readRecord(key, grid) {
 function writeRecord(key, value, grid) {
     const api = storage(grid);
     if (!api?.set) return false;
-    return api.set(key, { version: VERSION, ...value }) !== false;
+    try {
+        return api.set(key, { version: VERSION, ...value }) !== false;
+    } catch (error) {
+        console.warn(`[Browser] Could not persist ${key}:`, error?.message || error);
+        return false;
+    }
 }
 
 export function clampPanelZoom(level) {
@@ -131,7 +152,7 @@ export function writeHomeUrl(url, grid = globalThis.grid) {
 
 function sanitizeHistoryEntry(entry) {
     if (!entry || typeof entry !== 'object') return null;
-    const url = normalizeWebUrl(entry.url);
+    const url = normalizePersistedUrl(entry.url);
     if (!url) return null;
     const at = Number(entry.at);
     return {
@@ -177,9 +198,12 @@ export function recordBrowsingHistory(entry, grid = globalThis.grid) {
         if (seen === 0 && existing.title === sanitized.title) return false;
     }
     entries.unshift(sanitized);
-    return writeRecord(PANEL_HISTORY_KEY, {
-        entries: entries.slice(0, MAX_HISTORY_ENTRIES)
-    }, grid);
+    const bounded = entries.slice(0, MAX_HISTORY_ENTRIES);
+    while (bounded.length > 0
+        && serializedBytes({ version: VERSION, entries: bounded }) > MAX_HISTORY_RECORD_BYTES) {
+        bounded.pop();
+    }
+    return writeRecord(PANEL_HISTORY_KEY, { entries: bounded }, grid);
 }
 
 export function clearBrowsingHistory(grid = globalThis.grid) {
@@ -197,7 +221,7 @@ function sanitizeSession(value) {
     if (!value || typeof value !== 'object') return null;
     const tabs = Array.isArray(value.tabs) ? value.tabs : [];
     const urls = tabs
-        .map((tab) => normalizeWebUrl(typeof tab === 'string' ? tab : tab?.url))
+        .map((tab) => normalizePersistedUrl(typeof tab === 'string' ? tab : tab?.url))
         .filter(Boolean)
         .slice(0, MAX_PANEL_TABS);
     if (urls.length === 0) return null;
@@ -253,6 +277,10 @@ export function writePlacedTabs(entityId, session, grid = globalThis.grid) {
     if (sanitized) panels[entityId] = sanitized;
     for (const stale of Object.keys(panels).slice(0, Math.max(0, Object.keys(panels).length - MAX_PLACED_PANELS))) {
         delete panels[stale];
+    }
+    while (Object.keys(panels).length > 0
+        && serializedBytes({ version: VERSION, panels }) > MAX_PLACED_TABS_RECORD_BYTES) {
+        delete panels[Object.keys(panels)[0]];
     }
     return writeRecord(PANEL_PLACED_TABS_KEY, { panels }, grid);
 }

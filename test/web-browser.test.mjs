@@ -790,6 +790,16 @@ test('browsing history is capped, deduped, and kept out of everything replicated
     assert.equal(entries.length, 300);
     assert.equal(entries[0].url, 'https://n399.example/');
 
+    for (let i = 0; i < 300; i++) {
+        recordBrowsingHistory({
+            url: `https://budget-${i}.example/${'x'.repeat(3500)}`,
+            title: `budget-${i}`
+        }, grid);
+    }
+    assert.ok(Buffer.byteLength(JSON.stringify(documents.get(PANEL_HISTORY_KEY)), 'utf8')
+        <= 512 * 1024);
+    assert.ok(readBrowsingHistory(grid).length < 300);
+
     clearBrowsingHistory(grid);
     assert.deepEqual(readBrowsingHistory(grid), []);
     assert.equal(documents.has(PANEL_HISTORY_KEY), false);
@@ -833,6 +843,17 @@ test('a panel remembers the pages it had open, per profile and per anchor', () =
     // Oldest-written anchors go first.
     assert.equal(Object.hasOwn(panels, 'entity-1'), false);
     assert.equal(Object.hasOwn(panels, 'bulk-39'), true);
+
+    for (let i = 0; i < 40; i++) {
+        writePlacedTabs(`large-${i}`, {
+            tabs: Array.from({ length: MAX_PANEL_TABS }, (_, tab) =>
+                `https://large-${i}-${tab}.example/${'y'.repeat(3500)}`),
+            activeIndex: 0
+        }, grid);
+    }
+    const bounded = documents.get(PANEL_PLACED_TABS_KEY);
+    assert.ok(Buffer.byteLength(JSON.stringify(bounded), 'utf8') <= 512 * 1024);
+    assert.equal(Object.hasOwn(bounded.panels, 'large-39'), true);
 });
 
 // A DOM with the surface buildBrowserGuestContent actually uses. Deliberately

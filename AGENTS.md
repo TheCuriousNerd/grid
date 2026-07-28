@@ -1175,13 +1175,14 @@ in addition to the ordinary panel empirical contracts at the top of this guide.
   fail-closed revocation on pause, retract, surface change, permission loss,
   reload, and teardown. Do not imply the current product has TURN, recording,
   shared clipboard/file transfer, per-viewer control, or session recovery.
-- The sign-in follow-up flipped panel persistence: ordinary tabs share
-  `persist:grid-panel-browser` by default (so one Google login covers every
-  panel), and the ephemeral partition became the incognito jar — per-tab
+- The sign-in follow-up flipped panel persistence: ordinary tabs share a
+  profile-scoped `persist:grid-panel-browser-<opaque scope>` partition by default
+  (so one login covers every panel in that unlocked profile but never another
+  Grid profile), and a random per-profile epoch became the incognito jar — per-tab
   incognito surfaces (`persist: false`), excluded from session restore,
-  browsing history and per-site zoom writes, with the jar cleared when its
-  last surface releases (`maybeClearEphemeralJar`; every surface now records
-  `record.partition` so the registry can count a jar's survivors). The ⋯
+  browsing history and per-site zoom writes. Overlapping tabs lease one random
+  epoch; the last release retires that partition synchronously before asynchronous
+  storage/cache/auth cleanup, so an immediate reopen cannot reuse or race it. The ⋯
   menu's "Clear browsing data…" is the user-facing way out of the kept
   session: a window-authorized IPC (`grid:browser-clear-data`) empties both
   panel jars and reloads every live non-shared guest in every window, behind
