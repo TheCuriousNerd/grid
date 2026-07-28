@@ -202,6 +202,14 @@ Complete manifest with all options:
 > `settings.schema` above is not read by anything. See
 > [EXTENSION_API.md](./EXTENSION_API.md#module-settings).
 
+> **Implemented:** a module's own entry points ("open my main window" and
+> other one-click commands) are likewise contributed imperatively at runtime
+> with `core.ui`'s `registerModuleAction(action, { owner })`, which surfaces
+> them on the module's Cyberdeck → Modules row as a launch button plus
+> right-click menu entries. The manifest `ui` block above is not read by
+> anything. See
+> [EXTENSION_API.md](./EXTENSION_API.md#module-launcher-actions).
+
 > **Implemented:** `loadAfter` is a soft ordering hint for installed external
 > modules — an array of module ids this module prefers to load after. Unlike
 > `dependencies` it is never enforced at load time; it only steers the

@@ -315,7 +315,8 @@ const BUILT_IN_HELP_PAGES = [
         blurb: 'Your profile, avatar, camera, settings, keybinds, live modules, and local data.',
         keywords: ['cyberdeck', 'profile', 'avatar', 'disc', 'pattern', 'signature', 'effect', 'glow',
             'bloom', 'camera', 'fov', 'field of view', 'first person',
-            'third person', 'walk mode', 'fly mode', 'module manager', 'install', 'reload', 'data',
+            'third person', 'walk mode', 'fly mode', 'module manager', 'install', 'reload',
+            'module actions', 'launch', 'data',
             'storage', 'transfer', 'settings', 'preferences', 'keybinds', 'rebind', 'widgets',
             'module settings', 'startup', 'plaza', 'sound', 'volume', 'audio', 'microphone',
             'speakers', 'push to talk', 'voice activation', 'mute'],
@@ -363,7 +364,10 @@ const BUILT_IN_HELP_PAGES = [
                     <strong>Widgets</strong> shows, hides, and docks managed screen widgets.
                     <strong>Module Settings</strong> collects the settings installed modules contribute.</li>
                 <li><strong>Modules</strong> — inspect live module state; enable, disable, reload, install, or
-                    uninstall external modules. Drag a file or folder onto this tab to review its client entry
+                    uninstall external modules. A module can hook its own entry points onto its row: the
+                    leading row button opens its main surface (the IDE window, for example) and
+                    right-clicking the row lists every command it registered, alongside its manual pages
+                    and maintenance actions. Drag a file or folder onto this tab to review its client entry
                     before install, and export portable source from external-module rows. Drag a module row into
                     the world to make a module chip; double-click the chip to read its generated documentation
                     and exact source artifact when available, or drag the chip back onto this tab to reclaim it.</li>

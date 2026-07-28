@@ -53,6 +53,7 @@ import {
     resolveModelUpAxis,
     resolveMimeType
 } from '../files/FileTypeSupport.js';
+import { BASIC_OBJECT_LIBRARY_ITEMS } from './ObjectLibrary.js';
 
 const SNAP_POSITION = 0.5;
 const SNAP_ROTATION = 15; // degrees
@@ -220,16 +221,6 @@ export function normalizeFileViewerTarget(target) {
  * user's layer the owner is authoritative and denials roll the change back.
  * Avatar entities are handled by core.presence and are skipped here.
  */
-const SPAWNABLE = [
-    { label: 'Cube', icon: '⬛', type: 'core:cube' },
-    { label: 'Sphere', icon: '⚪', type: 'core:sphere' },
-    { label: 'Pyramid', icon: '🔺', type: 'core:pyramid' },
-    { label: 'Cylinder', icon: '🛢️', type: 'core:cylinder' },
-    { label: 'Plane', icon: '⬜', type: 'core:plane' },
-    { label: 'Capsule', icon: '💊', type: 'core:capsule' },
-    { label: 'Torus', icon: '🍩', type: 'core:torus' }
-];
-
 // Boolean controls that can be mass-edited when every selected object exposes
 // the same control in its ordinary Properties pane. A mixed selection gets the
 // intersection of these definitions, not a lowest-common-denominator clone of
@@ -1746,7 +1737,7 @@ export class WorldInteractions {
                 label: 'Shapes',
                 icon: '⬛',
                 disabled: !canSpawn,
-                submenu: SPAWNABLE.map(({ label, icon, type }) => ({
+                submenu: BASIC_OBJECT_LIBRARY_ITEMS.map(({ label, icon, type }) => ({
                     label,
                     icon,
                     disabled: !canSpawn,

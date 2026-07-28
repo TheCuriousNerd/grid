@@ -269,12 +269,12 @@ Every new or changed module must survive its own reload and reloads of its depen
 5. For reloads, return live state from `onUnload(..., { reloading: true })` and restore it from `ctx.previousState`. For a real unload, destroy resources and world objects.
 6. Guard asynchronous work with `ctx.signal` or a destroyed flag so a dead instance cannot mutate the replacement.
 7. Follow each shared registry's actual ownership contract. Entity types,
-   component/behavior definitions, commands, widget kinds, Help pages, and
-   Settings sections are owner-aware and purge dead owners. Managed-window
-   kinds are the exception: they are not owner-tagged or automatically purged,
-   so every caller must pass the returned token-aware disposer to `ctx.use()`.
-   Registry owners that hot-reload must carry valid foreign registrations into
-   the replacement.
+   component/behavior definitions, commands, widget kinds, Help pages,
+   Settings sections, and Cyberdeck module actions are owner-aware and purge
+   dead owners. Managed-window kinds are the exception: they are not
+   owner-tagged or automatically purged, so every caller must pass the
+   returned token-aware disposer to `ctx.use()`. Registry owners that
+   hot-reload must carry valid foreign registrations into the replacement.
 8. Never make an irreversible global patch. Store and restore the original value on unload.
 9. Put module-owned profile data in `grid.storage`, not an unscoped
    `core.storage` key. Uninstall must not erase it. Modules with additional
@@ -546,6 +546,17 @@ scoped grid and must return fresh DOM. Foreign pages survive a core.ui reload,
 disappear on owner unload, and may remain in a Help tab history as an
 unavailable page until their module returns. A module with listed pages also
 gets a 📖 button on its Cyberdeck → Modules row.
+
+A module's own entry points live on that same row through
+`core.ui.api.registerModuleAction(action, { owner: grid.moduleId })` — the same
+owner/disposer/hot-reload contract as Help pages. The top action (`primary`
+first, then `order`) becomes a launch button on the row and every action
+appears in the row's right-click menu, so "open this module's main window"
+is one click from where the module is managed. `run()` receives no arguments,
+must close over the module's own scoped grid, and is refused while the owner
+is paused; failures are contained and reported as a notification.
+Registrations are bounded to 12 per owner and refused past the bound — never
+trimmed at render, so an accepted action always has an entry point.
 
 Help claims every link a page renders (`HelpMenu._helpLinkTarget`): `#help/<id>`
 navigates the manual, a bare `#section` scrolls inside the page being read, and
