@@ -44,6 +44,12 @@ export default {
             // core.scene is not loaded yet, so this is a lookup, not a value.
             resolveCanvas: () => grid.modules.get('core.scene')?.renderer?.domElement || null
         });
+        // Interact mode is session state, but a hot reload is not a new
+        // session: the user double-tapped into it and the swap must not
+        // silently undo that.
+        if (previous?.touchInteractMode === true) {
+            this.touch.setInteractMode(true);
+        }
         if (shouldEnableTouchControls(this.touchMode)) {
             this.touch.enable();
             console.log('[Input] Touch controls enabled');
@@ -64,6 +70,8 @@ export default {
         this.api.getKeyboardMoveAxis = this.api.getKeyboardMoveAxis.bind(this);
         this.api.setTouchControls = this.api.setTouchControls.bind(this);
         this.api.getTouchControls = this.api.getTouchControls.bind(this);
+        this.api.setTouchInteractMode = this.api.setTouchInteractMode.bind(this);
+        this.api.toggleTouchInteractMode = this.api.toggleTouchInteractMode.bind(this);
         this.api.bind = this.api.bind.bind(this);
         this.api.unbind = this.api.unbind.bind(this);
         this.api.rebindKey = this.api.rebindKey.bind(this);
@@ -90,7 +98,10 @@ export default {
             grid.modules.off?.('module:unloaded', this._onModuleUnloaded);
             this._onModuleUnloaded = null;
         }
-        const state = reloading ? this.controller?.captureState() : null;
+        const state = reloading ? {
+            ...this.controller?.captureState(),
+            touchInteractMode: this.touch?.interactMode === true
+        } : null;
         // Before the controller goes: dispose() releases any held touch state
         // through it, so a reload mid-drag cannot leave the player moving.
         this.touch?.dispose();
@@ -151,7 +162,11 @@ export default {
         },
 
         getTouchControls() {
-            return { mode: this.touchMode, active: this.touch?.enabled === true };
+            return {
+                mode: this.touchMode,
+                active: this.touch?.enabled === true,
+                interactMode: this.touch?.interactMode === true
+            };
         },
 
         // 'auto' | 'on' | 'off'.
@@ -162,6 +177,17 @@ export default {
             if (shouldEnableTouchControls(next)) this.touch?.enable();
             else this.touch?.disable();
             return this.api.getTouchControls();
+        },
+
+        // Interact mode: touches drive a synthetic mouse cursor instead of
+        // the joystick and look zones. Session-scoped, like desktop free-look.
+        setTouchInteractMode(enabled) {
+            this.touch?.setInteractMode(enabled === true);
+            return this.api.getTouchControls();
+        },
+
+        toggleTouchInteractMode() {
+            return this.api.setTouchInteractMode(this.touch?.interactMode !== true);
         },
 
         bind(code, action) {

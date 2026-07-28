@@ -3481,7 +3481,15 @@ export default {
             return;
         }
 
-        // Double-click on empty space toggles free look (if enabled).
+        // Double-click on empty space toggles free look (if enabled). On an
+        // active touch layer the same gesture swaps between driving and
+        // interact mode instead: pointer lock is meaningless without a hover
+        // pointer, and this is its mobile counterpart.
+        const input = this.grid.modules.get('core.input');
+        if (input?.api?.getTouchControls?.()?.active === true) {
+            input.api.toggleTouchInteractMode?.();
+            return;
+        }
         if (this.freeLookActive) {
             document.exitPointerLock?.();
         } else if (this.doubleClickMouseLook) {

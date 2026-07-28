@@ -855,9 +855,68 @@ guards keep Grid loopback-only anyway, and they split into two kinds:
 safe: a reverse proxy such as `tailscale serve` terminates remotely and dials
 this server over loopback, so it passes the address guards on its own merit and
 needs only its name trusted. A direct LAN client still fails, including one that
-forges the allowlisted `Host`. Never relax the address guards to reach a client.
+forges the allowlisted `Host`. Never relax the address guards to reach a client
+outside the Mobile access switch below — and never, under any mechanism, to the
+public internet.
 No-Origin renderer WebSockets are reserved for direct loopback tools; proxy
 requests need the allowlisted browser `Origin`, even if a proxy rewrites `Host`.
+
+#### Mobile access
+
+The profile picker's **Mobile access** switch (above Discoverable) is the
+zero-configuration counterpart of `GRID_TRUSTED_ORIGINS` for the common case:
+"let my own phone open the Grid running on this machine, over my LAN or my
+tailnet". It is machine-wide app state, shared by every profile, persisted by
+the server in `app_settings.json` under the data directory, served through
+`GET/PUT /api/app-settings`, and consulted live — flipping it needs no
+restart.
+
+While it is ON, the guards widen by exactly this much:
+
+- **Address** — renderer surfaces (bundle, storage API, WebSocket upgrade,
+  `/api/app-settings` reads) also accept clients from private networks:
+  RFC 1918, CGNAT `100.64/10` (Tailscale), link-local, and IPv6 ULA
+  (`isPrivateNetworkAddress`). The public internet is never accepted.
+- **Name** — `Host` values that are rebinding-proof without an allowlist are
+  accepted: **private-network** literal IPs (no DNS involved, nothing to
+  rebind; the private-range restriction exists because a reverse proxy dials
+  over loopback, so a public literal would otherwise hand a publicly exposed
+  proxy renderer access) and `*.ts.net` (resolves only through Tailscale's
+  DNS to Tailscale-assigned addresses, so a tailnet owner cannot point one at
+  loopback or a victim's LAN). Origins must additionally be `https:`, for the
+  same two reasons the env allowlist is HTTPS-only: the profile gate needs a
+  secure context, and a rebinding attempt against an https origin dies in the
+  TLS handshake with this plaintext server. Any other DNS name still requires
+  `GRID_TRUSTED_ORIGINS`.
+
+Three invariants deliberately survive the switch: no-Origin WebSockets remain
+strictly loopback native tools; **writing** `/api/app-settings` requires a
+loopback address plus a loopback browser `Origin` (or a genuine no-Origin
+local tool) — a Tailscale-proxied phone arrives over loopback too, but its
+Origin is the proxy's name, so a remote client can read the switch and never
+flip it in either direction; and `app_settings.json` is in
+`RESERVED_STORAGE_FILES`, so the generic `/api/storage` filename API cannot
+read, list, write, or delete it — the loopback-gated route is its only
+writer, and a connected renderer cannot rewrite the next boot's state by
+filename. The live flag moves only after a successful persist, so a failed
+write cannot leave the guards wider than the stored state and the picker's
+display. Boot with a missing or unreadable settings file fails closed to
+loopback-only.
+
+What this enables, concretely: with the switch ON and `tailscale serve`
+fronting the port, a phone opens `https://<machine>.<tailnet>.ts.net` with no
+environment configuration at all — including a phone on the same LAN, which
+Tailscale connects peer-to-peer at LAN speed. An HTTPS proxy on the LAN
+terminating for a private literal-IP origin works the same way. A phone opening plain
+`http://<lan-ip>:312` still cannot boot Grid — `crypto.subtle` needs a secure
+context — so the profile gate detects the insecure context and explains the
+HTTPS path instead of failing inside key derivation.
+
+The switch is an availability decision, not an authentication layer: like the
+env allowlist, it deliberately adds no user login, so whoever your network
+policy lets reach the port gets what a local renderer gets. Tailscale ACLs (or
+the LAN's own membership) remain the remote authorization boundary, exactly as
+above. Turn it on only on networks where that is acceptable.
 
 `npm run server` is backend-only and does not serve the renderer. Use the
 dedicated built/static path behind the proxy:
@@ -940,6 +999,17 @@ once at touchstart from where the finger landed and keep that role until it
 lifts; only touches whose target is the world renderer canvas are claimed, so
 windows and menus keep their own pointer handling.
 
+Touch has two modes, swapped by double-tapping empty world space or the
+bottom-center MOVE/INTERACT button (the overlay's one interactive element).
+The empty-space double-tap is routed in `core.scene`'s `onCanvasDoubleClick`:
+when the touch layer is active it toggles interact mode where a desktop
+pointer would toggle free-look, because pointer lock is meaningless without a
+hover pointer. Interact mode is session state like free-look, but it survives
+a `core.input` hot reload via `touchInteractMode` in the module's carried
+state.
+
+Move mode (the base posture):
+
 - Tap the world: select through the existing scene click path. Moving more
   than the tap slop, holding too long, adding a second finger, or cancellation
   suppresses the click.
@@ -952,11 +1022,30 @@ windows and menus keep their own pointer handling.
 - Either screen edge: slide up or down for altitude (fly mode; `up`/`down` are
   already no-ops in walk mode).
 
+Interact mode: every owned touch is a synthetic mouse cursor, one at a time.
+A drag past the tap slop dispatches `mousedown` (at the original touch point,
+so it grabs what the finger first covered), a `mousemove` stream carrying both
+client coordinates and movement deltas, then `mouseup` and the click the drag
+state machines expect to swallow — so carry-drags, box select, and DOM drops
+run unchanged. Taps and double-taps keep the replay-at-release path. A second
+finger never becomes a second cursor and never drops an active drag; mode
+swaps and disable close a live drag with its `mouseup` rather than stranding
+`WorldInteractions` mid-carry.
+
+Long press (both modes): a touch that stays inside the tap slop for
+`LONG_PRESS_MS` replays the desktop right-click contract on the canvas — an
+untraveled `mousedown`/`mouseup` button-2 pair, then `contextmenu` — which is
+how touch reaches the entity and world context menus. It releases whatever
+control the still finger was parked on (joystick, edge strip) before the menu
+opens, consumes the touch, and suppresses the tap click.
+
 The joystick reports a 360° vector through `getMoveAxis()`, whose length is a
 throttle, and mirrors onto the four movement booleans so `getKeys()` consumers
 still see motion. `core.scene` reads movement from the module object, not from
 `module.api` — a reader added only to `api` reads as undefined there and
 silently disables analog input without any other symptom.
+`getTouchControls()` also reports `interactMode`, toggled through
+`setTouchInteractMode` / `toggleTouchInteractMode` on the api.
 
 ## Verification Matrix
 
@@ -968,8 +1057,8 @@ Choose tests based on the changed surface, and report what was not exercised.
 | Server/network transport | `npm run test:network` and `npm run smoke:test`; signed identify, exact-id/key-fallback routing, relayed-proof rejection, mesh heartbeat/redial, and targeted WebSocket behavior |
 | Storage/reference/recovery | `npm run test:storage` and `npm run smoke:test`; document/blob/partial APIs plus native-token/search authority and cancellation |
 | Self-contained server add-on | `npm run test:addons`; exact-route/trusted-origin activation, bounded waiters, failure closure, socket separation, and awaited shutdown |
-| Remote access/origin guards | `npm run test:remote`; confirm a LAN client is still refused the bundle, the storage API, and the WebSocket upgrade — including one forging an allowlisted `Host` |
-| Touch/input | `npm run test:input`; on a coarse-pointer viewport drive joystick, look, and edge altitude, and confirm release clears every held action |
+| Remote access/origin guards | `npm run test:remote`; confirm a LAN client is still refused the bundle, the storage API, and the WebSocket upgrade — including one forging an allowlisted `Host` — with Mobile access off, and that a remote client cannot write `/api/app-settings` with it on |
+| Touch/input | `npm run test:input`; on a coarse-pointer viewport drive joystick, look, and edge altitude, and confirm release clears every held action; long-press an object and empty ground for both context menus; double-tap empty space into interact mode, drag an object and box-select, and swap modes mid-drag |
 | Module lifecycle/registry | `npm run test:modules`; reload self plus `core.network`, `core.ui`, `core.scene`, `core.entities`; unload and disable/enable |
 | Entity/world interaction | Spawn, persist/reload, select/raycast, transform, undo/redo, delete/restore |
 | Managed window | `npm run test:windows`; desktop drag/resize/scroll/maximize, public/private placement, wheel, resize, retract, persistence reload, owner unload, and UI reload; a public resize must reach a second profile while private kind/params remain owner-local |
