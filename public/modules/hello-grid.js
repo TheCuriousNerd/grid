@@ -93,6 +93,8 @@ export default {
         this.views = new Set();
         this.spawnedIds = new Set(ctx.previousState?.spawnedIds || []);
         this.activeSeconds = Number(ctx.previousState?.activeSeconds) || 0;
+        this.disposed = false;
+        this._spawnGeneration = 0;
         this._lastRenderedSecond = -1;
 
         this._installStyles(ctx);
@@ -149,6 +151,9 @@ export default {
         grid.modules.on('entity:removed', ({ id }) => {
             this.spawnedIds.delete(id);
         });
+        grid.modules.on('entity:spawned', ({ entity }) => {
+            this._trackExampleEntity(entity);
+        });
         grid.modules.on(`${MODULE_ID}:preferences-changed`, () => {
             this._refreshViews();
         });
@@ -156,19 +161,7 @@ export default {
         const consoleApi = grid.modules.get('core.console')?.api;
         ctx.use(consoleApi?.registerCommand?.(
             'hello',
-            async (args = []) => {
-                const subcommand = String(args[0] || 'open').toLowerCase();
-                if (subcommand === 'ring') {
-                    const count = await this.spawnRing();
-                    consoleApi?.log?.(`Hello Grid created ${count} cube${count === 1 ? '' : 's'}`, '#86efac');
-                    return;
-                }
-                if (subcommand === 'help') {
-                    this.openHelp();
-                    return;
-                }
-                await this.open();
-            },
+            (args = []) => this._runConsoleCommand(args),
             'Open Hello Grid, show its guide, or create the example cube ring',
             {
                 owner: grid.moduleId,
@@ -720,22 +713,104 @@ export default {
         return this.grid.modules.get('core.ui')?.api?.openHelpPage?.(MANUAL_PAGE_ID);
     },
 
+    async _runConsoleCommand(args = []) {
+        const subcommand = String(args[0] || 'open').toLowerCase();
+        if (subcommand === 'ring') {
+            const count = await this.spawnRing();
+            if (count === null) return;
+            this.grid.modules.get('core.console')?.api?.log?.(
+                `Hello Grid created ${count} cube${count === 1 ? '' : 's'}`,
+                '#86efac'
+            );
+            return;
+        }
+        if (subcommand === 'help') {
+            this.openHelp();
+            return;
+        }
+        await this.open();
+    },
+
+    _isExampleEntity(entity) {
+        return entity?.data?.helloGridExample === true;
+    },
+
+    _trackExampleEntity(entity) {
+        if (entity?.id && this._isExampleEntity(entity)) {
+            this.spawnedIds.add(entity.id);
+        }
+    },
+
+    _spawnWasCancelled(generation) {
+        return this.disposed
+            || this.ctx?.signal?.aborted === true
+            || generation !== this._spawnGeneration;
+    },
+
+    async _removeExampleEntity(id, historyLabel) {
+        let entities = this.grid.modules.get('core.entities')?.api;
+        let entity = entities?.get?.(id);
+        if (!entity) {
+            this.spawnedIds.delete(id);
+            return true;
+        }
+
+        // Never let a stale tracked id remove an unrelated replacement.
+        if (!this._isExampleEntity(entity)) {
+            this.spawnedIds.delete(id);
+            return false;
+        }
+
+        try {
+            await Promise.resolve(
+                this.grid.modules.get('core.ui')?.api?.removeEntity?.(id, historyLabel)
+            );
+        } catch (error) {
+            console.warn(`[Hello Grid] Permission-aware cleanup failed for '${id}':`, error);
+        }
+
+        entities = this.grid.modules.get('core.entities')?.api;
+        entity = entities?.get?.(id);
+        if (entity && this._isExampleEntity(entity)) {
+            // Teardown must not strand module-owned objects if the active-world
+            // boundary cannot see them. The marker check keeps this fallback
+            // narrowly scoped to cubes authored by this example.
+            entities?.remove?.(id, { reason: 'hello-grid-cleanup' });
+        }
+
+        const removed = !this.grid.modules.get('core.entities')?.api?.get?.(id);
+        if (removed) this.spawnedIds.delete(id);
+        return removed;
+    },
+
+    async _removeSpawnedEntities(historyLabel) {
+        let removed = 0;
+        for (const id of [...this.spawnedIds]) {
+            if (await this._removeExampleEntity(id, historyLabel)) removed++;
+        }
+        return removed;
+    },
+
     async spawnRing() {
-        const ui = this.grid.modules.get('core.ui')?.api;
         const scene = this.grid.modules.get('core.scene');
         const THREE = globalThis.window?.THREE;
-        if (!ui?.spawnEntityFromData || !scene?.camera || !THREE?.Vector3) {
-            ui?.showNotification?.('The active world is not ready for the Hello Grid ring', 3000);
+        const initialUi = this.grid.modules.get('core.ui')?.api;
+        if (!initialUi?.spawnEntityFromData || !scene?.camera || !THREE?.Vector3) {
+            initialUi?.showNotification?.('The active world is not ready for the Hello Grid ring', 3000);
             return 0;
         }
 
         const center = scene.camera.position;
         const direction = scene.camera.getWorldDirection(new THREE.Vector3());
         const accent = ACCENTS[this._preferences().accent];
+        const generation = this._spawnGeneration;
         let created = 0;
 
         for (let index = 0; index < 6; index++) {
+            if (this._spawnWasCancelled(generation)) return null;
             const angle = (index / 6) * Math.PI * 2;
+            const ui = this.grid.modules.get('core.ui')?.api;
+            if (!ui?.spawnEntityFromData) return created;
             const entity = await ui.spawnEntityFromData('core:cube', {
                 name: `Hello cube ${index + 1}`,
                 color: accent.color,
@@ -746,18 +821,32 @@ export default {
                     z: center.z + direction.z * 6 + Math.sin(angle) * 2
                 }
             }, 'Hello Grid cube');
+            if (entity) this._trackExampleEntity(entity);
+            if (this._spawnWasCancelled(generation)) {
+                if (entity?.id) {
+                    await this._removeExampleEntity(entity.id, 'Cancel Hello Grid cube');
+                }
+                return null;
+            }
             if (!entity) continue;
-            this.spawnedIds.add(entity.id);
             created++;
         }
 
-        ui.showNotification?.(
+        this.grid.modules.get('core.ui')?.api?.showNotification?.(
             created
                 ? `Hello Grid created ${created} cube${created === 1 ? '' : 's'}`
                 : 'Hello Grid could not create cubes in this layer',
             3200
         );
         return created;
+    },
+
+    async onSpaceLeave() {
+        // A managed world action can only remove objects from the active layer.
+        // Clean up while the source layer is still active, and invalidate any
+        // ring creation that was awaiting an asynchronous spawn hook.
+        this._spawnGeneration++;
+        await this._removeSpawnedEntities('Remove Hello Grid example');
     },
 
     // Presentation-only runtime state is safe to update locally. Persistent
@@ -771,6 +860,8 @@ export default {
     },
 
     async onUnload(grid, { reloading } = {}) {
+        this.disposed = true;
+        this._spawnGeneration++;
         const ui = grid.modules.get('core.ui')?.api;
         // A launcher menu contains callbacks into this exact module instance.
         // Close it before either a reload or real unload can make them stale.
@@ -784,11 +875,9 @@ export default {
         }
 
         // A real unload removes the example's world objects through the same
-        // permission-aware, undoable boundary used to create them.
-        for (const id of [...this.spawnedIds]) {
-            await Promise.resolve(ui?.removeEntity?.(id, 'Remove Hello Grid example'));
-        }
-        this.spawnedIds.clear();
+        // permission-aware boundary used to create them, with a marker-checked
+        // raw fallback if the active-world lookup cannot reach one.
+        await this._removeSpawnedEntities('Remove Hello Grid example');
         ui?.showNotification?.('Hello Grid module unloaded', 3000);
         return null;
     },
