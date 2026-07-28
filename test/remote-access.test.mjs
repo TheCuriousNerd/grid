@@ -1,10 +1,13 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+import { X509Certificate } from 'node:crypto';
 import fs from 'node:fs/promises';
 import http from 'node:http';
+import https from 'node:https';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { checkServerIdentity } from 'node:tls';
 import { fileURLToPath } from 'node:url';
 import { WebSocket } from 'ws';
 
@@ -30,6 +33,23 @@ import { NetworkManager } from '../src/modules/core/network/NetworkManager.js';
 const quietLogger = { warn() {} };
 const testDir = path.dirname(fileURLToPath(import.meta.url));
 
+// Tests connect through loopback but must authenticate the certificate against
+// the simulated phone Host. A custom identity check avoids putting an IP in
+// the TLS SNI extension, which Node deprecates.
+function tlsIdentityOptions(headers = {}) {
+    const authority = String(headers.Host ?? headers.host ?? '127.0.0.1');
+    let identity;
+    try {
+        identity = new URL(`https://${authority}`).hostname.replace(/^\[|\]$/g, '');
+    } catch {
+        identity = '127.0.0.1';
+    }
+    return {
+        checkServerIdentity: (_hostname, certificate) =>
+            checkServerIdentity(identity, certificate)
+    };
+}
+
 function request(port, pathname, headers = {}, { method = 'GET', body = null } = {}) {
     return new Promise((resolve, reject) => {
         const outgoing = http.request({
@@ -41,11 +61,49 @@ function request(port, pathname, headers = {}, { method = 'GET', body = null } =
         }, (response) => {
             const chunks = [];
             response.on('data', (chunk) => chunks.push(chunk));
-            response.on('end', () => resolve({
-                status: response.statusCode,
-                headers: response.headers,
-                body: Buffer.concat(chunks).toString('utf8')
-            }));
+            response.on('end', () => {
+                const buffer = Buffer.concat(chunks);
+                resolve({
+                    status: response.statusCode,
+                    headers: response.headers,
+                    body: buffer.toString('utf8'),
+                    buffer
+                });
+            });
+        });
+        outgoing.once('error', reject);
+        outgoing.end(body === null ? undefined : body);
+    });
+}
+
+function secureRequest(port, pathname, headers = {}, {
+    method = 'GET',
+    body = null,
+    ca
+} = {}) {
+    return new Promise((resolve, reject) => {
+        const outgoing = https.request({
+            hostname: '127.0.0.1',
+            ...tlsIdentityOptions(headers),
+            agent: false,
+            port,
+            path: pathname,
+            method,
+            headers,
+            ca,
+            rejectUnauthorized: true
+        }, (response) => {
+            const chunks = [];
+            response.on('data', (chunk) => chunks.push(chunk));
+            response.on('end', () => {
+                const buffer = Buffer.concat(chunks);
+                resolve({
+                    status: response.statusCode,
+                    headers: response.headers,
+                    body: buffer.toString('utf8'),
+                    buffer
+                });
+            });
         });
         outgoing.once('error', reject);
         outgoing.end(body === null ? undefined : body);
@@ -55,6 +113,31 @@ function request(port, pathname, headers = {}, { method = 'GET', body = null } =
 function tryRendererSocket(port, headers = {}) {
     return new Promise((resolve) => {
         const socket = new WebSocket(`ws://127.0.0.1:${port}`, { headers });
+        let settled = false;
+        const finish = (connected) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            resolve({ connected, socket });
+        };
+        const timer = setTimeout(() => {
+            socket.terminate();
+            finish(false);
+        }, 2_000);
+        socket.once('open', () => finish(true));
+        socket.once('error', () => finish(false));
+        socket.once('close', () => finish(false));
+    });
+}
+
+function trySecureRendererSocket(port, headers = {}, ca) {
+    return new Promise((resolve) => {
+        const socket = new WebSocket(`wss://127.0.0.1:${port}`, {
+            headers,
+            ca,
+            rejectUnauthorized: true,
+            ...tlsIdentityOptions(headers)
+        });
         let settled = false;
         const finish = (connected) => {
             if (settled) return;
@@ -536,6 +619,7 @@ test('the built remote path serves the app, storage, and authorized WebSocket to
     try {
         started = await startBuiltServer({ port: 0, dataDir, staticDir });
         assert.ok(started.port > 0, 'port zero resolves to the actual listening port');
+        assert.ok(started.httpsPort > 0, 'the built path also owns a direct HTTPS listener');
 
         const proxyHeaders = {
             Host: 'mac.tailnet.ts.net:8443',
@@ -590,6 +674,58 @@ test('the built remote path serves the app, storage, and authorized WebSocket to
         sockets.push(localTool.socket);
         assert.equal(localTool.connected, true,
             'a direct loopback native tool still works without Origin');
+
+        const localSettingsHeaders = {
+            Host: `127.0.0.1:${started.port}`,
+            Origin: `http://127.0.0.1:${started.port}`
+        };
+        const localSettings = JSON.parse((await request(
+            started.port,
+            '/api/app-settings',
+            localSettingsHeaders
+        )).body);
+        assert.equal(localSettings.localHttps.port, started.httpsPort);
+        assert.equal(localSettings.localHttps.caPath, '/api/local-https-ca.cer');
+        assert.equal(
+            localSettings.localHttps.caFingerprint,
+            started.httpsCaFingerprint
+        );
+
+        const caDownload = await request(
+            started.port,
+            localSettings.localHttps.caPath,
+            localSettingsHeaders
+        );
+        assert.equal(caDownload.status, 200);
+        assert.equal(caDownload.headers['content-type'], 'application/x-x509-ca-cert');
+        const caPem = new X509Certificate(caDownload.buffer).toString();
+        const secureHeaders = {
+            Host: `127.0.0.1:${started.httpsPort}`,
+            Origin: `https://127.0.0.1:${started.httpsPort}`
+        };
+        const secureApp = await secureRequest(
+            started.httpsPort,
+            '/index.html',
+            secureHeaders,
+            { ca: caPem }
+        );
+        assert.equal(secureApp.status, 200);
+        assert.equal(secureApp.body, indexBody);
+        const secureStorage = await secureRequest(
+            started.httpsPort,
+            '/api/storage/list',
+            secureHeaders,
+            { ca: caPem }
+        );
+        assert.equal(secureStorage.status, 200);
+        const secureSocket = await trySecureRendererSocket(
+            started.httpsPort,
+            secureHeaders,
+            caPem
+        );
+        sockets.push(secureSocket.socket);
+        assert.equal(secureSocket.connected, true,
+            'the companion listener carries the renderer over trusted wss');
     } finally {
         try {
             await closeStartedServer(started, sockets);
@@ -616,8 +752,10 @@ test('the mobile access switch relaxes the guards at runtime and persists', {
     // No allowlist: everything admitted below must come from the switch alone.
     const previousTrustedOrigins = process.env.GRID_TRUSTED_ORIGINS;
     const previousDisableP2P = process.env.GRID_DISABLE_P2P;
+    const previousHttpsHosts = process.env.GRID_HTTPS_HOSTS;
     delete process.env.GRID_TRUSTED_ORIGINS;
     process.env.GRID_DISABLE_P2P = 'true';
+    process.env.GRID_HTTPS_HOSTS = '192.168.1.5';
 
     // The shape a Tailscale-proxied phone produces: same-origin GETs carry
     // the ts.net Host and no Origin; upgrades and mutations carry the Origin.
@@ -647,7 +785,12 @@ test('the mobile access switch relaxes the guards at runtime and persists', {
         // The switch is readable locally and never writable remotely.
         const initial = await request(port, '/api/app-settings', localOrigin);
         assert.equal(initial.status, 200);
-        assert.deepEqual(JSON.parse(initial.body), { mobileAccess: false });
+        const initialState = JSON.parse(initial.body);
+        assert.equal(initialState.mobileAccess, false);
+        assert.equal(initialState.localHttps.port, started.httpsPort);
+        assert.equal(initialState.localHttps.caPath, '/api/local-https-ca.cer');
+        assert.ok(initialState.localHttps.certificateHosts.ips.includes('192.168.1.5'),
+            'the simulated phone authority is present in the generated certificate');
         assert.equal((await putSettings(port, true, phoneOrigin)).status, 403,
             'a proxied client must not open its own door');
         assert.equal((await putSettings(port, true, {
@@ -679,6 +822,54 @@ test('the mobile access switch relaxes the guards at runtime and persists', {
             Host: `192.168.1.5:${port}`,
             'Sec-Fetch-Site': 'same-origin'
         })).status, 200);
+        const directPhoneGet = {
+            Host: `192.168.1.5:${started.httpsPort}`,
+            'Sec-Fetch-Site': 'same-origin'
+        };
+        const directPhoneOrigin = {
+            Host: `192.168.1.5:${started.httpsPort}`,
+            Origin: `https://192.168.1.5:${started.httpsPort}`
+        };
+        const phoneCa = await request(
+            port,
+            initialState.localHttps.caPath,
+            { Host: `192.168.1.5:${port}`, 'Sec-Fetch-Site': 'same-origin' }
+        );
+        assert.equal(phoneCa.status, 200,
+            'the HTTP warning page can download the local CA after Mobile access opens');
+        const phoneCaPem = new X509Certificate(phoneCa.buffer).toString();
+        const directSecureApp = await secureRequest(
+            started.httpsPort,
+            '/index.html',
+            directPhoneGet,
+            { ca: phoneCaPem }
+        );
+        assert.equal(directSecureApp.status, 200);
+        assert.equal(directSecureApp.body, indexBody);
+        await assert.rejects(
+            secureRequest(
+                started.httpsPort,
+                '/index.html',
+                { Host: `192.168.1.6:${started.httpsPort}` },
+                { ca: phoneCaPem }
+            ),
+            (error) => error?.code === 'ERR_TLS_CERT_ALTNAME_INVALID',
+            'TLS rejects a simulated phone address absent from the certificate SANs'
+        );
+        assert.equal((await secureRequest(
+            started.httpsPort,
+            '/api/storage/list',
+            directPhoneOrigin,
+            { ca: phoneCaPem }
+        )).status, 200);
+        const directSecureSocket = await trySecureRendererSocket(
+            started.httpsPort,
+            directPhoneOrigin,
+            phoneCaPem
+        );
+        sockets.push(directSecureSocket.socket);
+        assert.equal(directSecureSocket.connected, true,
+            'Mobile access carries a private-IP renderer over trusted wss');
 
         // What stays closed while the switch is on: plaintext origins,
         // arbitrary DNS names, and remote writes.
@@ -701,17 +892,35 @@ test('the mobile access switch relaxes the guards at runtime and persists', {
             await fs.readFile(path.join(dataDir, 'app_settings.json'), 'utf8')
         );
         assert.deepEqual(persisted, { mobileAccess: true });
+        const initialLeaf = await fs.readFile(
+            path.join(dataDir, '.grid-local-https', 'server-cert.pem'),
+            'utf8'
+        );
         await closeStartedServer(started, sockets.splice(0));
         started = null;
 
         restarted = await startBuiltServer({ port: 0, dataDir, staticDir });
+        assert.equal(
+            await fs.readFile(
+                path.join(dataDir, '.grid-local-https', 'server-cert.pem'),
+                'utf8'
+            ),
+            initialLeaf,
+            'a valid CA-signed leaf is reused instead of regenerated on restart'
+        );
         const rePort = restarted.port;
         const reLocalOrigin = {
             Host: `127.0.0.1:${rePort}`,
             Origin: `http://127.0.0.1:${rePort}`
         };
         const laterState = await request(rePort, '/api/app-settings', reLocalOrigin);
-        assert.deepEqual(JSON.parse(laterState.body), { mobileAccess: true });
+        const laterSettings = JSON.parse(laterState.body);
+        assert.equal(laterSettings.mobileAccess, true);
+        assert.equal(
+            laterSettings.localHttps.caFingerprint,
+            initialState.localHttps.caFingerprint,
+            'the per-install CA stays stable so a phone trusts it only once'
+        );
         assert.equal((await request(rePort, '/index.html', phoneGet)).status, 200,
             'the reopened server honors the persisted switch immediately');
 
@@ -751,7 +960,7 @@ test('the mobile access switch relaxes the guards at runtime and persists', {
         await fs.mkdir(path.join(dataDir, 'app_settings.json'));
         assert.equal((await putSettings(rePort, false, reLocalOrigin)).status, 500);
         const afterFailure = await request(rePort, '/api/app-settings', reLocalOrigin);
-        assert.deepEqual(JSON.parse(afterFailure.body), { mobileAccess: true },
+        assert.equal(JSON.parse(afterFailure.body).mobileAccess, true,
             'the live flag does not move when persistence fails');
         assert.equal((await request(rePort, '/index.html', phoneGet)).status, 200,
             'guards keep matching the reported state after a failed write');
@@ -764,6 +973,8 @@ test('the mobile access switch relaxes the guards at runtime and persists', {
             else process.env.GRID_TRUSTED_ORIGINS = previousTrustedOrigins;
             if (previousDisableP2P === undefined) delete process.env.GRID_DISABLE_P2P;
             else process.env.GRID_DISABLE_P2P = previousDisableP2P;
+            if (previousHttpsHosts === undefined) delete process.env.GRID_HTTPS_HOSTS;
+            else process.env.GRID_HTTPS_HOSTS = previousHttpsHosts;
             await fs.rm(root, { recursive: true, force: true });
         }
     }

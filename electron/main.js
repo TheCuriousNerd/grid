@@ -246,13 +246,31 @@ app.whenReady().then(async () => {
         // still use dist/ over HTTP because file URLs cannot spawn Workers or
         // fetch wasm/font assets used by PDF.js.
         const staticDir = isViteRendererDev ? null : path.join(__dirname, '../dist');
-        const started = await startServer(312, dataDir, staticDir);
+        const configuredHttpsPort = Number(process.env.GRID_HTTPS_PORT);
+        const started = await startServer(312, dataDir, staticDir, {
+            // Keep Electron itself on trusted localhost HTTP, and add a
+            // companion HTTPS listener for direct phone/tablet access when
+            // this packaged/static renderer is available.
+            localHttps: staticDir
+                ? {
+                    port: Number.isInteger(configuredHttpsPort)
+                        && configuredHttpsPort > 0
+                        && configuredHttpsPort <= 65535
+                        ? configuredHttpsPort
+                        : undefined,
+                    hosts: process.env.GRID_HTTPS_HOSTS || ''
+                }
+                : null
+        });
         const { port } = started;
         serverPort = port;
         createFileReferenceToken = started.createFileReferenceToken;
         startMissingFileSearchJob = started.startMissingFileSearch;
         cancelMissingFileSearchJob = started.cancelMissingFileSearch;
         console.log(`Background server started on port ${port}`);
+        if (started.httpsPort) {
+            console.log(`Direct mobile HTTPS available on port ${started.httpsPort}`);
+        }
     } catch (e) {
         console.error('Failed to start background server:', e);
     }
