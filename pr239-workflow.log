@@ -1,13 +1,801 @@
-Traceback (most recent call last):
-  File "/home/runner/work/grid/grid/scripts/pr239-fix.py", line 339, in <module>
-    replace("electron/browser-panels.js", "maybeClearEphemeralJar(record);", "releaseEphemeralPartition(record);", count=3)
-  File "/home/runner/work/grid/grid/scripts/pr239-fix.py", line 19, in replace
-    raise RuntimeError(f"{path}: expected {count} occurrence(s), found {found}: {old[:120]!r}")
-RuntimeError: electron/browser-panels.js: expected 3 occurrence(s), found 2: 'maybeClearEphemeralJar(record);'
+PR #239 hardening patch applied successfully
+npm warn deprecated rimraf@2.6.3: Rimraf versions prior to v4 are no longer supported
+npm warn deprecated inflight@1.0.6: This module is not supported, and leaks memory. Do not use it. Check out lru-cache if you want a good and tested way to coalesce async requests by a key value, which is much more comprehensive and powerful.
+npm warn deprecated glob@7.2.3: Old versions of glob are not supported, and contain widely publicized security vulnerabilities, which have been fixed in the current version. Please update. Support for old versions may be purchased (at exorbitant rates) by contacting i@izs.me
+npm warn deprecated boolean@3.2.0: Package no longer supported. Contact Support at https://www.npmjs.com/support for more info.
 
-apply=1
-install=skipped
-browser=skipped
+added 379 packages, and audited 380 packages in 9s
+
+76 packages are looking for funding
+  run `npm fund` for details
+
+18 vulnerabilities (1 moderate, 17 high)
+
+To address all issues (including breaking changes), run:
+  npm audit fix --force
+
+Run `npm audit` for details.
+
+> grid@0.0.0 test:browser
+> GRID_DISABLE_P2P=true node --test test/web-browser.test.mjs test/browser-panels.test.mjs test/browser-sharing.test.mjs
+
+TAP version 13
+# [Browser] Touch ID passkeys unavailable: unsigned build
+# Subtest: loopback detection sees through every spelling of the local machine
+ok 1 - loopback detection sees through every spelling of the local machine
+  ---
+  duration_ms: 2.989159
+  type: 'test'
+  ...
+# Subtest: guest navigation refuses the local machine while module-initiated opens keep it
+ok 2 - guest navigation refuses the local machine while module-initiated opens keep it
+  ---
+  duration_ms: 0.72747
+  type: 'test'
+  ...
+# Subtest: sign-in-sized redirect URLs pass; only the runaway bound refuses
+ok 3 - sign-in-sized redirect URLs pass; only the runaway bound refuses
+  ---
+  duration_ms: 0.396962
+  type: 'test'
+  ...
+# Subtest: a browsed session advertises a Chrome UA with the embedder tokens gone
+ok 4 - a browsed session advertises a Chrome UA with the embedder tokens gone
+  ---
+  duration_ms: 1.077956
+  type: 'test'
+  ...
+# Subtest: a browsed guest presents one Chrome identity, string and metadata agreeing
+ok 5 - a browsed guest presents one Chrome identity, string and metadata agreeing
+  ---
+  duration_ms: 1.435724
+  type: 'test'
+  ...
+# Subtest: browser partitions are stable per profile and isolated across profiles
+ok 6 - browser partitions are stable per profile and isolated across profiles
+  ---
+  duration_ms: 1.090188
+  type: 'test'
+  ...
+# Subtest: the last incognito lease retires its epoch before asynchronous cleanup
+not ok 7 - the last incognito lease retires its epoch before asynchronous cleanup
+  ---
+  duration_ms: 0.911344
+  type: 'test'
+  location: '/home/runner/work/grid/grid/test/browser-panels.test.mjs:250:1'
+  failureType: 'testCodeFailure'
+  error: 'finishCleanup is not a function'
+  code: 'ERR_TEST_FAILURE'
+  name: 'TypeError'
+  stack: |-
+    TestContext.<anonymous> (file:///home/runner/work/grid/grid/test/browser-panels.test.mjs:268:5)
+    Test.runInAsyncScope (node:async_hooks:214:14)
+    Test.run (node:internal/test_runner/test:1047:25)
+    Test.processPendingSubtests (node:internal/test_runner/test:744:18)
+    Test.postRun (node:internal/test_runner/test:1173:19)
+    Test.run (node:internal/test_runner/test:1101:12)
+    async Test.processPendingSubtests (node:internal/test_runner/test:744:7)
+  ...
+# Subtest: the passkey account menu is bounded, filtered, and routes the chosen credential
+ok 8 - the passkey account menu is bounded, filtered, and routes the chosen credential
+  ---
+  duration_ms: 0.616402
+  type: 'test'
+  ...
+# Subtest: the Touch ID authenticator is configured only where it can function
+ok 9 - the Touch ID authenticator is configured only where it can function
+  ---
+  duration_ms: 1.600272
+  type: 'test'
+  ...
+# Subtest: session hardening is memoized per partition, not globally
+ok 10 - session hardening is memoized per partition, not globally
+  ---
+  duration_ms: 0.777965
+  type: 'test'
+  ...
+# Subtest: session policy knobs match what each browsed surface needs
+ok 11 - session policy knobs match what each browsed surface needs
+  ---
+  duration_ms: 0.994419
+  type: 'test'
+  ...
+# Subtest: the popup brake limits the rate, not just the count
+ok 12 - the popup brake limits the rate, not just the count
+  ---
+  duration_ms: 0.536523
+  type: 'test'
+  ...
+# Subtest: a surface token survives every re-attach a placed panel causes
+ok 13 - a surface token survives every re-attach a placed panel causes
+  ---
+  duration_ms: 0.691753
+  type: 'test'
+  ...
+# Subtest: surface authorization checks window, panel and renderer generation
+ok 14 - surface authorization checks window, panel and renderer generation
+  ---
+  duration_ms: 0.514633
+  type: 'test'
+  ...
+# Subtest: the registry enumerates live records for whole-jar operations
+ok 15 - the registry enumerates live records for whole-jar operations
+  ---
+  duration_ms: 0.300732
+  type: 'test'
+  ...
+# Subtest: surface caps are enforced per window and globally
+ok 16 - surface caps are enforced per window and globally
+  ---
+  duration_ms: 0.361436
+  type: 'test'
+  ...
+# Subtest: a detached surface is reaped only after it fails to come back
+ok 17 - a detached surface is reaped only after it fails to come back
+  ---
+  duration_ms: 0.359662
+  type: 'test'
+  ...
+# Subtest: panel history is kept by Grid, because the guest loses its own on placement
+ok 18 - panel history is kept by Grid, because the guest loses its own on placement
+  ---
+  duration_ms: 0.389539
+  type: 'test'
+  ...
+# Subtest: only Grid chords are taken from a focused guest, and only as a whole key
+ok 19 - only Grid chords are taken from a focused guest, and only as a whole key
+  ---
+  duration_ms: 0.502019
+  type: 'test'
+  ...
+# Subtest: guest preferences and attach params are forced, not merely defaulted
+ok 20 - guest preferences and attach params are forced, not merely defaulted
+  ---
+  duration_ms: 0.396721
+  type: 'test'
+  ...
+# Machine ID: ms4nr6lfd7xxa0j396a
+# Grid Server running on port 4400
+# Storage backend: /tmp/grid-browser-guards-Z37f3u
+# [P2P] Disabled by GRID_DISABLE_P2P
+# Subtest: the backend accepts renderer sockets only, and refuses a rebound Host
+ok 21 - the backend accepts renderer sockets only, and refuses a rebound Host
+  ---
+  duration_ms: 479.332402
+  type: 'test'
+  ...
+# Subtest: the guest context menu offers a link group only for a URL a guest may open
+ok 22 - the guest context menu offers a link group only for a URL a guest may open
+  ---
+  duration_ms: 0.806317
+  type: 'test'
+  ...
+# Subtest: a shared guest cannot escape its temporary session through external-open menu items
+ok 23 - a shared guest cannot escape its temporary session through external-open menu items
+  ---
+  duration_ms: 0.259665
+  type: 'test'
+  ...
+# Subtest: the image group needs a real image, and Save obeys the download policy
+ok 24 - the image group needs a real image, and Save obeys the download policy
+  ---
+  duration_ms: 0.345646
+  type: 'test'
+  ...
+# Subtest: edit items keep a stable shape and take enablement from the renderer
+ok 25 - edit items keep a stable shape and take enablement from the renderer
+  ---
+  duration_ms: 0.274774
+  type: 'test'
+  ...
+# Subtest: back and forward come from the surface, never from the page
+ok 26 - back and forward come from the surface, never from the page
+  ---
+  duration_ms: 0.186859
+  type: 'test'
+  ...
+# Subtest: each browsed surface offers only its own handoff
+ok 27 - each browsed surface offers only its own handoff
+  ---
+  duration_ms: 0.174847
+  type: 'test'
+  ...
+# Subtest: no menu descriptor ever carries a role
+ok 28 - no menu descriptor ever carries a role
+  ---
+  duration_ms: 0.596445
+  type: 'test'
+  ...
+# Subtest: page text can never rewrite a menu label
+ok 29 - page text can never rewrite a menu label
+  ---
+  duration_ms: 0.35321
+  type: 'test'
+  ...
+# Subtest: a panel partition blackholes hostnames that RESOLVE to loopback
+ok 30 - a panel partition blackholes hostnames that RESOLVE to loopback
+  ---
+  duration_ms: 1.833037
+  type: 'test'
+  ...
+# Subtest: the two loopback defenses cover disjoint cases, so both stay
+ok 31 - the two loopback defenses cover disjoint cases, so both stay
+  ---
+  duration_ms: 0.526033
+  type: 'test'
+  ...
+# Serving app from /tmp/grid-static-dist-UTAwtl
+# Machine ID: ms4nr6ni8qeriuvg8vd
+# Grid Server running on port 4500
+# Storage backend: /tmp/grid-static-guard-pCPmO2
+# [P2P] Disabled by GRID_DISABLE_P2P
+# Subtest: the built bundle is behind the same rebound-Host guard as the API
+ok 32 - the built bundle is behind the same rebound-Host guard as the API
+  ---
+  duration_ms: 28.549699
+  type: 'test'
+  ...
+# Subtest: a scroll signal from a guest is parsed and bounded
+ok 33 - a scroll signal from a guest is parsed and bounded
+  ---
+  duration_ms: 0.633615
+  type: 'test'
+  ...
+# Subtest: a full-screen signal from a page is parsed as hostile input
+ok 34 - a full-screen signal from a page is parsed as hostile input
+  ---
+  duration_ms: 0.391232
+  type: 'test'
+  ...
+# Subtest: the panel full-screen shim fills the guest viewport instead of the display
+ok 35 - the panel full-screen shim fills the guest viewport instead of the display
+  ---
+  duration_ms: 4.212486
+  type: 'test'
+  ...
+# Subtest: only the isolated watcher reports full screen, and it reports the real gesture
+ok 36 - only the isolated watcher reports full screen, and it reports the real gesture
+  ---
+  duration_ms: 1.280945
+  type: 'test'
+  ...
+# Subtest: the shim answers every prefixed spelling of the Fullscreen API
+ok 37 - the shim answers every prefixed spelling of the Fullscreen API
+  ---
+  duration_ms: 1.090439
+  type: 'test'
+  ...
+# Subtest: the shim needs a user gesture, so a page cannot cover its own panel unprompted
+ok 38 - the shim needs a user gesture, so a page cannot cover its own panel unprompted
+  ---
+  duration_ms: 1.779737
+  type: 'test'
+  ...
+# Subtest: Grid's way out of full screen cannot be shadowed by the page
+ok 39 - Grid's way out of full screen cannot be shadowed by the page
+  ---
+  duration_ms: 4.281785
+  type: 'test'
+  ...
+# Subtest: Grid's exit path can leave a real full screen the converter failed to reclaim
+ok 40 - Grid's exit path can leave a real full screen the converter failed to reclaim
+  ---
+  duration_ms: 2.814081
+  type: 'test'
+  ...
+# Subtest: a real full screen the shim cannot intercept is converted, not left alone
+ok 41 - a real full screen the shim cannot intercept is converted, not left alone
+  ---
+  duration_ms: 14.568508
+  type: 'test'
+  ...
+# Subtest: the surface registry has room for tabbed panels
+ok 42 - the surface registry has room for tabbed panels
+  ---
+  duration_ms: 0.361786
+  type: 'test'
+  ...
+# Subtest: a public shared-browser descriptor cannot carry browsing state
+ok 43 - a public shared-browser descriptor cannot carry browsing state
+  ---
+  duration_ms: 3.232303
+  type: 'test'
+  ...
+# Subtest: opening a shared browser creates a public safe-parameter window kind
+ok 44 - opening a shared browser creates a public safe-parameter window kind
+  ---
+  duration_ms: 2.755843
+  type: 'test'
+  ...
+# Subtest: shared input is bounded, normalized, ordered, and rate limited
+ok 45 - shared input is bounded, normalized, ordered, and rate limited
+  ---
+  duration_ms: 0.840742
+  type: 'test'
+  ...
+# Subtest: shared signaling must be verified and fresh
+ok 46 - shared signaling must be verified and fresh
+  ---
+  duration_ms: 0.464689
+  type: 'test'
+  ...
+# Subtest: shared signaling bounds SDP, ICE shape, queue memory, and actor rate
+ok 47 - shared signaling bounds SDP, ICE shape, queue memory, and actor rate
+  ---
+  duration_ms: 1.269063
+  type: 'test'
+  ...
+# Subtest: an unused display-capture grant expires and is removed
+ok 48 - an unused display-capture grant expires and is removed
+  ---
+  duration_ms: 0.329806
+  type: 'test'
+  ...
+# Subtest: duplicate live descriptors cannot evict hosts or survive stale host callbacks
+ok 49 - duplicate live descriptors cannot evict hosts or survive stale host callbacks
+  ---
+  duration_ms: 15.802326
+  type: 'test'
+  ...
+# Subtest: a delayed surface capture cannot publish state after its host is replaced
+ok 50 - a delayed surface capture cannot publish state after its host is replaced
+  ---
+  duration_ms: 1.381623
+  type: 'test'
+  ...
+# Subtest: rapid surface switches finish on the newest capture even while track replacement waits
+ok 51 - rapid surface switches finish on the newest capture even while track replacement waits
+  ---
+  duration_ms: 1.290623
+  type: 'test'
+  ...
+# Subtest: a successful surface switch rejects old-page input and forces media reconnect
+ok 52 - a successful surface switch rejects old-page input and forces media reconnect
+  ---
+  duration_ms: 1.124582
+  type: 'test'
+  ...
+# Subtest: failed track replacement stops both the old and replacement captures
+ok 53 - failed track replacement stops both the old and replacement captures
+  ---
+  duration_ms: 0.605071
+  type: 'test'
+  ...
+# Subtest: disposing a placed host with a surviving anchor keeps viewers reconnecting
+ok 54 - disposing a placed host with a surviving anchor keeps viewers reconnecting
+  ---
+  duration_ms: 3.138989
+  type: 'test'
+  ...
+# Subtest: paused host state and known viewers survive UI and module rebuilds
+ok 55 - paused host state and known viewers survive UI and module rebuilds
+  ---
+  duration_ms: 1.6367
+  type: 'test'
+  ...
+# Subtest: duplicate viewer descriptors are rejected before build and stale disposal is fenced
+ok 56 - duplicate viewer descriptors are rejected before build and stale disposal is fenced
+  ---
+  duration_ms: 2.852113
+  type: 'test'
+  ...
+# Subtest: stale request completion cannot overwrite or retry a newer negotiation
+ok 57 - stale request completion cannot overwrite or retry a newer negotiation
+  ---
+  duration_ms: 1.802019
+  type: 'test'
+  ...
+# Subtest: a new request retires the old peer before its failure can clear the new nonce
+ok 58 - a new request retires the old peer before its failure can clear the new nonce
+  ---
+  duration_ms: 1.733621
+  type: 'test'
+  ...
+# Subtest: a proactive request replaces an armed retry without losing the next retry
+ok 59 - a proactive request replaces an armed retry without losing the next retry
+  ---
+  duration_ms: 1.024024
+  type: 'test'
+  ...
+# Subtest: a reconnect revokes old control until the current host response grants it
+ok 60 - a reconnect revokes old control until the current host response grants it
+  ---
+  duration_ms: 1.769148
+  type: 'test'
+  ...
+# Subtest: a stale-epoch viewer close cleans up its current restarted-host request
+ok 61 - a stale-epoch viewer close cleans up its current restarted-host request
+  ---
+  duration_ms: 3.284451
+  type: 'test'
+  ...
+# Subtest: remote input requires control permission, colocation, generation, and sequence
+ok 62 - remote input requires control permission, colocation, generation, and sequence
+  ---
+  duration_ms: 0.81317
+  type: 'test'
+  ...
+# Subtest: hot host rebuild carries input ordering while rebinding the media negotiation
+ok 63 - hot host rebuild carries input ordering while rebinding the media negotiation
+  ---
+  duration_ms: 0.864967
+  type: 'test'
+  ...
+# Subtest: shared browser authorization fails closed while layer dependencies reload
+ok 64 - shared browser authorization fails closed while layer dependencies reload
+  ---
+  duration_ms: 0.187651
+  type: 'test'
+  ...
+# Subtest: view negotiation and ICE use signed targeted signaling and clean up on leave
+ok 65 - view negotiation and ICE use signed targeted signaling and clean up on leave
+  ---
+  duration_ms: 1.928896
+  type: 'test'
+  ...
+# Subtest: a delayed leave from a replaced viewer cannot close its successor
+ok 66 - a delayed leave from a replaced viewer cannot close its successor
+  ---
+  duration_ms: 0.788253
+  type: 'test'
+  ...
+# Subtest: view request replay protection follows sender, input, and receiver clock epochs
+ok 67 - view request replay protection follows sender, input, and receiver clock epochs
+  ---
+  duration_ms: 1.202178
+  type: 'test'
+  ...
+# Subtest: an active stream is revoked when its viewer is no longer colocated
+ok 68 - an active stream is revoked when its viewer is no longer colocated
+  ---
+  duration_ms: 0.328264
+  type: 'test'
+  ...
+# Subtest: a nonterminal host rebuild closes a viewer peer and requests immediately
+ok 69 - a nonterminal host rebuild closes a viewer peer and requests immediately
+  ---
+  duration_ms: 11.310004
+  type: 'test'
+  ...
+# Subtest: a viewer accepts media only from the anchor owner and renders its stream
+ok 70 - a viewer accepts media only from the anchor owner and renders its stream
+  ---
+  duration_ms: 0.621943
+  type: 'test'
+  ...
+# Subtest: an equal-revision reconnect state cannot replace the peer established by its offer
+ok 71 - an equal-revision reconnect state cannot replace the peer established by its offer
+  ---
+  duration_ms: 0.628756
+  type: 'test'
+  ...
+# Subtest: a terminal state invalidates its request before a delayed offer can resurrect it
+ok 72 - a terminal state invalidates its request before a delayed offer can resurrect it
+  ---
+  duration_ms: 0.381624
+  type: 'test'
+  ...
+# Subtest: a newer control state does not strand an older in-flight media offer
+ok 73 - a newer control state does not strand an older in-flight media offer
+  ---
+  duration_ms: 0.435614
+  type: 'test'
+  ...
+# Subtest: stale viewer offer cleanup cannot close a replacement negotiation
+ok 74 - stale viewer offer cleanup cannot close a replacement negotiation
+  ---
+  duration_ms: 4.644003
+  type: 'test'
+  ...
+# Subtest: answers stay bound to their peer while control revisions and replacements advance
+ok 75 - answers stay bound to their peer while control revisions and replacements advance
+  ---
+  duration_ms: 0.502059
+  type: 'test'
+  ...
+# Subtest: a viewer accepts a restarted host lifecycle only through its current negotiation
+ok 76 - a viewer accepts a restarted host lifecycle only through its current negotiation
+  ---
+  duration_ms: 13.599987
+  type: 'test'
+  ...
+# Subtest: owner departure tears down a viewer and owner rejoin requests a fresh stream
+ok 77 - owner departure tears down a viewer and owner rejoin requests a fresh stream
+  ---
+  duration_ms: 2.096592
+  type: 'test'
+  ...
+# Subtest: a paused viewer probes once on owner rejoin and resumes only from that negotiation
+ok 78 - a paused viewer probes once on owner rejoin and resumes only from that negotiation
+  ---
+  duration_ms: 2.223177
+  type: 'test'
+  ...
+# Subtest: paused subscription probes keep one bounded retry across send failures and lost responses
+ok 79 - paused subscription probes keep one bounded retry across send failures and lost responses
+  ---
+  duration_ms: 1.980864
+  type: 'test'
+  ...
+# Subtest: shared browser signaling rebinds to a replacement network module
+ok 80 - shared browser signaling rebinds to a replacement network module
+  ---
+  duration_ms: 0.441625
+  type: 'test'
+  ...
+# [Browser] Removed the installed 'ext.web-browser' module; web browsing is built in now. Panels it placed keep working.
+# Subtest: browser URL sanitizer accepts only web addresses
+ok 81 - browser URL sanitizer accepts only web addresses
+  ---
+  duration_ms: 1.70631
+  type: 'test'
+  ...
+# Subtest: module URL normalization matches the Electron sanitizer
+ok 82 - module URL normalization matches the Electron sanitizer
+  ---
+  duration_ms: 0.244016
+  type: 'test'
+  ...
+# Subtest: browser address input navigates web addresses and searches plain text
+ok 83 - browser address input navigates web addresses and searches plain text
+  ---
+  duration_ms: 4.173734
+  type: 'test'
+  ...
+# Subtest: the core browser keeps the external module window kind as an alias
+ok 84 - the core browser keeps the external module window kind as an alias
+  ---
+  duration_ms: 2.758658
+  type: 'test'
+  ...
+# [Browser] Could not retire 'ext.web-browser': Error: storage is read-only
+#     at grid.modules.uninstall (file:///home/runner/work/grid/grid/test/web-browser.test.mjs:244:50)
+#     at Object._retireLegacyModule (file:///home/runner/work/grid/grid/src/modules/core/browser/index.js:466:32)
+#     at Object.onLoad (file:///home/runner/work/grid/grid/src/modules/core/browser/index.js:604:19)
+#     at TestContext.<anonymous> (file:///home/runner/work/grid/grid/test/web-browser.test.mjs:245:22)
+#     at Test.runInAsyncScope (node:async_hooks:214:14)
+#     at Test.run (node:internal/test_runner/test:1047:25)
+#     at Test.processPendingSubtests (node:internal/test_runner/test:744:18)
+#     at Test.postRun (node:internal/test_runner/test:1173:19)
+#     at Test.run (node:internal/test_runner/test:1101:12)
+#     at async Test.processPendingSubtests (node:internal/test_runner/test:744:7)
+# Subtest: loading the core browser retires the installable module it replaces
+ok 85 - loading the core browser retires the installable module it replaces
+  ---
+  duration_ms: 15.693592
+  type: 'test'
+  ...
+# Subtest: a storage failure while retiring the old module still leaves browsing usable
+ok 86 - a storage failure while retiring the old module still leaves browsing usable
+  ---
+  duration_ms: 2.91499
+  type: 'test'
+  ...
+# Subtest: panel content embeds a hardened iframe at the requested URL
+ok 87 - panel content embeds a hardened iframe at the requested URL
+  ---
+  duration_ms: 0.275235
+  type: 'test'
+  ...
+# Subtest: the iframe fallback opens searches in a top-level browser tab
+ok 88 - the iframe fallback opens searches in a top-level browser tab
+  ---
+  duration_ms: 0.280745
+  type: 'test'
+  ...
+# Subtest: placed browser panels are owner-only and never publish the browsed address
+ok 89 - placed browser panels are owner-only and never publish the browsed address
+  ---
+  duration_ms: 0.844059
+  type: 'test'
+  ...
+# Subtest: local addresses go to a desktop window, which is the surface that can open them
+ok 90 - local addresses go to a desktop window, which is the surface that can open them
+  ---
+  duration_ms: 3.576938
+  type: 'test'
+  ...
+# Subtest: module opens managed panels without the desktop bridge
+ok 91 - module opens managed panels without the desktop bridge
+  ---
+  duration_ms: 0.846723
+  type: 'test'
+  ...
+# Subtest: plain browse opens a managed Grid window even with the desktop bridge
+ok 92 - plain browse opens a managed Grid window even with the desktop bridge
+  ---
+  duration_ms: 0.881598
+  type: 'test'
+  ...
+# Subtest: auto mode falls back to a desktop window only when core.ui cannot build one
+ok 93 - auto mode falls back to a desktop window only when core.ui cannot build one
+  ---
+  duration_ms: 0.796409
+  type: 'test'
+  ...
+# Subtest: window mode without the desktop bridge fails instead of degrading
+ok 94 - window mode without the desktop bridge fails instead of degrading
+  ---
+  duration_ms: 0.541403
+  type: 'test'
+  ...
+# Subtest: module spawns and tracks desktop windows through the bridge
+ok 95 - module spawns and tracks desktop windows through the bridge
+  ---
+  duration_ms: 0.95738
+  type: 'test'
+  ...
+# Subtest: panel zoom is stored per host, profile-scoped, and bounded
+ok 96 - panel zoom is stored per host, profile-scoped, and bounded
+  ---
+  duration_ms: 22.001246
+  type: 'test'
+  ...
+# Subtest: B toggles the desktop browser panel and leaves placed ones alone
+ok 97 - B toggles the desktop browser panel and leaves placed ones alone
+  ---
+  duration_ms: 9.945546
+  type: 'test'
+  ...
+# Subtest: the home page is stored per profile, validated, and resettable
+ok 98 - the home page is stored per profile, validated, and resettable
+  ---
+  duration_ms: 0.562902
+  type: 'test'
+  ...
+# Subtest: browsing history is capped, deduped, and kept out of everything replicated
+ok 99 - browsing history is capped, deduped, and kept out of everything replicated
+  ---
+  duration_ms: 1263.644805
+  type: 'test'
+  ...
+# Subtest: a panel remembers the pages it had open, per profile and per anchor
+ok 100 - a panel remembers the pages it had open, per profile and per anchor
+  ---
+  duration_ms: 124.433544
+  type: 'test'
+  ...
+# Subtest: a panel opens with tabs, and each tab is its own guest
+ok 101 - a panel opens with tabs, and each tab is its own guest
+  ---
+  duration_ms: 462.950877
+  type: 'test'
+  ...
+# Subtest: an incognito tab is ephemeral and leaves no session, history or zoom record
+ok 102 - an incognito tab is ephemeral and leaves no session, history or zoom record
+  ---
+  duration_ms: 1358.114943
+  type: 'test'
+  ...
+# Subtest: right-clicking back or forward walks several pages at once
+ok 103 - right-clicking back or forward walks several pages at once
+  ---
+  duration_ms: 2.478603
+  type: 'test'
+  ...
+# Subtest: an unwritable active tab does not reshuffle which tab reopens
+ok 104 - an unwritable active tab does not reshuffle which tab reopens
+  ---
+  duration_ms: 456.502456
+  type: 'test'
+  ...
+# Subtest: clear browsing data asks twice, and only the destructive answer reaches main
+ok 105 - clear browsing data asks twice, and only the destructive answer reaches main
+  ---
+  duration_ms: 5.093711
+  type: 'test'
+  ...
+# Subtest: the panel address bar searches text submitted with Enter or Go
+ok 106 - the panel address bar searches text submitted with Enter or Go
+  ---
+  duration_ms: 4.927751
+  type: 'test'
+  ...
+# Subtest: a shared panel is ephemeral and exposes separate sharing and control toggles
+ok 107 - a shared panel is ephemeral and exposes separate sharing and control toggles
+  ---
+  duration_ms: 8.169331
+  type: 'test'
+  ...
+# Subtest: a panel restores the pages it had open instead of a blank address bar
+ok 108 - a panel restores the pages it had open instead of a blank address bar
+  ---
+  duration_ms: 3.462703
+  type: 'test'
+  ...
+# Subtest: a page in full screen fills the 2D window and Grid keeps the way out
+ok 109 - a page in full screen fills the 2D window and Grid keeps the way out
+  ---
+  duration_ms: 2.381282
+  type: 'test'
+  ...
+# Subtest: the home button navigates home and its context menu sets it
+ok 110 - the home button navigates home and its context menu sets it
+  ---
+  duration_ms: 3.412186
+  type: 'test'
+  ...
+# Subtest: history lists visited pages and opens them again
+ok 111 - history lists visited pages and opens them again
+  ---
+  duration_ms: 3.139528
+  type: 'test'
+  ...
+# Subtest: a pop-out that fails keeps the tab instead of emptying the panel
+ok 112 - a pop-out that fails keeps the tab instead of emptying the panel
+  ---
+  duration_ms: 5.312951
+  type: 'test'
+  ...
+# Subtest: the pop-out asks for a page even when the panel never navigated
+ok 113 - the pop-out asks for a page even when the panel never navigated
+  ---
+  duration_ms: 2.831593
+  type: 'test'
+  ...
+# Subtest: find on page reaches the main-process search that had no UI at all
+ok 114 - find on page reaches the main-process search that had no UI at all
+  ---
+  duration_ms: 3.278258
+  type: 'test'
+  ...
+# Subtest: a tab closed while its guest is still being created still hands it back
+ok 115 - a tab closed while its guest is still being created still hands it back
+  ---
+  duration_ms: 6.885531
+  type: 'test'
+  ...
+# Subtest: the remembered active tab counts among the pages that can be restored
+ok 116 - the remembered active tab counts among the pages that can be restored
+  ---
+  duration_ms: 454.305879
+  type: 'test'
+  ...
+# (node:2118) ExperimentalWarning: The MockTimers API is an experimental feature and might change at any time
+# (Use `node --trace-warnings ...` to show where the warning was created)
+# Subtest: the way out of full screen gets out of the way, unless nothing vouched for it
+ok 117 - the way out of full screen gets out of the way, unless nothing vouched for it
+  ---
+  duration_ms: 2.757885
+  type: 'test'
+  ...
+# Subtest: a tab says when it is making noise, and can be silenced from the strip
+ok 118 - a tab says when it is making noise, and can be silenced from the strip
+  ---
+  duration_ms: 3.120022
+  type: 'test'
+  ...
+# Subtest: a tab context menu can mute, move and close the tab
+ok 119 - a tab context menu can mute, move and close the tab
+  ---
+  duration_ms: 4.39173
+  type: 'test'
+  ...
+# Subtest: tabs can be dragged into a different order, and the order is remembered
+ok 120 - tabs can be dragged into a different order, and the order is remembered
+  ---
+  duration_ms: 452.076169
+  type: 'test'
+  ...
+# Subtest: a full-screen page leaves the title bar alone, so the window still moves
+ok 121 - a full-screen page leaves the title bar alone, so the window still moves
+  ---
+  duration_ms: 6.06531
+  type: 'test'
+  ...
+1..121
+# tests 121
+# suites 0
+# pass 120
+# fail 1
+# cancelled 0
+# skipped 0
+# todo 0
+# duration_ms 5829.945743
+
+apply=0
+install=success
+browser=failure
 profiles=skipped
 build=skipped
 diff=skipped
