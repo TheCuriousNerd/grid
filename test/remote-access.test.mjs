@@ -307,8 +307,9 @@ test('private-network classification admits LAN and tailnet, never the internet'
     }
 });
 
-test('mobile trust accepts only rebinding-proof names', () => {
-    // Literal IPs involve no DNS; *.ts.net resolves only through Tailscale.
+test('mobile trust accepts only rebinding-proof private names', () => {
+    // Private literal IPs involve no DNS; *.ts.net resolves only through
+    // Tailscale.
     for (const host of [
         '192.168.1.5', '192.168.1.5:312', '100.115.92.2:41400',
         '[fd7a:115c:a1e0::1]', '[fe80::1]:312',
@@ -318,7 +319,11 @@ test('mobile trust accepts only rebinding-proof names', () => {
     }
     for (const host of [
         'ts.net', 'evil.example', 'mac.tailnet.ts.net.evil.example',
-        'localhost:312', '127.0.0.1.nip.io', '', null
+        'localhost:312', '127.0.0.1.nip.io', '', null,
+        // A PUBLIC literal is refused: a reverse proxy dials this server over
+        // loopback, so a public-IP authority would otherwise pass every name
+        // guard and hand a publicly exposed proxy renderer access.
+        '203.0.113.9', '8.8.8.8:443', '[2001:4860:4860::8888]'
     ]) {
         assert.equal(isMobileTrustedHostHeader(host), false, String(host));
     }
@@ -330,6 +335,7 @@ test('mobile trust accepts only rebinding-proof names', () => {
     assert.equal(isMobileTrustedBrowserOrigin('https://mac.tailnet.ts.net'), true);
     assert.equal(isMobileTrustedBrowserOrigin('http://192.168.1.5:312'), false);
     assert.equal(isMobileTrustedBrowserOrigin('http://mac.tailnet.ts.net'), false);
+    assert.equal(isMobileTrustedBrowserOrigin('https://203.0.113.9'), false);
     assert.equal(isMobileTrustedBrowserOrigin('file:///etc/passwd'), false);
     assert.equal(isMobileTrustedBrowserOrigin('not a url'), false);
 });
@@ -699,13 +705,56 @@ test('the mobile access switch relaxes the guards at runtime and persists', {
         started = null;
 
         restarted = await startBuiltServer({ port: 0, dataDir, staticDir });
-        const laterState = await request(restarted.port, '/api/app-settings', {
-            Host: `127.0.0.1:${restarted.port}`,
-            Origin: `http://127.0.0.1:${restarted.port}`
-        });
+        const rePort = restarted.port;
+        const reLocalOrigin = {
+            Host: `127.0.0.1:${rePort}`,
+            Origin: `http://127.0.0.1:${rePort}`
+        };
+        const laterState = await request(rePort, '/api/app-settings', reLocalOrigin);
         assert.deepEqual(JSON.parse(laterState.body), { mobileAccess: true });
-        assert.equal((await request(restarted.port, '/index.html', phoneGet)).status, 200,
+        assert.equal((await request(rePort, '/index.html', phoneGet)).status, 200,
             'the reopened server honors the persisted switch immediately');
+
+        // The settings document is reserved from the generic filename API in
+        // every direction — otherwise any connected renderer could rewrite
+        // the next boot's state and bypass the loopback-only PUT policy.
+        const forgedSave = await request(rePort, '/api/storage/save', {
+            'Content-Type': 'application/json',
+            ...reLocalOrigin
+        }, {
+            method: 'POST',
+            body: JSON.stringify({
+                filename: 'app_settings.json',
+                content: { mobileAccess: true }
+            })
+        });
+        assert.equal(forgedSave.status, 403);
+        assert.equal((await request(
+            rePort,
+            '/api/storage/file/app_settings.json',
+            reLocalOrigin,
+            { method: 'DELETE' }
+        )).status, 404);
+        assert.equal((await request(rePort, '/api/storage/load/app_settings.json', reLocalOrigin)).status, 404);
+
+        // A PUBLIC literal-IP authority stays out even with the switch on.
+        assert.equal((await request(rePort, '/index.html', {
+            Host: `203.0.113.9:${rePort}`,
+            'Sec-Fetch-Site': 'same-origin'
+        })).status, 403);
+
+        // A failed persist must leave the live guards, the stored state, and
+        // what the picker reports all agreeing: replace the settings file
+        // with a directory so the write fails deterministically, then try to
+        // turn the switch off.
+        await fs.rm(path.join(dataDir, 'app_settings.json'));
+        await fs.mkdir(path.join(dataDir, 'app_settings.json'));
+        assert.equal((await putSettings(rePort, false, reLocalOrigin)).status, 500);
+        const afterFailure = await request(rePort, '/api/app-settings', reLocalOrigin);
+        assert.deepEqual(JSON.parse(afterFailure.body), { mobileAccess: true },
+            'the live flag does not move when persistence fails');
+        assert.equal((await request(rePort, '/index.html', phoneGet)).status, 200,
+            'guards keep matching the reported state after a failed write');
     } finally {
         try {
             await closeStartedServer(started, sockets);
