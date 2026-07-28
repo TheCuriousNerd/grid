@@ -455,8 +455,8 @@ test('managed windows resize from their left, right, and bottom edges', (t) => {
     assert.equal(win.el.style.resize, 'both', 'the native bottom-right corner remains available');
     assert.match(
         win.body.style.cssText,
-        /padding:10px 16px 16px/,
-        'resizable content stays nine pixels clear of the seven-pixel edge grips'
+        /padding:10px 12px;margin:0 7px 7px/,
+        'the scrollport is inset behind the grips and guests retain at least nine pixels of clearance'
     );
 
     win.resizeHandles.left.dispatch('mousedown', pointer(120));
@@ -1650,6 +1650,7 @@ test('a resizable window maximizes to the viewport and restores its old rect', (
     assert.equal(win.isMaximized(), true);
     assert.equal(win.maximizeBtn.title, 'Restore');
     assert.equal(win.maximizeBtn.getAttribute('aria-pressed'), 'true');
+    assert.equal(win.el.style.resize, 'none', 'the native corner is disabled while maximized');
     // Inset by the same margin _clampDesktopWindow uses.
     assert.equal(win.el.style.left, '20px');
     assert.equal(win.el.style.top, '20px');
@@ -1670,6 +1671,7 @@ test('a resizable window maximizes to the viewport and restores its old rect', (
     assert.equal(win.el.style.width, '300px');
     assert.equal(win.el.style.height, '200px');
     assert.equal(win.maximizeBtn.title, 'Maximize');
+    assert.equal(win.el.style.resize, 'both', 'the native corner returns after restore');
 });
 
 test('the edge-to-edge setting updates maximized windows live and survives startup', async (t) => {
@@ -1772,6 +1774,9 @@ test('maximize is offered only where it means something', (t) => {
         rotation: new THREE.Euler(),
         scale: new THREE.Vector3(1, 1, 1)
     });
+    assert.equal(placed.isMaximized(), false);
+    assert.equal(placed.el.dataset.gridWindowMaximized, 'false');
+    assert.equal(placed.el.style.resize, 'both');
     assert.equal(placed.maximizeBtn.hidden, true);
     assert.equal(placed.toggleMaximize(), false);
     manager._restoreTo2D(placed);

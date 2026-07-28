@@ -23,11 +23,9 @@ const DESKTOP_WINDOW_MARGIN = 20;
 const WINDOW_RESIZE_COMMIT_DELAY = 200;
 const WINDOW_EDGE_RESIZE_HANDLE_SIZE = 7;
 // Electron guests need measured clearance from a press target or Chromium
-// reroutes the subsequent motion into the guest process. Keep each edge grip
-// this far inside frame-only space.
+// reroutes the subsequent motion into the guest process.
 const ELECTRON_GUEST_RESIZE_CLEARANCE = 9;
-const WINDOW_EDGE_RESIZE_FRAME_INSET =
-    WINDOW_EDGE_RESIZE_HANDLE_SIZE + ELECTRON_GUEST_RESIZE_CLEARANCE;
+const WINDOW_BODY_VERTICAL_PADDING = ELECTRON_GUEST_RESIZE_CLEARANCE + 1;
 const MAXIMIZE_ICON =
     '<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" ' +
     'stroke-width="2.5" stroke-linejoin="round" aria-hidden="true">' +
@@ -2155,11 +2153,15 @@ export class WindowManager {
         // below its content size, at which point overflow:auto kicks in.
         const body = document.createElement('div');
         body.className = 'grid-window-body';
-        const bodyPadding = resizable
-            ? `10px ${WINDOW_EDGE_RESIZE_FRAME_INSET}px ${WINDOW_EDGE_RESIZE_FRAME_INSET}px`
-            : '10px 12px';
+        // Reserve an actual frame strip for resizable-window grips so they do
+        // not cover the body's own scrollbars. The body's 10px/12px padding
+        // then keeps embedded Electron guests beyond the measured clearance.
+        const resizeFrame = resizable
+            ? `margin:0 ${WINDOW_EDGE_RESIZE_HANDLE_SIZE}px ${WINDOW_EDGE_RESIZE_HANDLE_SIZE}px;`
+            : '';
         body.style.cssText =
-            `padding:${bodyPadding};overflow:auto;flex:1 1 auto;min-height:0;`;
+            `padding:${WINDOW_BODY_VERTICAL_PADDING}px 12px;${resizeFrame}` +
+            'overflow:auto;flex:1 1 auto;min-height:0;';
         if (content) body.appendChild(content);
         el.appendChild(body);
 
@@ -2689,6 +2691,14 @@ export class WindowManager {
         const maximized = win.preMaximize !== null;
         if (win.el?.dataset) win.el.dataset.gridWindowMaximized = String(maximized);
         if (!maximized && win.el?.dataset) win.el.dataset.gridWindowEdgeToEdge = 'false';
+        // The custom grips are disabled through CSS while maximized. Keep the
+        // native bottom-right corner in the same state so it cannot produce a
+        // resized-but-still-maximized intermediate rect.
+        if (win.el?.style) {
+            win.el.style.resize = maximized
+                ? 'none'
+                : win.resizable ? 'both' : 'none';
+        }
         button.innerHTML = maximized ? RESTORE_ICON : MAXIMIZE_ICON;
         button.title = maximized ? 'Restore' : 'Maximize';
         button.setAttribute('aria-label', button.title);
@@ -2791,7 +2801,7 @@ export class WindowManager {
             }
             .grid-window-resize-handle[data-edge="left"] {
                 top: 6px;
-                bottom: ${WINDOW_EDGE_RESIZE_FRAME_INSET}px;
+                bottom: 16px;
                 left: 0;
                 width: ${WINDOW_EDGE_RESIZE_HANDLE_SIZE}px;
                 cursor: ew-resize;
@@ -2799,12 +2809,12 @@ export class WindowManager {
             .grid-window-resize-handle[data-edge="right"] {
                 top: 6px;
                 right: 0;
-                bottom: ${WINDOW_EDGE_RESIZE_FRAME_INSET}px;
+                bottom: 16px;
                 width: ${WINDOW_EDGE_RESIZE_HANDLE_SIZE}px;
                 cursor: ew-resize;
             }
             .grid-window-resize-handle[data-edge="bottom"] {
-                right: ${WINDOW_EDGE_RESIZE_FRAME_INSET}px;
+                right: 16px;
                 bottom: 0;
                 left: ${WINDOW_EDGE_RESIZE_HANDLE_SIZE}px;
                 height: ${WINDOW_EDGE_RESIZE_HANDLE_SIZE}px;
@@ -3339,6 +3349,12 @@ export class WindowManager {
 
     _attachTo3D(win, entity) {
         if (win.minimized) this._restoreMinimized(win, { focus: false });
+        // Every attachment path must establish the same invariant as the place
+        // button: a world panel is never still marked as desktop-maximized.
+        // Adoption/undo can call this seam directly.
+        if (win.preMaximize !== null && !win.entityId) {
+            this._toggleMaximize(win, { maximized: false });
+        }
         // A measurement taken as a desktop window must not land as a placed one
         // (or the reverse, in _restoreTo2D): the two mean different things —
         // desktop fallbacks versus a replicated anchor size.
