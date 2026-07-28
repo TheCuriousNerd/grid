@@ -1094,10 +1094,8 @@ test('an incognito tab is ephemeral and leaves no session, history or zoom recor
     await settle();
     assert.equal(bridge.calls.created[0].persist, true);
 
-    // The toolbar's 🕶 opens a tab whose surface is created ephemeral.
-    const incognitoButton = content.find((node) => node.textContent === '🕶'
-        && node.tagName === 'BUTTON');
-    await incognitoButton.fire('click');
+    // The ⋯ menu opens a tab whose surface is created ephemeral.
+    await (await browserMenuItem(content, 'New incognito tab')).fire('click');
     await settle();
     assert.equal(bridge.calls.created.length, 2);
     assert.equal(bridge.calls.created[1].persist, false);
@@ -1132,6 +1130,60 @@ test('an incognito tab is ephemeral and leaves no session, history or zoom recor
     assert.ok(chip.title.startsWith('Incognito tab'),
         'an ephemeral panel tab presents itself as incognito');
     await ephemeral._gridBrowserPanel.release();
+
+    await content._gridBrowserPanel.release();
+});
+
+test('right-clicking back or forward walks several pages at once', async (t) => {
+    const { grid } = createStorageGrid();
+    globalThis.grid = grid;
+    t.after(() => { delete globalThis.grid; });
+    const bridge = createPanelBridge();
+    const content = buildBrowserGuestContent({ url: 'https://example.com/d' },
+        createPanelDocument(), bridge);
+    await settle();
+
+    // Main reports its own walkable stack, newest step first each way.
+    bridge.push('surface-1', {
+        url: 'https://example.com/d',
+        canGoBack: true,
+        canGoForward: true,
+        backEntries: [
+            { index: 2, url: 'https://example.com/c' },
+            { index: 1, url: 'https://example.com/b' },
+            { index: 0, url: 'https://example.com/a' }
+        ],
+        forwardEntries: [{ index: 4, url: 'https://example.com/e' }]
+    });
+
+    const back = content.button('Back');
+    await back.fire('contextmenu');
+    const entries = content.findAll((node) => node.getAttribute('role') === 'menuitem');
+    // Host and path, so entries on one site are told apart.
+    assert.deepEqual(entries.map((node) => node.textContent), [
+        'example.com/c', 'example.com/b', 'example.com/a'
+    ]);
+    // Choosing the oldest jumps straight there rather than stepping.
+    await entries[2].fire('click');
+    assert.deepEqual(bridge.calls.commands.at(-1), {
+        surfaceId: 'surface-1',
+        action: 'go-history',
+        payload: { index: 0 }
+    });
+
+    await content.button('Forward').fire('contextmenu');
+    const forwardEntries = content.findAll((node) => node.getAttribute('role') === 'menuitem');
+    assert.deepEqual(forwardEntries.map((node) => node.textContent), ['example.com/e']);
+
+    // Nothing that way, nothing to show — no empty menu.
+    bridge.push('surface-1', {
+        url: 'https://example.com/a',
+        canGoBack: false,
+        backEntries: [],
+        forwardEntries: []
+    });
+    await content.button('Back').fire('contextmenu');
+    assert.deepEqual(content.findAll((node) => node.getAttribute('role') === 'menuitem'), []);
 
     await content._gridBrowserPanel.release();
 });
@@ -1238,10 +1290,11 @@ test('a shared panel is ephemeral and exposes separate sharing and control toggl
         shareGeneration: 'generation_1234567890abcdef'
     }]);
     assert.deepEqual(activeSurfaces, ['surface-1']);
-    assert.equal(content.button('New incognito tab').style.display, 'none');
-    // The ⋯ menu remains, but a shared page cannot be handed to a private
-    // desktop window, and the private jars are not its to clear — both items
-    // are present and dead.
+    // The ⋯ menu remains, but a shared page cannot mint a private incognito
+    // tab, be handed to a private desktop window, or clear jars that are not
+    // its own — those items are present and dead.
+    const sharedIncognito = await browserMenuItem(content, 'New incognito tab');
+    assert.equal(sharedIncognito.disabled, true);
     const sharedPopOut = await browserMenuItem(content, 'Open in a desktop browser window');
     assert.equal(sharedPopOut.disabled, true);
     const sharedClear = await browserMenuItem(content, 'Clear browsing data…');

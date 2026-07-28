@@ -220,8 +220,23 @@ test('google sign-in hosts ride a Firefox UA; the rest of the web keeps Chrome',
     assert.equal(contents.userAgent, 'FirefoxUA');
     events.get('did-start-navigation')(null, 'https://www.google.com/recaptcha/api2/frame', false, false);
     assert.equal(contents.userAgent, 'FirefoxUA', 'a subframe must not flip the page UA');
+
+    // Leaving the flow does NOT flip identity mid-hop: a sign-in ends by
+    // redirecting off the accounts host, and changing UA while that request is
+    // being made stalls the handshake completing the login (the measured
+    // 2-Step Verification hang). The whole redirect chain stays Firefox…
     events.get('will-redirect')({ url: 'https://www.youtube.com/signin?next=/' });
+    assert.equal(contents.userAgent, 'FirefoxUA');
+    // …and Chrome returns only once the next document has committed.
+    events.get('did-navigate')(null, 'https://www.youtube.com/');
     assert.equal(contents.userAgent, 'ChromeUA');
+    // Committing ON an accounts page keeps Firefox, so a multi-step flow
+    // (identifier → password → 2-Step Verification) never wavers.
+    events.get('did-navigate')(null, 'https://accounts.google.com/v3/signin/challenge/dp');
+    assert.equal(contents.userAgent, 'ChromeUA', 'no swap-in from a commit alone');
+    events.get('will-navigate')({ url: 'https://accounts.google.com/v3/signin/challenge/pwd' });
+    events.get('did-navigate')(null, 'https://accounts.google.com/v3/signin/challenge/pwd');
+    assert.equal(contents.userAgent, 'FirefoxUA');
 
     // The header layer agrees: main-frame documents to accounts hosts carry
     // the Firefox header, everything else is passed through untouched.
