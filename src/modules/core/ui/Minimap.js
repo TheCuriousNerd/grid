@@ -12,6 +12,9 @@ const GRID_STEP = 10;
 const MIN_VIEW_RANGE = 8;
 const MAX_VIEW_RANGE = 120;
 const ZOOM_SENSITIVITY = 0.0015;
+const WHEEL_LINE_HEIGHT = 16;
+const KEYBOARD_PAN_FRACTION = 0.15;
+const ZOOM_STEP_DELTA = 120;
 const UPDATE_INTERVAL = 1 / 12;
 const TOOLTIP_OFFSET = 14;
 
@@ -61,6 +64,17 @@ export function normalizeMinimapHeading(direction) {
     const length = Math.hypot(x, z);
     if (!Number.isFinite(length) || length < 0.0001) return { x: 0, y: -1 };
     return { x: x / length, y: z / length };
+}
+
+export function normalizeMinimapWheelDelta(deltaY, deltaMode = 0, pageSize = DEFAULT_CANVAS_SIZE) {
+    const delta = Number(deltaY);
+    if (!Number.isFinite(delta)) return 0;
+    if (Number(deltaMode) === 1) return delta * WHEEL_LINE_HEIGHT;
+    if (Number(deltaMode) === 2) {
+        const safePageSize = Number(pageSize);
+        return delta * (safePageSize > 0 ? safePageSize : DEFAULT_CANVAS_SIZE);
+    }
+    return delta;
 }
 
 export function getMinimapMarkerKind(entity) {
@@ -237,14 +251,17 @@ export class Minimap {
         canvas.width = DEFAULT_CANVAS_SIZE;
         canvas.height = DEFAULT_CANVAS_SIZE;
         canvas.setAttribute('role', 'img');
+        canvas.tabIndex = 0;
         canvas.setAttribute(
             'aria-label',
-            'North-up minimap centered on you. Purple markers are objects, gold markers are files, and cyan markers are people. '
-            + 'Scroll to zoom, drag to pan, or double-click to reset the view. '
+            'North-up minimap. Purple markers are objects, gold markers are files, and cyan markers are people. '
+            + 'Scroll or use plus and minus to zoom. Drag or use the arrow keys to pan. '
+            + 'Double-click, press Home, or use the center control to recenter on you at the default zoom. '
             + 'Point at a marker for its name, or right-click it for that object’s actions.'
         );
-        canvas.title = 'Scroll to zoom · drag to pan · double-click to reset';
+        canvas.title = 'Scroll or +/− to zoom · drag or arrows to pan · double-click or Home to reset';
         canvas.addEventListener?.('wheel', (event) => this._onWheel(event), { passive: false });
+        canvas.addEventListener?.('keydown', (event) => this._onKeyDown(event));
         canvas.addEventListener?.('pointerdown', (event) => this._onPointerDown(event));
         canvas.addEventListener?.('pointermove', (event) => this._onPointerMove(event));
         canvas.addEventListener?.('pointerup', (event) => this._onPointerUp(event));
@@ -255,6 +272,29 @@ export class Minimap {
         canvas.addEventListener?.('dblclick', (event) => this._onDoubleClick(event));
         canvas.addEventListener?.('contextmenu', (event) => this._onContextMenu(event));
         content.appendChild(canvas);
+
+        const controls = document.createElement('div');
+        controls.className = 'grid-minimap__controls';
+        for (const [label, text, action] of [
+            ['Zoom out', '−', () => this._zoomFromCenter(ZOOM_STEP_DELTA)],
+            ['Center map on you', '⌾', () => this._resetView()],
+            ['Zoom in', '+', () => this._zoomFromCenter(-ZOOM_STEP_DELTA)]
+        ]) {
+            const button = document.createElement('button');
+            button.type = 'button';
+            button.className = 'grid-minimap__control';
+            button.textContent = text;
+            button.title = label;
+            button.setAttribute('aria-label', label);
+            button.addEventListener?.('pointerdown', (event) => event.stopPropagation?.());
+            button.addEventListener?.('click', (event) => {
+                event.preventDefault?.();
+                event.stopPropagation?.();
+                action();
+            });
+            controls.appendChild(button);
+        }
+        content.appendChild(controls);
 
         const legend = document.createElement('div');
         legend.className = 'grid-minimap__legend';
@@ -389,12 +429,13 @@ export class Minimap {
             const worldUnitsPerPixel = this._viewRange * 2 / size;
             this._pan.x = this._drag.panX - (pointer.x - this._drag.x) * worldUnitsPerPixel;
             this._pan.z = this._drag.panZ - (pointer.y - this._drag.y) * worldUnitsPerPixel;
-            this._pointer = pointer;
+            this._pointer = null;
+            this._hoveredId = null;
             this._hideTooltip();
-            if (this.canvas?.style) this.canvas.style.cursor = 'grabbing';
             event.preventDefault?.();
             event.stopPropagation?.();
             this._redrawNow();
+            if (this.canvas?.style) this.canvas.style.cursor = 'grabbing';
             return;
         }
         this._pointer = pointer;
@@ -413,10 +454,13 @@ export class Minimap {
             panZ: this._pan.z
         };
         this.canvas?.setPointerCapture?.(event.pointerId);
+        this._pointer = null;
+        this._hoveredId = null;
         this._hideTooltip();
-        if (this.canvas?.style) this.canvas.style.cursor = 'grabbing';
         event.preventDefault?.();
         event.stopPropagation?.();
+        this._redrawNow();
+        if (this.canvas?.style) this.canvas.style.cursor = 'grabbing';
     }
 
     _onPointerUp(event) {
@@ -440,28 +484,18 @@ export class Minimap {
 
     _onWheel(event) {
         const pointer = this._canvasPoint(event);
-        const delta = Number(event?.deltaY);
         const size = this._canvasCssSize();
+        const delta = normalizeMinimapWheelDelta(event?.deltaY, event?.deltaMode, size);
         if (!pointer || !Number.isFinite(delta) || !delta || !(size > 0)) return;
 
-        const oldRange = this._viewRange;
-        const newRange = Math.min(
-            MAX_VIEW_RANGE,
-            Math.max(MIN_VIEW_RANGE, oldRange * Math.exp(delta * ZOOM_SENSITIVITY))
-        );
-        if (newRange === oldRange) {
+        const horizontal = pointer.x / size * 2 - 1;
+        const vertical = pointer.y / size * 2 - 1;
+        if (!this._applyZoomDelta(delta, horizontal, vertical)) {
             event.preventDefault?.();
             event.stopPropagation?.();
             return;
         }
 
-        // Keep the world point under the cursor stationary while zooming.
-        const horizontal = pointer.x / size * 2 - 1;
-        const vertical = pointer.y / size * 2 - 1;
-        this._pan.x += horizontal * (oldRange - newRange);
-        this._pan.z += vertical * (oldRange - newRange);
-        this._viewRange = newRange;
-        this._updateSubtitle();
         this._pointer = pointer;
         event.preventDefault?.();
         event.stopPropagation?.();
@@ -469,14 +503,83 @@ export class Minimap {
     }
 
     _onDoubleClick(event) {
+        const pointer = this._canvasPoint(event);
+        this._resetView(pointer);
+        event.preventDefault?.();
+        event.stopPropagation?.();
+    }
+
+    _onKeyDown(event) {
+        if (event?.altKey || event?.ctrlKey || event?.metaKey) return;
+        const step = this._viewRange * KEYBOARD_PAN_FRACTION;
+        let handled = true;
+        switch (event?.key) {
+            case 'ArrowLeft':
+                this._pan.x -= step;
+                break;
+            case 'ArrowRight':
+                this._pan.x += step;
+                break;
+            case 'ArrowUp':
+                this._pan.z -= step;
+                break;
+            case 'ArrowDown':
+                this._pan.z += step;
+                break;
+            case '+':
+            case '=':
+                this._zoomFromCenter(-ZOOM_STEP_DELTA);
+                break;
+            case '-':
+            case '_':
+                this._zoomFromCenter(ZOOM_STEP_DELTA);
+                break;
+            case 'Home':
+            case '0':
+                this._resetView();
+                break;
+            default:
+                handled = false;
+        }
+        if (!handled) return;
+        if (event.key.startsWith('Arrow')) {
+            this._clearHover();
+            this._redrawNow();
+        }
+        event.preventDefault?.();
+        event.stopPropagation?.();
+    }
+
+    _zoomFromCenter(delta) {
+        if (!this._applyZoomDelta(delta)) return false;
+        this._clearHover();
+        this._redrawNow();
+        return true;
+    }
+
+    _applyZoomDelta(delta, horizontal = 0, vertical = 0) {
+        const oldRange = this._viewRange;
+        const newRange = Math.min(
+            MAX_VIEW_RANGE,
+            Math.max(MIN_VIEW_RANGE, oldRange * Math.exp(delta * ZOOM_SENSITIVITY))
+        );
+        if (newRange === oldRange) return false;
+        // Keep the selected world point stationary while zooming.
+        this._pan.x += horizontal * (oldRange - newRange);
+        this._pan.z += vertical * (oldRange - newRange);
+        this._viewRange = newRange;
+        this._updateSubtitle();
+        return true;
+    }
+
+    _resetView(pointer = null) {
         this._viewRange = MINIMAP_RANGE;
         this._pan.x = 0;
         this._pan.z = 0;
+        this._pointer = pointer;
+        this._hoveredId = null;
+        this._hideTooltip();
         this._updateSubtitle();
-        const pointer = this._canvasPoint(event);
-        if (pointer) this._pointer = pointer;
-        event.preventDefault?.();
-        event.stopPropagation?.();
         this._redrawNow();
     }
 
@@ -746,6 +849,36 @@ export class Minimap {
                 touch-action: none;
                 user-select: none;
             }
+            .grid-minimap__canvas:focus-visible {
+                outline: 2px solid rgba(165, 180, 252, 0.9);
+                outline-offset: 2px;
+            }
+            .grid-minimap__controls {
+                display: flex;
+                justify-content: center;
+                gap: 6px;
+                margin-top: 8px;
+            }
+            .grid-minimap__control {
+                min-width: 28px;
+                height: 24px;
+                padding: 0 8px;
+                color: rgba(255, 255, 255, 0.82);
+                font: 600 14px/1 Inter, system-ui, sans-serif;
+                background: rgba(255, 255, 255, 0.06);
+                border: 1px solid rgba(255, 255, 255, 0.12);
+                border-radius: 6px;
+                cursor: pointer;
+            }
+            .grid-minimap__control:hover {
+                color: #ffffff;
+                background: rgba(129, 140, 248, 0.2);
+                border-color: rgba(165, 180, 252, 0.4);
+            }
+            .grid-minimap__control:focus-visible {
+                outline: 2px solid rgba(165, 180, 252, 0.9);
+                outline-offset: 1px;
+            }
             .grid-minimap__tooltip {
                 position: fixed;
                 z-index: 99990;
@@ -791,7 +924,7 @@ export class Minimap {
                 flex-wrap: wrap;
                 justify-content: center;
                 gap: 4px 10px;
-                margin-top: 8px;
+                margin-top: 6px;
                 color: rgba(255, 255, 255, 0.58);
                 font-size: 9px;
             }
