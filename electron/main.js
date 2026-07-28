@@ -11,6 +11,10 @@ import {
     setupBrowserPanels
 } from './browser-panels.js';
 import { createBrowsedSessionHardener } from './browser-session.js';
+import {
+    configureWebAuthnPlatformAuthenticator,
+    installWebAuthnAccountPicker
+} from './browser-webauthn.js';
 import { openExternalBrowser, setupExternalBrowserWindows } from './browser-windows.js';
 import { launchQueryParams, parseLaunchFlags, spendLaunchFlags } from './launch-flags.js';
 
@@ -47,8 +51,19 @@ const gridWindowGenerations = new Map();
 // One hardener for the whole app, so its per-partition memo is shared by every
 // browsed-content surface.
 const hardenBrowsedSession = createBrowsedSessionHardener({
-    fromPartition: (partition) => session.fromPartition(partition)
+    fromPartition: (partition) => session.fromPartition(partition),
+    // The dev UA carries only an Electron token, but a packaged build's also
+    // carries the app-name token; both mark an embedded browser to sign-in
+    // flows, so both go.
+    userAgentProducts: [app.getName()],
+    // Passkeys: without this picker, an authenticator holding two accounts
+    // for one site has the whole sign-in cancelled (see browser-webauthn.js).
+    prepare: (ses) => installWebAuthnAccountPicker(ses)
 });
+
+// macOS Touch ID passkeys — inert until a signed build supplies the keychain
+// access group its entitlement grants (GRID_WEBAUTHN_KEYCHAIN_GROUP).
+configureWebAuthnPlatformAuthenticator(app);
 
 const authorizedGridWindow = (event) => {
     try {

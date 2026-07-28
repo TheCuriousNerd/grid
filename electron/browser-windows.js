@@ -20,6 +20,10 @@ import { fileURLToPath } from 'url';
 
 import { copyGuestText, showGuestContextMenu } from './browser-menu.js';
 import { isMaterialPopupDisposition, takePopupToken } from './browser-popup-policy.js';
+import {
+    googleAccountsUserAgent,
+    installGoogleAccountsUaSwap
+} from './browser-session.js';
 import { sanitizeBrowserUrl, sanitizeGuestUrl } from './browser-urls.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -242,6 +246,11 @@ export function openExternalBrowser(rawUrl, opener, originId = null) {
             if (!sanitizeGuestUrl(details?.url)) details.preventDefault();
         });
     }
+    // Same Google sign-in exception as the panels (and popups come through
+    // here too): accounts hosts see Firefox, the rest of the web sees Chrome.
+    installGoogleAccountsUaSwap(view.webContents, {
+        accountsUserAgent: googleAccountsUserAgent()
+    });
     // Middle/ctrl-clicked links and window.open spawn another managed browser
     // window for the same opener, subject to a per-origin cap and a token
     // bucket so a `for(;;) window.open()` cannot carpet the desktop.

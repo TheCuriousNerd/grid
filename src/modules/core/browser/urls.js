@@ -11,7 +11,9 @@ export const DEFAULT_START_URL = 'https://duckduckgo.com/';
 export function normalizeWebUrl(input) {
     if (typeof input !== 'string') return null;
     const trimmed = input.trim();
-    if (!trimmed || trimmed.length > 2048) return null;
+    // The cap mirrors MAX_URL_LENGTH in electron/browser-urls.js — real sign-in
+    // redirects (Google's SetSID) exceed 2048, so both copies moved together.
+    if (!trimmed || trimmed.length > 16384) return null;
     let candidate = trimmed;
     if (!/^https?:\/\//i.test(candidate)) {
         if (/^[a-z][a-z0-9+.-]*:/i.test(candidate) && !/^[^:/?#\s]+:\d/.test(candidate)) {

@@ -41,8 +41,18 @@ import {
     parseGuestSignal
 } from '../electron/browser-fullscreen.js';
 import { isMaterialPopupDisposition, takePopupToken } from '../electron/browser-popup-policy.js';
-import { createBrowsedSessionHardener } from '../electron/browser-session.js';
+import {
+    createBrowsedSessionHardener,
+    googleAccountsUserAgent,
+    installGoogleAccountsUaSwap,
+    isGoogleAccountsUrl,
+    normalizeBrowsedUserAgent
+} from '../electron/browser-session.js';
 import { isLoopbackHostname, sanitizeBrowserUrl, sanitizeGuestUrl } from '../electron/browser-urls.js';
+import {
+    buildWebAuthnAccountMenuTemplate,
+    configureWebAuthnPlatformAuthenticator
+} from '../electron/browser-webauthn-policy.js';
 import { startServer } from '../server/server.js';
 
 process.env.GRID_DISABLE_P2P = 'true';
@@ -103,6 +113,21 @@ test('guest navigation refuses the local machine while module-initiated opens ke
     );
 });
 
+test('sign-in-sized redirect URLs pass; only the runaway bound refuses', () => {
+    // Google's YouTube login ends in a SetSID redirect measured at ~3000
+    // characters. Refusing it mid-flow is the bug the bound used to cause, so
+    // this pins a real-shaped 3 KiB URL as ACCEPTED.
+    const setSid = 'https://accounts.youtube.com/accounts/SetSID?ssdc=1&sidt='
+        + 'A'.repeat(2600) + '&continue=' + encodeURIComponent('https://www.youtube.com/signin?next=/');
+    assert.ok(setSid.length > 2048, 'the fixture reproduces the failing length');
+    assert.equal(sanitizeGuestUrl(setSid), setSid);
+
+    // The bound that remains is a runaway brake, not a shape judgment.
+    const runaway = 'https://example.com/?q=' + 'A'.repeat(16384);
+    assert.equal(sanitizeGuestUrl(runaway), null);
+    assert.equal(sanitizeBrowserUrl(runaway), null);
+});
+
 function fakeSession() {
     const calls = { permissionRequest: 0, permissionCheck: 0, device: 0, displayMedia: 0, before: 0 };
     const listeners = new Map();
@@ -115,10 +140,172 @@ function fakeSession() {
         setDisplayMediaRequestHandler(fn) { calls.displayMedia++; this.display = fn; },
         on(event, fn) { listeners.set(event, fn); },
         webRequest: {
-            onBeforeRequest(fn) { calls.before++; this.handler = fn; }
+            onBeforeRequest(fn) { calls.before++; this.handler = fn; },
+            onBeforeSendHeaders(fn) { this.headersHandler = fn; }
         }
     };
 }
+
+test('a browsed session advertises a Chrome UA with the embedder tokens gone', () => {
+    // The measured Electron 43 dev UA, plus the app-name token a packaged
+    // build adds. Google's sign-in refuses embedded browsers on these tokens,
+    // and real Chrome sends the REDUCED Chrome version, so the result is
+    // exactly what a real Chrome 150 puts on the wire.
+    assert.equal(
+        normalizeBrowsedUserAgent(
+            'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 '
+            + '(KHTML, like Gecko) grid/0.1.0 Chrome/150.0.7871.129 Electron/43.2.0 Safari/537.36',
+            ['grid']
+        ),
+        'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 '
+        + '(KHTML, like Gecko) Chrome/150.0.0.0 Safari/537.36'
+    );
+    // Nothing to strip is not an error, and junk input is refused rather than set.
+    assert.equal(
+        normalizeBrowsedUserAgent('Mozilla/5.0 Chrome/150.0.0.0 Safari/537.36', ['grid']),
+        'Mozilla/5.0 Chrome/150.0.0.0 Safari/537.36'
+    );
+    assert.equal(normalizeBrowsedUserAgent('', ['grid']), null);
+    assert.equal(normalizeBrowsedUserAgent(undefined, ['grid']), null);
+
+    // The hardener applies it to the session it prepares.
+    const ses = {
+        ...fakeSession(),
+        userAgent: 'Mozilla/5.0 (X) Chrome/150.0.0.0 Electron/43.2.0 Safari/537.36',
+        getUserAgent() { return this.userAgent; },
+        setUserAgent(next) { this.userAgent = next; }
+    };
+    const harden = createBrowsedSessionHardener({
+        fromPartition: () => ses,
+        userAgentProducts: ['grid']
+    });
+    harden('grid-panel-browser', {});
+    assert.equal(ses.userAgent, 'Mozilla/5.0 (X) Chrome/150.0.0.0 Safari/537.36');
+});
+
+test('google sign-in hosts ride a Firefox UA; the rest of the web keeps Chrome', () => {
+    // The hosts that actually appear in Google sign-in chains…
+    for (const url of [
+        'https://accounts.google.com/v3/signin/identifier?x=1',
+        'https://accounts.youtube.com/accounts/SetSID?y=2',
+        'https://accounts.google.co.uk/ServiceLogin',
+        'https://accounts.google.de/'
+    ]) assert.equal(isGoogleAccountsUrl(url), true, url);
+    // …and nothing that merely wears the name.
+    for (const url of [
+        'https://www.youtube.com/',
+        'https://google.com/',
+        'https://accounts.google.evil.example/',
+        'https://accounts.google.com.attacker.example/',
+        'not a url'
+    ]) assert.equal(isGoogleAccountsUrl(url), false, url);
+
+    // The swapped UA is a plain Firefox — no Chrome, Safari or Electron token
+    // for Google's checks to trip on.
+    const firefox = googleAccountsUserAgent('darwin');
+    assert.match(firefox, /^Mozilla\/5\.0 \(Macintosh.*\) Gecko\/20100101 Firefox\/\d+\.\d+$/);
+    assert.equal(/Chrome|Safari|Electron/.test(firefox), false);
+
+    // The webContents swap follows main-frame navigation in and out, and an
+    // iframe never flips its embedder's UA.
+    const events = new Map();
+    const contents = {
+        userAgent: 'ChromeUA',
+        on(name, fn) { events.set(name, fn); },
+        getUserAgent() { return this.userAgent; },
+        setUserAgent(next) { this.userAgent = next; }
+    };
+    installGoogleAccountsUaSwap(contents, { accountsUserAgent: 'FirefoxUA' });
+    events.get('will-navigate')({ url: 'https://accounts.google.com/ServiceLogin' });
+    assert.equal(contents.userAgent, 'FirefoxUA');
+    events.get('did-start-navigation')(null, 'https://www.google.com/recaptcha/api2/frame', false, false);
+    assert.equal(contents.userAgent, 'FirefoxUA', 'a subframe must not flip the page UA');
+    events.get('will-redirect')({ url: 'https://www.youtube.com/signin?next=/' });
+    assert.equal(contents.userAgent, 'ChromeUA');
+
+    // The header layer agrees: main-frame documents to accounts hosts carry
+    // the Firefox header, everything else is passed through untouched.
+    const ses = fakeSession();
+    createBrowsedSessionHardener({ fromPartition: () => ses })('grid-panel-browser', {});
+    const answers = [];
+    ses.webRequest.headersHandler(
+        {
+            url: 'https://accounts.google.com/signin',
+            resourceType: 'mainFrame',
+            requestHeaders: { 'User-Agent': 'ChromeUA' }
+        },
+        (response) => answers.push(response)
+    );
+    ses.webRequest.headersHandler(
+        {
+            url: 'https://accounts.google.com/gsi/button',
+            resourceType: 'subFrame',
+            requestHeaders: { 'User-Agent': 'ChromeUA' }
+        },
+        (response) => answers.push(response)
+    );
+    assert.match(answers[0].requestHeaders['User-Agent'], /Firefox/);
+    assert.equal(answers[1].requestHeaders['User-Agent'], 'ChromeUA');
+});
+
+test('the passkey account menu is bounded, filtered, and routes the chosen credential', () => {
+    const chosen = [];
+    const template = buildWebAuthnAccountMenuTemplate({
+        relyingPartyId: 'google.com',
+        accounts: [
+            { credentialId: 'cred-a', name: 'alex@example.com', displayName: 'Alex' },
+            { credentialId: 'cred-b', name: 'x'.repeat(300) },
+            { credentialId: '', name: 'no-credential' },
+            { name: 'also-no-credential' }
+        ]
+    }, (id) => chosen.push(id));
+
+    // Heading and separator, then only the accounts that can be chosen.
+    assert.equal(template[0].enabled, false);
+    assert.equal(template[0].label, 'Sign in to google.com as…');
+    assert.equal(template[1].type, 'separator');
+    assert.equal(template.length, 4);
+    assert.equal(template[2].label, 'Alex (alex@example.com)');
+    // Page-controlled text is clipped, and no descriptor carries a role.
+    assert.ok(template[3].label.length <= 80);
+    assert.equal(template.some((item) => 'role' in item), false);
+
+    template[2].click();
+    template[3].click();
+    assert.deepEqual(chosen, ['cred-a', 'cred-b']);
+
+    // No usable accounts leaves just the heading rows — the caller declines.
+    assert.equal(buildWebAuthnAccountMenuTemplate({ accounts: [] }, () => {}).length, 2);
+});
+
+test('the Touch ID authenticator is configured only where it can function', () => {
+    const calls = [];
+    const app = { configureWebAuthn: (options) => calls.push(options) };
+
+    // Not macOS, no API, or no entitlement group: inert.
+    assert.equal(configureWebAuthnPlatformAuthenticator(app, {
+        platform: 'win32', keychainAccessGroup: 'T.com.grid.app.webauthn'
+    }), false);
+    assert.equal(configureWebAuthnPlatformAuthenticator({}, {
+        platform: 'darwin', keychainAccessGroup: 'T.com.grid.app.webauthn'
+    }), false);
+    assert.equal(configureWebAuthnPlatformAuthenticator(app, {
+        platform: 'darwin', keychainAccessGroup: '   '
+    }), false);
+    assert.equal(calls.length, 0);
+
+    // macOS with a group from the signing environment: configured, trimmed.
+    assert.equal(configureWebAuthnPlatformAuthenticator(app, {
+        platform: 'darwin', keychainAccessGroup: ' T.com.grid.app.webauthn '
+    }), true);
+    assert.equal(calls[0].touchID.keychainAccessGroup, 'T.com.grid.app.webauthn');
+    assert.ok(calls[0].touchID.promptReason.includes('$1'));
+
+    // A refusing runtime is reported, not thrown.
+    assert.equal(configureWebAuthnPlatformAuthenticator({
+        configureWebAuthn() { throw new Error('unsigned build'); }
+    }, { platform: 'darwin', keychainAccessGroup: 'T.g' }), false);
+});
 
 test('session hardening is memoized per partition, not globally', () => {
     const made = new Map();
@@ -307,6 +494,20 @@ test('surface authorization checks window, panel and renderer generation', () =>
     registry.mint(other, 0);
     assert.equal(registry.releaseOwner(other).length, 1);
     assert.equal(registry.size, 1);
+});
+
+test('the registry enumerates live records for whole-jar operations', () => {
+    const { registry } = makeRegistry();
+    const first = registry.mint('window-a', 1);
+    const second = registry.mint('window-b', 1);
+    assert.deepEqual(
+        registry.all().map((record) => record.surfaceId).sort(),
+        [first.surfaceId, second.surfaceId].sort()
+    );
+    // A copy: releasing while walking the snapshot must be safe, and the
+    // released record no longer appears on the next ask.
+    for (const record of registry.all()) registry.release(record.surfaceId);
+    assert.deepEqual(registry.all(), []);
 });
 
 test('surface caps are enforced per window and globally', () => {

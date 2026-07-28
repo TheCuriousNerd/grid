@@ -217,7 +217,10 @@ contextBridge.exposeInMainWorld('gridDesktop', Object.freeze({
         async create(options = {}) {
             const surface = await ipcRenderer.invoke('grid:browser-surface-create', {
                 url: options.url || null,
-                persist: options.persist === true,
+                // Persistence is the default; only an explicit false (an
+                // incognito tab, or a module asking for an ephemeral panel)
+                // opts out. Keep this in step with the main-process default.
+                persist: options.persist !== false,
                 shared: options.shared === true,
                 shareId: options.shared === true ? options.shareId : null,
                 shareGeneration: options.shared === true ? options.shareGeneration : null
@@ -338,6 +341,13 @@ contextBridge.exposeInMainWorld('gridDesktop', Object.freeze({
 
         async count() {
             return await ipcRenderer.invoke('grid:browser-surface-count');
+        },
+
+        // Empty both panel jars — the shared signed-in session and the
+        // incognito one. Main clears the sessions and reloads every affected
+        // guest itself; this only carries the ask.
+        async clearData() {
+            return await ipcRenderer.invoke('grid:browser-clear-data');
         },
 
         // A pop-out window asking to become a panel again. Only the address

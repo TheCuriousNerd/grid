@@ -29,7 +29,17 @@
 //     proxy bypass sends those DIRECT without ever consulting a PAC, so the PAC
 //     cannot replace this and this cannot replace the PAC.
 
-const MAX_URL_LENGTH = 2048;
+// Generous but bounded. 2048 was the original cap and it broke real sign-ins:
+// Google's YouTube login ends by redirecting through
+// `accounts.youtube.com/accounts/SetSID?ssdc=1&sidt=<signed token>&continue=…`,
+// measured at 2980 and 3048 characters on a real login — the refusal the user
+// sees as "That address cannot be opened in a browser panel" mid-flow. SAML and
+// OAuth redirects carry whole signed assertions in the query string, so any cap
+// tight enough to feel principled will eventually eat one. This bound exists
+// only so a hostile page cannot grow panel history records without limit
+// (history keeps at most 50 entries per surface, so 16 KiB × 50 is the worst
+// case), not to model what a "reasonable" URL looks like.
+const MAX_URL_LENGTH = 16384;
 
 // Accept only web URLs. Scheme-less input ("example.com", "localhost:5173")
 // is promoted to https://; every other scheme (javascript:, file:, data:,
