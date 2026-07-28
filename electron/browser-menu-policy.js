@@ -27,8 +27,10 @@ export const GUEST_MENU_ITEM = {
     FORWARD: 'forward',
     RELOAD: 'reload',
     OPEN_LINK: 'open-link',
+    OPEN_LINK_WINDOW: 'open-link-window',
     COPY_LINK: 'copy-link',
     OPEN_IMAGE: 'open-image',
+    OPEN_IMAGE_WINDOW: 'open-image-window',
     COPY_IMAGE_ADDRESS: 'copy-image-address',
     SAVE_IMAGE: 'save-image',
     UNDO: 'undo',
@@ -80,6 +82,8 @@ export function menuLabelText(text, max = 40) {
  *   canGoForward  history because a re-parent destroys the guest's.
  *   canPopOut / canPopIn
  *   allowDownloads
+ *   allowOpen
+ *   allowOpenWindow
  */
 export function buildGuestMenuTemplate(params = {}, surface = {}) {
     const link = sanitizeGuestUrl(params.linkURL);
@@ -98,33 +102,49 @@ export function buildGuestMenuTemplate(params = {}, surface = {}) {
 
     // Omitted entirely when the href does not sanitize, so a javascript:, data:,
     // file: or loopback link simply offers nothing rather than a dead item.
-    // Deliberately NO "open in a new panel": a panel is placeable geometry, and
-    // the popup handler already refuses to let a page mint one. A menu must not
-    // become the loophole.
+    // Both browser surfaces keep the ordinary action inside their own tab
+    // strip and offer a separate, explicit desktop-window action. Neither path
+    // lets page content create Grid world geometry.
     if (link) {
         groups.push([
-            ...(surface.allowExternalOpen === false
+            ...(surface.allowOpen === false
                 ? []
                 : [{
                     id: GUEST_MENU_ITEM.OPEN_LINK,
-                    label: 'Open link in a browser window',
+                    label: 'Open link in new tab',
                     enabled: true,
                     url: link
                 }]),
+            ...(surface.allowOpenWindow !== false
+                ? [{
+                    id: GUEST_MENU_ITEM.OPEN_LINK_WINDOW,
+                    label: 'Open link in new browser window',
+                    enabled: true,
+                    url: link
+                }]
+                : []),
             { id: GUEST_MENU_ITEM.COPY_LINK, label: 'Copy link address', enabled: true, url: link }
         ]);
     }
 
     if (image) {
         const items = [
-            ...(surface.allowExternalOpen === false
+            ...(surface.allowOpen === false
                 ? []
                 : [{
                     id: GUEST_MENU_ITEM.OPEN_IMAGE,
-                    label: 'Open image in a browser window',
+                    label: 'Open image in new tab',
                     enabled: true,
                     url: image
                 }]),
+            ...(surface.allowOpenWindow !== false
+                ? [{
+                    id: GUEST_MENU_ITEM.OPEN_IMAGE_WINDOW,
+                    label: 'Open image in new browser window',
+                    enabled: true,
+                    url: image
+                }]
+                : []),
             { id: GUEST_MENU_ITEM.COPY_IMAGE_ADDRESS, label: 'Copy image address', enabled: true, url: image }
         ];
         if (surface.allowDownloads === true) {
@@ -150,7 +170,7 @@ export function buildGuestMenuTemplate(params = {}, surface = {}) {
     if (surface.kind === 'panel' && surface.canPopOut === true) {
         handoff.push({
             id: GUEST_MENU_ITEM.POP_OUT,
-            label: 'Open in a desktop browser window',
+            label: 'Move current tab to a browser window',
             enabled: true
         });
     }

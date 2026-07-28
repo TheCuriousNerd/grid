@@ -128,6 +128,9 @@ function installSharedDisplayCaptureHandler(ses) {
 function panelSessionOptions() {
     return {
         allowFullscreen: true,
+        allowMicrophone: true,
+        allowCamera: true,
+        allowDisplayCapture: true,
         blockLoopback: true,
         blackholeResolvedLoopback: true,
         onDownload: deps?.onDownload,
@@ -170,6 +173,13 @@ function getOrCreateSharedPartition(record) {
     const partition = `${SHARED_PANEL_PARTITION_PREFIX}${deps.createToken()}`;
     const ses = deps.hardenBrowsedSession(partition, {
         allowFullscreen: true,
+        // Remote control may cause a site to ask, but it can never grant the
+        // owner's hardware: every microphone/camera request still needs the
+        // local native prompt and every display request needs the local picker.
+        allowMicrophone: true,
+        allowCamera: true,
+        allowDisplayCapture: true,
+        permissionContext: 'shared browser',
         blockLoopback: true,
         blackholeResolvedLoopback: true,
         // Remote clicks may request a download, but only the page's host can
@@ -478,31 +488,53 @@ function refuseNavigation(record, details) {
     pushState(record);
 }
 
-// Hand a URL from a guest to a real desktop browser window. The single path for
+// Hand a URL from a guest to another tab in the SAME panel. The single path for
 // it, shared by window.open/target=_blank and the context menu's "open link"
-// items, so the rate limit and the URL policy cannot be routed around by
-// whichever one someone adds next. A human cannot outrun the token bucket, so
-// applying it to the menu costs nothing and keeps one thing to reason about.
-function openGuestLink(record, rawUrl) {
+// items, so the rate limit and URL policy cannot be routed around by whichever
+// one someone adds next. Main still decides which URL may cross; the renderer
+// only owns the tab strip and receives the already-sanitized result.
+function requestGuestTab(record, rawUrl) {
     const refuse = () => {
         record.blockedPopups = (record.blockedPopups || 0) + 1;
         pushState(record);
         return false;
     };
-    // A shared guest is a deliberately temporary, isolated session. Letting a
-    // remotely controlled page escape through target=_blank into the owner's
-    // persistent desktop-browser partition would cross both the credential
-    // and control boundary.
-    if (record.shared) return refuse();
     const target = sanitizeGuestUrl(rawUrl);
     if (!target) return refuse();
-    if (typeof deps.openExternalBrowser !== 'function') return refuse();
     if (!takePopupToken(record)) return refuse();
     try {
-        if (record.ownerKey.isDestroyed()) return refuse();
-        deps.openExternalBrowser(target, record.ownerKey);
+        const owner = record.ownerKey;
+        if (owner.isDestroyed() || owner.webContents?.isDestroyed?.()) return refuse();
+        owner.webContents.send('grid:browser-surface-open-tab', {
+            surfaceId: record.surfaceId,
+            url: target
+        });
     } catch {
-        return refuse(); // URL rejected or window cap reached
+        return refuse();
+    }
+    return true;
+}
+
+// Open a sanitized guest link in a separate managed browser window without
+// moving or closing the source tab. This is always an explicit Grid action
+// (the native context-menu item or the panel's own browser menu); page-created
+// target=_blank/window.open continues to mean a tab in the same panel.
+function requestGuestWindow(record, rawUrl, { allowLocal = false } = {}) {
+    const refuse = (message = 'That link could not be opened in a browser window') => {
+        record.lastError = message;
+        pushState(record);
+        return false;
+    };
+    const target = allowLocal
+        ? sanitizeBrowserUrl(rawUrl)
+        : sanitizeGuestUrl(rawUrl);
+    if (!target) return refuse();
+    try {
+        const owner = record.ownerKey;
+        if (owner.isDestroyed() || owner.webContents?.isDestroyed?.()) return refuse();
+        openExternalBrowserRef(target, owner);
+    } catch (error) {
+        return refuse(error?.message || 'That link could not be opened in a browser window');
     }
     return true;
 }
@@ -709,16 +741,16 @@ function wireGuest(record, guest) {
         leaveGuestFullscreen(record, { reason: 'real', push: !record.fullscreenShim });
     });
 
-    // Popups become pop-out browser windows, never new panels. A panel is
-    // placeable, so letting window.open() mint one would let a page spawn
-    // geometry in the user's world.
+    // Popups become tabs in THIS panel, never external windows and never new
+    // placeable panels. The tab strip remains user-owned geometry while normal
+    // browser link behavior stays inside the browser.
     guest.setWindowOpenHandler(({ url, disposition }) => {
         if (!isMaterialPopupDisposition(disposition)) {
             record.blockedPopups = (record.blockedPopups || 0) + 1;
             pushState(record);
             return { action: 'deny' };
         }
-        openGuestLink(record, url);
+        requestGuestTab(record, url);
         return { action: 'deny' };
     });
 
@@ -772,6 +804,19 @@ function wireGuest(record, guest) {
         });
     });
 
+    // Mouse input inside a <webview> never bubbles into Grid's renderer. Send
+    // only the fact that a press happened — no coordinates or page data — so
+    // renderer-owned chrome such as the ⋯ menu can dismiss exactly as it does
+    // when the user clicks another 2D window.
+    guest.on('before-mouse-event', (_event, input) => {
+        if (input?.type !== 'mouseDown') return;
+        const owner = record.ownerKey;
+        if (!owner || owner.isDestroyed?.() || owner.webContents?.isDestroyed?.()) return;
+        owner.webContents.send('grid:browser-surface-page-activated', {
+            surfaceId: record.surfaceId
+        });
+    });
+
     // Electron provides no default context menu for a webContents, so before
     // this a right-click inside a panel did nothing at all.
     guest.on('context-menu', (_event, params) => {
@@ -798,7 +843,8 @@ function wireGuest(record, guest) {
                 canGoForward: record.historyIndex < record.history.length - 1,
                 canPopOut: record.shared !== true,
                 allowDownloads: record.shared !== true,
-                allowExternalOpen: record.shared !== true
+                allowOpen: true,
+                allowOpenWindow: true
             },
             actions: {
                 back: withState(() => stepGuestHistory(record, -1)),
@@ -810,8 +856,14 @@ function wireGuest(record, guest) {
                 copy: withState(() => guest.copy()),
                 paste: withState(() => guest.paste()),
                 'select-all': withState(() => guest.selectAll()),
-                'open-link': (item) => { if (alive()) openGuestLink(record, item.url); },
-                'open-image': (item) => { if (alive()) openGuestLink(record, item.url); },
+                'open-link': (item) => { if (alive()) requestGuestTab(record, item.url); },
+                'open-image': (item) => { if (alive()) requestGuestTab(record, item.url); },
+                'open-link-window': (item) => {
+                    if (alive()) requestGuestWindow(record, item.url);
+                },
+                'open-image-window': (item) => {
+                    if (alive()) requestGuestWindow(record, item.url);
+                },
                 // item.url is already the sanitizeGuestUrl output. Never the raw
                 // params value: Grid's world paste turns clipboard text into a
                 // persisted, replicated file entity.
@@ -1200,6 +1252,15 @@ export function registerBrowserPanelIpc({ authorizedGridWindow, gridWindowGenera
             } catch (error) {
                 throw new Error(error?.message || 'Could not open a browser window');
             }
+        }
+        if (payload.action === 'open-window') {
+            const target = sanitizeBrowserUrl(record.currentUrl || '')
+                || sanitizeBrowserUrl(payload.url || '');
+            if (!target) throw new Error('There is no page here to open in a browser window');
+            if (!requestGuestWindow(record, target, { allowLocal: true })) {
+                throw new Error(record.lastError || 'Could not open a browser window');
+            }
+            return { openedWindow: true, url: target };
         }
         const guest = record.guest;
         if (!guest || guest.isDestroyed()) return { attached: false };

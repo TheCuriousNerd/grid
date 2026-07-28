@@ -19,8 +19,6 @@
 import {
     MAX_PANEL_TABS,
     forgetPlacedTabs,
-    PANEL_MAX_ZOOM_LEVEL,
-    PANEL_MIN_ZOOM_LEVEL,
     PANEL_ZOOM_STEP,
     clampPanelZoom,
     formatZoomPercent,
@@ -59,6 +57,10 @@ const BUTTON_CSS = 'flex:none;padding:5px 0;border:1px solid #2a3138;border-radi
     'background:#1f252d;color:#cfd8e3;cursor:pointer;line-height:1;';
 const CHROME_MENU_WIDTH = 210;
 const CHROME_MENU_MARGIN = 4;
+// One full scrub is deliberately a useful adjustment rather than the entire
+// 25%-500% domain. The thumb springs back to center, so the gesture can be
+// repeated without losing fine control.
+const ZOOM_SCRUB_LEVEL_SPAN = PANEL_ZOOM_STEP * 4;
 
 export function navButton(doc, label, title, { width = 26 } = {}) {
     const button = doc.createElement('button');
@@ -235,7 +237,7 @@ export function buildBrowserGuestContent(
     };
 
     // A guest exposes mute and nothing else — Electron gives the renderer no
-    // way to attenuate a page — so Settings → Sound can only silence browser
+    // way to attenuate a page — so Settings → Hardware → Sound can only silence browser
     // panels, and it does that at zero. The tab strip's own 🔇 stays the
     // per-tab control, which is why the two intents are tracked separately:
     // tab.muted is what the user asked for and what the strip shows, while
@@ -302,6 +304,10 @@ export function buildBrowserGuestContent(
     const releaseTabSurface = async (tab) => {
         tab.unsubscribe?.();
         tab.unsubscribe = null;
+        tab.unsubscribeOpenTab?.();
+        tab.unsubscribeOpenTab = null;
+        tab.unsubscribePageActivated?.();
+        tab.unsubscribePageActivated = null;
         if (!tab.surfaceId) {
             try {
                 const surface = await tab.ready;
@@ -755,7 +761,78 @@ export function buildBrowserGuestContent(
         renderTabs();
     };
 
-    async function openTab({ url = null, activate = true, incognito = false } = {}) {
+    const ensureTabSurface = (tab) => {
+        if (!tab || tab.ready) return tab?.ready || null;
+        tab.ready = bridge.browserPanel.create({
+            url: tab.url || null,
+            persist: panel.persist && !tab.incognito,
+            ...(sharedMode
+                ? {
+                    shared: true,
+                    shareId: options.shareId,
+                    shareGeneration: options.shareGeneration
+                }
+                : {})
+        })
+            .then(async (surface) => {
+                tab.surfaceId = surface.surfaceId;
+                if (surface.url) tab.url = surface.url;
+                tab.unsubscribe = bridge.browserPanel.onState(surface.surfaceId, (state) => {
+                    if (state) applyState(tab, state);
+                });
+                tab.unsubscribeOpenTab = bridge.browserPanel.onOpenTab?.(
+                    surface.surfaceId,
+                    (url) => {
+                        // A new browsing context inherits the source tab's
+                        // ordinary/incognito boundary. Shared mode supplies its
+                        // own isolated partition through the normal open path.
+                        void openTab({ url, activate: true, incognito: tab.incognito })
+                            .then((opened) => {
+                                if (opened) return;
+                                tab.error = `This panel already has ${MAX_PANEL_TABS} tabs`;
+                                if (tab.id === panel.activeId) syncToolbar();
+                                renderTabs();
+                            });
+                    }
+                ) || null;
+                tab.unsubscribePageActivated = bridge.browserPanel.onPageActivated?.(
+                    surface.surfaceId,
+                    () => {
+                        if (tab.id === panel.activeId) closeMenu?.();
+                    }
+                ) || null;
+                await bridge.browserPanel.mount(surface.surfaceId, tab.hostId);
+                // A tab muted before its surface finished mounting — or minted
+                // while the device level is zero — still has to be told here.
+                if (mediaSilenced || tab.muted) applyTabMute(tab);
+                syncToolbar();
+                if (tab.id === panel.activeId) {
+                    options.onActiveSurface?.(tab.surfaceId);
+                }
+                return surface;
+            })
+            .catch((error) => {
+                tab.error = error?.message || 'This tab could not be opened';
+                syncToolbar();
+                renderTabs();
+                throw error;
+            });
+        // Marks the rejection handled without consuming it: callers that await
+        // this promise still see the failure, but a tab nobody awaited does not
+        // become an unhandled rejection.
+        void tab.ready.catch(() => {});
+        return tab.ready;
+    };
+
+    async function openTab({
+        url = null,
+        activate = true,
+        incognito = false,
+        // Restore builds the whole strip before selecting its remembered tab.
+        // Without this, the first restored tab briefly becomes active and loads
+        // even when the user last left a different one selected.
+        deferActivation = false
+    } = {}) {
         if (panel.tabs.length >= MAX_PANEL_TABS) return null;
         const host = doc.createElement('div');
         const hostId = `grid-browser-${nextHostId++}`;
@@ -785,59 +862,35 @@ export function buildBrowserGuestContent(
             backEntries: [],
             forwardEntries: [],
             unsubscribe: null,
+            unsubscribeOpenTab: null,
+            unsubscribePageActivated: null,
+            ready: null,
             // An ephemeral-panel tab IS an incognito tab and says so, rather
             // than quietly behaving like one.
             incognito: !sharedMode && (incognito === true || !panel.persist)
         };
+        // A pointer event inside the guest never reaches this document, but
+        // focus does cross the closed shadow boundary and retargets to its host.
+        // Treat that as the page click it represents, so a toolbar menu does not
+        // stay stranded over a page the user has gone back to using.
+        host.addEventListener('focusin', () => {
+            if (tab.id === panel.activeId) closeMenu?.();
+        });
         panel.tabs.push(tab);
-        if (activate || panel.activeId === null) {
+        if (activate || (!deferActivation && panel.activeId === null)) {
             leaveActiveTab();
             panel.activeId = tab.id;
         }
         renderTabs();
         showActiveHost();
 
-        tab.ready = bridge.browserPanel.create({
-            url: tab.url || null,
-            persist: panel.persist && !tab.incognito,
-            ...(sharedMode
-                ? {
-                    shared: true,
-                    shareId: options.shareId,
-                    shareGeneration: options.shareGeneration
-                }
-                : {})
-        })
-            .then(async (surface) => {
-                tab.surfaceId = surface.surfaceId;
-                if (surface.url) tab.url = surface.url;
-                tab.unsubscribe = bridge.browserPanel.onState(surface.surfaceId, (state) => {
-                    if (state) applyState(tab, state);
-                });
-                await bridge.browserPanel.mount(surface.surfaceId, hostId);
-                // A tab muted before its surface finished mounting — or minted
-                // while the device level is zero — still has to be told here.
-                if (mediaSilenced || tab.muted) applyTabMute(tab);
-                syncToolbar();
-                if (tab.id === panel.activeId) {
-                    options.onActiveSurface?.(tab.surfaceId);
-                }
-                return surface;
-            })
-            .catch((error) => {
-                tab.error = error?.message || 'This tab could not be opened';
-                syncToolbar();
-                renderTabs();
-                throw error;
-            });
-        // Marks the rejection handled without consuming it: callers that await
-        // this promise still see the failure, but a tab nobody awaited does not
-        // become an unhandled rejection.
-        void tab.ready.catch(() => {});
-        // The active tab's surface, for the module's teardown and for commands
-        // aimed at "the panel". The id is opaque and grants nothing without
-        // passing main's owner and generation checks.
-        if (tab.id === panel.activeId) container._gridBrowserSurface = tab.ready;
+        // Only the selected tab gets a guest. In particular, restoring a panel
+        // with several tabs must not make all of those sites load on startup.
+        // Once a tab has been selected its guest stays mounted when backgrounded,
+        // preserving the existing timers/state behavior within this run.
+        if (tab.id === panel.activeId) {
+            container._gridBrowserSurface = ensureTabSurface(tab);
+        }
         persistSession();
         return tab;
     }
@@ -853,9 +906,10 @@ export function buildBrowserGuestContent(
         leaveActiveTab();
         panel.activeId = id;
         const tab = activeTab();
-        container._gridBrowserSurface = tab?.ready || null;
+        const ready = ensureTabSurface(tab);
+        container._gridBrowserSurface = ready;
         if (tab?.surfaceId) options.onActiveSurface?.(tab.surfaceId);
-        else void tab?.ready?.then(() => {
+        else void ready?.then(() => {
             if (panel.activeId === id && tab.surfaceId) options.onActiveSurface?.(tab.surfaceId);
         }).catch(() => {});
         showActiveHost();
@@ -876,9 +930,10 @@ export function buildBrowserGuestContent(
             applyFullscreen(false);
             const next = panel.tabs[Math.min(index, panel.tabs.length - 1)];
             panel.activeId = next?.id ?? null;
-            container._gridBrowserSurface = next?.ready || null;
+            const ready = ensureTabSurface(next);
+            container._gridBrowserSurface = ready;
             if (next?.surfaceId) options.onActiveSurface?.(next.surfaceId);
-            else if (next?.ready) void next.ready.then(() => {
+            else if (ready) void ready.then(() => {
                 if (panel.activeId === next.id && next.surfaceId) {
                     options.onActiveSurface?.(next.surfaceId);
                 }
@@ -934,6 +989,13 @@ export function buildBrowserGuestContent(
         menu.style.left = `${clampedLeft}px`;
         menu.style.top = `${top}px`;
         for (const item of items) {
+            if (typeof item.render === 'function') {
+                const custom = item.render();
+                if (!custom) continue;
+                if (item.divider) custom.style.borderTop = '1px solid #2a3138';
+                menu.appendChild(custom);
+                continue;
+            }
             const entry = doc.createElement('button');
             entry.type = 'button';
             entry.textContent = item.label;
@@ -1242,18 +1304,110 @@ export function buildBrowserGuestContent(
     findNext.addEventListener('click', () => runFind({ forward: true, step: true }));
     findClose.addEventListener('click', () => toggleFind(false));
 
+    const buildZoomControl = () => {
+        const section = doc.createElement('div');
+        section.setAttribute('role', 'group');
+        section.setAttribute('aria-label', 'Page zoom');
+        section.style.cssText = 'display:flex;flex-direction:column;gap:5px;padding:7px 8px 5px;';
+
+        const readout = doc.createElement('div');
+        readout.style.cssText = 'color:#e8eef5;font-variant-numeric:tabular-nums;';
+
+        const scrubRow = doc.createElement('div');
+        scrubRow.style.cssText = 'display:flex;align-items:center;gap:6px;color:#8b97a6;';
+        const out = doc.createElement('span');
+        out.textContent = '−';
+        out.setAttribute('aria-hidden', 'true');
+        const slider = doc.createElement('input');
+        slider.type = 'range';
+        slider.min = '-100';
+        slider.max = '100';
+        slider.step = '1';
+        slider.value = '0';
+        slider.title = 'Drag left to zoom out or right to zoom in';
+        slider.setAttribute('aria-label', 'Adjust page zoom');
+        slider.style.cssText = 'flex:1;min-width:0;margin:0;accent-color:#7aa2f7;cursor:ew-resize;';
+        const into = doc.createElement('span');
+        into.textContent = '+';
+        into.setAttribute('aria-hidden', 'true');
+        scrubRow.append(out, slider, into);
+
+        const reset = doc.createElement('button');
+        reset.type = 'button';
+        reset.textContent = 'Reset zoom';
+        reset.title = 'Reset zoom to 100%';
+        reset.setAttribute('role', 'menuitem');
+        reset.style.cssText = 'width:100%;padding:5px 7px;border:1px solid #2a3138;' +
+            'border-radius:6px;background:#1f252d;text-align:center;color:#e8eef5;cursor:pointer;';
+
+        let baseline = activeTab()?.zoom || 0;
+        const sync = () => {
+            const level = activeTab()?.zoom || 0;
+            readout.textContent = `Zoom — ${formatZoomPercent(level)}%`;
+            reset.disabled = level === 0;
+            reset.style.color = reset.disabled ? '#5d6875' : '#e8eef5';
+            reset.style.cursor = reset.disabled ? 'default' : 'pointer';
+        };
+        const recenter = () => {
+            slider.value = '0';
+            baseline = activeTab()?.zoom || 0;
+            sync();
+        };
+        slider.addEventListener('pointerdown', () => {
+            baseline = activeTab()?.zoom || 0;
+        });
+        slider.addEventListener('input', () => {
+            const offset = Number(slider.value);
+            if (!Number.isFinite(offset)) return;
+            setZoom(baseline + (offset / 100) * ZOOM_SCRUB_LEVEL_SPAN);
+            sync();
+        });
+        for (const type of ['pointerup', 'pointercancel', 'change']) {
+            slider.addEventListener(type, recenter);
+        }
+        // A spring-loaded control has no meaningful min/max keyboard position.
+        // Arrow keys make one normal zoom step and leave the thumb centered.
+        slider.addEventListener('keydown', (event) => {
+            const direction = ['ArrowRight', 'ArrowUp'].includes(event.key)
+                ? 1
+                : (['ArrowLeft', 'ArrowDown'].includes(event.key) ? -1 : 0);
+            if (!direction) {
+                if (event.key === 'Home' || event.key === 'End') {
+                    event.preventDefault();
+                    recenter();
+                }
+                return;
+            }
+            event.preventDefault();
+            setZoom((activeTab()?.zoom || 0) + direction * PANEL_ZOOM_STEP);
+            recenter();
+        });
+        reset.addEventListener('click', () => {
+            if (reset.disabled) return;
+            setZoom(0);
+            recenter();
+        });
+        section.append(readout, scrubRow, reset);
+        sync();
+        return section;
+    };
+
     // The ⋯ menu: everything that reads or reshapes the current page, kept off
     // the toolbar row so the address bar keeps its width. Items are built at
     // open, so zoom bounds and the pop-out's availability are current.
     const openBrowserMenu = () => {
         const tab = activeTab();
-        const level = tab?.zoom || 0;
         openChromeMenu({
             label: 'Browser menu',
             left: (menuButton.offsetLeft || 0) + (menuButton.offsetWidth || 26)
                 - CHROME_MENU_WIDTH,
             top: (bar.offsetTop || 0) + (bar.offsetHeight || 34),
             items: [
+                {
+                    label: 'New browser window',
+                    enabled: !!tab?.surfaceId,
+                    run: () => { void openActiveInNewWindow(); }
+                },
                 {
                     label: 'New incognito tab',
                     enabled: !sharedMode && panel.tabs.length < MAX_PANEL_TABS,
@@ -1271,23 +1425,11 @@ export function buildBrowserGuestContent(
                     run: () => toggleHistory(true)
                 },
                 {
-                    label: 'Zoom in',
-                    enabled: level < PANEL_MAX_ZOOM_LEVEL,
+                    render: buildZoomControl,
                     divider: true,
-                    run: () => setZoom((activeTab()?.zoom || 0) + PANEL_ZOOM_STEP)
                 },
                 {
-                    label: 'Zoom out',
-                    enabled: level > PANEL_MIN_ZOOM_LEVEL,
-                    run: () => setZoom((activeTab()?.zoom || 0) - PANEL_ZOOM_STEP)
-                },
-                {
-                    label: `Reset zoom — now ${formatZoomPercent(level)}%`,
-                    enabled: level !== 0,
-                    run: () => setZoom(0)
-                },
-                {
-                    label: 'Open in a desktop browser window',
+                    label: 'Move current tab to a browser window',
                     enabled: !sharedMode && !!tab?.surfaceId,
                     divider: true,
                     run: () => { void popOutActiveTab(); }
@@ -1455,6 +1597,24 @@ export function buildBrowserGuestContent(
     });
 
     let popOutBusy = false;
+    let openWindowBusy = false;
+    const openActiveInNewWindow = async () => {
+        const tab = activeTab();
+        if (!tab?.surfaceId || openWindowBusy) return;
+        openWindowBusy = true;
+        try {
+            const result = await bridge.browserPanel.command(tab.surfaceId, 'open-window', {
+                url: normalizeWebUrl(address.value) || homeUrl()
+            });
+            if (!result?.openedWindow) throw new Error('No browser window opened');
+        } catch (error) {
+            tab.error = error?.message || 'Could not open a browser window';
+            syncToolbar();
+        } finally {
+            openWindowBusy = false;
+        }
+    };
+
     const popOutActiveTab = async () => {
         const tab = activeTab();
         if (!tab?.surfaceId || popOutBusy) return;
@@ -1550,9 +1710,10 @@ export function buildBrowserGuestContent(
         const activeIndex = Number.isInteger(options.restoreActiveIndex)
             ? Math.min(Math.max(0, options.restoreActiveIndex), restore.length - 1)
             : 0;
-        for (const [index, url] of restore.entries()) {
-            void openTab({ url, activate: index === activeIndex });
+        for (const url of restore) {
+            void openTab({ url, activate: false, deferActivation: true });
         }
+        activateTab(panel.tabs[activeIndex]?.id);
     } else {
         void openTab({ url: normalizeWebUrl(params.url) || null, activate: true });
     }
