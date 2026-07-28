@@ -35,7 +35,13 @@ import {
     writePlacedTabs
 } from './store.js';
 import { getMediaVolume, onMediaVolumeChanged } from '../../../core/mediaVolume.js';
-import { DEFAULT_START_URL, hostOfPanelUrl, labelForUrl, normalizeWebUrl } from './urls.js';
+import {
+    DEFAULT_START_URL,
+    hostOfPanelUrl,
+    labelForUrl,
+    normalizeWebUrl,
+    resolveBrowserInput
+} from './urls.js';
 
 let nextHostId = 1;
 let nextTabId = 1;
@@ -113,7 +119,7 @@ export function buildBrowserGuestContent(
     const address = doc.createElement('input');
     address.type = 'text';
     address.spellcheck = false;
-    address.placeholder = 'Enter a web address';
+    address.placeholder = 'Search or enter a web address';
     address.style.cssText = 'flex:1;min-width:0;padding:5px 10px;border:1px solid #2a3138;' +
         'border-radius:12px;background:#0d1116;color:#e8eef5;font-size:12px;outline:none;';
 
@@ -894,7 +900,7 @@ export function buildBrowserGuestContent(
     const homeUrl = () => readHomeUrl() || DEFAULT_START_URL;
 
     const navigate = (value, tab = activeTab()) => {
-        const url = normalizeWebUrl(value);
+        const url = resolveBrowserInput(value);
         if (url && tab) send(tab, 'navigate', { url });
     };
 

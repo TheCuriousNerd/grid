@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { sanitizeBrowserUrl } from '../electron/browser-urls.js';
+import {
+    resolveBrowserInput as resolveElectronBrowserInput,
+    sanitizeBrowserUrl
+} from '../electron/browser-urls.js';
 import webBrowser, {
     MAX_PANEL_TABS,
     PANEL_HISTORY_KEY,
@@ -27,6 +30,7 @@ import webBrowser, {
     readHostZoom,
     rememberHostZoom,
     CORE_BROWSER_WINDOW_KIND,
+    DEFAULT_SEARCH_URL,
     DEFAULT_START_URL,
     LEGACY_MODULE_ID,
     LEGACY_WEB_BROWSER_WINDOW_KIND,
@@ -34,7 +38,8 @@ import webBrowser, {
     buildBrowserPanelContent,
     hasDesktopBrowserBridge,
     isLoopbackWebUrl,
-    normalizeWebUrl
+    normalizeWebUrl,
+    resolveBrowserInput
 } from '../src/modules/core/browser/index.js';
 
 function createStubDocument() {
@@ -156,6 +161,36 @@ test('module URL normalization matches the Electron sanitizer', () => {
     }
 });
 
+test('browser address input navigates web addresses and searches plain text', () => {
+    const cases = new Map([
+        ['example.com', 'https://example.com/'],
+        ['localhost:5173/page', 'https://localhost:5173/page'],
+        ['[::1]', 'https://[::1]/'],
+        ['[2001:db8::1]:8080/path', 'https://[2001:db8::1]:8080/path'],
+        ['https://example.com/a?q=1', 'https://example.com/a?q=1'],
+        ['https://alice@example.com/', 'https://alice@example.com/'],
+        ['example.com/account@work', 'https://example.com/account@work'],
+        ['alice@example.com', `${DEFAULT_SEARCH_URL}alice%40example.com`],
+        ['capybaras wearing hats', `${DEFAULT_SEARCH_URL}capybaras%20wearing%20hats`],
+        ['capybaras', `${DEFAULT_SEARCH_URL}capybaras`],
+        ['', null]
+    ]);
+    for (const [input, expected] of cases) {
+        assert.equal(resolveBrowserInput(input), expected, input);
+        assert.equal(resolveElectronBrowserInput(input), expected, input);
+    }
+
+    // A runaway query is truncated into the shared URL bound (16 KiB — the
+    // same MAX_URL_LENGTH real sign-in redirects moved), never ignored.
+    const longQuery = '🦦 '.repeat(16384);
+    for (const resolve of [resolveBrowserInput, resolveElectronBrowserInput]) {
+        const result = resolve(longQuery);
+        assert.ok(result.startsWith(DEFAULT_SEARCH_URL));
+        assert.ok(result.length <= 16384);
+        assert.match(new URL(result).searchParams.get('q'), /^(🦦 )+🦦?$/u);
+    }
+});
+
 test('the core browser keeps the external module window kind as an alias', async (t) => {
     // New windows are stamped with the core kind...
     assert.equal(CORE_BROWSER_WINDOW_KIND, 'core.browser:browser');
@@ -232,6 +267,27 @@ test('panel content embeds a hardened iframe at the requested URL', () => {
         assert.equal(blank.children[1].children[0].src, undefined);
         assert.equal(blank.children[0].children[0].value, undefined);
     }
+});
+
+test('the iframe fallback opens searches in a top-level browser tab', () => {
+    const doc = createStubDocument();
+    const opened = [];
+    const container = buildBrowserPanelContent(
+        { url: 'example.com' },
+        doc,
+        { openSearch: (url) => opened.push(url) }
+    );
+    const [bar, frameHost] = container.children;
+    const [address, go] = bar.children;
+    const iframe = frameHost.children[0];
+
+    address.value = 'river otters';
+    go.listeners.get('click')();
+
+    assert.deepEqual(opened, [`${DEFAULT_SEARCH_URL}river%20otters`]);
+    assert.equal(address.value, 'river otters');
+    assert.equal(iframe.src, 'https://example.com/',
+        'the unframeable search page never replaces the working iframe');
 });
 
 test('placed browser panels are owner-only and never publish the browsed address', async (t) => {
@@ -1092,6 +1148,40 @@ test('clear browsing data asks twice, and only the destructive answer reaches ma
     await keep.fire('click');
     await settle();
     assert.equal(bridge.calls.cleared, 1);
+
+    await content._gridBrowserPanel.release();
+});
+
+test('the panel address bar searches text submitted with Enter or Go', async (t) => {
+    const { grid } = createStorageGrid();
+    globalThis.grid = grid;
+    t.after(() => { delete globalThis.grid; });
+    const bridge = createPanelBridge();
+    const content = buildBrowserGuestContent(
+        { url: 'https://example.com/' },
+        createPanelDocument(),
+        bridge
+    );
+    await settle();
+
+    const address = content.find((node) =>
+        node.placeholder === 'Search or enter a web address');
+    address.value = 'red pandas';
+    await address.fire('keydown', { key: 'Enter' });
+    assert.deepEqual(bridge.calls.commands.at(-1), {
+        surfaceId: 'surface-1',
+        action: 'navigate',
+        payload: { url: `${DEFAULT_SEARCH_URL}red%20pandas` }
+    });
+
+    address.value = 'giant otters';
+    const go = content.find((node) => node.textContent === 'Go');
+    await go.fire('click');
+    assert.deepEqual(bridge.calls.commands.at(-1), {
+        surfaceId: 'surface-1',
+        action: 'navigate',
+        payload: { url: `${DEFAULT_SEARCH_URL}giant%20otters` }
+    });
 
     await content._gridBrowserPanel.release();
 });

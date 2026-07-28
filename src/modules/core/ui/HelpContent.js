@@ -196,7 +196,8 @@ const BUILT_IN_HELP_PAGES = [
                 <li><strong>Targeting reticle</strong> — under
                     <strong>Cyberdeck → Settings → General → Controls</strong>, choose whether locked
                     mouse look shows it in first person and, independently, when the third-person
-                    camera has a position or rotation offset.</li>
+                    camera has an X/Y position offset or a rotation offset (camera distance alone
+                    does not count).</li>
                 <li>Looking up or down stops just short of straight vertical in both first and third
                     person, so the view never rolls over and reverses your mouse.</li>
             </ul>

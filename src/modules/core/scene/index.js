@@ -52,7 +52,11 @@ export const THIRD_PERSON_WHEEL_OFFSET_SCALE = 0.0025;
 export const MAX_THIRD_PERSON_DISTANCE = 50;
 export const MAX_THIRD_PERSON_POSITION_OFFSET = 50;
 export const MAX_THIRD_PERSON_ROTATION_OFFSET = 180;
-const THIRD_PERSON_OFFSET_AXES = Object.freeze(['x', 'y', 'z']);
+// Position Z is the pull-back distance every third-person view has, so
+// distance alone never counts as an aim offset for the targeting reticle;
+// lateral/vertical position shifts and rotation on any axis do.
+const THIRD_PERSON_AIM_POSITION_AXES = Object.freeze(['x', 'y']);
+const THIRD_PERSON_AIM_ROTATION_AXES = Object.freeze(['x', 'y', 'z']);
 // Both camera modes stop look input just shy of straight up/down. Crossing a
 // pole rolls the view over and inverts every later look input, so first person
 // and the third-person orbit share one limit.
@@ -2304,8 +2308,10 @@ export default {
             || DEFAULT_THIRD_PERSON_POSITION_OFFSET;
         const rotation = this.thirdPersonRotationOffset
             || DEFAULT_THIRD_PERSON_ROTATION_OFFSET;
-        const hasThirdPersonOffset = THIRD_PERSON_OFFSET_AXES.some(
-            (axis) => Number(position[axis]) !== 0 || Number(rotation[axis]) !== 0
+        const hasThirdPersonOffset = THIRD_PERSON_AIM_POSITION_AXES.some(
+            (axis) => Number(position[axis]) !== 0
+        ) || THIRD_PERSON_AIM_ROTATION_AXES.some(
+            (axis) => Number(rotation[axis]) !== 0
         );
         const enabledForCamera = this.cameraMode === 'third'
             ? this.showThirdPersonTargetingReticle !== false && hasThirdPersonOffset
