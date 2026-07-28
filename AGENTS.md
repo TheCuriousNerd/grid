@@ -878,27 +878,36 @@ While it is ON, the guards widen by exactly this much:
   RFC 1918, CGNAT `100.64/10` (Tailscale), link-local, and IPv6 ULA
   (`isPrivateNetworkAddress`). The public internet is never accepted.
 - **Name** — `Host` values that are rebinding-proof without an allowlist are
-  accepted: literal IPs (no DNS involved, nothing to rebind) and `*.ts.net`
-  (resolves only through Tailscale's DNS to Tailscale-assigned addresses, so a
-  tailnet owner cannot point one at loopback or a victim's LAN). Origins must
-  additionally be `https:`, for the same two reasons the env allowlist is
-  HTTPS-only: the profile gate needs a secure context, and a rebinding attempt
-  against an https origin dies in the TLS handshake with this plaintext
-  server. Any other DNS name still requires `GRID_TRUSTED_ORIGINS`.
+  accepted: **private-network** literal IPs (no DNS involved, nothing to
+  rebind; the private-range restriction exists because a reverse proxy dials
+  over loopback, so a public literal would otherwise hand a publicly exposed
+  proxy renderer access) and `*.ts.net` (resolves only through Tailscale's
+  DNS to Tailscale-assigned addresses, so a tailnet owner cannot point one at
+  loopback or a victim's LAN). Origins must additionally be `https:`, for the
+  same two reasons the env allowlist is HTTPS-only: the profile gate needs a
+  secure context, and a rebinding attempt against an https origin dies in the
+  TLS handshake with this plaintext server. Any other DNS name still requires
+  `GRID_TRUSTED_ORIGINS`.
 
-Two invariants deliberately survive the switch: no-Origin WebSockets remain
-strictly loopback native tools, and **writing** `/api/app-settings` requires a
+Three invariants deliberately survive the switch: no-Origin WebSockets remain
+strictly loopback native tools; **writing** `/api/app-settings` requires a
 loopback address plus a loopback browser `Origin` (or a genuine no-Origin
 local tool) — a Tailscale-proxied phone arrives over loopback too, but its
 Origin is the proxy's name, so a remote client can read the switch and never
-flip it in either direction. Boot with a missing or unreadable settings file
-fails closed to loopback-only.
+flip it in either direction; and `app_settings.json` is in
+`RESERVED_STORAGE_FILES`, so the generic `/api/storage` filename API cannot
+read, list, write, or delete it — the loopback-gated route is its only
+writer, and a connected renderer cannot rewrite the next boot's state by
+filename. The live flag moves only after a successful persist, so a failed
+write cannot leave the guards wider than the stored state and the picker's
+display. Boot with a missing or unreadable settings file fails closed to
+loopback-only.
 
 What this enables, concretely: with the switch ON and `tailscale serve`
 fronting the port, a phone opens `https://<machine>.<tailnet>.ts.net` with no
 environment configuration at all — including a phone on the same LAN, which
 Tailscale connects peer-to-peer at LAN speed. An HTTPS proxy on the LAN
-terminating for a literal-IP origin works the same way. A phone opening plain
+terminating for a private literal-IP origin works the same way. A phone opening plain
 `http://<lan-ip>:312` still cannot boot Grid — `crypto.subtle` needs a secure
 context — so the profile gate detects the insecure context and explains the
 HTTPS path instead of failing inside key derivation.

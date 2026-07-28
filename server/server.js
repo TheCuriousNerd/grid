@@ -300,9 +300,15 @@ export function isPrivateNetworkAddress(address = '') {
 
 // Host headers Mobile access accepts, chosen so DNS rebinding stays dead
 // without an operator-managed allowlist:
-//   * A literal IP involves no DNS at all, so there is nothing to rebind —
-//     an attacker's page can only reach this server under a NAME it controls,
-//     and the browser writes that name into Host.
+//   * A private-network literal IP involves no DNS at all, so there is
+//     nothing to rebind — an attacker's page can only reach this server under
+//     a NAME it controls, and the browser writes that name into Host. The
+//     private-range restriction matters separately from rebinding: a reverse
+//     proxy dials this server over loopback, so a public literal such as
+//     https://203.0.113.9 would otherwise pass every name guard and hand a
+//     publicly exposed proxy renderer access the switch never promises.
+//     LAN and tailnet literals are private by construction, so nothing
+//     legitimate is lost.
 //   * `*.ts.net` names resolve through Tailscale's DNS to the addresses
 //     Tailscale assigned; a tailnet owner cannot point one at loopback or at
 //     someone else's LAN, which is what a rebinding attack would need.
@@ -319,7 +325,7 @@ export function isMobileTrustedHostHeader(host) {
     const bare = hostname.startsWith('[') && hostname.endsWith(']')
         ? hostname.slice(1, -1)
         : hostname;
-    if (isIP(bare) !== 0) return true;
+    if (isIP(bare) !== 0) return isPrivateNetworkAddress(bare);
     return bare.length > '.ts.net'.length && bare.endsWith('.ts.net');
 }
 
@@ -477,11 +483,16 @@ async function startServerLocked(preferredPort, DATA_DIR, staticDir, releaseData
     }
     const mobileAccessEnabled = () => appSettings.mobileAccess === true;
     const setMobileAccess = (enabled) => {
-        appSettings.mobileAccess = enabled === true;
+        const next = enabled === true;
+        // Persist before the live flag moves: a failed write must leave the
+        // running guards, the stored state, and what the picker reports all
+        // agreeing. Mutating first would widen access in memory while the
+        // endpoint returns 500 and the switch still shows off.
         fs.writeFileSync(
             APP_SETTINGS_FILE,
-            JSON.stringify({ mobileAccess: appSettings.mobileAccess }, null, 2)
+            JSON.stringify({ mobileAccess: next }, null, 2)
         );
+        appSettings.mobileAccess = next;
     };
     if (mobileAccessEnabled()) {
         console.log('[Grid] Mobile access is enabled: LAN/tailnet clients may connect as renderers.');
@@ -700,10 +711,15 @@ async function startServerLocked(preferredPort, DATA_DIR, staticDir, releaseData
     // Generic document storage is intentionally separate from server-owned
     // catalogs. In particular, blob_references.json contains private absolute
     // source paths and fingerprints and must never be readable, listable, or
-    // writable through the renderer-facing filename API.
+    // writable through the renderer-facing filename API. app_settings.json is
+    // reserved for a different reason: it is written only through the
+    // loopback-gated /api/app-settings route, and reaching it by filename
+    // would let a remote renderer rewrite the next boot's Mobile access state
+    // that the dedicated route exists to deny it.
     const RESERVED_STORAGE_FILES = new Set([
         'blob_metadata.json',
-        'blob_references.json'
+        'blob_references.json',
+        'app_settings.json'
     ]);
     const publicStorageName = (value) => {
         if (typeof value !== 'string' || value.length === 0 || value.length > 255) return null;
