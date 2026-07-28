@@ -1,6 +1,11 @@
 import * as THREE from 'three';
 import { CSS3DRenderer, CSS3DObject } from 'three/addons/renderers/CSS3DRenderer.js';
 import { WINDOW_WORLD_SCALE } from '../entities/default/WindowEntity.js';
+import {
+    DEFAULT_MAXIMIZE_WINDOWS_EDGE_TO_EDGE,
+    MAXIMIZE_WINDOWS_EDGE_TO_EDGE_SETTING,
+    normalizeMaximizeWindowsEdgeToEdge
+} from './WindowPreferences.js';
 
 export const PRIVATE_WINDOW_ANCHOR_KIND = 'core:private-window';
 // Punch meshes render only on this layer, enabled solely on the main render
@@ -321,6 +326,8 @@ export class WindowManager {
         // so the UI never gains a visible taskbar/background strip.
         this.minimizedDock = null;
         this.styleEl = null;
+        this.maximizeWindowsEdgeToEdge = DEFAULT_MAXIMIZE_WINDOWS_EDGE_TO_EDGE;
+        this.maximizeWindowSettingRevision = 0;
     }
 
     // previousKinds: window-kind registry carried across a ui hot reload,
@@ -396,6 +403,22 @@ export class WindowManager {
             }
         };
         window.addEventListener('resize', this._onResize);
+
+        const loadedSettingRevision = this.maximizeWindowSettingRevision;
+        Promise.resolve(
+            this.grid.modules.get('core.storage')?.api?.getUserSettings?.()
+        ).then((settings) => {
+            if (this._destroyed
+                || this.maximizeWindowSettingRevision !== loadedSettingRevision) return;
+            this._setMaximizeWindowsEdgeToEdge(
+                settings?.[MAXIMIZE_WINDOWS_EDGE_TO_EDGE_SETTING]
+            );
+        }).catch(() => {});
+        this.grid.modules.on('settings:changed', ({ key, value } = {}) => {
+            if (key !== MAXIMIZE_WINDOWS_EDGE_TO_EDGE_SETTING) return;
+            this.maximizeWindowSettingRevision++;
+            this._setMaximizeWindowsEdgeToEdge(value);
+        });
 
         // Capture phase so the world (camera zoom, drag distance) never
         // sees wheel input aimed at a placed window.
@@ -2615,10 +2638,33 @@ export class WindowManager {
     // Fill the viewport, inset by the same margin _clampDesktopWindow uses so
     // maximized and clamped agree on how large a window may be.
     _applyMaximizedRect(win) {
-        win.el.style.left = `${DESKTOP_WINDOW_MARGIN}px`;
-        win.el.style.top = `${DESKTOP_WINDOW_MARGIN}px`;
-        win.el.style.width = `${Math.max(80, window.innerWidth - DESKTOP_WINDOW_MARGIN * 2)}px`;
-        win.el.style.height = `${Math.max(80, window.innerHeight - DESKTOP_WINDOW_MARGIN * 2)}px`;
+        const margin = this.maximizeWindowsEdgeToEdge ? 0 : DESKTOP_WINDOW_MARGIN;
+        const width = Math.max(80, window.innerWidth - margin * 2);
+        const height = Math.max(80, window.innerHeight - margin * 2);
+        win.el.style.left = `${margin}px`;
+        win.el.style.top = `${margin}px`;
+        win.el.style.width = `${width}px`;
+        win.el.style.height = `${height}px`;
+        // The ordinary desktop limits reserve the standard margin. Override
+        // them while maximized so the edge-to-edge option can truly reach the
+        // viewport boundary rather than being capped at the inset size.
+        win.el.style.maxWidth = `${width}px`;
+        win.el.style.maxHeight = `${height}px`;
+        win.el.dataset.gridWindowEdgeToEdge = String(
+            this.maximizeWindowsEdgeToEdge
+        );
+    }
+
+    _setMaximizeWindowsEdgeToEdge(value) {
+        const next = normalizeMaximizeWindowsEdgeToEdge(value);
+        if (next === this.maximizeWindowsEdgeToEdge) return false;
+        this.maximizeWindowsEdgeToEdge = next;
+        for (const win of this.windows) {
+            if (win.preMaximize !== null && !win.entityId && !win.minimized) {
+                this._applyMaximizedRect(win);
+            }
+        }
+        return true;
     }
 
     _syncMaximizeChrome(win) {
@@ -2626,6 +2672,7 @@ export class WindowManager {
         if (!button) return;
         const maximized = win.preMaximize !== null;
         if (win.el?.dataset) win.el.dataset.gridWindowMaximized = String(maximized);
+        if (!maximized && win.el?.dataset) win.el.dataset.gridWindowEdgeToEdge = 'false';
         button.innerHTML = maximized ? RESTORE_ICON : MAXIMIZE_ICON;
         button.title = maximized ? 'Restore' : 'Maximize';
         button.setAttribute('aria-label', button.title);
@@ -2749,6 +2796,9 @@ export class WindowManager {
             }
             .grid-window[data-grid-window-maximized="true"] > .grid-window-resize-handle {
                 pointer-events: none;
+            }
+            .grid-window[data-grid-window-edge-to-edge="true"] {
+                border-radius: 0 !important;
             }
             .grid-window-resize-shield {
                 position: fixed;
@@ -2895,7 +2945,11 @@ export class WindowManager {
 
         if (win.minimized) this._restoreMinimized(win);
         else {
-            this._clampDesktopWindow(win);
+            if (win.preMaximize !== null && !win.entityId) {
+                this._applyMaximizedRect(win);
+            } else {
+                this._clampDesktopWindow(win);
+            }
             win.el.style.zIndex = `${++this.zCounter}`;
         }
         return true;

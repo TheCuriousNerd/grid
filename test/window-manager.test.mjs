@@ -31,6 +31,9 @@ import {
     PRIVATE_WINDOW_ANCHOR_KIND,
     WindowManager
 } from '../src/modules/core/ui/WindowManager.js';
+import {
+    MAXIMIZE_WINDOWS_EDGE_TO_EDGE_SETTING
+} from '../src/modules/core/ui/WindowPreferences.js';
 import { WorldInteractions } from '../src/modules/core/ui/WorldInteractions.js';
 import { WindowEntity, WINDOW_WORLD_SCALE } from '../src/modules/core/entities/default/WindowEntity.js';
 
@@ -200,7 +203,7 @@ class FakeDocument {
     }
 }
 
-function createHarness(t) {
+function createHarness(t, { userSettings = null } = {}) {
     const previousDocument = globalThis.document;
     const previousWindow = globalThis.window;
     const previousElement = globalThis.Element;
@@ -218,7 +221,16 @@ function createHarness(t) {
     const listeners = new Map();
     const grid = {
         modules: {
-            get() { return null; },
+            get(id) {
+                if (id === 'core.storage' && userSettings) {
+                    return {
+                        api: {
+                            getUserSettings: async () => ({ ...userSettings })
+                        }
+                    };
+                }
+                return null;
+            },
             on(event, listener) {
                 if (!listeners.has(event)) listeners.set(event, new Set());
                 listeners.get(event).add(listener);
@@ -1652,6 +1664,51 @@ test('a resizable window maximizes to the viewport and restores its old rect', (
     assert.equal(win.maximizeBtn.title, 'Maximize');
 });
 
+test('the edge-to-edge setting updates maximized windows live and survives startup', async (t) => {
+    const { grid, manager } = createHarness(t, {
+        userSettings: { [MAXIMIZE_WINDOWS_EDGE_TO_EDGE_SETTING]: true }
+    });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(manager.maximizeWindowsEdgeToEdge, true);
+
+    const win = manager.create({
+        title: 'Notes',
+        width: 300,
+        height: 200,
+        resizable: true
+    });
+    win.el.getBoundingClientRect = () => ({
+        width: 300,
+        height: 200,
+        left: 140,
+        top: 90
+    });
+    win.toggleMaximize();
+
+    assert.equal(win.el.style.left, '0px');
+    assert.equal(win.el.style.top, '0px');
+    assert.equal(win.el.style.width, `${window.innerWidth}px`);
+    assert.equal(win.el.style.height, `${window.innerHeight}px`);
+    assert.equal(win.el.style.maxWidth, `${window.innerWidth}px`);
+    assert.equal(win.el.style.maxHeight, `${window.innerHeight}px`);
+    assert.equal(win.el.dataset.gridWindowEdgeToEdge, 'true');
+    assert.match(
+        document.getElementById('grid-window-styles').textContent,
+        /\.grid-window\[data-grid-window-edge-to-edge="true"\]/
+    );
+
+    grid.modules.emit('settings:changed', {
+        key: MAXIMIZE_WINDOWS_EDGE_TO_EDGE_SETTING,
+        value: false
+    });
+    assert.equal(manager.maximizeWindowsEdgeToEdge, false);
+    assert.equal(win.el.style.left, '20px');
+    assert.equal(win.el.style.top, '20px');
+    assert.equal(win.el.style.width, `${window.innerWidth - 40}px`);
+    assert.equal(win.el.style.height, `${window.innerHeight - 40}px`);
+    assert.equal(win.el.dataset.gridWindowEdgeToEdge, 'false');
+});
+
 test('double-clicking the title bar toggles maximize on a desktop window', (t) => {
     const { manager } = createHarness(t);
     const win = manager.create({ title: 'Notes', width: 300, height: 200, resizable: true });
@@ -2756,6 +2813,23 @@ test('Previews settings edit every preview budget and save them in one policy wr
         ['50', '2000000', '128', '2048', '1024']);
     assert.equal(saved.length, 2, 'restoring defaults fills the fields without writing them');
 
+    view._disposeFileDataView?.();
+});
+
+test('Cyberdeck Data omits Space Files and restores its legacy tab to Overview', (t) => {
+    const { document, grid } = createHarness(t);
+    grid.ctx = { setTimeout: () => 0 };
+    let selected = null;
+    const view = createDataManagerView(grid, {
+        initialTab: 'space-files',
+        onTabChange: (tab) => { selected = tab; }
+    });
+    document.body.appendChild(view);
+
+    const labels = view.children[0].children.map((button) => button.textContent);
+    assert.deepEqual(labels, ['Overview', 'Previews', 'Storage Rules']);
+    assert.equal(selected, 'overview');
+    assert.equal(view.textContent.includes('Space Files'), false);
     view._disposeFileDataView?.();
 });
 
