@@ -3415,7 +3415,8 @@ export class CyberdeckWindow {
                 helpPages: helpPagesByOwner.get(row.id),
                 moduleActions: actionsByOwner.get(row.id),
                 violations: violationsById.get(row.id),
-                scan: this.grid.modules.getScanResult?.(row.id)
+                scan: this.grid.modules.getScanResult?.(row.id),
+                sourceScan: this.grid.modules.getInstalledSourceScanResult?.(row.id)
             }));
         }
         if (!externalRows.length) {
@@ -3437,7 +3438,8 @@ export class CyberdeckWindow {
                 helpPages: helpPagesByOwner.get(row.id),
                 moduleActions: actionsByOwner.get(row.id),
                 violations: violationsById.get(row.id),
-                scan: this.grid.modules.getScanResult?.(row.id)
+                scan: this.grid.modules.getScanResult?.(row.id),
+                sourceScan: this.grid.modules.getInstalledSourceScanResult?.(row.id)
             }));
         }
         if (!disabledRows.length) {
@@ -3538,7 +3540,7 @@ export class CyberdeckWindow {
             rect.left,
             rect.bottom + 4,
             pages.slice(0, 12).map((page) => ({
-                label: page.title,
+                label: `Help page: ${page.title}`,
                 icon: page.icon || '📖',
                 action: () => open(page)
             }))
@@ -3881,6 +3883,27 @@ export class CyberdeckWindow {
                 .join('\n');
             nameLine.appendChild(badge);
         }
+        // A manual rescan of a loaded URL describes what that URL would load
+        // next, not necessarily the bytes running now. Show it separately so
+        // it can never clear or rewrite the live module's risk badge.
+        const sourceScanFindings = options.sourceScan?.findings;
+        if (sourceScanFindings?.some((finding) => finding.severity !== 'info')) {
+            const high = sourceScanFindings.filter(
+                (finding) => finding.severity === 'high').length;
+            const badge = document.createElement('span');
+            badge.className = 'cyb-mod-badge cyb-mod-badge-scan ' +
+                'cyb-mod-badge-source-scan ' +
+                (high ? 'cyb-mod-badge-error' : 'cyb-mod-badge-warn');
+            badge.textContent = high
+                ? `⚠ source: ${high} high-risk`
+                : '⚠ source scan';
+            badge.title =
+                'Latest installed URL source rescan (may differ from the module running now):\n' +
+                sourceScanFindings
+                    .map((finding) => `[${finding.severity}] ${finding.message}`)
+                    .join('\n');
+            nameLine.appendChild(badge);
+        }
 
         const sub = document.createElement('div');
         sub.className = 'cyb-mod-sub';
@@ -3964,7 +3987,7 @@ export class CyberdeckWindow {
                 if (items.length) items.push({ separator: true });
                 for (const page of helpPages.slice(0, 12)) {
                     items.push({
-                        label: page.title,
+                        label: `Help page: ${page.title}`,
                         icon: page.icon || '📖',
                         action: () => this._openModuleManual([page], el)
                     });
@@ -3972,6 +3995,22 @@ export class CyberdeckWindow {
             }
             if (!row.isCore) {
                 if (items.length) items.push({ separator: true });
+                if (row.installed) {
+                    items.push({
+                        label: 'Rescan source',
+                        icon: '🔍',
+                        action: () => void this._rescanModule(row)
+                    });
+                }
+                if (row.installed &&
+                    (row.state === 'active' || row.state === 'disabled')) {
+                    items.push({
+                        label: 'Stop now (keep installed)',
+                        icon: '⏹',
+                        action: () => void this._moduleOp(() =>
+                            this.grid.modules.unloadModule(row.id))
+                    });
+                }
                 items.push({
                     label: `Clear related data for ${row.id}…`,
                     icon: '🧹',
@@ -4040,6 +4079,14 @@ export class CyberdeckWindow {
         }
 
         if (!row.isCore) {
+            if (row.installed &&
+                (row.state === 'active' || row.state === 'disabled')) {
+                actions.appendChild(actionBtn(
+                    '⏹',
+                    'Stop now — fully unload this session, keep installed, and leave the next-launch setting unchanged',
+                    () => this._moduleOp(() => this.grid.modules.unloadModule(row.id))
+                ));
+            }
             // Uninstall drops the persisted entry too; a loaded-but-not-
             // installed external is just unloaded.
             actions.appendChild(actionBtn('🗑', row.installed ? 'Uninstall' : 'Unload', (btn) => {
@@ -4105,6 +4152,18 @@ export class CyberdeckWindow {
             el.append(dot, main, actions);
         }
         return el;
+    }
+
+    async _rescanModule(row) {
+        await this._moduleOp(async () => {
+            const result = await this.grid.modules.rescanInstalled(row.id);
+            const separateFromRuntime = row.installKind === 'url' &&
+                (row.state === 'active' || row.state === 'disabled');
+            this._notify(`${row.id} ${separateFromRuntime
+                ? 'installed URL rescan complete'
+                : 'rescan complete'} — ${summarizeScanFindings(result.findings)}` +
+                (separateFromRuntime ? '; running-module scan unchanged' : ''), 4000);
+        });
     }
 
     async _clearModuleData(row) {
