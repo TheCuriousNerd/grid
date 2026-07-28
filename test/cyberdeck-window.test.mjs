@@ -57,7 +57,10 @@ import {
     setMediaVolume
 } from '../src/core/mediaVolume.js';
 import { SettingsRegistry } from '../src/modules/core/ui/SettingsRegistry.js';
-import { ModuleActionsRegistry } from '../src/modules/core/ui/ModuleActionsRegistry.js';
+import {
+    MAX_ACTIONS_PER_OWNER,
+    ModuleActionsRegistry
+} from '../src/modules/core/ui/ModuleActionsRegistry.js';
 import { AvatarEntity } from '../src/modules/core/presence/entities/AvatarEntity.js';
 import { PresenceManager } from '../src/modules/core/presence/PresenceManager.js';
 
@@ -1157,6 +1160,17 @@ test('module rows surface registered actions as a launch button and right-click 
     menu[2].action();
     assert.deepEqual(ran, ['ext.tool:open', 'ext.tool:gone']);
     assert.ok(notifications.some((text) => /no longer available/.test(text)));
+
+    // The race: a menu opened moments before the owner was disabled
+    // elsewhere says "paused" — it does not claim the action is gone and
+    // does not reach the registry.
+    grid.modules.getState = (id) => id === 'ext.tool' ? 'disabled' : 'active';
+    menu[1].action();
+    assert.deepEqual(ran, ['ext.tool:open', 'ext.tool:gone'],
+        'a paused owner is caught before the registry is asked to run');
+    assert.ok(notifications.some((text) =>
+        /ext\.tool is paused — enable it to use “Open Tool”/.test(text)));
+    delete grid.modules.getState;
 
     // A paused module keeps its registrations, but its row stops offering
     // them: no launch button, and the menu falls back to maintenance only.
@@ -4911,6 +4925,46 @@ test('Module actions require an owner and a usable definition, and sort primary 
         { owner: 'ext.demo' });
     assert.deepEqual(registry.listActions().map((action) => action.id),
         ['ext.demo:main', 'ext.demo:early', 'ext.demo:open']);
+});
+
+test('Module actions are bounded per owner at registration and carry-over, never trimmed at render', (t) => {
+    const { grid } = moduleActionsGrid(t);
+    const registry = new ModuleActionsRegistry(grid);
+    registry.init();
+
+    for (let i = 0; i < MAX_ACTIONS_PER_OWNER; i++) {
+        assert.equal(typeof registry.registerAction(
+            { id: `ext.demo:a${i}`, label: `A${i}`, run: () => {} },
+            { owner: 'ext.demo' }), 'function');
+    }
+    assert.equal(registry.registerAction(
+        { id: 'ext.demo:overflow', label: 'Too many', run: () => {} },
+        { owner: 'ext.demo' }),
+    null, 'the registration past the bound is refused, not trimmed later');
+    // Replacing an already-registered id does not grow the count and stays
+    // allowed at the bound; another owner has its own budget.
+    assert.equal(typeof registry.registerAction(
+        { id: 'ext.demo:a0', label: 'A0 again', run: () => {} },
+        { owner: 'ext.demo' }), 'function');
+    assert.equal(typeof registry.registerAction(
+        { id: 'ext.other:open', label: 'Other', run: () => {} },
+        { owner: 'ext.other' }), 'function');
+
+    // A carried state written before the bound existed is re-checked on init.
+    const carried = registry.captureState();
+    carried.set('ext.demo:smuggled', {
+        action: Object.freeze({
+            id: 'ext.demo:smuggled', label: 'Smuggled', description: '',
+            icon: '⚡', order: 1000, primary: false, run: () => {}, owner: 'ext.demo'
+        }),
+        owner: 'ext.demo'
+    });
+    const reloaded = new ModuleActionsRegistry(grid);
+    reloaded.init(carried);
+    assert.equal(reloaded.listActions()
+        .filter((action) => action.owner === 'ext.demo').length, MAX_ACTIONS_PER_OWNER);
+    assert.equal(reloaded.getAction('ext.demo:smuggled'), null);
+    assert.equal(reloaded.getAction('ext.other:open')?.label, 'Other');
 });
 
 test('A module action that throws or rejects is contained and reported', async (t) => {
