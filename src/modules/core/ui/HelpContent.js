@@ -466,7 +466,10 @@ const BUILT_IN_HELP_PAGES = [
             <h3>Spawning</h3>
             <p>Right-click empty ground and choose <strong>Go To</strong> to teleport to that location while keeping
             your current height and view direction. The same menu can spawn a cube, sphere, pyramid, or folder, or
-            paste text or an image from the system clipboard directly into the world.</p>
+            paste files and text from the system clipboard directly into the world. With focus outside a text
+            field or browser panel, <kbd>Cmd</kbd>/<kbd>Ctrl</kbd>+<kbd>V</kbd> places copied images, GIFs,
+            videos, audio, models, documents, and other files in front of you. A real file payload takes
+            precedence over filename or source text supplied alongside it.</p>
             <h3>Objects menu (<kbd>O</kbd>)</h3>
             <p>Opens a hierarchy of entities in the current space. Search by name, type, id, owner, tag, or
             file metadata; use <code>file:pdf</code>, <code>mime:image</code>, <code>ext:glb</code>,

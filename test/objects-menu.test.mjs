@@ -69,6 +69,84 @@ import {
 import {
     shouldConfirmObjectDelete
 } from '../src/modules/core/ui/DeletionPreferences.js';
+import {
+    clipboardExtensionForMimeType,
+    readClipboardPayload,
+    snapshotClipboardData
+} from '../src/modules/core/files/ClipboardIngest.js';
+
+test('clipboard MIME names preserve supported media and document extensions', () => {
+    assert.equal(clipboardExtensionForMimeType('image/gif'), 'gif');
+    assert.equal(clipboardExtensionForMimeType('image/svg+xml'), 'svg');
+    assert.equal(clipboardExtensionForMimeType('video/quicktime'), 'mov');
+    assert.equal(clipboardExtensionForMimeType('model/gltf-binary'), 'glb');
+    assert.equal(clipboardExtensionForMimeType('application/pdf'), 'pdf');
+    assert.equal(clipboardExtensionForMimeType('application/octet-stream'), 'bin');
+});
+
+test('paste-event files take precedence over filename and source text', () => {
+    const gif = new File(['GIF89a'], 'dancing-cat.gif', { type: 'image/gif' });
+    const payload = snapshotClipboardData({
+        files: [gif],
+        items: [{
+            kind: 'file',
+            getAsFile: () => gif
+        }, {
+            kind: 'string'
+        }],
+        getData: () => 'dancing-cat.gif'
+    });
+
+    assert.deepEqual(payload.files, [gif]);
+    assert.equal(payload.files[0], gif,
+        'the genuine File identity remains available to the Electron reference bridge');
+    assert.equal(payload.text, '');
+});
+
+test('rich clipboard reads keep GIF and video bytes instead of companion text', async () => {
+    const payload = await readClipboardPayload({
+        async read() {
+            return [{
+                types: ['text/plain', 'image/gif'],
+                async getType(type) {
+                    if (type === 'image/gif') {
+                        return new Blob(['GIF89a'], { type });
+                    }
+                    return new Blob(['animation.gif'], { type: 'text/plain' });
+                }
+            }, {
+                types: ['video/quicktime'],
+                async getType(type) {
+                    return new Blob(['movie'], { type });
+                }
+            }];
+        }
+    }, { now: 1234 });
+
+    assert.equal(payload.text, '');
+    assert.equal(payload.files.length, 2);
+    assert.deepEqual(
+        payload.files.map(({ name, type }) => ({ name, type })),
+        [
+            { name: 'pasted-1234.gif', type: 'image/gif' },
+            { name: 'pasted-1234-2.mov', type: 'video/quicktime' }
+        ]
+    );
+});
+
+test('a denied rich clipboard read does not degrade a copied file into filename text', async () => {
+    let textReads = 0;
+    await assert.rejects(readClipboardPayload({
+        async read() {
+            throw new DOMException('denied', 'NotAllowedError');
+        },
+        async readText() {
+            textReads++;
+            return 'copied-video.mp4';
+        }
+    }), /denied/);
+    assert.equal(textReads, 0);
+});
 
 test('selection appearance colors normalize for storage, Three, and marquee CSS', () => {
     assert.equal(normalizeSelectionColor('#AbC'), '#aabbcc');
@@ -973,6 +1051,96 @@ test('the empty-world menu can teleport to its point and groups primitive shapes
         .find((item) => item.label === 'Shapes');
     assert.equal(deniedShapes.disabled, true);
     assert.ok(deniedShapes.submenu.every((item) => item.disabled));
+});
+
+test('the paste hotkey places copied files in front of the camera and ignores companion text', async (t) => {
+    const harness = createHarness(t);
+    const camera = new THREE.PerspectiveCamera();
+    camera.position.set(2, 4, 7);
+    camera.lookAt(-1, 1, -5);
+    camera.updateMatrixWorld(true);
+    harness.modulesById.set('core.scene', { camera });
+
+    const spawned = [];
+    harness.modulesById.set('core.files', {
+        api: {
+            async spawnFileEntity(file, position, options) {
+                spawned.push({ file, position, options });
+                return { id: `pasted-${spawned.length}` };
+            }
+        }
+    });
+    const interactions = new WorldInteractions(harness.grid, harness.windowManager);
+    const gif = new File(['GIF89a'], 'party.gif', { type: 'image/gif' });
+    let prevented = 0;
+
+    const result = await interactions._onClipboardPaste({
+        target: harness.document.body,
+        clipboardData: {
+            files: [gif],
+            items: [{ kind: 'file', getAsFile: () => gif }],
+            getData: () => 'party.gif'
+        },
+        preventDefault() {
+            prevented++;
+        }
+    });
+
+    const expected = camera.position.clone().addScaledVector(
+        camera.getWorldDirection(new THREE.Vector3()),
+        3
+    );
+    assert.equal(result, 1);
+    assert.equal(prevented, 1);
+    assert.equal(spawned.length, 1);
+    assert.equal(spawned[0].file, gif);
+    assert.deepEqual(spawned[0].position, {
+        x: expected.x,
+        y: Math.max(expected.y, 0.5),
+        z: expected.z
+    });
+    assert.deepEqual(spawned[0].options, { referenceEligible: false });
+});
+
+test('the paste hotkey leaves editable fields and browser surfaces in control', async (t) => {
+    const harness = createHarness(t);
+    let spawns = 0;
+    harness.modulesById.set('core.files', {
+        api: {
+            async spawnFileEntity() {
+                spawns++;
+                return {};
+            }
+        }
+    });
+    const interactions = new WorldInteractions(harness.grid, harness.windowManager);
+    const file = new File(['image'], 'photo.png', { type: 'image/png' });
+    const input = harness.document.createElement('input');
+    let prevented = 0;
+
+    const result = await interactions._onClipboardPaste({
+        target: input,
+        clipboardData: { files: [file] },
+        preventDefault() {
+            prevented++;
+        }
+    });
+
+    assert.equal(result, false);
+    assert.equal(prevented, 0);
+    assert.equal(spawns, 0);
+
+    const browser = harness.document.createElement('webview');
+    const browserResult = await interactions._onClipboardPaste({
+        target: browser,
+        clipboardData: { files: [file] },
+        preventDefault() {
+            prevented++;
+        }
+    });
+    assert.equal(browserResult, false);
+    assert.equal(prevented, 0);
+    assert.equal(spawns, 0);
 });
 
 test('supported objects expose the preferred Save as Prefab action', async (t) => {
