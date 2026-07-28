@@ -1196,7 +1196,13 @@ in addition to the ordinary panel empirical contracts at the top of this guide.
   accounts hosts (`isGoogleAccountsUrl`) ride a Firefox UA into Google's basic
   flow, swapped per main-frame navigation at the webContents and enforced for
   the document request at the session header layer, verified reaching the
-  password challenge; the URL bound is a runaway brake at
+  password challenge. Two consistency rules keep that exception working: any
+  request presenting the Firefox UA sheds every `sec-ch-ua*` header (real
+  Firefox sends no client hints — Chromium brands beside a Firefox UA are the
+  spoof signature that got the flow re-blocked), and sign-in pages
+  (`isSignInFlowUrl`) are never written into the panel session record — a
+  restored accounts tab can only re-show a dead flow's rejection screen. The
+  URL bound is a runaway brake at
   16 KiB, not a shape judgment — Google's post-login
   `accounts.youtube.com/accounts/SetSID` redirect measured ~3 KiB and the old
   2 KiB cap was exactly the "address cannot be opened in a browser panel"
