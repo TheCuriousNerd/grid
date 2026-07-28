@@ -244,7 +244,7 @@ async function fillGeneralPane(grid, pane, { notify }) {
         controls,
         'showThirdPersonTargetingReticle',
         'Offset third-person targeting reticle',
-        'Show the center targeting reticle while mouse look is locked in third person and the camera has a position or rotation offset.'
+        'Show the center targeting reticle while mouse look is locked in third person and the camera has an X/Y position offset or a rotation offset. Camera distance (position Z) alone does not count.'
     );
     const touchRow = settingRow(
         'Touch controls',
