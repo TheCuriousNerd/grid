@@ -1196,10 +1196,15 @@ in addition to the ordinary panel empirical contracts at the top of this guide.
   accounts hosts (`isGoogleAccountsUrl`) ride a Firefox UA into Google's basic
   flow, swapped per main-frame navigation at the webContents and enforced for
   the document request at the session header layer, verified reaching the
-  password challenge. Two consistency rules keep that exception working: any
+  password challenge. Three consistency rules keep that exception working: any
   request presenting the Firefox UA sheds every `sec-ch-ua*` header (real
   Firefox sends no client hints — Chromium brands beside a Firefox UA are the
-  spoof signature that got the flow re-blocked), and sign-in pages
+  spoof signature that got the flow re-blocked); the swap INTO Firefox happens
+  before the request while the swap back to Chrome waits for the next document
+  to COMMIT (`did-navigate`), because a sign-in ends by redirecting off the
+  accounts host and changing identity mid-hop stalls the handshake that
+  completes it — measured as the 2-Step Verification page hanging on its
+  progress bar while the login had in fact succeeded; and sign-in pages
   (`isSignInFlowUrl`) are never written into the panel session record — a
   restored accounts tab can only re-show a dead flow's rejection screen. The
   URL bound is a runaway brake at
