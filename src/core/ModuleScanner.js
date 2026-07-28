@@ -7,21 +7,57 @@
 // around the scoped module facade, or resist being read at all.
 //
 // The scan is a lexical heuristic, not a proof. It sees identifiers and
-// string literals after comments are stripped, so it cannot follow
-// aliases (`const f = window['fe'+'tch']`) and it deliberately reports
+// literal data after comments are stripped, so it cannot follow aliases or
+// computed names (`const f = window['fe' + 'tch']`) and it deliberately reports
 // obfuscation itself as a finding instead of trying to win that race.
 // Absence of findings is never presented as a safety guarantee.
 
+const REGEX_PREFIX_PUNCTUATION = new Set([
+    '(', '[', '{', '=', ':', ',', ';', '!', '?', '+', '-', '*', '%', '&', '|',
+    '^', '~', '<', '>'
+]);
+const REGEX_PREFIX_KEYWORDS = new Set([
+    'return', 'throw', 'case', 'delete', 'void', 'typeof', 'instanceof', 'in',
+    'of', 'yield', 'await', 'else', 'do'
+]);
+const CONTROL_HEAD_KEYWORDS = new Set(['if', 'while', 'for', 'with', 'switch', 'catch']);
+
+function followsControlHead(tokens) {
+    if (tokens.at(-1)?.value !== ')') return false;
+    let depth = 0;
+    for (let index = tokens.length - 1; index >= 0; index--) {
+        const value = tokens[index].value;
+        if (value === ')') {
+            depth++;
+        } else if (value === '(') {
+            depth--;
+            if (depth === 0) {
+                return CONTROL_HEAD_KEYWORDS.has(tokens[index - 1]?.value);
+            }
+        }
+    }
+    return false;
+}
+
+function canStartRegex(tokens) {
+    const previous = tokens.at(-1);
+    return !previous ||
+        (previous.type === 'punctuation' && REGEX_PREFIX_PUNCTUATION.has(previous.value)) ||
+        (previous.type === 'identifier' && REGEX_PREFIX_KEYWORDS.has(previous.value)) ||
+        followsControlHead(tokens);
+}
+
 // A deliberately small lexer for pre-install inspection. It does not execute
-// or transform source; it only recognizes identifiers, punctuation, and
-// quoted strings while skipping comments and template literal TEXT.
+// or transform source; it only recognizes identifiers, punctuation, quoted
+// strings, regular expressions, and template literals while skipping comments.
 //
 // A template's `${…}` interpolations are executable code, so they are lexed
-// too — recursively, into the template token's `parts`. Keeping them off the
-// main stream is deliberate: an interpolation is its own expression context,
-// and callers that walk the stream positionally (manifest-id extraction,
-// unsupported-import detection) must not see brace-unbalanced fragments of
-// one spliced into their scan.
+// recursively into the template token's `parts`. Literal template text is kept
+// separately in `quasis`: it is data-only context for endpoint, persistence-key,
+// and encoded-payload rules, and never reaches execution rules such as `eval`.
+// Keeping interpolations off the main stream is deliberate: each interpolation
+// is its own expression context, and positional callers must not see fragments
+// of one spliced into another.
 export function inspectModuleTokens(source) {
     return lexTokens(source, 0, false).tokens;
 }
@@ -52,43 +88,33 @@ function lexTokens(source, start, stopAtInterpolationEnd) {
             index = end + 2;
             continue;
         }
-        if (char === '/') {
-            const previous = tokens.at(-1);
-            const regexPrefix = !previous ||
-                (previous.type === 'punctuation' &&
-                    ['(', '[', '{', '=', ':', ',', ';', '!', '?', '+', '-', '*', '%', '&', '|', '^', '~', '<', '>']
-                        .includes(previous.value)) ||
-                (previous.type === 'identifier' &&
-                    ['return', 'throw', 'case', 'delete', 'void', 'typeof', 'instanceof', 'in', 'of', 'yield', 'await']
-                        .includes(previous.value));
-            if (regexPrefix) {
-                const start = index++;
-                let inCharacterClass = false;
-                let closed = false;
-                while (index < source.length) {
-                    const next = source[index++];
-                    if (next === '\\') {
-                        index++;
-                    } else if (next === '[') {
-                        inCharacterClass = true;
-                    } else if (next === ']' && inCharacterClass) {
-                        inCharacterClass = false;
-                    } else if (next === '/' && !inCharacterClass) {
-                        closed = true;
-                        break;
-                    } else if (next === '\n' || next === '\r') {
-                        break;
-                    }
+        if (char === '/' && canStartRegex(tokens)) {
+            const regexStart = index++;
+            let inCharacterClass = false;
+            let closed = false;
+            while (index < source.length) {
+                const next = source[index++];
+                if (next === '\\') {
+                    index++;
+                } else if (next === '[') {
+                    inCharacterClass = true;
+                } else if (next === ']' && inCharacterClass) {
+                    inCharacterClass = false;
+                } else if (next === '/' && !inCharacterClass) {
+                    closed = true;
+                    break;
+                } else if (next === '\n' || next === '\r') {
+                    break;
                 }
-                if (!closed) throw new Error('Module source contains an unterminated regular expression');
-                while (/[A-Za-z]/.test(source[index] || '')) index++;
-                tokens.push({ type: 'regex', value: null, start, end: index });
-                continue;
             }
+            if (!closed) throw new Error('Module source contains an unterminated regular expression');
+            while (/[A-Za-z]/.test(source[index] || '')) index++;
+            tokens.push({ type: 'regex', value: null, start: regexStart, end: index });
+            continue;
         }
         if (char === '"' || char === "'") {
             const quote = char;
-            const start = index++;
+            const stringStart = index++;
             let value = '';
             let closed = false;
             while (index < source.length) {
@@ -112,15 +138,14 @@ function lexTokens(source, start, stopAtInterpolationEnd) {
                 }
             }
             if (!closed) throw new Error('Module source contains an unterminated string');
-            tokens.push({ type: 'string', value, start, end: index });
+            tokens.push({ type: 'string', value, start: stringStart, end: index });
             continue;
         }
         if (char === '`') {
             const templateStart = index++;
-            // One token list PER interpolation: `${a.b}${c}` holds two
-            // unrelated expressions, and letting a rule read across the
-            // boundary would invent chains that are not in the source.
             const parts = [];
+            const quasis = [];
+            let quasiStart = index;
             let closed = false;
             while (index < source.length) {
                 const next = source[index];
@@ -129,11 +154,13 @@ function lexTokens(source, start, stopAtInterpolationEnd) {
                     continue;
                 }
                 if (next === '`') {
+                    quasis.push({ value: source.slice(quasiStart, index), start: quasiStart });
                     index++;
                     closed = true;
                     break;
                 }
                 if (next === '$' && source[index + 1] === '{') {
+                    quasis.push({ value: source.slice(quasiStart, index), start: quasiStart });
                     index += 2;
                     const inner = lexTokens(source, index, true);
                     parts.push(inner.tokens);
@@ -142,23 +169,25 @@ function lexTokens(source, start, stopAtInterpolationEnd) {
                         throw new Error('Module source contains an unterminated template literal');
                     }
                     index++;
+                    quasiStart = index;
                     continue;
                 }
                 index++;
             }
             if (!closed) throw new Error('Module source contains an unterminated template literal');
             tokens.push({
-                type: 'template', value: null, start: templateStart, end: index, parts
+                type: 'template', value: null, start: templateStart, end: index,
+                parts, quasis
             });
             continue;
         }
         if (isStart(char)) {
-            const start = index++;
+            const identifierStart = index++;
             while (index < source.length && isPart(source[index])) index++;
             tokens.push({
                 type: 'identifier',
-                value: source.slice(start, index),
-                start,
+                value: source.slice(identifierStart, index),
+                start: identifierStart,
                 end: index
             });
             continue;
@@ -183,6 +212,8 @@ const LONG_ENCODED_LITERAL = 200;
 const ESCAPE_RUN = /(?:\\x[0-9a-fA-F]{2}|\\u[0-9a-fA-F]{4}|\\u\{[0-9a-fA-F]+\}){10,}/;
 const MINIFIED_MIN_BYTES = 4096;
 const MINIFIED_AVG_LINE = 400;
+const EMBEDDED_ENDPOINT = /(?:https?|wss?):\/\/([^/\s?#"'`\\${}]+)/gi;
+const REMOTE_CODE_SPECIFIER = /^(?:(?:https?:)?\/\/|data:|blob:)/i;
 
 // Objects whose members are the real globals; `foo.fetch` on anything else
 // is somebody's own API and stays unflagged.
@@ -265,6 +296,11 @@ const RULES = {
         message: () =>
             'Reaches for the raw window.grid engine instead of the scoped module facade, bypassing ownership tracking and hot-reload cleanup.'
     },
+    'desktop-bridge': {
+        severity: 'caution',
+        message: () =>
+            'Uses Grid’s Electron desktop bridge (gridDesktop), which can open browser surfaces and invoke user-authorized desktop/file workflows.'
+    },
     'navigation': {
         severity: 'caution',
         message: (list) =>
@@ -324,6 +360,36 @@ function lineIndexer(source) {
     };
 }
 
+// Turn only literal computed members into the same token shape as dot access:
+// `window['eval']` -> `window.eval`. Computed/concatenated names remain outside
+// this heuristic by design. The raw token list is still used for literal-data
+// checks before this normalization, so a persistence key in brackets is not lost.
+function normalizeStaticMemberAccess(tokens) {
+    const normalized = [];
+    for (let index = 0; index < tokens.length; index++) {
+        const token = tokens[index];
+        if (token.value === '[' &&
+            tokens[index + 1]?.type === 'string' &&
+            tokens[index + 2]?.value === ']') {
+            const last = normalized.at(-1);
+            const optionalAccess = last?.value === '.' && normalized.at(-2)?.value === '?';
+            if (last?.type === 'identifier' || optionalAccess) {
+                if (!optionalAccess) {
+                    normalized.push({
+                        type: 'punctuation', value: '.', start: token.start, end: token.end
+                    });
+                }
+                const member = tokens[index + 1];
+                normalized.push({ ...member, type: 'identifier', computed: true });
+                index += 2;
+                continue;
+            }
+        }
+        normalized.push(token);
+    }
+    return normalized;
+}
+
 // Identifier chain helpers. `a?.b` tokenizes as a ? . b, so the base of an
 // optional access sits one token further back.
 function baseBefore(tokens, index) {
@@ -337,6 +403,12 @@ function baseBefore(tokens, index) {
 function bareOrGlobal(tokens, index) {
     if (tokens[index - 1]?.value !== '.') return true;
     return GLOBAL_BASES.has(baseBefore(tokens, index));
+}
+
+function bareOrNavigator(tokens, index) {
+    if (tokens[index - 1]?.value !== '.') return true;
+    const base = baseBefore(tokens, index);
+    return base === 'navigator' || GLOBAL_BASES.has(base);
 }
 
 // `document`, `ownerDocument`, `contentDocument`, `doc`, `frameDoc`, … — the
@@ -358,12 +430,15 @@ function endpointHost(value) {
 /**
  * Scan module source text for potential issues and high-risk code.
  *
- * Returns an array of aggregated findings, most severe first:
+ * Returns a deeply frozen array of aggregated findings, most severe first:
  *   { rule, severity, message, count, lines }
  * `lines` holds up to the first eight distinct 1-based line numbers and
- * `count` the total number of occurrences. Never throws: source the lexer
- * cannot read yields a 'scan-error' finding plus whatever the raw-text
- * heuristics still see.
+ * `count` the total number of occurrences. Freezing is intentional: the same
+ * array is published through `module:scan`, and one module must not be able to
+ * rewrite another module's stored badge/result through the event payload.
+ *
+ * Never throws for unreadable source: lexer failures yield a 'scan-error'
+ * finding plus whatever the raw-text heuristics still see.
  */
 export function scanModuleSource(source) {
     if (typeof source !== 'string') {
@@ -400,221 +475,255 @@ export function scanModuleSource(source) {
     let sawLongEncodedLiteral = false;
     let decoderOffset = -1; // first atob/fromCharCode, only meaningful with a payload
 
-    // Every rule runs over one expression context at a time: the module body,
-    // then each template interpolation's own token list. Neighbour lookups
-    // (`tokens[index - 1]`) therefore never cross an interpolation boundary.
-    const inspect = (tokens) => {
-    for (let index = 0; index < tokens.length; index++) {
-        const token = tokens[index];
-        const next = tokens[index + 1];
-
-        if (token.type === 'template') {
-            // Literal template text is data; `${…}` bodies are code.
-            for (const interpolation of token.parts || []) inspect(interpolation);
-            continue;
+    const inspectLiteralData = (value, offset, { templateText = false } = {}) => {
+        if (!value) return;
+        if (value === 'installedModules' || value === 'disabledModules' ||
+            value.startsWith('moduleData:v1:') || value.startsWith('grid-profile-')) {
+            const quote = templateText ? '`' : "'";
+            record('grid-internals', offset,
+                `${quote}${truncateLiteral(value)}${quote}`);
         }
-        if (token.type === 'string') {
-            const value = token.value;
-            if (value === 'installedModules' || value === 'disabledModules' ||
-                value.startsWith('moduleData:v1:') || value.startsWith('grid-profile-')) {
-                record('grid-internals', token.start, `'${truncateLiteral(value)}'`);
+        if (templateText) {
+            EMBEDDED_ENDPOINT.lastIndex = 0;
+            let match;
+            while ((match = EMBEDDED_ENDPOINT.exec(value))) {
+                record('external-endpoints', offset + match.index, match[1]);
             }
-            if (/^(https?|wss?):\/\//i.test(value)) {
-                const host = endpointHost(value);
-                if (host) record('external-endpoints', token.start, host);
-            }
-            if (value.length >= LONG_ENCODED_LITERAL &&
-                (/^[A-Za-z0-9+/=]+$/.test(value) || /^data:[^,]*;base64,/.test(value))) {
-                sawLongEncodedLiteral = true;
-                record('encoded-data', token.start);
-            }
-            continue;
+        } else if (/^(https?|wss?):\/\//i.test(value)) {
+            const host = endpointHost(value);
+            if (host) record('external-endpoints', offset, host);
         }
-        if (token.type !== 'identifier') continue;
-
-        const previous = tokens[index - 1];
-        const name = token.value;
-
-        switch (name) {
-            case 'eval':
-                if (bareOrGlobal(tokens, index)) record('dynamic-code', token.start, 'eval');
-                break;
-            case 'Function':
-                if (bareOrGlobal(tokens, index) &&
-                    (previous?.value === 'new' || next?.value === '(')) {
-                    record('dynamic-code', token.start, 'new Function');
-                }
-                break;
-            case 'write':
-            case 'writeln':
-                if (baseBefore(tokens, index) === 'document') {
-                    record('dynamic-code', token.start, `document.${name}`);
-                }
-                break;
-            case 'import':
-                if (previous?.value === '.') break; // property named import
-                if (next?.value === '(') {
-                    record('dynamic-import', token.start, 'import(…)');
-                    break;
-                }
-                recordRemoteSpecifier(tokens, index, 'import');
-                break;
-            case 'export':
-                // `export * from '…'` and `export { x } from '…'` fetch and
-                // execute the remote module exactly like an import does.
-                if (previous?.value === '.') break;
-                if (next?.value === '*' || next?.value === '{') {
-                    recordRemoteSpecifier(tokens, index, 'export');
-                }
-                break;
-            case 'createElement': {
-                // Only DOM factories inject markup. A module's own
-                // `factory.createElement('script')` (or React's) would
-                // otherwise wear a high-risk badge it has not earned, and a
-                // badge users learn to dismiss protects nobody.
-                const base = baseBefore(tokens, index);
-                const created = next?.value === '(' && tokens[index + 2]?.type === 'string'
-                    ? tokens[index + 2].value.toLowerCase()
-                    : null;
-                if (created && isDocumentBase(base) && INJECTED_ELEMENTS.has(created)) {
-                    record('script-injection', token.start, `createElement('${created}')`);
-                }
-                break;
-            }
-            case 'srcdoc':
-                record('script-injection', token.start, 'srcdoc');
-                break;
-            case 'serviceWorker':
-                record('service-worker', token.start);
-                break;
-            case 'getUserMedia':
-            case 'getDisplayMedia':
-                record('media-capture', token.start, name);
-                break;
-            case 'MediaRecorder':
-                if (previous?.value === 'new') record('media-capture', token.start, name);
-                break;
-            case 'geolocation':
-                record('geolocation', token.start);
-                break;
-            case 'clipboard': {
-                const dot = next?.value === '.' ? 2 : (next?.value === '?' ? 3 : 0);
-                const method = dot ? tokens[index + dot]?.value : null;
-                if (method === 'read' || method === 'readText') {
-                    record('clipboard-read', token.start);
-                } else if (method === 'write' || method === 'writeText') {
-                    record('clipboard-write', token.start);
-                }
-                break;
-            }
-            case 'fetch':
-                if (bareOrGlobal(tokens, index) && next?.value === '(') {
-                    record('network', token.start, 'fetch');
-                }
-                break;
-            case 'XMLHttpRequest':
-            case 'WebSocket':
-            case 'EventSource':
-            case 'sendBeacon':
-            case 'RTCPeerConnection':
-            case 'RTCDataChannel':
-                record('network', token.start, name);
-                break;
-            case 'localStorage':
-            case 'sessionStorage':
-            case 'indexedDB':
-                if (bareOrGlobal(tokens, index)) record('profile-storage', token.start, name);
-                break;
-            case 'cookie':
-                if (baseBefore(tokens, index) === 'document') {
-                    record('profile-storage', token.start, 'document.cookie');
-                }
-                break;
-            case 'addEventListener': {
-                const base = baseBefore(tokens, index);
-                if ((base === 'document' || GLOBAL_BASES.has(base)) &&
-                    next?.value === '(' && tokens[index + 2]?.type === 'string' &&
-                    KEY_EVENTS.has(tokens[index + 2].value)) {
-                    record('input-capture', token.start,
-                        `${base}.addEventListener('${tokens[index + 2].value}')`);
-                }
-                break;
-            }
-            case 'grid':
-                if (GLOBAL_BASES.has(baseBefore(tokens, index))) {
-                    record('raw-engine', token.start);
-                }
-                break;
-            case 'open':
-                if (GLOBAL_BASES.has(baseBefore(tokens, index))) {
-                    record('navigation', token.start, 'window.open');
-                }
-                break;
-            case 'location': {
-                const base = baseBefore(tokens, index);
-                if (previous?.value === '.' && base !== 'document' && !GLOBAL_BASES.has(base)) break;
-                if (next?.value === '=' && tokens[index + 2]?.value !== '=') {
-                    record('navigation', token.start, 'location = …');
-                } else if (next?.value === '.') {
-                    const member = tokens[index + 2]?.value;
-                    if ((member === 'assign' || member === 'replace') &&
-                        tokens[index + 3]?.value === '(') {
-                        record('navigation', token.start, `location.${member}(…)`);
-                    } else if (member === 'href' &&
-                        tokens[index + 3]?.value === '=' && tokens[index + 4]?.value !== '=') {
-                        record('navigation', token.start, 'location.href = …');
-                    }
-                }
-                break;
-            }
-            case 'Worker':
-            case 'SharedWorker':
-                if (previous?.value === 'new') record('workers', token.start, `new ${name}`);
-                break;
-            case 'WebAssembly':
-                record('wasm', token.start);
-                break;
-            case 'require':
-                if (bareOrGlobal(tokens, index) && next?.value === '(') {
-                    record('node-probe', token.start, 'require(…)');
-                }
-                break;
-            case 'process':
-                if (bareOrGlobal(tokens, index) && next?.value === '.') {
-                    record('node-probe', token.start, 'process');
-                }
-                break;
-            case '__dirname':
-            case '__filename':
-                record('node-probe', token.start, name);
-                break;
-            case 'atob':
-                if (bareOrGlobal(tokens, index) && decoderOffset === -1) {
-                    decoderOffset = token.start;
-                }
-                break;
-            case 'fromCharCode':
-                if (decoderOffset === -1) decoderOffset = token.start;
-                break;
-            default:
-                break;
+        if (value.length >= LONG_ENCODED_LITERAL &&
+            (/^[A-Za-z0-9+/=]+$/.test(value) || /^data:[^,]*;base64,/.test(value))) {
+            sawLongEncodedLiteral = true;
+            record('encoded-data', offset);
         }
-    }
     };
 
-    // A static `import`/`export … from` whose specifier is an absolute URL
-    // runs code the reviewed bytes and their integrity pin do not cover.
-    // (Relative and bare specifiers cannot resolve from Grid's blob imports
-    // at all; the Cyberdeck already explains that as a compatibility problem.)
-    function recordRemoteSpecifier(tokens, index, keyword) {
-        for (let cursor = index + 1; cursor < tokens.length; cursor++) {
-            const part = tokens[cursor];
+    // Every rule runs over one expression context at a time: the module body,
+    // then each template interpolation's own token list. Neighbour lookups
+    // therefore never cross an interpolation boundary.
+    const inspect = (rawTokens) => {
+        // Literal strings and template quasis are data. Scan them for endpoints,
+        // Grid persistence keys, and opaque encoded payloads, but never feed
+        // their prose to executable-identifier rules.
+        for (const token of rawTokens) {
+            if (token.type === 'string') {
+                inspectLiteralData(token.value, token.start);
+            } else if (token.type === 'template') {
+                for (const quasi of token.quasis || []) {
+                    inspectLiteralData(quasi.value, quasi.start, { templateText: true });
+                }
+                for (const interpolation of token.parts || []) inspect(interpolation);
+            }
+        }
+
+        const tokens = normalizeStaticMemberAccess(rawTokens);
+        for (let index = 0; index < tokens.length; index++) {
+            const token = tokens[index];
+            const next = tokens[index + 1];
+            if (token.type !== 'identifier') continue;
+
+            const previous = tokens[index - 1];
+            const name = token.value;
+
+            switch (name) {
+                case 'eval':
+                    if (bareOrGlobal(tokens, index)) record('dynamic-code', token.start, 'eval');
+                    break;
+                case 'Function':
+                    if (bareOrGlobal(tokens, index) &&
+                        (previous?.value === 'new' || next?.value === '(')) {
+                        record('dynamic-code', token.start, 'new Function');
+                    }
+                    break;
+                case 'setTimeout':
+                case 'setInterval': {
+                    const firstArgument = next?.value === '(' ? tokens[index + 2] : null;
+                    if (bareOrGlobal(tokens, index) &&
+                        (firstArgument?.type === 'string' || firstArgument?.type === 'template')) {
+                        record('dynamic-code', token.start, `${name}(string)`);
+                    }
+                    break;
+                }
+                case 'write':
+                case 'writeln':
+                    if (baseBefore(tokens, index) === 'document') {
+                        record('dynamic-code', token.start, `document.${name}`);
+                    }
+                    break;
+                case 'import':
+                    if (previous?.value === '.') break; // property named import
+                    if (next?.value === '(') {
+                        record('dynamic-import', token.start, 'import(…)');
+                        break;
+                    }
+                    recordRemoteSpecifier(tokens, index, 'import');
+                    break;
+                case 'export':
+                    // `export * from '…'` and `export { x } from '…'` fetch and
+                    // execute the remote module exactly like an import does.
+                    if (previous?.value === '.') break;
+                    if (next?.value === '*' || next?.value === '{') {
+                        recordRemoteSpecifier(tokens, index, 'export');
+                    }
+                    break;
+                case 'createElement': {
+                    // Only DOM factories inject markup. A module's own
+                    // `factory.createElement('script')` (or React's) would
+                    // otherwise wear a high-risk badge it has not earned.
+                    const base = baseBefore(tokens, index);
+                    const created = next?.value === '(' && tokens[index + 2]?.type === 'string'
+                        ? tokens[index + 2].value.toLowerCase()
+                        : null;
+                    if (created && isDocumentBase(base) && INJECTED_ELEMENTS.has(created)) {
+                        record('script-injection', token.start, `createElement('${created}')`);
+                    }
+                    break;
+                }
+                case 'srcdoc':
+                    record('script-injection', token.start, 'srcdoc');
+                    break;
+                case 'serviceWorker':
+                    if (bareOrNavigator(tokens, index)) record('service-worker', token.start);
+                    break;
+                case 'getUserMedia':
+                case 'getDisplayMedia':
+                    if (next?.value === '(') record('media-capture', token.start, name);
+                    break;
+                case 'MediaRecorder':
+                    if (previous?.value === 'new') record('media-capture', token.start, name);
+                    break;
+                case 'geolocation':
+                    if (bareOrNavigator(tokens, index)) record('geolocation', token.start);
+                    break;
+                case 'clipboard': {
+                    if (!bareOrNavigator(tokens, index)) break;
+                    const dot = next?.value === '.' ? 2 : (next?.value === '?' ? 3 : 0);
+                    const method = dot ? tokens[index + dot]?.value : null;
+                    if (method === 'read' || method === 'readText') {
+                        record('clipboard-read', token.start);
+                    } else if (method === 'write' || method === 'writeText') {
+                        record('clipboard-write', token.start);
+                    }
+                    break;
+                }
+                case 'fetch':
+                    if (bareOrGlobal(tokens, index) && next?.value === '(') {
+                        record('network', token.start, 'fetch');
+                    }
+                    break;
+                case 'XMLHttpRequest':
+                case 'WebSocket':
+                case 'EventSource':
+                case 'RTCPeerConnection':
+                case 'RTCDataChannel':
+                case 'WebTransport':
+                    if (bareOrGlobal(tokens, index)) record('network', token.start, name);
+                    break;
+                case 'sendBeacon':
+                    if (bareOrNavigator(tokens, index) && next?.value === '(') {
+                        record('network', token.start, name);
+                    }
+                    break;
+                case 'localStorage':
+                case 'sessionStorage':
+                case 'indexedDB':
+                    if (bareOrGlobal(tokens, index)) record('profile-storage', token.start, name);
+                    break;
+                case 'cookie':
+                    if (baseBefore(tokens, index) === 'document') {
+                        record('profile-storage', token.start, 'document.cookie');
+                    }
+                    break;
+                case 'addEventListener': {
+                    const base = baseBefore(tokens, index);
+                    if ((base === 'document' || GLOBAL_BASES.has(base)) &&
+                        next?.value === '(' && tokens[index + 2]?.type === 'string' &&
+                        KEY_EVENTS.has(tokens[index + 2].value)) {
+                        record('input-capture', token.start,
+                            `${base}.addEventListener('${tokens[index + 2].value}')`);
+                    }
+                    break;
+                }
+                case 'grid':
+                    if (GLOBAL_BASES.has(baseBefore(tokens, index))) {
+                        record('raw-engine', token.start);
+                    }
+                    break;
+                case 'gridDesktop':
+                    if (bareOrGlobal(tokens, index)) {
+                        record('desktop-bridge', token.start);
+                    }
+                    break;
+                case 'open':
+                    if (GLOBAL_BASES.has(baseBefore(tokens, index))) {
+                        record('navigation', token.start, 'window.open');
+                    }
+                    break;
+                case 'location': {
+                    const base = baseBefore(tokens, index);
+                    if (previous?.value === '.' && base !== 'document' && !GLOBAL_BASES.has(base)) break;
+                    if (next?.value === '=' && tokens[index + 2]?.value !== '=') {
+                        record('navigation', token.start, 'location = …');
+                    } else if (next?.value === '.') {
+                        const member = tokens[index + 2]?.value;
+                        if ((member === 'assign' || member === 'replace') &&
+                            tokens[index + 3]?.value === '(') {
+                            record('navigation', token.start, `location.${member}(…)`);
+                        } else if (member === 'href' &&
+                            tokens[index + 3]?.value === '=' && tokens[index + 4]?.value !== '=') {
+                            record('navigation', token.start, 'location.href = …');
+                        }
+                    }
+                    break;
+                }
+                case 'Worker':
+                case 'SharedWorker':
+                    if (previous?.value === 'new') record('workers', token.start, `new ${name}`);
+                    break;
+                case 'WebAssembly':
+                    record('wasm', token.start);
+                    break;
+                case 'require':
+                    if (bareOrGlobal(tokens, index) && next?.value === '(') {
+                        record('node-probe', token.start, 'require(…)');
+                    }
+                    break;
+                case 'process':
+                    if (bareOrGlobal(tokens, index) && next?.value === '.') {
+                        record('node-probe', token.start, 'process');
+                    }
+                    break;
+                case '__dirname':
+                case '__filename':
+                    record('node-probe', token.start, name);
+                    break;
+                case 'atob':
+                    if (bareOrGlobal(tokens, index) && decoderOffset === -1) {
+                        decoderOffset = token.start;
+                    }
+                    break;
+                case 'fromCharCode':
+                    if (decoderOffset === -1) decoderOffset = token.start;
+                    break;
+                default:
+                    break;
+            }
+        }
+    };
+
+    // A static `import`/`export … from` whose specifier is an absolute URL,
+    // data URL, or blob URL runs code the reviewed bytes and their integrity
+    // pin do not fully cover. Relative and bare specifiers cannot resolve from
+    // Grid's blob imports; the Cyberdeck explains that as compatibility instead.
+    function recordRemoteSpecifier(contextTokens, index, keyword) {
+        for (let cursor = index + 1; cursor < contextTokens.length; cursor++) {
+            const part = contextTokens[cursor];
             if (part.value === ';' || part.value === ')') break;
             if (part.type !== 'string') continue;
-            // `import 'url'` and `export … from 'url'` both land here; an
-            // intervening string can only be the specifier itself.
-            if (/^(https?:)?\/\//i.test(part.value)) {
-                record('dynamic-import', tokens[index].start,
+            if (REMOTE_CODE_SPECIFIER.test(part.value)) {
+                record('dynamic-import', contextTokens[index].start,
                     `${keyword} from '${truncateLiteral(part.value)}'`);
             }
             break;
@@ -656,8 +765,14 @@ export function scanModuleSource(source) {
     findings.sort((a, b) =>
         (SCAN_SEVERITY_RANK[a.severity] - SCAN_SEVERITY_RANK[b.severity]) ||
         (a.first - b.first));
-    for (const finding of findings) delete finding.first;
-    return findings;
+
+    return Object.freeze(findings.map((finding) => {
+        const { first: _first, ...publicFinding } = finding;
+        return Object.freeze({
+            ...publicFinding,
+            lines: Object.freeze([...publicFinding.lines])
+        });
+    }));
 }
 
 // One-line rollup for notifications, console output, and badges:
