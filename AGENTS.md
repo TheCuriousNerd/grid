@@ -545,6 +545,8 @@ appears in the row's right-click menu, so "open this module's main window"
 is one click from where the module is managed. `run()` receives no arguments,
 must close over the module's own scoped grid, and is refused while the owner
 is paused; failures are contained and reported as a notification.
+Registrations are bounded to 12 per owner and refused past the bound — never
+trimmed at render, so an accepted action always has an entry point.
 
 Help claims every link a page renders (`HelpMenu._helpLinkTarget`): `#help/<id>`
 navigates the manual, a bare `#section` scrolls inside the page being read, and

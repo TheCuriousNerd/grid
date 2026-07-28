@@ -3644,8 +3644,15 @@ export class CyberdeckWindow {
 
     // Runs through the live registry rather than a captured closure: core.ui
     // may have reloaded since this row rendered, and the registry itself
-    // refuses an action whose owner is no longer ACTIVE.
+    // refuses an action whose owner is no longer ACTIVE. The paused case is
+    // told apart first — a menu opened just before a disable elsewhere should
+    // say "paused", not claim the action is gone.
     _runModuleAction(action) {
+        const state = this.grid.modules.getState?.(action.owner);
+        if (state !== undefined && state !== 'active') {
+            this._notify(`${action.owner} is paused — enable it to use “${action.label}”`);
+            return;
+        }
         const api = this.grid.modules.get('core.ui')?.api;
         if (!api?.runModuleAction?.(action.id)) {
             this._notify(`“${action.label}” is no longer available`);
@@ -3991,7 +3998,9 @@ export class CyberdeckWindow {
         // nothing to offer keeps the browser's own menu.
         el.addEventListener('contextmenu', (event) => {
             const items = [];
-            for (const action of rowActions.slice(0, 12)) {
+            // No render-side trim: the registry bounds registrations per
+            // owner, so every action that exists is reachable from here.
+            for (const action of rowActions) {
                 items.push({
                     label: action.label,
                     icon: action.icon,

@@ -411,7 +411,8 @@ Hook points wired into the core today:
   Same contract as settings sections (foreign-only, reload-carried,
   owner-purged, token-aware disposers), and an action only runs while its
   owner is ACTIVE: a paused module keeps its registrations but its row stops
-  offering them.
+  offering them. Registrations are bounded to 12 per owner and refused past
+  the bound, so every accepted action stays reachable from the menu.
 - **Key bindings**: rebinding a key that maps to a different action logs a
   warning instead of silently hijacking it.
 

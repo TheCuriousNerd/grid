@@ -1,6 +1,12 @@
 const CORE_UI_OWNER = 'core.ui';
 const ACTION_ID_RE = /^[a-z0-9](?:[a-z0-9._:-]{0,127})$/;
 
+// Hard per-owner bound, enforced at registration rather than trimmed at
+// render: a menu that silently dropped the overflow would leave those
+// actions with no entry point at all. The row menu is a launcher, not a
+// command palette.
+export const MAX_ACTIONS_PER_OWNER = 12;
+
 function cleanText(value, fallback = '', maxLength = 240) {
     const text = String(value ?? fallback).trim();
     return text.slice(0, maxLength);
@@ -71,10 +77,16 @@ export class ModuleActionsRegistry {
 
         // Foreign modules do not re-register when core.ui alone reloads, so
         // their actions have to survive the swap or the row buttons silently
-        // vanish until their own module is reloaded.
+        // vanish until their own module is reloaded. The per-owner bound is
+        // re-checked so carried state can never smuggle in more than a fresh
+        // registration pass would accept.
+        const perOwner = new Map();
         for (const [id, entry] of previousActions || []) {
             if (!entry?.action || !entry.owner || entry.owner === CORE_UI_OWNER) continue;
             if (!isModuleActionId(id) || this.actions.has(id)) continue;
+            const count = perOwner.get(entry.owner) || 0;
+            if (count >= MAX_ACTIONS_PER_OWNER) continue;
+            perOwner.set(entry.owner, count + 1);
             this.actions.set(id, entry);
         }
 
@@ -124,6 +136,21 @@ export class ModuleActionsRegistry {
                 `registration by '${owner}' refused (pass replace:true to override)`
             );
             return null;
+        }
+
+        // Refused up front rather than trimmed at render, so a module author
+        // hears about the bound instead of shipping an unreachable action.
+        // Replacing one's own id does not grow the count and stays allowed.
+        if (!(existing && existing.owner === owner)) {
+            const count = [...this.actions.values()]
+                .filter((entry) => entry.owner === owner).length;
+            if (count >= MAX_ACTIONS_PER_OWNER) {
+                console.warn(
+                    `[ModuleActions] '${owner}' already has ${MAX_ACTIONS_PER_OWNER} actions; ` +
+                    `registration of '${normalized.id}' refused`
+                );
+                return null;
+            }
         }
 
         const entry = { action: normalized, owner };

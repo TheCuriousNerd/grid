@@ -299,6 +299,12 @@ row stops offering them until it is enabled again. A throw or a rejected
 promise is contained and surfaced as a notification rather than breaking the
 deck. `icon` defaults to ⚡ and `order` to 1000.
 
+A module may register at most 12 actions; a registration past the bound is
+refused with a console warning (and `null` instead of a disposer) rather than
+trimmed at render time, so an action can never exist without an entry point.
+The row menu is a launcher — put a real command surface behind a window or
+the Console, not in thirteen menu items.
+
 ### Help manual pages
 
 External modules can add searchable pages to the built-in Help manual. Use a
