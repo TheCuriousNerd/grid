@@ -1184,18 +1184,19 @@ in addition to the ordinary panel empirical contracts at the top of this guide.
   epoch; the last release retires that partition synchronously before asynchronous
   storage/cache/auth cleanup, so an immediate reopen cannot reuse or race it. The ⋯
   menu's "Clear browsing data…" is the user-facing way out of the kept
-  session: a window-authorized IPC (`grid:browser-clear-data`) empties both
-  panel jars and reloads every live non-shared guest in every window, behind
-  an in-chrome confirmation menu. Preserve:
-  the panel jars, the pop-out's, and shared-browser partitions stay unified in
-  no direction; a browsed guest presents ONE coherent Chrome identity —
+  session: a window-authorized IPC (`grid:browser-clear-data`) empties the
+  active profile's persistent jar and current incognito epoch, then reloads
+  only that profile's live non-shared guests, behind an in-chrome confirmation
+  menu. Preserve: panel, pop-out, and shared-browser partitions remain isolated
+  from one another; a browsed guest presents ONE coherent Chrome identity —
   `normalizeBrowsedUserAgent` strips the Electron and app tokens and reduces
   the version to real Chrome's `x.0.0.0` wire form, and
   `applyBrowsedIdentity` (electron/browser-identity.js) sets that string,
   `navigator.userAgentData` and the `Sec-CH-UA` headers together through CDP's
   `Emulation.setUserAgentOverride`, because `session.setUserAgent` changes the
   string alone and leaves the metadata reporting Chromium with no
-  `Google Chrome` brand, which no real Chrome does. Do not reintroduce the
+  `Google Chrome` brand, which no real Chrome does. A panel webview mounts on
+  `about:blank`; main waits for this override before its first real navigation. Do not reintroduce the
   per-host Firefox impersonation this replaced: measured on the live sign-in
   page, a Firefox UA string is contradicted in one line of JavaScript each by
   `navigator.userAgentData` (Chromium-only), `navigator.vendor` and

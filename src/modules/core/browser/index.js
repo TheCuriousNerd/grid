@@ -647,7 +647,8 @@ export default {
                 closes the panel. A panel holds up to ${MAX_PANEL_TABS} tabs, each
                 with its own page and history. Ordinary tabs share one signed-in
                 browsing session, so signing in to a site in one tab signs every
-                panel in. Background tabs keep running but stop drawing. Drag a
+                panel in the current Grid profile in. Other profiles use separate
+                browser storage. Background tabs keep running but stop drawing. Drag a
                 tab to reorder it, or right-click one to mute, move or close
                 tabs.</p>
                 <p><strong>Incognito tabs.</strong> <strong>New incognito tab</strong>
@@ -697,14 +698,15 @@ export default {
                 <p><strong>Staying signed in is the default.</strong> Sites you
                 sign in to in ordinary tabs stay signed in across panels, restarts
                 and placements — sign in to Google once and YouTube, Gmail and the
-                rest are signed in everywhere in Grid. Use an incognito tab for
+                rest are signed in throughout the current Grid profile. Other
+                profiles use separate browser storage. Use an incognito tab for
                 anything you want forgotten, and sign out on the site itself to
-                end a kept session. Sign-in state lives in the desktop app on this
+                end a kept session. Sign-in state is scoped to this profile on this
                 machine; it is never placed in the world, saved into a space,
                 shared live, or sent to a peer.</p>
                 <p><strong>Clear browsing data…</strong> in the ⋯ menu is the way
-                back out: after a confirmation it signs every panel out of every
-                site and empties the saved cookies, caches and site data —
+                back out: after a confirmation it signs this profile's panels out
+                of every site and empties their saved cookies, caches and site data —
                 incognito tabs included — then reloads the open pages. Grid's own
                 list of visited pages is separate; clear that from History in the
                 ⋯ menu.</p>
