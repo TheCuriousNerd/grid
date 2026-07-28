@@ -21,6 +21,13 @@ const DESKTOP_WINDOW_MARGIN = 20;
 // Long enough that a resize drag is one commit rather than one per frame, short
 // enough that letting go feels like it took effect.
 const WINDOW_RESIZE_COMMIT_DELAY = 200;
+const WINDOW_EDGE_RESIZE_HANDLE_SIZE = 7;
+// Electron guests need measured clearance from a press target or Chromium
+// reroutes the subsequent motion into the guest process. Keep each edge grip
+// this far inside frame-only space.
+const ELECTRON_GUEST_RESIZE_CLEARANCE = 9;
+const WINDOW_EDGE_RESIZE_FRAME_INSET =
+    WINDOW_EDGE_RESIZE_HANDLE_SIZE + ELECTRON_GUEST_RESIZE_CLEARANCE;
 const MAXIMIZE_ICON =
     '<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" ' +
     'stroke-width="2.5" stroke-linejoin="round" aria-hidden="true">' +
@@ -2148,7 +2155,11 @@ export class WindowManager {
         // below its content size, at which point overflow:auto kicks in.
         const body = document.createElement('div');
         body.className = 'grid-window-body';
-        body.style.cssText = 'padding:10px 12px;overflow:auto;flex:1 1 auto;min-height:0;';
+        const bodyPadding = resizable
+            ? `10px ${WINDOW_EDGE_RESIZE_FRAME_INSET}px ${WINDOW_EDGE_RESIZE_FRAME_INSET}px`
+            : '10px 12px';
+        body.style.cssText =
+            `padding:${bodyPadding};overflow:auto;flex:1 1 auto;min-height:0;`;
         if (content) body.appendChild(content);
         el.appendChild(body);
 
@@ -2559,6 +2570,7 @@ export class WindowManager {
         const finish = () => {
             window.removeEventListener('mousemove', move);
             window.removeEventListener('mouseup', finish);
+            window.removeEventListener('blur', finish);
             shield.removeEventListener?.('mousemove', move);
             shield.removeEventListener?.('mouseup', finish);
             shield.remove();
@@ -2575,6 +2587,10 @@ export class WindowManager {
         shield.addEventListener('mouseup', finish);
         window.addEventListener('mousemove', move);
         window.addEventListener('mouseup', finish);
+        // A mouse release outside the app is not guaranteed to return to this
+        // window. Blur is the cancellation seam that prevents the full-screen
+        // guest shield from surviving an abandoned gesture.
+        window.addEventListener('blur', finish);
         return true;
     }
 
@@ -2775,23 +2791,23 @@ export class WindowManager {
             }
             .grid-window-resize-handle[data-edge="left"] {
                 top: 6px;
-                bottom: 10px;
+                bottom: ${WINDOW_EDGE_RESIZE_FRAME_INSET}px;
                 left: 0;
-                width: 7px;
+                width: ${WINDOW_EDGE_RESIZE_HANDLE_SIZE}px;
                 cursor: ew-resize;
             }
             .grid-window-resize-handle[data-edge="right"] {
                 top: 6px;
                 right: 0;
-                bottom: 16px;
-                width: 7px;
+                bottom: ${WINDOW_EDGE_RESIZE_FRAME_INSET}px;
+                width: ${WINDOW_EDGE_RESIZE_HANDLE_SIZE}px;
                 cursor: ew-resize;
             }
             .grid-window-resize-handle[data-edge="bottom"] {
-                right: 16px;
+                right: ${WINDOW_EDGE_RESIZE_FRAME_INSET}px;
                 bottom: 0;
-                left: 7px;
-                height: 7px;
+                left: ${WINDOW_EDGE_RESIZE_HANDLE_SIZE}px;
+                height: ${WINDOW_EDGE_RESIZE_HANDLE_SIZE}px;
                 cursor: ns-resize;
             }
             .grid-window[data-grid-window-maximized="true"] > .grid-window-resize-handle {

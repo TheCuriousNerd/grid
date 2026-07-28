@@ -453,13 +453,21 @@ test('managed windows resize from their left, right, and bottom edges', (t) => {
     assert.equal(win.resizeHandles.right.getAttribute('aria-label'), 'Resize window from right edge');
     assert.equal(win.resizeHandles.bottom.getAttribute('aria-label'), 'Resize window from bottom edge');
     assert.equal(win.el.style.resize, 'both', 'the native bottom-right corner remains available');
+    assert.match(
+        win.body.style.cssText,
+        /padding:10px 16px 16px/,
+        'resizable content stays nine pixels clear of the seven-pixel edge grips'
+    );
 
     win.resizeHandles.left.dispatch('mousedown', pointer(120));
     dispatchWindow('mousemove', pointer(80));
     assert.equal(win.el.style.width, '340px');
     assert.equal(win.el.style.left, '80px', 'left resizing keeps the desktop right edge fixed');
-    dispatchWindow('mouseup', pointer(80));
+    dispatchWindow('blur', {});
     assert.equal(win.resizeShield, null);
+    assert.equal(listeners.get('mousemove')?.size || 0, 0);
+    assert.equal(listeners.get('mouseup')?.size || 0, 0);
+    assert.equal(listeners.get('blur')?.size || 0, 0);
 
     win.resizeHandles.right.dispatch('mousedown', pointer(420));
     dispatchWindow('mousemove', pointer(460));
