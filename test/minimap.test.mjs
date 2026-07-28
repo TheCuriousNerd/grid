@@ -15,6 +15,7 @@ import {
     MINIMAP_WIDGET_KIND,
     Minimap,
     normalizeMinimapHeading,
+    normalizeMinimapWheelDelta,
     projectWorldToMinimap,
     resolveMinimapCenter
 } from '../src/modules/core/ui/Minimap.js';
@@ -212,6 +213,10 @@ test('world X/Z projection is north-up and clips to the circular range', () => {
     assert.deepEqual(normalizeMinimapHeading({ x: 0, z: -4 }), { x: 0, y: -1 });
     assert.deepEqual(normalizeMinimapHeading({ x: 3, z: 4 }), { x: 0.6, y: 0.8 });
     assert.deepEqual(normalizeMinimapHeading({ x: 0, z: 0 }), { x: 0, y: -1 });
+    assert.equal(normalizeMinimapWheelDelta(120, 0, 216), 120);
+    assert.equal(normalizeMinimapWheelDelta(3, 1, 216), 48);
+    assert.equal(normalizeMinimapWheelDelta(1, 2, 216), 216);
+    assert.equal(normalizeMinimapWheelDelta(Number.NaN, 0, 216), 0);
     assert.deepEqual(resolveMinimapCenter({
         camera: { position: { x: 50, z: 60 } },
         api: { getPlayerPose: () => ({ position: { x: 10, y: 2, z: 20 } }) }
@@ -496,7 +501,7 @@ test('minimap markers name themselves on hover and reuse the standard object men
 });
 
 test('minimap wheel zooms at the pointer, drag pans, and double-click resets the view', (t) => {
-    const { context } = installFakeDOM(t);
+    const { context, document } = installFakeDOM(t);
     const modules = new Map();
     modules.set('core.scene', {
         camera: {
@@ -547,6 +552,9 @@ test('minimap wheel zooms at the pointer, drag pans, and double-click resets the
 
     const minimap = new Minimap(grid, widgetManager);
     minimap.init();
+    assert.equal(minimap.canvas.tabIndex, 0);
+    assert.equal(minimap.canvas.getAttribute('aria-label').includes('centered on you'), false);
+    assert.match(minimap.canvas.getAttribute('aria-label'), /recenter on you/);
     const initialMarkerX = minimap._markers[0].x;
     const initialDraws = context.calls.clearRect;
 
@@ -565,22 +573,32 @@ test('minimap wheel zooms at the pointer, drag pans, and double-click resets the
 
     const rangeAfterZoom = minimap._viewRange;
     const panBeforeDrag = { ...minimap._pan };
+    const markerBeforeDrag = minimap._markers[0];
+    minimap.canvas.dispatch('pointermove', {
+        clientX: markerBeforeDrag.x,
+        clientY: markerBeforeDrag.y
+    });
+    assert.equal(minimap._hoveredId, 'east');
     const down = minimap.canvas.dispatch('pointerdown', {
         button: 0,
         pointerId: 7,
-        clientX: 100,
-        clientY: 100
+        clientX: markerBeforeDrag.x,
+        clientY: markerBeforeDrag.y
     });
     const move = minimap.canvas.dispatch('pointermove', {
         pointerId: 7,
-        clientX: 130,
-        clientY: 80
+        clientX: markerBeforeDrag.x + 30,
+        clientY: markerBeforeDrag.y - 20
     });
+    assert.equal(minimap._pointer, null);
+    assert.equal(minimap._hoveredId, null);
+    assert.equal(minimap.canvas.style.cursor, 'grabbing');
+    assert.equal(findAllByClass(document.body, 'grid-minimap__tooltip')[0]?.hidden, true);
     minimap.canvas.dispatch('pointerup', {
         button: 0,
         pointerId: 7,
-        clientX: 130,
-        clientY: 80
+        clientX: markerBeforeDrag.x + 30,
+        clientY: markerBeforeDrag.y - 20
     });
     assert.equal(down.defaultPrevented, true);
     assert.equal(move.defaultPrevented, true);
@@ -595,6 +613,22 @@ test('minimap wheel zooms at the pointer, drag pans, and double-click resets the
     assert.deepEqual(minimap._pan, { x: 0, z: 0 });
     assert.equal(widgetManager.subtitle, '60 units across · north up');
     assert.ok(Math.abs(minimap._markers[0].x - initialMarkerX) < 0.001);
+
+    const arrowRight = minimap.canvas.dispatch('keydown', { key: 'ArrowRight' });
+    assert.equal(arrowRight.defaultPrevented, true);
+    assert.ok(minimap._pan.x > 0, 'arrow keys should pan a focused minimap');
+    minimap.canvas.dispatch('keydown', { key: 'Home' });
+    assert.deepEqual(minimap._pan, { x: 0, z: 0 });
+
+    const controls = findAllByTag(widgetManager.widget._definition.content, 'button');
+    assert.deepEqual(
+        controls.map((button) => button.getAttribute('aria-label')),
+        ['Zoom out', 'Center map on you', 'Zoom in']
+    );
+    controls[2].dispatch('click');
+    assert.ok(minimap._viewRange < MINIMAP_RANGE, 'the focusable zoom-in control should work');
+    controls[1].dispatch('click');
+    assert.equal(minimap._viewRange, MINIMAP_RANGE);
 
     minimap.destroy();
 });
