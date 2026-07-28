@@ -1,11 +1,19 @@
-// Self-update for source checkouts.
+// Self-update: two channels.
 //
-// "Update" here means: fast-forward the local git checkout to its upstream,
-// reinstall dependencies when the lockfile changed, and rebuild the renderer
-// bundle when renderer sources changed. That is only meaningful when Grid is
-// running out of a git working tree — a packaged Electron app ships dist/ and
-// server/ inside its bundle with no .git, so the service reports itself
-// unsupported there instead of guessing.
+// The SOURCE channel fast-forwards a local git checkout to its upstream,
+// reinstalls dependencies when the lockfile changed, and rebuilds the
+// renderer bundle when renderer sources changed. That is only meaningful when
+// Grid is running out of a git working tree — a packaged Electron app ships
+// dist/ and server/ inside its bundle with no .git, so the source channel
+// reports itself unsupported there instead of guessing.
+//
+// The RELEASE channel compares this install's package.json version against
+// the newest GitHub Release of the repository named in package.json's
+// `repository` field. This service only CHECKS releases — downloading and
+// installing a packaged build is the Electron main process's job
+// (electron/release-updater.js), because only it holds app-replacement
+// authority. In a plain browser the renderer falls back to opening the
+// release page.
 //
 // Security posture, in order of importance:
 //   * These functions run child processes on the host machine. The HTTP routes
@@ -31,6 +39,55 @@ const BUILD_TIMEOUT_MS = 10 * 60_000;
 const MAX_OUTPUT_BYTES = 8 * 1024 * 1024;
 const MAX_LOG_LINES = 500;
 const MAX_CHANGELOG_ENTRIES = 50;
+const RELEASE_CHECK_TIMEOUT_MS = 30_000;
+const MAX_RELEASE_ASSETS = 20;
+const MAX_RELEASE_NOTES_CHARS = 4000;
+
+export const UPDATE_CHANNELS = Object.freeze(['auto', 'source', 'release']);
+
+// package.json `repository` in any of its documented spellings, reduced to a
+// GitHub owner/repo pair; null for anything that is not clearly GitHub.
+export function parseRepositorySlug(repository) {
+    const raw = typeof repository === 'string' ? repository : repository?.url;
+    if (typeof raw !== 'string' || !raw) return null;
+    let candidate = raw.trim()
+        .replace(/^git\+/, '')
+        .replace(/\.git$/, '');
+    let match = candidate.match(/^github:([^/]+)\/([^/]+)$/);
+    if (!match) match = candidate.match(/^(?:https?|git|ssh):\/\/(?:[^@/]+@)?github\.com\/([^/]+)\/([^/]+)/);
+    if (!match) match = candidate.match(/^git@github\.com:([^/]+)\/([^/]+)$/);
+    if (!match) match = candidate.match(/^([A-Za-z0-9-]+)\/([A-Za-z0-9._-]+)$/);
+    if (!match) return null;
+    return { owner: match[1], repo: match[2] };
+}
+
+// Dotted-numeric version compare with a basic pre-release rule: 1.2.3 beats
+// 1.2.3-beta, and pre-release tags compare lexically. Returns -1/0/1.
+export function compareVersions(a, b) {
+    const parse = (value) => {
+        const text = String(value ?? '').trim().replace(/^v/i, '');
+        const [core, ...pre] = text.split('-');
+        return {
+            parts: core.split('.').map((part) => {
+                const numeric = Number.parseInt(part, 10);
+                return Number.isFinite(numeric) ? numeric : 0;
+            }),
+            pre: pre.join('-')
+        };
+    };
+    const left = parse(a);
+    const right = parse(b);
+    const length = Math.max(left.parts.length, right.parts.length);
+    for (let i = 0; i < length; i++) {
+        const l = left.parts[i] ?? 0;
+        const r = right.parts[i] ?? 0;
+        if (l !== r) return l < r ? -1 : 1;
+    }
+    if (left.pre === right.pre) return 0;
+    if (!left.pre) return 1;
+    if (!right.pre) return -1;
+    return left.pre < right.pre ? -1 : 1;
+}
 
 // Paths whose changes the running server/Electron process cannot pick up
 // without a restart.
@@ -61,11 +118,27 @@ function classifyChangedFiles(files) {
     return result;
 }
 
-export function createUpdateService({ repoRoot, logger = console } = {}) {
+export function createUpdateService({ repoRoot, logger = console, fetchImpl = null } = {}) {
     const root = path.resolve(repoRoot || process.cwd());
     // .git is a directory in a normal clone and a file in a worktree; both are
     // a usable checkout.
     const isCheckout = fs.existsSync(path.join(root, '.git'));
+    const fetchFn = fetchImpl || globalThis.fetch;
+
+    // This install's own identity for the release channel: the version and
+    // repository slug of the package.json it runs from (in a packaged app
+    // that is the bundled app's package.json).
+    function readPackageInfo() {
+        try {
+            const parsed = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'));
+            return {
+                version: typeof parsed?.version === 'string' ? parsed.version : null,
+                slug: parseRepositorySlug(parsed?.repository)
+            };
+        } catch {
+            return { version: null, slug: null };
+        }
+    }
 
     // npm is invoked through its own executable name and resolved from PATH.
     // Windows ships npm as a .cmd shim that execFile cannot start directly.
@@ -76,6 +149,7 @@ export function createUpdateService({ repoRoot, logger = console } = {}) {
     const state = {
         phase: 'idle', // idle | checking | updating
         lastCheck: null,
+        lastReleaseCheck: null,
         job: null,
         lastJob: null
     };
@@ -168,17 +242,118 @@ export function createUpdateService({ repoRoot, logger = console } = {}) {
         });
     }
 
-    async function check() {
+    // The release channel is a read-only HTTPS lookup against the GitHub
+    // Releases API; nothing here downloads or installs. Release downloads
+    // need the repository's releases to be publicly reachable (or the
+    // Electron updater configured with credentials).
+    async function checkReleases() {
+        const checkedAt = new Date().toISOString();
+        const info = readPackageInfo();
+        if (!info.slug) {
+            return {
+                channel: 'release', supported: false,
+                reason: 'no-repository-config',
+                detail: "package.json has no GitHub `repository` entry",
+                checkedAt
+            };
+        }
+        if (typeof fetchFn !== 'function') {
+            return { channel: 'release', supported: false, reason: 'fetch-unavailable', checkedAt };
+        }
+        let response;
+        try {
+            response = await fetchFn(
+                `https://api.github.com/repos/${info.slug.owner}/${info.slug.repo}/releases/latest`,
+                {
+                    headers: {
+                        Accept: 'application/vnd.github+json',
+                        'X-GitHub-Api-Version': '2022-11-28',
+                        'User-Agent': 'grid-self-update'
+                    },
+                    signal: AbortSignal.timeout(RELEASE_CHECK_TIMEOUT_MS)
+                }
+            );
+        } catch (error) {
+            const result = {
+                channel: 'release', supported: true,
+                appVersion: info.version,
+                reason: 'release-check-failed',
+                detail: String(error?.message || error).slice(0, 500),
+                checkedAt
+            };
+            state.lastReleaseCheck = result;
+            return result;
+        }
+        if (response.status === 404) {
+            const result = {
+                channel: 'release', supported: true,
+                appVersion: info.version,
+                reason: 'no-releases',
+                detail: `${info.slug.owner}/${info.slug.repo} has no published releases (or they are not publicly visible)`,
+                checkedAt
+            };
+            state.lastReleaseCheck = result;
+            return result;
+        }
+        if (!response.ok) {
+            const result = {
+                channel: 'release', supported: true,
+                appVersion: info.version,
+                reason: 'release-check-failed',
+                detail: `GitHub returned ${response.status}`,
+                checkedAt
+            };
+            state.lastReleaseCheck = result;
+            return result;
+        }
+        const release = await response.json();
+        const latest = {
+            tag: String(release?.tag_name || '').slice(0, 100),
+            name: String(release?.name || release?.tag_name || '').slice(0, 200),
+            publishedAt: typeof release?.published_at === 'string' ? release.published_at : null,
+            url: typeof release?.html_url === 'string' ? release.html_url.slice(0, 500) : null,
+            notes: String(release?.body || '').slice(0, MAX_RELEASE_NOTES_CHARS),
+            assets: (Array.isArray(release?.assets) ? release.assets : [])
+                .slice(0, MAX_RELEASE_ASSETS)
+                .map((asset) => ({
+                    name: String(asset?.name || '').slice(0, 200),
+                    size: Number.isFinite(asset?.size) ? asset.size : null,
+                    url: typeof asset?.browser_download_url === 'string'
+                        ? asset.browser_download_url.slice(0, 500)
+                        : null
+                }))
+        };
+        const result = {
+            channel: 'release',
+            supported: true,
+            appVersion: info.version,
+            latest,
+            newer: info.version !== null && !!latest.tag &&
+                compareVersions(latest.tag, info.version) > 0,
+            checkedAt
+        };
+        state.lastReleaseCheck = result;
+        return result;
+    }
+
+    function resolveChannel(channel) {
+        if (channel === 'source' || channel === 'release') return channel;
+        return isCheckout ? 'source' : 'release';
+    }
+
+    async function check({ channel = 'auto' } = {}) {
+        if (resolveChannel(channel) === 'release') return await checkReleases();
         const support = await supported();
-        if (!support.supported) return { ...support, checkedAt: new Date().toISOString() };
+        if (!support.supported) return { channel: 'source', ...support, checkedAt: new Date().toISOString() };
         if (state.phase !== 'idle') {
-            return { supported: true, busy: state.phase, checkedAt: new Date().toISOString() };
+            return { channel: 'source', supported: true, busy: state.phase, checkedAt: new Date().toISOString() };
         }
         state.phase = 'checking';
         try {
             const target = await resolveUpstream();
             if (!target.upstream) {
                 const result = {
+                    channel: 'source',
                     supported: true,
                     branch: target.branch,
                     upstream: null,
@@ -192,6 +367,7 @@ export function createUpdateService({ repoRoot, logger = console } = {}) {
             const fetch = await git(['fetch', '--quiet', remote]);
             if (!fetch.ok) {
                 const result = {
+                    channel: 'source',
                     supported: true,
                     branch: target.branch,
                     upstream: target.upstream,
@@ -204,6 +380,7 @@ export function createUpdateService({ repoRoot, logger = console } = {}) {
             }
             const comparison = await compareWithUpstream(target.upstream);
             const result = {
+                channel: 'source',
                 supported: true,
                 branch: target.branch,
                 upstream: target.upstream,
@@ -418,13 +595,27 @@ export function createUpdateService({ repoRoot, logger = console } = {}) {
     }
 
     async function getStatus() {
+        const info = readPackageInfo();
         const support = await supported();
+        const shared = {
+            appVersion: info.version,
+            repository: info.slug ? `${info.slug.owner}/${info.slug.repo}` : null,
+            defaultChannel: resolveChannel('auto'),
+            channels: {
+                source: support.supported
+                    ? { supported: true }
+                    : { supported: false, reason: support.reason },
+                release: { configured: !!info.slug }
+            },
+            lastReleaseCheck: state.lastReleaseCheck
+        };
         if (!support.supported) {
-            return { ...support, phase: 'idle' };
+            return { ...support, ...shared, phase: state.phase };
         }
         const [head, target] = await Promise.all([headInfo(), resolveUpstream()]);
         return {
             supported: true,
+            ...shared,
             phase: state.phase,
             branch: target.branch,
             upstream: target.upstream,

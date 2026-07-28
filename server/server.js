@@ -11,7 +11,7 @@ import crypto from 'crypto';
 import { Transform } from 'stream';
 import { pipeline } from 'stream/promises';
 import { createAddonHost, isExpectedGridBrowserRequest } from './addons.js';
-import { createUpdateService } from './update.js';
+import { createUpdateService, UPDATE_CHANNELS } from './update.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DATA_DIR_LOCK_FILE = '.grid-server.lock';
@@ -536,9 +536,16 @@ async function startServerLocked(preferredPort, DATA_DIR, staticDir, releaseData
             res.status(500).json({ error: 'Update status failed' });
         }
     });
-    app.post('/api/update/check', async (_req, res) => {
+    // The one accepted parameter is a closed channel enum — it selects which
+    // fixed read-only check runs (git fetch vs a GitHub Releases lookup) and
+    // never reaches a command line.
+    app.post('/api/update/check', async (req, res) => {
+        const channel = req.body?.channel;
+        if (channel !== undefined && !UPDATE_CHANNELS.includes(channel)) {
+            return res.status(400).json({ error: 'Unknown update channel' });
+        }
         try {
-            res.json(await updateService.check());
+            res.json(await updateService.check({ channel }));
         } catch (error) {
             console.error('[Update] Check failed:', error);
             res.status(500).json({ error: 'Update check failed' });

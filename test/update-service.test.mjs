@@ -9,7 +9,11 @@ import { promisify } from 'node:util';
 
 process.env.GRID_DISABLE_P2P = 'true';
 
-import { createUpdateService } from '../server/update.js';
+import {
+    compareVersions,
+    createUpdateService,
+    parseRepositorySlug
+} from '../server/update.js';
 import { startServer } from '../server/server.js';
 import { resolveServerApiBase } from '../src/core/serverEndpoint.js';
 
@@ -49,6 +53,8 @@ async function makeRepos(t) {
     await writeFileDeep(workDir, 'package.json', JSON.stringify({
         name: 'grid-update-fixture',
         private: true,
+        version: '0.0.1',
+        repository: 'github:example/grid-update-fixture',
         scripts: { build: 'node -e "process.exit(0)"' }
     }, null, 2));
     await writeFileDeep(workDir, 'README.md', 'fixture\n');
@@ -273,10 +279,170 @@ test('update routes answer the local renderer and refuse foreign origins', async
     });
     assert.equal(rebound.status, 403);
 
+    // The one accepted check parameter is a closed enum; anything else is a
+    // 400, never a command.
+    const badChannel = await new Promise((resolve, reject) => {
+        const outgoing = http.request({
+            hostname: '127.0.0.1',
+            port: started.port,
+            path: '/api/update/check',
+            method: 'POST',
+            headers: { Origin: 'http://localhost:5173', 'Content-Type': 'application/json' }
+        }, (response) => {
+            const chunks = [];
+            response.on('data', (chunk) => chunks.push(chunk));
+            response.on('end', () => resolve({
+                status: response.statusCode,
+                body: Buffer.concat(chunks).toString('utf8')
+            }));
+        });
+        outgoing.once('error', reject);
+        outgoing.end(JSON.stringify({ channel: 'evil; rm -rf /' }));
+    });
+    assert.equal(badChannel.status, 400);
+    assert.match(badChannel.body, /Unknown update channel/);
+
     // The service is exported for direct use; the HTTP surface is the same
     // instance.
     assert.ok(started.updateService);
     assert.equal(typeof started.updateService.getStatus, 'function');
+});
+
+// --- Release channel ---------------------------------------------------------
+
+test('compareVersions orders dotted versions with pre-release rules', () => {
+    assert.equal(compareVersions('1.2.3', '1.2.3'), 0);
+    assert.equal(compareVersions('v1.2.3', '1.2.3'), 0);
+    assert.equal(compareVersions('1.2.10', '1.2.9'), 1);
+    assert.equal(compareVersions('0.1.0', '0.0.9'), 1);
+    assert.equal(compareVersions('1.0.0', '1.0'), 0);
+    assert.equal(compareVersions('1.0.0-beta.1', '1.0.0'), -1);
+    assert.equal(compareVersions('1.0.0-beta.2', '1.0.0-beta.1'), 1);
+    assert.equal(compareVersions('v0.0.1', '0.0.0'), 1);
+});
+
+test('parseRepositorySlug reads the documented repository spellings', () => {
+    assert.deepEqual(parseRepositorySlug('github:TheCuriousNerd/grid'),
+        { owner: 'TheCuriousNerd', repo: 'grid' });
+    assert.deepEqual(parseRepositorySlug('TheCuriousNerd/grid'),
+        { owner: 'TheCuriousNerd', repo: 'grid' });
+    assert.deepEqual(parseRepositorySlug({ type: 'git', url: 'https://github.com/TheCuriousNerd/grid.git' }),
+        { owner: 'TheCuriousNerd', repo: 'grid' });
+    assert.deepEqual(parseRepositorySlug('git+https://github.com/a/b.git'),
+        { owner: 'a', repo: 'b' });
+    assert.deepEqual(parseRepositorySlug('git@github.com:a/b.git'),
+        { owner: 'a', repo: 'b' });
+    assert.equal(parseRepositorySlug('https://gitlab.com/a/b'), null);
+    assert.equal(parseRepositorySlug(undefined), null);
+});
+
+// A packaged-install stand-in: a directory with a package.json but no .git.
+async function makePackagedRoot(t, { version = '0.1.0', repository = 'github:TheCuriousNerd/grid' } = {}) {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'grid-update-packaged-'));
+    t.after(() => fs.rm(dir, { recursive: true, force: true }));
+    const pkg = { name: 'grid', version };
+    if (repository) pkg.repository = repository;
+    await fs.writeFile(path.join(dir, 'package.json'), JSON.stringify(pkg));
+    return dir;
+}
+
+function releaseResponse(release, status = 200) {
+    return {
+        ok: status >= 200 && status < 300,
+        status,
+        json: async () => release
+    };
+}
+
+test('a packaged install defaults to the release channel and detects a newer release', async (t) => {
+    const root = await makePackagedRoot(t, { version: '0.1.0' });
+    const requested = [];
+    const update = createUpdateService({
+        repoRoot: root,
+        logger: quietLogger,
+        fetchImpl: async (url) => {
+            requested.push(url);
+            return releaseResponse({
+                tag_name: 'v0.2.0',
+                name: 'Grid 0.2.0',
+                published_at: '2026-07-01T00:00:00Z',
+                html_url: 'https://github.com/TheCuriousNerd/grid/releases/tag/v0.2.0',
+                body: 'notes',
+                assets: [{ name: 'Grid-0.2.0.dmg', size: 123, browser_download_url: 'https://example.com/grid.dmg' }]
+            });
+        }
+    });
+
+    const status = await update.getStatus();
+    assert.equal(status.supported, false, 'the source channel is unsupported without .git');
+    assert.equal(status.defaultChannel, 'release');
+    assert.equal(status.appVersion, '0.1.0');
+    assert.equal(status.repository, 'TheCuriousNerd/grid');
+    assert.equal(status.channels.release.configured, true);
+
+    const checked = await update.check({ channel: 'auto' });
+    assert.equal(checked.channel, 'release');
+    assert.equal(checked.newer, true);
+    assert.equal(checked.latest.tag, 'v0.2.0');
+    assert.equal(checked.latest.assets.length, 1);
+    assert.match(requested[0], /repos\/TheCuriousNerd\/grid\/releases\/latest/);
+
+    const after = await update.getStatus();
+    assert.equal(after.lastReleaseCheck.latest.tag, 'v0.2.0');
+});
+
+test('release check reports current, missing releases, and missing config honestly', async (t) => {
+    const current = createUpdateService({
+        repoRoot: await makePackagedRoot(t, { version: '0.2.0' }),
+        logger: quietLogger,
+        fetchImpl: async () => releaseResponse({ tag_name: 'v0.2.0', html_url: 'https://x', assets: [] })
+    });
+    const same = await current.check({ channel: 'release' });
+    assert.equal(same.newer, false);
+
+    const noReleases = createUpdateService({
+        repoRoot: await makePackagedRoot(t),
+        logger: quietLogger,
+        fetchImpl: async () => releaseResponse(null, 404)
+    });
+    const missing = await noReleases.check({ channel: 'release' });
+    assert.equal(missing.reason, 'no-releases');
+
+    const noConfig = createUpdateService({
+        repoRoot: await makePackagedRoot(t, { repository: null }),
+        logger: quietLogger,
+        fetchImpl: async () => { throw new Error('must not be called'); }
+    });
+    const unconfigured = await noConfig.check({ channel: 'release' });
+    assert.equal(unconfigured.supported, false);
+    assert.equal(unconfigured.reason, 'no-repository-config');
+
+    const offline = createUpdateService({
+        repoRoot: await makePackagedRoot(t),
+        logger: quietLogger,
+        fetchImpl: async () => { throw new Error('network unreachable'); }
+    });
+    const failed = await offline.check({ channel: 'release' });
+    assert.equal(failed.reason, 'release-check-failed');
+    assert.match(failed.detail, /network unreachable/);
+});
+
+test('a git checkout keeps the source channel as default but can check releases explicitly', async (t) => {
+    const { installDir } = await makeRepos(t);
+    const update = createUpdateService({
+        repoRoot: installDir,
+        logger: quietLogger,
+        fetchImpl: async () => releaseResponse({ tag_name: 'v9.9.9', html_url: 'https://x', assets: [] })
+    });
+    const status = await update.getStatus();
+    assert.equal(status.defaultChannel, 'source');
+
+    const sourceCheck = await update.check();
+    assert.equal(sourceCheck.channel, 'source');
+
+    const releaseCheck = await update.check({ channel: 'release' });
+    assert.equal(releaseCheck.channel, 'release');
+    assert.equal(releaseCheck.newer, true, 'v9.9.9 beats the fixture version 0.0.1');
 });
 
 // --- Renderer endpoint resolution ------------------------------------------
