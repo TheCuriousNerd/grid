@@ -5,6 +5,7 @@ import {
     InputController,
     isEditableKeyboardTarget,
     isInteractiveKeyboardTarget,
+    isMobileKeyboardProxy,
     keyboardEventTargetsEditableUI,
     keyboardEventTargetsInteractiveUI
 } from '../src/modules/core/input/InputController.js';
@@ -457,6 +458,37 @@ test('input interaction guard recognizes native, contenteditable, and nested ARI
     assert.equal(keyboardEventTargetsInteractiveUI({ target: body }, { activeElement: body }), false);
     assert.equal(keyboardEventTargetsEditableUI({ target: body }, { activeElement: input }), true);
     assert.equal(keyboardEventTargetsEditableUI({ target: body }, { activeElement: button }), false);
+});
+
+test('the mobile keyboard proxy feeds Grid bindings instead of suppressing them', (t) => {
+    const previousWindow = globalThis.window;
+    const previousDocument = globalThis.document;
+    const fakeWindow = new FakeWindow();
+    const proxy = target('INPUT', {
+        attributes: { 'data-grid-mobile-keyboard-proxy': 'true' }
+    });
+    globalThis.window = fakeWindow;
+    globalThis.document = { activeElement: proxy };
+    const controller = new InputController();
+    t.after(() => {
+        controller.dispose();
+        if (previousWindow === undefined) delete globalThis.window;
+        else globalThis.window = previousWindow;
+        if (previousDocument === undefined) delete globalThis.document;
+        else globalThis.document = previousDocument;
+    });
+
+    assert.equal(isMobileKeyboardProxy(proxy), true);
+    assert.equal(isInteractiveKeyboardTarget(proxy), false);
+    assert.equal(isEditableKeyboardTarget(proxy), false);
+    assert.equal(keyboardEventTargetsInteractiveUI({ target: proxy }), false);
+    assert.equal(keyboardEventTargetsEditableUI({ target: proxy }), false);
+
+    fakeWindow.dispatch('keydown', { code: 'KeyW', target: proxy, repeat: false });
+    assert.equal(controller.keys.forward, true,
+        'software keyboard keydown reaches the normal world binding');
+    fakeWindow.dispatch('keyup', { code: 'KeyW', target: proxy });
+    assert.equal(controller.keys.forward, false);
 });
 
 test('a focused browser panel suppresses world actions on its own', () => {

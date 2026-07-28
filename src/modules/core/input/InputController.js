@@ -11,6 +11,7 @@
 // while a panel is focused bypasses the routing entirely and would otherwise
 // walk the avatar while the user types.
 const BROWSER_PANEL_SELECTOR = 'webview,[data-grid-browser-host]';
+const MOBILE_KEYBOARD_PROXY_ATTRIBUTE = 'data-grid-mobile-keyboard-proxy';
 
 const INTERACTIVE_KEYBOARD_SELECTOR = [
     'input',
@@ -39,8 +40,21 @@ function isBrowserPanelTarget(element) {
     return element.hasAttribute?.('data-grid-browser-host') === true;
 }
 
+// The mobile keyboard launcher focuses a real text control because iOS only
+// exposes its software keyboard to an editable element focused directly from a
+// user gesture. It is not a text field from Grid's point of view: its sole job
+// is to turn software-keyboard key events back into the same shortcuts a
+// physical keyboard sends.
+export function isMobileKeyboardProxy(element) {
+    if (!element || typeof element !== 'object') return false;
+    if (element.getAttribute?.(MOBILE_KEYBOARD_PROXY_ATTRIBUTE) === 'true') return true;
+    const owner = element.closest?.(`[${MOBILE_KEYBOARD_PROXY_ATTRIBUTE}="true"]`);
+    return owner?.getAttribute?.(MOBILE_KEYBOARD_PROXY_ATTRIBUTE) === 'true';
+}
+
 export function isInteractiveKeyboardTarget(element) {
     if (!element || typeof element !== 'object') return false;
+    if (isMobileKeyboardProxy(element)) return false;
     if (element.isContentEditable) return true;
     if (isBrowserPanelTarget(element)) return true;
     const tagName = String(element.tagName || '').toLowerCase();
@@ -51,6 +65,7 @@ export function isInteractiveKeyboardTarget(element) {
 
 export function isEditableKeyboardTarget(element) {
     if (!element || typeof element !== 'object') return false;
+    if (isMobileKeyboardProxy(element)) return false;
     if (element.isContentEditable) return true;
     if (isBrowserPanelTarget(element)) return true;
     const tagName = String(element.tagName || '').toLowerCase();
