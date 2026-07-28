@@ -412,6 +412,38 @@ contextBridge.exposeInMainWorld('gridDesktop', Object.freeze({
         }
     }),
 
+    // Relaunch the desktop app, used by core.update after a self-update
+    // touched server/electron code the running process cannot pick up. Main
+    // revalidates the sender; nothing about the relaunch is parameterized.
+    async relaunchApp() {
+        return await ipcRenderer.invoke('grid:relaunch');
+    },
+
+    // Packaged-build updates (core.update's release channel). A closed verb
+    // set; main owns download/install authority and revalidates the sender.
+    releaseUpdates: Object.freeze({
+        async state() {
+            return await ipcRenderer.invoke('grid:release-update', { action: 'state' });
+        },
+        async check() {
+            return await ipcRenderer.invoke('grid:release-update', { action: 'check' });
+        },
+        async download() {
+            return await ipcRenderer.invoke('grid:release-update', { action: 'download' });
+        },
+        async install() {
+            return await ipcRenderer.invoke('grid:release-update', { action: 'install' });
+        },
+        onState(callback) {
+            if (typeof callback !== 'function') return () => {};
+            const handler = (_event, state) => {
+                try { callback(state); } catch { /* listener's problem */ }
+            };
+            ipcRenderer.on('grid:release-update-state', handler);
+            return () => ipcRenderer.removeListener('grid:release-update-state', handler);
+        }
+    }),
+
     async startMissingFileSearch(targets) {
         if (Array.isArray(targets) && targets.length > 10_000) {
             throw new Error('Too many missing files were supplied');

@@ -21,6 +21,8 @@ import CoreChat from '../modules/core/chat/index.js';
 import CoreAudio from '../modules/core/audio/index.js';
 import CoreAssets from '../modules/core/assets/index.js';
 import CoreConsole from '../modules/core/console/index.js';
+import CoreLegacy from '../modules/core/legacy/index.js';
+import CoreUpdate from '../modules/core/update/index.js';
 
 // Dev-only hot module replacement: editing a core module (or anything it
 // imports) hot-swaps it in the running world via reloadModule instead of
@@ -58,6 +60,8 @@ if (import.meta.hot) {
         ['core.inventory', '../modules/core/inventory/index.js'],
         ['core.browser', '../modules/core/browser/index.js'],
         ['core.voice', '../modules/core/voice/index.js'],
+        ['core.legacy', '../modules/core/legacy/index.js'],
+        ['core.update', '../modules/core/update/index.js'],
     ];
 
     // Serialize reloads: a shared file (e.g. Entity.js) can invalidate
@@ -137,6 +141,13 @@ export class Engine {
 
         // Phase 5: Voice
         await this.modules.loadModule('core.voice', CoreVoice);
+
+        // Maintenance leaf modules, last: core.legacy registers the migration
+        // catalog (other modules' registrations survive its reloads), and
+        // core.update only talks to the backend's loopback-guarded
+        // /api/update routes and to core.console/core.ui.
+        await this.modules.loadModule('core.legacy', CoreLegacy);
+        await this.modules.loadModule('core.update', CoreUpdate);
 
         // Phase 6: User-installed external modules (persisted via
         // `mod install <url>`). Loaded after core so they can depend on

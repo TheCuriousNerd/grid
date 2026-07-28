@@ -108,6 +108,26 @@ respectively.
 - `net discoverable on|off`
 - `net disconnect <user> --yes`
 
+## Maintenance
+
+| Command | Purpose |
+|---|---|
+| `legacy scan` | Detect which deprecated data formats this install still carries. |
+| `legacy list` | Describe every registered legacy surface and what retiring it unlocks. |
+| `legacy migrate <id\|all>` | Run the safe unattended migrations. Report-only entries (for example a plaintext identity, which needs a password at the profile gate) are listed, never forced. |
+| `update` / `update status` | Show the install's version, channel, checkout state, and last check results. |
+| `update check` | Check the active channel: fetch the upstream branch and list new commits, or compare against the newest GitHub release. |
+| `update apply` | Commits channel: fast-forward the checkout, reinstall dependencies when they changed, and rebuild the renderer bundle when its sources changed (refuses a dirty tree or diverged history). Releases channel: download and install the new packaged build, or open the release page when the build cannot replace itself. |
+| `update restart` | Relaunch the desktop app (or reload the page) to finish an applied update. |
+| `update auto on\|off` | Toggle the periodic background update check. |
+| `update channel auto\|commits\|releases` | Choose the update channel. Auto follows commits on a git checkout and releases on a packaged build. |
+
+The backend performs the privileged commit-channel steps behind loopback-only
+routes, so only this machine's own renderer can trigger them. Replacing a
+packaged build is the Electron main process's authority (electron-updater);
+the portable Windows build and unsigned macOS builds cannot self-replace and
+fall back to the release download page.
+
 ## Extension commands
 
 Modules should register commands with ownership and help metadata so console
