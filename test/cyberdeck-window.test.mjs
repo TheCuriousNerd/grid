@@ -4192,6 +4192,40 @@ test('Cyberdeck General exposes the machine-wide Mobile access switch', async (t
     assert.equal(harness.notifications.at(-1), 'Mobile access: on');
 });
 
+test('Cyberdeck Mobile access stays synchronized across every open General pane', async (t) => {
+    const harness = settingsHarness(t, { mobileAccess: false });
+    const firstPane = createGeneralPane(harness.grid);
+    const secondPane = createGeneralPane(harness.grid);
+    await Promise.all([firstPane._ready, secondPane._ready]);
+
+    const firstBox = firstPane.querySelector('.cyb-mobile-access-toggle');
+    const secondBox = secondPane.querySelector('.cyb-mobile-access-toggle');
+    firstBox.checked = true;
+    firstBox.dispatch('change');
+    await flush();
+
+    assert.equal(firstBox.checked, true);
+    assert.equal(secondBox.checked, true,
+        'a placed or second desktop copy follows the confirmed machine-wide state');
+
+    secondBox.checked = false;
+    secondBox.dispatch('change');
+    await flush();
+
+    assert.deepEqual(harness.mobileAccessCalls, [true, false]);
+    assert.equal(firstBox.checked, false,
+        'the first copy follows a later change made in the second copy');
+    assert.equal(secondBox.checked, false);
+
+    firstPane._dispose();
+    secondBox.checked = true;
+    secondBox.dispatch('change');
+    await flush();
+    assert.equal(firstBox.checked, false,
+        'a pane releases its synchronization listener when it leaves');
+    assert.equal(secondBox.checked, true);
+});
+
 test('Cyberdeck Mobile access hides when unsupported and reverts refused writes', async (t) => {
     const unsupported = settingsHarness(t);
     const unsupportedPane = createGeneralPane(unsupported.grid);
