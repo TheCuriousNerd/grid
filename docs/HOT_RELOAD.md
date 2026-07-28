@@ -470,15 +470,25 @@ Constraints:
 - Every external source or URL load is risk-scanned before it is evaluated
   (`src/core/ModuleScanner.js`). The scan is a lexical heuristic over the
   exact bytes — it flags code that can run source outside the review (eval,
-  dynamic import, script injection), capture input/media/clipboard/location,
-  talk to the network, bypass `grid.storage` or the scoped facade, touch
-  Grid's own persistence keys, or resist reading (obfuscation/minification).
-  Findings never block a load: they are recorded per id
-  (`modules.getScanResult(id)`), emitted as `module:scan`, summarized on the
-  console, shown in the Cyberdeck review popup and as row badges, and
+  dynamic import, remote static import/re-export, script injection), capture
+  input/media/clipboard/location, talk to the network, bypass `grid.storage`
+  or the scoped facade, touch Grid's own persistence keys, or resist reading
+  (obfuscation/minification). Findings never block a load: they are recorded
+  per id (`modules.getScanResult(id)`), emitted as `module:scan`, summarized
+  on the console, shown in the Cyberdeck review popup and as row badges, and
   printable with `mod scan <id>` (which evaluates nothing). Absence of
   findings is not a safety guarantee; installing remains the user's
   decision.
+  Two properties of the lexer are load bearing for the scan and should stay
+  that way. Comments and literal string/template TEXT never reach the rules,
+  so prose mentioning `eval` cannot raise a finding; a template's `${…}`
+  interpolations, which *are* executable, are lexed into per-interpolation
+  token lists and scanned. Keeping one list per interpolation is deliberate:
+  the rules read neighbouring tokens to resolve chains like `document.cookie`,
+  and a shared list would let `` `${a.b}${c}` `` invent a chain the source
+  does not contain. What the scan still cannot follow is aliasing
+  (`const f = window['fe' + 'tch']`) — hence obfuscation being a reported
+  finding rather than something the scanner tries to defeat.
 
 A complete working example ships at `public/modules/hello-grid.js`
 (`mod install /modules/hello-grid.js` in dev) — it demonstrates the

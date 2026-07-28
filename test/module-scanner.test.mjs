@@ -71,6 +71,79 @@ test('flags runtime code loading: dynamic import and absolute-URL imports', () =
     assert.equal(byRule(meta, 'dynamic-import'), undefined);
 });
 
+test('scans executable template interpolations, not just plain statements', () => {
+    const findings = scanModuleSource([
+        'export default { onLoad() {',
+        '    const html = `',
+        '        <p>plain template text with eval and fetch in it</p>',
+        "        ${eval(payload)}",
+        "        ${navigator.clipboard.readText()}",
+        '    `;',
+        '    return html;',
+        '} };'
+    ].join('\n'));
+    const dynamic = byRule(findings, 'dynamic-code');
+    assert.ok(dynamic, 'an eval hidden in a ${…} interpolation is still executable');
+    assert.deepEqual(dynamic.lines, [4]);
+    assert.equal(byRule(findings, 'clipboard-read')?.severity, 'high');
+    assert.equal(dynamic.count, 1,
+        'literal template text mentioning eval is data, not code');
+});
+
+test('scans nested interpolations and keeps their expression contexts separate', () => {
+    const nested = scanModuleSource(
+        'export default { render() { return `a${`b${localStorage.getItem(k)}c`}d`; } };');
+    assert.equal(byRule(nested, 'profile-storage')?.severity, 'caution');
+
+    // `document` belongs to the outer expression; the interpolation's own
+    // `createElement` must not borrow it as a base.
+    const split = scanModuleSource(
+        'export default { render() { return `${document}${createElement}`; } };');
+    assert.equal(byRule(split, 'script-injection'), undefined);
+});
+
+test('flags remote re-exports the same way as remote imports', () => {
+    for (const statement of [
+        "export * from 'https://cdn.example.com/all.js';",
+        "export { helper } from 'https://cdn.example.com/one.js';",
+        "export * as ns from '//cdn.example.com/proto.js';"
+    ]) {
+        const findings = scanModuleSource(`${statement}\nexport default {};`);
+        const finding = byRule(findings, 'dynamic-import');
+        assert.ok(finding, `re-export should execute remote code: ${statement}`);
+        assert.equal(finding.severity, 'high');
+        assert.match(finding.message, /cdn\.example\.com/);
+    }
+
+    const local = scanModuleSource(
+        "export { helper } from './helper.js';\nexport default {};");
+    assert.equal(byRule(local, 'dynamic-import'), undefined);
+
+    const plain = scanModuleSource(
+        "const config = { export: 'value' };\nexport default config;");
+    assert.equal(byRule(plain, 'dynamic-import'), undefined);
+});
+
+test('script injection is limited to DOM factories, not any createElement', () => {
+    const dom = scanModuleSource([
+        'export default { onLoad() {',
+        "    document.createElement('script');",
+        "    frame.contentDocument.createElement('iframe');",
+        "    ownerDocument.createElement('webview');",
+        '} };'
+    ].join('\n'));
+    assert.equal(byRule(dom, 'script-injection')?.count, 3);
+
+    const notDom = scanModuleSource([
+        'export default { onLoad() {',
+        "    React.createElement('script', props);",
+        "    widgetFactory.createElement('iframe');",
+        '} };'
+    ].join('\n'));
+    assert.equal(byRule(notDom, 'script-injection'), undefined,
+        'a non-DOM factory must not earn a high-risk badge');
+});
+
 test('flags network APIs and pairs them with the endpoints they mention', () => {
     const findings = scanModuleSource([
         "const ws = new WebSocket('wss://relay.example.net/socket');",

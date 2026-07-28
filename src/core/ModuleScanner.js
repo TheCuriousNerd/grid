@@ -14,14 +14,29 @@
 
 // A deliberately small lexer for pre-install inspection. It does not execute
 // or transform source; it only recognizes identifiers, punctuation, and
-// quoted strings while skipping comments and template literals.
+// quoted strings while skipping comments and template literal TEXT.
+//
+// A template's `${…}` interpolations are executable code, so they are lexed
+// too — recursively, into the template token's `parts`. Keeping them off the
+// main stream is deliberate: an interpolation is its own expression context,
+// and callers that walk the stream positionally (manifest-id extraction,
+// unsupported-import detection) must not see brace-unbalanced fragments of
+// one spliced into their scan.
 export function inspectModuleTokens(source) {
+    return lexTokens(source, 0, false).tokens;
+}
+
+// `stopAtInterpolationEnd` makes the lexer return at the `}` that closes an
+// interpolation, leaving it unconsumed for the template branch to check.
+function lexTokens(source, start, stopAtInterpolationEnd) {
     const tokens = [];
     const isStart = (char) => /[A-Za-z_$]/.test(char);
     const isPart = (char) => /[A-Za-z0-9_$]/.test(char);
-    let index = 0;
+    let index = start;
+    let braceDepth = 0;
     while (index < source.length) {
         const char = source[index];
+        if (stopAtInterpolationEnd && char === '}' && braceDepth === 0) break;
         if (/\s/.test(char)) {
             index++;
             continue;
@@ -101,19 +116,40 @@ export function inspectModuleTokens(source) {
             continue;
         }
         if (char === '`') {
-            const start = index++;
+            const templateStart = index++;
+            // One token list PER interpolation: `${a.b}${c}` holds two
+            // unrelated expressions, and letting a rule read across the
+            // boundary would invent chains that are not in the source.
+            const parts = [];
             let closed = false;
             while (index < source.length) {
-                const next = source[index++];
+                const next = source[index];
                 if (next === '\\') {
+                    index += 2;
+                    continue;
+                }
+                if (next === '`') {
                     index++;
-                } else if (next === '`') {
                     closed = true;
                     break;
                 }
+                if (next === '$' && source[index + 1] === '{') {
+                    index += 2;
+                    const inner = lexTokens(source, index, true);
+                    parts.push(inner.tokens);
+                    index = inner.index;
+                    if (source[index] !== '}') {
+                        throw new Error('Module source contains an unterminated template literal');
+                    }
+                    index++;
+                    continue;
+                }
+                index++;
             }
             if (!closed) throw new Error('Module source contains an unterminated template literal');
-            tokens.push({ type: 'template', value: null, start, end: index });
+            tokens.push({
+                type: 'template', value: null, start: templateStart, end: index, parts
+            });
             continue;
         }
         if (isStart(char)) {
@@ -127,10 +163,12 @@ export function inspectModuleTokens(source) {
             });
             continue;
         }
+        if (char === '{') braceDepth++;
+        else if (char === '}') braceDepth--;
         tokens.push({ type: 'punctuation', value: char, start: index, end: index + 1 });
         index++;
     }
-    return tokens;
+    return { tokens, index };
 }
 
 // Severity vocabulary, most severe first. 'high' marks capabilities that
@@ -301,6 +339,13 @@ function bareOrGlobal(tokens, index) {
     return GLOBAL_BASES.has(baseBefore(tokens, index));
 }
 
+// `document`, `ownerDocument`, `contentDocument`, `doc`, `frameDoc`, … — the
+// bases a real DOM factory call is reached through. A bare call has no base.
+function isDocumentBase(base) {
+    if (base === null) return true;
+    return /^(.*[a-z])?doc(ument)?$/i.test(base);
+}
+
 function truncateLiteral(value, max = 40) {
     return value.length > max ? `${value.slice(0, max)}…` : value;
 }
@@ -355,10 +400,19 @@ export function scanModuleSource(source) {
     let sawLongEncodedLiteral = false;
     let decoderOffset = -1; // first atob/fromCharCode, only meaningful with a payload
 
+    // Every rule runs over one expression context at a time: the module body,
+    // then each template interpolation's own token list. Neighbour lookups
+    // (`tokens[index - 1]`) therefore never cross an interpolation boundary.
+    const inspect = (tokens) => {
     for (let index = 0; index < tokens.length; index++) {
         const token = tokens[index];
         const next = tokens[index + 1];
 
+        if (token.type === 'template') {
+            // Literal template text is data; `${…}` bodies are code.
+            for (const interpolation of token.parts || []) inspect(interpolation);
+            continue;
+        }
         if (token.type === 'string') {
             const value = token.value;
             if (value === 'installedModules' || value === 'disabledModules' ||
@@ -403,29 +457,30 @@ export function scanModuleSource(source) {
                     record('dynamic-import', token.start, 'import(…)');
                     break;
                 }
-                // Static import/re-export of an absolute URL executes remote
-                // code the pin does not cover. (Relative/bare specifiers fail
-                // to resolve from Grid's blob imports; the Cyberdeck already
-                // explains that as a compatibility problem.)
-                for (let cursor = index + 1; cursor < tokens.length; cursor++) {
-                    const part = tokens[cursor];
-                    if (part.value === ';' || part.value === ')') break;
-                    if (part.type === 'string') {
-                        if (/^(https?:)?\/\//i.test(part.value)) {
-                            record('dynamic-import', token.start,
-                                `import from '${truncateLiteral(part.value)}'`);
-                        }
-                        break;
-                    }
+                recordRemoteSpecifier(tokens, index, 'import');
+                break;
+            case 'export':
+                // `export * from '…'` and `export { x } from '…'` fetch and
+                // execute the remote module exactly like an import does.
+                if (previous?.value === '.') break;
+                if (next?.value === '*' || next?.value === '{') {
+                    recordRemoteSpecifier(tokens, index, 'export');
                 }
                 break;
-            case 'createElement':
-                if (next?.value === '(' && tokens[index + 2]?.type === 'string' &&
-                    INJECTED_ELEMENTS.has(tokens[index + 2].value.toLowerCase())) {
-                    record('script-injection', token.start,
-                        `createElement('${tokens[index + 2].value.toLowerCase()}')`);
+            case 'createElement': {
+                // Only DOM factories inject markup. A module's own
+                // `factory.createElement('script')` (or React's) would
+                // otherwise wear a high-risk badge it has not earned, and a
+                // badge users learn to dismiss protects nobody.
+                const base = baseBefore(tokens, index);
+                const created = next?.value === '(' && tokens[index + 2]?.type === 'string'
+                    ? tokens[index + 2].value.toLowerCase()
+                    : null;
+                if (created && isDocumentBase(base) && INJECTED_ELEMENTS.has(created)) {
+                    record('script-injection', token.start, `createElement('${created}')`);
                 }
                 break;
+            }
             case 'srcdoc':
                 record('script-injection', token.start, 'srcdoc');
                 break;
@@ -545,6 +600,28 @@ export function scanModuleSource(source) {
                 break;
         }
     }
+    };
+
+    // A static `import`/`export … from` whose specifier is an absolute URL
+    // runs code the reviewed bytes and their integrity pin do not cover.
+    // (Relative and bare specifiers cannot resolve from Grid's blob imports
+    // at all; the Cyberdeck already explains that as a compatibility problem.)
+    function recordRemoteSpecifier(tokens, index, keyword) {
+        for (let cursor = index + 1; cursor < tokens.length; cursor++) {
+            const part = tokens[cursor];
+            if (part.value === ';' || part.value === ')') break;
+            if (part.type !== 'string') continue;
+            // `import 'url'` and `export … from 'url'` both land here; an
+            // intervening string can only be the specifier itself.
+            if (/^(https?:)?\/\//i.test(part.value)) {
+                record('dynamic-import', tokens[index].start,
+                    `${keyword} from '${truncateLiteral(part.value)}'`);
+            }
+            break;
+        }
+    }
+
+    inspect(tokens);
 
     // Raw-text heuristics run even when tokenization failed — obfuscated
     // source is exactly the kind most likely to defeat the lexer.
