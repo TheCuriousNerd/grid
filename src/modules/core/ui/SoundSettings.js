@@ -437,10 +437,16 @@ function appendCameraTest(section, cameraSelect, { say }) {
     section.append(row, preview);
 
     let stream = null;
-    const stop = () => {
-        for (const track of stream?.getTracks?.() || []) {
+    let disposed = false;
+    let requestGeneration = 0;
+    const stopTracks = (target) => {
+        for (const track of target?.getTracks?.() || []) {
             try { track.stop(); } catch { /* already ended */ }
         }
+    };
+    const stop = () => {
+        requestGeneration++;
+        stopTracks(stream);
         stream = null;
         preview.srcObject = null;
         preview.hidden = true;
@@ -454,26 +460,35 @@ function appendCameraTest(section, cameraSelect, { say }) {
         }
         const media = globalThis.navigator?.mediaDevices;
         if (typeof media?.getUserMedia !== 'function') return;
+        const generation = ++requestGeneration;
         button.disabled = true;
         try {
             const deviceId = normalizeDeviceId(cameraSelect.value);
-            stream = await media.getUserMedia({
+            const nextStream = await media.getUserMedia({
                 audio: false,
                 video: deviceId ? { deviceId: { exact: deviceId } } : true
             });
+            if (disposed || generation !== requestGeneration) {
+                stopTracks(nextStream);
+                return;
+            }
+            stream = nextStream;
             preview.srcObject = stream;
             preview.hidden = false;
             button.textContent = 'Stop camera test';
             await preview.play?.();
         } catch (error) {
             stop();
-            say(`Camera unavailable: ${error?.message || error}`, 4000);
+            if (!disposed) say(`Camera unavailable: ${error?.message || error}`, 4000);
         } finally {
-            button.disabled = false;
+            if (!disposed) button.disabled = false;
         }
     });
 
-    return stop;
+    return () => {
+        disposed = true;
+        stop();
+    };
 }
 
 /**

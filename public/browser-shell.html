@@ -389,7 +389,10 @@
     const persistSession = () => {
         if (!state?.initialized) return;
         const ordinary = state.tabs.filter((tab) => !tab.incognito && safeUrl(tab.url));
-        if (!ordinary.length) return;
+        if (!ordinary.length) {
+            localStorage.removeItem(scopeKey('session'));
+            return;
+        }
         const active = activeTab();
         const activeIndex = Math.max(0, ordinary.findIndex((tab) => tab.id === active?.id));
         writeJson('session', {

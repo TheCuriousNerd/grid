@@ -17,6 +17,12 @@
 
 import { isLoopbackHostname } from './browser-urls.js';
 
+// Electron 43 exposes desktop-capture loopback audio only on Windows. Keep the
+// platform decision pure so the main-process picker and its tests cannot drift.
+export function supportsBrowsedDisplayLoopback(platform = process.platform) {
+    return platform === 'win32';
+}
+
 // A PAC script that sends anything resolving to a loopback (or unspecified)
 // address to a proxy that does not exist, and everything else DIRECT.
 //

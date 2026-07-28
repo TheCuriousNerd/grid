@@ -65,6 +65,16 @@ test('desktop browser shell exposes the panel feature set and valid chrome code'
     assert.match(html, /slider\.value = '0'/);
     assert.match(html, /bridge\.onPageActivated\(\(\) => closeDrawer\(\)\)/);
     assert.match(html, /restoreRequested \? readJson\('session'/);
+    assert.match(
+        html,
+        /if \(!ordinary\.length\) \{\s*localStorage\.removeItem\(scopeKey\('session'\)\)/
+    );
+});
+
+test('external browser reports a failed explicit window action in its tab state', async () => {
+    const source = await fs.readFile(path.join(root, 'electron/browser-windows.js'), 'utf8');
+    assert.match(source, /const opened = openExplicitWindow\(/);
+    assert.match(source, /if \(!opened && tab\) \{\s*tab\.lastError = 'Could not open a new browser window'/);
 });
 
 test('desktop shell bridge stays narrow while supporting tab chrome events', async () => {

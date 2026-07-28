@@ -847,12 +847,16 @@ export function setupExternalBrowserWindows({
                     contents.setZoomLevel(tab.zoom);
                 }
                 break;
-            case 'new-window':
-                openExplicitWindow(
+            case 'new-window': {
+                const opened = openExplicitWindow(
                     shell,
                     sanitizeBrowserUrl(payload.url) || contents?.getURL() || tab?.pendingUrl
                 );
+                if (!opened && tab) {
+                    tab.lastError = 'Could not open a new browser window';
+                }
                 break;
+            }
             case 'pop-in':
                 popInTab(shell, tab);
                 break;

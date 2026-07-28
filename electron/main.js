@@ -11,7 +11,10 @@ import {
     setupBrowserPanels
 } from './browser-panels.js';
 import { normalizeBrowserProfileScope } from './browser-partitions.js';
-import { createBrowsedSessionHardener } from './browser-session.js';
+import {
+    createBrowsedSessionHardener,
+    supportsBrowsedDisplayLoopback
+} from './browser-session.js';
 import {
     configureWebAuthnPlatformAuthenticator,
     installWebAuthnAccountPicker
@@ -93,6 +96,8 @@ async function requestBrowsedMediaPermission({
 
 async function requestBrowsedDisplayMedia({ origin, request, context = 'browser' }) {
     if (typeof origin !== 'string' || origin === '') return null;
+    const audioRequested = request?.audioRequested === true;
+    const shareSystemAudio = audioRequested && supportsBrowsedDisplayLoopback();
     const sources = await desktopCapturer.getSources({
         types: ['screen'],
         thumbnailSize: { width: 0, height: 0 }
@@ -112,7 +117,9 @@ async function requestBrowsedDisplayMedia({ origin, request, context = 'browser'
         message: `Choose a screen to share with ${origin}`,
         detail: `${shared ? 'This request came from a shared browser. ' : ''}`
             + 'Nothing is shared until you choose a screen.'
-            + (request?.audioRequested ? ' The site also requested system audio.' : '')
+            + (shareSystemAudio
+                ? ' The selected screen will include system audio.'
+                : audioRequested ? ' System audio is unavailable on this platform.' : '')
     };
     const result = parent && !parent.isDestroyed()
         ? await dialog.showMessageBox(parent, options)
@@ -121,7 +128,7 @@ async function requestBrowsedDisplayMedia({ origin, request, context = 'browser'
     if (!source) return null;
     return {
         video: source,
-        ...(request?.audioRequested ? { audio: 'loopback' } : {})
+        ...(shareSystemAudio ? { audio: 'loopback' } : {})
     };
 }
 
