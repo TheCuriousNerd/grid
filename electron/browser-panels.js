@@ -181,7 +181,12 @@ function maybeClearEphemeralJar(released) {
     if (!registry || registry.countForPartition(PANEL_PARTITION) > 0) return;
     // Memoized: this returns the session hardened at setup, never a fresh one.
     const ses = deps?.hardenBrowsedSession?.(PANEL_PARTITION, {});
+    // Storage AND cache. Electron removes the HTTP cache separately, and this
+    // jar is reused by the NEXT incognito tab in the same run — so leaving the
+    // cache behind would carry one incognito session's responses into the
+    // next, which is exactly what closing the last one promises not to do.
     void Promise.resolve(ses?.clearStorageData?.()).catch(() => {});
+    void Promise.resolve(ses?.clearCache?.()).catch(() => {});
 }
 
 function releaseSharedPartition(record) {

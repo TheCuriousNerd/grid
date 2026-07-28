@@ -21,7 +21,7 @@
 // edges filed off: this IS Chromium, so it presents as Chrome, consistently,
 // in the UA string and in the client-hint metadata that accompanies it.
 //
-// CCD's `Emulation.setUserAgentOverride` is what makes that consistency
+// CDP's `Emulation.setUserAgentOverride` is what makes that consistency
 // possible: it sets `navigator.userAgent`, `navigator.userAgentData` and the
 // `Sec-CH-UA*` request headers from one description, so they cannot disagree.
 // `session.setUserAgent` alone changes only the string and leaves the metadata
@@ -40,7 +40,11 @@ export function chromeUserAgentMetadata({
     majorVersion,
     fullVersion,
     platform = process.platform,
-    architecture = process.arch
+    architecture = process.arch,
+    // Windows sets this only for a 32-bit process running under 64-bit
+    // Windows, which is the sole way to tell WOW64 from a natively 32-bit
+    // host — `process.arch` reports `ia32` for both.
+    wow64Marker = process.env.PROCESSOR_ARCHITEW6432 || ''
 } = {}) {
     if (!majorVersion) return null;
     const brands = [
@@ -67,10 +71,15 @@ export function chromeUserAgentMetadata({
         // value is what a privacy-preserving browser reports anyway.
         platformVersion: platform === 'darwin' ? '15.0.0' : platform === 'win32' ? '15.0.0' : '',
         architecture: architecture === 'arm64' || architecture === 'arm' ? 'arm' : 'x86',
-        bitness: '64',
+        // Derived, not assumed: `build:win` still publishes a 32-bit target
+        // (Electron 43 is the last major that does), and a 32-bit runtime
+        // claiming 64 would recreate exactly the kind of self-contradiction
+        // this whole module exists to remove.
+        bitness: architecture === 'ia32' || architecture === 'arm' ? '32' : '64',
         model: '',
         mobile: false,
-        wow64: false
+        // True only for a 32-bit process on 64-bit Windows.
+        wow64: platform === 'win32' && architecture === 'ia32' && wow64Marker !== ''
     };
 }
 
@@ -96,7 +105,8 @@ export async function applyBrowsedIdentity(guest, {
     userAgent,
     fullChromeVersion = process.versions?.chrome || '',
     platform = process.platform,
-    architecture = process.arch
+    architecture = process.arch,
+    wow64Marker = process.env.PROCESSOR_ARCHITEW6432 || ''
 } = {}) {
     if (!guest || guest.isDestroyed?.()) return { applied: false, reason: 'no guest' };
     const versions = chromeVersionsFromUserAgent(userAgent, fullChromeVersion);
@@ -116,7 +126,8 @@ export async function applyBrowsedIdentity(guest, {
             userAgentMetadata: chromeUserAgentMetadata({
                 ...versions,
                 platform,
-                architecture
+                architecture,
+                wow64Marker
             })
         });
         return { applied: true };

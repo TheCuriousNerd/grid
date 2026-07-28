@@ -1119,6 +1119,7 @@ test('an incognito tab is ephemeral and leaves no session, history or zoom recor
         'a tab parked on a sign-in page leaves no restorable session entry');
     bridge.push('surface-1', { url: 'https://example.com/kept', title: 'Kept' });
     await new Promise((resolve) => setTimeout(resolve, 450));
+
     assert.equal(readBrowsingHistory(grid).some((entry) => /secret/.test(entry.url)), false,
         'the incognito visit must not enter history');
 
@@ -1184,6 +1185,35 @@ test('right-clicking back or forward walks several pages at once', async (t) => 
     });
     await content.button('Back').fire('contextmenu');
     assert.deepEqual(content.findAll((node) => node.getAttribute('role') === 'menuitem'), []);
+
+    await content._gridBrowserPanel.release();
+});
+
+test('an unwritable active tab does not reshuffle which tab reopens', async (t) => {
+    const { grid } = createStorageGrid();
+    globalThis.grid = grid;
+    t.after(() => { delete globalThis.grid; });
+    const doc = createPanelDocument();
+    const bridge = createPanelBridge();
+    const content = buildBrowserGuestContent({ url: 'https://first.example/' }, doc, bridge);
+    await settle();
+
+    // Two ordinary tabs, then an incognito one on top — so the active tab is
+    // one that is never written to the session record.
+    await content.button('New tab — right-click for a new incognito tab').fire('click');
+    await settle();
+    await (await browserMenuItem(content, 'New incognito tab')).fire('click');
+    await settle();
+    bridge.push('surface-1', { url: 'https://first.example/' });
+    bridge.push('surface-2', { url: 'https://second.example/' });
+    bridge.push('surface-3', { url: 'https://secret.example/' });
+    await new Promise((resolve) => setTimeout(resolve, 450));
+
+    const session = readPanelSession(grid);
+    assert.deepEqual(session.tabs, ['https://first.example/', 'https://second.example/']);
+    // The nearest restorable tab before the incognito one — NOT index 0, which
+    // would mean opening an incognito tab silently moved the user's place.
+    assert.equal(session.activeIndex, 1);
 
     await content._gridBrowserPanel.release();
 });

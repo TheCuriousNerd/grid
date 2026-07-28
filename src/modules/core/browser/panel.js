@@ -272,17 +272,26 @@ export function buildBrowserGuestContent(
         // dead flow's error page.
         const restorable = panel.tabs.filter((tab) => tab.url && !tab.incognito
             && !isSignInFlowUrl(tab.url));
+        // Which of those to reopen on. When the active tab is itself one that
+        // is never written — an incognito tab, or one parked on a sign-in
+        // page — falling back to index 0 would silently reshuffle the panel:
+        // merely switching to an incognito tab would make a restart reopen on
+        // the FIRST tab rather than where the user was working. So the nearest
+        // restorable tab before the active one stands in for it.
+        const activePosition = panel.tabs.findIndex((tab) => tab.id === panel.activeId);
+        let activeIndex = restorable.findIndex((tab) => tab.id === panel.activeId);
+        if (activeIndex === -1) {
+            activeIndex = 0;
+            for (const [index, tab] of restorable.entries()) {
+                if (panel.tabs.indexOf(tab) < activePosition) activeIndex = index;
+            }
+        }
+        const session = { tabs: restorable.map((tab) => tab.url), activeIndex };
         if (scope) {
-            writePlacedTabs(scope, {
-                tabs: restorable.map((tab) => tab.url),
-                activeIndex: Math.max(0, restorable.findIndex((tab) => tab.id === panel.activeId))
-            });
+            writePlacedTabs(scope, session);
             return;
         }
-        writePanelSession({
-            tabs: restorable.map((tab) => tab.url),
-            activeIndex: Math.max(0, restorable.findIndex((tab) => tab.id === panel.activeId))
-        });
+        writePanelSession(session);
     };
 
     // Releasing a tab's guest. A surface whose create() is still in flight has no
