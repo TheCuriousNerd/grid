@@ -80,6 +80,10 @@ const NO_MEDIA_STATE = Object.freeze({ media: false, playing: false, kind: null 
 // elements and component runtimes rather than on entity data, so it has to be
 // polled; the equalizer animation itself is CSS and needs no frame work.
 const MEDIA_ACTIVITY_INTERVAL = 0.25;
+// Component startup/update failures do not emit a dedicated status event.
+// Poll the cheap status summaries at a bounded cadence so issue badges and an
+// active Problem Items filter do not stay stale between authored changes.
+const ISSUE_STATUS_INTERVAL = 0.5;
 
 const TYPE_ICONS = {
     'core:cube': '⬛',
@@ -587,7 +591,7 @@ export function describeEntityIssues(entity, {
     }
 
     if (entity.type === 'core:file') {
-        const state = String(entity.data?.state || '').toLocaleLowerCase();
+        const state = String(entity.data?.state || '').toLowerCase();
         if (state === 'remote') add('File content is not available locally');
         else if (state === 'unavailable') add('File content is unavailable');
         else if (state === 'failed') add('File transfer failed');
@@ -608,7 +612,7 @@ export function describeEntityIssues(entity, {
                 continue;
             }
             if (!status) continue;
-            const state = String(status.state || '').toLocaleLowerCase();
+            const state = String(status.state || '').toLowerCase();
             if (!['error', 'unknown', 'unsupported', 'missing', 'blocked'].includes(state)
                 && !status.error) continue;
             add(status.message || status.error ||
@@ -626,6 +630,7 @@ export class ObjectsMenu {
         this.manualOrder = [];
         this._refreshTimer = null;
         this._mediaElapsed = 0;
+        this._issueElapsed = 0;
         this._presenceApi = null;
         this._filesApi = null;
         this._localSelection = new Map();
@@ -664,6 +669,7 @@ export class ObjectsMenu {
         this.grid.modules.on('entity:removed', this._refreshHandler);
         this.grid.modules.on('entity:changed', this._refreshHandler);
         this.grid.modules.on('component:changed', this._refreshHandler);
+        this.grid.modules.on('component:definitions-changed', this._refreshHandler);
         this.grid.modules.on('space:loaded', this._refreshHandler);
         this.grid.modules.on('layer:changed', this._refreshHandler);
         this.grid.modules.on('context:changed', this._refreshHandler);
@@ -1834,15 +1840,26 @@ export class ObjectsMenu {
         const roots = [...document.querySelectorAll('.objects-menu-root')];
         if (!roots.length) return;
 
-        const currentById = new Map(
-            this._getCurrentEntities().map((entity) => [String(entity.id), entity])
-        );
+        const current = this._getCurrentEntities();
+        const currentById = new Map(current.map((entity) => [String(entity.id), entity]));
         this._hoverHighlight?.helper?.update?.();
         const selection = this._selectionMap();
-        this._mediaElapsed += Math.max(0, Number(deltaTime) || 0);
+        const elapsed = Math.max(0, Number(deltaTime) || 0);
+        this._mediaElapsed += elapsed;
+        this._issueElapsed += elapsed;
         const refreshMedia = this._mediaElapsed >= MEDIA_ACTIVITY_INTERVAL;
         if (refreshMedia) this._mediaElapsed = 0;
+        const refreshIssues = this._issueElapsed >= ISSUE_STATUS_INTERVAL;
+        if (refreshIssues) this._issueElapsed = 0;
+        const issueSignature = refreshIssues
+            ? this._issueSignature(current, currentById)
+            : null;
         for (const root of roots) {
+            if (refreshIssues
+                && root._objectsMenuState?.issueSignature !== issueSignature) {
+                this._renderRoot(root);
+                continue;
+            }
             let selectedCount = 0;
             for (const row of root.querySelectorAll('.objects-menu-row')) {
                 const entity = currentById.get(String(row.dataset.entityId));
@@ -2200,6 +2217,16 @@ export class ObjectsMenu {
         });
     }
 
+    _issueSignature(current, currentById = null, issuesById = null) {
+        const records = (current || []).map((entity) => {
+            const id = String(entity.id);
+            const issues = issuesById?.get(id)
+                || this._entityIssues(entity, currentById);
+            return [id, issues];
+        });
+        return JSON.stringify(records);
+    }
+
     _getCurrentEntities() {
         const entities = this.grid.modules.get('core.entities');
         const all = entities?.api?.getAll?.() || [];
@@ -2308,6 +2335,8 @@ export class ObjectsMenu {
                 this._entityIssues(entity, currentById)
             ])
         );
+        root._objectsMenuState.issueSignature =
+            this._issueSignature(current, currentById, issuesById);
         const filtered = sortObjectMenuEntities(
             current.filter((entity) =>
                 this._categoryEnabled(getEntityCategory(entity))

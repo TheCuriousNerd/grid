@@ -3129,7 +3129,7 @@ test('entity issue descriptions cover missing rendering, file content, parents, 
     () => {
         const entity = makeEntity('broken', 'core:file', { name: 'Broken model' });
         delete entity.mesh;
-        entity.data.state = 'unavailable';
+        entity.data.state = 'UNAVAILABLE';
         entity.data.components = [{
             id: 'missing-renderer',
             type: 'ext.example:model-renderer',
@@ -3382,6 +3382,42 @@ test('Objects View can isolate missing or errored items and labels their issues'
     assert.match(root.querySelector('.objects-menu-summary-scope').textContent, /problem items/);
     assert.equal(harness.storageWrites.at(-1).value.issuesOnly, true);
 });
+
+test('Problem Items refreshes on component definitions and bounded runtime status polling',
+    async (t) => {
+        const object = makeEntity('runtime-object', 'core:cube', { name: 'Runtime Object' });
+        object.data.components = [{
+            id: 'runtime-component',
+            type: 'ext.example:runtime',
+            properties: {}
+        }];
+        let status = { state: 'ready', message: '' };
+        const harness = createHarness(t, { entities: [object], activeIds: [object.id] });
+        harness.modulesById.set('core.components', {
+            api: {
+                getComponentStatus() {
+                    return status;
+                }
+            }
+        });
+        const root = harness.menu._buildOptions().content;
+        harness.document.body.appendChild(root);
+        harness.menu._updatePreferences({ issuesOnly: true });
+        assert.equal(root.querySelector('.objects-menu-row'), null);
+
+        status = { state: 'ERROR', message: 'Runtime failed to start' };
+        harness.grid.modules.emit('component:definitions-changed', {});
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        assert.equal(root.querySelector('.objects-menu-row')?.dataset.entityId, object.id);
+        assert.match(
+            root.querySelector('.objects-menu-issue-badge')?.title || '',
+            /failed to start/
+        );
+
+        status = { state: 'ready', message: '' };
+        harness.menu.update(0.5);
+        assert.equal(root.querySelector('.objects-menu-row'), null);
+    });
 
 test('Library has persistent sort and grid/list controls', (t) => {
     const harness = createHarness(t);
