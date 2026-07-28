@@ -301,10 +301,45 @@ export class ProfileManager {
     // True/false when the backend answered; null when it could not (an older
     // server, or no reachable transport), which hides the gate's switch.
     async readMobileAccess() {
+        const settings = await this.readMobileAccessInfo();
+        return settings === null ? null : settings.mobileAccess === true;
+    }
+
+    // The insecure-context screen uses the same read-only document to show
+    // the exact companion HTTPS port and the per-install CA download. Keep
+    // this optional so an older backend still gets the proxy guidance.
+    async readMobileAccessInfo() {
         if (typeof this.transport?.loadAppSettings !== 'function') return null;
         try {
             const settings = await this.transport.loadAppSettings();
-            return settings?.mobileAccess === true;
+            const localHttps = settings?.localHttps;
+            return {
+                mobileAccess: settings?.mobileAccess === true,
+                localHttps: Number.isInteger(localHttps?.port)
+                    && localHttps.port > 0
+                    && localHttps.port <= 65535
+                    && typeof localHttps.caPath === 'string'
+                    ? {
+                        port: localHttps.port,
+                        caPath: localHttps.caPath,
+                        caFingerprint: typeof localHttps.caFingerprint === 'string'
+                            ? localHttps.caFingerprint
+                            : '',
+                        certificateHosts: {
+                            dns: Array.isArray(localHttps.certificateHosts?.dns)
+                                ? localHttps.certificateHosts.dns
+                                    .filter((value) => typeof value === 'string')
+                                    .slice(0, 64)
+                                : [],
+                            ips: Array.isArray(localHttps.certificateHosts?.ips)
+                                ? localHttps.certificateHosts.ips
+                                    .filter((value) => typeof value === 'string')
+                                    .slice(0, 64)
+                                : []
+                        }
+                    }
+                    : null
+            };
         } catch {
             return null;
         }
