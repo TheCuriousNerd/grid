@@ -13,6 +13,7 @@ import { ObjectsMenu } from './ObjectsMenu.js';
 import { HelpMenu } from './HelpMenu.js';
 import { HelpRegistry } from './HelpRegistry.js';
 import { SettingsRegistry } from './SettingsRegistry.js';
+import { ModuleActionsRegistry } from './ModuleActionsRegistry.js';
 import { CyberdeckWindow } from './CyberdeckWindow.js';
 import { FriendsWindow } from './FriendsWindow.js';
 import { PartyHUD } from './PartyHUD.js';
@@ -54,6 +55,10 @@ export default {
         // Every settings section is foreign — a module that did not itself
         // reload never re-registers, so all of them cross the swap.
         this.settingsRegistry.init(ctx?.previousState?.settingsSections);
+
+        this.moduleActionsRegistry = new ModuleActionsRegistry(grid);
+        // Same contract: every launcher action is foreign and crosses the swap.
+        this.moduleActionsRegistry.init(ctx?.previousState?.moduleActions);
 
         this.minimap = new Minimap(grid, this.widgetManager);
         this.minimap.init();
@@ -126,6 +131,9 @@ export default {
         this.api.openHelpPage = this.api.openHelpPage.bind(this);
         this.api.registerSettingsSection = this.api.registerSettingsSection.bind(this);
         this.api.listSettingsSections = this.api.listSettingsSections.bind(this);
+        this.api.registerModuleAction = this.api.registerModuleAction.bind(this);
+        this.api.listModuleActions = this.api.listModuleActions.bind(this);
+        this.api.runModuleAction = this.api.runModuleAction.bind(this);
         this.api.unregisterWidgetKind = this.api.unregisterWidgetKind.bind(this);
         this.api.createWidget = this.api.createWidget.bind(this);
         this.api.getWidget = this.api.getWidget.bind(this);
@@ -297,11 +305,15 @@ export default {
         const settingsSections = reloading && this.settingsRegistry
             ? this.settingsRegistry.captureState()
             : null;
+        const moduleActions = reloading && this.moduleActionsRegistry
+            ? this.moduleActionsRegistry.captureState()
+            : null;
 
         // Reverse creation order; each destroy is isolated so one broken
         // component can't leave the rest of the UI half-alive.
         const components = [
             this.partyHUD, this.friendsWindow, this.cyberdeck, this.helpMenu,
+            this.moduleActionsRegistry,
             this.settingsRegistry, this.helpRegistry, this.objectsMenu,
             this.worldInteractions, this.chatPanel, this.contextMenu,
             this.spaceMap, this.pushToTalkWidget, this.fpsCounter, this.minimap,
@@ -316,19 +328,20 @@ export default {
             }
         }
         this.partyHUD = this.friendsWindow = this.cyberdeck = this.helpMenu = this.helpRegistry = this.objectsMenu = null;
-        this.settingsRegistry = null;
+        this.settingsRegistry = this.moduleActionsRegistry = null;
         this.worldInteractions = this.chatPanel = this.contextMenu = null;
         this.spaceMap = this.pushToTalkWidget = this.fpsCounter = null;
         this.minimap = this.widgetManager = this.windowManager = null;
         this.mainMenu = this.manager = null;
 
-        if (windowKinds || widgetState || helpPages || settingsSections) {
+        if (windowKinds || widgetState || helpPages || settingsSections || moduleActions) {
             return {
                 windowKinds,
                 windowKindDuplicateParams,
                 widgetState,
                 helpPages,
-                settingsSections
+                settingsSections,
+                moduleActions
             };
         }
     },
@@ -489,6 +502,25 @@ export default {
 
         listSettingsSections() {
             return this.settingsRegistry.listSummaries();
+        },
+
+        // Contribute launcher actions to the module's own Cyberdeck → Modules
+        // row: the top action becomes the row's launch button and every action
+        // is offered in the row's right-click menu. Callers must pass
+        // { owner: grid.moduleId } and track the returned disposer with
+        // ctx.use, exactly like registerHelpPage. run() receives nothing and
+        // must close over the module's own scoped grid; it is only invoked
+        // while the owner is ACTIVE.
+        registerModuleAction(action, options) {
+            return this.moduleActionsRegistry.registerAction(action, options);
+        },
+
+        listModuleActions() {
+            return this.moduleActionsRegistry.listSummaries();
+        },
+
+        runModuleAction(id) {
+            return this.moduleActionsRegistry.runAction(id);
         },
 
         unregisterWidgetKind(kind) {

@@ -1034,6 +1034,25 @@ const aiDev = {
         );
         ctx.use(commandDisposer);
 
+        // The same entry points from the module's own Cyberdeck → Modules
+        // row: the primary action is the row's launch button, and both appear
+        // in the row's right-click menu.
+        ctx.use(ui?.registerModuleAction?.({
+            id: `${grid.moduleId}:open`,
+            label: 'Open AI Dev',
+            icon: '⌁',
+            description: 'Open the private Codex development surface',
+            primary: true,
+            run: () => this.open({ mode: 'module' })
+        }, { owner: grid.moduleId }));
+        ctx.use(ui?.registerModuleAction?.({
+            id: `${grid.moduleId}:open-repo`,
+            label: 'Open repo workspace',
+            icon: '⌁',
+            description: 'Open AI Dev against the repository workspace',
+            run: () => this.open({ mode: 'repo' })
+        }, { owner: grid.moduleId }));
+
         grid.modules.on('entity:removed', ({ id }) => {
             if (id === this.embodimentId) this.embodimentId = null;
         });
