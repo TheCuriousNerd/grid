@@ -3538,7 +3538,7 @@ export class CyberdeckWindow {
             rect.left,
             rect.bottom + 4,
             pages.slice(0, 12).map((page) => ({
-                label: page.title,
+                label: `Help page: ${page.title}`,
                 icon: page.icon || '📖',
                 action: () => open(page)
             }))
@@ -3964,7 +3964,7 @@ export class CyberdeckWindow {
                 if (items.length) items.push({ separator: true });
                 for (const page of helpPages.slice(0, 12)) {
                     items.push({
-                        label: page.title,
+                        label: `Help page: ${page.title}`,
                         icon: page.icon || '📖',
                         action: () => this._openModuleManual([page], el)
                     });
@@ -3972,6 +3972,22 @@ export class CyberdeckWindow {
             }
             if (!row.isCore) {
                 if (items.length) items.push({ separator: true });
+                if (row.installed) {
+                    items.push({
+                        label: 'Rescan source',
+                        icon: '🔍',
+                        action: () => void this._rescanModule(row)
+                    });
+                }
+                if (row.installed &&
+                    (row.state === 'active' || row.state === 'disabled')) {
+                    items.push({
+                        label: 'Stop now (keep installed)',
+                        icon: '⏹',
+                        action: () => void this._moduleOp(() =>
+                            this.grid.modules.unloadModule(row.id))
+                    });
+                }
                 items.push({
                     label: `Clear related data for ${row.id}…`,
                     icon: '🧹',
@@ -4040,6 +4056,14 @@ export class CyberdeckWindow {
         }
 
         if (!row.isCore) {
+            if (row.installed &&
+                (row.state === 'active' || row.state === 'disabled')) {
+                actions.appendChild(actionBtn(
+                    '⏹',
+                    'Stop now — fully unload this session, keep installed, and leave the next-launch setting unchanged',
+                    () => this._moduleOp(() => this.grid.modules.unloadModule(row.id))
+                ));
+            }
             // Uninstall drops the persisted entry too; a loaded-but-not-
             // installed external is just unloaded.
             actions.appendChild(actionBtn('🗑', row.installed ? 'Uninstall' : 'Unload', (btn) => {
@@ -4105,6 +4129,16 @@ export class CyberdeckWindow {
             el.append(dot, main, actions);
         }
         return el;
+    }
+
+    async _rescanModule(row) {
+        await this._moduleOp(async () => {
+            const result = await this.grid.modules.rescanInstalled(row.id);
+            this._notify(
+                `${row.id} rescan complete — ${summarizeScanFindings(result.findings)}`,
+                4000
+            );
+        });
     }
 
     async _clearModuleData(row) {

@@ -1086,9 +1086,11 @@ test('right-clicking an external module exposes a confirmed related-data reset',
     const event = row.dispatch('contextmenu', { clientX: 12, clientY: 34 });
     assert.equal(event.defaultPrevented, true);
     assert.equal(menu?.[0]?.header, 'ext.durable');
-    assert.match(menu?.[1]?.label || '', /Clear related data for ext\.durable/);
+    const clearItem = menu.find((item) =>
+        /Clear related data for ext\.durable/.test(item.label || ''));
+    assert.ok(clearItem);
 
-    menu[1].action();
+    clearItem.action();
     await new Promise((resolve) => setImmediate(resolve));
     assert.equal(clearedId, 'ext.durable');
     assert.ok(notifications.some((text) => /related data cleared/.test(text)));
@@ -1154,7 +1156,9 @@ test('module rows surface registered actions as a launch button and right-click 
     assert.equal(menu[1].label, 'Open Tool');
     assert.equal(menu[2].label, 'Old Action');
     assert.equal(menu[3].separator, true);
-    assert.match(menu[4].label, /Clear related data for ext\.tool/);
+    assert.equal(menu[4].label, 'Rescan source');
+    assert.equal(menu[5].label, 'Stop now (keep installed)');
+    assert.match(menu[6].label, /Clear related data for ext\.tool/);
 
     // A stale entry reports instead of silently doing nothing.
     menu[2].action();
@@ -1179,7 +1183,9 @@ test('module rows surface registered actions as a launch button and right-click 
     assert.equal(paused.children[2].children[0].textContent, '▶');
     paused.dispatch('contextmenu', { clientX: 5, clientY: 6 });
     assert.equal(menu[0].header, 'ext.tool');
-    assert.match(menu[1].label, /Clear related data/);
+    assert.equal(menu[1].label, 'Rescan source');
+    assert.equal(menu[2].label, 'Stop now (keep installed)');
+    assert.match(menu[3].label, /Clear related data/);
 
     // A core row with nothing registered keeps the browser's own menu.
     const bare = cyberdeck._buildModuleRow({
@@ -1191,6 +1197,71 @@ test('module rows surface registered actions as a launch button and right-click 
     }, {});
     const bareEvent = bare.dispatch('contextmenu', { clientX: 5, clientY: 6 });
     assert.equal(bareEvent.defaultPrevented, false);
+});
+
+test('installed external rows can rescan source and stop without uninstalling', async (t) => {
+    const { cyberdeck, grid } = createHarness(t);
+    let menu = null;
+    const rescanned = [];
+    const unloaded = [];
+    const notifications = [];
+    const originalGet = grid.modules.get.bind(grid.modules);
+    grid.modules.get = (id) => {
+        if (id === 'core.ui') {
+            return {
+                api: {
+                    showContextMenu(_x, _y, items) { menu = items; },
+                    showNotification(text) { notifications.push(text); }
+                }
+            };
+        }
+        return originalGet(id);
+    };
+    grid.modules.rescanInstalled = async (id) => {
+        rescanned.push(id);
+        return {
+            origin: 'rescan',
+            findings: [{
+                rule: 'network', severity: 'caution',
+                message: 'Talks to the network.', count: 1, lines: [2]
+            }]
+        };
+    };
+    grid.modules.unloadModule = async (id) => {
+        unloaded.push(id);
+    };
+    cyberdeck._moduleOp = async (fn) => fn();
+
+    const row = cyberdeck._buildModuleRow({
+        id: 'ext.utility',
+        state: 'active',
+        manifest: { type: 'user' },
+        isCore: false,
+        installKind: 'url',
+        source: '/modules/utility.js',
+        installed: true
+    });
+    row.dispatch('contextmenu', { clientX: 4, clientY: 8 });
+
+    const rescan = menu.find((item) => item.label === 'Rescan source');
+    const stop = menu.find((item) => item.label === 'Stop now (keep installed)');
+    assert.ok(rescan, 'right-click exposes a scan-only source refresh');
+    assert.ok(stop, 'right-click also exposes the runtime stop');
+
+    rescan.action();
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(rescanned, ['ext.utility']);
+    assert.ok(notifications.some((text) =>
+        /ext\.utility rescan complete — 1 caution/.test(text)));
+
+    const stopButton = row.querySelectorAll('.cyb-btn-icon')
+        .find((button) => button.textContent === '⏹');
+    assert.ok(stopButton, 'the row has a visible stop button');
+    assert.match(stopButton.title, /fully unload this session/i);
+    assert.match(stopButton.title, /keep installed/i);
+    stopButton.onclick({ stopPropagation() {} });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(unloaded, ['ext.utility']);
 });
 
 function makeTextFile(name, source, webkitRelativePath = '') {
@@ -2541,13 +2612,19 @@ test('Cyberdeck module rows open the manual pages their module registered', (t) 
     assert.deepEqual(menus, [], 'and needs no menu');
 
     manualBtn('ext.multi').click();
-    assert.deepEqual(menus.at(-1).items.map((item) => item.label), ['Multi', 'Tuning'],
+    assert.deepEqual(menus.at(-1).items.map((item) => item.label),
+        ['Help page: Multi', 'Help page: Tuning'],
         'several pages are offered; an unlisted subpage is not an entry point');
 
     menus.at(-1).items[1].action();
     assert.deepEqual(opened, ['ext.solo:manual', 'ext.multi:tuning']);
     assert.ok(notifications.some((text) => /“Tuning” is no longer registered/.test(text)),
         'a page that vanished between the render and the click is reported');
+
+    moduleRowByName(pane, 'ext.solo')
+        .dispatch('contextmenu', { clientX: 9, clientY: 10 });
+    assert.ok(menus.at(-1).items.some((item) => item.label === 'Help page: Solo'),
+        'right-click identifies a module manual destination as a Help page');
 });
 
 test('Cyberdeck Walk Mode uses the live scene API and synchronizes every open copy', (t) => {

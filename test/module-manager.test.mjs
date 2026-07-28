@@ -1182,6 +1182,57 @@ test('boot loads of installed URL modules record a boot-origin scan', async () =
         { origin: 'boot', findings: [] });
 });
 
+test('rescanInstalled scans pinned bytes without evaluating or changing runtime state', async () => {
+    const code =
+        'globalThis.__rescanMustNotRun = true;\n' +
+        'export default { onLoad() { fetch("https://example.test"); } };';
+    const integrity = await computeCodeIntegrity(code);
+    const { manager } = managerWithStorage([
+        { id: 'ext.rescan', kind: 'code', code, integrity }
+    ]);
+    const events = [];
+    manager.on('module:scan', (event) => events.push(event));
+    delete globalThis.__rescanMustNotRun;
+
+    const result = await manager.rescanInstalled('ext.rescan');
+
+    assert.equal(globalThis.__rescanMustNotRun, undefined,
+        'a manual rescan never imports or evaluates installed source');
+    assert.equal(manager.has('ext.rescan'), false,
+        'rescanning an unloaded install does not start it');
+    assert.equal(result.origin, 'rescan');
+    assert.ok(result.findings.some((finding) => finding.rule === 'network'));
+    assert.equal(events.length, 1);
+    assert.equal(events[0].id, 'ext.rescan');
+    assert.equal(events[0].origin, 'rescan');
+
+    await assert.rejects(
+        manager.rescanInstalled('ext.missing'),
+        /not installed/
+    );
+});
+
+test('rescanInstalled refuses tampered pinned source before recording a new result', async () => {
+    const code = 'export default {};';
+    const { manager } = managerWithStorage([
+        {
+            id: 'ext.tampered',
+            kind: 'code',
+            code,
+            integrity: `sha256-${'0'.repeat(64)}`
+        }
+    ]);
+    manager._recordScan('ext.tampered', [], 'boot');
+
+    await assert.rejects(
+        manager.rescanInstalled('ext.tampered'),
+        /integrity mismatch/
+    );
+    assert.deepEqual(manager.getScanResult('ext.tampered'),
+        { origin: 'boot', findings: [] },
+        'the last trusted result remains visible when rescan integrity fails');
+});
+
 test('a scan with no high findings reports through console.info, not warn', () => {
     const manager = new ModuleManager({ profileManager: null });
     const warned = [];
@@ -1208,13 +1259,16 @@ test('a scan with no high findings reports through console.info, not warn', () =
         'clean scans are recorded silently');
 });
 
-test('the scoped module facade exposes getScanResult (the Cyberdeck reads through it)', () => {
+test('the scoped module facade exposes scan management used by the Cyberdeck', async () => {
     const manager = new ModuleManager({ profileManager: null });
     manager._recordScan('ext.seen', [], 'load');
+    manager.rescanInstalled = async (id) => ({ id, origin: 'rescan', findings: [] });
     const context = new ModuleContext(manager, 'ext.viewer');
     const scoped = createScopedGrid({ profileManager: null }, manager, context);
     assert.deepEqual(scoped.modules.getScanResult('ext.seen'),
         { origin: 'load', findings: [] });
     assert.equal(scoped.modules.getScanResult('ext.never'), null);
+    assert.deepEqual(await scoped.modules.rescanInstalled('ext.seen'),
+        { id: 'ext.seen', origin: 'rescan', findings: [] });
     context.dispose();
 });
