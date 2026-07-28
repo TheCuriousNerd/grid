@@ -1187,27 +1187,26 @@ in addition to the ordinary panel empirical contracts at the top of this guide.
   panel jars and reloads every live non-shared guest in every window, behind
   an in-chrome confirmation menu. Preserve:
   the panel jars, the pop-out's, and shared-browser partitions stay unified in
-  no direction; browsed sessions advertise a Chrome-only UA
-  (`normalizeBrowsedUserAgent` strips the Electron and app tokens and reduces
-  the Chrome version to real Chrome's `x.0.0.0` wire form), with one measured
-  exception — a byte-exact Chrome UA from a clean run STILL got "this browser
-  or app may not be secure" from accounts.google.com's full flow (its JS reads
-  the runtime; `window.chrome` is empty in Electron), so exactly the Google
-  accounts hosts (`isGoogleAccountsUrl`) ride a Firefox UA into Google's basic
-  flow, swapped per main-frame navigation at the webContents and enforced for
-  the document request at the session header layer, verified reaching the
-  password challenge. Three consistency rules keep that exception working: any
-  request presenting the Firefox UA sheds every `sec-ch-ua*` header (real
-  Firefox sends no client hints — Chromium brands beside a Firefox UA are the
-  spoof signature that got the flow re-blocked); the swap INTO Firefox happens
-  before the request while the swap back to Chrome waits for the next document
-  to COMMIT (`did-navigate`), because a sign-in ends by redirecting off the
-  accounts host and changing identity mid-hop stalls the handshake that
-  completes it — measured as the 2-Step Verification page hanging on its
-  progress bar while the login had in fact succeeded; and sign-in pages
-  (`isSignInFlowUrl`) are never written into the panel session record — a
-  restored accounts tab can only re-show a dead flow's rejection screen. The
-  URL bound is a runaway brake at
+  no direction; a browsed guest presents ONE coherent Chrome identity —
+  `normalizeBrowsedUserAgent` strips the Electron and app tokens and reduces
+  the version to real Chrome's `x.0.0.0` wire form, and
+  `applyBrowsedIdentity` (electron/browser-identity.js) sets that string,
+  `navigator.userAgentData` and the `Sec-CH-UA` headers together through CDP's
+  `Emulation.setUserAgentOverride`, because `session.setUserAgent` changes the
+  string alone and leaves the metadata reporting Chromium with no
+  `Google Chrome` brand, which no real Chrome does. Do not reintroduce the
+  per-host Firefox impersonation this replaced: measured on the live sign-in
+  page, a Firefox UA string is contradicted in one line of JavaScript each by
+  `navigator.userAgentData` (Chromium-only), `navigator.vendor` and
+  `window.chrome`, and imitating a different ENGINE cannot be finished — V8
+  stack formats and WebGL strings are not shimmable. Sign-in itself is NOT
+  guaranteed and no claim here should imply it is: Google does not support
+  embedded browsers, and its refusal is a background risk verdict — measured
+  landing on `/v3/signin/rejected` with the identifier field still empty, and
+  a session that passed once (through 2-Step Verification) was refused later.
+  Sign-in pages (`isSignInFlowUrl`) are never written into the panel session
+  record — a restored accounts tab can only re-show a dead flow's rejection
+  screen. The URL bound is a runaway brake at
   16 KiB, not a shape judgment — Google's post-login
   `accounts.youtube.com/accounts/SetSID` redirect measured ~3 KiB and the old
   2 KiB cap was exactly the "address cannot be opened in a browser panel"

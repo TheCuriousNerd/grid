@@ -223,6 +223,25 @@ test('a browsed guest presents one Chrome identity, string and metadata agreeing
     assert.equal(chromeUserAgentMetadata({ majorVersion: '150', platform: 'win32' }).platform,
         'Windows');
     assert.equal(chromeUserAgentMetadata({}), null);
+
+    // `build:win` still publishes a 32-bit target, and a 32-bit runtime
+    // claiming 64 would be exactly the contradiction this module removes.
+    const win32 = chromeUserAgentMetadata({
+        majorVersion: '150', platform: 'win32', architecture: 'ia32', wow64Marker: ''
+    });
+    assert.equal(win32.architecture, 'x86');
+    assert.equal(win32.bitness, '32');
+    assert.equal(win32.wow64, false, 'a natively 32-bit host is not WOW64');
+    // A 32-bit process under 64-bit Windows is, and Windows says so through
+    // PROCESSOR_ARCHITEW6432 — the only way to tell the two apart.
+    assert.equal(chromeUserAgentMetadata({
+        majorVersion: '150', platform: 'win32', architecture: 'ia32', wow64Marker: 'AMD64'
+    }).wow64, true);
+    // The marker is meaningless off Windows and on a 64-bit build.
+    assert.equal(chromeUserAgentMetadata({
+        majorVersion: '150', platform: 'win32', architecture: 'x64', wow64Marker: 'AMD64'
+    }).wow64, false);
+    assert.equal(metadata.bitness, '64');
 });
 
 test('the passkey account menu is bounded, filtered, and routes the chosen credential', () => {
