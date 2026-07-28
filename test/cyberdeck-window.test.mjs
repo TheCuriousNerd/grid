@@ -4011,6 +4011,7 @@ function settingsHarness(t, {
     microphoneError = null,
     cameraAvailable = false,
     cameraError = null,
+    cameraDeferred = false,
     voiceLoaded = true,
     touchControlsMode = 'auto',
     mobileAccess = null,
@@ -4029,6 +4030,7 @@ function settingsHarness(t, {
     const previousNavigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
     const cameraCalls = [];
     const cameraTracks = [];
+    const cameraResolvers = [];
     Object.defineProperty(globalThis, 'navigator', {
         configurable: true,
         writable: true,
@@ -4039,6 +4041,9 @@ function settingsHarness(t, {
                     async getUserMedia(constraints) {
                         cameraCalls.push(constraints);
                         if (cameraError) throw new Error(cameraError);
+                        if (cameraDeferred) {
+                            await new Promise((resolve) => cameraResolvers.push(resolve));
+                        }
                         const track = {
                             stopped: false,
                             stop() { this.stopped = true; }
@@ -4177,6 +4182,7 @@ function settingsHarness(t, {
     return {
         grid, document, writes, events, widgetCalls, bindingCalls, notifications,
         voiceCalls, mobileAccessCalls, inputApi, cameraCalls, cameraTracks,
+        releaseCamera: () => cameraResolvers.shift()?.(),
         loadVoice: () => {
             voiceUp = true;
             grid.modules.emit('module:loaded', { id: 'core.voice' });
@@ -4943,6 +4949,30 @@ test('Hardware offers cameras and stops its local preview when the pane closes',
     pane._dispose();
     assert.equal(harness.cameraTracks[0].stopped, true);
     assert.equal(pane.querySelector('.cyb-hardware-camera-preview').hidden, true);
+});
+
+test('Hardware stops a camera stream that resolves after its pane closes', async (t) => {
+    const harness = settingsHarness(t, {
+        cameraAvailable: true,
+        cameraDeferred: true,
+        audioDevices: [{ deviceId: 'cam-a', kind: 'videoinput', label: 'Camera' }]
+    });
+    const pane = createSoundPane(harness.grid);
+    await pane._ready;
+    await flush();
+
+    pane.querySelector('.cyb-hardware-camera-test').dispatch('click');
+    await flush();
+    assert.equal(harness.cameraCalls.length, 1);
+    assert.equal(harness.cameraTracks.length, 0);
+
+    pane._dispose();
+    harness.releaseCamera();
+    await flush();
+
+    assert.equal(harness.cameraTracks.length, 1);
+    assert.equal(harness.cameraTracks[0].stopped, true);
+    assert.equal(pane.querySelector('.cyb-hardware-camera-preview').srcObject, null);
 });
 
 test('Sound says so when this build cannot pick an output device', async (t) => {

@@ -43,7 +43,8 @@ import {
 import { isMaterialPopupDisposition, takePopupToken } from '../electron/browser-popup-policy.js';
 import {
     createBrowsedSessionHardener,
-    normalizeBrowsedUserAgent
+    normalizeBrowsedUserAgent,
+    supportsBrowsedDisplayLoopback
 } from '../electron/browser-session.js';
 import {
     chromeUserAgentMetadata,
@@ -65,6 +66,12 @@ import {
 import { startServer } from '../server/server.js';
 
 process.env.GRID_DISABLE_P2P = 'true';
+
+test('display capture offers Electron loopback audio only on Windows', () => {
+    assert.equal(supportsBrowsedDisplayLoopback('win32'), true);
+    assert.equal(supportsBrowsedDisplayLoopback('darwin'), false);
+    assert.equal(supportsBrowsedDisplayLoopback('linux'), false);
+});
 
 test('loopback detection sees through every spelling of the local machine', () => {
     for (const hostname of [
