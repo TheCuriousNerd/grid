@@ -157,11 +157,22 @@ export function createSettingsView(grid, {
 export function createGeneralPane(grid, { notify = null } = {}) {
     const pane = document.createElement('div');
     pane.className = 'cyb-settings-pane';
-    pane._ready = fillGeneralPane(grid, pane, { notify });
+    const disposers = [];
+    let disposed = false;
+    const use = (dispose) => {
+        if (disposed) dispose();
+        else disposers.push(dispose);
+    };
+    pane._dispose = () => {
+        if (disposed) return;
+        disposed = true;
+        for (const dispose of disposers.splice(0).reverse()) dispose();
+    };
+    pane._ready = fillGeneralPane(grid, pane, { notify, use });
     return pane;
 }
 
-async function fillGeneralPane(grid, pane, { notify }) {
+async function fillGeneralPane(grid, pane, { notify, use }) {
     const settings = await grid.modules.get('core.storage')?.api?.getUserSettings?.() || {};
     // Writes resolve the module at click time: these listeners outlive a
     // core.storage hot reload, and a captured module would write into the
@@ -234,7 +245,7 @@ async function fillGeneralPane(grid, pane, { notify }) {
     const mobileAccessReady = appendMobileAccessSection(
         grid,
         makeSection('Mobile Access'),
-        { notify }
+        { notify, use }
     );
 
     const controls = makeSection('Controls');
@@ -371,7 +382,7 @@ async function fillGeneralPane(grid, pane, { notify }) {
 // machine-wide control reachable after entry from the Cyberdeck too. The
 // backend remains authoritative: remote renderers may read the state, while a
 // refused write repaints the last confirmed value.
-async function appendMobileAccessSection(grid, section, { notify }) {
+async function appendMobileAccessSection(grid, section, { notify, use }) {
     const manager = grid.profileManager;
     if (!manager?.readMobileAccess || !manager?.setMobileAccess) {
         section.remove();
@@ -416,13 +427,22 @@ async function appendMobileAccessSection(grid, section, { notify }) {
     paint(confirmed);
     box.disabled = false;
 
+    // A desktop Cyberdeck and one or more placed copies can all show General
+    // at once. Mobile access is machine-wide, so a confirmed write from any
+    // copy must repaint every mounted copy before another click can derive a
+    // request from stale UI. The pane owns this listener and releases it when
+    // its tab or window is replaced.
+    const syncMobileAccess = ({ enabled } = {}) => paint(enabled === true);
+    grid.modules.on('mobile-access:changed', syncMobileAccess);
+    use(() => grid.modules.off('mobile-access:changed', syncMobileAccess));
+
     box.addEventListener('change', async () => {
         const requested = box.checked;
         box.disabled = true;
         status.textContent = 'Saving…';
         try {
             const saved = await manager.setMobileAccess(requested);
-            paint(saved);
+            grid.modules.emit('mobile-access:changed', { enabled: saved });
             notify?.(`Mobile access: ${saved ? 'on' : 'off'}`);
         } catch (error) {
             paint(confirmed);
