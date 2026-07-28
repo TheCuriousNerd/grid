@@ -272,6 +272,33 @@ test('preference cleanup copies forward, removes its own namespace, and leaves f
     assert.equal(fake.getItem('grid-other:identity'), JSON.stringify({ publicKeyHex: OTHER_KEY }));
 });
 
+test('a namespace with an unreadable identity is never cleanable', async (t) => {
+    const fake = withLocalStorage(t, {
+        'grid-old:identity': '{corrupted-not-json',
+        'grid-old:pref': '"theirs"',
+        'grid:someSetting': '"mine"'
+    });
+    const { grid, modules } = makeGrid({ session: { profile: { publicKey: OWN_KEY } } });
+    modules.set('core.storage', makeStorageModule({ namespace: 'grid-profile-abc123' }));
+
+    const scanned = scanLegacyNamespaces();
+    assert.notEqual(scanned.get('grid-old').identityPublicKey, null,
+        'a present-but-unparseable secret must not read as absent');
+
+    const entry = builtin('core.legacy:preference-namespaces');
+    const outcome = await entry.migrate(tools(grid));
+    assert.equal(outcome.migrated, true, 'the identity-free namespace still migrates');
+    assert.equal(fake.getItem('grid:someSetting'), null);
+    assert.equal(fake.getItem('grid-old:identity'), '{corrupted-not-json',
+        'a corrupted identity may still be recoverable by hand; its namespace is untouched');
+    assert.equal(fake.getItem('grid-old:pref'), '"theirs"');
+
+    // And the report-only identity entry surfaces it for the user.
+    const report = await builtin('core.legacy:plaintext-identity').detect(tools(grid));
+    assert.equal(report.present, true);
+    assert.match(report.detail, /grid-old/);
+});
+
 test('preference cleanup refuses while server documents are still migrating', async (t) => {
     withLocalStorage(t, { 'grid:someSetting': '"kept"' });
     const { grid, modules } = makeGrid({ session: { profile: { publicKey: OWN_KEY } } });

@@ -798,9 +798,15 @@ Storage routes:
 
 Self-update routes (`server/update.js`, consumed by `core.update`): `GET
 /api/update/status`, `POST /api/update/check`, and `POST /api/update/apply`.
-They sit behind the same loopback-address + trusted-origin guard as
-`/api/storage`. Two channels exist and the default is automatic: a git
-checkout follows **commits**, a packaged install follows **releases**.
+Status and check sit behind the same renderer guard as `/api/storage` (which
+admits Mobile access and allowlisted proxied clients), so any trusted
+renderer can see update state. **Apply is host-machine only**: it runs child
+processes and replaces the host's code, so it uses the same strict
+loopback-address + loopback-Origin guard as the app-settings write
+(`isHostMachineWriteRequest`) — a phone or proxied renderer can read update
+state and never trigger one. Two channels exist and the default is
+automatic: a git checkout follows **commits**, a packaged install follows
+**releases**.
 
 - **Commits (source) channel.** The routes accept no free-form parameters
   (check takes one closed channel enum) and run a fixed git/npm command

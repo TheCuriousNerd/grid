@@ -100,14 +100,25 @@ export class UpdateManager {
 
     _sleep(ms) {
         return new Promise((resolve) => {
-            const id = this.ctx.setTimeout(resolve, ms);
-            // A disposed context returns 0 and would never fire; resolve so an
-            // awaiting caller unwinds (its next signal check stops the loop).
-            if (!id) resolve();
-            this.ctx.signal.addEventListener('abort', () => {
+            const signal = this.ctx.signal;
+            const onAbort = () => {
                 clearTimeout(id);
                 resolve();
-            }, { once: true });
+            };
+            // The abort listener must not outlive the sleep: polls repeat for
+            // the whole session, and every leftover listener would sit on the
+            // context signal until unload.
+            const id = this.ctx.setTimeout(() => {
+                signal.removeEventListener('abort', onAbort);
+                resolve();
+            }, ms);
+            // A disposed context returns 0 and would never fire; resolve so an
+            // awaiting caller unwinds (its next signal check stops the loop).
+            if (!id) {
+                resolve();
+                return;
+            }
+            signal.addEventListener('abort', onAbort, { once: true });
         });
     }
 

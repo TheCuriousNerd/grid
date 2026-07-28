@@ -55,7 +55,9 @@ async function makeRepos(t) {
         private: true,
         version: '0.0.1',
         repository: 'github:example/grid-update-fixture',
-        scripts: { build: 'node -e "process.exit(0)"' }
+        // The build outcome is driven by the test process's environment so a
+        // failure can be simulated (and later cleared) without new commits.
+        scripts: { build: 'node -e "process.exit(process.env.GRID_TEST_BUILD_FAIL ? 1 : 0)"' }
     }, null, 2));
     await writeFileDeep(workDir, 'README.md', 'fixture\n');
     await writeFileDeep(workDir, 'src/app.js', 'export const version = 1;\n');
@@ -193,6 +195,35 @@ test('apply on an up-to-date checkout is a no-op', async (t) => {
     assert.equal(applied.result.reason, 'up-to-date');
 });
 
+test('a failed build is retried on the next apply instead of reporting up to date', async (t) => {
+    const { workDir, installDir } = await makeRepos(t);
+    await pushCommit(workDir, 'src/app.js', 'export const version = 2;\n', 'renderer change');
+
+    process.env.GRID_TEST_BUILD_FAIL = '1';
+    t.after(() => { delete process.env.GRID_TEST_BUILD_FAIL; });
+
+    const update = service(installDir);
+    const failed = await update.apply({ wait: true });
+    assert.equal(failed.result.ok, false);
+    assert.equal(failed.result.reason, 'build-failed');
+    assert.equal(await headOf(installDir), await headOf(workDir),
+        'the fast-forward landed even though the build failed');
+
+    // Git now reports up to date, but the install is not consistent with the
+    // checked-out code; the next apply must redo the build, not declare
+    // success.
+    delete process.env.GRID_TEST_BUILD_FAIL;
+    const retried = await update.apply({ wait: true });
+    assert.equal(retried.result.ok, true);
+    assert.equal(retried.result.reason, 'updated');
+    assert.equal(retried.result.reloadNeeded, true);
+    assert.equal(stepById(retried.job, 'build').status, 'ok');
+
+    // Once the setup completed, a further apply really is up to date.
+    const clean = await update.apply({ wait: true });
+    assert.equal(clean.result.reason, 'up-to-date');
+});
+
 test('a second apply while one runs is refused', async (t) => {
     const { workDir, installDir } = await makeRepos(t);
     await pushCommit(workDir, 'README.md', 'fixture 2\n', 'update');
@@ -306,6 +337,35 @@ test('update routes answer the local renderer and refuse foreign origins', async
     // instance.
     assert.ok(started.updateService);
     assert.equal(typeof started.updateService.getStatus, 'function');
+});
+
+test('apply is host-machine only: a trusted proxied origin may read but never apply', async (t) => {
+    const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'grid-update-proxied-'));
+    const savedTrusted = process.env.GRID_TRUSTED_ORIGINS;
+    process.env.GRID_TRUSTED_ORIGINS = 'https://mac.tailnet.ts.net';
+    t.after(() => {
+        if (savedTrusted !== undefined) process.env.GRID_TRUSTED_ORIGINS = savedTrusted;
+        else delete process.env.GRID_TRUSTED_ORIGINS;
+        return fs.rm(dataDir, { recursive: true, force: true });
+    });
+
+    const started = await startServer(31260, dataDir, null);
+    t.after(() => closeStartedServer(started));
+
+    // The proxied client passes the renderer guard: it may see update state.
+    const read = await request(started.port, '/api/update/status', {
+        headers: { Origin: 'https://mac.tailnet.ts.net' }
+    });
+    assert.equal(read.status, 200);
+
+    // But applying runs child processes on the host; only a loopback browser
+    // origin (or a genuine local tool) may do that.
+    const apply = await request(started.port, '/api/update/apply', {
+        method: 'POST',
+        headers: { Origin: 'https://mac.tailnet.ts.net' }
+    });
+    assert.equal(apply.status, 403);
+    assert.match(apply.body, /applied from this machine/);
 });
 
 // --- Release channel ---------------------------------------------------------

@@ -124,7 +124,7 @@ export default {
             id: `${grid.moduleId}:manual`,
             icon: '⬆️',
             title: 'Updates',
-            blurb: 'Keep a Grid source checkout current with its git upstream.',
+            blurb: 'Keep Grid current: git commits on a source checkout, GitHub releases on a packaged build.',
             section: 'System',
             order: 900,
             keywords: ['update', 'upgrade', 'git', 'version', 'restart', 'rebuild'],
@@ -154,7 +154,7 @@ export default {
         ctx.use(ui?.api?.registerSettingsSection?.({
             id: 'core.update:updates',
             label: 'Updates',
-            description: 'Keep this Grid checkout current with its git upstream',
+            description: 'Keep Grid current from git commits or GitHub releases',
             icon: '⬆️',
             order: 400,
             render: (container) => this._renderSettings(container)
