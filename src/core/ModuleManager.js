@@ -95,6 +95,10 @@ export class ModuleManager {
         this._updateErrorCounts = new Map(); // id -> consecutive error count
         this._postUpdateErrorCounts = new Map(); // id -> consecutive post-update error count
         this.scanResults = new Map(); // id -> { origin, findings } from the last risk scan
+        // A live URL-backed module may be running older bytes than its URL
+        // currently serves. Keep that manual source rescan separate so it
+        // cannot overwrite the scan that describes the executing instance.
+        this.installedSourceScanResults = new Map();
         // Bumped by every safe-mode run so async loads that were already in
         // flight when the user hit the reset can tell and neutralize
         // themselves instead of escaping it.
@@ -308,6 +312,9 @@ export class ModuleManager {
                 throw new Error(`Reload of '${id}' vetoed by a module:load hook`);
             }
             this.emit('module:reloaded', { id });
+            // The fresh definition is now live, so a separately scanned
+            // next-load URL candidate is no longer distinct.
+            this.installedSourceScanResults.delete(id);
             // A reload can change the manifest's ordering metadata; keep
             // the install record's stamp in sync (no-op when not installed).
             this._refreshInstalledStamp(id);
@@ -769,11 +776,7 @@ export class ModuleManager {
         this.emit('module:scan', { id, origin, findings });
     }
 
-    // Last risk-scan result for a module id (copies; callers cannot mutate
-    // the stored findings). Null when the id was never scanned — core
-    // modules ship in the bundle and are never scanned.
-    getScanResult(id) {
-        const record = this.scanResults.get(id);
+    _copyScanResult(record) {
         if (!record) return null;
         return {
             origin: record.origin,
@@ -782,6 +785,19 @@ export class ModuleManager {
                 lines: [...finding.lines]
             }))
         };
+    }
+
+    // Last risk-scan result for a module id (copies; callers cannot mutate
+    // the stored findings). Null when the id was never scanned — core
+    // modules ship in the bundle and are never scanned.
+    getScanResult(id) {
+        return this._copyScanResult(this.scanResults.get(id));
+    }
+
+    // Latest manual scan of what a loaded URL currently serves. This is a
+    // next-load source result, not a claim about the bytes already executing.
+    getInstalledSourceScanResult(id) {
+        return this._copyScanResult(this.installedSourceScanResults.get(id));
     }
 
     // Re-read an installed external module and update its advisory scan
@@ -809,6 +825,13 @@ export class ModuleManager {
         }
 
         const findings = scanModuleSource(code);
+        const liveURLMayDiffer = !Object.hasOwn(entry, 'code') &&
+            entry.kind !== 'code' && this.modules.has(id);
+        if (liveURLMayDiffer) {
+            this.installedSourceScanResults.set(id, { origin: 'rescan', findings });
+            this.emit('module:source-scan', { id, origin: 'rescan', findings });
+            return this.getInstalledSourceScanResult(id);
+        }
         this._recordScan(id, findings, 'rescan');
         return this.getScanResult(id);
     }
@@ -832,6 +855,7 @@ export class ModuleManager {
         this._assertExternalManifest(id, manifest);
         this._recordScan(id, findings, options.scanOrigin || 'load');
         const module = await this.loadModule(id, def, { ...manifest, source: url });
+        if (module) this.installedSourceScanResults.delete(id);
         if (module && epoch !== this._safeModeEpoch) {
             // Safe mode ran while the fetch was in flight; honor the reset.
             await this.unloadModule(id, { force: true }).catch(() => {});
@@ -1062,6 +1086,7 @@ export class ModuleManager {
             await this.unloadModule(id);
         }
         this.scanResults.delete(id);
+        this.installedSourceScanResults.delete(id);
         const storage = this.get('core.storage');
         if (storage) {
             const installed = storage.api.get(INSTALLED_KEY, []);

@@ -1252,7 +1252,8 @@ test('installed external rows can rescan source and stop without uninstalling', 
     await new Promise((resolve) => setImmediate(resolve));
     assert.deepEqual(rescanned, ['ext.utility']);
     assert.ok(notifications.some((text) =>
-        /ext\.utility rescan complete — 1 caution/.test(text)));
+        /ext\.utility installed URL rescan complete — 1 caution; running-module scan unchanged/
+            .test(text)));
 
     const stopButton = row.querySelectorAll('.cyb-btn-icon')
         .find((button) => button.textContent === '⏹');
@@ -2094,11 +2095,13 @@ test('module rows badge risky scan results but stay quiet for info-only scans', 
     const harness = createHarness(t);
     harness.grid.modules.list = () => [
         { id: 'ext.risky', state: 'active', manifest: { id: 'ext.risky', type: 'user' } },
-        { id: 'ext.linked', state: 'active', manifest: { id: 'ext.linked', type: 'user' } }
+        { id: 'ext.linked', state: 'active', manifest: { id: 'ext.linked', type: 'user' } },
+        { id: 'ext.changed', state: 'active', manifest: { id: 'ext.changed', type: 'user' } }
     ];
     harness.grid.modules.getInstalled = () => [
         { id: 'ext.risky', url: '/modules/risky.js' },
-        { id: 'ext.linked', url: '/modules/linked.js' }
+        { id: 'ext.linked', url: '/modules/linked.js' },
+        { id: 'ext.changed', url: '/modules/changed.js' }
     ];
     const scans = new Map([
         ['ext.risky', {
@@ -2126,6 +2129,17 @@ test('module rows badge risky scan results but stay quiet for info-only scans', 
         }]
     ]);
     harness.grid.modules.getScanResult = (id) => scans.get(id) || null;
+    harness.grid.modules.getInstalledSourceScanResult = (id) =>
+        id === 'ext.changed'
+            ? {
+                origin: 'rescan',
+                findings: [{
+                    rule: 'network', severity: 'caution',
+                    message: 'Talks to the network (fetch).',
+                    count: 1, lines: [5]
+                }]
+            }
+            : null;
 
     const pane = renderModulesPane(harness);
 
@@ -2139,6 +2153,12 @@ test('module rows badge risky scan results but stay quiet for info-only scans', 
     assert.deepEqual(moduleRowByName(pane, 'ext.linked')
         .querySelectorAll('.cyb-mod-badge-scan'), [],
         'info-only findings (a docs link) do not badge the row');
+
+    const sourceBadge = moduleRowByName(pane, 'ext.changed')
+        .querySelector('.cyb-mod-badge-source-scan');
+    assert.equal(sourceBadge.textContent, '⚠ source scan');
+    assert.match(sourceBadge.title, /installed URL source rescan/i);
+    assert.match(sourceBadge.title, /may differ from the module running now/i);
 });
 
 test('Cyberdeck module filter reveals matching core rows without permanently expanding Core', (t) => {

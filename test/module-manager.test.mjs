@@ -1212,6 +1212,59 @@ test('rescanInstalled scans pinned bytes without evaluating or changing runtime 
     );
 });
 
+test('rescanning a live URL keeps the running scan and stores next-load source separately', async (t) => {
+    const url = 'https://example.test/live.js';
+    const { manager } = managerWithStorage([{ id: 'ext.live', url }]);
+    const runningFindings = [{
+        rule: 'dynamic-code',
+        severity: 'high',
+        message: 'Builds and runs code at runtime (eval).',
+        count: 1,
+        lines: [3]
+    }];
+    manager._recordScan('ext.live', runningFindings, 'load');
+    await manager.loadModule('ext.live', {}, { source: url });
+
+    const previousFetch = globalThis.fetch;
+    t.after(() => {
+        if (previousFetch === undefined) delete globalThis.fetch;
+        else globalThis.fetch = previousFetch;
+    });
+    globalThis.fetch = async (requested, options) => {
+        assert.equal(requested, url);
+        assert.equal(options.cache, 'no-store');
+        return {
+            ok: true,
+            async text() {
+                return 'export default {};';
+            }
+        };
+    };
+    const sourceEvents = [];
+    manager.on('module:source-scan', (event) => sourceEvents.push(event));
+
+    const result = await manager.rescanInstalled('ext.live');
+
+    assert.deepEqual(result, { origin: 'rescan', findings: [] });
+    assert.deepEqual(manager.getScanResult('ext.live'),
+        { origin: 'load', findings: runningFindings },
+        'a clean next-load source cannot clear the high-risk running scan');
+    assert.deepEqual(manager.getInstalledSourceScanResult('ext.live'),
+        { origin: 'rescan', findings: [] });
+    assert.equal(sourceEvents.length, 1);
+
+    manager._scannedImportFromURL = async () => ({
+        def: {},
+        manifest: {},
+        findings: []
+    });
+    await manager.reloadModule('ext.live');
+    assert.equal(manager.getInstalledSourceScanResult('ext.live'), null,
+        'a successful runtime scan supersedes the next-load source result');
+    assert.deepEqual(manager.getScanResult('ext.live'),
+        { origin: 'reload', findings: [] });
+});
+
 test('rescanInstalled refuses tampered pinned source before recording a new result', async () => {
     const code = 'export default {};';
     const { manager } = managerWithStorage([
@@ -1268,6 +1321,7 @@ test('the scoped module facade exposes scan management used by the Cyberdeck', a
     assert.deepEqual(scoped.modules.getScanResult('ext.seen'),
         { origin: 'load', findings: [] });
     assert.equal(scoped.modules.getScanResult('ext.never'), null);
+    assert.equal(scoped.modules.getInstalledSourceScanResult('ext.never'), null);
     assert.deepEqual(await scoped.modules.rescanInstalled('ext.seen'),
         { id: 'ext.seen', origin: 'rescan', findings: [] });
     context.dispose();
