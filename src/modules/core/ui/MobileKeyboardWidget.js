@@ -6,6 +6,34 @@ const SCREEN_EDGE = 20;
 const STACK_GAP = 10;
 const CORNER_SNAP_DISTANCE = 80;
 
+const CHARACTER_CODES = Object.freeze({
+    ' ': 'Space',
+    '\n': 'Enter',
+    '\r': 'Enter',
+    '`': 'Backquote',
+    '-': 'Minus',
+    '=': 'Equal',
+    '[': 'BracketLeft',
+    ']': 'BracketRight',
+    '\\': 'Backslash',
+    ';': 'Semicolon',
+    "'": 'Quote',
+    ',': 'Comma',
+    '.': 'Period',
+    '/': 'Slash'
+});
+
+export function codeForMobileCharacter(character) {
+    if (typeof character !== 'string' || Array.from(character).length !== 1) return null;
+    if (/^[a-z]$/i.test(character)) return `Key${character.toUpperCase()}`;
+    if (/^[0-9]$/.test(character)) return `Digit${character}`;
+    return CHARACTER_CODES[character] || null;
+}
+
+function usableKeyboardCode(code) {
+    return typeof code === 'string' && code.length > 0 && code !== 'Unidentified';
+}
+
 /**
  * MobileKeyboardWidget - a managed launcher for the operating system keyboard.
  *
@@ -29,6 +57,8 @@ export class MobileKeyboardWidget {
         this._unregisterKind = null;
         this._destroyed = false;
         this._keyboardOpen = false;
+        this._handledProxyCode = null;
+        this._dispatchingProxyFallback = false;
     }
 
     init() {
@@ -80,6 +110,7 @@ export class MobileKeyboardWidget {
         this.proxy?.remove();
         this.proxy = null;
         this.button = null;
+        this._handledProxyCode = null;
         this._unregisterKind?.();
         this._unregisterKind = null;
         document.getElementById('grid-mobile-keyboard-widget-styles')?.remove();
@@ -190,18 +221,68 @@ export class MobileKeyboardWidget {
         input.setAttribute('autocapitalize', 'none');
         input.setAttribute('enterkeyhint', 'done');
         input.setAttribute('inputmode', 'text');
+        input.tabIndex = -1;
         input.spellcheck = false;
         input.addEventListener('focus', () => this._setKeyboardOpen(true));
         input.addEventListener('blur', () => this._setKeyboardOpen(false));
-        // Do not retain typed text, offer corrections, or let an ever-growing
-        // value change the keyboard's behavior. Keydown/keyup already bubbled
-        // to InputController before this event.
-        input.addEventListener('input', () => {
+        input.addEventListener('keydown', (event) => {
+            if (this._dispatchingProxyFallback) return;
+            this._handledProxyCode = usableKeyboardCode(event.code) ? event.code : null;
+        });
+        input.addEventListener('keyup', (event) => {
+            if (event.code === this._handledProxyCode) this._handledProxyCode = null;
+        });
+        // A hardware keyboard and some software keyboards provide a useful
+        // KeyboardEvent.code, which InputController has already handled by the
+        // time input fires. IME/composition paths frequently provide only
+        // inserted text, so translate that committed text into equivalent
+        // press/release pairs before clearing the proxy.
+        input.addEventListener('input', (event) => {
+            if (event.isComposing) return;
+            const text = typeof input.value === 'string' && input.value.length
+                ? input.value
+                : (typeof event.data === 'string' ? event.data : '');
+            const handledCode = this._handledProxyCode;
+            this._handledProxyCode = null;
+            const characters = Array.from(text || '');
+            const duplicateOfKeydown = characters.length === 1
+                && codeForMobileCharacter(characters[0]) === handledCode;
+            if (!duplicateOfKeydown) this._dispatchInsertedText(input, characters);
+            // Do not retain typed text, offer corrections, or let an
+            // ever-growing value change the keyboard's behavior.
             input.value = '';
         });
         document.body?.appendChild(input);
         this.proxy = input;
         return input;
+    }
+
+    _dispatchInsertedText(input, characters) {
+        const KeyboardEventCtor = document.defaultView?.KeyboardEvent
+            || globalThis.KeyboardEvent;
+        if (typeof KeyboardEventCtor !== 'function') return false;
+
+        let dispatched = false;
+        this._dispatchingProxyFallback = true;
+        try {
+            for (const key of characters) {
+                const code = codeForMobileCharacter(key);
+                if (!code) continue;
+                const init = {
+                    key,
+                    code,
+                    bubbles: true,
+                    cancelable: true,
+                    composed: true
+                };
+                input.dispatchEvent(new KeyboardEventCtor('keydown', init));
+                input.dispatchEvent(new KeyboardEventCtor('keyup', init));
+                dispatched = true;
+            }
+        } finally {
+            this._dispatchingProxyFallback = false;
+        }
+        return dispatched;
     }
 
     _openKeyboard() {
@@ -225,6 +306,7 @@ export class MobileKeyboardWidget {
     _setKeyboardOpen(open) {
         const next = open === true;
         this._keyboardOpen = next;
+        if (!next) this._handledProxyCode = null;
         const widget = this.widgetManager.get?.(MOBILE_KEYBOARD_WIDGET_ID);
         widget?.el?.classList?.toggle('grid-mobile-keyboard-widget--open', next);
         if (widget?.el) widget.el.dataset.keyboardOpen = next ? 'true' : 'false';

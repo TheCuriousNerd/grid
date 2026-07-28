@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import {
+    codeForMobileCharacter,
     MOBILE_KEYBOARD_WIDGET_ID,
     MOBILE_KEYBOARD_WIDGET_KIND,
     MobileKeyboardWidget
@@ -95,6 +96,12 @@ class FakeElement {
             ...overrides
         };
         for (const listener of [...(this.listeners.get(type) || [])]) listener(event);
+    }
+
+    dispatchEvent(event) {
+        event.target = this;
+        for (const listener of [...(this.listeners.get(event.type) || [])]) listener(event);
+        return !event.defaultPrevented;
     }
 
     focus() {
@@ -210,8 +217,20 @@ class FakeWidgetManager {
 
 function harness(t, { active = false } = {}) {
     const previousDocument = globalThis.document;
+    const previousKeyboardEvent = globalThis.KeyboardEvent;
     const document = new FakeDocument();
     globalThis.document = document;
+    globalThis.KeyboardEvent = class FakeKeyboardEvent {
+        constructor(type, init = {}) {
+            this.type = type;
+            this.defaultPrevented = false;
+            Object.assign(this, init);
+        }
+
+        preventDefault() {
+            if (this.cancelable) this.defaultPrevented = true;
+        }
+    };
 
     const listeners = new Map();
     let touchActive = active;
@@ -242,6 +261,8 @@ function harness(t, { active = false } = {}) {
         component.destroy();
         if (previousDocument === undefined) delete globalThis.document;
         else globalThis.document = previousDocument;
+        if (previousKeyboardEvent === undefined) delete globalThis.KeyboardEvent;
+        else globalThis.KeyboardEvent = previousKeyboardEvent;
     });
 
     return {
@@ -291,6 +312,7 @@ test('opening focuses the keyboard proxy, hides the circle, and a page tap resto
     const proxy = h.component.proxy;
     assert.equal(h.document.activeElement, proxy);
     assert.equal(proxy.getAttribute('data-grid-mobile-keyboard-proxy'), 'true');
+    assert.equal(proxy.tabIndex, -1, 'the programmatic proxy is not part of normal Tab navigation');
     assert.equal(widget.el.classList.contains('grid-mobile-keyboard-widget--open'), true);
     assert.equal(widget.el.dataset.keyboardOpen, 'true');
 
@@ -303,4 +325,61 @@ test('opening focuses the keyboard proxy, hides the circle, and a page tap resto
     widget.hide();
     assert.equal(h.document.activeElement, h.document.body,
         'hiding the managed widget also dismisses the software keyboard');
+});
+
+test('text input falls back to binding-shaped key events without duplicating usable keydown', (t) => {
+    const h = harness(t, { active: true });
+    h.component.button.dispatch('click');
+    const proxy = h.component.proxy;
+    const synthetic = [];
+    proxy.addEventListener('keydown', (event) => {
+        if (event instanceof globalThis.KeyboardEvent) synthetic.push([event.type, event.code]);
+    });
+    proxy.addEventListener('keyup', (event) => {
+        if (event instanceof globalThis.KeyboardEvent) synthetic.push([event.type, event.code]);
+    });
+
+    // A software keyboard with a hardware-style code has already reached
+    // InputController; its following text insertion must not fire twice.
+    proxy.dispatch('keydown', { key: 'w', code: 'KeyW' });
+    proxy.value = 'w';
+    proxy.dispatch('input', { data: 'w', isComposing: false });
+    assert.deepEqual(synthetic, []);
+    assert.equal(proxy.value, '');
+
+    // IME/mobile paths frequently report Unidentified and only commit useful
+    // characters through input. Those characters become ordinary Grid codes.
+    proxy.dispatch('keydown', { key: 'a', code: 'Unidentified' });
+    proxy.value = 'as';
+    proxy.dispatch('input', { data: 'as', isComposing: false });
+    assert.deepEqual(synthetic, [
+        ['keydown', 'KeyA'],
+        ['keyup', 'KeyA'],
+        ['keydown', 'KeyS'],
+        ['keyup', 'KeyS']
+    ]);
+
+    // Do not clear an in-progress composition; translate only its committed
+    // final input so swipe/IME text still has one reliable fallback stream.
+    synthetic.length = 0;
+    proxy.value = 'd';
+    proxy.dispatch('input', { data: 'd', isComposing: true });
+    assert.equal(proxy.value, 'd');
+    assert.deepEqual(synthetic, []);
+    proxy.dispatch('input', { data: 'd', isComposing: false });
+    assert.deepEqual(synthetic, [
+        ['keydown', 'KeyD'],
+        ['keyup', 'KeyD']
+    ]);
+    assert.equal(proxy.value, '');
+});
+
+test('mobile text characters map to the same codes as physical bindings', () => {
+    assert.equal(codeForMobileCharacter('w'), 'KeyW');
+    assert.equal(codeForMobileCharacter('W'), 'KeyW');
+    assert.equal(codeForMobileCharacter('7'), 'Digit7');
+    assert.equal(codeForMobileCharacter(' '), 'Space');
+    assert.equal(codeForMobileCharacter('/'), 'Slash');
+    assert.equal(codeForMobileCharacter('🙂'), null);
+    assert.equal(codeForMobileCharacter('ab'), null);
 });
