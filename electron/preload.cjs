@@ -214,6 +214,10 @@ contextBridge.exposeInMainWorld('gridDesktop', Object.freeze({
     browserPanel: Object.freeze({
         available: true,
 
+        async bindProfile(profileId) {
+            return await ipcRenderer.invoke('grid:browser-profile-bind', { profileId });
+        },
+
         async create(options = {}) {
             const surface = await ipcRenderer.invoke('grid:browser-surface-create', {
                 url: options.url || null,
@@ -255,7 +259,8 @@ contextBridge.exposeInMainWorld('gridDesktop', Object.freeze({
             }
             const view = document.createElement('webview');
             view.setAttribute('partition', surface.partition);
-            view.setAttribute('src', surface.url || 'about:blank');
+            // Main owns the first real navigation after installing the browser identity.
+            view.setAttribute('src', 'about:blank');
             // Without this a <webview> drops window.open and target=_blank on
             // the floor and never consults setWindowOpenHandler, so links that
             // open a new tab silently do nothing. It has to be the element

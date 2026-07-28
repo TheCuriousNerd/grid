@@ -4,13 +4,17 @@
 // *-policy.js files); electron/browser-webauthn.js owns the native menu and
 // session wiring.
 
+function cleanMenuText(value) {
+    if (typeof value !== 'string') return null;
+    const clean = value.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+    return clean || null;
+}
+
 function accountLabel(account, index) {
-    const name = typeof account?.name === 'string' && account.name.trim() !== ''
-        ? account.name.trim()
-        : null;
-    const display = typeof account?.displayName === 'string' && account.displayName.trim() !== ''
-        ? account.displayName.trim()
-        : null;
+    const name = cleanMenuText(account?.name);
+    const display = cleanMenuText(account?.displayName);
     if (name && display && name !== display) return `${display} (${name})`.slice(0, 80);
     // Page-controlled text in a native menu: keep it one line and bounded.
     return (name || display || `Account ${index + 1}`).slice(0, 80);
@@ -24,9 +28,7 @@ function accountLabel(account, index) {
  */
 export function buildWebAuthnAccountMenuTemplate(details, choose) {
     const accounts = Array.isArray(details?.accounts) ? details.accounts : [];
-    const site = typeof details?.relyingPartyId === 'string' && details.relyingPartyId !== ''
-        ? details.relyingPartyId
-        : 'this site';
+    const site = cleanMenuText(details?.relyingPartyId) || 'this site';
     return [
         { label: `Sign in to ${site} as…`.slice(0, 100), enabled: false },
         { type: 'separator' },

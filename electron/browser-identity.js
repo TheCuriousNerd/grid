@@ -36,16 +36,7 @@
 // Chrome's own greased brand list shape. The greased entry is deliberately
 // odd-looking — that is Chromium's own convention for keeping parsers honest —
 // and the two real entries must agree with the UA string's major version.
-export function chromeUserAgentMetadata({
-    majorVersion,
-    fullVersion,
-    platform = process.platform,
-    architecture = process.arch,
-    // Windows sets this only for a 32-bit process running under 64-bit
-    // Windows, which is the sole way to tell WOW64 from a natively 32-bit
-    // host — `process.arch` reports `ia32` for both.
-    wow64Marker = process.env.PROCESSOR_ARCHITEW6432 || ''
-} = {}) {
+export function chromeUserAgentMetadata({ majorVersion, fullVersion } = {}) {
     if (!majorVersion) return null;
     const brands = [
         { brand: 'Not;A=Brand', version: '99' },
@@ -53,33 +44,14 @@ export function chromeUserAgentMetadata({
         { brand: 'Chromium', version: majorVersion }
     ];
     const full = fullVersion || `${majorVersion}.0.0.0`;
-    const platformName = platform === 'darwin'
-        ? 'macOS'
-        : platform === 'win32'
-            ? 'Windows'
-            : 'Linux';
     return {
         brands,
-        // Real Chrome reduces the UA string but keeps the true build here.
+        // Chromium fills omitted optional platform values from the real target.
         fullVersionList: brands.map((brand) => ({
             brand: brand.brand,
             version: brand.brand === 'Not;A=Brand' ? '99.0.0.0' : full
         })),
-        uaFullVersion: full,
-        platform: platformName,
-        // Only sent when a site asks for the high-entropy hint, and a coarse
-        // value is what a privacy-preserving browser reports anyway.
-        platformVersion: platform === 'darwin' ? '15.0.0' : platform === 'win32' ? '15.0.0' : '',
-        architecture: architecture === 'arm64' || architecture === 'arm' ? 'arm' : 'x86',
-        // Derived, not assumed: `build:win` still publishes a 32-bit target
-        // (Electron 43 is the last major that does), and a 32-bit runtime
-        // claiming 64 would recreate exactly the kind of self-contradiction
-        // this whole module exists to remove.
-        bitness: architecture === 'ia32' || architecture === 'arm' ? '32' : '64',
-        model: '',
-        mobile: false,
-        // True only for a 32-bit process on 64-bit Windows.
-        wow64: platform === 'win32' && architecture === 'ia32' && wow64Marker !== ''
+        mobile: false
     };
 }
 
@@ -103,10 +75,7 @@ export function chromeVersionsFromUserAgent(userAgent, fullChromeVersion = '') {
  */
 export async function applyBrowsedIdentity(guest, {
     userAgent,
-    fullChromeVersion = process.versions?.chrome || '',
-    platform = process.platform,
-    architecture = process.arch,
-    wow64Marker = process.env.PROCESSOR_ARCHITEW6432 || ''
+    fullChromeVersion = process.versions?.chrome || ''
 } = {}) {
     if (!guest || guest.isDestroyed?.()) return { applied: false, reason: 'no guest' };
     const versions = chromeVersionsFromUserAgent(userAgent, fullChromeVersion);
@@ -123,12 +92,7 @@ export async function applyBrowsedIdentity(guest, {
     try {
         await debug.sendCommand('Emulation.setUserAgentOverride', {
             userAgent,
-            userAgentMetadata: chromeUserAgentMetadata({
-                ...versions,
-                platform,
-                architecture,
-                wow64Marker
-            })
+            userAgentMetadata: chromeUserAgentMetadata(versions)
         });
         return { applied: true };
     } catch (error) {

@@ -49,6 +49,13 @@ import {
     chromeUserAgentMetadata,
     chromeVersionsFromUserAgent
 } from '../electron/browser-identity.js';
+import { createEphemeralPartitionPool } from '../electron/browser-partition-pool.js';
+import {
+    externalBrowserPartition,
+    incognitoPanelPartition,
+    normalizeBrowserProfileScope,
+    persistentPanelPartition
+} from '../electron/browser-partitions.js';
 import { isLoopbackHostname, sanitizeBrowserUrl, sanitizeGuestUrl } from '../electron/browser-urls.js';
 import {
     buildWebAuthnAccountMenuTemplate,
@@ -215,33 +222,53 @@ test('a browsed guest presents one Chrome identity, string and metadata agreeing
     assert.ok(brands.includes('Chromium'));
     assert.equal(metadata.brands.every((entry) => entry.brand === 'Not;A=Brand'
         || entry.version === '150'), true, 'every brand agrees with the UA string');
-    // Real Chrome reduces the string and keeps the true build in the hints.
-    assert.equal(metadata.uaFullVersion, '150.0.7871.129');
-    assert.equal(metadata.platform, 'macOS');
-    assert.equal(metadata.architecture, 'arm');
+    assert.equal(metadata.fullVersionList.find((entry) => entry.brand === 'Google Chrome').version,
+        '150.0.7871.129');
     assert.equal(metadata.mobile, false);
-    assert.equal(chromeUserAgentMetadata({ majorVersion: '150', platform: 'win32' }).platform,
-        'Windows');
-    assert.equal(chromeUserAgentMetadata({}), null);
+    for (const key of ['fullVersion', 'uaFullVersion', 'platform', 'platformVersion',
+        'architecture', 'model', 'bitness', 'wow64']) {
+        assert.equal(Object.hasOwn(metadata, key), false, key);
+    }
+});
 
-    // `build:win` still publishes a 32-bit target, and a 32-bit runtime
-    // claiming 64 would be exactly the contradiction this module removes.
-    const win32 = chromeUserAgentMetadata({
-        majorVersion: '150', platform: 'win32', architecture: 'ia32', wow64Marker: ''
+test('browser partitions are stable per profile and isolated across profiles', () => {
+    const first = normalizeBrowserProfileScope('11111111-1111-4111-8111-111111111111');
+    const same = normalizeBrowserProfileScope('11111111-1111-4111-8111-111111111111');
+    const second = normalizeBrowserProfileScope('22222222-2222-4222-8222-222222222222');
+    assert.equal(first, same);
+    assert.notEqual(first, second);
+    assert.match(first, /^[a-f0-9]{32}$/);
+    assert.notEqual(persistentPanelPartition(first), persistentPanelPartition(second));
+    assert.notEqual(externalBrowserPartition(first), externalBrowserPartition(second));
+    assert.notEqual(
+        incognitoPanelPartition(first, 'epoch-token-a'),
+        incognitoPanelPartition(first, 'epoch-token-b')
+    );
+    assert.equal(normalizeBrowserProfileScope('bad'), null);
+});
+
+test('the last incognito lease retires its epoch before asynchronous cleanup', async () => {
+    let serial = 0;
+    let finishCleanup;
+    const pool = createEphemeralPartitionPool({
+        createPartition: (scope) => `${scope}-epoch-${++serial}`,
+        prepare: (partition) => ({ partition }),
+        clear: () => new Promise((resolve) => { finishCleanup = resolve; })
     });
-    assert.equal(win32.architecture, 'x86');
-    assert.equal(win32.bitness, '32');
-    assert.equal(win32.wow64, false, 'a natively 32-bit host is not WOW64');
-    // A 32-bit process under 64-bit Windows is, and Windows says so through
-    // PROCESSOR_ARCHITEW6432 — the only way to tell the two apart.
-    assert.equal(chromeUserAgentMetadata({
-        majorVersion: '150', platform: 'win32', architecture: 'ia32', wow64Marker: 'AMD64'
-    }).wow64, true);
-    // The marker is meaningless off Windows and on a 64-bit build.
-    assert.equal(chromeUserAgentMetadata({
-        majorVersion: '150', platform: 'win32', architecture: 'x64', wow64Marker: 'AMD64'
-    }).wow64, false);
-    assert.equal(metadata.bitness, '64');
+    const first = pool.acquire('profile-a');
+    const overlapping = pool.acquire('profile-a');
+    assert.equal(first.partition, overlapping.partition);
+    assert.equal(pool.current('profile-a').count, 2);
+    assert.equal(pool.release(first).retired, false);
+    const retired = pool.release(overlapping);
+    assert.equal(retired.retired, true);
+    assert.equal(pool.current('profile-a'), null);
+    const next = pool.acquire('profile-a');
+    assert.notEqual(next.partition, first.partition);
+    await Promise.resolve();
+    finishCleanup();
+    await retired.cleanup;
+    assert.equal(pool.current('profile-a').partition, next.partition);
 });
 
 test('the passkey account menu is bounded, filtered, and routes the chosen credential', () => {
@@ -251,6 +278,7 @@ test('the passkey account menu is bounded, filtered, and routes the chosen crede
         accounts: [
             { credentialId: 'cred-a', name: 'alex@example.com', displayName: 'Alex' },
             { credentialId: 'cred-b', name: 'x'.repeat(300) },
+            { credentialId: 'cred-c', name: 'Line one\n\tLine two\u0000' },
             { credentialId: '', name: 'no-credential' },
             { name: 'also-no-credential' }
         ]
@@ -260,15 +288,17 @@ test('the passkey account menu is bounded, filtered, and routes the chosen crede
     assert.equal(template[0].enabled, false);
     assert.equal(template[0].label, 'Sign in to google.com as…');
     assert.equal(template[1].type, 'separator');
-    assert.equal(template.length, 4);
+    assert.equal(template.length, 5);
     assert.equal(template[2].label, 'Alex (alex@example.com)');
     // Page-controlled text is clipped, and no descriptor carries a role.
     assert.ok(template[3].label.length <= 80);
+    assert.equal(template[4].label, 'Line one Line two');
     assert.equal(template.some((item) => 'role' in item), false);
 
     template[2].click();
     template[3].click();
-    assert.deepEqual(chosen, ['cred-a', 'cred-b']);
+    template[4].click();
+    assert.deepEqual(chosen, ['cred-a', 'cred-b', 'cred-c']);
 
     // No usable accounts leaves just the heading rows — the caller declines.
     assert.equal(buildWebAuthnAccountMenuTemplate({ accounts: [] }, () => {}).length, 2);

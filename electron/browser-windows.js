@@ -21,12 +21,13 @@ import { fileURLToPath } from 'url';
 import { copyGuestText, showGuestContextMenu } from './browser-menu.js';
 import { isMaterialPopupDisposition, takePopupToken } from './browser-popup-policy.js';
 import { applyBrowsedIdentity } from './browser-identity.js';
+import { externalBrowserPartition } from './browser-partitions.js';
 import { resolveBrowserInput, sanitizeBrowserUrl, sanitizeGuestUrl } from './browser-urls.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 const TOOLBAR_HEIGHT = 44;
-export const BROWSER_PARTITION = 'persist:grid-external-browser';
+// Concrete persistent partitions are derived from the unlocked profile.
 const MAX_BROWSER_WINDOWS = 24;
 // A page that calls window.open() in a loop would otherwise spawn desktop
 // windows up to MAX_BROWSER_WINDOWS and refill every slot the user closes.
@@ -39,8 +40,9 @@ const shellsByOpener = new Map(); // opener BrowserWindow -> Set<shell record>
 let nextShellId = 1;
 let resolveShellUrl = null;
 let hardenSession = null;
+let profileForWindow = null;
 
-function prepareBrowserSession() {
+function prepareBrowserSession(partition) {
     if (typeof hardenSession !== 'function') return;
     // The pop-out deliberately keeps `blockLoopback` and `restrictSchemes` off.
     // It is the surface a user reaches through an explicit `browse window
@@ -50,7 +52,7 @@ function prepareBrowserSession() {
     // origin/Host guards cover cross-origin fetches. `plugins: true` on the
     // content view (Chromium's PDF viewer) is also why the scheme allowlist
     // stays off here.
-    hardenSession(BROWSER_PARTITION, {
+    hardenSession(partition, {
         allowFullscreen: true,
         blockLoopback: false,
         denyDownloads: false,
@@ -171,7 +173,10 @@ export function openExternalBrowser(rawUrl, opener, originId = null) {
     if (!url) throw new Error('Only http(s) web addresses can be opened');
     if (typeof resolveShellUrl !== 'function') throw new Error('External browser windows are unavailable');
     if (shells.size >= MAX_BROWSER_WINDOWS) throw new Error('Too many browser windows are open');
-    prepareBrowserSession();
+    const profileScope = profileForWindow?.(opener) || null;
+    if (!profileScope) throw new Error('Unlock a Grid profile before opening a browser window');
+    const partition = externalBrowserPartition(profileScope);
+    prepareBrowserSession(partition);
 
     const win = new BrowserWindow({
         width: 1100,
@@ -189,7 +194,7 @@ export function openExternalBrowser(rawUrl, opener, originId = null) {
             nodeIntegration: false,
             contextIsolation: true,
             sandbox: true,
-            partition: BROWSER_PARTITION,
+            partition,
             // Chromium's built-in PDF viewer so linked PDFs open in place.
             plugins: true
         }
@@ -203,6 +208,8 @@ export function openExternalBrowser(rawUrl, opener, originId = null) {
         win,
         view,
         opener,
+        profileScope,
+        partition,
         pendingUrl: url,
         lastError: null,
         contentFullscreen: false,
@@ -243,8 +250,7 @@ export function openExternalBrowser(rawUrl, opener, originId = null) {
             if (!sanitizeGuestUrl(details?.url)) details.preventDefault();
         });
     }
-    // The same coherent Chrome identity the panels present.
-    void applyBrowsedIdentity(view.webContents, {
+    const identityReady = applyBrowsedIdentity(view.webContents, {
         userAgent: view.webContents.getUserAgent?.() || ''
     });
     // Middle/ctrl-clicked links and window.open spawn another managed browser
@@ -346,7 +352,10 @@ export function openExternalBrowser(rawUrl, opener, originId = null) {
     win.loadURL(resolveShellUrl()).catch((error) => {
         console.error('[Browser] Could not load the toolbar shell page:', error);
     });
-    loadContentUrl(shell, url);
+    void identityReady.then(() => {
+        if (!shell.view?.webContents || shell.view.webContents.isDestroyed()) return;
+        loadContentUrl(shell, url);
+    });
     return { id: shell.id, url };
 }
 
@@ -361,6 +370,16 @@ function loadContentUrl(shell, url) {
         }
         sendState(shell);
     });
+}
+
+export function releaseExternalBrowsersForWindow(opener) {
+    let closed = 0;
+    for (const shell of [...shells.values()]) {
+        if (shell.opener !== opener || !shell.win || shell.win.isDestroyed()) continue;
+        shell.win.close();
+        closed++;
+    }
+    return closed;
 }
 
 export function closeExternalBrowser(id, opener) {
@@ -386,10 +405,12 @@ function authorizedShell(event) {
 export function setupExternalBrowserWindows({
     resolveShellUrl: resolver,
     authorizedGridWindow,
+    browserProfileForWindow,
     hardenBrowsedSession
 }) {
     resolveShellUrl = resolver;
     hardenSession = hardenBrowsedSession;
+    profileForWindow = browserProfileForWindow;
 
     // The Grid renderer's narrow bridge: open/close a browser window. URLs
     // are re-validated here; the renderer's own normalization is only UX.
