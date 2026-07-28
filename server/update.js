@@ -150,13 +150,18 @@ export function createUpdateService({ repoRoot, logger = console, fetchImpl = nu
     const npmCommand = process.platform === 'win32' ? 'npm.cmd' : 'npm';
 
     let gitAvailable = null; // resolved lazily; null = not probed yet
+    let gitProbe = null; // one shared probe; concurrent callers must not race independent ones
 
     const state = {
         phase: 'idle', // idle | checking | updating
         lastCheck: null,
         lastReleaseCheck: null,
         job: null,
-        lastJob: null
+        lastJob: null,
+        // Set when a fast-forward landed but its install/build failed: git
+        // then reports "up to date" while the install is inconsistent with
+        // the checked-out code, so the next apply must redo these steps.
+        pendingSetup: null // { head, dependencies, renderer, server, changedFiles }
     };
 
     function run(command, args, { timeout, step } = {}) {
@@ -183,9 +188,13 @@ export function createUpdateService({ repoRoot, logger = console, fetchImpl = nu
 
     async function probeGit() {
         if (gitAvailable !== null) return gitAvailable;
-        const probe = await git(['--version']);
-        gitAvailable = probe.ok;
-        return gitAvailable;
+        if (!gitProbe) {
+            gitProbe = git(['--version']).then((probe) => {
+                gitAvailable = probe.ok;
+                return gitAvailable;
+            });
+        }
+        return await gitProbe;
     }
 
     async function supported() {
@@ -353,12 +362,17 @@ export function createUpdateService({ repoRoot, logger = console, fetchImpl = nu
 
     async function check({ channel = 'auto' } = {}) {
         if (resolveChannel(channel) === 'release') return await checkReleases();
-        const support = await supported();
-        if (!support.supported) return { channel: 'source', ...support, checkedAt: new Date().toISOString() };
+        // Same synchronous claim as apply(): the phase is taken before the
+        // first await so concurrent callers cannot share the slot.
         if (state.phase !== 'idle') {
             return { channel: 'source', supported: true, busy: state.phase, checkedAt: new Date().toISOString() };
         }
         state.phase = 'checking';
+        const support = await supported();
+        if (!support.supported) {
+            state.phase = 'idle';
+            return { channel: 'source', ...support, checkedAt: new Date().toISOString() };
+        }
         try {
             const target = await resolveUpstream();
             if (!target.upstream) {
@@ -475,27 +489,50 @@ export function createUpdateService({ repoRoot, logger = console, fetchImpl = nu
         const oldHead = before.ok ? before.stdout.trim() : null;
 
         const comparison = await compareWithUpstream(target.upstream);
+        let newHead = oldHead;
+        let changes;
         if (comparison.behind === 0) {
-            jobStep(job, 'merge', `Fast-forward to ${target.upstream}`).skip('already up to date');
-            return { ok: true, reason: 'up-to-date', oldHead, newHead: oldHead };
+            const pending = state.pendingSetup;
+            if (!pending || pending.head !== oldHead) {
+                jobStep(job, 'merge', `Fast-forward to ${target.upstream}`).skip('already up to date');
+                return { ok: true, reason: 'up-to-date', oldHead, newHead: oldHead };
+            }
+            // A previous apply moved HEAD here but its install/build failed.
+            // "Up to date" in git terms does not make the install consistent
+            // with the checked-out code, so redo the unfinished steps instead
+            // of declaring success.
+            jobStep(job, 'merge', `Fast-forward to ${target.upstream}`)
+                .skip('already up to date; retrying the unfinished install/build');
+            changes = pending;
+            job.changedFiles = pending.changedFiles;
+        } else {
+            const mergeStep = jobStep(job, 'merge', `Fast-forward to ${target.upstream}`);
+            const merge = await git(['merge', '--ff-only', target.upstream]);
+            if (!merge.ok) {
+                mergeStep.fail(failureDetail(merge));
+                return { ok: false, reason: 'not-fast-forward' };
+            }
+            const after = await git(['rev-parse', 'HEAD']);
+            newHead = after.ok ? after.stdout.trim() : null;
+            mergeStep.ok(`${oldHead?.slice(0, 7)} → ${newHead?.slice(0, 7)}`);
+
+            const diff = await git(['diff', '--name-only', `${oldHead}..${newHead}`]);
+            const changedFiles = diff.ok
+                ? diff.stdout.split('\n').map((line) => line.trim()).filter(Boolean)
+                : [];
+            changes = classifyChangedFiles(changedFiles);
+            job.changedFiles = changedFiles.length;
         }
 
-        const mergeStep = jobStep(job, 'merge', `Fast-forward to ${target.upstream}`);
-        const merge = await git(['merge', '--ff-only', target.upstream]);
-        if (!merge.ok) {
-            mergeStep.fail(failureDetail(merge));
-            return { ok: false, reason: 'not-fast-forward' };
-        }
-        const after = await git(['rev-parse', 'HEAD']);
-        const newHead = after.ok ? after.stdout.trim() : null;
-        mergeStep.ok(`${oldHead?.slice(0, 7)} → ${newHead?.slice(0, 7)}`);
-
-        const diff = await git(['diff', '--name-only', `${oldHead}..${newHead}`]);
-        const changedFiles = diff.ok
-            ? diff.stdout.split('\n').map((line) => line.trim()).filter(Boolean)
-            : [];
-        const changes = classifyChangedFiles(changedFiles);
-        job.changedFiles = changedFiles.length;
+        const rememberPendingSetup = () => {
+            state.pendingSetup = {
+                head: newHead,
+                dependencies: changes.dependencies,
+                renderer: changes.renderer,
+                server: changes.server,
+                changedFiles: job.changedFiles
+            };
+        };
 
         const installStep = jobStep(job, 'install', 'Install dependencies');
         if (changes.dependencies) {
@@ -505,6 +542,7 @@ export function createUpdateService({ repoRoot, logger = console, fetchImpl = nu
             });
             if (!install.ok) {
                 installStep.fail(failureDetail(install));
+                rememberPendingSetup();
                 return {
                     ok: false, reason: 'install-failed', oldHead, newHead,
                     restartNeeded: changes.server, reloadNeeded: changes.renderer
@@ -523,6 +561,7 @@ export function createUpdateService({ repoRoot, logger = console, fetchImpl = nu
             });
             if (!build.ok) {
                 buildStep.fail(failureDetail(build));
+                rememberPendingSetup();
                 return {
                     ok: false, reason: 'build-failed', oldHead, newHead,
                     restartNeeded: changes.server, reloadNeeded: changes.renderer
@@ -533,6 +572,7 @@ export function createUpdateService({ repoRoot, logger = console, fetchImpl = nu
             buildStep.skip('no renderer changes');
         }
 
+        state.pendingSetup = null;
         return {
             ok: true,
             reason: 'updated',
@@ -548,14 +588,18 @@ export function createUpdateService({ repoRoot, logger = console, fetchImpl = nu
     // timeout, so the route must never wait for the job. `wait: true` exists
     // for direct callers (tests) that want the final result.
     async function apply({ wait = false } = {}) {
-        const support = await supported();
-        if (!support.supported) return { started: false, ...support };
-        // Checked and claimed in one synchronous block: a second apply that
-        // raced past supported() sees the phase this one just set.
+        // Claim the single job slot synchronously, before ANY await: two
+        // concurrent applies must never both find the phase idle while an
+        // async support probe is still in flight.
         if (state.phase !== 'idle') {
             return { started: false, supported: true, busy: state.phase };
         }
         state.phase = 'updating';
+        const support = await supported();
+        if (!support.supported) {
+            state.phase = 'idle';
+            return { started: false, ...support };
+        }
         const job = {
             startedAt: new Date().toISOString(),
             finishedAt: null,

@@ -27,6 +27,9 @@
 const MODERN_NAMESPACE_RE = /^grid-profile-[a-zA-Z0-9]+$/;
 const LEGACY_NAMESPACE_RE = /^grid(?:-[a-zA-Z0-9._~-]{1,128})?$/;
 const SECRET_KEYS = ['identity', 'userProfile'];
+// Marks a secret key that exists but could not be parsed. It can never equal
+// a real public key, so a namespace carrying it is never cleanable.
+export const UNREADABLE_SECRET = 'unreadable-secret';
 
 function hasLocalStorage() {
     try {
@@ -55,14 +58,27 @@ export function scanLegacyNamespaces() {
         entry.keys.push(raw.slice(separator + 1));
     }
     for (const [ns, entry] of namespaces) {
+        // A secret key that exists but does not parse to a usable public key
+        // must read as PRESENT-but-unmatchable, never as absent: null here
+        // means "no identity", and that is what lets a namespace be cleaned.
+        // A corrupted identity may still be recoverable by hand, so it must
+        // block cleanup exactly like a foreign one.
         try {
             const identity = JSON.parse(localStorage.getItem(`${ns}:identity`) || 'null');
-            entry.identityPublicKey = typeof identity?.publicKeyHex === 'string' ? identity.publicKeyHex : null;
-        } catch { /* unreadable secrets are treated as foreign */ }
+            entry.identityPublicKey = typeof identity?.publicKeyHex === 'string'
+                ? identity.publicKeyHex
+                : (identity === null ? null : UNREADABLE_SECRET);
+        } catch {
+            entry.identityPublicKey = UNREADABLE_SECRET;
+        }
         try {
             const profile = JSON.parse(localStorage.getItem(`${ns}:userProfile`) || 'null');
-            entry.profilePublicKey = typeof profile?.publicKey === 'string' ? profile.publicKey : null;
-        } catch { /* unreadable secrets are treated as foreign */ }
+            entry.profilePublicKey = typeof profile?.publicKey === 'string'
+                ? profile.publicKey
+                : (profile === null ? null : UNREADABLE_SECRET);
+        } catch {
+            entry.profilePublicKey = UNREADABLE_SECRET;
+        }
     }
     return namespaces;
 }
