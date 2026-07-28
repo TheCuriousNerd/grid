@@ -204,22 +204,21 @@ export class ProfileGate {
         );
         const advice = this.document.createElement('p');
         advice.className = 'profile-note';
-        advice.textContent = 'This Grid can provide a direct HTTPS connection. '
-            + 'Trust its private local certificate on this device once, then open '
-            + 'the secure address below. Tailscale Serve remains an alternative '
-            + 'that needs no certificate installation.';
+        advice.textContent = 'Open this Grid through an HTTPS proxy such as '
+            + 'Tailscale Serve, then retry. If this Grid is also offering direct '
+            + 'HTTPS, its certificate setup options will appear below.';
         this.panel.appendChild(advice);
         const localHttps = this.document.createElement('div');
         localHttps.className = 'profile-local-https';
         localHttps.style.display = 'none';
         this.panel.appendChild(localHttps);
-        void this._loadLocalHttpsAdvice(localHttps);
+        void this._loadLocalHttpsAdvice(localHttps, advice);
         const retry = this._button('Retry', 'primary');
         retry.onclick = () => globalThis.location?.reload?.();
         this.panel.appendChild(retry);
     }
 
-    async _loadLocalHttpsAdvice(container) {
+    async _loadLocalHttpsAdvice(container, advice) {
         const info = await Promise.resolve(this.manager?.readMobileAccessInfo?.())
             .catch(() => null);
         if (!container?.parentElement || !info?.localHttps) return;
@@ -296,6 +295,12 @@ export class ProfileGate {
             fingerprint.className = 'profile-ca-fingerprint';
             fingerprint.textContent = `CA SHA-256 ${info.localHttps.caFingerprint}`;
             container.appendChild(fingerprint);
+        }
+        if (advice?.parentElement) {
+            advice.textContent = 'This Grid can provide a direct HTTPS connection. '
+                + 'Trust its private local certificate on this device once, then open '
+                + 'the secure address below. Tailscale Serve remains an alternative '
+                + 'that needs no certificate installation.';
         }
         container.style.display = '';
     }

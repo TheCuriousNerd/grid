@@ -444,6 +444,11 @@ test('an insecure context explains the HTTPS path instead of a crypto failure', 
         );
         assert.ok(findNode(document, (node) =>
             node.textContent?.toLowerCase?.().includes?.('tailscale serve')));
+        assert.ok(findNode(document, (node) =>
+            node.textContent?.includes?.('HTTPS proxy')));
+        assert.equal(findNode(document, (node) =>
+            node.textContent?.includes?.('secure address below')), null,
+            'the fallback does not promise a direct link the server did not expose');
         // Neither switch pretends to work where no profile can open.
         assert.equal(gate.discoverSwitch, null);
         assert.equal(gate.mobileSwitch, null);
@@ -497,6 +502,8 @@ test('the insecure screen links the phone to the generated CA and HTTPS port', a
         );
         assert.ok(findNode(document, (node) =>
             node.textContent?.includes?.('AA:BB:CC')));
+        assert.ok(findNode(document, (node) =>
+            node.textContent?.includes?.('secure address below')));
     } finally {
         if (hadSecure) globalThis.isSecureContext = previousSecure;
         else delete globalThis.isSecureContext;

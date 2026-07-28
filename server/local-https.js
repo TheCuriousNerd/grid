@@ -232,6 +232,8 @@ function loadReusableServerCertificate(tlsDir, ca, names, now) {
         const pair = readCertificatePair(keyPath, certPath);
         if (pair.certificate.validity.notBefore.getTime() > now
             || pair.certificate.validity.notAfter.getTime() <= now + LEAF_RENEWAL_WINDOW_MS
+            // node-forge defines parent.verify(child): this CA's public key
+            // verifies the signature carried by the leaf certificate.
             || !ca.certificate.verify(pair.certificate)) {
             return null;
         }

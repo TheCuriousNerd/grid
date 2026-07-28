@@ -7,6 +7,7 @@ import https from 'node:https';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { checkServerIdentity } from 'node:tls';
 import { fileURLToPath } from 'node:url';
 import { WebSocket } from 'ws';
 
@@ -31,6 +32,23 @@ import { NetworkManager } from '../src/modules/core/network/NetworkManager.js';
 
 const quietLogger = { warn() {} };
 const testDir = path.dirname(fileURLToPath(import.meta.url));
+
+// Tests connect through loopback but must authenticate the certificate against
+// the simulated phone Host. A custom identity check avoids putting an IP in
+// the TLS SNI extension, which Node deprecates.
+function tlsIdentityOptions(headers = {}) {
+    const authority = String(headers.Host ?? headers.host ?? '127.0.0.1');
+    let identity;
+    try {
+        identity = new URL(`https://${authority}`).hostname.replace(/^\[|\]$/g, '');
+    } catch {
+        identity = '127.0.0.1';
+    }
+    return {
+        checkServerIdentity: (_hostname, certificate) =>
+            checkServerIdentity(identity, certificate)
+    };
+}
 
 function request(port, pathname, headers = {}, { method = 'GET', body = null } = {}) {
     return new Promise((resolve, reject) => {
@@ -66,6 +84,8 @@ function secureRequest(port, pathname, headers = {}, {
     return new Promise((resolve, reject) => {
         const outgoing = https.request({
             hostname: '127.0.0.1',
+            ...tlsIdentityOptions(headers),
+            agent: false,
             port,
             path: pathname,
             method,
@@ -115,7 +135,8 @@ function trySecureRendererSocket(port, headers = {}, ca) {
         const socket = new WebSocket(`wss://127.0.0.1:${port}`, {
             headers,
             ca,
-            rejectUnauthorized: true
+            rejectUnauthorized: true,
+            ...tlsIdentityOptions(headers)
         });
         let settled = false;
         const finish = (connected) => {
@@ -731,8 +752,10 @@ test('the mobile access switch relaxes the guards at runtime and persists', {
     // No allowlist: everything admitted below must come from the switch alone.
     const previousTrustedOrigins = process.env.GRID_TRUSTED_ORIGINS;
     const previousDisableP2P = process.env.GRID_DISABLE_P2P;
+    const previousHttpsHosts = process.env.GRID_HTTPS_HOSTS;
     delete process.env.GRID_TRUSTED_ORIGINS;
     process.env.GRID_DISABLE_P2P = 'true';
+    process.env.GRID_HTTPS_HOSTS = '192.168.1.5';
 
     // The shape a Tailscale-proxied phone produces: same-origin GETs carry
     // the ts.net Host and no Origin; upgrades and mutations carry the Origin.
@@ -766,6 +789,8 @@ test('the mobile access switch relaxes the guards at runtime and persists', {
         assert.equal(initialState.mobileAccess, false);
         assert.equal(initialState.localHttps.port, started.httpsPort);
         assert.equal(initialState.localHttps.caPath, '/api/local-https-ca.cer');
+        assert.ok(initialState.localHttps.certificateHosts.ips.includes('192.168.1.5'),
+            'the simulated phone authority is present in the generated certificate');
         assert.equal((await putSettings(port, true, phoneOrigin)).status, 403,
             'a proxied client must not open its own door');
         assert.equal((await putSettings(port, true, {
@@ -821,6 +846,16 @@ test('the mobile access switch relaxes the guards at runtime and persists', {
         );
         assert.equal(directSecureApp.status, 200);
         assert.equal(directSecureApp.body, indexBody);
+        await assert.rejects(
+            secureRequest(
+                started.httpsPort,
+                '/index.html',
+                { Host: `192.168.1.6:${started.httpsPort}` },
+                { ca: phoneCaPem }
+            ),
+            (error) => error?.code === 'ERR_TLS_CERT_ALTNAME_INVALID',
+            'TLS rejects a simulated phone address absent from the certificate SANs'
+        );
         assert.equal((await secureRequest(
             started.httpsPort,
             '/api/storage/list',
@@ -857,10 +892,22 @@ test('the mobile access switch relaxes the guards at runtime and persists', {
             await fs.readFile(path.join(dataDir, 'app_settings.json'), 'utf8')
         );
         assert.deepEqual(persisted, { mobileAccess: true });
+        const initialLeaf = await fs.readFile(
+            path.join(dataDir, '.grid-local-https', 'server-cert.pem'),
+            'utf8'
+        );
         await closeStartedServer(started, sockets.splice(0));
         started = null;
 
         restarted = await startBuiltServer({ port: 0, dataDir, staticDir });
+        assert.equal(
+            await fs.readFile(
+                path.join(dataDir, '.grid-local-https', 'server-cert.pem'),
+                'utf8'
+            ),
+            initialLeaf,
+            'a valid CA-signed leaf is reused instead of regenerated on restart'
+        );
         const rePort = restarted.port;
         const reLocalOrigin = {
             Host: `127.0.0.1:${rePort}`,
@@ -926,6 +973,8 @@ test('the mobile access switch relaxes the guards at runtime and persists', {
             else process.env.GRID_TRUSTED_ORIGINS = previousTrustedOrigins;
             if (previousDisableP2P === undefined) delete process.env.GRID_DISABLE_P2P;
             else process.env.GRID_DISABLE_P2P = previousDisableP2P;
+            if (previousHttpsHosts === undefined) delete process.env.GRID_HTTPS_HOSTS;
+            else process.env.GRID_HTTPS_HOSTS = previousHttpsHosts;
             await fs.rm(root, { recursive: true, force: true });
         }
     }
