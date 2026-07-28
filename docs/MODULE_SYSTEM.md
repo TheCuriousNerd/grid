@@ -22,6 +22,13 @@ Implemented today:
 - owner-scoped event listeners, hooks, DOM listeners, timers, RAF, and disposers
 - reload state carry-over, rollback, and per-frame fault isolation
 - external modules loaded from URL or source code
+- an advisory pre-evaluation risk scan of every external source/URL load
+  (warnings about eval/dynamic imports, capture APIs, network use, storage
+  and facade bypasses, Grid-internal keys, and obfuscation), surfaced in the
+  Cyberdeck review popup, module rows, `module:scan` events,
+  `modules.getScanResult(id)`, and `mod scan <id>` — see
+  [HOT_RELOAD.md](./HOT_RELOAD.md); findings inform the user and never block
+  a load
 - `module:load` and `entity:spawn` filter hooks
 - `core.components` transactional authoring, phased runtime scheduler, budgets,
   and profiler API

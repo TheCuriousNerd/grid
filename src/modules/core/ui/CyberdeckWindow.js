@@ -4,6 +4,11 @@ import {
     computeCodeIntegrity
 } from '../../../core/ModuleManager.js';
 import {
+    inspectModuleTokens,
+    scanModuleSource,
+    summarizeScanFindings
+} from '../../../core/ModuleScanner.js';
+import {
     AVATAR_DISC_EFFECTS,
     AVATAR_DISC_MOTION_STYLES,
     AVATAR_DISC_STYLES,
@@ -204,127 +209,6 @@ function assertExternalModuleId(id, label = 'Module id') {
         throw new Error(`${label} cannot target a core module`);
     }
     return id;
-}
-
-// A deliberately small lexer for pre-install inspection. It does not execute
-// or transform source; it only recognizes identifiers, punctuation, and
-// quoted strings while skipping comments and template literals.
-function inspectModuleTokens(source) {
-    const tokens = [];
-    const isStart = (char) => /[A-Za-z_$]/.test(char);
-    const isPart = (char) => /[A-Za-z0-9_$]/.test(char);
-    let index = 0;
-    while (index < source.length) {
-        const char = source[index];
-        if (/\s/.test(char)) {
-            index++;
-            continue;
-        }
-        if (char === '/' && source[index + 1] === '/') {
-            index += 2;
-            while (index < source.length && source[index] !== '\n') index++;
-            continue;
-        }
-        if (char === '/' && source[index + 1] === '*') {
-            const end = source.indexOf('*/', index + 2);
-            if (end === -1) throw new Error('Module source contains an unterminated comment');
-            index = end + 2;
-            continue;
-        }
-        if (char === '/') {
-            const previous = tokens.at(-1);
-            const regexPrefix = !previous ||
-                (previous.type === 'punctuation' &&
-                    ['(', '[', '{', '=', ':', ',', ';', '!', '?', '+', '-', '*', '%', '&', '|', '^', '~', '<', '>']
-                        .includes(previous.value)) ||
-                (previous.type === 'identifier' &&
-                    ['return', 'throw', 'case', 'delete', 'void', 'typeof', 'instanceof', 'in', 'of', 'yield', 'await']
-                        .includes(previous.value));
-            if (regexPrefix) {
-                const start = index++;
-                let inCharacterClass = false;
-                let closed = false;
-                while (index < source.length) {
-                    const next = source[index++];
-                    if (next === '\\') {
-                        index++;
-                    } else if (next === '[') {
-                        inCharacterClass = true;
-                    } else if (next === ']' && inCharacterClass) {
-                        inCharacterClass = false;
-                    } else if (next === '/' && !inCharacterClass) {
-                        closed = true;
-                        break;
-                    } else if (next === '\n' || next === '\r') {
-                        break;
-                    }
-                }
-                if (!closed) throw new Error('Module source contains an unterminated regular expression');
-                while (/[A-Za-z]/.test(source[index] || '')) index++;
-                tokens.push({ type: 'regex', value: null, start, end: index });
-                continue;
-            }
-        }
-        if (char === '"' || char === "'") {
-            const quote = char;
-            const start = index++;
-            let value = '';
-            let closed = false;
-            while (index < source.length) {
-                const next = source[index++];
-                if (next === quote) {
-                    closed = true;
-                    break;
-                }
-                if (next === '\\') {
-                    if (index >= source.length) break;
-                    const escaped = source[index++];
-                    const simple = {
-                        n: '\n', r: '\r', t: '\t', b: '\b', f: '\f',
-                        v: '\v', 0: '\0'
-                    };
-                    value += Object.prototype.hasOwnProperty.call(simple, escaped)
-                        ? simple[escaped]
-                        : escaped;
-                } else {
-                    value += next;
-                }
-            }
-            if (!closed) throw new Error('Module source contains an unterminated string');
-            tokens.push({ type: 'string', value, start, end: index });
-            continue;
-        }
-        if (char === '`') {
-            const start = index++;
-            let closed = false;
-            while (index < source.length) {
-                const next = source[index++];
-                if (next === '\\') {
-                    index++;
-                } else if (next === '`') {
-                    closed = true;
-                    break;
-                }
-            }
-            if (!closed) throw new Error('Module source contains an unterminated template literal');
-            tokens.push({ type: 'template', value: null, start, end: index });
-            continue;
-        }
-        if (isStart(char)) {
-            const start = index++;
-            while (index < source.length && isPart(source[index])) index++;
-            tokens.push({
-                type: 'identifier',
-                value: source.slice(start, index),
-                start,
-                end: index
-            });
-            continue;
-        }
-        tokens.push({ type: 'punctuation', value: char, start: index, end: index + 1 });
-        index++;
-    }
-    return tokens;
 }
 
 /**
@@ -793,6 +677,9 @@ async function candidateFromModuleDrop(snapshot) {
         name: displayName,
         origin,
         note,
+        // Advisory pre-install scan of the exact reviewed bytes. Staging
+        // still runs no module code; the scan is lexical.
+        scan: scanModuleSource(source),
         importWarning: unsupportedImport ? true : false
     };
 }
@@ -3224,6 +3111,49 @@ export class CyberdeckWindow {
         pane.appendChild(dropNotice);
     }
 
+    // The scan block sits between the authority warning and the source so
+    // the reviewer reads "what this code can do" before the code itself.
+    // Findings are advisory: they inform the decision, they never gate it.
+    _buildModuleScanSection(findings) {
+        const section = document.createElement('section');
+        section.className = 'cyb-mod-scan';
+        section.setAttribute('aria-label', 'Automatic risk scan');
+
+        const list = Array.isArray(findings) ? findings : [];
+        const heading = document.createElement('div');
+        heading.className = 'cyb-mod-scan-heading';
+        heading.textContent = `Automatic scan — ${summarizeScanFindings(list)}`;
+        section.appendChild(heading);
+
+        const severityLabels = { high: 'high risk', caution: 'caution', info: 'note' };
+        for (const finding of list) {
+            const row = document.createElement('div');
+            row.className = 'cyb-mod-scan-finding';
+            row.dataset.severity = finding.severity;
+            const chip = document.createElement('span');
+            chip.className = 'cyb-mod-scan-severity';
+            chip.textContent = severityLabels[finding.severity] || finding.severity;
+            const message = document.createElement('span');
+            message.className = 'cyb-mod-scan-message';
+            const lines = finding.lines?.length
+                ? ` — line${finding.lines.length === 1 ? '' : 's'} ` +
+                    finding.lines.join(', ') +
+                    (finding.count > finding.lines.length ? '…' : '')
+                : '';
+            message.textContent = `${finding.message}${lines}`;
+            row.append(chip, message);
+            section.appendChild(row);
+        }
+
+        const disclaimer = document.createElement('div');
+        disclaimer.className = 'cyb-mod-scan-disclaimer';
+        disclaimer.textContent = list.length
+            ? 'Heuristic scan of the exact bytes below; it flags capabilities, not intent — read the source before installing.'
+            : 'Heuristic scan of the exact bytes below; finding nothing is not a safety guarantee — read the source before installing.';
+        section.appendChild(disclaimer);
+        return section;
+    }
+
     _buildModuleReviewPrompt(candidate, close) {
         const review = document.createElement('section');
         review.className = 'cyb-mod-review';
@@ -3262,6 +3192,8 @@ export class CyberdeckWindow {
         warning.textContent =
             'Installing executes this JavaScript with Grid renderer/module authority. Review the exact bytes below. The file/folder drop itself has not run any code.';
         review.appendChild(warning);
+
+        review.appendChild(this._buildModuleScanSection(candidate.scan));
 
         const source = document.createElement('pre');
         source.className = 'cyb-mod-review-source';
@@ -3477,7 +3409,8 @@ export class CyberdeckWindow {
                 orderableIds,
                 root: rootEl,
                 helpPages: helpPagesByOwner.get(row.id),
-                violations: violationsById.get(row.id)
+                violations: violationsById.get(row.id),
+                scan: this.grid.modules.getScanResult?.(row.id)
             }));
         }
         if (!externalRows.length) {
@@ -3497,7 +3430,8 @@ export class CyberdeckWindow {
             disabledSection.appendChild(this._buildModuleRow(row, {
                 section: 'disabled',
                 helpPages: helpPagesByOwner.get(row.id),
-                violations: violationsById.get(row.id)
+                violations: violationsById.get(row.id),
+                scan: this.grid.modules.getScanResult?.(row.id)
             }));
         }
         if (!disabledRows.length) {
@@ -3886,6 +3820,25 @@ export class CyberdeckWindow {
                 (severe ? 'cyb-mod-badge-error' : 'cyb-mod-badge-warn');
             badge.textContent = '⚠ order';
             badge.title = options.violations.map((violation) => violation.message).join('\n');
+            nameLine.appendChild(badge);
+        }
+        // Risk-scan badge from the module manager's last scan of this id
+        // (install, boot, or reload). Advisory, like the review popup;
+        // info-only results stay off the row so a docs link in a benign
+        // module does not read as a warning.
+        const scanFindings = options.scan?.findings;
+        if (scanFindings?.some((finding) => finding.severity !== 'info')) {
+            const high = scanFindings.filter(
+                (finding) => finding.severity === 'high').length;
+            const badge = document.createElement('span');
+            badge.className = 'cyb-mod-badge cyb-mod-badge-scan ' +
+                (high ? 'cyb-mod-badge-error' : 'cyb-mod-badge-warn');
+            badge.textContent = high
+                ? `⚠ ${high} high-risk`
+                : '⚠ scan';
+            badge.title = scanFindings
+                .map((finding) => `[${finding.severity}] ${finding.message}`)
+                .join('\n');
             nameLine.appendChild(badge);
         }
 
@@ -5246,6 +5199,61 @@ export class CyberdeckWindow {
             .cyb-mod-review-note {
                 color: #bae6fd;
                 background: rgba(14,165,233,0.1);
+            }
+            .cyb-mod-scan {
+                display: flex;
+                flex-direction: column;
+                gap: 3px;
+                flex-shrink: 0;
+                max-height: 34%;
+                overflow-y: auto;
+                padding: 6px 7px;
+                border-radius: 5px;
+                border: 1px solid rgba(255,255,255,0.08);
+                background: rgba(255,255,255,0.04);
+                scrollbar-width: thin;
+            }
+            .cyb-mod-scan-heading {
+                color: rgba(255,255,255,0.85);
+                font-size: 10px;
+                font-weight: 700;
+            }
+            .cyb-mod-scan-finding {
+                display: flex;
+                align-items: baseline;
+                gap: 6px;
+                font-size: 10px;
+                line-height: 1.4;
+            }
+            .cyb-mod-scan-severity {
+                flex-shrink: 0;
+                padding: 0 5px;
+                border-radius: 4px;
+                font-size: 9px;
+                font-weight: 700;
+                text-transform: uppercase;
+                letter-spacing: 0.02em;
+            }
+            .cyb-mod-scan-finding[data-severity="high"] .cyb-mod-scan-severity {
+                color: #fecaca;
+                background: rgba(239,68,68,0.22);
+            }
+            .cyb-mod-scan-finding[data-severity="caution"] .cyb-mod-scan-severity {
+                color: #fde68a;
+                background: rgba(245,158,11,0.18);
+            }
+            .cyb-mod-scan-finding[data-severity="info"] .cyb-mod-scan-severity {
+                color: #bae6fd;
+                background: rgba(14,165,233,0.16);
+            }
+            .cyb-mod-scan-message {
+                min-width: 0;
+                color: rgba(255,255,255,0.78);
+            }
+            .cyb-mod-scan-disclaimer {
+                color: rgba(255,255,255,0.45);
+                font-size: 9px;
+                line-height: 1.35;
             }
             .cyb-mod-review-source {
                 flex: 1 1 auto;

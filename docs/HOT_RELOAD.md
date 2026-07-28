@@ -29,6 +29,7 @@ await modules.uninstall(id);           // unload + unpersist
 await modules.clearRelatedData(id);    // explicit per-profile factory reset
 
 modules.getInstalled();                // install records, in boot load order
+modules.getScanResult(id);             // last advisory risk scan -> { origin, findings } | null
 modules.setInstalledOrder(ids);        // persist an explicit external load order
 modules.autoSortInstalled();           // stable dependency-aware sort -> { order, changed, warnings }
 modules.checkInstalledOrder();         // ordering violations, for warnings
@@ -46,6 +47,7 @@ mod install /modules/hello-grid.js
 mod unload ext.hello-grid
 mod reload core.scene
 mod disable core.presence
+mod scan ext.hello-grid
 mod order
 mod sort
 mod safemode
@@ -55,7 +57,9 @@ mod safemode
 
 The manager emits on the module event bus: `module:loaded`,
 `module:before-unload`, `module:unloaded`, `module:reloaded`,
-`module:enabled`, `module:disabled`, `module:error`, `modules:ready`,
+`module:enabled`, `module:disabled`, `module:error`, `module:scan`
+(an external module's source was risk-scanned; carries the id, the scan
+origin, and the advisory findings), `modules:ready`,
 `modules:order-changed` (the persisted external load order changed), and
 `modules:safe-mode` (safe mode ran; carries what was disabled, unloaded,
 and re-enabled), plus `module:data-cleared` after an explicit related-data
@@ -463,6 +467,18 @@ Constraints:
   core id or core module type; review tools should pass `externalOnly: true`
   plus an explicit external `id` to transient load/reload methods for the same
   pre-import boundary. The exported manifest id must match that reviewed id.
+- Every external source or URL load is risk-scanned before it is evaluated
+  (`src/core/ModuleScanner.js`). The scan is a lexical heuristic over the
+  exact bytes — it flags code that can run source outside the review (eval,
+  dynamic import, script injection), capture input/media/clipboard/location,
+  talk to the network, bypass `grid.storage` or the scoped facade, touch
+  Grid's own persistence keys, or resist reading (obfuscation/minification).
+  Findings never block a load: they are recorded per id
+  (`modules.getScanResult(id)`), emitted as `module:scan`, summarized on the
+  console, shown in the Cyberdeck review popup and as row badges, and
+  printable with `mod scan <id>` (which evaluates nothing). Absence of
+  findings is not a safety guarantee; installing remains the user's
+  decision.
 
 A complete working example ships at `public/modules/hello-grid.js`
 (`mod install /modules/hello-grid.js` in dev) — it demonstrates the

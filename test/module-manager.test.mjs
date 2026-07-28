@@ -7,6 +7,7 @@ import {
     ESSENTIAL_MODULES,
     ModuleManager
 } from '../src/core/ModuleManager.js';
+import { ModuleContext, createScopedGrid } from '../src/core/ModuleContext.js';
 
 if (!globalThis.crypto) {
     Object.defineProperty(globalThis, 'crypto', { value: webcrypto });
@@ -287,9 +288,15 @@ test('loadInstalled supports pinned source records and legacy URL records', asyn
     assert.deepEqual(calls, [
         {
             kind: 'code', source: code,
-            options: { id: 'ext.pinned', integrity, externalOnly: true }
+            options: {
+                id: 'ext.pinned', integrity, externalOnly: true,
+                scanOrigin: 'boot'
+            }
         },
-        { kind: 'url', url: '/modules/legacy.js', options: { id: 'ext.legacy' } }
+        {
+            kind: 'url', url: '/modules/legacy.js',
+            options: { id: 'ext.legacy', scanOrigin: 'boot' }
+        }
     ]);
 });
 
@@ -486,7 +493,9 @@ test('enableInstalled loads a flagged install after verifying its pin', async ()
     await manager.enableInstalled('ext.pinned');
 
     assert.deepEqual(getStored('disabledModules'), []);
-    assert.deepEqual(calls, [{ id: 'ext.pinned', integrity, externalOnly: true }]);
+    assert.deepEqual(calls, [{
+        id: 'ext.pinned', integrity, externalOnly: true, scanOrigin: 'enable'
+    }]);
 
     const tampered = managerWithStorage([
         { id: 'ext.bad', kind: 'code', code, integrity: `sha256-${'0'.repeat(64)}` }
@@ -1115,4 +1124,97 @@ test('applyPersistedDisabled ignores essential ids from a corrupt list', async (
     assert.equal(manager.getState('core.ui'), 'active',
         'an essential module is never paused from persisted state');
     assert.equal(manager.getState('ext.paused'), 'disabled');
+});
+
+test('install records the URL risk scan under the resolved id before use', async () => {
+    const { manager, getStored } = managerWithStorage();
+    const events = [];
+    manager.on('module:scan', (event) => events.push(event));
+    const findings = [{
+        rule: 'dynamic-code',
+        severity: 'high',
+        message: 'Builds and runs code at runtime (eval) — what executes may not be the source reviewed here.',
+        count: 1,
+        lines: [3]
+    }];
+    manager._scannedImportFromURL = async (url) => {
+        assert.equal(url, '/modules/risky.js');
+        return { def: {}, manifest: { id: 'ext.risky' }, findings };
+    };
+
+    const originalWarn = console.warn;
+    console.warn = () => {};
+    try {
+        await manager.install('/modules/risky.js');
+    } finally {
+        console.warn = originalWarn;
+    }
+
+    assert.deepEqual(events, [{ id: 'ext.risky', origin: 'install', findings }]);
+    assert.equal(getStored()[0].id, 'ext.risky');
+
+    const result = manager.getScanResult('ext.risky');
+    assert.equal(result.origin, 'install');
+    assert.deepEqual(result.findings, findings);
+    // Returned findings are copies: mutating them must not poison the store.
+    result.findings[0].severity = 'info';
+    result.findings[0].lines.push(99);
+    assert.equal(manager.getScanResult('ext.risky').findings[0].severity, 'high');
+    assert.deepEqual(manager.getScanResult('ext.risky').findings[0].lines, [3]);
+
+    await manager.uninstall('ext.risky');
+    assert.equal(manager.getScanResult('ext.risky'), null,
+        'uninstall drops the stored scan');
+});
+
+test('boot loads of installed URL modules record a boot-origin scan', async () => {
+    const { manager } = managerWithStorage([
+        { id: 'ext.pinned-url', url: '/modules/pinned.js' }
+    ]);
+    manager._scannedImportFromURL = async () => ({
+        def: {},
+        manifest: {},
+        findings: []
+    });
+    await manager.loadInstalled();
+    assert.equal(manager.has('ext.pinned-url'), true);
+    assert.deepEqual(manager.getScanResult('ext.pinned-url'),
+        { origin: 'boot', findings: [] });
+});
+
+test('a scan with no high findings reports through console.info, not warn', () => {
+    const manager = new ModuleManager({ profileManager: null });
+    const warned = [];
+    const informed = [];
+    const originalWarn = console.warn;
+    const originalInfo = console.info;
+    console.warn = (...args) => warned.push(args.join(' '));
+    console.info = (...args) => informed.push(args.join(' '));
+    try {
+        manager._recordScan('ext.chatty', [{
+            rule: 'network', severity: 'caution',
+            message: 'Talks to the network (fetch) — data can leave this machine.',
+            count: 1, lines: [2]
+        }], 'load');
+        manager._recordScan('ext.quiet', [], 'load');
+    } finally {
+        console.warn = originalWarn;
+        console.info = originalInfo;
+    }
+    assert.equal(warned.length, 0);
+    assert.equal(informed.length, 1);
+    assert.match(informed[0], /1 caution/);
+    assert.equal(manager.getScanResult('ext.quiet').findings.length, 0,
+        'clean scans are recorded silently');
+});
+
+test('the scoped module facade exposes getScanResult (the Cyberdeck reads through it)', () => {
+    const manager = new ModuleManager({ profileManager: null });
+    manager._recordScan('ext.seen', [], 'load');
+    const context = new ModuleContext(manager, 'ext.viewer');
+    const scoped = createScopedGrid({ profileManager: null }, manager, context);
+    assert.deepEqual(scoped.modules.getScanResult('ext.seen'),
+        { origin: 'load', findings: [] });
+    assert.equal(scoped.modules.getScanResult('ext.never'), null);
+    context.dispose();
 });
