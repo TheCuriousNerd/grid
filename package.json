@@ -37,7 +37,7 @@
         "test:users": "node --test test/known-peers.test.mjs test/user-settings.test.mjs test/friends-window.test.mjs",
         "test:prefabs": "node --test test/object-templates.test.mjs",
         "test:templates": "node --test test/object-templates.test.mjs",
-        "test:modules": "node --test test/module-manager.test.mjs",
+        "test:modules": "node --test test/module-manager.test.mjs test/module-scanner.test.mjs test/module-scanner-hardening.test.mjs",
         "test:addons": "GRID_DISABLE_P2P=true node --test test/server-addon-loader.test.mjs",
         "test:code-ide": "GRID_DISABLE_P2P=true node --test public/modules/code-ide/test/ide.test.mjs",
         "test:inventory": "node --test test/file-type-support.test.mjs test/cyberdeck-window.test.mjs test/inventory-window.test.mjs",

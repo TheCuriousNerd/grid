@@ -268,6 +268,7 @@ export class ScopedModules {
     enterSafeMode() { return this._manager.enterSafeMode(); }
     getInstalled() { return this._manager.getInstalled(); }
     getDisabledIds() { return this._manager.getDisabledIds(); }
+    getScanResult(id) { return this._manager.getScanResult(id); }
     setInstalledOrder(ids) { return this._manager.setInstalledOrder(ids); }
     checkInstalledOrder() { return this._manager.checkInstalledOrder(); }
     autoSortInstalled(options) { return this._manager.autoSortInstalled(options); }

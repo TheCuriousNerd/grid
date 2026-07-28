@@ -417,13 +417,14 @@ test('help lists commands by category and resolves detailed alias help', async (
     assert.deepEqual(manager.entries.map((entry) => entry.message), [
         'mod: Manage modules at runtime',
         '  Category: Modules',
-        '  Usage: mod list | install <url> | uninstall <id> | load <url> | unload <id> | reload <id> | enable <id> | disable <id> | order | sort | safemode',
+        '  Usage: mod list | install <url> | uninstall <id> | load <url> | unload <id> | reload <id> | enable <id> | disable <id> | scan <id> | order | sort | safemode',
         '  Aliases: module, modules',
         '  Examples:',
         '    mod list (alias: mod ls)',
         '    mod remove ext.hello-grid',
         '    mod reload core.ui',
         '    module disable core.presence',
+        '    mod scan ext.hello-grid (risk scan, runs no code)',
         '    mod order (load order + warnings)',
         '    mod sort (auto-sort load order)',
         '    mod safemode (core modules only)'
@@ -540,6 +541,37 @@ test('mod sort reports the new load order and rejects extra arguments', async ()
         'Load order updated (applies at the next launch): ext.second -> ext.first'
     );
     assert.deepEqual(calls, [['autoSortInstalled']]);
+});
+
+test('mod scan reports pinned-source findings without evaluating anything', async () => {
+    const modules = {
+        get() {
+            return null;
+        },
+        manifests: new Map(),
+        getInstalled() {
+            return [{
+                id: 'ext.risky',
+                kind: 'code',
+                code: "export default { onLoad() { eval('1 + 1'); } };"
+            }];
+        }
+    };
+    const manager = new ConsoleManager({ modules });
+    manager._restoreState();
+    manager._registerDefaultCommands();
+
+    await manager.executeCommand('mod scan ext.risky');
+    const messages = manager.entries.map((entry) => entry.message);
+    assert.equal(messages[0], 'Scan of ext.risky (pinned source): 1 high-risk');
+    assert.equal(manager.entries[0].level, 'warn');
+    assert.match(messages[1], /^ {2}\[high\] .*eval.* \(line 1\)$/);
+    assert.match(messages[2], /Advisory only — findings describe capabilities/);
+    assert.equal(manager.entries[2].level, 'info');
+
+    await manager.executeCommand('mod scan ext.unknown');
+    assert.match(manager.entries.at(-1).message, /no scannable source/);
+    assert.equal(manager.entries.at(-1).level, 'error');
 });
 
 test('mod safemode enters safe mode, summarizes the result, and rejects extra arguments', async () => {

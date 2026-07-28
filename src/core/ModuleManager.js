@@ -1,6 +1,7 @@
 import { HookRegistry } from './HookRegistry.js';
 import { ModuleContext, createScopedGrid } from './ModuleContext.js';
-import { importFromURL, importFromCode, deriveIdFromURL } from './ModuleLoader.js';
+import { fetchModuleText, importFromCode, deriveIdFromURL } from './ModuleLoader.js';
+import { scanModuleSource, summarizeScanFindings } from './ModuleScanner.js';
 import { satisfies } from './semver.js';
 
 // Module states
@@ -93,6 +94,7 @@ export class ModuleManager {
         this._drain = Promise.resolve(); // serializes deferred lifecycle ops
         this._updateErrorCounts = new Map(); // id -> consecutive error count
         this._postUpdateErrorCounts = new Map(); // id -> consecutive post-update error count
+        this.scanResults = new Map(); // id -> { origin, findings } from the last risk scan
         // Bumped by every safe-mode run so async loads that were already in
         // flight when the user hit the reset can tell and neutralize
         // themselves instead of escaping it.
@@ -275,9 +277,10 @@ export class ModuleManager {
         const source = oldManifest?.source;
         if (!newDef && source && source !== 'inline') {
             try {
-                const fetched = await importFromURL(source);
+                const fetched = await this._scannedImportFromURL(source);
                 newDef = fetched.def;
                 newManifest = { ...fetched.manifest, source };
+                this._recordScan(id, fetched.findings, 'reload');
             } catch (e) {
                 console.warn(`[Modules] Could not refetch '${id}' from ${source}; reloading cached definition:`, e);
             }
@@ -451,7 +454,7 @@ export class ModuleManager {
         this._persistDisabled(id, false);
         let module;
         try {
-            module = await this._loadInstalledEntry(entry);
+            module = await this._loadInstalledEntry(entry, 'enable');
         } catch (e) {
             // The flag existed to stop this exact boot retry loop; a failed
             // enable must not leave it cleared.
@@ -739,6 +742,48 @@ export class ModuleManager {
 
     // --- Dynamic (external) modules ---
 
+    // Fetch, scan, then import: the advisory risk scan must see the exact
+    // bytes BEFORE anything evaluates, and URL modules are refetched at
+    // every boot, so their content can change under an unchanged address.
+    async _scannedImportFromURL(url) {
+        const code = await fetchModuleText(url);
+        const findings = scanModuleSource(code);
+        const { def, manifest } = await importFromCode(code);
+        return { def, manifest, findings };
+    }
+
+    // Remember the latest scan per module id, tell listeners, and put a
+    // compact summary on the console. Findings are always advisory — they
+    // never veto a load; the module:load hook exists for that.
+    _recordScan(id, findings, origin) {
+        this.scanResults.set(id, { origin, findings });
+        if (findings.length) {
+            const log = findings.some((finding) => finding.severity === 'high')
+                ? console.warn
+                : console.info;
+            log(
+                `[Modules] Risk scan of '${id}' (${origin}): ${summarizeScanFindings(findings)}\n` +
+                findings.map((finding) => `  [${finding.severity}] ${finding.message}`).join('\n')
+            );
+        }
+        this.emit('module:scan', { id, origin, findings });
+    }
+
+    // Last risk-scan result for a module id (copies; callers cannot mutate
+    // the stored findings). Null when the id was never scanned — core
+    // modules ship in the bundle and are never scanned.
+    getScanResult(id) {
+        const record = this.scanResults.get(id);
+        if (!record) return null;
+        return {
+            origin: record.origin,
+            findings: record.findings.map((finding) => ({
+                ...finding,
+                lines: [...finding.lines]
+            }))
+        };
+    }
+
     // URL-loaded modules are external by definition: like _prepareCode's
     // externalOnly gate, refuse a core id or a module-authored 'core' type
     // before anything runs (a spoofed type would otherwise dodge safe
@@ -753,9 +798,10 @@ export class ModuleManager {
     // module definition and may export a `manifest`.
     async loadFromURL(url, options = {}) {
         const epoch = this._safeModeEpoch;
-        const { def, manifest } = await importFromURL(url);
+        const { def, manifest, findings } = await this._scannedImportFromURL(url);
         const id = options.id || manifest.id || deriveIdFromURL(url);
         this._assertExternalManifest(id, manifest);
+        this._recordScan(id, findings, options.scanOrigin || 'load');
         const module = await this.loadModule(id, def, { ...manifest, source: url });
         if (module && epoch !== this._safeModeEpoch) {
             // Safe mode ran while the fetch was in flight; honor the reset.
@@ -808,8 +854,10 @@ export class ModuleManager {
         const integrity = options.integrity
             ? await verifyCodeIntegrity(code, options.integrity)
             : await computeCodeIntegrity(code);
-        // Verify first, import second: persisted code that no longer matches
-        // its pin is never evaluated, even transiently.
+        // Verify first, scan second, import third: persisted code that no
+        // longer matches its pin is never evaluated (even transiently), and
+        // the advisory risk scan reads the bytes before they run.
+        const findings = scanModuleSource(code);
         const { def, manifest } = await importFromCode(code);
         const id = options.id || manifest.id;
         if (!id) {
@@ -825,6 +873,7 @@ export class ModuleManager {
                 throw new Error('Source installs cannot replace or masquerade as core modules');
             }
         }
+        this._recordScan(id, findings, options.scanOrigin || 'load');
         return {
             id,
             def,
@@ -847,9 +896,10 @@ export class ModuleManager {
     // it declares it must follow.
     async install(url) {
         const epoch = this._safeModeEpoch;
-        const { def, manifest } = await importFromURL(url);
+        const { def, manifest, findings } = await this._scannedImportFromURL(url);
         const id = manifest.id || deriveIdFromURL(url);
         this._assertExternalManifest(id, manifest);
+        this._recordScan(id, findings, 'install');
         const module = await this.loadModule(id, def, { ...manifest, source: url });
         if (!module) return null;
         if (epoch !== this._safeModeEpoch) {
@@ -900,7 +950,9 @@ export class ModuleManager {
             throw new Error('Module source is too large to install (maximum 1 MiB)');
         }
         const epoch = this._safeModeEpoch;
-        const prepared = await this._prepareCode(code, { ...options, externalOnly: true });
+        const prepared = await this._prepareCode(code, {
+            ...options, externalOnly: true, scanOrigin: 'install'
+        });
         const currentManifest = this.manifests.get(prepared.id);
         if (prepared.id.startsWith('core.') || prepared.manifest.type === 'core' ||
             currentManifest?.type === 'core') {
@@ -980,6 +1032,7 @@ export class ModuleManager {
         if (this.modules.has(id)) {
             await this.unloadModule(id);
         }
+        this.scanResults.delete(id);
         const storage = this.get('core.storage');
         if (storage) {
             const installed = storage.api.get(INSTALLED_KEY, []);
@@ -1176,7 +1229,7 @@ export class ModuleManager {
         }
     }
 
-    async _loadInstalledEntry(entry) {
+    async _loadInstalledEntry(entry, scanOrigin = 'boot') {
         if (entry?.kind === 'code' || Object.hasOwn(entry || {}, 'code')) {
             if (typeof entry.id !== 'string' || typeof entry.code !== 'string') {
                 throw new Error('Invalid persisted source module record');
@@ -1189,12 +1242,13 @@ export class ModuleManager {
                 id: entry.id,
                 integrity: entry.integrity,
                 externalOnly: true,
+                scanOrigin,
             });
         }
         if (typeof entry?.url !== 'string' || !entry.url) {
             throw new Error('Invalid persisted URL module record');
         }
-        return this.loadFromURL(entry.url, { id: entry.id });
+        return this.loadFromURL(entry.url, { id: entry.id, scanOrigin });
     }
 
     // --- Load order: stamps, warnings, and auto-sort ---

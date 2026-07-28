@@ -22,13 +22,18 @@ export async function importFromCode(code) {
     }
 }
 
-export async function importFromURL(url) {
+// Fetch a module's source text without evaluating it, so callers can
+// inspect/scan the exact bytes before anything runs.
+export async function fetchModuleText(url) {
     const response = await fetch(url, { cache: 'no-store' });
     if (!response.ok) {
         throw new Error(`Failed to fetch module from ${url}: ${response.status}`);
     }
-    const code = await response.text();
-    return importFromCode(code);
+    return response.text();
+}
+
+export async function importFromURL(url) {
+    return importFromCode(await fetchModuleText(url));
 }
 
 function normalize(ns) {
