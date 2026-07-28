@@ -1,9 +1,11 @@
 import { ESSENTIAL_MODULES } from '../../../core/ModuleManager.js';
+import { fetchModuleText } from '../../../core/ModuleLoader.js';
+import { scanModuleSource, summarizeScanFindings } from '../../../core/ModuleScanner.js';
 
 const CONSOLE_WINDOW_KIND = 'developer-console';
 const CONSOLE_STYLE_ID = 'developer-console-styles';
 const DEFAULT_TAB_TITLE_PATTERN = /^Console\s+([1-9]\d*)$/;
-const MOD_USAGE = 'mod list | install <url> | uninstall <id> | load <url> | unload <id> | reload <id> | enable <id> | disable <id> | order | sort | safemode';
+const MOD_USAGE = 'mod list | install <url> | uninstall <id> | load <url> | unload <id> | reload <id> | enable <id> | disable <id> | scan <id> | order | sort | safemode';
 
 const LEVELS = Object.freeze({
     log: { label: 'Logs', badge: 'LOG', color: '#d7dce5' },
@@ -1220,7 +1222,8 @@ export class ConsoleManager {
                 (this.grid.modules.get('core.console')?.manager ?? this).log(msg, color, level);
 
             const targetCommands = new Set([
-                'install', 'uninstall', 'load', 'unload', 'reload', 'enable', 'disable'
+                'install', 'uninstall', 'load', 'unload', 'reload', 'enable', 'disable',
+                'scan'
             ]);
             const zeroArgCommands = new Set(['list', 'order', 'sort', 'safemode']);
             if (!sub) {
@@ -1292,6 +1295,54 @@ export class ConsoleManager {
                                 : `Disabled ${target} — it will be skipped at the next launch`, '#5ee6a8');
                         }
                         break;
+                    case 'scan': {
+                        // Advisory risk scan WITHOUT evaluating anything:
+                        // pinned installs scan their stored bytes; URL
+                        // installs and URL-loaded modules fetch the current
+                        // text, which is what the next boot would run.
+                        const entry = modules.getInstalled()
+                            .find((item) => item.id === target);
+                        let code;
+                        let subject;
+                        if (typeof entry?.code === 'string') {
+                            code = entry.code;
+                            subject = 'pinned source';
+                        } else {
+                            const manifestSource = modules.manifests?.get?.(target)?.source;
+                            const url = entry?.url ||
+                                (manifestSource && manifestSource !== 'inline'
+                                    ? manifestSource
+                                    : null);
+                            if (!url) {
+                                say(`'${target}' has no scannable source (not installed, and not loaded from a URL)`, '#ff7272', 'error');
+                                break;
+                            }
+                            code = await fetchModuleText(url);
+                            subject = url;
+                        }
+                        const findings = scanModuleSource(code);
+                        const hasHigh = findings.some(
+                            (finding) => finding.severity === 'high');
+                        say(`Scan of ${target} (${subject}): ${summarizeScanFindings(findings)}`,
+                            hasHigh ? '#ff7272' : findings.length ? '#ffbd66' : '#5ee6a8',
+                            findings.length ? 'warn' : 'log');
+                        const colors = {
+                            high: '#ff7272', caution: '#ffbd66', info: '#67d8ef'
+                        };
+                        for (const finding of findings) {
+                            const lines = finding.lines?.length
+                                ? ` (line${finding.lines.length === 1 ? '' : 's'} ${finding.lines.join(', ')})`
+                                : '';
+                            say(`  [${finding.severity}] ${finding.message}${lines}`,
+                                colors[finding.severity] || '#ffbd66',
+                                finding.severity === 'info' ? 'info' : 'warn');
+                        }
+                        say(findings.length
+                            ? '  Advisory only — findings describe capabilities, not intent.'
+                            : '  Heuristic scan — no warnings is not a safety guarantee.',
+                        '#91a0b5', 'info');
+                        break;
+                    }
                     case 'order': {
                         const installed = modules.getInstalled();
                         if (!installed.length) {
@@ -1356,6 +1407,7 @@ export class ConsoleManager {
                 'mod remove ext.hello-grid',
                 'mod reload core.ui',
                 'module disable core.presence',
+                'mod scan ext.hello-grid (risk scan, runs no code)',
                 'mod order (load order + warnings)',
                 'mod sort (auto-sort load order)',
                 'mod safemode (core modules only)'
