@@ -14,6 +14,10 @@ draggable/resizable windows or content that can be placed in the 3D world.
 Context menus, notifications, full-screen modals, and transient interaction
 overlays also remain separate UI primitives.
 
+For an executable external-module example that pairs a circular launcher with
+a managed window, module settings, Help pages, and scoped storage, see
+[`public/modules/hello-grid.js`](../public/modules/hello-grid.js).
+
 ## Register a kind and create an instance
 
 A kind is a reloadable builder plus metadata. An instance has a stable `id`,

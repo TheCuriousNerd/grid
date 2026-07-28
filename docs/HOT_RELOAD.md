@@ -500,11 +500,12 @@ Constraints:
 
 A complete working example ships at `public/modules/hello-grid.js`
 (`mod install /modules/hello-grid.js` in dev) — it demonstrates the
-practices above: tracked bus listeners, an owner-tagged command, a hook,
-and an `onUnload` that despawns what it spawned. External modules are
-subject to the same rules as core ones ("Writing hot-reload-safe
-modules"); since users install and remove them at runtime, clean
-unloading is not optional.
+practices above: a managed circular launcher widget, a stable managed-window
+kind, module-owned settings and storage, Help pages, Cyberdeck actions, a
+tracked command/hook/listeners, permission-aware world edits, state carry-over,
+and an `onUnload` that removes what it spawned. External modules are subject to
+the same rules as core ones ("Writing hot-reload-safe modules"); since users
+install and remove them at runtime, clean unloading is not optional.
 
 ## Dev-time HMR
 
