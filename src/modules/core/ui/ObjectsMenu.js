@@ -1419,7 +1419,9 @@ export class ObjectsMenu {
         // hierarchy has keyboard focus.
         root.addEventListener('keydown', (event) => {
             event.stopPropagation();
-            this._handleListShortcut(event, root);
+            if (objectsPanel.contains(event.target)) {
+                this._handleListShortcut(event, root);
+            }
         });
         root.addEventListener('keyup', (event) => event.stopPropagation());
         this._setActiveTab(root, 'objects');
@@ -1548,7 +1550,7 @@ export class ObjectsMenu {
         }
         return {
             x: coordinates[0] + direction.x * 3,
-            y: Math.max(0.5, coordinates[1] + direction.y * 3),
+            y: coordinates[1] + direction.y * 3,
             z: coordinates[2] + direction.z * 3
         };
     }
