@@ -22,6 +22,7 @@ completes top-level command names.
 - `mod list`, `mod install <url>`, and `mod uninstall <id>`
 - `mod load <url>`, `mod unload <id>`, and `mod reload <id>`
 - `mod enable <id>` and `mod disable <id>`
+- `mod scan <id>`
 - `mod order`, `mod sort`, and `mod safemode`
 
 `mod disable` persists: the id is recorded under the `disabledModules` storage
@@ -31,6 +32,13 @@ core modules (`core.storage`, `core.crypto`, `core.console`, `core.users`,
 `core.input`, `core.scene`, `core.ui`) cannot be disabled persistently, so
 `mod disable` falls back to pausing them until restart. `mod enable` clears the
 persisted flag and also loads an installed module whose boot load was skipped.
+
+`mod scan` runs the advisory risk scan without evaluating any module code: a
+pinned source install scans its stored bytes, and a URL install (or a module
+loaded from a URL) fetches the current text — the same content the next launch
+would run. Findings print severity-first (`high` / `caution` / `info`) with
+line numbers. Install, load, reload, enable, and boot already run the same
+scan before evaluating and log its summary; findings never block a load.
 
 `mod order` prints the persisted external load order with warnings for
 orderings that will misbehave at the next launch; `mod sort` applies a stable

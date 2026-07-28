@@ -1287,6 +1287,16 @@ test('dropping source only stages exact bytes; explicit review Install evaluates
         /renderer\/module authority/);
     assert.equal(review.querySelector('.cyb-mod-review-source').textContent, source);
 
+    // A clean module still shows the scan block, and the block says plainly
+    // that an empty result is not a guarantee.
+    assert.deepEqual(candidate.scan, []);
+    const scanSection = review.querySelector('.cyb-mod-scan');
+    assert.match(scanSection.querySelector('.cyb-mod-scan-heading').textContent,
+        /no risky patterns detected/);
+    assert.equal(scanSection.querySelectorAll('.cyb-mod-scan-finding').length, 0);
+    assert.match(scanSection.querySelector('.cyb-mod-scan-disclaimer').textContent,
+        /not a safety guarantee/);
+
     const install = review.querySelector('.cyb-mod-review-install');
     await install.onclick();
     const integrity = await computeCodeIntegrity(source);
@@ -1315,6 +1325,48 @@ test('dropping source only stages exact bytes; explicit review Install evaluates
     assert.equal(await storedFiles[0].text(), source);
     assert.equal(harness.cyberdeck._moduleReview, null);
     assert.equal(reviewWindow.closed, true);
+});
+
+test('review popup surfaces risk-scan findings for the exact staged bytes', async (t) => {
+    const harness = createHarness(t);
+    harness.cyberdeck._notify = () => {};
+    const source = [
+        "export const manifest = { id: 'ext.sketchy' };",
+        'export default {',
+        '    onLoad() {',
+        "        eval('1 + 1');",
+        "        fetch('https://collector.example/beacon');",
+        '    }',
+        '};'
+    ].join('\n');
+
+    const candidate = await harness.cyberdeck._stageNativeModuleImport({
+        kind: 'files',
+        files: [makeTextFile('sketchy.js', source)]
+    });
+    assert.equal(candidate.moduleId, 'ext.sketchy');
+    assert.ok(candidate.scan.some((finding) => finding.severity === 'high'),
+        'staging scans without evaluating the module');
+
+    const review = harness.windowManager.lastCreated.content;
+    const section = review.querySelector('.cyb-mod-scan');
+    assert.match(section.querySelector('.cyb-mod-scan-heading').textContent,
+        /1 high-risk/);
+
+    const rows = section.querySelectorAll('.cyb-mod-scan-finding');
+    assert.ok(rows.length >= 3, 'dynamic code, network, and endpoints all render');
+    assert.equal(rows[0].dataset.severity, 'high',
+        'most severe findings render first');
+    assert.equal(rows[0].querySelector('.cyb-mod-scan-severity').textContent,
+        'high risk');
+    const firstMessage = rows[0].querySelector('.cyb-mod-scan-message').textContent;
+    assert.match(firstMessage, /eval/);
+    assert.match(firstMessage, /line 4/);
+    const messages = rows.map((row) =>
+        row.querySelector('.cyb-mod-scan-message').textContent).join('\n');
+    assert.match(messages, /collector\.example/);
+    assert.match(section.querySelector('.cyb-mod-scan-disclaimer').textContent,
+        /read the source before installing/i);
 });
 
 test('Cyberdeck stages Inventory and local stored files through the review popup', async (t) => {
@@ -1861,6 +1913,57 @@ test('Cyberdeck modules pane splits rows into Core, External load-order, and Dis
         'the Disabled section is wired as a drop target');
     assert.ok(pane.querySelector('.cyb-mod-externals').listeners.has('drop'),
         'the enabled-externals section is wired as a drop target');
+});
+
+test('module rows badge risky scan results but stay quiet for info-only scans', (t) => {
+    const harness = createHarness(t);
+    harness.grid.modules.list = () => [
+        { id: 'ext.risky', state: 'active', manifest: { id: 'ext.risky', type: 'user' } },
+        { id: 'ext.linked', state: 'active', manifest: { id: 'ext.linked', type: 'user' } }
+    ];
+    harness.grid.modules.getInstalled = () => [
+        { id: 'ext.risky', url: '/modules/risky.js' },
+        { id: 'ext.linked', url: '/modules/linked.js' }
+    ];
+    const scans = new Map([
+        ['ext.risky', {
+            origin: 'boot',
+            findings: [
+                {
+                    rule: 'dynamic-code', severity: 'high',
+                    message: 'Builds and runs code at runtime (eval).',
+                    count: 2, lines: [3, 9]
+                },
+                {
+                    rule: 'network', severity: 'caution',
+                    message: 'Talks to the network (fetch).',
+                    count: 1, lines: [4]
+                }
+            ]
+        }],
+        ['ext.linked', {
+            origin: 'boot',
+            findings: [{
+                rule: 'external-endpoints', severity: 'info',
+                message: 'References external endpoints: example.org.',
+                count: 1, lines: [1]
+            }]
+        }]
+    ]);
+    harness.grid.modules.getScanResult = (id) => scans.get(id) || null;
+
+    const pane = renderModulesPane(harness);
+
+    const badges = moduleRowByName(pane, 'ext.risky')
+        .querySelectorAll('.cyb-mod-badge-scan');
+    assert.equal(badges.length, 1);
+    assert.equal(badges[0].textContent, '⚠ 1 high-risk');
+    assert.match(badges[0].title, /\[high\] Builds and runs code/);
+    assert.match(badges[0].title, /\[caution\] Talks to the network/);
+
+    assert.deepEqual(moduleRowByName(pane, 'ext.linked')
+        .querySelectorAll('.cyb-mod-badge-scan'), [],
+        'info-only findings (a docs link) do not badge the row');
 });
 
 test('Cyberdeck module filter reveals matching core rows without permanently expanding Core', (t) => {

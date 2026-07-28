@@ -289,8 +289,18 @@ guards. The manager also rolls back failed reloads, validates manifest
 dependencies, and disables a module after five consecutive `onUpdate` failures.
 Lifecycle events are `module:loaded`, `module:before-unload`,
 `module:unloaded`, `module:reloaded`, `module:enabled`, `module:disabled`,
-`module:error`, `modules:ready`, `modules:order-changed`, `modules:safe-mode`,
-and `module:data-cleared`.
+`module:error`, `module:scan`, `modules:ready`, `modules:order-changed`,
+`modules:safe-mode`, and `module:data-cleared`.
+
+Every external source or URL load is risk-scanned (`src/core/ModuleScanner.js`)
+before the bytes are evaluated: a lexical, advisory pass that warns about
+potential issues and high-risk code — dynamic code execution, runtime code
+loading, capture APIs, network use, storage/facade bypasses, Grid-internal
+persistence keys, and obfuscation. Findings never veto a load (that is the
+`module:load` hook's job); they are recorded per id (`getScanResult`), emitted
+as `module:scan`, summarized on the console, shown in the Cyberdeck review
+popup and row badges, and printable via `mod scan <id>` without evaluating
+anything. Core modules ship in the bundle and are not scanned.
 
 Disables persist (storage key `disabledModules`): a disabled external is skipped at boot without being evaluated, a disabled core module loads then pauses, and essential modules (`core.storage`, `core.crypto`, `core.console`, `core.users`, `core.input`, `core.scene`, `core.ui`) can only be paused for the session. External load order is user-controllable (Cyberdeck drag/keyboard reorder, `setInstalledOrder`) and auto-sorted against manifest `dependencies`/`loadAfter`, and safe mode — the Cyberdeck button, `mod safemode`, or the session-only `?safeMode=1` boot parameter — recovers a core-only state. See `docs/HOT_RELOAD.md`.
 
