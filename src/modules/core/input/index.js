@@ -176,7 +176,12 @@ export default {
             this.grid.modules.get('core.storage')?.api?.set?.('touchControls', next);
             if (shouldEnableTouchControls(next)) this.touch?.enable();
             else this.touch?.disable();
-            return this.api.getTouchControls();
+            const state = this.api.getTouchControls();
+            // UI owned by mobile mode (including the software-keyboard
+            // launcher) follows the resolved active state, not merely the
+            // saved auto/on/off preference.
+            this.grid.modules.emit?.('touch-controls:changed', state);
+            return state;
         },
 
         // Interact mode: touches drive a synthetic mouse cursor instead of

@@ -235,6 +235,10 @@ const BUILT_IN_HELP_PAGES = [
             </ul>
             <p>Only touches that begin on the 3D world are claimed, so windows keep their normal
                 controls and scrolling. A paired keyboard can be used at the same time as the joystick.</p>
+            <p>While touch controls are active, the round <strong>keyboard button</strong> opens the
+                phone or tablet's software keyboard for normal Grid shortcuts. Tap anywhere else on
+                the page to dismiss the keyboard and restore the button. Hide, show, or reposition it
+                under <strong>Cyberdeck → Settings → Widgets</strong>.</p>
             <h3>Camera view</h3>
             <p>Press <kbd>C</kbd> and open <strong>Avatar</strong> to switch between first- and third-person
             view, edit the third-person camera's XYZ position and rotation offsets, adjust the camera's
@@ -299,10 +303,10 @@ const BUILT_IN_HELP_PAGES = [
         title: 'Widgets & Screen Layout',
         blurb: 'Arrange persistent screen-space tools without turning them into windows.',
         keywords: ['widget', 'screen', 'layout', 'dock', 'drag', 'lock', 'minimap', 'fps',
-            'network status', 'settings', 'visibility', 'collapse'],
+            'network status', 'mobile keyboard', 'touch', 'settings', 'visibility', 'collapse'],
         html: `
             <p><strong>Widgets</strong> are persistent screen-space tools such as the minimap, FPS counter,
-            and network status. They stay out of the 3D world while keeping useful
+            mobile keyboard launcher, and network status. They stay out of the 3D world while keeping useful
             status and actions close at hand.</p>
             <h3>Arrange widgets</h3>
             <ul>
