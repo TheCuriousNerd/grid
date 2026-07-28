@@ -56,14 +56,17 @@ import {
     writePlacedTabs
 } from './store.js';
 import {
+    DEFAULT_SEARCH_URL,
     DEFAULT_START_URL,
     hostOfPanelUrl,
     isLoopbackWebUrl,
     labelForUrl,
-    normalizeWebUrl
+    normalizeWebUrl,
+    resolveBrowserInput
 } from './urls.js';
 
 export {
+    DEFAULT_SEARCH_URL,
     DEFAULT_START_URL,
     MAX_PANEL_TABS,
     PANEL_HISTORY_KEY,
@@ -83,6 +86,7 @@ export {
     isLoopbackWebUrl,
     labelForUrl,
     normalizeWebUrl,
+    resolveBrowserInput,
     readBrowsingHistory,
     readHomeUrl,
     readHostZoom,
@@ -139,7 +143,7 @@ function buildPanelShell(doc) {
     const address = doc.createElement('input');
     address.type = 'text';
     address.spellcheck = false;
-    address.placeholder = 'Enter a web address';
+    address.placeholder = 'Search or enter a web address';
     address.style.cssText = 'flex:1;min-width:0;padding:5px 10px;border:1px solid #2a3138;' +
         'border-radius:12px;background:#0d1116;color:#e8eef5;font-size:12px;outline:none;';
 
@@ -196,7 +200,7 @@ export function buildBrowserPanelContent(params = {}, doc = globalThis.document,
     frameHost.appendChild(iframe);
 
     const navigate = (value) => {
-        const url = normalizeWebUrl(value);
+        const url = resolveBrowserInput(value);
         if (!url) return;
         address.value = url;
         iframe.src = url;

@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { sanitizeBrowserUrl } from '../electron/browser-urls.js';
+import {
+    resolveBrowserInput as resolveElectronBrowserInput,
+    sanitizeBrowserUrl
+} from '../electron/browser-urls.js';
 import webBrowser, {
     MAX_PANEL_TABS,
     PANEL_HISTORY_KEY,
@@ -27,6 +30,7 @@ import webBrowser, {
     readHostZoom,
     rememberHostZoom,
     CORE_BROWSER_WINDOW_KIND,
+    DEFAULT_SEARCH_URL,
     DEFAULT_START_URL,
     LEGACY_MODULE_ID,
     LEGACY_WEB_BROWSER_WINDOW_KIND,
@@ -34,7 +38,8 @@ import webBrowser, {
     buildBrowserPanelContent,
     hasDesktopBrowserBridge,
     isLoopbackWebUrl,
-    normalizeWebUrl
+    normalizeWebUrl,
+    resolveBrowserInput
 } from '../src/modules/core/browser/index.js';
 
 function createStubDocument() {
@@ -147,6 +152,21 @@ test('module URL normalization matches the Electron sanitizer', () => {
         'http://example.com/a?b=c', 'not a url', 'about:blank', ''
     ]) {
         assert.equal(normalizeWebUrl(input), sanitizeBrowserUrl(input), input);
+    }
+});
+
+test('browser address input navigates web addresses and searches plain text', () => {
+    const cases = new Map([
+        ['example.com', 'https://example.com/'],
+        ['localhost:5173/page', 'https://localhost:5173/page'],
+        ['https://example.com/a?q=1', 'https://example.com/a?q=1'],
+        ['capybaras wearing hats', `${DEFAULT_SEARCH_URL}capybaras%20wearing%20hats`],
+        ['capybaras', `${DEFAULT_SEARCH_URL}capybaras`],
+        ['', null]
+    ]);
+    for (const [input, expected] of cases) {
+        assert.equal(resolveBrowserInput(input), expected, input);
+        assert.equal(resolveElectronBrowserInput(input), expected, input);
     }
 });
 
@@ -1006,6 +1026,40 @@ test('a panel opens with tabs, and each tab is its own guest', async (t) => {
     await new Promise((resolve) => setTimeout(resolve, 450));
     assert.deepEqual(readPanelSession(grid).tabs, ['https://example.com/page']);
     assert.equal(readBrowsingHistory(grid)[0].title, 'Example');
+
+    await content._gridBrowserPanel.release();
+});
+
+test('the panel address bar searches text submitted with Enter or Go', async (t) => {
+    const { grid } = createStorageGrid();
+    globalThis.grid = grid;
+    t.after(() => { delete globalThis.grid; });
+    const bridge = createPanelBridge();
+    const content = buildBrowserGuestContent(
+        { url: 'https://example.com/' },
+        createPanelDocument(),
+        bridge
+    );
+    await settle();
+
+    const address = content.find((node) =>
+        node.placeholder === 'Search or enter a web address');
+    address.value = 'red pandas';
+    await address.fire('keydown', { key: 'Enter' });
+    assert.deepEqual(bridge.calls.commands.at(-1), {
+        surfaceId: 'surface-1',
+        action: 'navigate',
+        payload: { url: `${DEFAULT_SEARCH_URL}red%20pandas` }
+    });
+
+    address.value = 'giant otters';
+    const go = content.find((node) => node.textContent === 'Go');
+    await go.fire('click');
+    assert.deepEqual(bridge.calls.commands.at(-1), {
+        surfaceId: 'surface-1',
+        action: 'navigate',
+        payload: { url: `${DEFAULT_SEARCH_URL}giant%20otters` }
+    });
 
     await content._gridBrowserPanel.release();
 });
