@@ -4009,7 +4009,9 @@ function settingsHarness(t, {
     microphoneEnabled = false,
     microphoneError = null,
     voiceLoaded = true,
-    touchControlsMode = 'auto'
+    touchControlsMode = 'auto',
+    mobileAccess = null,
+    mobileAccessError = null
 } = {}) {
     const previousDocument = globalThis.document;
     const document = new FakeDocument();
@@ -4042,6 +4044,7 @@ function settingsHarness(t, {
     const notifications = [];
     const stored = { ...settings };
     const voiceCalls = [];
+    const mobileAccessCalls = [];
     const voiceListeners = new Map();
     let startup = startupPreference;
     let micOn = microphoneEnabled;
@@ -4073,6 +4076,15 @@ function settingsHarness(t, {
     let inputApi = makeInputApi();
 
     const grid = {
+        profileManager: mobileAccess === null ? null : {
+            readMobileAccess: async () => mobileAccess,
+            setMobileAccess: async (enabled) => {
+                mobileAccessCalls.push(enabled === true);
+                if (mobileAccessError) throw new Error(mobileAccessError);
+                mobileAccess = enabled === true;
+                return mobileAccess;
+            }
+        },
         modules: {
             get(id) {
                 if (id === 'core.storage') {
@@ -4145,7 +4157,7 @@ function settingsHarness(t, {
 
     return {
         grid, document, writes, events, widgetCalls, bindingCalls, notifications,
-        voiceCalls, inputApi,
+        voiceCalls, mobileAccessCalls, inputApi,
         loadVoice: () => {
             voiceUp = true;
             grid.modules.emit('module:loaded', { id: 'core.voice' });
@@ -4279,6 +4291,103 @@ test('Cyberdeck General exposes the persisted touch-control mode', async (t) => 
     select.dispatch('change');
     assert.deepEqual(harness.bindingCalls, [{ op: 'touch', mode: 'on' }]);
     assert.equal(harness.notifications.at(-1), 'Touch controls: on');
+});
+
+test('Cyberdeck General exposes the machine-wide Mobile access switch', async (t) => {
+    const harness = settingsHarness(t, { mobileAccess: false });
+    const pane = createGeneralPane(harness.grid, {
+        notify: (message) => harness.notifications.push(message)
+    });
+    await pane._ready;
+
+    const box = pane.querySelector('.cyb-mobile-access-toggle');
+    assert.ok(box);
+    assert.equal(box.checked, false);
+    assert.equal(box.disabled, false);
+    assert.match(
+        pane.querySelector('.cyb-mobile-access-status').textContent,
+        /only this machine/i
+    );
+
+    box.checked = true;
+    box.dispatch('change');
+    await flush();
+
+    assert.deepEqual(harness.mobileAccessCalls, [true]);
+    assert.equal(box.checked, true);
+    assert.equal(box.getAttribute('aria-checked'), 'true');
+    assert.match(
+        pane.querySelector('.cyb-mobile-access-status').textContent,
+        /Mobile access is on/i
+    );
+    assert.equal(harness.notifications.at(-1), 'Mobile access: on');
+});
+
+test('Cyberdeck Mobile access stays synchronized across every open General pane', async (t) => {
+    const harness = settingsHarness(t, { mobileAccess: false });
+    const firstPane = createGeneralPane(harness.grid);
+    const secondPane = createGeneralPane(harness.grid);
+    await Promise.all([firstPane._ready, secondPane._ready]);
+
+    const firstBox = firstPane.querySelector('.cyb-mobile-access-toggle');
+    const secondBox = secondPane.querySelector('.cyb-mobile-access-toggle');
+    firstBox.checked = true;
+    firstBox.dispatch('change');
+    await flush();
+
+    assert.equal(firstBox.checked, true);
+    assert.equal(secondBox.checked, true,
+        'a placed or second desktop copy follows the confirmed machine-wide state');
+
+    secondBox.checked = false;
+    secondBox.dispatch('change');
+    await flush();
+
+    assert.deepEqual(harness.mobileAccessCalls, [true, false]);
+    assert.equal(firstBox.checked, false,
+        'the first copy follows a later change made in the second copy');
+    assert.equal(secondBox.checked, false);
+
+    firstPane._dispose();
+    secondBox.checked = true;
+    secondBox.dispatch('change');
+    await flush();
+    assert.equal(firstBox.checked, false,
+        'a pane releases its synchronization listener when it leaves');
+    assert.equal(secondBox.checked, true);
+});
+
+test('Cyberdeck Mobile access hides when unsupported and reverts refused writes', async (t) => {
+    const unsupported = settingsHarness(t);
+    const unsupportedPane = createGeneralPane(unsupported.grid);
+    await unsupportedPane._ready;
+    assert.equal(unsupportedPane.querySelector('.cyb-mobile-access-toggle'), null);
+
+    const refused = settingsHarness(t, {
+        mobileAccess: false,
+        mobileAccessError: 'App settings can only be changed on this machine'
+    });
+    const refusedPane = createGeneralPane(refused.grid, {
+        notify: (message) => refused.notifications.push(message)
+    });
+    await refusedPane._ready;
+
+    const box = refusedPane.querySelector('.cyb-mobile-access-toggle');
+    box.checked = true;
+    box.dispatch('change');
+    await flush();
+
+    assert.deepEqual(refused.mobileAccessCalls, [true]);
+    assert.equal(box.checked, false);
+    assert.equal(box.disabled, false);
+    assert.equal(
+        refusedPane.querySelector('.cyb-mobile-access-status').textContent,
+        'App settings can only be changed on this machine'
+    );
+    assert.equal(
+        refused.notifications.at(-1),
+        'App settings can only be changed on this machine'
+    );
 });
 
 test('Cyberdeck Settings owns the startup space that used to live in Spaces & Layers', async (t) => {
