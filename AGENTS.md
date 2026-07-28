@@ -802,13 +802,31 @@ checkout follows **commits**, a packaged install follows **releases**.
   opening the release page.
 
 Cutting an auto-updatable release requires: bump package.json `version`, then
-`npm run publish:mac` / `publish:win` (electron-builder uploads the artifacts
-AND the `latest*.yml` feed files the updater reads — a hand-made release
-without those yml files is invisible to it). Release assets must be publicly
-downloadable (or the updater configured with credentials) and macOS in-place
-updates additionally need a signed app. The NSIS Windows target and the mac
-zip target exist for the updater; dmg and portable remain for manual
-installs.
+`npm run publish:mac` / `publish:win` with `GH_TOKEN` set (electron-builder
+uploads the artifacts AND the `latest*.yml` feed files the updater reads — a
+hand-made release without those yml files is invisible to it). The NSIS
+Windows target and the mac zip target exist for the updater; dmg and portable
+remain for manual installs.
+
+While the repository is PRIVATE, the publish config carries `private: true`
+(baked into `app-update.yml`) and every updating machine needs `GH_TOKEN` with
+repo read access in its environment — the server-side release check reads the
+same variable. Do not embed a token in a distributed build: anyone can extract
+it, and it grants repo read. Before distributing to real users, either make
+the repository (and its releases) public — then REMOVE `private: true` and
+rebuild — or publish artifacts to a separate public releases-only repository
+and point `build.publish` (and package.json `repository`) at it.
+
+macOS signing: `mac.hardenedRuntime` is on with
+`build/entitlements.mac.plist` (allow-jit + unsigned-executable-memory for
+V8, audio-input for voice — a signed build without that entitlement silently
+loses the microphone even though unsigned dev builds worked) and a
+`NSMicrophoneUsageDescription`. With the Developer ID certificate in the
+keychain, electron-builder signs automatically; setting `APPLE_ID`,
+`APPLE_APP_SPECIFIC_PASSWORD`, and `APPLE_TEAM_ID` in the publish
+environment additionally notarizes, which Gatekeeper requires for
+distribution. Signing is also what makes macOS in-place updates possible at
+all — Squirrel.Mac refuses unsigned builds at install time.
 
 Blob hashes are lowercase SHA-256 and uploads are verified. Serve blobs relative to `BLOB_DIR`; absolute `sendFile` paths can fail when a checkout lives under a dotted directory.
 

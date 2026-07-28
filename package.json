@@ -92,7 +92,8 @@
             {
                 "provider": "github",
                 "owner": "TheCuriousNerd",
-                "repo": "grid"
+                "repo": "grid",
+                "private": true
             }
         ],
         "mac": {
@@ -100,7 +101,13 @@
                 "dmg",
                 "zip"
             ],
-            "icon": "logo.png"
+            "icon": "logo.png",
+            "hardenedRuntime": true,
+            "entitlements": "build/entitlements.mac.plist",
+            "entitlementsInherit": "build/entitlements.mac.plist",
+            "extendInfo": {
+                "NSMicrophoneUsageDescription": "Grid uses the microphone for voice chat in shared spaces."
+            }
         },
         "win": {
             "target": [
