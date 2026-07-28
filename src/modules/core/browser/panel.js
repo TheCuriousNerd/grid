@@ -38,6 +38,7 @@ import { getMediaVolume, onMediaVolumeChanged } from '../../../core/mediaVolume.
 import {
     DEFAULT_START_URL,
     hostOfPanelUrl,
+    isSignInFlowUrl,
     labelForUrl,
     normalizeWebUrl,
     resolveBrowserInput
@@ -272,7 +273,11 @@ export function buildBrowserGuestContent(
         // whenever an earlier tab is still on its empty address bar. Incognito
         // tabs are never written: an address that survives the tab in a
         // localStorage record is exactly what incognito promises not to leave.
-        const restorable = panel.tabs.filter((tab) => tab.url && !tab.incognito);
+        // Sign-in pages are never written either — a login flow cannot be
+        // resumed from a stored address, so restoring one can only re-show a
+        // dead flow's error page.
+        const restorable = panel.tabs.filter((tab) => tab.url && !tab.incognito
+            && !isSignInFlowUrl(tab.url));
         if (scope) {
             writePlacedTabs(scope, {
                 tabs: restorable.map((tab) => tab.url),

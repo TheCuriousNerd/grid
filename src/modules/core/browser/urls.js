@@ -85,6 +85,20 @@ export function resolveBrowserInput(input) {
     return buildSearchUrl(trimmed);
 }
 
+// Is this address part of a sign-in flow rather than a page worth reopening?
+// A login cannot be resumed from a bare origin+pathname — its tokens lived in
+// the query string the panel deliberately never stores — so a restored
+// accounts tab can only ever show a dead flow's error page. Mirrors the host
+// set electron/browser-session.js swaps the UA for.
+export function isSignInFlowUrl(url) {
+    const host = hostOfPanelUrl(url);
+    if (!host) return false;
+    const name = host.toLowerCase();
+    return name === 'accounts.youtube.com'
+        || name === 'accounts.google.com'
+        || /^accounts\.google\.[a-z]{2,3}(\.[a-z]{2})?$/.test(name);
+}
+
 // Does this address name the local machine? A browser panel refuses those —
 // its session cancels every loopback request — while a desktop browser window
 // opens them, which is how `browse window localhost:5173` reaches a dev

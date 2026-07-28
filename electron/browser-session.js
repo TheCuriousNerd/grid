@@ -248,16 +248,23 @@ export function createBrowsedSessionHardener({
         // own requests.
         const accountsUserAgent = googleAccountsUserAgent();
         ses.webRequest?.onBeforeSendHeaders?.((details, callback) => {
+            const requestHeaders = { ...details.requestHeaders };
             if (details.resourceType === 'mainFrame' && isGoogleAccountsUrl(details.url)) {
-                callback({
-                    requestHeaders: {
-                        ...details.requestHeaders,
-                        'User-Agent': accountsUserAgent
-                    }
-                });
-                return;
+                requestHeaders['User-Agent'] = accountsUserAgent;
             }
-            callback({ requestHeaders: details.requestHeaders });
+            // A request that presents Firefox must present ONLY Firefox.
+            // Chromium attaches Sec-CH-UA client-hint brands to every request
+            // regardless of the UA override, and real Firefox sends none —
+            // "Firefox/140" beside "Chromium";v="150" brands is precisely the
+            // spoof signature a sign-in risk check reads. Applies to the
+            // swapped document request above and to every subresource sent
+            // while the webContents itself rides the Firefox UA.
+            if ((requestHeaders['User-Agent'] || '').includes(' Firefox/')) {
+                for (const name of Object.keys(requestHeaders)) {
+                    if (name.toLowerCase().startsWith('sec-ch-ua')) delete requestHeaders[name];
+                }
+            }
+            callback({ requestHeaders });
         });
 
         const allowed = new Set(

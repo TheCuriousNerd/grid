@@ -232,7 +232,12 @@ test('google sign-in hosts ride a Firefox UA; the rest of the web keeps Chrome',
         {
             url: 'https://accounts.google.com/signin',
             resourceType: 'mainFrame',
-            requestHeaders: { 'User-Agent': 'ChromeUA' }
+            requestHeaders: {
+                'User-Agent': 'ChromeUA',
+                'sec-ch-ua': '"Chromium";v="150"',
+                'sec-ch-ua-mobile': '?0',
+                'sec-ch-ua-platform': '"macOS"'
+            }
         },
         (response) => answers.push(response)
     );
@@ -240,12 +245,36 @@ test('google sign-in hosts ride a Firefox UA; the rest of the web keeps Chrome',
         {
             url: 'https://accounts.google.com/gsi/button',
             resourceType: 'subFrame',
-            requestHeaders: { 'User-Agent': 'ChromeUA' }
+            requestHeaders: { 'User-Agent': 'ChromeUA', 'sec-ch-ua': '"Chromium";v="150"' }
+        },
+        (response) => answers.push(response)
+    );
+    // A request that presents Firefox presents ONLY Firefox: real Firefox
+    // sends no client-hint brands, and Chromium brands beside a Firefox UA
+    // string are exactly the spoof signature a sign-in risk check reads.
+    ses.webRequest.headersHandler(
+        {
+            url: 'https://ssl.gstatic.com/accounts/static/styles.css',
+            resourceType: 'stylesheet',
+            requestHeaders: {
+                'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:140.0) '
+                    + 'Gecko/20100101 Firefox/140.0',
+                'sec-ch-ua': '"Chromium";v="150"',
+                'Accept': 'text/css'
+            }
         },
         (response) => answers.push(response)
     );
     assert.match(answers[0].requestHeaders['User-Agent'], /Firefox/);
+    assert.equal(Object.keys(answers[0].requestHeaders)
+        .some((name) => name.toLowerCase().startsWith('sec-ch-ua')), false);
     assert.equal(answers[1].requestHeaders['User-Agent'], 'ChromeUA');
+    assert.equal(answers[1].requestHeaders['sec-ch-ua'], '"Chromium";v="150"',
+        'Chrome-presenting requests keep their client hints');
+    assert.equal(Object.keys(answers[2].requestHeaders)
+        .some((name) => name.toLowerCase().startsWith('sec-ch-ua')), false,
+        'a Firefox-presenting subresource sheds its Chromium hints');
+    assert.equal(answers[2].requestHeaders.Accept, 'text/css');
 });
 
 test('the passkey account menu is bounded, filtered, and routes the chosen credential', () => {
