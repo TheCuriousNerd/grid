@@ -32,6 +32,20 @@
 const MAX_URL_LENGTH = 2048;
 export const DEFAULT_SEARCH_URL = 'https://duckduckgo.com/?q=';
 
+function buildSearchUrl(query) {
+    // Fill the remaining URL budget one complete code point at a time so a
+    // long or heavily encoded query is truncated safely instead of ignored.
+    let remaining = MAX_URL_LENGTH - DEFAULT_SEARCH_URL.length;
+    let encoded = '';
+    for (const character of query) {
+        const part = encodeURIComponent(character);
+        if (part.length > remaining) break;
+        encoded += part;
+        remaining -= part.length;
+    }
+    return encoded ? sanitizeBrowserUrl(`${DEFAULT_SEARCH_URL}${encoded}`) : null;
+}
+
 // Accept only web URLs. Scheme-less input ("example.com", "localhost:5173")
 // is promoted to https://; every other scheme (javascript:, file:, data:,
 // chrome:, app-internal protocols) is rejected rather than repaired.
@@ -69,27 +83,32 @@ export function sanitizeBrowserUrl(input) {
 export function resolveBrowserInput(input) {
     if (typeof input !== 'string') return null;
     const trimmed = input.trim();
-    if (!trimmed || trimmed.length > MAX_URL_LENGTH) return null;
+    if (!trimmed) return null;
 
     const normalized = sanitizeBrowserUrl(trimmed);
     if (normalized) {
         const explicitWebScheme = /^https?:\/\//i.test(trimmed);
         const hostPortShorthand = /^[^/?#@\s]+:\d+(?:[/?#]|$)/.test(trimmed);
+        const schemeLessUserInfo = !explicitWebScheme
+            && trimmed.split(/[/?#]/, 1)[0].includes('@');
+        const ipv6Literal = /^\[[0-9a-f:.]+\](?::\d+)?(?:[/?#]|$)/i.test(trimmed);
         let recognizableHost = false;
         try {
             const { hostname } = new URL(normalized);
             recognizableHost = hostname === 'localhost'
                 || hostname.endsWith('.localhost')
-                || hostname.includes('.')
-                || hostname.startsWith('[');
+                || hostname.includes('.');
         } catch {
             // sanitizeBrowserUrl already parsed this value; keep this resolver
             // fail-closed if that contract changes.
         }
-        if (explicitWebScheme || hostPortShorthand || recognizableHost) return normalized;
+        if (explicitWebScheme || hostPortShorthand
+            || (!schemeLessUserInfo && (recognizableHost || ipv6Literal))) {
+            return normalized;
+        }
     }
 
-    return sanitizeBrowserUrl(`${DEFAULT_SEARCH_URL}${encodeURIComponent(trimmed)}`);
+    return buildSearchUrl(trimmed);
 }
 
 // Parse an IPv4 literal the way inet_aton (and therefore Chromium) does:

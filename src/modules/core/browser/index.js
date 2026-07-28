@@ -200,8 +200,20 @@ export function buildBrowserPanelContent(params = {}, doc = globalThis.document,
     frameHost.appendChild(iframe);
 
     const navigate = (value) => {
+        const directUrl = normalizeWebUrl(value);
         const url = resolveBrowserInput(value);
         if (!url) return;
+        if (url !== directUrl) {
+            address.value = value.trim();
+            const openSearch = options.openSearch || ((target) =>
+                (doc.defaultView || globalThis).open?.(
+                    target,
+                    '_blank',
+                    'noopener,noreferrer'
+                ));
+            openSearch(url);
+            return;
+        }
         address.value = url;
         iframe.src = url;
     };

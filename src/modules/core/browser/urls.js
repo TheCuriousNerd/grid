@@ -4,6 +4,21 @@
 
 export const DEFAULT_START_URL = 'https://duckduckgo.com/';
 export const DEFAULT_SEARCH_URL = 'https://duckduckgo.com/?q=';
+const MAX_URL_LENGTH = 2048;
+
+function buildSearchUrl(query) {
+    // Fill the remaining URL budget one complete code point at a time so a
+    // long or heavily encoded query is truncated safely instead of ignored.
+    let remaining = MAX_URL_LENGTH - DEFAULT_SEARCH_URL.length;
+    let encoded = '';
+    for (const character of query) {
+        const part = encodeURIComponent(character);
+        if (part.length > remaining) break;
+        encoded += part;
+        remaining -= part.length;
+    }
+    return encoded ? normalizeWebUrl(`${DEFAULT_SEARCH_URL}${encoded}`) : null;
+}
 
 // Mirrors electron/browser-urls.js sanitizeBrowserUrl. The Electron main
 // process re-validates authoritatively either way; this copy exists because the
@@ -12,7 +27,7 @@ export const DEFAULT_SEARCH_URL = 'https://duckduckgo.com/?q=';
 export function normalizeWebUrl(input) {
     if (typeof input !== 'string') return null;
     const trimmed = input.trim();
-    if (!trimmed || trimmed.length > 2048) return null;
+    if (!trimmed || trimmed.length > MAX_URL_LENGTH) return null;
     let candidate = trimmed;
     if (!/^https?:\/\//i.test(candidate)) {
         if (/^[a-z][a-z0-9+.-]*:/i.test(candidate) && !/^[^:/?#\s]+:\d/.test(candidate)) {
@@ -39,27 +54,32 @@ export function normalizeWebUrl(input) {
 export function resolveBrowserInput(input) {
     if (typeof input !== 'string') return null;
     const trimmed = input.trim();
-    if (!trimmed || trimmed.length > 2048) return null;
+    if (!trimmed) return null;
 
     const normalized = normalizeWebUrl(trimmed);
     if (normalized) {
         const explicitWebScheme = /^https?:\/\//i.test(trimmed);
         const hostPortShorthand = /^[^/?#@\s]+:\d+(?:[/?#]|$)/.test(trimmed);
+        const schemeLessUserInfo = !explicitWebScheme
+            && trimmed.split(/[/?#]/, 1)[0].includes('@');
+        const ipv6Literal = /^\[[0-9a-f:.]+\](?::\d+)?(?:[/?#]|$)/i.test(trimmed);
         let recognizableHost = false;
         try {
             const { hostname } = new URL(normalized);
             recognizableHost = hostname === 'localhost'
                 || hostname.endsWith('.localhost')
-                || hostname.includes('.')
-                || hostname.startsWith('[');
+                || hostname.includes('.');
         } catch {
             // normalizeWebUrl already parsed this value; this only keeps the
             // address-bar resolver fail-closed if that contract ever changes.
         }
-        if (explicitWebScheme || hostPortShorthand || recognizableHost) return normalized;
+        if (explicitWebScheme || hostPortShorthand
+            || (!schemeLessUserInfo && (recognizableHost || ipv6Literal))) {
+            return normalized;
+        }
     }
 
-    return normalizeWebUrl(`${DEFAULT_SEARCH_URL}${encodeURIComponent(trimmed)}`);
+    return buildSearchUrl(trimmed);
 }
 
 // Does this address name the local machine? A browser panel refuses those —
