@@ -17,6 +17,12 @@
 
 import { isLoopbackHostname } from './browser-urls.js';
 
+// Electron 43 exposes desktop-capture loopback audio only on Windows. Keep the
+// platform decision pure so the main-process picker and its tests cannot drift.
+export function supportsBrowsedDisplayLoopback(platform = process.platform) {
+    return platform === 'win32';
+}
+
 // A PAC script that sends anything resolving to a loopback (or unspecified)
 // address to a proxy that does not exist, and everything else DIRECT.
 //
@@ -86,8 +92,40 @@ export function loopbackBlackholePacUrl(encode = (value) => Buffer.from(value).t
     return `data:application/x-ns-proxy-autoconfig;base64,${encode(LOOPBACK_BLACKHOLE_PAC)}`;
 }
 
+// What a browsed page reads in `navigator.userAgent`. Electron's default
+// carries an `Electron/x.y.z` product token (and, in packaged builds, an
+// app-name token), and identity providers refuse embedded browsers by exactly
+// that kind of token — Google's "This browser or app may not be secure" is the
+// canonical case. A browsed page has no legitimate use for knowing it is
+// inside Grid, so every browsed session advertises the plain Chrome UA that
+// remains once the embedder tokens are gone. Measured on Electron 43: the
+// guest UA was `Mozilla/5.0 (...) Chrome/150.0.7871.129 Electron/43.2.0
+// Safari/537.36`, and Google served its real sign-in flow once only the
+// Chrome tokens were left. Grid's own renderer windows are untouched — this
+// runs only per browsed partition, never on the app default session.
+export function normalizeBrowsedUserAgent(userAgent, products = []) {
+    if (typeof userAgent !== 'string' || userAgent === '') return null;
+    let cleaned = userAgent;
+    for (const product of ['Electron', ...products]) {
+        if (typeof product !== 'string' || product === '') continue;
+        const escaped = product.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        cleaned = cleaned.replace(new RegExp(`\\s?\\b${escaped}/\\S+`, 'gi'), '');
+    }
+    // Real Chrome has sent a REDUCED version in the UA string since Chromium's
+    // UA-reduction shipped — `Chrome/150.0.0.0` — with the full build version
+    // available only through client hints. Electron leaves the full build in
+    // the string, and "full version in the UA, reduced-format everywhere real
+    // Chrome roams" is exactly the kind of inconsistency sign-in bot checks
+    // key on. Measured on Google's rejected page: the string carried
+    // 150.0.7871.129 where a real Chrome says 150.0.0.0.
+    cleaned = cleaned.replace(/\b(Chrome\/\d+)\.\d+\.\d+\.\d+/, '$1.0.0.0');
+    cleaned = cleaned.replace(/ {2,}/g, ' ').trim();
+    return cleaned || null;
+}
+
 // Browsed pages are arbitrary. Grant only capabilities that cannot reach
-// devices, location, notifications, or the user's screen.
+// devices, location, notifications, or the user's screen without a separate,
+// explicit user decision.
 const BASE_ALLOWED_PERMISSIONS = ['pointerLock', 'clipboard-sanitized-write'];
 
 // Schemes a browsed page legitimately needs on the network. `ws`/`wss` must
@@ -95,7 +133,50 @@ const BASE_ALLOWED_PERMISSIONS = ['pointerLock', 'clipboard-sanitized-write'];
 // loopback check below is what keeps a page off Grid's own WebSocket router.
 const NETWORK_SCHEMES = new Set(['http:', 'https:', 'ws:', 'wss:']);
 
-export function createBrowsedSessionHardener({ fromPartition }) {
+function webOrigin(...candidates) {
+    for (const candidate of candidates) {
+        if (typeof candidate !== 'string' || candidate === '') continue;
+        try {
+            const url = new URL(candidate);
+            if (url.protocol === 'http:' || url.protocol === 'https:') return url.origin;
+        } catch { /* try the next source Electron supplied */ }
+    }
+    return null;
+}
+
+function requestedMediaTypes(details) {
+    if (!Array.isArray(details?.mediaTypes) || details.mediaTypes.length === 0) return null;
+    const mediaTypes = [...new Set(details.mediaTypes)];
+    return mediaTypes.every((type) => type === 'audio' || type === 'video')
+        ? mediaTypes
+        : null;
+}
+
+function mediaDecisionsFor(store, origin) {
+    let decisions = store.get(origin);
+    if (!decisions) {
+        decisions = new Set();
+        store.set(origin, decisions);
+    }
+    return decisions;
+}
+
+export function createBrowsedSessionHardener({
+    fromPartition,
+    userAgentProducts = [],
+    // The hardener stays pure: Electron's main process supplies the actual
+    // permission UI. Resolves true only after the user chose to grant this
+    // origin the exact microphone/camera capabilities named in `mediaTypes`.
+    requestMediaPermission = null,
+    // Screen capture needs both a local source picker and an Electron-flavoured
+    // DesktopCapturerSource. Main supplies both and returns the streams object
+    // that Electron's display-media callback accepts.
+    requestDisplayMedia = null,
+    // Called once per fresh partition, after the policy above is installed.
+    // This is where the caller attaches Electron-flavored extras this pure
+    // module cannot know about (today: the WebAuthn account picker).
+    prepare = null
+}) {
     if (typeof fromPartition !== 'function') {
         throw new TypeError('createBrowsedSessionHardener needs a fromPartition function');
     }
@@ -103,6 +184,10 @@ export function createBrowsedSessionHardener({ fromPartition }) {
 
     return function hardenBrowsedSession(partition, {
         allowFullscreen = true,
+        allowMicrophone = false,
+        allowCamera = false,
+        allowDisplayCapture = false,
+        permissionContext = 'browser',
         blockLoopback = false,
         denyDownloads = false,
         onDownload = null,
@@ -123,22 +208,137 @@ export function createBrowsedSessionHardener({ fromPartition }) {
         const ses = fromPartition(partition);
         hardened.set(partition, ses);
 
+        // Every browsed surface presents the same clean Chrome UA; see
+        // normalizeBrowsedUserAgent for why.
+        const cleanedUserAgent = normalizeBrowsedUserAgent(
+            ses.getUserAgent?.(), userAgentProducts);
+        if (cleanedUserAgent) ses.setUserAgent?.(cleanedUserAgent);
+
         const allowed = new Set(
             allowFullscreen ? [...BASE_ALLOWED_PERMISSIONS, 'fullscreen'] : BASE_ALLOWED_PERMISSIONS
         );
+        if (allowDisplayCapture) allowed.add('display-capture');
+        const mediaGrants = new Map();
+        const mediaDenials = new Map();
+        const pendingMediaPrompts = new Map();
 
         // Prompted permissions.
-        ses.setPermissionRequestHandler?.((_webContents, permission, callback) => {
-            callback(allowed.has(permission));
+        ses.setPermissionRequestHandler?.((webContents, permission, callback, details = {}) => {
+            if (allowed.has(permission)) {
+                callback(true);
+                return;
+            }
+            // `media` covers camera AND microphone. Unknown media kinds fail
+            // closed, and every requested kind must be enabled for this surface
+            // before the exact missing set can reach the local prompt.
+            const mediaTypes = requestedMediaTypes(details);
+            if (permission !== 'media'
+                || typeof requestMediaPermission !== 'function'
+                || !mediaTypes
+                || (mediaTypes.includes('audio') && !allowMicrophone)
+                || (mediaTypes.includes('video') && !allowCamera)) {
+                callback(false);
+                return;
+            }
+            const origin = webOrigin(
+                details.requestingUrl,
+                details.securityOrigin,
+                webContents?.getURL?.()
+            );
+            if (!origin) {
+                callback(false);
+                return;
+            }
+            const grantedTypes = mediaDecisionsFor(mediaGrants, origin);
+            const deniedTypes = mediaDecisionsFor(mediaDenials, origin);
+            const missingTypes = mediaTypes.filter((type) => !grantedTypes.has(type));
+            if (missingTypes.length === 0) {
+                callback(true);
+                return;
+            }
+            // A blocked page cannot loop getUserMedia() to carpet the desktop
+            // with native dialogs. Like grants, denials are per capability and
+            // last for this browsing session (or until an ephemeral jar retires).
+            if (missingTypes.some((type) => deniedTypes.has(type))) {
+                callback(false);
+                return;
+            }
+            const promptKey = `${origin}\0${[...missingTypes].sort().join(',')}`;
+            let decision = pendingMediaPrompts.get(promptKey);
+            if (!decision) {
+                decision = Promise.resolve()
+                    .then(() => requestMediaPermission({
+                        webContents,
+                        origin,
+                        requestingUrl: details.requestingUrl || origin,
+                        mediaTypes: [...missingTypes],
+                        context: permissionContext
+                    }))
+                    .then((granted) => granted === true)
+                    .catch(() => false)
+                    .finally(() => pendingMediaPrompts.delete(promptKey));
+                pendingMediaPrompts.set(promptKey, decision);
+            }
+            void decision.then((granted) => {
+                const store = granted ? grantedTypes : deniedTypes;
+                for (const type of missingTypes) store.add(type);
+                callback(granted);
+            });
         });
         // Silent capability checks take a separate path and default to allowed
         // when unset, so an unhardened check handler quietly re-grants what the
         // request handler just refused.
-        ses.setPermissionCheckHandler?.((_webContents, permission) => allowed.has(permission));
+        ses.setPermissionCheckHandler?.((
+            _webContents,
+            permission,
+            requestingOrigin,
+            details = {}
+        ) => {
+            if (allowed.has(permission)) return true;
+            if (permission !== 'media'
+                || !['audio', 'video'].includes(details.mediaType)
+                || (details.mediaType === 'audio' && !allowMicrophone)
+                || (details.mediaType === 'video' && !allowCamera)) {
+                return false;
+            }
+            const origin = webOrigin(
+                requestingOrigin,
+                details.securityOrigin,
+                details.requestingUrl
+            );
+            return !!origin && mediaGrants.get(origin)?.has(details.mediaType) === true;
+        });
         // WebUSB/HID/Serial do not flow through the permission handlers at all.
         ses.setDevicePermissionHandler?.(() => false);
-        // getDisplayMedia has its own handler; an empty result denies it.
-        ses.setDisplayMediaRequestHandler?.((_request, callback) => callback({}));
+        // getDisplayMedia has its own source-selection path. Even on a surface
+        // that permits it, the request needs a real user gesture and a local
+        // picker decision before any DesktopCapturerSource crosses back.
+        ses.setDisplayMediaRequestHandler?.((request, callback) => {
+            if (!allowDisplayCapture
+                || typeof requestDisplayMedia !== 'function'
+                || request?.userGesture !== true
+                || request?.videoRequested !== true) {
+                callback({});
+                return;
+            }
+            const origin = webOrigin(
+                request.securityOrigin,
+                request.frame?.url
+            );
+            if (!origin) {
+                callback({});
+                return;
+            }
+            void Promise.resolve()
+                .then(() => requestDisplayMedia({
+                    origin,
+                    request,
+                    session: ses,
+                    context: permissionContext
+                }))
+                .then((streams) => callback(streams && typeof streams === 'object' ? streams : {}))
+                .catch(() => callback({}));
+        }, allowDisplayCapture ? { useSystemPicker: true } : undefined);
 
         // A download policy is supplied rather than decided here, because
         // choosing a destination needs Electron APIs this module deliberately
@@ -164,6 +364,14 @@ export function createBrowsedSessionHardener({ fromPartition }) {
                 console.error(
                     `[Browser] Could not blackhole resolved loopback for '${partition}':`, error);
             });
+        }
+
+        if (typeof prepare === 'function') {
+            try {
+                prepare(ses, partition);
+            } catch (error) {
+                console.error(`[Browser] Session prepare hook failed for '${partition}':`, error);
+            }
         }
 
         if (restrictSchemes || blockLoopback) {

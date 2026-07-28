@@ -20,8 +20,18 @@ function fakeElement() {
         className: '',
         textContent: '',
         children: [],
+        attributes: {},
+        listeners: new Map(),
         append(...nodes) { el.children.push(...nodes); },
         appendChild(node) { el.children.push(node); return node; },
+        setAttribute(name, value) { el.attributes[name] = String(value); },
+        getAttribute(name) { return el.attributes[name] ?? null; },
+        addEventListener(type, handler) {
+            if (!el.listeners.has(type)) el.listeners.set(type, new Set());
+            el.listeners.get(type).add(handler);
+        },
+        removeEventListener(type, handler) { el.listeners.get(type)?.delete(handler); },
+        click() { for (const handler of el.listeners.get('click') || []) handler({ type: 'click' }); },
         remove() { el.removed = true; },
         removed: false
     };
@@ -78,7 +88,8 @@ const canvas = { tagName: 'CANVAS' };
 function setup({
     canvasRef = canvas,
     now,
-    createMouseEvent
+    createMouseEvent,
+    timers = null
 } = {}) {
     const controller = withFakeWindow(() => new InputController());
     const document = fakeDocument();
@@ -87,10 +98,41 @@ function setup({
         view: { innerWidth: WIDTH, innerHeight: HEIGHT },
         resolveCanvas: () => canvasRef,
         ...(now ? { now } : {}),
-        ...(createMouseEvent ? { createMouseEvent } : {})
+        ...(createMouseEvent ? { createMouseEvent } : {}),
+        // Manual timers so a long press can be fired — or shown not to fire —
+        // without waiting on a real clock.
+        ...(timers ? {
+            setTimeoutFn: (fn, ms) => {
+                timers.push({ fn, ms, cleared: false, ran: false });
+                return timers.length - 1;
+            },
+            clearTimeoutFn: (id) => {
+                if (timers[id]) timers[id].cleared = true;
+            }
+        } : {})
     });
     touch.enable();
     return { controller, document, touch };
+}
+
+// Run every armed, uncleared long-press timer, the way the clock would.
+function firePendingTimers(timers) {
+    for (const timer of timers) {
+        if (timer.cleared || timer.ran) continue;
+        timer.ran = true;
+        timer.fn();
+    }
+}
+
+// A canvas that records the synthetic mouse events dispatched at it.
+function recordingCanvas(dispatched) {
+    return {
+        tagName: 'CANVAS',
+        dispatchEvent(event) {
+            dispatched.push(event);
+            return true;
+        }
+    };
 }
 const point = (identifier, clientX, clientY) => ({ identifier, clientX, clientY });
 const touchEvent = (target, ...changedTouches) => ({ target, changedTouches });
@@ -659,6 +701,302 @@ test('the movement loop can read the analog axis where it actually looks', () =>
     const reading = CoreInput.getMoveAxis.call(stub);
     assert.deepEqual(reading, stub.controller.getMoveAxis());
     assert.ok(reading.x > 0 && reading.y < 0, `expected a live reading, got ${JSON.stringify(reading)}`);
+});
+
+test('a long press replays the desktop right-click contract', () => {
+    const dispatched = [];
+    const timers = [];
+    const worldCanvas = recordingCanvas(dispatched);
+    const { document } = setup({
+        canvasRef: worldCanvas,
+        timers,
+        createMouseEvent: (type, init) => ({ type, ...init })
+    });
+
+    document.dispatch('touchstart', touchEvent(worldCanvas, point(1, 620, 280)));
+    assert.equal(timers.filter((t) => !t.cleared).length, 1, 'a still touch arms one timer');
+    firePendingTimers(timers);
+
+    // The scene opens world menus from an untraveled right press/release pair
+    // on the canvas; contextmenu completes the native sequence.
+    assert.deepEqual(
+        dispatched.map(({ type, button, buttons, clientX, clientY }) =>
+            ({ type, button, buttons, clientX, clientY })),
+        [
+            { type: 'mousedown', button: 2, buttons: 2, clientX: 620, clientY: 280 },
+            { type: 'mouseup', button: 2, buttons: 0, clientX: 620, clientY: 280 },
+            { type: 'contextmenu', button: 2, buttons: 0, clientX: 620, clientY: 280 }
+        ]
+    );
+
+    // Releasing the finger afterwards must not add a left-click on top.
+    document.dispatch('touchend', touchEvent(worldCanvas, point(1, 620, 280)));
+    assert.equal(dispatched.length, 3);
+});
+
+test('movement or a second finger cancels the long press', () => {
+    const dispatched = [];
+    const timers = [];
+    const worldCanvas = recordingCanvas(dispatched);
+    const { controller, document } = setup({
+        canvasRef: worldCanvas,
+        timers,
+        createMouseEvent: (type, init) => ({ type, ...init })
+    });
+
+    // A look drag that traveled is a drag, not a press.
+    document.dispatch('touchstart', touchEvent(worldCanvas, point(1, 620, 280)));
+    document.dispatch('touchmove', touchEvent(worldCanvas, point(1, 660, 280)));
+    firePendingTimers(timers);
+    assert.deepEqual(dispatched, [], 'a traveled touch must not open a menu');
+    assert.deepEqual(controller.getMouseDelta(), { x: 40, y: 0 }, 'the look drag still worked');
+    document.dispatch('touchend', touchEvent(worldCanvas, point(1, 660, 280)));
+
+    // Two fingers are navigation intent, not a press on either of them.
+    const first = point(2, 200, 300);
+    const second = point(3, 620, 280);
+    document.dispatch('touchstart', { ...touchEvent(worldCanvas, first), touches: [first] });
+    document.dispatch('touchstart', {
+        ...touchEvent(worldCanvas, second),
+        touches: [first, second]
+    });
+    firePendingTimers(timers);
+    assert.deepEqual(dispatched, []);
+});
+
+test('a long press on the joystick releases the stick before the menu opens', () => {
+    const dispatched = [];
+    const timers = [];
+    const worldCanvas = recordingCanvas(dispatched);
+    const { controller, document, touch } = setup({
+        canvasRef: worldCanvas,
+        timers,
+        createMouseEvent: (type, init) => ({ type, ...init })
+    });
+
+    document.dispatch('touchstart', touchEvent(worldCanvas, point(1, 200, 300)));
+    assert.equal(touch.stickBase.style.display, 'block');
+    firePendingTimers(timers);
+
+    assert.equal(dispatched[0]?.type, 'mousedown');
+    assert.equal(dispatched[0]?.button, 2);
+    assert.equal(touch.stickBase.style.display, 'none', 'the stick hold is over');
+    assert.deepEqual(controller.getMoveAxis(), { x: 0, y: 0 });
+
+    // The finger still resting on the glass must not resume driving.
+    document.dispatch('touchmove', touchEvent(worldCanvas, point(1, 200, 236)));
+    assert.deepEqual(controller.getMoveAxis(), { x: 0, y: 0 });
+    assert.equal(controller.keys.forward, false);
+
+    document.dispatch('touchend', touchEvent(worldCanvas, point(1, 200, 236)));
+    assert.equal(dispatched.length, 3, 'no tap click after a consumed press');
+});
+
+test('a stale long-press timer fires into nothing after release', () => {
+    const dispatched = [];
+    const timers = [];
+    const worldCanvas = recordingCanvas(dispatched);
+    const { document } = setup({
+        canvasRef: worldCanvas,
+        timers,
+        createMouseEvent: (type, init) => ({ type, ...init })
+    });
+
+    document.dispatch('touchstart', touchEvent(worldCanvas, point(1, 620, 280)));
+    document.dispatch('touchend', touchEvent(worldCanvas, point(1, 620, 280)));
+    assert.ok(timers.every((t) => t.cleared), 'release clears the armed timer');
+    // Even a firing that somehow raced the clear must find no gesture.
+    for (const timer of timers) timer.fn();
+    assert.deepEqual(dispatched.filter((e) => e.button === 2), []);
+});
+
+test('interact mode turns a touch drag into the mouse drag contract', () => {
+    const dispatched = [];
+    const timers = [];
+    const worldCanvas = recordingCanvas(dispatched);
+    const { controller, document, touch } = setup({
+        canvasRef: worldCanvas,
+        timers,
+        createMouseEvent: (type, init) => ({ type, ...init })
+    });
+    touch.setInteractMode(true);
+
+    document.dispatch('touchstart', touchEvent(worldCanvas, point(1, 620, 280)));
+    document.dispatch('touchmove', touchEvent(worldCanvas, point(1, 700, 300)));
+    document.dispatch('touchmove', touchEvent(worldCanvas, point(1, 720, 310)));
+    document.dispatch('touchend', touchEvent(worldCanvas, point(1, 720, 310)));
+
+    assert.deepEqual(
+        dispatched.map(({ type, button, buttons, clientX, clientY }) =>
+            ({ type, button, buttons, clientX, clientY })),
+        [
+            // The grab lands where the finger first touched, so it picks up
+            // what the finger covered before the slop was crossed.
+            { type: 'mousedown', button: 0, buttons: 1, clientX: 620, clientY: 280 },
+            { type: 'mousemove', button: 0, buttons: 1, clientX: 700, clientY: 300 },
+            { type: 'mousemove', button: 0, buttons: 1, clientX: 720, clientY: 310 },
+            { type: 'mouseup', button: 0, buttons: 0, clientX: 720, clientY: 310 },
+            { type: 'click', button: 0, buttons: 0, clientX: 720, clientY: 310 }
+        ]
+    );
+    assert.deepEqual(
+        dispatched
+            .filter((e) => e.type === 'mousemove')
+            .map(({ movementX, movementY }) => ({ movementX, movementY })),
+        [
+            { movementX: 80, movementY: 20 },
+            { movementX: 20, movementY: 10 }
+        ],
+        'movement deltas ride along for delta-based consumers'
+    );
+
+    // The same drag must not have driven the avatar.
+    assert.deepEqual(controller.getMoveAxis(), { x: 0, y: 0 });
+    assert.equal(controller.keys.forward, false);
+    assert.deepEqual(controller.getMouseDelta(), { x: 0, y: 0 });
+});
+
+test('interact mode taps and double-taps keep the established click replay', () => {
+    const dispatched = [];
+    const worldCanvas = recordingCanvas(dispatched);
+    let time = 1_000;
+    const { document, touch } = setup({
+        canvasRef: worldCanvas,
+        now: () => time,
+        createMouseEvent: (type, init) => ({ type, ...init })
+    });
+    touch.setInteractMode(true);
+
+    document.dispatch('touchstart', touchEvent(worldCanvas, point(1, 620, 280)));
+    time += 80;
+    document.dispatch('touchend', touchEvent(worldCanvas, point(1, 620, 280)));
+    time += 180;
+    document.dispatch('touchstart', touchEvent(worldCanvas, point(2, 625, 284)));
+    time += 80;
+    document.dispatch('touchend', touchEvent(worldCanvas, point(2, 625, 284)));
+
+    assert.deepEqual(dispatched.map((event) => event.type), [
+        'mousedown', 'mouseup', 'click',
+        'mousedown', 'mouseup', 'click', 'dblclick'
+    ]);
+});
+
+test('a long press in interact mode opens the menu instead of a drag', () => {
+    const dispatched = [];
+    const timers = [];
+    const worldCanvas = recordingCanvas(dispatched);
+    const { document, touch } = setup({
+        canvasRef: worldCanvas,
+        timers,
+        createMouseEvent: (type, init) => ({ type, ...init })
+    });
+    touch.setInteractMode(true);
+
+    document.dispatch('touchstart', touchEvent(worldCanvas, point(1, 400, 300)));
+    firePendingTimers(timers);
+    assert.deepEqual(dispatched.map((e) => e.type), ['mousedown', 'mouseup', 'contextmenu']);
+
+    // Later travel must not begin a left drag under the open menu.
+    document.dispatch('touchmove', touchEvent(worldCanvas, point(1, 500, 340)));
+    document.dispatch('touchend', touchEvent(worldCanvas, point(1, 500, 340)));
+    assert.equal(dispatched.length, 3);
+});
+
+test('a second finger neither becomes a cursor nor drops an active drag', () => {
+    const dispatched = [];
+    const worldCanvas = recordingCanvas(dispatched);
+    const { document, touch } = setup({
+        canvasRef: worldCanvas,
+        createMouseEvent: (type, init) => ({ type, ...init })
+    });
+    touch.setInteractMode(true);
+
+    // Still-touch case first: a second finger cancels the pending tap.
+    const stillA = point(1, 300, 300);
+    const stillB = point(2, 500, 300);
+    document.dispatch('touchstart', { ...touchEvent(worldCanvas, stillA), touches: [stillA] });
+    document.dispatch('touchstart', {
+        ...touchEvent(worldCanvas, stillB),
+        touches: [stillA, stillB]
+    });
+    document.dispatch('touchend', touchEvent(worldCanvas, stillA));
+    document.dispatch('touchend', touchEvent(worldCanvas, stillB));
+    assert.deepEqual(dispatched, [], 'a two-finger tap clicks nothing');
+
+    // Active-drag case: the extra finger must not end or steal the drag.
+    const dragFinger = point(3, 300, 300);
+    document.dispatch('touchstart', { ...touchEvent(worldCanvas, dragFinger), touches: [dragFinger] });
+    document.dispatch('touchmove', touchEvent(worldCanvas, point(3, 360, 320)));
+    assert.equal(dispatched.at(-1)?.type, 'mousemove');
+    const intruder = point(4, 600, 400);
+    document.dispatch('touchstart', {
+        ...touchEvent(worldCanvas, intruder),
+        touches: [dragFinger, intruder]
+    });
+    assert.notEqual(dispatched.at(-1)?.type, 'mouseup', 'the drag survives the second finger');
+    document.dispatch('touchmove', touchEvent(worldCanvas, point(3, 380, 330)));
+    assert.equal(dispatched.at(-1)?.type, 'mousemove', 'the first finger still drags');
+    document.dispatch('touchend', touchEvent(worldCanvas, point(3, 380, 330)));
+    assert.deepEqual(dispatched.slice(-2).map((e) => e.type), ['mouseup', 'click']);
+});
+
+test('leaving interact mode mid-drag closes the synthetic drag', () => {
+    const dispatched = [];
+    const worldCanvas = recordingCanvas(dispatched);
+    const { document, touch } = setup({
+        canvasRef: worldCanvas,
+        createMouseEvent: (type, init) => ({ type, ...init })
+    });
+    touch.setInteractMode(true);
+
+    document.dispatch('touchstart', touchEvent(worldCanvas, point(1, 300, 300)));
+    document.dispatch('touchmove', touchEvent(worldCanvas, point(1, 380, 340)));
+    assert.equal(dispatched.at(-1)?.type, 'mousemove');
+
+    // Double-tap on empty space toggles the mode from inside a touch handler;
+    // the swap must not leave the drag state machines holding the object.
+    touch.setInteractMode(false);
+    assert.deepEqual(dispatched.slice(-2).map((e) => e.type), ['mouseup', 'click']);
+    assert.equal(touch.gestures.size, 0);
+    assert.equal(touch.interactMode, false);
+});
+
+test('the mode button and module api swap and report interact mode', async () => {
+    const { touch } = setup();
+    assert.equal(touch.modeButton.textContent, 'MOVE');
+    assert.equal(touch.modeButton.getAttribute('aria-checked'), 'false');
+    assert.equal(touch.interactMode, false);
+
+    // The on-screen button is the discoverable path into the mode.
+    touch.modeButton.click();
+    assert.equal(touch.interactMode, true);
+    assert.equal(touch.modeButton.textContent, 'INTERACT');
+    assert.equal(touch.modeButton.getAttribute('aria-checked'), 'true');
+    touch.modeButton.click();
+    assert.equal(touch.interactMode, false);
+
+    // The module surface reports and restores it across a reload.
+    const changes = [];
+    const gridMock = {
+        modules: {
+            get: () => null,
+            on: () => {},
+            emit: (event, payload) => changes.push({ event, payload })
+        }
+    };
+    const mod = { ...CoreInput, api: { ...CoreInput.api } };
+    await withFakeWindow(() => mod.onLoad(gridMock, {
+        previousState: { touchInteractMode: true }
+    }));
+    assert.equal(mod.touch.interactMode, true, 'a reload keeps the chosen mode');
+    assert.equal(mod.api.getTouchControls().interactMode, true);
+    assert.equal(mod.api.setTouchControls('off').active, false);
+    assert.deepEqual(changes, [{
+        event: 'touch-controls:changed',
+        payload: { mode: 'off', active: false, interactMode: true }
+    }], 'mobile UI receives the resolved active state immediately');
+    const carried = withFakeWindow(() => mod.onUnload(gridMock, { reloading: true }));
+    assert.equal(carried.touchInteractMode, true);
 });
 
 test('auto mode needs a coarse pointer and real touch points', () => {

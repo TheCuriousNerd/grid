@@ -367,6 +367,151 @@ test('securing a legacy profile shows the preference that install already saved'
     assert.equal(manager.reads.at(-1), 'legacy');
 });
 
+test('the mobile access switch appears only when the backend supports it', async () => {
+    // Old servers and in-memory transports have no app-settings surface; the
+    // switch must not render a control that cannot do anything.
+    const withoutSupport = new ProfileGate(makeManagerStub(), new FakeDocument());
+    withoutSupport.open({});
+    await settle();
+    assert.equal(withoutSupport.mobileRow.style.display, 'none');
+
+    const document = new FakeDocument();
+    const manager = makeManagerStub();
+    manager.mobileAccess = false;
+    manager.writes = [];
+    manager.readMobileAccess = async () => manager.mobileAccess;
+    manager.setMobileAccess = async (value) => {
+        manager.writes.push(value);
+        manager.mobileAccess = value === true;
+        return manager.mobileAccess;
+    };
+    const gate = new ProfileGate(manager, document);
+    gate.open({});
+    await settle();
+
+    assert.equal(gate.mobileRow.style.display, '');
+    assert.equal(gate.mobileSwitch.getAttribute('aria-checked'), 'false');
+
+    gate.mobileSwitch.onclick();
+    await settle();
+    assert.deepEqual(manager.writes, [true]);
+    assert.equal(gate.mobileSwitch.getAttribute('aria-checked'), 'true');
+    assert.ok(gate.switchNote.textContent.includes('Mobile access is on'));
+
+    gate.mobileSwitch.onclick();
+    await settle();
+    assert.deepEqual(manager.writes, [true, false]);
+    assert.equal(gate.mobileSwitch.getAttribute('aria-checked'), 'false');
+});
+
+test('a refused mobile access write reverts the switch and says why', async () => {
+    const document = new FakeDocument();
+    const manager = makeManagerStub();
+    manager.readMobileAccess = async () => false;
+    manager.setMobileAccess = async () => {
+        throw new Error('App settings can only be changed on this machine');
+    };
+    const gate = new ProfileGate(manager, document);
+    gate.open({});
+    await settle();
+
+    gate.mobileSwitch.onclick();
+    await settle();
+    // The server is the authority: a refused write leaves the display on the
+    // confirmed state and explains itself, which is exactly what a proxied
+    // phone tapping the switch should see.
+    assert.equal(gate.mobileSwitch.getAttribute('aria-checked'), 'false');
+    assert.equal(
+        gate.switchNote.textContent,
+        'App settings can only be changed on this machine'
+    );
+});
+
+test('an insecure context explains the HTTPS path instead of a crypto failure', async () => {
+    const hadOwn = Object.prototype.hasOwnProperty.call(globalThis, 'isSecureContext');
+    const previous = globalThis.isSecureContext;
+    globalThis.isSecureContext = false;
+    try {
+        const document = new FakeDocument();
+        const gate = new ProfileGate(makeManagerStub({
+            profiles: [makeProfile('aaaaaaaa', 'Alex')]
+        }), document);
+        gate.open({});
+
+        assert.equal(
+            findNode(document, (node) => node.tagName === 'h1')?.textContent,
+            'Grid needs a secure connection'
+        );
+        assert.ok(findNode(document, (node) =>
+            node.textContent?.toLowerCase?.().includes?.('tailscale serve')));
+        assert.ok(findNode(document, (node) =>
+            node.textContent?.includes?.('HTTPS proxy')));
+        assert.equal(findNode(document, (node) =>
+            node.textContent?.includes?.('secure address below')), null,
+            'the fallback does not promise a direct link the server did not expose');
+        // Neither switch pretends to work where no profile can open.
+        assert.equal(gate.discoverSwitch, null);
+        assert.equal(gate.mobileSwitch, null);
+    } finally {
+        if (hadOwn) globalThis.isSecureContext = previous;
+        else delete globalThis.isSecureContext;
+    }
+});
+
+test('the insecure screen links the phone to the generated CA and HTTPS port', async () => {
+    const hadSecure = Object.prototype.hasOwnProperty.call(globalThis, 'isSecureContext');
+    const previousSecure = globalThis.isSecureContext;
+    const hadLocation = Object.prototype.hasOwnProperty.call(globalThis, 'location');
+    const previousLocation = globalThis.location;
+    globalThis.isSecureContext = false;
+    globalThis.location = {
+        href: 'http://mac.tailnet.ts.net:312/index.html'
+    };
+    try {
+        const document = new FakeDocument();
+        const manager = makeManagerStub({
+            profiles: [makeProfile('aaaaaaaa', 'Alex')]
+        });
+        manager.readMobileAccessInfo = async () => ({
+            mobileAccess: true,
+            localHttps: {
+                port: 313,
+                caPath: '/api/local-https-ca.cer',
+                caFingerprint: 'AA:BB:CC',
+                certificateHosts: {
+                    dns: ['localhost'],
+                    ips: ['127.0.0.1', '192.168.1.8', '100.92.10.4']
+                }
+            }
+        });
+        const gate = new ProfileGate(manager, document);
+        gate.open({});
+        await settle();
+
+        const certificate = findNode(document, (node) =>
+            node.textContent === '1. Download local certificate');
+        const secure = findNode(document, (node) =>
+            node.textContent === '2. Open secure Grid');
+        assert.equal(
+            certificate?.href,
+            'http://mac.tailnet.ts.net:312/api/local-https-ca.cer'
+        );
+        assert.equal(
+            secure?.href,
+            'https://100.92.10.4:313/index.html'
+        );
+        assert.ok(findNode(document, (node) =>
+            node.textContent?.includes?.('AA:BB:CC')));
+        assert.ok(findNode(document, (node) =>
+            node.textContent?.includes?.('secure address below')));
+    } finally {
+        if (hadSecure) globalThis.isSecureContext = previousSecure;
+        else delete globalThis.isSecureContext;
+        if (hadLocation) globalThis.location = previousLocation;
+        else delete globalThis.location;
+    }
+});
+
 test('the switch describes the card the user is about to click', async () => {
     const document = new FakeDocument();
     const alex = makeProfile('aaaaaaaa', 'Alex');

@@ -4,6 +4,11 @@ import {
     computeCodeIntegrity
 } from '../../../core/ModuleManager.js';
 import {
+    inspectModuleTokens,
+    scanModuleSource,
+    summarizeScanFindings
+} from '../../../core/ModuleScanner.js';
+import {
     AVATAR_DISC_EFFECTS,
     AVATAR_DISC_MOTION_STYLES,
     AVATAR_DISC_STYLES,
@@ -204,127 +209,6 @@ function assertExternalModuleId(id, label = 'Module id') {
         throw new Error(`${label} cannot target a core module`);
     }
     return id;
-}
-
-// A deliberately small lexer for pre-install inspection. It does not execute
-// or transform source; it only recognizes identifiers, punctuation, and
-// quoted strings while skipping comments and template literals.
-function inspectModuleTokens(source) {
-    const tokens = [];
-    const isStart = (char) => /[A-Za-z_$]/.test(char);
-    const isPart = (char) => /[A-Za-z0-9_$]/.test(char);
-    let index = 0;
-    while (index < source.length) {
-        const char = source[index];
-        if (/\s/.test(char)) {
-            index++;
-            continue;
-        }
-        if (char === '/' && source[index + 1] === '/') {
-            index += 2;
-            while (index < source.length && source[index] !== '\n') index++;
-            continue;
-        }
-        if (char === '/' && source[index + 1] === '*') {
-            const end = source.indexOf('*/', index + 2);
-            if (end === -1) throw new Error('Module source contains an unterminated comment');
-            index = end + 2;
-            continue;
-        }
-        if (char === '/') {
-            const previous = tokens.at(-1);
-            const regexPrefix = !previous ||
-                (previous.type === 'punctuation' &&
-                    ['(', '[', '{', '=', ':', ',', ';', '!', '?', '+', '-', '*', '%', '&', '|', '^', '~', '<', '>']
-                        .includes(previous.value)) ||
-                (previous.type === 'identifier' &&
-                    ['return', 'throw', 'case', 'delete', 'void', 'typeof', 'instanceof', 'in', 'of', 'yield', 'await']
-                        .includes(previous.value));
-            if (regexPrefix) {
-                const start = index++;
-                let inCharacterClass = false;
-                let closed = false;
-                while (index < source.length) {
-                    const next = source[index++];
-                    if (next === '\\') {
-                        index++;
-                    } else if (next === '[') {
-                        inCharacterClass = true;
-                    } else if (next === ']' && inCharacterClass) {
-                        inCharacterClass = false;
-                    } else if (next === '/' && !inCharacterClass) {
-                        closed = true;
-                        break;
-                    } else if (next === '\n' || next === '\r') {
-                        break;
-                    }
-                }
-                if (!closed) throw new Error('Module source contains an unterminated regular expression');
-                while (/[A-Za-z]/.test(source[index] || '')) index++;
-                tokens.push({ type: 'regex', value: null, start, end: index });
-                continue;
-            }
-        }
-        if (char === '"' || char === "'") {
-            const quote = char;
-            const start = index++;
-            let value = '';
-            let closed = false;
-            while (index < source.length) {
-                const next = source[index++];
-                if (next === quote) {
-                    closed = true;
-                    break;
-                }
-                if (next === '\\') {
-                    if (index >= source.length) break;
-                    const escaped = source[index++];
-                    const simple = {
-                        n: '\n', r: '\r', t: '\t', b: '\b', f: '\f',
-                        v: '\v', 0: '\0'
-                    };
-                    value += Object.prototype.hasOwnProperty.call(simple, escaped)
-                        ? simple[escaped]
-                        : escaped;
-                } else {
-                    value += next;
-                }
-            }
-            if (!closed) throw new Error('Module source contains an unterminated string');
-            tokens.push({ type: 'string', value, start, end: index });
-            continue;
-        }
-        if (char === '`') {
-            const start = index++;
-            let closed = false;
-            while (index < source.length) {
-                const next = source[index++];
-                if (next === '\\') {
-                    index++;
-                } else if (next === '`') {
-                    closed = true;
-                    break;
-                }
-            }
-            if (!closed) throw new Error('Module source contains an unterminated template literal');
-            tokens.push({ type: 'template', value: null, start, end: index });
-            continue;
-        }
-        if (isStart(char)) {
-            const start = index++;
-            while (index < source.length && isPart(source[index])) index++;
-            tokens.push({
-                type: 'identifier',
-                value: source.slice(start, index),
-                start,
-                end: index
-            });
-            continue;
-        }
-        tokens.push({ type: 'punctuation', value: char, start: index, end: index + 1 });
-        index++;
-    }
-    return tokens;
 }
 
 /**
@@ -793,6 +677,9 @@ async function candidateFromModuleDrop(snapshot) {
         name: displayName,
         origin,
         note,
+        // Advisory pre-install scan of the exact reviewed bytes. Staging
+        // still runs no module code; the scan is lexical.
+        scan: scanModuleSource(source),
         importWarning: unsupportedImport ? true : false
     };
 }
@@ -805,17 +692,16 @@ async function candidateFromModuleDrop(snapshot) {
  * - Avatar: layered disc design, color, display name,
  *   first/third-person camera switching, Walk/Fly movement, and field-of-view
  *   controls.
- * - Settings: everything the Escape menu used to hold, in three sub-tabs
- *   (SettingsView.js) — General (keybind editor plus controls, visual
- *   effects, selection colors, placement, inventory, object deletion, and
- *   the startup space), Widgets, and Module Settings.
+ * - Settings: everything the Escape menu used to hold, in five sub-tabs
+ *   (SettingsView.js) — General, Keybinds, Hardware (Sound and Camera),
+ *   Widgets, and Module Settings.
  * - Modules: the runtime module manager — every loaded module with its
  *   live state, core modules marked ⬢, enable/disable/reload controls,
  *   uninstall for external modules, and install-from-URL. Rows drag out
  *   into the space as core:module "chips" (ModuleEntity) that behave like
  *   regular objects; drag a chip back onto the tab to reclaim it.
- * - Data: local-only traffic, storage, current-space file progress, model
- *   preview limits, cache cleanup, and automatic download/storage-cap settings.
+ * - Data: local-only traffic and storage, model preview limits, cache cleanup,
+ *   and automatic download/storage-cap settings.
  *
  * Opened for another user (View Profile anywhere) it shows their profile
  * read-only, built from the roster and live presence.
@@ -862,7 +748,9 @@ export class CyberdeckWindow {
         // is shown in review and the user explicitly installs it.
         this._moduleReview = null;
         this._moduleReviewWindow = null;
+        this._moduleScanWindow = null;
         this._moduleImportBusy = false;
+        this._destroyed = false;
         this._keyCapture = false; // a Settings keybind slot is awaiting a key
     }
 
@@ -929,6 +817,9 @@ export class CyberdeckWindow {
         // Modules tab: a module's manual button appears and disappears with the
         // Help pages it registers.
         this.grid.modules.on('help:pages-changed', this._refreshHandler);
+        // Modules tab: launcher buttons and right-click entries follow the
+        // module-action registry the same way.
+        this.grid.modules.on('module-actions:changed', this._refreshHandler);
         this.grid.modules.on('widget:visibility-changed', ({ id, visible } = {}) =>
             this._syncWidgetVisibility(id, visible));
 
@@ -992,6 +883,7 @@ export class CyberdeckWindow {
     }
 
     destroy() {
+        this._destroyed = true;
         const input = this.grid.modules.get('core.input');
         if (input?.api && this._toggleHandler) {
             input.api.off('toggleCyberdeck', this._toggleHandler);
@@ -1013,6 +905,8 @@ export class CyberdeckWindow {
         this._moduleReviewWindow?.close?.();
         this._moduleReviewWindow = null;
         this._moduleReview = null;
+        this._moduleScanWindow?.close?.();
+        this._moduleScanWindow = null;
         // A pending keybind capture holds a window listener that outlives the
         // window it belongs to unless every open deck is released here.
         for (const view of document.querySelectorAll('.cyb-settings')) {
@@ -3224,16 +3118,164 @@ export class CyberdeckWindow {
         pane.appendChild(dropNotice);
     }
 
-    _buildModuleReviewPrompt(candidate, close) {
+    // The scan block sits between the authority warning and the source so
+    // the reviewer reads "what this code can do" before the code itself.
+    // Findings are advisory: they inform the decision, they never gate it.
+    _buildModuleScanSection(findings, {
+        jumpToLine = null,
+        reviewAction = 'installing'
+    } = {}) {
+        const section = document.createElement('section');
+        section.className = 'cyb-mod-scan';
+        section.setAttribute('aria-label', 'Automatic risk scan');
+
+        const list = Array.isArray(findings) ? findings : [];
+        const heading = document.createElement('div');
+        heading.className = 'cyb-mod-scan-heading';
+        heading.textContent = `Automatic scan — ${summarizeScanFindings(list)}`;
+        section.appendChild(heading);
+
+        const severityLabels = { high: 'high risk', caution: 'caution', info: 'note' };
+        for (const finding of list) {
+            const row = document.createElement('div');
+            row.className = 'cyb-mod-scan-finding';
+            row.dataset.severity = finding.severity;
+            const chip = document.createElement('span');
+            chip.className = 'cyb-mod-scan-severity';
+            chip.textContent = severityLabels[finding.severity] || finding.severity;
+            const message = document.createElement('span');
+            message.className = 'cyb-mod-scan-message';
+            message.textContent = finding.message;
+            row.append(chip, message);
+            const findingLines = Array.isArray(finding.lines)
+                ? finding.lines.filter((line) =>
+                    Number.isInteger(line) && line > 0)
+                : [];
+            if (findingLines.length) {
+                const lineLinks = document.createElement('span');
+                lineLinks.className = 'cyb-mod-scan-lines';
+                lineLinks.setAttribute(
+                    'aria-label',
+                    `Affected line${findingLines.length === 1 ? '' : 's'}`
+                );
+                for (const [index, line] of findingLines.entries()) {
+                    const link = document.createElement('button');
+                    link.type = 'button';
+                    link.className = 'cyb-mod-scan-line';
+                    link.textContent = String(line);
+                    link.title = `Show line ${line} in the source`;
+                    link.setAttribute('aria-label', `Show source line ${line}`);
+                    link.onclick = () => jumpToLine?.(line);
+                    lineLinks.appendChild(link);
+                    if (index < findingLines.length - 1) {
+                        const separator = document.createElement('span');
+                        separator.className = 'cyb-mod-scan-line-separator';
+                        separator.textContent = ',';
+                        lineLinks.appendChild(separator);
+                    }
+                }
+                if (finding.count > findingLines.length) {
+                    const more = document.createElement('span');
+                    more.className = 'cyb-mod-scan-line-more';
+                    more.textContent = '…';
+                    lineLinks.appendChild(more);
+                }
+                row.appendChild(lineLinks);
+            }
+            section.appendChild(row);
+        }
+
+        const disclaimer = document.createElement('div');
+        disclaimer.className = 'cyb-mod-scan-disclaimer';
+        disclaimer.textContent = list.length
+            ? `Heuristic scan of the exact bytes below; it flags capabilities, not intent — read the source before ${reviewAction}.`
+            : `Heuristic scan of the exact bytes below; finding nothing is not a safety guarantee — read the source before ${reviewAction}.`;
+        section.appendChild(disclaimer);
+        return section;
+    }
+
+    _buildModuleSourceViewer(sourceText) {
+        const source = typeof sourceText === 'string' ? sourceText : '';
+        let lineCount = 1;
+        for (let index = 0; index < source.length; index++) {
+            if (source.charCodeAt(index) === 10) lineCount++;
+        }
+
+        const viewer = document.createElement('div');
+        viewer.className = 'cyb-mod-review-source-viewer';
+        viewer.tabIndex = 0;
+        viewer.setAttribute('role', 'region');
+        viewer.setAttribute(
+            'aria-label',
+            `Module source, ${lineCount} ${lineCount === 1 ? 'line' : 'lines'}`
+        );
+
+        const activeLine = document.createElement('div');
+        activeLine.className = 'cyb-mod-source-active-line';
+        activeLine.hidden = true;
+        activeLine.setAttribute('aria-hidden', 'true');
+
+        const gutter = document.createElement('pre');
+        gutter.className = 'cyb-mod-source-gutter';
+        gutter.textContent = Array.from(
+            { length: lineCount },
+            (_unused, index) => String(index + 1)
+        ).join('\n');
+        gutter.setAttribute('aria-hidden', 'true');
+
+        const code = document.createElement('pre');
+        code.className = 'cyb-mod-review-source';
+        code.textContent = source;
+
+        viewer.append(activeLine, gutter, code);
+
+        const jumpToLine = (requestedLine) => {
+            const line = Math.min(lineCount, Math.max(1, Number(requestedLine) || 1));
+            const styles = typeof globalThis.getComputedStyle === 'function'
+                ? globalThis.getComputedStyle(code)
+                : null;
+            const computedLineHeight = Number.parseFloat(styles?.lineHeight);
+            const computedPaddingTop = Number.parseFloat(styles?.paddingTop);
+            const lineHeight = Number.isFinite(computedLineHeight) &&
+                computedLineHeight > 0
+                ? computedLineHeight
+                : 14.5;
+            const paddingTop = Number.isFinite(computedPaddingTop)
+                ? computedPaddingTop
+                : 7;
+            const targetTop = paddingTop + ((line - 1) * lineHeight);
+            const viewportHeight = Number(viewer.clientHeight) || 0;
+            viewer.scrollTop = Math.max(
+                0,
+                targetTop - Math.max(0, (viewportHeight - lineHeight) / 2)
+            );
+            viewer.dataset.activeLine = String(line);
+            activeLine.hidden = false;
+            activeLine.style.top = `${targetTop}px`;
+            activeLine.style.height = `${lineHeight}px`;
+            viewer.focus({ preventScroll: true });
+        };
+
+        return { viewer, code, jumpToLine };
+    }
+
+    _buildModuleReviewPrompt(candidate, close, { installable = true } = {}) {
         const review = document.createElement('section');
         review.className = 'cyb-mod-review';
-        review.setAttribute('role', 'alertdialog');
-        review.setAttribute('aria-modal', 'true');
-        review.setAttribute('aria-label', `Review module ${candidate.moduleId}`);
+        review.setAttribute('role', installable ? 'alertdialog' : 'document');
+        if (installable) review.setAttribute('aria-modal', 'true');
+        review.setAttribute(
+            'aria-label',
+            installable
+                ? `Review module ${candidate.moduleId}`
+                : `Source scan for module ${candidate.moduleId}`
+        );
 
         const heading = document.createElement('div');
         heading.className = 'cyb-mod-review-heading';
-        heading.textContent = 'Review module before install';
+        heading.textContent = installable
+            ? 'Review module before install'
+            : 'Installed source scan';
 
         const metadata = document.createElement('dl');
         metadata.className = 'cyb-mod-review-meta';
@@ -3259,26 +3301,42 @@ export class CyberdeckWindow {
 
         const warning = document.createElement('div');
         warning.className = 'cyb-mod-review-warning';
-        warning.textContent =
-            'Installing executes this JavaScript with Grid renderer/module authority. Review the exact bytes below. The file/folder drop itself has not run any code.';
+        warning.textContent = installable
+            ? 'Installing executes this JavaScript with Grid renderer/module authority. Review the exact bytes below. The file/folder drop itself has not run any code.'
+            : 'This is the exact JavaScript inspected by the rescan. Rescanning did not execute, reload, enable, or unload the module.';
         review.appendChild(warning);
 
-        const source = document.createElement('pre');
-        source.className = 'cyb-mod-review-source';
-        source.textContent = candidate.source;
-        source.tabIndex = 0;
-        review.appendChild(source);
+        const sourcePreview = this._buildModuleSourceViewer(candidate.source);
+        review.appendChild(this._buildModuleScanSection(candidate.scan, {
+            jumpToLine: sourcePreview.jumpToLine,
+            reviewAction: installable
+                ? 'installing'
+                : 'reloading or enabling the module'
+        }));
+        review.appendChild(sourcePreview.viewer);
 
         const actions = document.createElement('div');
         actions.className = 'cyb-mod-review-actions';
         const cancel = document.createElement('button');
         cancel.type = 'button';
         cancel.className = 'cyb-btn';
-        cancel.textContent = 'Cancel';
+        cancel.textContent = installable ? 'Cancel' : 'Close';
+        if (!installable) cancel.classList.add('cyb-mod-scan-close');
         cancel.onclick = () => {
             if (this._moduleImportBusy) return;
             close();
         };
+
+        if (!installable) {
+            actions.appendChild(cancel);
+            review.appendChild(actions);
+            return {
+                review,
+                install: null,
+                cancel,
+                sourceViewer: sourcePreview.viewer
+            };
+        }
 
         const install = document.createElement('button');
         install.type = 'button';
@@ -3320,7 +3378,12 @@ export class CyberdeckWindow {
         };
         actions.append(cancel, install);
         review.appendChild(actions);
-        return { review, install, cancel };
+        return {
+            review,
+            install,
+            cancel,
+            sourceViewer: sourcePreview.viewer
+        };
     }
 
     _openModuleReviewPopup(candidate) {
@@ -3352,12 +3415,45 @@ export class CyberdeckWindow {
         return win;
     }
 
+    _openModuleScanPopup(candidate) {
+        if (this._destroyed || !candidate ||
+            typeof this.windowManager?.create !== 'function') return null;
+        this._moduleScanWindow?.close?.();
+
+        let win = null;
+        const close = () => win?.close?.();
+        const prompt = this._buildModuleReviewPrompt(
+            candidate,
+            close,
+            { installable: false }
+        );
+        const viewportWidth = globalThis.window?.innerWidth || 1024;
+        const viewportHeight = globalThis.window?.innerHeight || 768;
+        win = this.windowManager.create({
+            title: `Source scan — ${candidate.moduleId}`,
+            content: prompt.review,
+            width: Math.min(700, Math.max(360, viewportWidth - 48)),
+            height: Math.min(620, Math.max(420, viewportHeight - 96)),
+            minWidth: 340,
+            minHeight: 360,
+            resizable: true,
+            placeable: false,
+            onDispose: () => {
+                if (this._moduleScanWindow === win) this._moduleScanWindow = null;
+            }
+        });
+        this._moduleScanWindow = win;
+        queueMicrotask(() => prompt.cancel.focus());
+        return win;
+    }
+
     _renderModulesPane(pane) {
         pane.classList.add('cyb-pane-modules');
         this._renderModuleImportControls(pane);
 
         const rows = this._moduleRows();
         const helpPagesByOwner = this._helpPagesByOwner();
+        const actionsByOwner = this._moduleActionsByOwner();
         const violations = this.grid.modules.checkInstalledOrder?.() || [];
         const violationsById = new Map();
         for (const violation of violations) {
@@ -3477,7 +3573,10 @@ export class CyberdeckWindow {
                 orderableIds,
                 root: rootEl,
                 helpPages: helpPagesByOwner.get(row.id),
-                violations: violationsById.get(row.id)
+                moduleActions: actionsByOwner.get(row.id),
+                violations: violationsById.get(row.id),
+                scan: this.grid.modules.getScanResult?.(row.id),
+                sourceScan: this.grid.modules.getInstalledSourceScanResult?.(row.id)
             }));
         }
         if (!externalRows.length) {
@@ -3497,7 +3596,10 @@ export class CyberdeckWindow {
             disabledSection.appendChild(this._buildModuleRow(row, {
                 section: 'disabled',
                 helpPages: helpPagesByOwner.get(row.id),
-                violations: violationsById.get(row.id)
+                moduleActions: actionsByOwner.get(row.id),
+                violations: violationsById.get(row.id),
+                scan: this.grid.modules.getScanResult?.(row.id),
+                sourceScan: this.grid.modules.getInstalledSourceScanResult?.(row.id)
             }));
         }
         if (!disabledRows.length) {
@@ -3522,6 +3624,7 @@ export class CyberdeckWindow {
             coreSection.appendChild(this._buildModuleRow(row, {
                 section: 'core',
                 helpPages: helpPagesByOwner.get(row.id),
+                moduleActions: actionsByOwner.get(row.id),
                 violations: violationsById.get(row.id)
             }));
         }
@@ -3597,7 +3700,7 @@ export class CyberdeckWindow {
             rect.left,
             rect.bottom + 4,
             pages.slice(0, 12).map((page) => ({
-                label: page.title,
+                label: `Help page: ${page.title}`,
                 icon: page.icon || '📖',
                 action: () => open(page)
             }))
@@ -3618,6 +3721,38 @@ export class CyberdeckWindow {
             byOwner.get(page.owner).push(page);
         }
         return byOwner;
+    }
+
+    // Launcher actions grouped by the module that registered them (an action
+    // only ever appears on its owner's row). The registry sorts primary
+    // first, so index 0 of a module's list is its headline "open the main
+    // window" entry.
+    _moduleActionsByOwner() {
+        const actions = this.grid.modules.get('core.ui')?.api?.listModuleActions?.() || [];
+        const byOwner = new Map();
+        for (const action of actions) {
+            if (!action.owner) continue;
+            if (!byOwner.has(action.owner)) byOwner.set(action.owner, []);
+            byOwner.get(action.owner).push(action);
+        }
+        return byOwner;
+    }
+
+    // Runs through the live registry rather than a captured closure: core.ui
+    // may have reloaded since this row rendered, and the registry itself
+    // refuses an action whose owner is no longer ACTIVE. The paused case is
+    // told apart first — a menu opened just before a disable elsewhere should
+    // say "paused", not claim the action is gone.
+    _runModuleAction(action) {
+        const state = this.grid.modules.getState?.(action.owner);
+        if (state !== undefined && state !== 'active') {
+            this._notify(`${action.owner} is paused — enable it to use “${action.label}”`);
+            return;
+        }
+        const api = this.grid.modules.get('core.ui')?.api;
+        if (!api?.runModuleAction?.(action.id)) {
+            this._notify(`“${action.label}” is no longer available`);
+        }
     }
 
     _sectionEmpty(text) {
@@ -3759,7 +3894,8 @@ export class CyberdeckWindow {
             row.manifest?.name,
             row.manifest?.version,
             row.source,
-            row.state
+            row.state,
+            ...(options.moduleActions || []).map((action) => action.label)
         ].filter(Boolean).join(' ').toLowerCase();
 
         el.addEventListener('dragstart', (e) => {
@@ -3888,6 +4024,46 @@ export class CyberdeckWindow {
             badge.title = options.violations.map((violation) => violation.message).join('\n');
             nameLine.appendChild(badge);
         }
+        // Risk-scan badge from the module manager's last scan of this id
+        // (install, boot, or reload). Advisory, like the review popup;
+        // info-only results stay off the row so a docs link in a benign
+        // module does not read as a warning.
+        const scanFindings = options.scan?.findings;
+        if (scanFindings?.some((finding) => finding.severity !== 'info')) {
+            const high = scanFindings.filter(
+                (finding) => finding.severity === 'high').length;
+            const badge = document.createElement('span');
+            badge.className = 'cyb-mod-badge cyb-mod-badge-scan ' +
+                (high ? 'cyb-mod-badge-error' : 'cyb-mod-badge-warn');
+            badge.textContent = high
+                ? `⚠ ${high} high-risk`
+                : '⚠ scan';
+            badge.title = scanFindings
+                .map((finding) => `[${finding.severity}] ${finding.message}`)
+                .join('\n');
+            nameLine.appendChild(badge);
+        }
+        // A manual rescan of a loaded URL describes what that URL would load
+        // next, not necessarily the bytes running now. Show it separately so
+        // it can never clear or rewrite the live module's risk badge.
+        const sourceScanFindings = options.sourceScan?.findings;
+        if (sourceScanFindings?.some((finding) => finding.severity !== 'info')) {
+            const high = sourceScanFindings.filter(
+                (finding) => finding.severity === 'high').length;
+            const badge = document.createElement('span');
+            badge.className = 'cyb-mod-badge cyb-mod-badge-scan ' +
+                'cyb-mod-badge-source-scan ' +
+                (high ? 'cyb-mod-badge-error' : 'cyb-mod-badge-warn');
+            badge.textContent = high
+                ? `⚠ source: ${high} high-risk`
+                : '⚠ source scan';
+            badge.title =
+                'Latest installed URL source rescan (may differ from the module running now):\n' +
+                sourceScanFindings
+                    .map((finding) => `[${finding.severity}] ${finding.message}`)
+                    .join('\n');
+            nameLine.appendChild(badge);
+        }
 
         const sub = document.createElement('div');
         sub.className = 'cyb-mod-sub';
@@ -3928,6 +4104,19 @@ export class CyberdeckWindow {
             return btn;
         };
 
+        // The module's own entry points, registered through
+        // core.ui.api.registerModuleAction. A paused or unloaded module keeps
+        // its registrations but must not run them, so only an ACTIVE row
+        // offers actions; the top one (primary first) doubles as a launch
+        // button on the row — same affordance rule as the 📖 manual button.
+        const rowActions = row.state === 'active' ? (options.moduleActions || []) : [];
+        if (rowActions.length) {
+            const top = rowActions[0];
+            actions.appendChild(actionBtn(top.icon,
+                top.description ? `${top.label} — ${top.description}` : top.label,
+                () => this._runModuleAction(top)));
+        }
+
         // A module that documents itself in the manual is reachable from the
         // row that manages it, not only from Help's own index and search.
         const helpPages = options.helpPages || [];
@@ -3940,20 +4129,60 @@ export class CyberdeckWindow {
         }
 
         const isEssential = ESSENTIAL_MODULES.includes(row.id);
-        if (!row.isCore) {
-            el.addEventListener('contextmenu', (event) => {
-                event.preventDefault();
-                event.stopPropagation();
-                const ui = this.grid.modules.get('core.ui')?.api;
-                ui?.showContextMenu?.(event.clientX, event.clientY, [
-                    {
-                        label: `Clear related data for ${row.id}…`,
-                        icon: '🧹',
-                        action: () => void this._clearModuleData(row)
-                    }
-                ]);
-            });
-        }
+        // Right-click: everything the module hooks onto its row — launcher
+        // actions, then manual pages, then row maintenance. A row with
+        // nothing to offer keeps the browser's own menu.
+        el.addEventListener('contextmenu', (event) => {
+            const items = [];
+            // No render-side trim: the registry bounds registrations per
+            // owner, so every action that exists is reachable from here.
+            for (const action of rowActions) {
+                items.push({
+                    label: action.label,
+                    icon: action.icon,
+                    action: () => this._runModuleAction(action)
+                });
+            }
+            if (helpPages.length) {
+                if (items.length) items.push({ separator: true });
+                for (const page of helpPages.slice(0, 12)) {
+                    items.push({
+                        label: `Help page: ${page.title}`,
+                        icon: page.icon || '📖',
+                        action: () => this._openModuleManual([page], el)
+                    });
+                }
+            }
+            if (!row.isCore) {
+                if (items.length) items.push({ separator: true });
+                if (row.installed) {
+                    items.push({
+                        label: 'Rescan source',
+                        icon: '🔍',
+                        action: () => void this._rescanModule(row)
+                    });
+                }
+                if (row.installed &&
+                    (row.state === 'active' || row.state === 'disabled')) {
+                    items.push({
+                        label: 'Stop now (keep installed)',
+                        icon: '⏹',
+                        action: () => void this._moduleOp(() =>
+                            this.grid.modules.unloadModule(row.id))
+                    });
+                }
+                items.push({
+                    label: `Clear related data for ${row.id}…`,
+                    icon: '🧹',
+                    action: () => void this._clearModuleData(row)
+                });
+            }
+            if (!items.length) return;
+            event.preventDefault();
+            event.stopPropagation();
+            this.grid.modules.get('core.ui')?.api?.showContextMenu?.(
+                event.clientX, event.clientY, [{ header: row.id }, ...items]);
+        });
         if (row.state === 'active' || row.state === 'disabled') {
             if (row.state === 'active') {
                 if (row.disabledPersistent) {
@@ -4010,6 +4239,14 @@ export class CyberdeckWindow {
         }
 
         if (!row.isCore) {
+            if (row.installed &&
+                (row.state === 'active' || row.state === 'disabled')) {
+                actions.appendChild(actionBtn(
+                    '⏹',
+                    'Stop now — fully unload this session, keep installed, and leave the next-launch setting unchanged',
+                    () => this._moduleOp(() => this.grid.modules.unloadModule(row.id))
+                ));
+            }
             // Uninstall drops the persisted entry too; a loaded-but-not-
             // installed external is just unloaded.
             actions.appendChild(actionBtn('🗑', row.installed ? 'Uninstall' : 'Unload', (btn) => {
@@ -4075,6 +4312,34 @@ export class CyberdeckWindow {
             el.append(dot, main, actions);
         }
         return el;
+    }
+
+    async _rescanModule(row) {
+        await this._moduleOp(async () => {
+            const result = await this.grid.modules.rescanInstalled(row.id);
+            if (this._destroyed) return;
+            const separateFromRuntime = row.installKind === 'url' &&
+                (row.state === 'active' || row.state === 'disabled');
+            if (typeof result.source !== 'string') {
+                throw new Error(`Rescan of '${row.id}' returned no source preview`);
+            }
+            const integrity = await computeCodeIntegrity(result.source);
+            if (this._destroyed) return;
+            this._openModuleScanPopup(Object.freeze({
+                moduleId: row.id,
+                origin: row.source || 'installed source',
+                integrity,
+                source: result.source,
+                scan: result.findings,
+                note: separateFromRuntime
+                    ? 'This URL is already running. The preview shows what the installed URL serves now; it may differ from the JavaScript currently in memory.'
+                    : 'The preview shows the installed bytes that were scanned. Runtime state was not changed.'
+            }));
+            this._notify(`${row.id} ${separateFromRuntime
+                ? 'installed URL rescan complete'
+                : 'rescan complete'} — ${summarizeScanFindings(result.findings)}` +
+                (separateFromRuntime ? '; running-module scan unchanged' : ''), 4000);
+        });
     }
 
     async _clearModuleData(row) {
@@ -4283,9 +4548,9 @@ export class CyberdeckWindow {
         try {
             await fn();
         } catch (e) {
-            this._notify(e?.message || String(e), 4000);
+            if (!this._destroyed) this._notify(e?.message || String(e), 4000);
         }
-        this._refreshAll();
+        if (!this._destroyed) this._refreshAll();
     }
 
     _notify(text, duration = 2500) {
@@ -5247,19 +5512,162 @@ export class CyberdeckWindow {
                 color: #bae6fd;
                 background: rgba(14,165,233,0.1);
             }
-            .cyb-mod-review-source {
+            .cyb-mod-scan {
+                display: flex;
+                flex-direction: column;
+                gap: 3px;
+                flex-shrink: 0;
+                max-height: 34%;
+                overflow-y: auto;
+                padding: 6px 7px;
+                border-radius: 5px;
+                border: 1px solid rgba(255,255,255,0.08);
+                background: rgba(255,255,255,0.04);
+                scrollbar-width: thin;
+            }
+            .cyb-mod-scan-heading {
+                color: rgba(255,255,255,0.85);
+                font-size: 10px;
+                font-weight: 700;
+            }
+            .cyb-mod-scan-finding {
+                display: flex;
+                align-items: baseline;
+                gap: 6px;
+                font-size: 10px;
+                line-height: 1.4;
+            }
+            .cyb-mod-scan-severity {
+                flex-shrink: 0;
+                padding: 0 5px;
+                border-radius: 4px;
+                font-size: 9px;
+                font-weight: 700;
+                text-transform: uppercase;
+                letter-spacing: 0.02em;
+            }
+            .cyb-mod-scan-finding[data-severity="high"] .cyb-mod-scan-severity {
+                color: #fecaca;
+                background: rgba(239,68,68,0.22);
+            }
+            .cyb-mod-scan-finding[data-severity="caution"] .cyb-mod-scan-severity {
+                color: #fde68a;
+                background: rgba(245,158,11,0.18);
+            }
+            .cyb-mod-scan-finding[data-severity="info"] .cyb-mod-scan-severity {
+                color: #bae6fd;
+                background: rgba(14,165,233,0.16);
+            }
+            .cyb-mod-scan-message {
+                min-width: 0;
+                color: rgba(255,255,255,0.78);
+            }
+            .cyb-mod-scan-lines {
+                display: inline-flex;
+                flex-shrink: 0;
+                align-items: baseline;
+                gap: 2px;
+                color: rgba(255,255,255,0.5);
+            }
+            .cyb-mod-scan-lines::before {
+                content: "line";
+                margin-left: 1px;
+                font-size: 9px;
+            }
+            .cyb-mod-scan-lines:has(.cyb-mod-scan-line-separator)::before {
+                content: "lines";
+            }
+            .cyb-mod-scan-line {
+                appearance: none;
+                padding: 0;
+                border: 0;
+                border-bottom: 1px solid rgba(147,197,253,0.55);
+                background: transparent;
+                color: #93c5fd;
+                font: inherit;
+                line-height: inherit;
+                cursor: pointer;
+            }
+            .cyb-mod-scan-line:hover,
+            .cyb-mod-scan-line:focus-visible {
+                color: #dbeafe;
+                border-bottom-color: currentColor;
+                outline: none;
+            }
+            .cyb-mod-scan-line-separator,
+            .cyb-mod-scan-line-more {
+                color: rgba(255,255,255,0.42);
+            }
+            .cyb-mod-scan-disclaimer {
+                color: rgba(255,255,255,0.45);
+                font-size: 9px;
+                line-height: 1.35;
+            }
+            .cyb-mod-review-source-viewer {
+                position: relative;
+                display: flex;
                 flex: 1 1 auto;
                 min-height: 120px;
                 margin: 0;
-                padding: 7px;
                 overflow: auto;
                 border: 1px solid rgba(255,255,255,0.1);
                 border-radius: 5px;
                 background: #090b12;
                 color: #d1d5db;
                 font: 10px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace;
+                scrollbar-width: thin;
+            }
+            .cyb-mod-review-source-viewer:focus {
+                outline: 1px solid rgba(147,197,253,0.7);
+                outline-offset: -1px;
+            }
+            .cyb-mod-source-gutter,
+            .cyb-mod-review-source {
+                box-sizing: border-box;
+                min-height: 100%;
+                margin: 0;
+                padding-top: 7px;
+                padding-bottom: 7px;
+                font: inherit;
+                line-height: inherit;
                 white-space: pre;
             }
+            .cyb-mod-source-gutter {
+                position: sticky;
+                left: 0;
+                z-index: 2;
+                flex: 0 0 auto;
+                min-width: 34px;
+                padding-right: 8px;
+                padding-left: 7px;
+                border-right: 1px solid rgba(255,255,255,0.08);
+                background: #0d1019;
+                color: rgba(255,255,255,0.34);
+                text-align: right;
+                user-select: none;
+            }
+            .cyb-mod-review-source {
+                position: relative;
+                z-index: 1;
+                flex: 0 0 auto;
+                min-width: calc(100% - 34px);
+                padding-right: 10px;
+                padding-left: 10px;
+                background: transparent;
+                color: #d1d5db;
+            }
+            .cyb-mod-source-active-line {
+                position: absolute;
+                z-index: 0;
+                left: 0;
+                right: 0;
+                height: 14.5px;
+                background: rgba(59,130,246,0.15);
+                border-top: 1px solid rgba(96,165,250,0.22);
+                border-bottom: 1px solid rgba(96,165,250,0.22);
+                pointer-events: none;
+            }
+            .cyb-mod-source-active-line[hidden] { display: none; }
             .cyb-mod-review-actions {
                 display: flex;
                 justify-content: flex-end;

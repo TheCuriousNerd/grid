@@ -29,6 +29,7 @@ await modules.uninstall(id);           // unload + unpersist
 await modules.clearRelatedData(id);    // explicit per-profile factory reset
 
 modules.getInstalled();                // install records, in boot load order
+modules.getScanResult(id);             // last advisory risk scan -> { origin, findings } | null
 modules.setInstalledOrder(ids);        // persist an explicit external load order
 modules.autoSortInstalled();           // stable dependency-aware sort -> { order, changed, warnings }
 modules.checkInstalledOrder();         // ordering violations, for warnings
@@ -46,6 +47,7 @@ mod install /modules/hello-grid.js
 mod unload ext.hello-grid
 mod reload core.scene
 mod disable core.presence
+mod scan ext.hello-grid
 mod order
 mod sort
 mod safemode
@@ -55,7 +57,9 @@ mod safemode
 
 The manager emits on the module event bus: `module:loaded`,
 `module:before-unload`, `module:unloaded`, `module:reloaded`,
-`module:enabled`, `module:disabled`, `module:error`, `modules:ready`,
+`module:enabled`, `module:disabled`, `module:error`, `module:scan`
+(an external module's source was risk-scanned; carries the id, the scan
+origin, and the advisory findings), `modules:ready`,
 `modules:order-changed` (the persisted external load order changed), and
 `modules:safe-mode` (safe mode ran; carries what was disabled, unloaded,
 and re-enabled), plus `module:data-cleared` after an explicit related-data
@@ -405,6 +409,14 @@ Hook points wired into the core today:
   owner is refused without `replace: true`, sections are purged on owner
   unload, and an old disposer cannot remove a newer replacement. Use a
   namespaced id and feed the returned disposer to `ctx.use()`.
+- **Module actions** (`ui.api.registerModuleAction(action, { owner })`):
+  launcher entries on the owner's Cyberdeck → Modules row — the top action is
+  the row's launch button and all of them fill the row's right-click menu.
+  Same contract as settings sections (foreign-only, reload-carried,
+  owner-purged, token-aware disposers), and an action only runs while its
+  owner is ACTIVE: a paused module keeps its registrations but its row stops
+  offering them. Registrations are bounded to 12 per owner and refused past
+  the bound, so every accepted action stays reachable from the menu.
 - **Key bindings**: rebinding a key that maps to a different action logs a
   warning instead of silently hijacking it.
 
@@ -463,14 +475,37 @@ Constraints:
   core id or core module type; review tools should pass `externalOnly: true`
   plus an explicit external `id` to transient load/reload methods for the same
   pre-import boundary. The exported manifest id must match that reviewed id.
+- Every external source or URL load is risk-scanned before it is evaluated
+  (`src/core/ModuleScanner.js`). The scan is a lexical heuristic over the
+  exact bytes — it flags code that can run source outside the review (eval,
+  dynamic import, remote static import/re-export, script injection), capture
+  input/media/clipboard/location, talk to the network, bypass `grid.storage`
+  or the scoped facade, touch Grid's own persistence keys, or resist reading
+  (obfuscation/minification). Findings never block a load: they are recorded
+  per id (`modules.getScanResult(id)`), emitted as `module:scan`, summarized
+  on the console, shown in the Cyberdeck review popup and as row badges, and
+  printable with `mod scan <id>` (which evaluates nothing). Absence of
+  findings is not a safety guarantee; installing remains the user's
+  decision.
+  Two properties of the lexer are load bearing for the scan and should stay
+  that way. Comments and literal string/template TEXT never reach the rules,
+  so prose mentioning `eval` cannot raise a finding; a template's `${…}`
+  interpolations, which *are* executable, are lexed into per-interpolation
+  token lists and scanned. Keeping one list per interpolation is deliberate:
+  the rules read neighbouring tokens to resolve chains like `document.cookie`,
+  and a shared list would let `` `${a.b}${c}` `` invent a chain the source
+  does not contain. What the scan still cannot follow is aliasing
+  (`const f = window['fe' + 'tch']`) — hence obfuscation being a reported
+  finding rather than something the scanner tries to defeat.
 
 A complete working example ships at `public/modules/hello-grid.js`
 (`mod install /modules/hello-grid.js` in dev) — it demonstrates the
-practices above: tracked bus listeners, an owner-tagged command, a hook,
-and an `onUnload` that despawns what it spawned. External modules are
-subject to the same rules as core ones ("Writing hot-reload-safe
-modules"); since users install and remove them at runtime, clean
-unloading is not optional.
+practices above: a managed circular launcher widget, a stable managed-window
+kind, module-owned settings and storage, Help pages, Cyberdeck actions, a
+tracked command/hook/listeners, permission-aware world edits, state carry-over,
+and an `onUnload` that removes what it spawned. External modules are subject to
+the same rules as core ones ("Writing hot-reload-safe modules"); since users
+install and remove them at runtime, clean unloading is not optional.
 
 ## Dev-time HMR
 

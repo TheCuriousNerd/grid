@@ -11,6 +11,7 @@
 // while a panel is focused bypasses the routing entirely and would otherwise
 // walk the avatar while the user types.
 const BROWSER_PANEL_SELECTOR = 'webview,[data-grid-browser-host]';
+const MOBILE_KEYBOARD_PROXY_ATTRIBUTE = 'data-grid-mobile-keyboard-proxy';
 
 const INTERACTIVE_KEYBOARD_SELECTOR = [
     'input',
@@ -39,8 +40,21 @@ function isBrowserPanelTarget(element) {
     return element.hasAttribute?.('data-grid-browser-host') === true;
 }
 
+// The mobile keyboard launcher focuses a real text control because iOS only
+// exposes its software keyboard to an editable element focused directly from a
+// user gesture. It is not a text field from Grid's point of view: its sole job
+// is to turn software-keyboard key events back into the same shortcuts a
+// physical keyboard sends.
+export function isMobileKeyboardProxy(element) {
+    if (!element || typeof element !== 'object') return false;
+    if (element.getAttribute?.(MOBILE_KEYBOARD_PROXY_ATTRIBUTE) === 'true') return true;
+    const owner = element.closest?.(`[${MOBILE_KEYBOARD_PROXY_ATTRIBUTE}="true"]`);
+    return owner?.getAttribute?.(MOBILE_KEYBOARD_PROXY_ATTRIBUTE) === 'true';
+}
+
 export function isInteractiveKeyboardTarget(element) {
     if (!element || typeof element !== 'object') return false;
+    if (isMobileKeyboardProxy(element)) return false;
     if (element.isContentEditable) return true;
     if (isBrowserPanelTarget(element)) return true;
     const tagName = String(element.tagName || '').toLowerCase();
@@ -51,6 +65,7 @@ export function isInteractiveKeyboardTarget(element) {
 
 export function isEditableKeyboardTarget(element) {
     if (!element || typeof element !== 'object') return false;
+    if (isMobileKeyboardProxy(element)) return false;
     if (element.isContentEditable) return true;
     if (isBrowserPanelTarget(element)) return true;
     const tagName = String(element.tagName || '').toLowerCase();
@@ -165,6 +180,7 @@ export class InputController {
             mousedown: (e) => this.onMouseDown(e),
             mouseup: (e) => this.onMouseUp(e),
             mousemove: (e) => this.onMouseMove(e),
+            focusin: (e) => this.onFocusIn(e),
             blur: () => this._releaseAllInputState(),
             contextmenu: (e) => {
                 e.preventDefault();
@@ -173,8 +189,20 @@ export class InputController {
             }
         };
 
+        // Presses are suppressible: UI layers stop keydown propagation to keep
+        // world bindings from firing behind them, and bubble-phase listening
+        // respects that. Releases are not: a keyup or mouseup stopped on its
+        // way to the window (the context menu and Objects list both shield
+        // their keystrokes that way) would leave the avatar walking — or the
+        // camera dragging — on a button that is no longer down, until the key
+        // is pressed and released again. Ending a press is always safe, so
+        // releases are observed in the capture phase, which no deeper
+        // handler's stopPropagation() can reach. focusin joins them because
+        // it is an observation, not a shortcut any UI layer owns.
+        this._captureEvents = new Set(['keyup', 'mouseup', 'focusin']);
+
         for (const [event, handler] of Object.entries(this._windowHandlers)) {
-            window.addEventListener(event, handler);
+            window.addEventListener(event, handler, this._captureEvents.has(event));
         }
     }
 
@@ -182,7 +210,7 @@ export class InputController {
         this._releaseAllInputState();
         if (this._windowHandlers) {
             for (const [event, handler] of Object.entries(this._windowHandlers)) {
-                window.removeEventListener(event, handler);
+                window.removeEventListener(event, handler, this._captureEvents.has(event));
             }
             this._windowHandlers = null;
         }
@@ -620,16 +648,40 @@ export class InputController {
         this._composeAction(action);
     }
 
+    // Focus moving into an embedded browsing context — a browser panel's
+    // <webview>, the shadow host that stands in for it, or an iframe — takes
+    // the keyboard with it: Chromium delivers every later key event to the
+    // guest document, so the keyup for a press held right now will never
+    // reach this window, and window blur does not fire either (the OS window
+    // keeps focus). This moment is the last chance to end those presses.
+    // Mouse buttons follow the same rule, so drag-look state resets with
+    // them. Touch holds are exempt: touch events keep targeting the element
+    // the touch started on, whatever has focus.
+    onFocusIn(event) {
+        const target = event?.target;
+        if (!target || typeof target !== 'object') return;
+        const tagName = String(target.tagName || '').toLowerCase();
+        if (tagName !== 'iframe' && !isBrowserPanelTarget(target)) return;
+        this._releaseKeyboardAndPointerState();
+    }
+
+    // Ends every press whose matching release event can no longer reach this
+    // window. Touch state is deliberately left alone; its end events are
+    // delivered to the touched element, not the focused one.
+    _releaseKeyboardAndPointerState() {
+        for (const action of [...this.heldKeys.keys()]) this._emitRelease(action);
+        this.isRightMouseDown = false;
+        this.mouseDelta.x = 0;
+        this.mouseDelta.y = 0;
+    }
+
     _releaseAllInputState() {
         this._heldByTouch.clear();
         // Losing focus mid-press is exactly when a hold-to-do-something action
         // must be told the press ended: nothing else will ever report the
         // keyup, and the thing it opened would stay open.
-        for (const action of [...this.heldKeys.keys()]) this._emitRelease(action);
+        this._releaseKeyboardAndPointerState();
         for (const key of Object.keys(this.keys)) this.keys[key] = false;
-        this.isRightMouseDown = false;
-        this.mouseDelta.x = 0;
-        this.mouseDelta.y = 0;
         this.moveAxis.x = 0;
         this.moveAxis.y = 0;
     }

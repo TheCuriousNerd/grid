@@ -1,5 +1,6 @@
 import express from 'express';
 import http from 'http';
+import https from 'https';
 import cors from 'cors';
 import bodyParser from 'body-parser';
 import fs from 'fs';
@@ -7,11 +8,16 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import { WebSocketServer } from 'ws';
 import os from 'os'; // Added for os.tmpdir()
+import { isIP } from 'net';
 import crypto from 'crypto';
 import { Transform } from 'stream';
 import { pipeline } from 'stream/promises';
 import { createAddonHost, isExpectedGridBrowserRequest } from './addons.js';
 import { createUpdateService, UPDATE_CHANNELS } from './update.js';
+import {
+    collectLocalHttpsNames,
+    ensureLocalHttpsIdentity
+} from './local-https.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DATA_DIR_LOCK_FILE = '.grid-server.lock';
@@ -269,11 +275,92 @@ export function isBuiltInLoopbackHostHeader(host) {
     }
 }
 
+// Client addresses the machine-wide Mobile access setting may admit as
+// renderers: the user's own LAN and tailnet, never the public internet.
+// RFC 1918, CGNAT 100.64/10 (Tailscale addresses live there), IPv4/IPv6
+// link-local, and IPv6 ULA (Tailscale's fd7a:… range is inside fc00::/7).
+// Loopback is deliberately not this function's job — callers combine it with
+// isLoopbackAddress so the baseline path stays visibly unchanged.
+export function isPrivateNetworkAddress(address = '') {
+    if (typeof address !== 'string' || !address) return false;
+    let value = address.trim().toLowerCase();
+    const zone = value.indexOf('%');
+    if (zone !== -1) value = value.slice(0, zone);
+    if (value.startsWith('::ffff:')) value = value.slice(7);
+
+    if (isIP(value) === 4) {
+        const [a, b] = value.split('.').map(Number);
+        if (a === 10) return true;
+        if (a === 172 && b >= 16 && b <= 31) return true;
+        if (a === 192 && b === 168) return true;
+        if (a === 100 && b >= 64 && b <= 127) return true;
+        if (a === 169 && b === 254) return true;
+        return false;
+    }
+    if (isIP(value) === 6) {
+        if (value.startsWith('fc') || value.startsWith('fd')) return true;
+        return /^fe[89ab]/.test(value);
+    }
+    return false;
+}
+
+// Host headers Mobile access accepts, chosen so DNS rebinding stays dead
+// without an operator-managed allowlist:
+//   * A private-network literal IP involves no DNS at all, so there is
+//     nothing to rebind — an attacker's page can only reach this server under
+//     a NAME it controls, and the browser writes that name into Host. The
+//     private-range restriction matters separately from rebinding: a reverse
+//     proxy dials this server over loopback, so a public literal such as
+//     https://203.0.113.9 would otherwise pass every name guard and hand a
+//     publicly exposed proxy renderer access the switch never promises.
+//     LAN and tailnet literals are private by construction, so nothing
+//     legitimate is lost.
+//   * `*.ts.net` names resolve through Tailscale's DNS to the addresses
+//     Tailscale assigned; a tailnet owner cannot point one at loopback or at
+//     someone else's LAN, which is what a rebinding attack would need.
+// Anything else — including any other DNS name the phone's network invents —
+// still requires the explicit GRID_TRUSTED_ORIGINS allowlist.
+export function isMobileTrustedHostHeader(host) {
+    if (!host) return false;
+    let hostname;
+    try {
+        ({ hostname } = new URL(`https://${host}`));
+    } catch {
+        return false;
+    }
+    const bare = hostname.startsWith('[') && hostname.endsWith(']')
+        ? hostname.slice(1, -1)
+        : hostname;
+    if (isIP(bare) !== 0) return isPrivateNetworkAddress(bare);
+    return bare.length > '.ts.net'.length && bare.endsWith('.ts.net');
+}
+
+// Origins Mobile access accepts as a Grid renderer. HTTPS only, for the same
+// two reasons GRID_TRUSTED_ORIGINS is HTTPS-only: the profile gate needs a
+// secure context to boot at all, and a rebinding attempt cannot authenticate a
+// certificate for the attacker's HTTPS name. That remains true whether TLS is
+// terminated by Grid's local listener or by a trusted private proxy.
+export function isMobileTrustedBrowserOrigin(origin = '') {
+    try {
+        const url = new URL(origin);
+        if (url.protocol !== 'https:') return false;
+        return isMobileTrustedHostHeader(url.host);
+    } catch {
+        return false;
+    }
+}
+
 // Static renderer assets carry no private state, but serving them to a direct
 // LAN peer would violate the same proxy-only boundary that protects the API
 // and renderer socket. Keep the address and Host checks explicit and testable.
-export function isAuthorizedStaticRequest(request, isTrustedHostHeader) {
-    return isLoopbackAddress(request?.socket?.remoteAddress) &&
+// The client-address policy is injectable so the Mobile access setting can
+// widen it at runtime; the default stays loopback-only.
+export function isAuthorizedStaticRequest(
+    request,
+    isTrustedHostHeader,
+    isTrustedClientAddress = isLoopbackAddress
+) {
+    return isTrustedClientAddress?.(request?.socket?.remoteAddress) === true &&
         isTrustedHostHeader?.(request?.headers?.host) === true;
 }
 
@@ -282,11 +369,20 @@ export function isAuthorizedStaticRequest(request, isTrustedHostHeader) {
 // forwarding metadata. Requiring a built-in loopback Host and refusing proxy
 // headers keeps a remote caller from becoming a trusted renderer merely
 // because its proxy rewrites Host to localhost.
-export function isAuthorizedRendererUpgrade(request, isTrustedBrowserOrigin) {
-    if (!isLoopbackAddress(request?.socket?.remoteAddress)) return false;
+export function isAuthorizedRendererUpgrade(
+    request,
+    isTrustedBrowserOrigin,
+    isTrustedClientAddress = isLoopbackAddress
+) {
+    const address = request?.socket?.remoteAddress;
+    if (isTrustedClientAddress?.(address) !== true) return false;
     if (request?.headers?.origin) {
         return isExpectedGridBrowserRequest(request, isTrustedBrowserOrigin);
     }
+    // Browsers always send Origin on WebSocket upgrades, so the no-Origin
+    // exception belongs to native local tools alone. Whatever the injected
+    // client-address policy admits, this branch stays strictly loopback.
+    if (!isLoopbackAddress(address)) return false;
     const headers = request?.headers || {};
     const forwarded = ['forwarded', 'x-forwarded-for', 'x-forwarded-host', 'x-forwarded-proto']
         .some((name) => headers[name] !== undefined);
@@ -348,11 +444,22 @@ export function parseTrustedOrigins(raw = '', logger = console) {
     return { origins, hosts };
 }
 
-export function startServer(preferredPort = 312, customDataDir = null, staticDir = null) {
+export function startServer(
+    preferredPort = 312,
+    customDataDir = null,
+    staticDir = null,
+    options = {}
+) {
     const dataDir = resolveDataDirectory(customDataDir);
     const dataDirLock = acquireDataDirectoryLock(dataDir);
     try {
-        const starting = startServerLocked(preferredPort, dataDir, staticDir, dataDirLock.release);
+        const starting = startServerLocked(
+            preferredPort,
+            dataDir,
+            staticDir,
+            dataDirLock.release,
+            options
+        );
         return Promise.resolve(starting).catch((error) => {
             dataDirLock.release();
             throw error;
@@ -363,7 +470,13 @@ export function startServer(preferredPort = 312, customDataDir = null, staticDir
     }
 }
 
-async function startServerLocked(preferredPort, DATA_DIR, staticDir, releaseDataDirLock) {
+async function startServerLocked(
+    preferredPort,
+    DATA_DIR,
+    staticDir,
+    releaseDataDirLock,
+    options = {}
+) {
     const app = express();
     // Identifies this server clock for the lifetime of this server instance.
     // Clients on one server may exchange signed messages with clients reached
@@ -377,12 +490,81 @@ async function startServerLocked(preferredPort, DATA_DIR, staticDir, releaseData
         console.log('[Grid] Connections must still arrive over loopback; LAN clients remain refused.');
     }
 
+    // Machine-wide application settings — cross-profile by design. Mobile
+    // access is the profile picker's switch that lets a phone on the user's
+    // own LAN or tailnet act as a renderer while Grid runs. Consulted live by
+    // the guards below, so flipping the switch needs no restart. A missing or
+    // unreadable file fails closed to loopback-only.
+    const APP_SETTINGS_FILE = path.join(DATA_DIR, 'app_settings.json');
+    const appSettings = { mobileAccess: false };
+    try {
+        if (fs.existsSync(APP_SETTINGS_FILE)) {
+            const raw = JSON.parse(fs.readFileSync(APP_SETTINGS_FILE, 'utf-8'));
+            appSettings.mobileAccess = raw?.mobileAccess === true;
+        }
+    } catch (error) {
+        console.warn(`[Grid] Ignoring unreadable app settings: ${error.message}`);
+    }
+    const mobileAccessEnabled = () => appSettings.mobileAccess === true;
+    const setMobileAccess = (enabled) => {
+        const next = enabled === true;
+        // Persist before the live flag moves: a failed write must leave the
+        // running guards, the stored state, and what the picker reports all
+        // agreeing. Mutating first would widen access in memory while the
+        // endpoint returns 500 and the switch still shows off.
+        fs.writeFileSync(
+            APP_SETTINGS_FILE,
+            JSON.stringify({ mobileAccess: next }, null, 2)
+        );
+        appSettings.mobileAccess = next;
+    };
+    if (mobileAccessEnabled()) {
+        console.log('[Grid] Mobile access is enabled: LAN/tailnet clients may connect as renderers.');
+    }
+
+    // The client-address policy every renderer surface shares. Loopback
+    // always; the user's own private networks only while Mobile access is on.
+    // The public internet is never admitted by this function.
+    const isRendererClientAddress = (address) =>
+        isLoopbackAddress(address) ||
+        (mobileAccessEnabled() && isPrivateNetworkAddress(address));
+
+    // Packaged/static launches may ask this process to terminate HTTPS
+    // directly as well as keeping the ordinary localhost HTTP listener.
+    // A persistent per-install CA lets a phone trust this Grid once; the
+    // server leaf is then reissued as private LAN/tailnet addresses change.
+    const localHttpsOptions = options?.localHttps === true
+        ? {}
+        : (options?.localHttps || null);
+    const localHttpsState = {
+        material: null,
+        server: null,
+        port: null,
+        error: null
+    };
+    if (localHttpsOptions) {
+        try {
+            const names = collectLocalHttpsNames({
+                extraHosts: localHttpsOptions.hosts
+                    ?? process.env.GRID_HTTPS_HOSTS
+                    ?? '',
+                allowAddress: (address) =>
+                    isLoopbackAddress(address) || isPrivateNetworkAddress(address)
+            });
+            localHttpsState.material = ensureLocalHttpsIdentity(DATA_DIR, names);
+        } catch (error) {
+            localHttpsState.error = error;
+            console.warn(`[Grid] Local HTTPS is unavailable: ${error.message}`);
+        }
+    }
+
     const isTrustedBrowserOrigin = (origin = '') => {
         try {
             const url = new URL(origin);
             if (url.protocol !== 'http:' && url.protocol !== 'https:') return false;
             return ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname) ||
-                trusted.origins.has(url.origin);
+                trusted.origins.has(url.origin) ||
+                (mobileAccessEnabled() && isMobileTrustedBrowserOrigin(origin));
         } catch {
             return false;
         }
@@ -396,6 +578,7 @@ async function startServerLocked(preferredPort, DATA_DIR, staticDir, releaseData
     const isLoopbackHostHeader = (host) => {
         if (!host) return true;
         if (isBuiltInLoopbackHostHeader(host)) return true;
+        if (mobileAccessEnabled() && isMobileTrustedHostHeader(host)) return true;
         try {
             // Extra origins are HTTPS-only. Parsing as https canonicalizes a
             // bare Host and an explicit :443 to the same trusted authority
@@ -449,32 +632,38 @@ async function startServerLocked(preferredPort, DATA_DIR, staticDir, releaseData
             callback(null, !origin || isTrustedBrowserOrigin(origin));
         }
     }));
-    const localRendererOnly = (message) => (req, res, next) => {
+    // Whether this HTTP request may act as a Grid renderer. Address first —
+    // loopback, or the user's own private network while Mobile access is on.
+    // Then one of two name paths:
+    //   * Never trust Origin merely because it matches Host: both values use
+    //     the attacker's hostname during a DNS-rebinding request to loopback.
+    //   * The no-Origin branch exists for native local tools, but browsers
+    //     also omit Origin on same-origin GETs — so a page on a rebound
+    //     hostname (evil.test resolving to 127.0.0.1) arrives here with no
+    //     Origin, `Sec-Fetch-Site: same-origin`, and a loopback peer address,
+    //     and would otherwise read storage. The Host header is the one value
+    //     that still carries the attacker's name in that request, so it must
+    //     pass the same trust rules; every name Mobile access adds there is
+    //     rebinding-proof by construction (literal IPs and *.ts.net).
+    const isAuthorizedRendererHttpRequest = (req) => {
+        if (!isRendererClientAddress(req.socket.remoteAddress)) return false;
         const origin = req.get('origin');
         const fetchSite = req.get('sec-fetch-site');
-        // Origin/Host headers are attacker-controlled. The storage API is for
-        // the renderer running on this machine, so a LAN client never gets to
-        // these routes even if it forges a same-origin-looking request.
-        if (!isLoopbackAddress(req.socket.remoteAddress)) {
-            return res.status(403).json({ error: message });
-        }
-        // Never trust Origin merely because it matches Host: both values use
-        // the attacker's hostname during a DNS-rebinding request to loopback.
         const trustedBrowser = origin && isTrustedBrowserOrigin(origin);
-        // The no-Origin branch exists for native local tools, but browsers also
-        // omit Origin on same-origin GETs — so a page on a rebound hostname
-        // (evil.test resolving to 127.0.0.1) arrives here with no Origin,
-        // `Sec-Fetch-Site: same-origin`, and a loopback peer address, and would
-        // otherwise read storage. The Host header is the one value that still
-        // carries the attacker's name in that request, so require it to be
-        // loopback too.
         const trustedLocalTool = !origin &&
             (!fetchSite || ['same-origin', 'same-site', 'none'].includes(fetchSite)) &&
             isLoopbackHostHeader(req.get('host'));
-        if (trustedBrowser || trustedLocalTool) return next();
-        return res.status(403).json({ error: message });
+        return !!(trustedBrowser || trustedLocalTool);
     };
-    app.use('/api/storage', localRendererOnly('Local Grid storage access only'));
+    app.use('/api/storage', (req, res, next) => {
+        // Origin/Host headers are attacker-controlled. The storage API is for
+        // the renderer running on this machine — or, with Mobile access on,
+        // for the user's own device on their own network — so an arbitrary
+        // client never gets to these routes by forging a same-origin-looking
+        // request.
+        if (isAuthorizedRendererHttpRequest(req)) return next();
+        return res.status(403).json({ error: 'Local Grid storage access only' });
+    });
     app.use((req, res, next) => {
         const isLongBlobIngest = req.method === 'POST' &&
             /^\/api\/storage\/blob(?:\/[a-f0-9]{64})?\/?$/.test(req.path) &&
@@ -513,21 +702,26 @@ async function startServerLocked(preferredPort, DATA_DIR, staticDir, releaseData
         // so the bundle must retain the peer-address boundary too; trusting a
         // Host name alone would let a LAN client forge that name and fetch it.
         app.use((req, res, next) => {
-            if (isAuthorizedStaticRequest(req, isLoopbackHostHeader)) return next();
+            if (isAuthorizedStaticRequest(req, isLoopbackHostHeader, isRendererClientAddress)) {
+                return next();
+            }
             return res.status(403).type('text/plain').send('Local Grid access only');
         }, express.static(staticDir));
         console.log(`Serving app from ${staticDir}`);
     }
 
-    // Self-update for source checkouts (core.update): fast-forward this
-    // checkout to its upstream and rebuild. The routes run child processes on
-    // this machine, so they sit behind the same renderer-only guard as
-    // storage, and they accept no request parameters at all — the service
-    // runs a fixed git/npm command sequence. Packaged installs (no .git)
-    // report themselves unsupported instead of mounting an ability they
-    // cannot honor.
+    // Self-update (core.update): fast-forward this checkout to its upstream
+    // and rebuild, or answer release-channel version checks. The routes run
+    // child processes on this machine, so they require the same renderer
+    // authority as storage, and they accept no free-form parameters — the
+    // service runs a fixed git/npm command sequence. Packaged installs (no
+    // .git) report the source channel unsupported instead of mounting an
+    // ability they cannot honor.
     const updateService = createUpdateService({ repoRoot: path.join(__dirname, '..') });
-    app.use('/api/update', localRendererOnly('Local Grid update access only'));
+    app.use('/api/update', (req, res, next) => {
+        if (isAuthorizedRendererHttpRequest(req)) return next();
+        return res.status(403).json({ error: 'Local Grid update access only' });
+    });
     app.get('/api/update/status', async (_req, res) => {
         try {
             res.json(await updateService.getStatus());
@@ -563,14 +757,95 @@ async function startServerLocked(preferredPort, DATA_DIR, staticDir, releaseData
         }
     });
 
+    // Machine-wide application settings, shared across every profile — today
+    // just the Mobile access switch the profile picker shows. Reading follows
+    // the ordinary renderer rules so a connected phone can display the state;
+    // writing is strictly the host machine's: the request must arrive from
+    // loopback with a loopback browser Origin (or as a genuine no-Origin local
+    // tool). A proxied phone arrives over loopback too, but its Origin is the
+    // proxy's name, so it can read the switch and never flip it — a remote
+    // client must not be able to widen, or slam shut, its own door.
+    const isLoopbackBrowserOrigin = (origin = '') => {
+        try {
+            const url = new URL(origin);
+            if (url.protocol !== 'http:' && url.protocol !== 'https:') return false;
+            return ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
+        } catch {
+            return false;
+        }
+    };
+    app.get('/api/app-settings', (req, res) => {
+        if (!isAuthorizedRendererHttpRequest(req)) {
+            return res.status(403).json({ error: 'Local Grid access only' });
+        }
+        const localHttps = localHttpsState.material && localHttpsState.port
+            ? {
+                port: localHttpsState.port,
+                caPath: '/api/local-https-ca.cer',
+                caFingerprint: localHttpsState.material.caFingerprint,
+                certificateHosts: localHttpsState.material.names
+            }
+            : null;
+        return res.json({
+            mobileAccess: mobileAccessEnabled(),
+            localHttps
+        });
+    });
+    app.get('/api/local-https-ca.cer', (req, res) => {
+        if (!isAuthorizedRendererHttpRequest(req)) {
+            return res.status(403).json({ error: 'Local Grid access only' });
+        }
+        if (!localHttpsState.material || !localHttpsState.port) {
+            return res.status(404).json({ error: 'Local HTTPS is unavailable' });
+        }
+        res.set({
+            'Cache-Control': 'no-store',
+            'Content-Type': 'application/x-x509-ca-cert',
+            'Content-Disposition': 'attachment; filename="grid-local-https-ca.cer"',
+            'X-Content-Type-Options': 'nosniff'
+        });
+        return res.send(localHttpsState.material.caDer);
+    });
+    app.put('/api/app-settings', (req, res) => {
+        if (!isLoopbackAddress(req.socket.remoteAddress)) {
+            return res.status(403).json({ error: 'App settings can only be changed on this machine' });
+        }
+        const origin = req.get('origin');
+        const fetchSite = req.get('sec-fetch-site');
+        const forwarded = ['forwarded', 'x-forwarded-for', 'x-forwarded-host', 'x-forwarded-proto']
+            .some((name) => req.headers[name] !== undefined);
+        const localBrowser = origin && isLoopbackBrowserOrigin(origin);
+        const localTool = !origin && !forwarded &&
+            (!fetchSite || ['same-origin', 'same-site', 'none'].includes(fetchSite)) &&
+            isBuiltInLoopbackHostHeader(req.get('host'));
+        if (!localBrowser && !localTool) {
+            return res.status(403).json({ error: 'App settings can only be changed on this machine' });
+        }
+        if (typeof req.body?.mobileAccess !== 'boolean') {
+            return res.status(400).json({ error: 'mobileAccess must be a boolean' });
+        }
+        try {
+            setMobileAccess(req.body.mobileAccess);
+        } catch (error) {
+            return res.status(500).json({ error: `Could not persist app settings: ${error.message}` });
+        }
+        console.log(`[Grid] Mobile access ${mobileAccessEnabled() ? 'enabled' : 'disabled'} from the profile picker/API`);
+        return res.json({ mobileAccess: mobileAccessEnabled() });
+    });
+
     // API Routes
     // Generic document storage is intentionally separate from server-owned
     // catalogs. In particular, blob_references.json contains private absolute
     // source paths and fingerprints and must never be readable, listable, or
-    // writable through the renderer-facing filename API.
+    // writable through the renderer-facing filename API. app_settings.json is
+    // reserved for a different reason: it is written only through the
+    // loopback-gated /api/app-settings route, and reaching it by filename
+    // would let a remote renderer rewrite the next boot's Mobile access state
+    // that the dedicated route exists to deny it.
     const RESERVED_STORAGE_FILES = new Set([
         'blob_metadata.json',
-        'blob_references.json'
+        'blob_references.json',
+        'app_settings.json'
     ]);
     const publicStorageName = (value) => {
         if (typeof value !== 'string' || value.length === 0 || value.length > 255) return null;
@@ -3175,19 +3450,128 @@ async function startServerLocked(preferredPort, DATA_DIR, staticDir, releaseData
         return null;
     };
 
+    const handleUpgrade = (request, socket, head) => {
+        try { new URL(request.url || '/', 'http://localhost'); } catch {
+            socket.destroy();
+            return;
+        }
+        if (addonHost.handleUpgrade(request, socket, head)) return;
+        const isP2P = request.headers['x-grid-p2p'] === 'true';
+
+        // Mesh links come from LAN peers and carry a header no browser can
+        // set, so they are gated by that header alone and keep their existing
+        // reach. Everything else is a renderer socket and belongs to this
+        // machine: a page on the public web (or on the LAN) must not be able
+        // to upgrade here, get a welcome frame, and then ride `broadcast` and
+        // `broadcastToMesh`.
+        if (!isP2P && !isAuthorizedRendererUpgrade(
+            request,
+            isTrustedBrowserOrigin,
+            isRendererClientAddress
+        )) {
+            socket.destroy();
+            return;
+        }
+
+        wss.handleUpgrade(request, socket, head, (ws) => {
+            if (isP2P && p2pManager) {
+                // P2P sockets bypass the normal connection handler, so they
+                // need their own heartbeat bookkeeping or the liveness sweep
+                // terminates them after one interval. They still land in
+                // wss.clients, so client fan-out must skip them.
+                ws.isP2P = true;
+                ws.isAlive = true;
+                ws.on('pong', () => { ws.isAlive = true; });
+                p2pManager.handleConnection(ws, request);
+            } else if (isP2P) {
+                // Dynamic mesh initialization is brief. Do not let an early
+                // server link fall through as an unidentified renderer
+                // client; discovery will reconnect it.
+                ws.close(1013, 'Mesh is still starting');
+            } else {
+                wss.emit('connection', ws, request);
+            }
+        });
+    };
+
+    const configureRequestServer = (server) => {
+        server.setTimeout(HTTP_REQUEST_INACTIVITY_TIMEOUT_MS, (socket) => {
+            socket.destroy();
+        });
+        server.on('upgrade', handleUpgrade);
+        return server;
+    };
+
+    const nextAvailableHttpsPort = (current, httpPort) => {
+        let next = current >= 65535 ? 1024 : current + 1;
+        if (next === httpPort) next = next >= 65535 ? 1024 : next + 1;
+        return next;
+    };
+
+    const listenLocalHttps = (httpPort) => {
+        if (!localHttpsState.material) return Promise.resolve(null);
+        const configured = Number(localHttpsOptions?.port);
+        let preferred = localHttpsOptions?.port === 0
+            ? 0
+            : (Number.isInteger(configured) && configured > 0 && configured <= 65535
+                ? configured
+                : (httpPort >= 65535 ? httpPort - 1 : httpPort + 1));
+        if (preferred === httpPort) preferred = nextAvailableHttpsPort(preferred, httpPort);
+
+        const trySecurePort = (port, attempts = 0) => new Promise((resolve, reject) => {
+            if (attempts >= 100) {
+                reject(new Error('Could not find an available local HTTPS port'));
+                return;
+            }
+            // Large requests need the same timeout policy under TLS as they do
+            // on the localhost HTTP listener. Both servers dispatch into the
+            // same app and WebSocket router.
+            const secureServer = configureRequestServer(https.createServer({
+                key: localHttpsState.material.key,
+                cert: localHttpsState.material.cert,
+                minVersion: 'TLSv1.2',
+                requestTimeout: 0,
+                headersTimeout: HTTP_HEADERS_TIMEOUT_MS
+            }, app));
+
+            const onStartupError = (error) => {
+                if (error.code === 'EADDRINUSE' && port !== 0) {
+                    resolve(trySecurePort(
+                        nextAvailableHttpsPort(port, httpPort),
+                        attempts + 1
+                    ));
+                    return;
+                }
+                reject(error);
+            };
+            secureServer.once('error', onStartupError);
+            secureServer.listen(port, () => {
+                secureServer.removeListener('error', onStartupError);
+                secureServer.on('error', (error) => {
+                    console.warn(`[Grid] Local HTTPS listener error: ${error.message}`);
+                });
+                const listeningPort = Number(secureServer.address()?.port) || port;
+                console.log(`Grid HTTPS running on port ${listeningPort}`);
+                console.log(
+                    `[Grid] Local HTTPS CA fingerprint: ${localHttpsState.material.caFingerprint}`
+                );
+                resolve({ server: secureServer, port: listeningPort });
+            });
+        });
+
+        return trySecurePort(preferred);
+    };
+
     const tryListen = (port) => {
         return new Promise((resolve, reject) => {
             // Large local blob ingests may remain actively streaming for many
             // hours, so an absolute parser deadline would reject valid TiB
             // files. Header parsing remains bounded, and the socket-level
             // inactivity timeout below resets whenever traffic makes progress.
-            const server = http.createServer({
+            const server = configureRequestServer(http.createServer({
                 requestTimeout: 0,
                 headersTimeout: HTTP_HEADERS_TIMEOUT_MS
-            }, app);
-            server.setTimeout(HTTP_REQUEST_INACTIVITY_TIMEOUT_MS, (socket) => {
-                socket.destroy();
-            });
+            }, app));
 
             server.on('error', (e) => {
                 if (e.code === 'EADDRINUSE') {
@@ -3199,53 +3583,18 @@ async function startServerLocked(preferredPort, DATA_DIR, staticDir, releaseData
                 }
             });
 
-            server.on('upgrade', (request, socket, head) => {
-                try { new URL(request.url || '/', 'http://localhost'); } catch {
-                    socket.destroy();
-                    return;
-                }
-                if (addonHost.handleUpgrade(request, socket, head)) return;
-                const isP2P = request.headers['x-grid-p2p'] === 'true';
-
-                // Mesh links come from LAN peers and carry a header no browser
-                // can set, so they are gated by that header alone and keep
-                // their existing reach. Everything else is a renderer socket
-                // and belongs to this machine: a page on the public web (or on
-                // the LAN) must not be able to upgrade here, get a welcome
-                // frame, and then ride `broadcast` and `broadcastToMesh`.
-                if (!isP2P && !isAuthorizedRendererUpgrade(request, isTrustedBrowserOrigin)) {
-                    socket.destroy();
-                    return;
-                }
-
-                wss.handleUpgrade(request, socket, head, (ws) => {
-                    if (isP2P && p2pManager) {
-                        // P2P sockets bypass the normal connection handler, so
-                        // they need their own heartbeat bookkeeping or the
-                        // liveness sweep terminates them after one interval.
-                        // They still land in wss.clients (ws tracks every
-                        // upgraded socket), so client fan-out must skip them —
-                        // otherwise every broadcast re-enters the mesh and
-                        // ping-pongs between servers forever.
-                        ws.isP2P = true;
-                        ws.isAlive = true;
-                        ws.on('pong', () => { ws.isAlive = true; });
-                        p2pManager.handleConnection(ws, request);
-                    } else if (isP2P) {
-                        // Dynamic mesh initialization is brief. Do not let an
-                        // early server link fall through as an unidentified
-                        // renderer client; discovery will reconnect it.
-                        ws.close(1013, 'Mesh is still starting');
-                    } else {
-                        wss.emit('connection', ws, request);
-                    }
-                });
-            });
-
-            server.listen(port, () => {
+            server.listen(port, async () => {
                 const listeningPort = Number(server.address()?.port) || port;
                 console.log(`Grid Server running on port ${listeningPort}`);
                 console.log(`Storage backend: ${DATA_DIR}`);
+                try {
+                    const secure = await listenLocalHttps(listeningPort);
+                    localHttpsState.server = secure?.server || null;
+                    localHttpsState.port = secure?.port || null;
+                } catch (error) {
+                    localHttpsState.error = error;
+                    console.warn(`[Grid] Local HTTPS failed to listen: ${error.message}`);
+                }
                 let resolveCloseCleanup;
                 const closeCleanup = new Promise((resolve) => {
                     resolveCloseCleanup = resolve;
@@ -3272,6 +3621,12 @@ async function startServerLocked(preferredPort, DATA_DIR, staticDir, releaseData
                     if (!gracefulClose) {
                         gracefulClose = (async () => {
                             await addonHost.close();
+                            if (localHttpsState.server?.listening) {
+                                await new Promise((resolveHttps, rejectHttps) => {
+                                    localHttpsState.server.close((error) =>
+                                        error ? rejectHttps(error) : resolveHttps());
+                                });
+                            }
                             await new Promise((resolve, reject) => {
                                 closeHttpServer((error) => error ? reject(error) : resolve());
                             });
@@ -3415,6 +3770,9 @@ async function startServerLocked(preferredPort, DATA_DIR, staticDir, releaseData
                 resolve({
                     server,
                     port: listeningPort,
+                    httpsServer: localHttpsState.server,
+                    httpsPort: localHttpsState.port,
+                    httpsCaFingerprint: localHttpsState.material?.caFingerprint || null,
                     wss,
                     getP2P: () => p2pManager,
                     addonHost,

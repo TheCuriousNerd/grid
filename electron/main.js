@@ -1,5 +1,5 @@
 import crypto from 'crypto';
-import { app, BrowserWindow, dialog, ipcMain, session } from 'electron';
+import { app, BrowserWindow, desktopCapturer, dialog, ipcMain, session } from 'electron';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
@@ -13,8 +13,20 @@ import {
     releaseBrowserPanelsForWindow,
     setupBrowserPanels
 } from './browser-panels.js';
-import { createBrowsedSessionHardener } from './browser-session.js';
-import { openExternalBrowser, setupExternalBrowserWindows } from './browser-windows.js';
+import { normalizeBrowserProfileScope } from './browser-partitions.js';
+import {
+    createBrowsedSessionHardener,
+    supportsBrowsedDisplayLoopback
+} from './browser-session.js';
+import {
+    configureWebAuthnPlatformAuthenticator,
+    installWebAuthnAccountPicker
+} from './browser-webauthn.js';
+import {
+    openExternalBrowser,
+    releaseExternalBrowsersForWindow,
+    setupExternalBrowserWindows
+} from './browser-windows.js';
 import { launchQueryParams, parseLaunchFlags, spendLaunchFlags } from './launch-flags.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -46,12 +58,101 @@ const gridWindows = new Set();
 const gridWindowOrigins = new Map();
 const missingFileJobsByWindow = new Map();
 const gridWindowGenerations = new Map();
+const gridWindowBrowserProfiles = new WeakMap();
+const browserProfileForWindow = (win) => gridWindowBrowserProfiles.get(win) || null;
+
+function browsedMediaName(mediaTypes = []) {
+    const microphone = mediaTypes.includes('audio');
+    const camera = mediaTypes.includes('video');
+    if (microphone && camera) return 'microphone and camera';
+    if (camera) return 'camera';
+    return 'microphone';
+}
+
+async function requestBrowsedMediaPermission({
+    webContents,
+    origin,
+    mediaTypes = [],
+    context = 'browser'
+}) {
+    if (typeof origin !== 'string' || origin === '') return false;
+    const parent = BrowserWindow.fromWebContents(webContents) || BrowserWindow.getFocusedWindow();
+    const hardware = browsedMediaName(mediaTypes);
+    const shared = context === 'shared browser';
+    const options = {
+        type: 'question',
+        buttons: ['Allow', 'Block'],
+        defaultId: 1,
+        cancelId: 1,
+        noLink: true,
+        title: 'Hardware permission',
+        message: `Allow ${origin} to use your ${hardware}?`,
+        detail: `${shared ? 'This is a shared browser, but only this local choice can grant access. ' : ''}`
+            + `The site can use the ${hardware} while its page is open. `
+            + 'Grid remembers this choice until it quits.'
+    };
+    const result = parent && !parent.isDestroyed()
+        ? await dialog.showMessageBox(parent, options)
+        : await dialog.showMessageBox(options);
+    return result.response === 0;
+}
+
+async function requestBrowsedDisplayMedia({ origin, request, context = 'browser' }) {
+    if (typeof origin !== 'string' || origin === '') return null;
+    const audioRequested = request?.audioRequested === true;
+    const shareSystemAudio = audioRequested && supportsBrowsedDisplayLoopback();
+    const sources = await desktopCapturer.getSources({
+        types: ['screen'],
+        thumbnailSize: { width: 0, height: 0 }
+    });
+    if (!sources.length) return null;
+    const shared = context === 'shared browser';
+    const buttons = [...sources.map((source) => source.name), 'Cancel'];
+    const cancelId = buttons.length - 1;
+    const parent = BrowserWindow.getFocusedWindow();
+    const options = {
+        type: 'question',
+        buttons,
+        defaultId: cancelId,
+        cancelId,
+        noLink: true,
+        title: 'Share your screen',
+        message: `Choose a screen to share with ${origin}`,
+        detail: `${shared ? 'This request came from a shared browser. ' : ''}`
+            + 'Nothing is shared until you choose a screen.'
+            + (shareSystemAudio
+                ? ' The selected screen will include system audio.'
+                : audioRequested ? ' System audio is unavailable on this platform.' : '')
+    };
+    const result = parent && !parent.isDestroyed()
+        ? await dialog.showMessageBox(parent, options)
+        : await dialog.showMessageBox(options);
+    const source = sources[result.response];
+    if (!source) return null;
+    return {
+        video: source,
+        ...(shareSystemAudio ? { audio: 'loopback' } : {})
+    };
+}
 
 // One hardener for the whole app, so its per-partition memo is shared by every
 // browsed-content surface.
 const hardenBrowsedSession = createBrowsedSessionHardener({
-    fromPartition: (partition) => session.fromPartition(partition)
+    fromPartition: (partition) => session.fromPartition(partition),
+    // The dev UA carries only an Electron token, but a packaged build's also
+    // carries the app-name token; both mark an embedded browser to sign-in
+    // flows, so both go.
+    userAgentProducts: [app.getName()],
+    requestMediaPermission: requestBrowsedMediaPermission,
+    requestDisplayMedia: requestBrowsedDisplayMedia,
+    // Passkeys: without this picker, an authenticator holding two accounts
+    // for one site has the whole sign-in cancelled (see browser-webauthn.js).
+    prepare: (ses) => installWebAuthnAccountPicker(ses)
 });
+
+// macOS Touch ID passkeys — inert until a signed build supplies the keychain
+// access group its entitlement grants (GRID_WEBAUTHN_KEYCHAIN_GROUP).
+configureWebAuthnPlatformAuthenticator(app);
 
 const authorizedGridWindow = (event) => {
     try {
@@ -88,6 +189,19 @@ const gridWindowForContents = (contents) => {
 };
 
 const gridWindowGeneration = (win) => gridWindowGenerations.get(win) ?? -1;
+
+ipcMain.handle('grid:browser-profile-bind', (event, payload = {}) => {
+    const win = authorizedGridWindow(event);
+    if (!win) throw new Error('Browser profile binding is not authorized');
+    const scope = normalizeBrowserProfileScope(payload.profileId);
+    if (!scope) throw new Error('Browser profile identity is invalid');
+    const current = browserProfileForWindow(win);
+    if (current && current !== scope) {
+        throw new Error('This Grid window is already bound to another browser profile');
+    }
+    gridWindowBrowserProfiles.set(win, scope);
+    return { bound: true };
+});
 
 // Downloads from a browsed page. Nothing is written without the user choosing
 // a destination in the system save dialog — Electron shows it whenever a
@@ -271,13 +385,31 @@ app.whenReady().then(async () => {
         // still use dist/ over HTTP because file URLs cannot spawn Workers or
         // fetch wasm/font assets used by PDF.js.
         const staticDir = isViteRendererDev ? null : path.join(__dirname, '../dist');
-        const started = await startServer(312, dataDir, staticDir);
+        const configuredHttpsPort = Number(process.env.GRID_HTTPS_PORT);
+        const started = await startServer(312, dataDir, staticDir, {
+            // Keep Electron itself on trusted localhost HTTP, and add a
+            // companion HTTPS listener for direct phone/tablet access when
+            // this packaged/static renderer is available.
+            localHttps: staticDir
+                ? {
+                    port: Number.isInteger(configuredHttpsPort)
+                        && configuredHttpsPort > 0
+                        && configuredHttpsPort <= 65535
+                        ? configuredHttpsPort
+                        : undefined,
+                    hosts: process.env.GRID_HTTPS_HOSTS || ''
+                }
+                : null
+        });
         const { port } = started;
         serverPort = port;
         createFileReferenceToken = started.createFileReferenceToken;
         startMissingFileSearchJob = started.startMissingFileSearch;
         cancelMissingFileSearchJob = started.cancelMissingFileSearch;
         console.log(`Background server started on port ${port}`);
+        if (started.httpsPort) {
+            console.log(`Direct mobile HTTPS available on port ${started.httpsPort}`);
+        }
     } catch (e) {
         console.error('Failed to start background server:', e);
     }
@@ -289,13 +421,16 @@ app.whenReady().then(async () => {
             ? 'http://localhost:5173/browser-shell.html'
             : `http://localhost:${serverPort}/browser-shell.html`,
         authorizedGridWindow,
-        hardenBrowsedSession
+        browserProfileForWindow,
+        hardenBrowsedSession,
+        onBrowsedDownload
     });
 
     // In-Grid browser panels. The attach gate must exist before any Grid
     // window does, or a guest could attach before there is anything to veto it.
     const panels = setupBrowserPanels({
         gridWindowForContents,
+        browserProfileForWindow,
         hardenBrowsedSession,
         openExternalBrowser,
         onDownload: onBrowsedDownload,
@@ -340,9 +475,14 @@ const createWindow = () => {
     });
     gridWindows.add(win);
     gridWindowGenerations.set(win, 0);
-    win.webContents.on('did-start-navigation', (_event, _url, _isInPlace, isMainFrame) => {
-        if (!isMainFrame) return;
+    win.webContents.on('did-start-navigation', (_event, _url, isInPlace, isMainFrame) => {
+        // Profile startup spends one-shot query parameters with history.replaceState.
+        // Electron reports that as a same-document navigation, but the renderer,
+        // its profile binding, and its browser guests are all still the same.
+        if (!isMainFrame || isInPlace) return;
         retireWindowMissingFileSearches(win);
+        gridWindowBrowserProfiles.delete(win);
+        releaseExternalBrowsersForWindow(win);
         // The reloading renderer can no longer address the surfaces the old
         // one held, so they would otherwise sit in the registry occupying the
         // window's cap until the window closed.
@@ -350,11 +490,15 @@ const createWindow = () => {
     });
     win.webContents.on('render-process-gone', () => {
         retireWindowMissingFileSearches(win);
+        gridWindowBrowserProfiles.delete(win);
+        releaseExternalBrowsersForWindow(win);
         releaseBrowserPanelGeneration(win, gridWindowGeneration(win));
     });
     win.once('closed', () => {
         retireWindowMissingFileSearches(win);
         releaseBrowserPanelsForWindow(win);
+        releaseExternalBrowsersForWindow(win);
+        gridWindowBrowserProfiles.delete(win);
         gridWindows.delete(win);
         gridWindowOrigins.delete(win);
         gridWindowGenerations.delete(win);

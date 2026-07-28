@@ -33,7 +33,7 @@ const DRAG_THRESHOLD = 5;
  *
  * It has no title bar, so hiding it is a right-click away, or the Widgets
  * sub-tab of Settings like every other widget. The same menu switches
- * transmission mode, which writes the stored preference — the Sound pane and
+ * transmission mode, which writes the stored preference — the Hardware Sound section and
  * core.voice both follow from there rather than from here.
  */
 export class PushToTalkWidget {
@@ -421,8 +421,8 @@ export class PushToTalkWidget {
         const next = normalizeTransmitMode(mode);
         this.mode = next;
         this._render();
-        // Persist through the same path Settings → Sound uses, so core.voice
-        // and any open Sound pane hear about it exactly once.
+        // Persist through the same path Settings → Hardware → Sound uses, so core.voice
+        // and any open Hardware pane hear about it exactly once.
         await this.grid.modules.get('core.storage')?.api
             ?.setUserSetting?.(VOICE_TRANSMIT_MODE_SETTING, next);
         this.grid.modules.emit('settings:changed', {

@@ -44,27 +44,15 @@ import {
     isSharedBrowserActorId,
     isSharedBrowserOpaqueId
 } from './browser-sharing-policy.js';
+import { applyBrowsedIdentity } from './browser-identity.js';
+import { createEphemeralPartitionPool } from './browser-partition-pool.js';
+import { incognitoPanelPartition, persistentPanelPartition } from './browser-partitions.js';
 import { sanitizeBrowserUrl, sanitizeGuestUrl } from './browser-urls.js';
 
-// No `persist:` prefix: panel cookies are per-session by default. A panel is
-// renderer-adjacent in a way the pop-out is not, and a partition holding live
-// credentials turns any navigation signal into a read oracle. The two
-// partitions are deliberately never unified.
-const PANEL_PARTITION = 'grid-panel-browser';
-// Opt-in, per panel. Signing in to something and losing it on every restart is
-// a poor browser, but a partition holding live credentials turns any
-// navigation signal a module can observe into a read oracle — so persistence
-// is a deliberate act, never the default. Still never the pop-out's jar.
-const PERSISTENT_PANEL_PARTITION = 'persist:grid-panel-browser';
+// Ordinary sessions persist per unlocked Grid profile. Incognito sessions
+// use a random, non-reusable epoch per profile.
 const SHARED_PANEL_PARTITION_PREFIX = 'grid-shared-browser-';
-
-const partitionFor = (record) => (
-    record?.shared && record.partition
-        ? record.partition
-        : record?.persist
-            ? PERSISTENT_PANEL_PARTITION
-            : PANEL_PARTITION
-);
+const partitionFor = (record) => record?.partition || null;
 
 // ERR_PROXY_CONNECTION_FAILED and ERR_MANDATORY_PROXY_CONFIGURATION_FAILED. The
 // panel partitions route anything resolving to loopback at a proxy that does not
@@ -86,6 +74,7 @@ const clampZoomLevel = (level) => Math.min(MAX_ZOOM_LEVEL, Math.max(MIN_ZOOM_LEV
 
 let registry = null;
 let deps = null;
+let incognitoPartitions = null;
 // A shared panel gets a fresh, non-persistent cookie jar. Tabs in that one
 // panel share the jar, as browser tabs should, but no private panel, pop-out,
 // other shared panel, or future app run can observe it.
@@ -136,6 +125,38 @@ function installSharedDisplayCaptureHandler(ses) {
     });
 }
 
+function panelSessionOptions() {
+    return {
+        allowFullscreen: true,
+        allowMicrophone: true,
+        allowCamera: true,
+        allowDisplayCapture: true,
+        blockLoopback: true,
+        blackholeResolvedLoopback: true,
+        onDownload: deps?.onDownload,
+        restrictSchemes: true
+    };
+}
+
+function preparePanelSession(partition) {
+    return deps.hardenBrowsedSession(partition, panelSessionOptions());
+}
+
+async function clearSessionData(ses, { strict = false } = {}) {
+    const results = await Promise.allSettled(
+        ['clearStorageData', 'clearCache', 'clearAuthCache'].map((method) => {
+            try {
+                return typeof ses?.[method] === 'function' ? Promise.resolve(ses[method]()) : Promise.resolve();
+            } catch (error) {
+                return Promise.reject(error);
+            }
+        })
+    );
+    const failed = results.find((result) => result.status === 'rejected');
+    if (strict && failed) throw failed.reason;
+    return results.every((result) => result.status === 'fulfilled');
+}
+
 function sharedPartitionKey(record) {
     return `${record.generation}:${record.shareId}:${record.shareGeneration}`;
 }
@@ -152,6 +173,13 @@ function getOrCreateSharedPartition(record) {
     const partition = `${SHARED_PANEL_PARTITION_PREFIX}${deps.createToken()}`;
     const ses = deps.hardenBrowsedSession(partition, {
         allowFullscreen: true,
+        // Remote control may cause a site to ask, but it can never grant the
+        // owner's hardware: every microphone/camera request still needs the
+        // local native prompt and every display request needs the local picker.
+        allowMicrophone: true,
+        allowCamera: true,
+        allowDisplayCapture: true,
+        permissionContext: 'shared browser',
         blockLoopback: true,
         blackholeResolvedLoopback: true,
         // Remote clicks may request a download, but only the page's host can
@@ -162,6 +190,19 @@ function getOrCreateSharedPartition(record) {
     entry = { partition, ses };
     partitions.set(key, entry);
     return entry;
+}
+
+function releaseEphemeralPartition(record) {
+    const lease = record?.ephemeralLease;
+    if (!lease || !incognitoPartitions) return false;
+    record.ephemeralLease = null;
+    return incognitoPartitions.release(lease).released === true;
+}
+
+function releaseEphemeralPartitions(records) {
+    for (const record of Array.isArray(records) ? records : [records]) {
+        releaseEphemeralPartition(record);
+    }
 }
 
 function releaseSharedPartition(record) {
@@ -175,7 +216,7 @@ function releaseSharedPartition(record) {
     if (partitions.size === 0) sharedPartitionsByOwner.delete(record.ownerKey);
     // Non-persistent partitions die with the app, but clearing immediately
     // makes "stop sharing" a real credential boundary within the same run too.
-    void Promise.resolve(entry.ses?.clearStorageData?.()).catch(() => {});
+    void clearSessionData(entry.ses);
 }
 // Grid windows whose `fullscreenable` flag this module has cleared, and the
 // surfaces currently in HTML fullscreen on each. See containWindowFullscreen.
@@ -338,27 +379,51 @@ function exitGuestFullscreen(record) {
 // same tick — which is exactly what restoring two placed panels at boot does.
 const pendingAttach = new Map(); // embedder webContents id -> [record]
 
+// State carries origin + pathname only. The full address is the panel's own
+// chrome to render; query and fragment are where single-use tokens live, and
+// everything in the renderer is equally privileged. Only http(s) has a
+// meaningful origin+pathname — `about:blank`, which this file loads on the
+// refusal path, has a null origin, and the join produced the literal string
+// "nullblank" that the panel then wrote into its address bar.
+function statePathFor(url) {
+    try {
+        if (!url) return '';
+        const parsed = new URL(url);
+        return parsed.protocol === 'http:' || parsed.protocol === 'https:'
+            ? `${parsed.origin}${parsed.pathname}`
+            : '';
+    } catch {
+        return '';
+    }
+}
+
+// How many entries either way the back/forward menus can offer. Chromium's own
+// menus stop at 12ish; the whole stack is at most MAX_HISTORY anyway, and this
+// keeps the state message a bounded size no matter how a page navigates.
+const HISTORY_MENU_DEPTH = 12;
+
+// The walkable history around where the panel is now, newest step first in each
+// direction, as {index, url} against Grid's own stack — the index is what the
+// `go-history` command takes, so the renderer never has to model the stack.
+function historyEntriesFor(record, direction) {
+    const entries = [];
+    const step = direction === 'back' ? -1 : 1;
+    for (let offset = 1; offset <= HISTORY_MENU_DEPTH; offset++) {
+        const index = record.historyIndex + step * offset;
+        if (index < 0 || index > record.history.length - 1) break;
+        const url = statePathFor(record.history[index]);
+        if (!url) continue;
+        entries.push({ index, url });
+    }
+    return entries;
+}
+
 function pushState(record, extra = {}) {
     const owner = record.ownerKey;
     if (!owner || owner.isDestroyed?.() || owner.webContents?.isDestroyed?.()) return;
     const guest = record.guest;
     const live = guest && !guest.isDestroyed();
-    let url = record.currentUrl || '';
-    // State carries origin + pathname only. The full address is the panel's
-    // own chrome to render; query and fragment are where single-use tokens
-    // live, and everything in the renderer is equally privileged.
-    try {
-        if (url) {
-            const parsed = new URL(url);
-            // Only http(s) has a meaningful origin+pathname. `about:blank` — which
-            // this file loads on the refusal path — has a null origin, so the
-            // join produced the literal string "nullblank" and the panel wrote
-            // that into its address bar.
-            url = parsed.protocol === 'http:' || parsed.protocol === 'https:'
-                ? `${parsed.origin}${parsed.pathname}`
-                : '';
-        }
-    } catch { url = ''; }
+    const url = statePathFor(record.currentUrl || '');
     owner.webContents.send('grid:browser-surface-state', {
         surfaceId: record.surfaceId,
         state: {
@@ -370,6 +435,10 @@ function pushState(record, extra = {}) {
             // so guest.canGoBack() drops to false the moment a panel is placed.
             canGoBack: record.historyIndex > 0,
             canGoForward: record.historyIndex < record.history.length - 1,
+            // The same stack as a walkable list, so right-clicking back or
+            // forward can offer more than one step at a time.
+            backEntries: historyEntriesFor(record, 'back'),
+            forwardEntries: historyEntriesFor(record, 'forward'),
             attached: !!live,
             // Reported so a hidden panel can be seen to have gone quiet.
             muted: live ? guest.isAudioMuted() : false,
@@ -419,31 +488,53 @@ function refuseNavigation(record, details) {
     pushState(record);
 }
 
-// Hand a URL from a guest to a real desktop browser window. The single path for
+// Hand a URL from a guest to another tab in the SAME panel. The single path for
 // it, shared by window.open/target=_blank and the context menu's "open link"
-// items, so the rate limit and the URL policy cannot be routed around by
-// whichever one someone adds next. A human cannot outrun the token bucket, so
-// applying it to the menu costs nothing and keeps one thing to reason about.
-function openGuestLink(record, rawUrl) {
+// items, so the rate limit and URL policy cannot be routed around by whichever
+// one someone adds next. Main still decides which URL may cross; the renderer
+// only owns the tab strip and receives the already-sanitized result.
+function requestGuestTab(record, rawUrl) {
     const refuse = () => {
         record.blockedPopups = (record.blockedPopups || 0) + 1;
         pushState(record);
         return false;
     };
-    // A shared guest is a deliberately temporary, isolated session. Letting a
-    // remotely controlled page escape through target=_blank into the owner's
-    // persistent desktop-browser partition would cross both the credential
-    // and control boundary.
-    if (record.shared) return refuse();
     const target = sanitizeGuestUrl(rawUrl);
     if (!target) return refuse();
-    if (typeof deps.openExternalBrowser !== 'function') return refuse();
     if (!takePopupToken(record)) return refuse();
     try {
-        if (record.ownerKey.isDestroyed()) return refuse();
-        deps.openExternalBrowser(target, record.ownerKey);
+        const owner = record.ownerKey;
+        if (owner.isDestroyed() || owner.webContents?.isDestroyed?.()) return refuse();
+        owner.webContents.send('grid:browser-surface-open-tab', {
+            surfaceId: record.surfaceId,
+            url: target
+        });
     } catch {
-        return refuse(); // URL rejected or window cap reached
+        return refuse();
+    }
+    return true;
+}
+
+// Open a sanitized guest link in a separate managed browser window without
+// moving or closing the source tab. This is always an explicit Grid action
+// (the native context-menu item or the panel's own browser menu); page-created
+// target=_blank/window.open continues to mean a tab in the same panel.
+function requestGuestWindow(record, rawUrl, { allowLocal = false } = {}) {
+    const refuse = (message = 'That link could not be opened in a browser window') => {
+        record.lastError = message;
+        pushState(record);
+        return false;
+    };
+    const target = allowLocal
+        ? sanitizeBrowserUrl(rawUrl)
+        : sanitizeGuestUrl(rawUrl);
+    if (!target) return refuse();
+    try {
+        const owner = record.ownerKey;
+        if (owner.isDestroyed() || owner.webContents?.isDestroyed?.()) return refuse();
+        openExternalBrowserRef(target, owner);
+    } catch (error) {
+        return refuse(error?.message || 'That link could not be opened in a browser window');
     }
     return true;
 }
@@ -485,6 +576,7 @@ function popOutGuest(record, { url: requestedUrl = null } = {}) {
     if (record.guest && !record.guest.isDestroyed()) {
         try { record.guest.close(); } catch { /* already gone */ }
     }
+    releaseEphemeralPartition(record);
     releaseWindowFullscreenContainment(owner);
     return { poppedOut: true, ...opened };
 }
@@ -498,6 +590,11 @@ function wireGuest(record, guest) {
             if (!sanitizeGuestUrl(details?.url)) refuseNavigation(record, details);
         });
     }
+
+    record.identityReady = false;
+    const identityReady = applyBrowsedIdentity(guest, {
+        userAgent: guest.getUserAgent?.() || ''
+    });
 
     // The real enforcement point. Setting `webview.src` is a programmatic
     // guest loadURL, which none of the will-* events observe, so a `file://`
@@ -572,7 +669,8 @@ function wireGuest(record, guest) {
     // browser-fullscreen.js has the measurements: Chromium cannot be made to do
     // that, so the guest answers the Fullscreen API itself and the real one is
     // only ever an intermediate state the shim's converter takes back.
-    void installGuestFullscreenShim(guest, {
+    void identityReady
+        .then(() => installGuestFullscreenShim(guest, {
         onScroll: ({ x, y }) => {
             if (record.guest !== guest || guest.isDestroyed()) return;
             // Kept against the address it belongs to: a re-parent reloads the page
@@ -609,7 +707,8 @@ function wireGuest(record, guest) {
             record.fullscreenTrusted = gesture || granted;
             enterGuestFullscreen(record, 'emulated');
         }
-    }).then((result) => {
+    }))
+        .then((result) => {
         if (record.guest !== guest) return;
         record.fullscreenShim = result.installed === true;
         if (!result.installed) {
@@ -642,16 +741,16 @@ function wireGuest(record, guest) {
         leaveGuestFullscreen(record, { reason: 'real', push: !record.fullscreenShim });
     });
 
-    // Popups become pop-out browser windows, never new panels. A panel is
-    // placeable, so letting window.open() mint one would let a page spawn
-    // geometry in the user's world.
+    // Popups become tabs in THIS panel, never external windows and never new
+    // placeable panels. The tab strip remains user-owned geometry while normal
+    // browser link behavior stays inside the browser.
     guest.setWindowOpenHandler(({ url, disposition }) => {
         if (!isMaterialPopupDisposition(disposition)) {
             record.blockedPopups = (record.blockedPopups || 0) + 1;
             pushState(record);
             return { action: 'deny' };
         }
-        openGuestLink(record, url);
+        requestGuestTab(record, url);
         return { action: 'deny' };
     });
 
@@ -705,6 +804,19 @@ function wireGuest(record, guest) {
         });
     });
 
+    // Mouse input inside a <webview> never bubbles into Grid's renderer. Send
+    // only the fact that a press happened — no coordinates or page data — so
+    // renderer-owned chrome such as the ⋯ menu can dismiss exactly as it does
+    // when the user clicks another 2D window.
+    guest.on('before-mouse-event', (_event, input) => {
+        if (input?.type !== 'mouseDown') return;
+        const owner = record.ownerKey;
+        if (!owner || owner.isDestroyed?.() || owner.webContents?.isDestroyed?.()) return;
+        owner.webContents.send('grid:browser-surface-page-activated', {
+            surfaceId: record.surfaceId
+        });
+    });
+
     // Electron provides no default context menu for a webContents, so before
     // this a right-click inside a panel did nothing at all.
     guest.on('context-menu', (_event, params) => {
@@ -731,7 +843,8 @@ function wireGuest(record, guest) {
                 canGoForward: record.historyIndex < record.history.length - 1,
                 canPopOut: record.shared !== true,
                 allowDownloads: record.shared !== true,
-                allowExternalOpen: record.shared !== true
+                allowOpen: true,
+                allowOpenWindow: true
             },
             actions: {
                 back: withState(() => stepGuestHistory(record, -1)),
@@ -743,8 +856,14 @@ function wireGuest(record, guest) {
                 copy: withState(() => guest.copy()),
                 paste: withState(() => guest.paste()),
                 'select-all': withState(() => guest.selectAll()),
-                'open-link': (item) => { if (alive()) openGuestLink(record, item.url); },
-                'open-image': (item) => { if (alive()) openGuestLink(record, item.url); },
+                'open-link': (item) => { if (alive()) requestGuestTab(record, item.url); },
+                'open-image': (item) => { if (alive()) requestGuestTab(record, item.url); },
+                'open-link-window': (item) => {
+                    if (alive()) requestGuestWindow(record, item.url);
+                },
+                'open-image-window': (item) => {
+                    if (alive()) requestGuestWindow(record, item.url);
+                },
                 // item.url is already the sanitizeGuestUrl output. Never the raw
                 // params value: Grid's world paste turns clipboard text into a
                 // persisted, replicated file entity.
@@ -801,10 +920,13 @@ function wireGuest(record, guest) {
         if (record.guest === guest) registry.markDetached(record);
         pushState(record);
     });
+
+    return identityReady;
 }
 
 export function setupBrowserPanels({
     gridWindowForContents,
+    browserProfileForWindow,
     hardenBrowsedSession,
     openExternalBrowser,
     onDownload,
@@ -812,34 +934,22 @@ export function setupBrowserPanels({
 }) {
     deps = {
         gridWindowForContents,
+        browserProfileForWindow,
         openExternalBrowser,
         hardenBrowsedSession,
+        onDownload,
         createToken
     };
     registry = createSurfaceRegistry({ createToken });
-
-    for (const partition of [PANEL_PARTITION, PERSISTENT_PANEL_PARTITION]) {
-        hardenBrowsedSession(partition, {
-            // Granted, because refusing it does not degrade gracefully: the
-            // page's requestFullscreen() promise never settles, so a video's
-            // fullscreen button is dead rather than declined. The escalation
-            // this used to prevent is stopped in enterGuestFullscreen instead,
-            // which contains the page to the embedder window's content area.
-            allowFullscreen: true,
-            blockLoopback: true,
-            // The name filter catches literal loopback, which a PAC never sees
-            // (Chromium bypasses proxies for it); the PAC catches hostnames that
-            // RESOLVE to loopback, which no name filter can see. Disjoint, so
-            // both. Panel partitions only — the pop-out is allowed local
-            // addresses by design.
-            blackholeResolvedLoopback: true,
-            onDownload,
-            restrictSchemes: true
-        });
-    }
+    incognitoPartitions = createEphemeralPartitionPool({
+        createPartition: (scope) => incognitoPanelPartition(scope, createToken()),
+        prepare: preparePanelSession,
+        clear: (ses) => clearSessionData(ses)
+    });
 
     const sweep = setInterval(() => {
-        for (const record of registry.sweepExpired()) {
+        const expired = registry.sweepExpired();
+        for (const record of expired) {
             const guest = record.guest;
             if (guest && !guest.isDestroyed()) guest.close();
             clearTimeout(record.realFullscreenTimer);
@@ -850,6 +960,7 @@ export function setupBrowserPanels({
             record.sharedInputGate?.clear?.();
             releaseSharedPartition(record);
         }
+        releaseEphemeralPartitions(expired);
     }, 5000);
     sweep.unref?.();
 
@@ -890,12 +1001,19 @@ export function setupBrowserPanels({
                 return;
             }
             record.guest = guest;
-            wireGuest(record, guest);
+            const identityReady = wireGuest(record, guest);
             pushState(record);
+            void identityReady.then(() => {
+                if (!registry.get(record.surfaceId) || record.guest !== guest || guest.isDestroyed()) return;
+                record.identityReady = true;
+                const target = sanitizeGuestUrl(record.currentUrl || '');
+                if (target) guest.loadURL(target).catch(() => { /* did-fail-load reports it */ });
+                pushState(record);
+            });
         });
     };
 
-    return { attach, registry, PANEL_PARTITION };
+    return { attach, registry };
 }
 
 function openExternalBrowserRef(url, owner) {
@@ -1017,6 +1135,12 @@ export function registerBrowserPanelIpc({ authorizedGridWindow, gridWindowGenera
         }
         const record = registry.mint(owner, gridWindowGeneration(owner), url);
         if (!record) throw new Error('Too many browser panels are open');
+        const profileScope = deps.browserProfileForWindow?.(owner) || null;
+        if (!profileScope) {
+            registry.release(record.surfaceId);
+            throw new Error('Unlock a Grid profile before opening browser panels');
+        }
+        record.profileScope = profileScope;
         const shared = payload.shared === true;
         if (shared) {
             if (!isSharedBrowserOpaqueId(payload.shareId)
@@ -1034,7 +1158,14 @@ export function registerBrowserPanelIpc({ authorizedGridWindow, gridWindowGenera
             record.sharedInputGate = createSharedBrowserInputGate();
         } else {
             record.shared = false;
-            record.persist = payload.persist === true;
+            record.persist = payload.persist !== false;
+            if (record.persist) {
+                record.partition = persistentPanelPartition(profileScope);
+                preparePanelSession(record.partition);
+            } else {
+                record.ephemeralLease = incognitoPartitions.acquire(profileScope);
+                record.partition = record.ephemeralLease.partition;
+            }
         }
         // Done at mint, before any guest exists, so the flag is already stable
         // by the time a page can ask for fullscreen.
@@ -1122,6 +1253,15 @@ export function registerBrowserPanelIpc({ authorizedGridWindow, gridWindowGenera
                 throw new Error(error?.message || 'Could not open a browser window');
             }
         }
+        if (payload.action === 'open-window') {
+            const target = sanitizeBrowserUrl(record.currentUrl || '')
+                || sanitizeBrowserUrl(payload.url || '');
+            if (!target) throw new Error('There is no page here to open in a browser window');
+            if (!requestGuestWindow(record, target, { allowLocal: true })) {
+                throw new Error(record.lastError || 'Could not open a browser window');
+            }
+            return { openedWindow: true, url: target };
+        }
         const guest = record.guest;
         if (!guest || guest.isDestroyed()) return { attached: false };
         switch (payload.action) {
@@ -1133,11 +1273,26 @@ export function registerBrowserPanelIpc({ authorizedGridWindow, gridWindowGenera
                 }
                 record.lastError = null;
                 record.currentUrl = url;
-                guest.loadURL(url).catch(() => { /* did-fail-load reports it */ });
+                if (record.identityReady) {
+                    guest.loadURL(url).catch(() => { /* did-fail-load reports it */ });
+                }
                 break;
             }
             case 'back': stepGuestHistory(record, -1); break;
             case 'forward': stepGuestHistory(record, 1); break;
+            // Jump several steps at once, from the back/forward menus. The
+            // index is Grid's own stack position, re-checked here rather than
+            // trusted: the renderer's copy can be a frame stale, and the stack
+            // it names is the same one the URL policy already governs.
+            case 'go-history': {
+                const index = Number(payload.index);
+                if (!Number.isInteger(index)) break;
+                if (index < 0 || index > record.history.length - 1) break;
+                if (index === record.historyIndex) break;
+                record.lastError = null;
+                replayHistory(record, index);
+                break;
+            }
             case 'reload': record.lastError = null; guest.reload(); break;
             case 'stop': guest.stop(); break;
             case 'set-visible':
@@ -1206,6 +1361,7 @@ export function registerBrowserPanelIpc({ authorizedGridWindow, gridWindowGenera
         }
         record.sharedInputGate?.clear?.();
         releaseSharedPartition(record);
+        releaseEphemeralPartition(record);
         releaseWindowFullscreenContainment(record.ownerKey);
         return { destroyed: true };
     });
@@ -1216,17 +1372,51 @@ export function registerBrowserPanelIpc({ authorizedGridWindow, gridWindowGenera
         if (!owner) throw new Error('Browser panel request is not authorized');
         return { count: registry.countForOwner(owner), total: registry.size };
     });
+
+    // "Clear browsing data…": empty the active profile's persistent panel
+    // jar and current incognito epoch, then reload that profile's live panel
+    // guests so no page keeps rendering a session that no longer exists.
+    // Window-authorized rather than surface-authorized on purpose: each jar is
+    // shared by that profile's panels across windows, so no one surface owns
+    // the operation. Other profiles and shared browsers are untouched.
+    ipcMain.handle('grid:browser-clear-data', async (event) => {
+        const owner = authorizedGridWindow(event);
+        if (!owner) throw new Error('Browser panel request is not authorized');
+        const profileScope = deps.browserProfileForWindow?.(owner) || null;
+        if (!profileScope) throw new Error('No browser profile is active');
+
+        const persistent = persistentPanelPartition(profileScope);
+        await clearSessionData(preparePanelSession(persistent), { strict: true });
+        const incognito = incognitoPartitions.current(profileScope);
+        if (incognito) await clearSessionData(incognito.session, { strict: true });
+
+        let reloaded = 0;
+        for (const record of registry.all()) {
+            if (record.shared || record.profileScope !== profileScope) continue;
+            const guest = record.guest;
+            if (!guest || guest.isDestroyed()) continue;
+            record.lastError = null;
+            try {
+                guest.reload();
+                reloaded++;
+            } catch { /* mid-teardown */ }
+            pushState(record);
+        }
+        return { cleared: true, reloaded };
+    });
 }
 
 export function releaseBrowserPanelsForWindow(win) {
     if (!registry) return;
-    for (const record of registry.releaseOwner(win)) {
+    const released = registry.releaseOwner(win);
+    for (const record of released) {
         leaveGuestFullscreen(record, { push: false });
         clearTimeout(record.realFullscreenTimer);
         if (record.guest && !record.guest.isDestroyed()) record.guest.close();
         record.sharedInputGate?.clear?.();
         releaseSharedPartition(record);
     }
+    releaseEphemeralPartitions(released);
     // The window is going away; drop its bookkeeping rather than leaving it as
     // a Map/Set key. No flag to restore — the window is closing — but the
     // fullscreen listener must come off before the window is destroyed.
@@ -1237,13 +1427,15 @@ export function releaseBrowserPanelsForWindow(win) {
 
 export function releaseBrowserPanelGeneration(win, generation) {
     if (!registry) return;
-    for (const record of registry.releaseGeneration(win, generation)) {
+    const released = registry.releaseGeneration(win, generation);
+    for (const record of released) {
         leaveGuestFullscreen(record, { push: false });
         clearTimeout(record.realFullscreenTimer);
         if (record.guest && !record.guest.isDestroyed()) record.guest.close();
         record.sharedInputGate?.clear?.();
         releaseSharedPartition(record);
     }
+    releaseEphemeralPartitions(released);
     // A reloading renderer keeps its window, so the flag must come back if it
     // has no panels left — otherwise reloading Grid once would cost the window
     // its OS fullscreen for the rest of the session.

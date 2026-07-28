@@ -7,6 +7,7 @@ import {
     OBJECTS_MENU_ENTITY_DRAG_MIME,
     ObjectsMenu,
     arrangeObjectMenuHierarchy,
+    describeEntityIssues,
     describeEntityMedia,
     formatFileSize,
     getEntityCategory,
@@ -15,8 +16,10 @@ import {
     getEntityTags,
     matchesEntityQuery,
     mediaActivityLabel,
+    sortObjectLibraryItems,
     sortObjectMenuEntities
 } from '../src/modules/core/ui/ObjectsMenu.js';
+import { BASIC_OBJECT_LIBRARY_ITEMS } from '../src/modules/core/ui/ObjectLibrary.js';
 import { ContextMenu } from '../src/modules/core/ui/ContextMenu.js';
 import {
     WorldInteractions,
@@ -66,6 +69,84 @@ import {
 import {
     shouldConfirmObjectDelete
 } from '../src/modules/core/ui/DeletionPreferences.js';
+import {
+    clipboardExtensionForMimeType,
+    readClipboardPayload,
+    snapshotClipboardData
+} from '../src/modules/core/files/ClipboardIngest.js';
+
+test('clipboard MIME names preserve supported media and document extensions', () => {
+    assert.equal(clipboardExtensionForMimeType('image/gif'), 'gif');
+    assert.equal(clipboardExtensionForMimeType('image/svg+xml'), 'svg');
+    assert.equal(clipboardExtensionForMimeType('video/quicktime'), 'mov');
+    assert.equal(clipboardExtensionForMimeType('model/gltf-binary'), 'glb');
+    assert.equal(clipboardExtensionForMimeType('application/pdf'), 'pdf');
+    assert.equal(clipboardExtensionForMimeType('application/octet-stream'), 'bin');
+});
+
+test('paste-event files take precedence over filename and source text', () => {
+    const gif = new File(['GIF89a'], 'dancing-cat.gif', { type: 'image/gif' });
+    const payload = snapshotClipboardData({
+        files: [gif],
+        items: [{
+            kind: 'file',
+            getAsFile: () => gif
+        }, {
+            kind: 'string'
+        }],
+        getData: () => 'dancing-cat.gif'
+    });
+
+    assert.deepEqual(payload.files, [gif]);
+    assert.equal(payload.files[0], gif,
+        'the genuine File identity remains available to the Electron reference bridge');
+    assert.equal(payload.text, '');
+});
+
+test('rich clipboard reads keep GIF and video bytes instead of companion text', async () => {
+    const payload = await readClipboardPayload({
+        async read() {
+            return [{
+                types: ['text/plain', 'image/gif'],
+                async getType(type) {
+                    if (type === 'image/gif') {
+                        return new Blob(['GIF89a'], { type });
+                    }
+                    return new Blob(['animation.gif'], { type: 'text/plain' });
+                }
+            }, {
+                types: ['video/quicktime'],
+                async getType(type) {
+                    return new Blob(['movie'], { type });
+                }
+            }];
+        }
+    }, { now: 1234 });
+
+    assert.equal(payload.text, '');
+    assert.equal(payload.files.length, 2);
+    assert.deepEqual(
+        payload.files.map(({ name, type }) => ({ name, type })),
+        [
+            { name: 'pasted-1234.gif', type: 'image/gif' },
+            { name: 'pasted-1234-2.mov', type: 'video/quicktime' }
+        ]
+    );
+});
+
+test('a denied rich clipboard read does not degrade a copied file into filename text', async () => {
+    let textReads = 0;
+    await assert.rejects(readClipboardPayload({
+        async read() {
+            throw new DOMException('denied', 'NotAllowedError');
+        },
+        async readText() {
+            textReads++;
+            return 'copied-video.mp4';
+        }
+    }), /denied/);
+    assert.equal(textReads, 0);
+});
 
 test('selection appearance colors normalize for storage, Three, and marquee CSS', () => {
     assert.equal(normalizeSelectionColor('#AbC'), '#aabbcc');
@@ -970,6 +1051,96 @@ test('the empty-world menu can teleport to its point and groups primitive shapes
         .find((item) => item.label === 'Shapes');
     assert.equal(deniedShapes.disabled, true);
     assert.ok(deniedShapes.submenu.every((item) => item.disabled));
+});
+
+test('the paste hotkey places copied files in front of the camera and ignores companion text', async (t) => {
+    const harness = createHarness(t);
+    const camera = new THREE.PerspectiveCamera();
+    camera.position.set(2, 4, 7);
+    camera.lookAt(-1, 1, -5);
+    camera.updateMatrixWorld(true);
+    harness.modulesById.set('core.scene', { camera });
+
+    const spawned = [];
+    harness.modulesById.set('core.files', {
+        api: {
+            async spawnFileEntity(file, position, options) {
+                spawned.push({ file, position, options });
+                return { id: `pasted-${spawned.length}` };
+            }
+        }
+    });
+    const interactions = new WorldInteractions(harness.grid, harness.windowManager);
+    const gif = new File(['GIF89a'], 'party.gif', { type: 'image/gif' });
+    let prevented = 0;
+
+    const result = await interactions._onClipboardPaste({
+        target: harness.document.body,
+        clipboardData: {
+            files: [gif],
+            items: [{ kind: 'file', getAsFile: () => gif }],
+            getData: () => 'party.gif'
+        },
+        preventDefault() {
+            prevented++;
+        }
+    });
+
+    const expected = camera.position.clone().addScaledVector(
+        camera.getWorldDirection(new THREE.Vector3()),
+        3
+    );
+    assert.equal(result, 1);
+    assert.equal(prevented, 1);
+    assert.equal(spawned.length, 1);
+    assert.equal(spawned[0].file, gif);
+    assert.deepEqual(spawned[0].position, {
+        x: expected.x,
+        y: Math.max(expected.y, 0.5),
+        z: expected.z
+    });
+    assert.deepEqual(spawned[0].options, { referenceEligible: false });
+});
+
+test('the paste hotkey leaves editable fields and browser surfaces in control', async (t) => {
+    const harness = createHarness(t);
+    let spawns = 0;
+    harness.modulesById.set('core.files', {
+        api: {
+            async spawnFileEntity() {
+                spawns++;
+                return {};
+            }
+        }
+    });
+    const interactions = new WorldInteractions(harness.grid, harness.windowManager);
+    const file = new File(['image'], 'photo.png', { type: 'image/png' });
+    const input = harness.document.createElement('input');
+    let prevented = 0;
+
+    const result = await interactions._onClipboardPaste({
+        target: input,
+        clipboardData: { files: [file] },
+        preventDefault() {
+            prevented++;
+        }
+    });
+
+    assert.equal(result, false);
+    assert.equal(prevented, 0);
+    assert.equal(spawns, 0);
+
+    const browser = harness.document.createElement('webview');
+    const browserResult = await interactions._onClipboardPaste({
+        target: browser,
+        clipboardData: { files: [file] },
+        preventDefault() {
+            prevented++;
+        }
+    });
+    assert.equal(browserResult, false);
+    assert.equal(prevented, 0);
+    assert.equal(spawns, 0);
 });
 
 test('supported objects expose the preferred Save as Prefab action', async (t) => {
@@ -3122,6 +3293,41 @@ test('entity metadata supports core, player, extension, and normalized tags', ()
     assert.equal(getEntityLabel(labelled), 'Main Airlock');
 });
 
+test('entity issue descriptions cover missing rendering, file content, parents, and components',
+    () => {
+        const entity = makeEntity('broken', 'core:file', { name: 'Broken model' });
+        delete entity.mesh;
+        entity.data.state = 'UNAVAILABLE';
+        entity.data.components = [{
+            id: 'missing-renderer',
+            type: 'ext.example:model-renderer',
+            properties: {}
+        }, {
+            id: 'disabled',
+            type: 'ext.example:disabled',
+            enabled: false,
+            properties: {}
+        }, {
+            id: 'parent',
+            type: 'parent-attachment',
+            properties: { parentObjectId: 'gone-parent' }
+        }];
+
+        assert.deepEqual(describeEntityIssues(entity, {
+            getEntity: () => null,
+            getComponentStatus(component) {
+                return component.id === 'missing-renderer'
+                    ? { state: 'unknown', message: 'Renderer module is not installed' }
+                    : { state: 'ready' };
+            }
+        }), [
+            'Object is not rendering',
+            "Parent object 'gone-parent' is missing",
+            'File content is unavailable',
+            'Renderer module is not installed'
+        ]);
+});
+
 test('search matches names, types, ids, owners, tags, and scoped tokens', () => {
     const entity = makeEntity('entity-ABC-123', 'ext.notes:sticky-note', {
         name: 'Launch Checklist',
@@ -3196,6 +3402,20 @@ test('sorting is stable and deterministic by name or type in both directions', (
     );
 });
 
+test('Library sorting preserves catalog order by default and supports name direction', () => {
+    assert.deepEqual(
+        sortObjectLibraryItems(BASIC_OBJECT_LIBRARY_ITEMS).map((item) => item.label),
+        ['Cube', 'Sphere', 'Pyramid', 'Cylinder', 'Plane', 'Capsule', 'Torus']
+    );
+    assert.deepEqual(
+        sortObjectLibraryItems(BASIC_OBJECT_LIBRARY_ITEMS, {
+            sortBy: 'name',
+            sortDirection: 'desc'
+        }).map((item) => item.label),
+        ['Torus', 'Sphere', 'Pyramid', 'Plane', 'Cylinder', 'Cube', 'Capsule']
+    );
+});
+
 test('sort direction is directly toggleable from the Objects toolbar', (t) => {
     const entities = [
         makeEntity('alpha', 'core:cube', { name: 'Alpha' }),
@@ -3233,6 +3453,251 @@ test('sort direction is directly toggleable from the Objects toolbar', (t) => {
     assert.equal(direction.disabled, true);
     assert.equal(direction.getAttribute('aria-label'),
         'Sort direction unavailable for manual order');
+});
+
+test('Objects window separates the hierarchy and spawn library into accessible tabs', (t) => {
+    const harness = createHarness(t);
+    const root = harness.menu._buildOptions().content;
+    harness.document.body.appendChild(root);
+
+    const tabs = root.querySelectorAll('.objects-menu-tab');
+    const panels = root.querySelectorAll('.objects-menu-panel');
+    assert.deepEqual(tabs.map((tab) => tab.textContent), ['Objects', 'Library']);
+    assert.equal(tabs[0].getAttribute('role'), 'tab');
+    assert.equal(tabs[0].getAttribute('aria-selected'), 'true');
+    assert.equal(tabs[1].getAttribute('aria-selected'), 'false');
+    assert.equal(panels[0].hidden, false);
+    assert.equal(panels[1].hidden, true);
+
+    tabs[1].dispatch('click');
+    assert.equal(root._objectsMenuState.activeTab, 'library');
+    assert.equal(tabs[0].getAttribute('aria-selected'), 'false');
+    assert.equal(tabs[1].getAttribute('aria-selected'), 'true');
+    assert.equal(panels[0].hidden, true);
+    assert.equal(panels[1].hidden, false);
+    assert.deepEqual(
+        root.querySelectorAll('.objects-menu-library-name').map((item) => item.textContent),
+        ['Cube', 'Sphere', 'Pyramid', 'Cylinder', 'Plane', 'Capsule', 'Torus']
+    );
+    assert.deepEqual(
+        root.querySelectorAll('.objects-menu-library-item')
+            .map((item) => item.dataset.objectType),
+        [
+            'core:cube',
+            'core:sphere',
+            'core:pyramid',
+            'core:cylinder',
+            'core:plane',
+            'core:capsule',
+            'core:torus'
+        ]
+    );
+
+    tabs[1].dispatch('keydown', { key: 'ArrowLeft' });
+    assert.equal(root._objectsMenuState.activeTab, 'objects');
+    assert.equal(harness.document.activeElement, tabs[0]);
+});
+
+test('double-clicking an Objects hierarchy row opens that object Properties', (t) => {
+    const object = makeEntity('lamp', 'core:cube', { name: 'Lamp' });
+    const harness = createHarness(t, { entities: [object], activeIds: [object.id] });
+    const opened = [];
+    harness.modulesById.get('core.ui').worldInteractions = {
+        selection: new Map(),
+        _showProperties(entity, x, y) {
+            opened.push({ entity, x, y });
+            return {};
+        }
+    };
+    const root = harness.menu._buildOptions().content;
+    harness.document.body.appendChild(root);
+    const row = root.querySelector('.objects-menu-row');
+
+    row.dispatch('dblclick');
+
+    assert.deepEqual(opened, [{ entity: object, x: 210, y: 28 }]);
+});
+
+test('Objects View can isolate missing or errored items and labels their issues', (t) => {
+    const healthy = makeEntity('healthy', 'core:cube', { name: 'Healthy' });
+    const unavailable = makeEntity('unavailable', 'core:file', { name: 'Lost texture' });
+    unavailable.data.state = 'unavailable';
+    const harness = createHarness(t, {
+        entities: [healthy, unavailable],
+        activeIds: [healthy.id, unavailable.id]
+    });
+    const root = harness.menu._buildOptions().content;
+    harness.document.body.appendChild(root);
+
+    const issueRow = root.querySelectorAll('.objects-menu-row')
+        .find((row) => row.dataset.entityId === unavailable.id);
+    assert.equal(issueRow.classList.contains('has-issues'), true);
+    assert.equal(issueRow.querySelector('.objects-menu-issue-badge').textContent, '!');
+    assert.match(issueRow.querySelector('.objects-menu-issue-badge').title, /unavailable/i);
+
+    root.querySelector('.objects-menu-view-button').dispatch('click');
+    const onlyIssues = harness.contextMenus.at(-1).items
+        .find((item) => item.label?.startsWith('Problem Items'));
+    assert.equal(onlyIssues.checked, false);
+    assert.equal(onlyIssues.disabled, false);
+    onlyIssues.action();
+
+    assert.equal(harness.menu.preferences.issuesOnly, true);
+    assert.deepEqual(
+        root.querySelectorAll('.objects-menu-row').map((row) => row.dataset.entityId),
+        [unavailable.id]
+    );
+    assert.match(root.querySelector('.objects-menu-summary-scope').textContent, /problem items/);
+    assert.equal(harness.storageWrites.at(-1).value.issuesOnly, true);
+});
+
+test('Problem Items refreshes on component definitions and bounded runtime status polling',
+    async (t) => {
+        const object = makeEntity('runtime-object', 'core:cube', { name: 'Runtime Object' });
+        object.data.components = [{
+            id: 'runtime-component',
+            type: 'ext.example:runtime',
+            properties: {}
+        }];
+        let status = { state: 'ready', message: '' };
+        const harness = createHarness(t, { entities: [object], activeIds: [object.id] });
+        harness.modulesById.set('core.components', {
+            api: {
+                getComponentStatus() {
+                    return status;
+                }
+            }
+        });
+        const root = harness.menu._buildOptions().content;
+        harness.document.body.appendChild(root);
+        harness.menu._updatePreferences({ issuesOnly: true });
+        assert.equal(root.querySelector('.objects-menu-row'), null);
+
+        status = { state: 'ERROR', message: 'Runtime failed to start' };
+        harness.grid.modules.emit('component:definitions-changed', {});
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        assert.equal(root.querySelector('.objects-menu-row')?.dataset.entityId, object.id);
+        assert.match(
+            root.querySelector('.objects-menu-issue-badge')?.title || '',
+            /failed to start/
+        );
+
+        status = { state: 'ready', message: '' };
+        harness.menu.update(0.5);
+        assert.equal(root.querySelector('.objects-menu-row'), null);
+    });
+
+test('Library has persistent sort and grid/list controls', (t) => {
+    const harness = createHarness(t);
+    const root = harness.menu._buildOptions().content;
+    harness.document.body.appendChild(root);
+    root.querySelectorAll('.objects-menu-tab')[1].dispatch('click');
+
+    const sort = root.querySelector('.objects-menu-library-sort-button');
+    const view = root.querySelector('.objects-menu-library-view-button');
+    const grid = root.querySelector('.objects-menu-library-grid');
+    assert.equal(sort.getAttribute('aria-label'), 'Library sort: default order');
+    assert.equal(view.getAttribute('aria-label'), 'Switch to list view');
+    assert.equal(grid.dataset.view, 'grid');
+
+    sort.dispatch('click');
+    harness.contextMenus.at(-1).items.find((item) => item.label === 'Name').action();
+    sort.dispatch('click');
+    harness.contextMenus.at(-1).items.find((item) => item.label === 'Descending').action();
+    assert.deepEqual(
+        root.querySelectorAll('.objects-menu-library-name').map((item) => item.textContent),
+        ['Torus', 'Sphere', 'Pyramid', 'Plane', 'Cylinder', 'Cube', 'Capsule']
+    );
+
+    view.dispatch('click');
+    assert.equal(grid.dataset.view, 'list');
+    assert.equal(view.getAttribute('aria-label'), 'Switch to grid view');
+    assert.equal(harness.menu.preferences.libraryView, 'list');
+    assert.equal(harness.storageWrites.at(-1).value.libraryView, 'list');
+});
+
+test('Objects toolbar opens the Component List through the live components module', (t) => {
+    const harness = createHarness(t);
+    let opens = 0;
+    harness.modulesById.set('core.components', {
+        api: {
+            openComponentList() {
+                opens++;
+                return {};
+            }
+        }
+    });
+    const root = harness.menu._buildOptions().content;
+    harness.document.body.appendChild(root);
+    const button = root.querySelector('.objects-menu-components-button');
+
+    assert.equal(button.getAttribute('aria-label'), 'Open Component List');
+    assert.equal(button.disabled, false);
+    button.dispatch('click');
+    assert.equal(opens, 1);
+});
+
+test('Objects library places primitives three metres in front through the undoable UI API',
+    async (t) => {
+        const harness = createHarness(t);
+        const spawnCalls = [];
+        harness.modulesById.set('core.scene', {
+            camera: {
+                position: new THREE.Vector3(1, 2, 3),
+                getWorldDirection(target) {
+                    return target.set(0, 0, -1);
+                }
+            }
+        });
+        harness.modulesById.get('core.ui').api.spawnEntityFromData =
+            async (type, data, historyLabel) => {
+                spawnCalls.push({ type, data, historyLabel });
+                return { id: 'spawned-shape', type };
+            };
+        const root = harness.menu._buildOptions().content;
+        harness.document.body.appendChild(root);
+        const sphere = root.querySelectorAll('.objects-menu-library-item')[1];
+
+        const entity = await harness.menu._spawnLibraryItem(
+            BASIC_OBJECT_LIBRARY_ITEMS[1],
+            sphere,
+            root
+        );
+
+        assert.equal(entity.id, 'spawned-shape');
+        assert.deepEqual(spawnCalls, [{
+            type: 'core:sphere',
+            data: { position: { x: 1, y: 2, z: 0 } },
+            historyLabel: 'add sphere'
+        }]);
+        assert.equal(sphere.disabled, false);
+        assert.equal(sphere.classList.contains('busy'), false);
+    });
+
+test('Objects library spawn position preserves the full three-metre camera ray', (t) => {
+    const harness = createHarness(t);
+    harness.modulesById.set('core.scene', {
+        camera: {
+            position: new THREE.Vector3(1, 1.6, 3),
+            getWorldDirection(target) {
+                return target.set(1, -2, -2);
+            }
+        }
+    });
+
+    const position = harness.menu._librarySpawnPosition();
+    const offset = new THREE.Vector3(
+        position.x - 1,
+        position.y - 1.6,
+        position.z - 3
+    );
+
+    assert.ok(Math.abs(offset.length() - 3) < 1e-12);
+    assert.ok(offset.clone().normalize().distanceTo(
+        new THREE.Vector3(1, -2, -2).normalize()
+    ) < 1e-12);
+    assert.ok(position.y < 0.5,
+        'downward camera rays are not moved off-axis by a floor clamp');
 });
 
 test('file-size sorting is numeric, preserves zero, and keeps unknown sizes last', () => {
@@ -3486,6 +3951,25 @@ test('object rows synchronize click, modifier, shift-range, marquee, and drag se
     assert.equal(prevented, 3,
         'the list and the shared delete handler both consume the destructive key');
 
+    // Library controls still block world input, but never run hierarchy actions.
+    root.querySelectorAll('.objects-menu-tab')[1].dispatch('click');
+    const libraryItem = root.querySelector('.objects-menu-library-item');
+    root.dispatch('keydown', {
+        key: 'Delete', code: 'Delete', target: libraryItem, preventDefault() { prevented++; }
+    });
+    assert.deepEqual(deleteRequests, [['a', 'b', 'c']],
+        'Delete from the Library does not remove the hierarchy selection');
+    harness.menu._setSelectedEntityIds([]);
+    root.dispatch('keydown', {
+        key: 'a', ctrlKey: true, target: libraryItem, preventDefault() { prevented++; }
+    });
+    assert.deepEqual([...selection.keys()], [],
+        'Ctrl/Cmd+A from the Library does not select hidden hierarchy rows');
+
+    root.querySelectorAll('.objects-menu-tab')[0].dispatch('click');
+    root.dispatch('keydown', {
+        key: 'a', ctrlKey: true, target: list, preventDefault() { prevented++; }
+    });
     root.dispatch('keydown', { key: 'a', ctrlKey: true, shiftKey: true, target: list });
     assert.deepEqual([...selection.keys()], []);
     assert.equal(root._objectsMenuState.selectionAnchorId, null);
@@ -6431,11 +6915,15 @@ test('default hierarchy view preserves the prior objects-and-extensions listing'
         includeFiles: true,
         includePlayers: false,
         includeOtherEntities: true,
+        issuesOnly: false,
         showTags: true,
         showMediaActivity: true,
         highlightOnHover: true,
         sortBy: 'name',
-        sortDirection: 'asc'
+        sortDirection: 'asc',
+        librarySortBy: 'catalog',
+        librarySortDirection: 'asc',
+        libraryView: 'grid'
     });
 });
 

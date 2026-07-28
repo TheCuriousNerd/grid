@@ -16,6 +16,21 @@ function configuredPort(value = process.env.GRID_PORT) {
     return port;
 }
 
+function configuredHttpsPort(httpPort, value = process.env.GRID_HTTPS_PORT) {
+    if (value === undefined || value === '') {
+        if (httpPort === 0) return 0;
+        return httpPort >= 65535 ? httpPort - 1 : httpPort + 1;
+    }
+    const port = Number(value);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+        throw new Error('GRID_HTTPS_PORT must be an integer from 1 to 65535');
+    }
+    if (port === httpPort) {
+        throw new Error('GRID_HTTPS_PORT must differ from GRID_PORT');
+    }
+    return port;
+}
+
 async function closeStarted(started) {
     for (const socket of started?.wss?.clients || []) {
         try { socket.terminate(); } catch { /* already closed */ }
@@ -48,6 +63,7 @@ export function stopBuiltServer(started) {
 // source add-ons rather than a possibly stale dist/modules tree.
 export async function startBuiltServer({
     port = configuredPort(),
+    httpsPort = configuredHttpsPort(port),
     dataDir = process.env.GRID_DATA_DIR
         ? path.resolve(process.env.GRID_DATA_DIR)
         : null,
@@ -63,13 +79,26 @@ export async function startBuiltServer({
         );
     }
 
-    const started = await startServer(port, dataDir, staticDir);
+    const started = await startServer(port, dataDir, staticDir, {
+        localHttps: {
+            port: httpsPort,
+            hosts: process.env.GRID_HTTPS_HOSTS || ''
+        }
+    });
     if (port !== 0 && started.port !== port) {
         await stopBuiltServer(started);
         throw new Error(
             `Port ${port} is already in use; Grid selected ${started.port}, ` +
             'so the reverse proxy would target the wrong process. Stop the ' +
             'conflict or set GRID_PORT and point the proxy at that same port.'
+        );
+    }
+    if (httpsPort !== 0 && started.httpsPort !== httpsPort) {
+        await stopBuiltServer(started);
+        throw new Error(
+            `HTTPS port ${httpsPort} is already in use; Grid selected ` +
+            `${started.httpsPort}, so the phone URL would be ambiguous. Stop ` +
+            'the conflict or set GRID_HTTPS_PORT to a free port.'
         );
     }
     return started;

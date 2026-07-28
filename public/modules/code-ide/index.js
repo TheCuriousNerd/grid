@@ -303,6 +303,33 @@ export default {
             }
         ));
 
+        // The same entry points from the module's own Cyberdeck → Modules
+        // row: the primary action is the row's launch button, and both appear
+        // in the row's right-click menu.
+        ctx.use(ui?.registerModuleAction?.({
+            id: `${grid.moduleId}:open`,
+            label: 'Open IDE',
+            icon: '⌨',
+            description: 'Open the embedded code-server IDE window',
+            primary: true,
+            run: () => this.open()
+        }, { owner: grid.moduleId }));
+        ctx.use(ui?.registerModuleAction?.({
+            id: `${grid.moduleId}:stop`,
+            label: 'Stop IDE backend',
+            icon: '⏹',
+            description: 'Stop the code-server process; opening the IDE starts it again',
+            run: async () => {
+                try {
+                    await this._request('ide/stop');
+                } catch (error) {
+                    grid.modules.get('core.ui')?.api?.showNotification?.(
+                        `Code IDE stop failed: ${error.message}`, 5000);
+                }
+                await this._refreshStatus().catch(() => {});
+            }
+        }, { owner: grid.moduleId }));
+
         ctx.use(ui?.registerHelpPage?.({
             id: `${grid.moduleId}:manual`,
             icon: '⌨',

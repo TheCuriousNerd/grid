@@ -5,6 +5,7 @@ import {
     InputController,
     isEditableKeyboardTarget,
     isInteractiveKeyboardTarget,
+    isMobileKeyboardProxy,
     keyboardEventTargetsEditableUI,
     keyboardEventTargetsInteractiveUI
 } from '../src/modules/core/input/InputController.js';
@@ -13,12 +14,13 @@ import { PartyHUD } from '../src/modules/core/ui/PartyHUD.js';
 
 class FakeWindow {
     constructor() {
-        this.listeners = new Map();
+        this.listeners = new Map(); // type -> Map(handler -> capture)
     }
 
-    addEventListener(type, handler) {
-        if (!this.listeners.has(type)) this.listeners.set(type, new Set());
-        this.listeners.get(type).add(handler);
+    addEventListener(type, handler, options) {
+        const capture = options === true || options?.capture === true;
+        if (!this.listeners.has(type)) this.listeners.set(type, new Map());
+        this.listeners.get(type).set(handler, capture);
     }
 
     removeEventListener(type, handler) {
@@ -26,7 +28,18 @@ class FakeWindow {
     }
 
     dispatch(type, event = {}) {
-        for (const handler of this.listeners.get(type) || []) handler(event);
+        const entries = [...(this.listeners.get(type) || [])];
+        for (const [handler, capture] of entries) if (capture) handler(event);
+        for (const [handler, capture] of entries) if (!capture) handler(event);
+    }
+
+    // An event some deeper handler stopped on the way up (a context menu's
+    // document-level stopPropagation): the window's bubble listeners never
+    // hear it, but its capture listeners already ran before that handler.
+    dispatchStoppedBelowWindow(type, event = {}) {
+        for (const [handler, capture] of this.listeners.get(type) || []) {
+            if (capture) handler(event);
+        }
     }
 
     listenerCount() {
@@ -381,7 +394,12 @@ test('saved keybind layouts read both the legacy map and the cleared-action form
 
 test('PartyHUD registers P as a rebindable action and ignores key repeat', (t) => {
     const previousDocument = globalThis.document;
-    globalThis.document = { getElementById: () => null };
+    globalThis.document = {
+        getElementById: () => null,
+        // _injectStyles runs during init; give it an inert style element.
+        createElement: () => ({}),
+        head: { appendChild: () => {} }
+    };
     t.after(() => {
         if (previousDocument === undefined) delete globalThis.document;
         else globalThis.document = previousDocument;
@@ -406,7 +424,9 @@ test('PartyHUD registers P as a rebindable action and ignores key repeat', (t) =
     const hud = new PartyHUD(grid);
     let toggles = 0;
     hud.init({ unregisterKind() {} }, {});
-    hud.widget = { toggle: () => { toggles++; } };
+    // The Party surface is a managed window now; the binding contract under
+    // test is only that P reaches toggle() once per press.
+    hud.toggle = () => { toggles++; };
 
     assert.deepEqual(bindings, [{ key: 'KeyP', action: 'toggleParty' }]);
     listeners.get('toggleParty')({ repeat: true });
@@ -438,6 +458,37 @@ test('input interaction guard recognizes native, contenteditable, and nested ARI
     assert.equal(keyboardEventTargetsInteractiveUI({ target: body }, { activeElement: body }), false);
     assert.equal(keyboardEventTargetsEditableUI({ target: body }, { activeElement: input }), true);
     assert.equal(keyboardEventTargetsEditableUI({ target: body }, { activeElement: button }), false);
+});
+
+test('the mobile keyboard proxy feeds Grid bindings instead of suppressing them', (t) => {
+    const previousWindow = globalThis.window;
+    const previousDocument = globalThis.document;
+    const fakeWindow = new FakeWindow();
+    const proxy = target('INPUT', {
+        attributes: { 'data-grid-mobile-keyboard-proxy': 'true' }
+    });
+    globalThis.window = fakeWindow;
+    globalThis.document = { activeElement: proxy };
+    const controller = new InputController();
+    t.after(() => {
+        controller.dispose();
+        if (previousWindow === undefined) delete globalThis.window;
+        else globalThis.window = previousWindow;
+        if (previousDocument === undefined) delete globalThis.document;
+        else globalThis.document = previousDocument;
+    });
+
+    assert.equal(isMobileKeyboardProxy(proxy), true);
+    assert.equal(isInteractiveKeyboardTarget(proxy), false);
+    assert.equal(isEditableKeyboardTarget(proxy), false);
+    assert.equal(keyboardEventTargetsInteractiveUI({ target: proxy }), false);
+    assert.equal(keyboardEventTargetsEditableUI({ target: proxy }), false);
+
+    fakeWindow.dispatch('keydown', { code: 'KeyW', target: proxy, repeat: false });
+    assert.equal(controller.keys.forward, true,
+        'software keyboard keydown reaches the normal world binding');
+    fakeWindow.dispatch('keyup', { code: 'KeyW', target: proxy });
+    assert.equal(controller.keys.forward, false);
 });
 
 test('a focused browser panel suppresses world actions on its own', () => {
@@ -516,6 +567,111 @@ test('a chord replayed out of a panel reaches Grid only once focus has left it',
     fakeWindow.dispatch('keydown', { code: 'KeyW', key: 'w', ctrlKey: true, shiftKey: true, target: body });
     assert.equal(controller.keys.forward, true);
     fakeWindow.dispatch('keyup', { code: 'KeyW', key: 'w', ctrlKey: true, shiftKey: true, target: body });
+    assert.equal(controller.keys.forward, false);
+});
+
+test('a release stopped below the window still ends the press', (t) => {
+    // The world context menu and the Objects list both stop keyup propagation
+    // at the document/root to shield their own keystrokes, and the menu
+    // focuses its first item when it opens. Releasing W over that focused
+    // item used to strand the avatar walking forward until the next full W
+    // press: the release only ever reached the window's bubble phase, which
+    // is exactly the leg those shields cut off. Releases are observed in the
+    // capture phase now, which no deeper stopPropagation can reach.
+    const previousWindow = globalThis.window;
+    const previousDocument = globalThis.document;
+    const fakeWindow = new FakeWindow();
+    const body = target('BODY');
+    globalThis.window = fakeWindow;
+    globalThis.document = { activeElement: body };
+    let controller = null;
+    t.after(() => {
+        controller?.dispose();
+        if (previousWindow === undefined) delete globalThis.window;
+        else globalThis.window = previousWindow;
+        if (previousDocument === undefined) delete globalThis.document;
+        else globalThis.document = previousDocument;
+    });
+
+    controller = new InputController();
+    const menuItem = target('DIV', { closest: { role: 'menuitem' } });
+
+    fakeWindow.dispatch('keydown', { code: 'KeyW', target: body });
+    assert.equal(controller.keys.forward, true);
+    fakeWindow.dispatchStoppedBelowWindow('keyup', { code: 'KeyW', target: menuItem });
+    assert.equal(controller.keys.forward, false,
+        'a keyup swallowed by a focused menu still stops movement');
+
+    // Right-button releases follow the same rule, or a swallowed mouseup
+    // leaves the camera in drag-look with no button down.
+    fakeWindow.dispatch('mousedown', { button: 2 });
+    assert.equal(controller.isRightMouseDown, true);
+    fakeWindow.dispatchStoppedBelowWindow('mouseup', { button: 2 });
+    assert.equal(controller.isRightMouseDown, false);
+});
+
+test('focus entering a guest document ends presses whose releases can never arrive', (t) => {
+    // Once a browser panel (or any embedded browsing context) takes focus,
+    // Chromium delivers the eventual keyup/mouseup to the guest document —
+    // never to this window — and window blur does not fire because the OS
+    // window keeps focus. The focus transition itself is the last moment the
+    // presses can be ended.
+    const previousWindow = globalThis.window;
+    const previousDocument = globalThis.document;
+    const fakeWindow = new FakeWindow();
+    const body = target('BODY');
+    globalThis.window = fakeWindow;
+    globalThis.document = { activeElement: body };
+    let controller = null;
+    t.after(() => {
+        controller?.dispose();
+        if (previousWindow === undefined) delete globalThis.window;
+        else globalThis.window = previousWindow;
+        if (previousDocument === undefined) delete globalThis.document;
+        else globalThis.document = previousDocument;
+    });
+
+    controller = new InputController();
+    controller.registerAction('pushToTalk', { owner: 'core.voice' });
+    controller.addBinding('KeyV', 'pushToTalk');
+    const releases = [];
+    controller.onRelease('pushToTalk', () => releases.push('up'));
+
+    // Keyboard movement, a hold-to-talk press, and a right-drag all in flight.
+    fakeWindow.dispatch('keydown', { code: 'KeyW', target: body });
+    fakeWindow.dispatch('keydown', { code: 'KeyV', target: body });
+    fakeWindow.dispatch('mousedown', { button: 2 });
+    controller.mouseDelta = { x: 3, y: 8 };
+
+    // Same-document controls keep their keyups deliverable to this window,
+    // so focus reaching one releases nothing.
+    fakeWindow.dispatch('focusin', { target: target('BUTTON') });
+    assert.equal(controller.keys.forward, true);
+    assert.deepEqual(releases, []);
+
+    // The panel's shadow host is what actually receives focus for Grid's own
+    // panels; the guest owns the keyboard from here on.
+    const panelHost = target('DIV', { attributes: { 'data-grid-browser-host': 'grid-browser-1' } });
+    fakeWindow.dispatch('focusin', { target: panelHost });
+    assert.equal(controller.keys.forward, false);
+    assert.deepEqual(releases, ['up'], 'hold-to-talk observes the forced release');
+    assert.equal(controller.isRightMouseDown, false);
+    assert.deepEqual(controller.mouseDelta, { x: 0, y: 0 });
+
+    // A light-DOM <webview> and an iframe steal the keyboard the same way.
+    fakeWindow.dispatch('keydown', { code: 'KeyW', target: body });
+    fakeWindow.dispatch('focusin', { target: target('WEBVIEW') });
+    assert.equal(controller.keys.forward, false);
+    fakeWindow.dispatch('keydown', { code: 'KeyW', target: body });
+    fakeWindow.dispatch('focusin', { target: target('IFRAME') });
+    assert.equal(controller.keys.forward, false);
+
+    // A touch hold survives: its end events target the touched element, so
+    // the joystick keeps driving while a panel is focused.
+    controller.setActionState('forward', true);
+    fakeWindow.dispatch('focusin', { target: panelHost });
+    assert.equal(controller.keys.forward, true);
+    controller.setActionState('forward', false);
     assert.equal(controller.keys.forward, false);
 });
 

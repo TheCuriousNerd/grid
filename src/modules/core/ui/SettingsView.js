@@ -3,10 +3,11 @@
  *
  * Five sub-tabs behind one serializable id, mirroring the Data tab's shell in
  * FileDataView:
- *   general  — every core preference (controls, visual effects, selection
- *              colors, placement, inventory, deletion, startup space)
+ *   general  — core preferences plus the machine-wide Mobile access switch
+ *              (controls, visual effects, selection colors, placement,
+ *              inventory, deletion, startup space)
  *   keybinds — the key layout, one row per action
- *   sound    — output levels, audio devices, and how the microphone transmits
+ *   hardware — sound levels/devices, voice transmission, and camera testing
  *   widgets  — visibility and placement for managed screen widgets
  *   modules  — settings contributed by installed modules through
  *              core.ui's registerSettingsSection
@@ -21,7 +22,7 @@
  */
 
 import { formatKeyName } from './HelpContent.js';
-import { createSoundPane } from './SoundSettings.js';
+import { createHardwarePane } from './SoundSettings.js';
 import {
     DEFAULT_SELECTION_DRAG_COLOR,
     DEFAULT_SELECTION_HIGHLIGHT_COLOR,
@@ -35,6 +36,10 @@ import {
     DEFAULT_CONFIRM_GROUP_OBJECT_DELETE,
     DEFAULT_CONFIRM_SINGLE_OBJECT_DELETE
 } from './DeletionPreferences.js';
+import {
+    DEFAULT_MAXIMIZE_WINDOWS_EDGE_TO_EDGE,
+    MAXIMIZE_WINDOWS_EDGE_TO_EDGE_SETTING
+} from './WindowPreferences.js';
 
 // Two bindings may never be cleared away, because each one is the door to a
 // surface nothing else opens directly. The Cyberdeck holds this editor, so
@@ -55,7 +60,7 @@ const PROTECTED_ACTIONS = new Map([
 const SETTINGS_TABS = [
     ['general', 'General'],
     ['keybinds', 'Keybinds'],
-    ['sound', 'Sound'],
+    ['hardware', 'Hardware'],
     ['widgets', 'Widgets'],
     ['modules', 'Module Settings']
 ];
@@ -83,7 +88,12 @@ export function createSettingsView(grid, {
     ensureSettingsStyles();
     const root = document.createElement('div');
     root.className = 'cyb-settings';
-    let current = SETTINGS_TABS.some(([id]) => id === initialTab) ? initialTab : 'general';
+    // Older placed Cyberdecks serialized `sound`; treat it as the renamed tab
+    // and report the canonical id so the next persistence pass migrates it.
+    const normalizeTab = (id) => id === 'sound'
+        ? 'hardware'
+        : (SETTINGS_TABS.some(([tabId]) => tabId === id) ? id : 'general');
+    let current = normalizeTab(initialTab);
     let pane = null;
 
     const strip = document.createElement('div');
@@ -95,7 +105,7 @@ export function createSettingsView(grid, {
     const buttons = new Map();
 
     const render = (id) => {
-        current = SETTINGS_TABS.some(([tabId]) => tabId === id) ? id : 'general';
+        current = normalizeTab(id);
         for (const [tabId, tabButton] of buttons) {
             const active = tabId === current;
             tabButton.className = 'cyb-subtab' + (active ? ' active' : '');
@@ -108,7 +118,7 @@ export function createSettingsView(grid, {
         pane?._dispose?.();
         body.innerHTML = '';
         pane = current === 'keybinds' ? createKeybindsPane(grid, { notify, onCaptureChange })
-            : current === 'sound' ? createSoundPane(grid, { notify })
+            : current === 'hardware' ? createHardwarePane(grid, { notify })
                 : current === 'widgets' ? createWidgetsPane(grid)
                     : current === 'modules' ? createModuleSettingsPane(grid, { notify })
                         : createGeneralPane(grid, { notify });
@@ -156,11 +166,22 @@ export function createSettingsView(grid, {
 export function createGeneralPane(grid, { notify = null } = {}) {
     const pane = document.createElement('div');
     pane.className = 'cyb-settings-pane';
-    pane._ready = fillGeneralPane(grid, pane, { notify });
+    const disposers = [];
+    let disposed = false;
+    const use = (dispose) => {
+        if (disposed) dispose();
+        else disposers.push(dispose);
+    };
+    pane._dispose = () => {
+        if (disposed) return;
+        disposed = true;
+        for (const dispose of disposers.splice(0).reverse()) dispose();
+    };
+    pane._ready = fillGeneralPane(grid, pane, { notify, use });
     return pane;
 }
 
-async function fillGeneralPane(grid, pane, { notify }) {
+async function fillGeneralPane(grid, pane, { notify, use }) {
     const settings = await grid.modules.get('core.storage')?.api?.getUserSettings?.() || {};
     // Writes resolve the module at click time: these listeners outlive a
     // core.storage hot reload, and a captured module would write into the
@@ -227,6 +248,15 @@ async function fillGeneralPane(grid, pane, { notify }) {
         return picker;
     };
 
+    // Start the server-backed read without holding the rest of General behind
+    // it. _ready still waits below so tests and callers can observe the final
+    // supported/unsupported state.
+    const mobileAccessReady = appendMobileAccessSection(
+        grid,
+        makeSection('Mobile Access'),
+        { notify, use }
+    );
+
     const controls = makeSection('Controls');
     toggleRow(
         controls,
@@ -244,7 +274,7 @@ async function fillGeneralPane(grid, pane, { notify }) {
         controls,
         'showThirdPersonTargetingReticle',
         'Offset third-person targeting reticle',
-        'Show the center targeting reticle while mouse look is locked in third person and the camera has a position or rotation offset.'
+        'Show the center targeting reticle while mouse look is locked in third person and the camera has an X/Y position offset or a rotation offset. Camera distance (position Z) alone does not count.'
     );
     const touchRow = settingRow(
         'Touch controls',
@@ -304,6 +334,15 @@ async function fillGeneralPane(grid, pane, { notify }) {
         { defaultValue: false }
     );
 
+    const windows = makeSection('Windows');
+    toggleRow(
+        windows,
+        MAXIMIZE_WINDOWS_EDGE_TO_EDGE_SETTING,
+        'Edge-to-edge maximized windows',
+        'Let maximized desktop windows cover the full screen instead of leaving a gap around the edges.',
+        { defaultValue: DEFAULT_MAXIMIZE_WINDOWS_EDGE_TO_EDGE }
+    );
+
     const selectionAppearance = makeSection('Selection Appearance');
     colorRow(
         selectionAppearance,
@@ -353,6 +392,85 @@ async function fillGeneralPane(grid, pane, { notify }) {
     );
 
     appendStartupSpaceSection(grid, makeSection('Startup Space'));
+    await mobileAccessReady;
+}
+
+// The profile gate exposes this setting before a profile is unlocked, but it
+// configures the server rather than the selected profile. Keep the same
+// machine-wide control reachable after entry from the Cyberdeck too. The
+// backend remains authoritative: remote renderers may read the state, while a
+// refused write repaints the last confirmed value.
+async function appendMobileAccessSection(grid, section, { notify, use }) {
+    const manager = grid.profileManager;
+    if (!manager?.readMobileAccess || !manager?.setMobileAccess) {
+        section.remove();
+        return;
+    }
+
+    const row = settingRow(
+        'Allow mobile access',
+        'Let phones and other devices on your local network or tailnet open this Grid while it runs. This setting is shared by every profile; enable it only on networks you trust.'
+    );
+    const box = document.createElement('input');
+    box.type = 'checkbox';
+    box.className = 'cyb-settings-toggle cyb-mobile-access-toggle';
+    box.title = 'Allow mobile access';
+    box.setAttribute('aria-label', 'Allow mobile access');
+    box.disabled = true;
+    row.appendChild(box);
+
+    const status = document.createElement('div');
+    status.className = 'cyb-settings-description cyb-mobile-access-status';
+    section.append(row, status);
+
+    let confirmed;
+    try {
+        confirmed = await manager.readMobileAccess();
+    } catch {
+        confirmed = null;
+    }
+    if (confirmed === null || confirmed === undefined) {
+        section.remove();
+        return;
+    }
+
+    const paint = (value) => {
+        confirmed = value === true;
+        box.checked = confirmed;
+        box.setAttribute('aria-checked', String(confirmed));
+        status.textContent = confirmed
+            ? 'Mobile access is on for this machine while Grid runs.'
+            : 'Mobile access is off; only this machine can open Grid.';
+    };
+    paint(confirmed);
+    box.disabled = false;
+
+    // A desktop Cyberdeck and one or more placed copies can all show General
+    // at once. Mobile access is machine-wide, so a confirmed write from any
+    // copy must repaint every mounted copy before another click can derive a
+    // request from stale UI. The pane owns this listener and releases it when
+    // its tab or window is replaced.
+    const syncMobileAccess = ({ enabled } = {}) => paint(enabled === true);
+    grid.modules.on('mobile-access:changed', syncMobileAccess);
+    use(() => grid.modules.off('mobile-access:changed', syncMobileAccess));
+
+    box.addEventListener('change', async () => {
+        const requested = box.checked;
+        box.disabled = true;
+        status.textContent = 'Saving…';
+        try {
+            const saved = await manager.setMobileAccess(requested);
+            grid.modules.emit('mobile-access:changed', { enabled: saved });
+            notify?.(`Mobile access: ${saved ? 'on' : 'off'}`);
+        } catch (error) {
+            paint(confirmed);
+            const message = error?.message || 'Mobile access could not be changed';
+            status.textContent = message;
+            notify?.(message, 4000);
+        } finally {
+            box.disabled = false;
+        }
+    });
 }
 
 /** Label + description + control, the shape every settings row shares. */
@@ -864,6 +982,14 @@ export function ensureSettingsStyles() {
         }
         .cyb-settings-module-body { display:flex;flex-direction:column;gap:8px;min-width:0; }
 
+        .cyb-hardware-group {
+            display:flex;flex-direction:column;gap:12px;padding:12px;
+            border:1px solid rgba(255,255,255,0.1);border-radius:10px;
+            background:rgba(255,255,255,0.025);
+        }
+        .cyb-hardware-group-heading {
+            font-size:14px;font-weight:650;color:#fff;letter-spacing:0.01em;
+        }
         .cyb-sound-slider { flex:0 0 auto;width:130px;max-width:45%;cursor:pointer;accent-color:#6366f1; }
         .cyb-sound-level {
             flex:0 0 auto;min-width:38px;text-align:right;font-size:11px;
@@ -871,6 +997,16 @@ export function ensureSettingsStyles() {
         }
         .cyb-sound-device { max-width:52%; }
         .cyb-sound-ptt-key[hidden] { display:none; }
+        .cyb-hardware-camera-test {
+            flex:0 0 auto;padding:6px 10px;border:1px solid #3f3f46;border-radius:6px;
+            background:#202331;color:#fff;font:inherit;font-size:11px;cursor:pointer;
+        }
+        .cyb-hardware-camera-test:disabled { opacity:0.45;cursor:default; }
+        .cyb-hardware-camera-preview {
+            display:block;width:100%;max-height:260px;object-fit:contain;background:#050608;
+            border:1px solid rgba(255,255,255,0.12);border-radius:8px;
+        }
+        .cyb-hardware-camera-preview[hidden] { display:none; }
 
         .cyb-keybind-list { display:flex;flex-direction:column;gap:6px; }
         .cyb-keybind-reset { align-self:flex-start; }

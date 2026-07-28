@@ -73,7 +73,10 @@ mod uninstall ext.hello-grid
 ```
 
 The complete executable example is
-[`public/modules/hello-grid.js`](../public/modules/hello-grid.js).
+[`public/modules/hello-grid.js`](../public/modules/hello-grid.js). It includes
+a configurable circular launcher widget, a stable managed window, module-owned
+settings and scoped storage, two Help pages, Cyberdeck actions, a Console
+command, permission-aware world edits, and hot-reload-safe cleanup.
 
 ### Self-contained server add-ons
 
@@ -269,6 +272,41 @@ The registry stores no values. Persist settings yourself through the scoped
 `core.storage`). Do not write to the core user-settings blob — that namespace is
 owned by Grid, is not namespaced per module, and is not cleared when a module's
 data is cleared.
+
+### Module launcher actions
+
+A module whose main surface is a window — or that has a few commands worth one
+click — registers launcher actions. They appear where the module is managed,
+its **Cyberdeck → Modules** row: the top action (`primary` first, then
+`order`) becomes a launch button on the row, and every action is offered in
+the row's right-click menu. Use a stable, owner-namespaced id, pass the module
+owner, and give the returned disposer to `ctx.use()`:
+
+```javascript
+const ui = grid.modules.get('core.ui')?.api;
+
+ctx.use(ui.registerModuleAction({
+  id: `${grid.moduleId}:open`,
+  label: 'Open Weather',
+  icon: '🌦️',
+  description: 'Open the weather dashboard window',
+  primary: true,               // this one is the row's launch button
+  run: () => this.open()
+}, { owner: grid.moduleId }));
+```
+
+`run()` receives no arguments; close over your own module-scoped `grid` as the
+example does. Actions attach to their owner's row only, and they run only
+while that module is active — a paused module keeps its registrations, but its
+row stops offering them until it is enabled again. A throw or a rejected
+promise is contained and surfaced as a notification rather than breaking the
+deck. `icon` defaults to ⚡ and `order` to 1000.
+
+A module may register at most 12 actions; a registration past the bound is
+refused with a console warning (and `null` instead of a disposer) rather than
+trimmed at render time, so an action can never exist without an entry point.
+The row menu is a launcher — put a real command surface behind a window or
+the Console, not in thirteen menu items.
 
 ### Help manual pages
 
