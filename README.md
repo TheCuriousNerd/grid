@@ -103,8 +103,17 @@ application data directory.
 
 ### Private phone or tablet access
 
-Grid can be opened from another device through a private HTTPS reverse proxy.
-This example uses Tailscale Serve:
+The profile picker's **Mobile access** switch (above Discoverable) is the
+simplest path: turn it on, run `tailscale serve 312` (or another HTTPS proxy on
+your own network), and open `https://<machine>.<tailnet>.ts.net` on the phone —
+no environment variables needed. The switch is one machine-wide setting shared
+by every profile, applies while Grid runs, and can only be changed on the
+machine itself. A phone on the same LAN with Tailscale installed connects
+peer-to-peer at LAN speed. Plain `http://<lan-ip>` can never work — profiles
+need a secure (HTTPS) origin — so remote devices always come in through HTTPS.
+
+`GRID_TRUSTED_ORIGINS` remains the explicit-allowlist alternative for origins
+the switch does not cover:
 
 ```bash
 # Use the exact private HTTPS origin that the remote device will open.

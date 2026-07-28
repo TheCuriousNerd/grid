@@ -7,6 +7,7 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import { WebSocketServer } from 'ws';
 import os from 'os'; // Added for os.tmpdir()
+import { isIP } from 'net';
 import crypto from 'crypto';
 import { Transform } from 'stream';
 import { pipeline } from 'stream/promises';
@@ -268,11 +269,85 @@ export function isBuiltInLoopbackHostHeader(host) {
     }
 }
 
+// Client addresses the machine-wide Mobile access setting may admit as
+// renderers: the user's own LAN and tailnet, never the public internet.
+// RFC 1918, CGNAT 100.64/10 (Tailscale addresses live there), IPv4/IPv6
+// link-local, and IPv6 ULA (Tailscale's fd7a:… range is inside fc00::/7).
+// Loopback is deliberately not this function's job — callers combine it with
+// isLoopbackAddress so the baseline path stays visibly unchanged.
+export function isPrivateNetworkAddress(address = '') {
+    if (typeof address !== 'string' || !address) return false;
+    let value = address.trim().toLowerCase();
+    const zone = value.indexOf('%');
+    if (zone !== -1) value = value.slice(0, zone);
+    if (value.startsWith('::ffff:')) value = value.slice(7);
+
+    if (isIP(value) === 4) {
+        const [a, b] = value.split('.').map(Number);
+        if (a === 10) return true;
+        if (a === 172 && b >= 16 && b <= 31) return true;
+        if (a === 192 && b === 168) return true;
+        if (a === 100 && b >= 64 && b <= 127) return true;
+        if (a === 169 && b === 254) return true;
+        return false;
+    }
+    if (isIP(value) === 6) {
+        if (value.startsWith('fc') || value.startsWith('fd')) return true;
+        return /^fe[89ab]/.test(value);
+    }
+    return false;
+}
+
+// Host headers Mobile access accepts, chosen so DNS rebinding stays dead
+// without an operator-managed allowlist:
+//   * A literal IP involves no DNS at all, so there is nothing to rebind —
+//     an attacker's page can only reach this server under a NAME it controls,
+//     and the browser writes that name into Host.
+//   * `*.ts.net` names resolve through Tailscale's DNS to the addresses
+//     Tailscale assigned; a tailnet owner cannot point one at loopback or at
+//     someone else's LAN, which is what a rebinding attack would need.
+// Anything else — including any other DNS name the phone's network invents —
+// still requires the explicit GRID_TRUSTED_ORIGINS allowlist.
+export function isMobileTrustedHostHeader(host) {
+    if (!host) return false;
+    let hostname;
+    try {
+        ({ hostname } = new URL(`https://${host}`));
+    } catch {
+        return false;
+    }
+    const bare = hostname.startsWith('[') && hostname.endsWith(']')
+        ? hostname.slice(1, -1)
+        : hostname;
+    if (isIP(bare) !== 0) return true;
+    return bare.length > '.ts.net'.length && bare.endsWith('.ts.net');
+}
+
+// Origins Mobile access accepts as a Grid renderer. HTTPS only, for the same
+// two reasons GRID_TRUSTED_ORIGINS is HTTPS-only: the profile gate needs a
+// secure context to boot at all, and a rebinding attempt against an https
+// origin dies in the TLS handshake with this plaintext server.
+export function isMobileTrustedBrowserOrigin(origin = '') {
+    try {
+        const url = new URL(origin);
+        if (url.protocol !== 'https:') return false;
+        return isMobileTrustedHostHeader(url.host);
+    } catch {
+        return false;
+    }
+}
+
 // Static renderer assets carry no private state, but serving them to a direct
 // LAN peer would violate the same proxy-only boundary that protects the API
 // and renderer socket. Keep the address and Host checks explicit and testable.
-export function isAuthorizedStaticRequest(request, isTrustedHostHeader) {
-    return isLoopbackAddress(request?.socket?.remoteAddress) &&
+// The client-address policy is injectable so the Mobile access setting can
+// widen it at runtime; the default stays loopback-only.
+export function isAuthorizedStaticRequest(
+    request,
+    isTrustedHostHeader,
+    isTrustedClientAddress = isLoopbackAddress
+) {
+    return isTrustedClientAddress?.(request?.socket?.remoteAddress) === true &&
         isTrustedHostHeader?.(request?.headers?.host) === true;
 }
 
@@ -281,11 +356,20 @@ export function isAuthorizedStaticRequest(request, isTrustedHostHeader) {
 // forwarding metadata. Requiring a built-in loopback Host and refusing proxy
 // headers keeps a remote caller from becoming a trusted renderer merely
 // because its proxy rewrites Host to localhost.
-export function isAuthorizedRendererUpgrade(request, isTrustedBrowserOrigin) {
-    if (!isLoopbackAddress(request?.socket?.remoteAddress)) return false;
+export function isAuthorizedRendererUpgrade(
+    request,
+    isTrustedBrowserOrigin,
+    isTrustedClientAddress = isLoopbackAddress
+) {
+    const address = request?.socket?.remoteAddress;
+    if (isTrustedClientAddress?.(address) !== true) return false;
     if (request?.headers?.origin) {
         return isExpectedGridBrowserRequest(request, isTrustedBrowserOrigin);
     }
+    // Browsers always send Origin on WebSocket upgrades, so the no-Origin
+    // exception belongs to native local tools alone. Whatever the injected
+    // client-address policy admits, this branch stays strictly loopback.
+    if (!isLoopbackAddress(address)) return false;
     const headers = request?.headers || {};
     const forwarded = ['forwarded', 'x-forwarded-for', 'x-forwarded-host', 'x-forwarded-proto']
         .some((name) => headers[name] !== undefined);
@@ -376,12 +460,47 @@ async function startServerLocked(preferredPort, DATA_DIR, staticDir, releaseData
         console.log('[Grid] Connections must still arrive over loopback; LAN clients remain refused.');
     }
 
+    // Machine-wide application settings — cross-profile by design. Mobile
+    // access is the profile picker's switch that lets a phone on the user's
+    // own LAN or tailnet act as a renderer while Grid runs. Consulted live by
+    // the guards below, so flipping the switch needs no restart. A missing or
+    // unreadable file fails closed to loopback-only.
+    const APP_SETTINGS_FILE = path.join(DATA_DIR, 'app_settings.json');
+    const appSettings = { mobileAccess: false };
+    try {
+        if (fs.existsSync(APP_SETTINGS_FILE)) {
+            const raw = JSON.parse(fs.readFileSync(APP_SETTINGS_FILE, 'utf-8'));
+            appSettings.mobileAccess = raw?.mobileAccess === true;
+        }
+    } catch (error) {
+        console.warn(`[Grid] Ignoring unreadable app settings: ${error.message}`);
+    }
+    const mobileAccessEnabled = () => appSettings.mobileAccess === true;
+    const setMobileAccess = (enabled) => {
+        appSettings.mobileAccess = enabled === true;
+        fs.writeFileSync(
+            APP_SETTINGS_FILE,
+            JSON.stringify({ mobileAccess: appSettings.mobileAccess }, null, 2)
+        );
+    };
+    if (mobileAccessEnabled()) {
+        console.log('[Grid] Mobile access is enabled: LAN/tailnet clients may connect as renderers.');
+    }
+
+    // The client-address policy every renderer surface shares. Loopback
+    // always; the user's own private networks only while Mobile access is on.
+    // The public internet is never admitted by this function.
+    const isRendererClientAddress = (address) =>
+        isLoopbackAddress(address) ||
+        (mobileAccessEnabled() && isPrivateNetworkAddress(address));
+
     const isTrustedBrowserOrigin = (origin = '') => {
         try {
             const url = new URL(origin);
             if (url.protocol !== 'http:' && url.protocol !== 'https:') return false;
             return ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname) ||
-                trusted.origins.has(url.origin);
+                trusted.origins.has(url.origin) ||
+                (mobileAccessEnabled() && isMobileTrustedBrowserOrigin(origin));
         } catch {
             return false;
         }
@@ -395,6 +514,7 @@ async function startServerLocked(preferredPort, DATA_DIR, staticDir, releaseData
     const isLoopbackHostHeader = (host) => {
         if (!host) return true;
         if (isBuiltInLoopbackHostHeader(host)) return true;
+        if (mobileAccessEnabled() && isMobileTrustedHostHeader(host)) return true;
         try {
             // Extra origins are HTTPS-only. Parsing as https canonicalizes a
             // bare Host and an explicit :443 to the same trusted authority
@@ -448,29 +568,36 @@ async function startServerLocked(preferredPort, DATA_DIR, staticDir, releaseData
             callback(null, !origin || isTrustedBrowserOrigin(origin));
         }
     }));
-    app.use('/api/storage', (req, res, next) => {
+    // Whether this HTTP request may act as a Grid renderer. Address first —
+    // loopback, or the user's own private network while Mobile access is on.
+    // Then one of two name paths:
+    //   * Never trust Origin merely because it matches Host: both values use
+    //     the attacker's hostname during a DNS-rebinding request to loopback.
+    //   * The no-Origin branch exists for native local tools, but browsers
+    //     also omit Origin on same-origin GETs — so a page on a rebound
+    //     hostname (evil.test resolving to 127.0.0.1) arrives here with no
+    //     Origin, `Sec-Fetch-Site: same-origin`, and a loopback peer address,
+    //     and would otherwise read storage. The Host header is the one value
+    //     that still carries the attacker's name in that request, so it must
+    //     pass the same trust rules; every name Mobile access adds there is
+    //     rebinding-proof by construction (literal IPs and *.ts.net).
+    const isAuthorizedRendererHttpRequest = (req) => {
+        if (!isRendererClientAddress(req.socket.remoteAddress)) return false;
         const origin = req.get('origin');
         const fetchSite = req.get('sec-fetch-site');
-        // Origin/Host headers are attacker-controlled. The storage API is for
-        // the renderer running on this machine, so a LAN client never gets to
-        // these routes even if it forges a same-origin-looking request.
-        if (!isLoopbackAddress(req.socket.remoteAddress)) {
-            return res.status(403).json({ error: 'Local Grid storage access only' });
-        }
-        // Never trust Origin merely because it matches Host: both values use
-        // the attacker's hostname during a DNS-rebinding request to loopback.
         const trustedBrowser = origin && isTrustedBrowserOrigin(origin);
-        // The no-Origin branch exists for native local tools, but browsers also
-        // omit Origin on same-origin GETs — so a page on a rebound hostname
-        // (evil.test resolving to 127.0.0.1) arrives here with no Origin,
-        // `Sec-Fetch-Site: same-origin`, and a loopback peer address, and would
-        // otherwise read storage. The Host header is the one value that still
-        // carries the attacker's name in that request, so require it to be
-        // loopback too.
         const trustedLocalTool = !origin &&
             (!fetchSite || ['same-origin', 'same-site', 'none'].includes(fetchSite)) &&
             isLoopbackHostHeader(req.get('host'));
-        if (trustedBrowser || trustedLocalTool) return next();
+        return !!(trustedBrowser || trustedLocalTool);
+    };
+    app.use('/api/storage', (req, res, next) => {
+        // Origin/Host headers are attacker-controlled. The storage API is for
+        // the renderer running on this machine — or, with Mobile access on,
+        // for the user's own device on their own network — so an arbitrary
+        // client never gets to these routes by forging a same-origin-looking
+        // request.
+        if (isAuthorizedRendererHttpRequest(req)) return next();
         return res.status(403).json({ error: 'Local Grid storage access only' });
     });
     app.use((req, res, next) => {
@@ -511,11 +638,63 @@ async function startServerLocked(preferredPort, DATA_DIR, staticDir, releaseData
         // so the bundle must retain the peer-address boundary too; trusting a
         // Host name alone would let a LAN client forge that name and fetch it.
         app.use((req, res, next) => {
-            if (isAuthorizedStaticRequest(req, isLoopbackHostHeader)) return next();
+            if (isAuthorizedStaticRequest(req, isLoopbackHostHeader, isRendererClientAddress)) {
+                return next();
+            }
             return res.status(403).type('text/plain').send('Local Grid access only');
         }, express.static(staticDir));
         console.log(`Serving app from ${staticDir}`);
     }
+
+    // Machine-wide application settings, shared across every profile — today
+    // just the Mobile access switch the profile picker shows. Reading follows
+    // the ordinary renderer rules so a connected phone can display the state;
+    // writing is strictly the host machine's: the request must arrive from
+    // loopback with a loopback browser Origin (or as a genuine no-Origin local
+    // tool). A proxied phone arrives over loopback too, but its Origin is the
+    // proxy's name, so it can read the switch and never flip it — a remote
+    // client must not be able to widen, or slam shut, its own door.
+    const isLoopbackBrowserOrigin = (origin = '') => {
+        try {
+            const url = new URL(origin);
+            if (url.protocol !== 'http:' && url.protocol !== 'https:') return false;
+            return ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
+        } catch {
+            return false;
+        }
+    };
+    app.get('/api/app-settings', (req, res) => {
+        if (!isAuthorizedRendererHttpRequest(req)) {
+            return res.status(403).json({ error: 'Local Grid access only' });
+        }
+        return res.json({ mobileAccess: mobileAccessEnabled() });
+    });
+    app.put('/api/app-settings', (req, res) => {
+        if (!isLoopbackAddress(req.socket.remoteAddress)) {
+            return res.status(403).json({ error: 'App settings can only be changed on this machine' });
+        }
+        const origin = req.get('origin');
+        const fetchSite = req.get('sec-fetch-site');
+        const forwarded = ['forwarded', 'x-forwarded-for', 'x-forwarded-host', 'x-forwarded-proto']
+            .some((name) => req.headers[name] !== undefined);
+        const localBrowser = origin && isLoopbackBrowserOrigin(origin);
+        const localTool = !origin && !forwarded &&
+            (!fetchSite || ['same-origin', 'same-site', 'none'].includes(fetchSite)) &&
+            isBuiltInLoopbackHostHeader(req.get('host'));
+        if (!localBrowser && !localTool) {
+            return res.status(403).json({ error: 'App settings can only be changed on this machine' });
+        }
+        if (typeof req.body?.mobileAccess !== 'boolean') {
+            return res.status(400).json({ error: 'mobileAccess must be a boolean' });
+        }
+        try {
+            setMobileAccess(req.body.mobileAccess);
+        } catch (error) {
+            return res.status(500).json({ error: `Could not persist app settings: ${error.message}` });
+        }
+        console.log(`[Grid] Mobile access ${mobileAccessEnabled() ? 'enabled' : 'disabled'} from the profile picker/API`);
+        return res.json({ mobileAccess: mobileAccessEnabled() });
+    });
 
     // API Routes
     // Generic document storage is intentionally separate from server-owned
@@ -3167,7 +3346,11 @@ async function startServerLocked(preferredPort, DATA_DIR, staticDir, releaseData
                 // and belongs to this machine: a page on the public web (or on
                 // the LAN) must not be able to upgrade here, get a welcome
                 // frame, and then ride `broadcast` and `broadcastToMesh`.
-                if (!isP2P && !isAuthorizedRendererUpgrade(request, isTrustedBrowserOrigin)) {
+                if (!isP2P && !isAuthorizedRendererUpgrade(
+                    request,
+                    isTrustedBrowserOrigin,
+                    isRendererClientAddress
+                )) {
                     socket.destroy();
                     return;
                 }

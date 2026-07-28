@@ -109,8 +109,9 @@ function buildControlsPage(grid) {
         <table class="help-table">
             <tr><td class="help-keys-cell"><kbd>Left click</kbd></td><td>Select / interact with objects and UI</td></tr>
             <tr><td class="help-keys-cell"><kbd>Right drag</kbd></td><td>Look around (hold and move)</td></tr>
-            <tr><td class="help-keys-cell"><kbd>Right click</kbd></td><td>Context menu on objects</td></tr>
-            <tr><td class="help-keys-cell"><kbd>Double click</kbd></td><td>Free-look mode on empty space (pointer lock — <kbd>ESC</kbd> exits)</td></tr>
+            <tr><td class="help-keys-cell"><kbd>Right click</kbd></td><td>Context menu on objects (touch: long-press)</td></tr>
+            <tr><td class="help-keys-cell"><kbd>Double click</kbd></td><td>Free-look mode on empty space (pointer lock — <kbd>ESC</kbd> exits).
+                On touch, double-tap empty space swaps Move / Interact mode instead</td></tr>
         </table>
         <p class="help-note">This list is live: it shows your current layout, including any keys you have
         rebound. To change a binding, open the Cyberdeck (<kbd>C</kbd>) and go to
@@ -163,7 +164,8 @@ const BUILT_IN_HELP_PAGES = [
             + 'sprint rotate camera. Profile menu space map objects menu inventory cyberdeck settings keybinds rebind widgets '
             + 'module settings friends list network panel console '
             + 'help window. Left click select interact, right drag look around, right click context menu, '
-            + 'double Jump Fly Up toggles walk fly, double click free look pointer lock.',
+            + 'double Jump Fly Up toggles walk fly, double click free look pointer lock. '
+            + 'Touch long press right click context menu, double tap move interact mode, drag objects.',
         build: buildControlsPage
     },
     {
@@ -172,7 +174,8 @@ const BUILT_IN_HELP_PAGES = [
         title: 'Movement & Camera',
         blurb: 'Walking, jumping, flying, and controlling your view.',
         keywords: ['move', 'walk', 'jump', 'gravity', 'fly', 'camera', 'look', 'sprint', 'rotate',
-            'pointer lock', 'navigation', 'touch', 'joystick', 'phone', 'tablet'],
+            'pointer lock', 'navigation', 'touch', 'joystick', 'phone', 'tablet',
+            'interact mode', 'long press', 'drag', 'mobile'],
         html: `
             <h3>Moving</h3>
             <p><strong>Fly Mode</strong> lets you move freely in every direction. Double-tap your
@@ -205,14 +208,30 @@ const BUILT_IN_HELP_PAGES = [
             <p>On a coarse-pointer phone or tablet, touch controls turn on automatically. Change
                 <strong>Cyberdeck → Settings → General → Controls → Touch controls</strong> to
                 On or Off when you want to override detection.</p>
+            <p>Touch has two modes, shown on the button at the bottom of the screen.
+                <strong>Move</strong> drives your avatar; <strong>Interact</strong> turns your finger
+                into the mouse cursor so you can grab, drag, and box-select like on a desktop.
+                <strong>Double-tap empty world space</strong> — or tap the button — to swap between
+                them, the touch counterpart of double-click free-look.</p>
+            <p>In <strong>Move</strong> mode:</p>
             <ul>
                 <li><strong>Tap the world</strong> — select an object.</li>
-                <li><strong>Double-tap</strong> — open or activate the object when it has a
+                <li><strong>Double-tap an object</strong> — open or activate it when it has a
                     double-click action.</li>
+                <li><strong>Long-press</strong> — hold still for a moment to open the right-click
+                    context menu on an object or on empty ground.</li>
                 <li><strong>Left half</strong> — drag a joystick from where your thumb lands; push it
                     near full deflection to sprint.</li>
                 <li><strong>Right half</strong> — drag to look around.</li>
                 <li><strong>Either screen edge</strong> — slide up or down for altitude in Fly Mode.</li>
+            </ul>
+            <p>In <strong>Interact</strong> mode:</p>
+            <ul>
+                <li><strong>Drag an object</strong> — pick it up and carry it, exactly like a left-button
+                    mouse drag.</li>
+                <li><strong>Drag empty space</strong> — box-select.</li>
+                <li><strong>Tap / double-tap / long-press</strong> — click, double-click, and
+                    right-click menus, same as Move mode.</li>
             </ul>
             <p>Only touches that begin on the 3D world are claimed, so windows keep their normal
                 controls and scrolling. A paired keyboard can be used at the same time as the joystick.</p>

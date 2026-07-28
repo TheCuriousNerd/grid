@@ -5,6 +5,9 @@ export class ProfileGate {
         this.root = null;
         this.panel = null;
         this.discoverSwitch = null;
+        this.mobileRow = null;
+        this.mobileSwitch = null;
+        this.switchNote = null;
         this._resolve = null;
         this._busy = false;
         this._notice = '';
@@ -14,6 +17,11 @@ export class ProfileGate {
         this._discoverable = true;
         this._discoverableTouched = false;
         this._discoverRequest = 0;
+        // Machine-wide, unlike discoverability: null until the backend answers
+        // and the switch stays hidden while it is. One in-flight write at a
+        // time; the switch paints the server's confirmed answer, not a hope.
+        this._mobileAccess = null;
+        this._mobileBusy = false;
     }
 
     setNotice(message) {
@@ -22,10 +30,19 @@ export class ProfileGate {
 
     open({ action = null } = {}) {
         this._mount();
+        // Profile vaults and message signing need crypto.subtle, which the
+        // browser withholds outside secure contexts. That is exactly the shape
+        // of a phone opening a plain-HTTP LAN address, so explain the working
+        // path instead of failing deep inside key derivation.
+        if (globalThis.isSecureContext === false || !globalThis.crypto?.subtle) {
+            this._renderInsecureContext();
+            return new Promise((resolve) => { this._resolve = resolve; });
+        }
         // A launch flag is an explicit instruction, so the switch shows it and
         // stops following the selected profile's saved preference.
         const launched = this.manager?.getPendingDiscoverable?.() ?? null;
         if (launched !== null) this._setDiscoverable(launched, { touched: true });
+        this._syncMobileAccess();
         if (action === 'create') this._renderCreate();
         else if (!this.manager.getProfiles().length && this.manager.getLegacyProfile()) this._renderLegacy();
         else if (!this.manager.getProfiles().length) this._renderCreate({ firstRun: true });
@@ -35,11 +52,14 @@ export class ProfileGate {
 
     showFatalError(error) {
         if (!this.root) this._mount();
-        // Nothing the switch writes could survive an unreachable profile store,
-        // so it does not pretend to be usable here.
+        // Nothing the switches write could survive an unreachable profile
+        // store, so they do not pretend to be usable here.
         this.discoverRow?.remove?.();
         this.discoverRow = null;
         this.discoverSwitch = null;
+        this.mobileRow?.remove?.();
+        this.mobileRow = null;
+        this.mobileSwitch = null;
         this._resetPanel();
         this._heading('Grid could not open profiles', 'The local profile store is unavailable, so Grid stayed offline and did not load an identity.');
         const status = this._status(error?.message || 'Unknown profile storage error', 'error');
@@ -65,7 +85,16 @@ export class ProfileGate {
         const brand = this.document.createElement('div');
         brand.className = 'profile-brand';
         brand.textContent = 'GRID OS';
-        header.append(brand, this._buildDiscoverSwitch());
+        // Mobile access sits above Discoverable: the machine-wide switch over
+        // the per-profile one. Both live outside the panel so they survive
+        // every view change.
+        const switches = this.document.createElement('div');
+        switches.className = 'profile-switches';
+        const note = this.document.createElement('div');
+        note.className = 'profile-switch-note';
+        this.switchNote = note;
+        switches.append(this._buildMobileSwitch(), this._buildDiscoverSwitch(), note);
+        header.append(brand, switches);
         shell.appendChild(header);
         this.panel = this.document.createElement('div');
         this.panel.className = 'profile-panel';
@@ -73,6 +102,115 @@ export class ProfileGate {
         this.root.appendChild(shell);
         this.document.body.appendChild(this.root);
         this._injectStyles();
+    }
+
+    // Machine-wide Mobile access: while Grid runs, phones and other devices on
+    // the user's own network or tailnet may open it. Shared by every profile,
+    // stored with the backend, and enforced by the server's own guards — the
+    // switch here only reads and writes that one setting.
+    _buildMobileSwitch() {
+        const row = this.document.createElement('div');
+        row.className = 'profile-discover profile-mobile';
+        row.title = 'Let phones and other devices on your own network or tailnet open '
+            + 'this Grid while it runs — over HTTPS, for example through Tailscale Serve. '
+            + 'One setting for this whole machine, shared by every profile. '
+            + 'Turn it on only on networks you trust.';
+        // Hidden until the backend confirms it supports the setting.
+        row.style.display = 'none';
+
+        const label = this.document.createElement('span');
+        label.className = 'profile-discover-label';
+        label.textContent = 'Mobile access';
+
+        const button = this.document.createElement('button');
+        button.type = 'button';
+        button.setAttribute('role', 'switch');
+        const knob = this.document.createElement('span');
+        knob.className = 'profile-discover-knob';
+        button.appendChild(knob);
+        button.onclick = () => this._setMobileAccess(this._mobileAccess !== true);
+
+        row.append(label, button);
+        this.mobileRow = row;
+        this.mobileSwitch = button;
+        this._paintMobileSwitch();
+        return row;
+    }
+
+    _syncMobileAccess() {
+        return Promise.resolve(this.manager?.readMobileAccess?.())
+            .catch(() => null)
+            .then((state) => {
+                if (state === null || state === undefined || !this.mobileRow) return;
+                this._mobileAccess = state === true;
+                this.mobileRow.style.display = '';
+                this._paintMobileSwitch();
+            });
+    }
+
+    async _setMobileAccess(value) {
+        if (this._mobileBusy || !this.mobileSwitch) return;
+        this._mobileBusy = true;
+        this.mobileSwitch.disabled = true;
+        this._setSwitchNote('');
+        try {
+            this._mobileAccess = await this.manager.setMobileAccess(value === true);
+            this._setSwitchNote(this._mobileAccess
+                ? 'Mobile access is on for this machine while Grid runs.'
+                : '');
+        } catch (error) {
+            // The server refuses remote writers; only the host machine's own
+            // renderer may flip its switch.
+            this._setSwitchNote(error?.message || 'Mobile access could not be changed');
+        } finally {
+            this._mobileBusy = false;
+            if (this.mobileSwitch) {
+                this.mobileSwitch.disabled = false;
+                this._paintMobileSwitch();
+            }
+        }
+    }
+
+    _paintMobileSwitch() {
+        const button = this.mobileSwitch;
+        if (!button) return;
+        const on = this._mobileAccess === true;
+        button.className = `profile-discover-switch${on ? ' on' : ''}`;
+        button.setAttribute('aria-checked', on ? 'true' : 'false');
+        button.setAttribute('aria-label', on
+            ? 'Mobile access on: devices on your network or tailnet can open this Grid. Turn off to make it loopback-only.'
+            : 'Mobile access off: only this machine can open Grid. Turn on to allow your own devices.');
+    }
+
+    _setSwitchNote(message) {
+        if (this.switchNote) this.switchNote.textContent = String(message || '');
+    }
+
+    // A remote page reached over plain HTTP: the whole profile system is
+    // unusable there, so say why and name the path that works instead of
+    // failing inside key derivation with a TypeError.
+    _renderInsecureContext() {
+        this.mobileRow?.remove?.();
+        this.discoverRow?.remove?.();
+        this.mobileRow = null;
+        this.mobileSwitch = null;
+        this.discoverRow = null;
+        this.discoverSwitch = null;
+        this._resetPanel();
+        this._heading(
+            'Grid needs a secure connection',
+            'Profiles are protected with cryptography the browser only enables on '
+            + 'secure origins, and this page was opened over plain HTTP.'
+        );
+        const advice = this.document.createElement('p');
+        advice.className = 'profile-note';
+        advice.textContent = 'Open Grid through an HTTPS origin instead — for example '
+            + 'tailscale serve on the machine running Grid, or another HTTPS proxy '
+            + 'that forwards to it. On the machine itself, http://localhost works too.';
+        this.panel.appendChild(advice);
+        const retry = this._button('Retry', 'primary');
+        retry.onclick = () => globalThis.location?.reload?.();
+        this.panel.appendChild(retry);
     }
 
     // The switch lives outside the panel so it survives every view change, and
@@ -422,6 +560,9 @@ export class ProfileGate {
         this.root = null;
         this.discoverRow = null;
         this.discoverSwitch = null;
+        this.mobileRow = null;
+        this.mobileSwitch = null;
+        this.switchNote = null;
         resolve?.(session);
     }
 
@@ -504,8 +645,11 @@ export class ProfileGate {
         style.textContent = `
             .profile-gate { position:fixed;inset:0;z-index:50000;display:grid;place-items:center;overflow:auto;padding:32px;box-sizing:border-box;background:radial-gradient(circle at 50% 15%,rgba(99,102,241,.16),transparent 34%),#09090c;color:#fff;font-family:'Inter',system-ui,sans-serif; }
             .profile-shell { width:min(620px,100%); }
-            .profile-header { display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px;margin:0 0 18px 4px; }
+            .profile-header { display:flex;flex-wrap:wrap;align-items:flex-start;justify-content:space-between;gap:12px;margin:0 0 18px 4px; }
             .profile-brand { color:#fff;font-size:19px;font-weight:800;letter-spacing:3px; }
+            .profile-switches { display:flex;flex-direction:column;align-items:flex-end;gap:8px; }
+            .profile-switch-note { max-width:280px;color:rgba(190,240,255,.75);font-size:11px;line-height:1.45;text-align:right; }
+            .profile-switch-note:empty { display:none; }
             .profile-discover { display:flex;align-items:center;gap:9px;padding:5px 6px 5px 12px;border:1px solid rgba(255,255,255,.1);border-radius:999px;background:rgba(22,22,28,.9); }
             .profile-discover-label { color:rgba(255,255,255,.55);font-size:12px;font-weight:600; }
             .profile-discover-switch { position:relative;box-sizing:border-box;width:38px;height:22px;padding:0;border:1px solid rgba(255,255,255,.18);border-radius:999px;background:rgba(0,0,0,.35);cursor:pointer;transition:background .15s,border-color .15s; }
