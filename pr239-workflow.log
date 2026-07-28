@@ -1,0 +1,13 @@
+Traceback (most recent call last):
+  File "/home/runner/work/grid/grid/scripts/pr239-fix.py", line 339, in <module>
+    replace("electron/browser-panels.js", "maybeClearEphemeralJar(record);", "releaseEphemeralPartition(record);", count=3)
+  File "/home/runner/work/grid/grid/scripts/pr239-fix.py", line 19, in replace
+    raise RuntimeError(f"{path}: expected {count} occurrence(s), found {found}: {old[:120]!r}")
+RuntimeError: electron/browser-panels.js: expected 3 occurrence(s), found 2: 'maybeClearEphemeralJar(record);'
+
+apply=1
+install=skipped
+browser=skipped
+profiles=skipped
+build=skipped
+diff=skipped
