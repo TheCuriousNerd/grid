@@ -73,7 +73,10 @@ mod uninstall ext.hello-grid
 ```
 
 The complete executable example is
-[`public/modules/hello-grid.js`](../public/modules/hello-grid.js).
+[`public/modules/hello-grid.js`](../public/modules/hello-grid.js). It includes
+a configurable circular launcher widget, a stable managed window, module-owned
+settings and scoped storage, two Help pages, Cyberdeck actions, a Console
+command, permission-aware world edits, and hot-reload-safe cleanup.
 
 ### Self-contained server add-ons
 
