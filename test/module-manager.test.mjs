@@ -1201,6 +1201,8 @@ test('rescanInstalled scans pinned bytes without evaluating or changing runtime 
     assert.equal(manager.has('ext.rescan'), false,
         'rescanning an unloaded install does not start it');
     assert.equal(result.origin, 'rescan');
+    assert.equal(result.source, code,
+        'the exact scanned bytes are returned for immediate review');
     assert.ok(result.findings.some((finding) => finding.rule === 'network'));
     assert.equal(events.length, 1);
     assert.equal(events[0].id, 'ext.rescan');
@@ -1245,7 +1247,11 @@ test('rescanning a live URL keeps the running scan and stores next-load source s
 
     const result = await manager.rescanInstalled('ext.live');
 
-    assert.deepEqual(result, { origin: 'rescan', findings: [] });
+    assert.deepEqual(result, {
+        origin: 'rescan',
+        findings: [],
+        source: 'export default {};'
+    });
     assert.deepEqual(manager.getScanResult('ext.live'),
         { origin: 'load', findings: runningFindings },
         'a clean next-load source cannot clear the high-risk running scan');
