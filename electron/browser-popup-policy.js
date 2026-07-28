@@ -1,15 +1,13 @@
 // Popup rate limiting for browsed content. Pure: no Electron imports, so Node
 // test suites can exercise it.
 //
-// Both browsed surfaces route `window.open` into a real desktop browser
-// window, and both need the same brake. Without one, a page doing
-// `for (;;) window.open(...)` synchronously spawns windows up to the global
-// cap and then refills every slot the user closes, faster than they can close
-// them. A concurrent cap alone does not stop that; the bucket is what limits
-// the rate at which slots can be reclaimed.
+// Both browsed surfaces route `window.open` into a managed tab and need the
+// same brake. Without one, a page can fill the strip and refill every slot the
+// user closes. A concurrent cap alone does not stop that; the token bucket
+// limits the rate at which reclaimed slots can be consumed.
 
-// Dispositions worth materializing as a window. 'save-to-disk' and 'other'
-// are not user-visible windows and must not become one.
+// Dispositions worth materializing as a tab. 'save-to-disk' and 'other' are
+// not user-visible browsing contexts and must not become one.
 const MATERIAL_DISPOSITIONS = new Set(['new-window', 'foreground-tab', 'background-tab']);
 
 export function isMaterialPopupDisposition(disposition) {

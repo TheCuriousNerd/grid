@@ -337,7 +337,8 @@ const BUILT_IN_HELP_PAGES = [
             'third person', 'walk mode', 'fly mode', 'module manager', 'install', 'reload',
             'module actions', 'launch', 'data',
             'storage', 'transfer', 'settings', 'preferences', 'keybinds', 'rebind', 'widgets',
-            'module settings', 'startup', 'plaza', 'sound', 'volume', 'audio', 'microphone',
+            'module settings', 'startup', 'plaza', 'hardware', 'sound', 'volume', 'audio',
+            'microphone', 'camera', 'webcam',
             'speakers', 'push to talk', 'voice activation', 'mute'],
         html: `
             <p>Press <kbd>C</kbd> to open your <strong>Cyberdeck</strong>. It collects the controls and
@@ -376,10 +377,11 @@ const BUILT_IN_HELP_PAGES = [
                 <li><strong>Settings</strong> — everything the <kbd>ESC</kbd> menu used to hold, in five
                     sub-tabs. <strong>General</strong> covers mouse and touch controls, visual effects, selection colors,
                     placement, inventory, object deletion, and which space Grid starts in.
-                    <strong>Keybinds</strong> is the key layout. <strong>Sound</strong> holds output
-                    levels, your microphone and speakers, and whether you talk on voice activation or
-                    push to talk — the round microphone button above the chat bubble does the same
-                    job on screen, and right-clicking it switches modes or hides it.
+                    <strong>Keybinds</strong> is the key layout. <strong>Hardware</strong> has a
+                    Sound section for output levels, microphone, speakers, voice activation and
+                    push to talk, plus a Camera section for choosing and locally testing a camera.
+                    The round microphone button above the chat bubble does the same voice job on
+                    screen, and right-clicking it switches modes or hides it.
                     <strong>Widgets</strong> shows, hides, and docks managed screen widgets.
                     <strong>Module Settings</strong> collects the settings installed modules contribute.</li>
                 <li><strong>Modules</strong> — inspect live module state; enable, disable, reload, install, or

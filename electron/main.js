@@ -1,5 +1,5 @@
 import crypto from 'crypto';
-import { app, BrowserWindow, dialog, ipcMain, session } from 'electron';
+import { app, BrowserWindow, desktopCapturer, dialog, ipcMain, session } from 'electron';
 import path from 'path';
 import { fileURLToPath } from 'url';
 
@@ -11,7 +11,10 @@ import {
     setupBrowserPanels
 } from './browser-panels.js';
 import { normalizeBrowserProfileScope } from './browser-partitions.js';
-import { createBrowsedSessionHardener } from './browser-session.js';
+import {
+    createBrowsedSessionHardener,
+    supportsBrowsedDisplayLoopback
+} from './browser-session.js';
 import {
     configureWebAuthnPlatformAuthenticator,
     installWebAuthnAccountPicker
@@ -55,6 +58,80 @@ const gridWindowGenerations = new Map();
 const gridWindowBrowserProfiles = new WeakMap();
 const browserProfileForWindow = (win) => gridWindowBrowserProfiles.get(win) || null;
 
+function browsedMediaName(mediaTypes = []) {
+    const microphone = mediaTypes.includes('audio');
+    const camera = mediaTypes.includes('video');
+    if (microphone && camera) return 'microphone and camera';
+    if (camera) return 'camera';
+    return 'microphone';
+}
+
+async function requestBrowsedMediaPermission({
+    webContents,
+    origin,
+    mediaTypes = [],
+    context = 'browser'
+}) {
+    if (typeof origin !== 'string' || origin === '') return false;
+    const parent = BrowserWindow.fromWebContents(webContents) || BrowserWindow.getFocusedWindow();
+    const hardware = browsedMediaName(mediaTypes);
+    const shared = context === 'shared browser';
+    const options = {
+        type: 'question',
+        buttons: ['Allow', 'Block'],
+        defaultId: 1,
+        cancelId: 1,
+        noLink: true,
+        title: 'Hardware permission',
+        message: `Allow ${origin} to use your ${hardware}?`,
+        detail: `${shared ? 'This is a shared browser, but only this local choice can grant access. ' : ''}`
+            + `The site can use the ${hardware} while its page is open. `
+            + 'Grid remembers this choice until it quits.'
+    };
+    const result = parent && !parent.isDestroyed()
+        ? await dialog.showMessageBox(parent, options)
+        : await dialog.showMessageBox(options);
+    return result.response === 0;
+}
+
+async function requestBrowsedDisplayMedia({ origin, request, context = 'browser' }) {
+    if (typeof origin !== 'string' || origin === '') return null;
+    const audioRequested = request?.audioRequested === true;
+    const shareSystemAudio = audioRequested && supportsBrowsedDisplayLoopback();
+    const sources = await desktopCapturer.getSources({
+        types: ['screen'],
+        thumbnailSize: { width: 0, height: 0 }
+    });
+    if (!sources.length) return null;
+    const shared = context === 'shared browser';
+    const buttons = [...sources.map((source) => source.name), 'Cancel'];
+    const cancelId = buttons.length - 1;
+    const parent = BrowserWindow.getFocusedWindow();
+    const options = {
+        type: 'question',
+        buttons,
+        defaultId: cancelId,
+        cancelId,
+        noLink: true,
+        title: 'Share your screen',
+        message: `Choose a screen to share with ${origin}`,
+        detail: `${shared ? 'This request came from a shared browser. ' : ''}`
+            + 'Nothing is shared until you choose a screen.'
+            + (shareSystemAudio
+                ? ' The selected screen will include system audio.'
+                : audioRequested ? ' System audio is unavailable on this platform.' : '')
+    };
+    const result = parent && !parent.isDestroyed()
+        ? await dialog.showMessageBox(parent, options)
+        : await dialog.showMessageBox(options);
+    const source = sources[result.response];
+    if (!source) return null;
+    return {
+        video: source,
+        ...(shareSystemAudio ? { audio: 'loopback' } : {})
+    };
+}
+
 // One hardener for the whole app, so its per-partition memo is shared by every
 // browsed-content surface.
 const hardenBrowsedSession = createBrowsedSessionHardener({
@@ -63,6 +140,8 @@ const hardenBrowsedSession = createBrowsedSessionHardener({
     // carries the app-name token; both mark an embedded browser to sign-in
     // flows, so both go.
     userAgentProducts: [app.getName()],
+    requestMediaPermission: requestBrowsedMediaPermission,
+    requestDisplayMedia: requestBrowsedDisplayMedia,
     // Passkeys: without this picker, an authenticator holding two accounts
     // for one site has the whole sign-in cancelled (see browser-webauthn.js).
     prepare: (ses) => installWebAuthnAccountPicker(ses)
@@ -283,7 +362,8 @@ app.whenReady().then(async () => {
             : `http://localhost:${serverPort}/browser-shell.html`,
         authorizedGridWindow,
         browserProfileForWindow,
-        hardenBrowsedSession
+        hardenBrowsedSession,
+        onBrowsedDownload
     });
 
     // In-Grid browser panels. The attach gate must exist before any Grid
@@ -335,8 +415,11 @@ const createWindow = () => {
     });
     gridWindows.add(win);
     gridWindowGenerations.set(win, 0);
-    win.webContents.on('did-start-navigation', (_event, _url, _isInPlace, isMainFrame) => {
-        if (!isMainFrame) return;
+    win.webContents.on('did-start-navigation', (_event, _url, isInPlace, isMainFrame) => {
+        // Profile startup spends one-shot query parameters with history.replaceState.
+        // Electron reports that as a same-document navigation, but the renderer,
+        // its profile binding, and its browser guests are all still the same.
+        if (!isMainFrame || isInPlace) return;
         retireWindowMissingFileSearches(win);
         gridWindowBrowserProfiles.delete(win);
         releaseExternalBrowsersForWindow(win);

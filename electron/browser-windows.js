@@ -1,135 +1,207 @@
-// External browser windows for core.browser.
+// Tabbed desktop browser windows for core.browser.
 //
-// Each browser is a real desktop BrowserWindow: a small "shell" page (served
-// from the same trusted HTTP origin as the Grid renderer) draws the toolbar,
-// and the web content itself lives in a separate WebContentsView beneath it.
-// The content view runs fully sandboxed with no preload and its own persistent
-// profile-scoped session partition, so browsed pages never share cookies,
-// storage, or any bridge surface with the Grid renderer or another profile.
-//
-// WebContentsView, not BrowserView: the latter has been deprecated since
-// Electron 30. The shapes are close but not identical — the child is attached
-// with `win.contentView.addChildView(view)` rather than `win.setBrowserView`,
-// it is torn down with `removeChildView` + `webContents.close()`, and it
-// defaults to an OPAQUE background where BrowserView was transparent, so the
-// explicit transparent background below is load-bearing rather than cosmetic.
+// Each window has one trusted shell page and one sandboxed WebContentsView per
+// tab. Only the selected/restored tab is materialized; after a tab has been
+// selected its view stays alive while hidden so forms, media and scroll position
+// survive normal tab switching. Browsed pages never receive a preload or Node
+// access and ordinary/incognito tabs use separate profile-scoped sessions.
 
 import { BrowserWindow, WebContentsView, ipcMain } from 'electron';
+import crypto from 'crypto';
 import path from 'path';
 import { fileURLToPath } from 'url';
 
-import { copyGuestText, showGuestContextMenu } from './browser-menu.js';
+import {
+    copyGuestText,
+    showGuestContextMenu
+} from './browser-menu.js';
 import { isMaterialPopupDisposition, takePopupToken } from './browser-popup-policy.js';
 import { applyBrowsedIdentity } from './browser-identity.js';
-import { externalBrowserPartition } from './browser-partitions.js';
+import { createEphemeralPartitionPool } from './browser-partition-pool.js';
+import {
+    MAX_EXTERNAL_BROWSER_TABS,
+    normalizeExternalBrowserRestore
+} from './browser-window-policy.js';
+import {
+    externalBrowserPartition,
+    incognitoExternalBrowserPartition
+} from './browser-partitions.js';
 import { resolveBrowserInput, sanitizeBrowserUrl, sanitizeGuestUrl } from './browser-urls.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
-const TOOLBAR_HEIGHT = 44;
-// Concrete persistent partitions are derived from the unlocked profile.
+const DEFAULT_CHROME_HEIGHT = 78;
+const MIN_CHROME_HEIGHT = 70;
+// Menus and history live in the trusted shell, above (never inside) browsed
+// content. Expanding the shell pushes the WebContentsView down so those controls
+// cannot be covered by an arbitrary page.
+const MAX_CHROME_HEIGHT = 420;
 const MAX_BROWSER_WINDOWS = 24;
-// A page that calls window.open() in a loop would otherwise spawn desktop
-// windows up to MAX_BROWSER_WINDOWS and refill every slot the user closes.
-// The cap counts the whole popup tree, including the window the user opened.
-const MAX_WINDOWS_PER_ORIGIN = 5;
+export { MAX_EXTERNAL_BROWSER_TABS } from './browser-window-policy.js';
 
-const shells = new Map(); // shellId -> shell record
-const shellsByWebContentsId = new Map(); // shell webContents.id -> shell record
-const shellsByOpener = new Map(); // opener BrowserWindow -> Set<shell record>
+const ZOOM_BASE = 1.2;
+const MIN_ZOOM_LEVEL = Math.log(0.25) / Math.log(ZOOM_BASE);
+const MAX_ZOOM_LEVEL = Math.log(5) / Math.log(ZOOM_BASE);
+const ZOOM_STEP = 0.5;
+const clampZoomLevel = (level) =>
+    Math.min(MAX_ZOOM_LEVEL, Math.max(MIN_ZOOM_LEVEL, Number(level) || 0));
+
+const shells = new Map();
+const shellsByWebContentsId = new Map();
+const shellsByOpener = new Map();
 let nextShellId = 1;
+let nextTabId = 1;
 let resolveShellUrl = null;
 let hardenSession = null;
 let profileForWindow = null;
+let onDownload = null;
+let incognitoPartitions = null;
+
+async function clearSessionData(ses, { strict = false } = {}) {
+    const results = await Promise.allSettled(
+        ['clearStorageData', 'clearCache', 'clearAuthCache'].map((method) => {
+            try {
+                return typeof ses?.[method] === 'function'
+                    ? Promise.resolve(ses[method]())
+                    : Promise.resolve();
+            } catch (error) {
+                return Promise.reject(error);
+            }
+        })
+    );
+    const failed = results.find((result) => result.status === 'rejected');
+    if (strict && failed) throw failed.reason;
+    return results.every((result) => result.status === 'fulfilled');
+}
 
 function prepareBrowserSession(partition) {
-    if (typeof hardenSession !== 'function') return;
-    // The pop-out deliberately keeps `blockLoopback` and `restrictSchemes` off.
-    // It is the surface a user reaches through an explicit `browse window
-    // <url>`, and browsing a local dev server is a supported use of it (see
-    // sanitizeBrowserUrl's contract in browser-urls.js). Guest-*initiated*
-    // navigation is still refused loopback below, and the backend's own
-    // origin/Host guards cover cross-origin fetches. `plugins: true` on the
-    // content view (Chromium's PDF viewer) is also why the scheme allowlist
-    // stays off here.
-    hardenSession(partition, {
+    if (typeof hardenSession !== 'function') return null;
+    return hardenSession(partition, {
         allowFullscreen: true,
+        allowMicrophone: true,
+        allowCamera: true,
+        allowDisplayCapture: true,
+        permissionContext: 'desktop browser',
+        // Explicit toolbar navigation may reach a local development server.
+        // Page-created popups still pass through sanitizeGuestUrl below.
         blockLoopback: false,
         denyDownloads: false,
+        onDownload,
         restrictSchemes: false
     });
 }
 
-function popupsForOrigin(originId) {
-    let count = 0;
-    for (const record of shells.values()) {
-        if (record.originId === originId) count++;
-    }
-    return count;
+function activeTab(shell) {
+    return shell.tabs.find((tab) => tab.id === shell.activeTabId) || null;
 }
 
-// The single path from a pop-out to another pop-out, shared by
-// window.open/target=_blank and the context menu's "open link" items, so the
-// per-origin cap, the token bucket and the URL policy cannot be routed around by
-// whichever caller someone adds next. Threading originId is what keeps
-// closeExternalBrowser able to close the whole popup tree.
-function openPopupWindow(shell, rawUrl) {
-    const refuse = () => {
-        shell.blockedPopups++;
-        sendState(shell);
-        return false;
-    };
-    const url = sanitizeGuestUrl(rawUrl);
-    if (!url) return refuse();
-    if (popupsForOrigin(shell.originId) >= MAX_WINDOWS_PER_ORIGIN) return refuse();
-    if (!takePopupToken(shell)) return refuse();
+function tabContents(tab) {
+    const contents = tab?.view?.webContents;
+    return contents && !contents.isDestroyed() ? contents : null;
+}
+
+function tabHistory(tab) {
+    return tabContents(tab)?.navigationHistory || null;
+}
+
+function tabHistoryEntries(tab) {
+    const history = tabHistory(tab);
+    if (!history?.getAllEntries || !history?.getActiveIndex) {
+        return { backEntries: [], forwardEntries: [] };
+    }
     try {
-        if (shell.opener.isDestroyed()) return refuse();
-        openExternalBrowser(url, shell.opener, shell.originId);
+        const entries = history.getAllEntries();
+        const activeIndex = history.getActiveIndex();
+        const item = (entry, index) => ({
+            index,
+            url: sanitizeBrowserUrl(entry?.url) || '',
+            title: typeof entry?.title === 'string' ? entry.title.slice(0, 300) : ''
+        });
+        return {
+            backEntries: entries.slice(0, activeIndex)
+                .map(item)
+                .filter((entry) => entry.url)
+                .reverse(),
+            forwardEntries: entries.slice(activeIndex + 1)
+                .map((entry, offset) => item(entry, activeIndex + 1 + offset))
+                .filter((entry) => entry.url)
+        };
     } catch {
-        return refuse(); // rejected URL or window cap
+        return { backEntries: [], forwardEntries: [] };
     }
-    return true;
 }
 
-// Hand this window's page back to the Grid window that opened it, which turns it
-// into a panel that can be placed in the world. Shared by the toolbar's `pop-in`
-// command and the context menu item. Only the address travels — the two
-// partitions are never unified, so a signed-in page arrives signed out.
-function popInShell(shell) {
-    const contents = shell.view?.webContents;
-    const target = sanitizeGuestUrl(contents?.getURL() || shell.pendingUrl || '');
-    const opener = shell.opener;
-    if (!target || !opener || opener.isDestroyed()) return false;
-    opener.webContents.send('grid:browser-pop-in', { url: target });
-    opener.focus();
-    // Close this whole popup tree; the panel is the page's home now.
-    closeExternalBrowser(shell.id, opener);
-    return true;
+function tabState(tab) {
+    const contents = tabContents(tab);
+    if (!contents) {
+        return {
+            id: tab.id,
+            url: tab.pendingUrl || '',
+            title: tab.title || '',
+            loading: false,
+            ready: false,
+            incognito: tab.incognito,
+            audible: false,
+            muted: tab.muted === true,
+            error: tab.lastError || null,
+            blockedPopups: tab.blockedPopups || 0,
+            findMatches: 0,
+            findActive: 0,
+            zoom: tab.zoom || 0,
+            canGoBack: false,
+            canGoForward: false,
+            backEntries: [],
+            forwardEntries: []
+        };
+    }
+    const history = tabHistory(tab);
+    return {
+        id: tab.id,
+        url: contents.getURL() || tab.pendingUrl || '',
+        title: contents.getTitle() || tab.title || '',
+        loading: contents.isLoading(),
+        ready: true,
+        incognito: tab.incognito,
+        audible: contents.isCurrentlyAudible?.() === true,
+        muted: contents.isAudioMuted?.() === true,
+        error: tab.lastError || null,
+        blockedPopups: tab.blockedPopups || 0,
+        findMatches: tab.findMatches || 0,
+        findActive: tab.findActive || 0,
+        zoom: Number.isFinite(tab.zoom) ? tab.zoom : (contents.getZoomLevel?.() || 0),
+        canGoBack: history?.canGoBack?.() === true,
+        canGoForward: history?.canGoForward?.() === true,
+        ...tabHistoryEntries(tab)
+    };
 }
 
 function shellState(shell) {
-    const contents = shell.view?.webContents;
-    if (!contents || contents.isDestroyed()) {
-        return {
-            url: '', title: '', loading: false, canGoBack: false, canGoForward: false,
-            error: shell.lastError, blockedPopups: shell.blockedPopups || 0
-        };
-    }
+    const tabs = shell.tabs.map(tabState);
+    const active = tabs.find((tab) => tab.id === shell.activeTabId) || null;
+    const activeDetails = active ? { ...active } : null;
+    if (activeDetails) delete activeDetails.id;
     return {
-        url: contents.getURL() || shell.pendingUrl || '',
-        title: contents.getTitle() || '',
-        loading: contents.isLoading(),
-        // navigationHistory.*, not the top-level canGoBack/goBack pair, which
-        // has been deprecated since Electron 32. Unlike a panel, a pop-out's
-        // view is never re-parented, so the guest's own history is authoritative
-        // here — the panel deliberately keeps its own (see browser-panels.js).
-        canGoBack: contents.navigationHistory.canGoBack(),
-        canGoForward: contents.navigationHistory.canGoForward(),
-        error: shell.lastError,
-        // Surfaced rather than swallowed: a page whose popups were refused
-        // should be able to say so instead of appearing simply broken.
-        blockedPopups: shell.blockedPopups || 0
+        id: shell.id,
+        initialized: shell.initialized,
+        restoreRequested: shell.restoreRequested,
+        storageScope: shell.profileScope,
+        maxTabs: MAX_EXTERNAL_BROWSER_TABS,
+        activeId: shell.activeTabId,
+        tabs,
+        ...(activeDetails || {
+            url: '',
+            title: '',
+            loading: false,
+            canGoBack: false,
+            canGoForward: false,
+            error: null,
+            blockedPopups: 0,
+            findMatches: 0,
+            findActive: 0,
+            zoom: 0,
+            backEntries: [],
+            forwardEntries: []
+        })
     };
 }
 
@@ -138,15 +210,32 @@ function sendState(shell) {
     if (!target || target.isDestroyed() || target.webContents.isDestroyed()) return;
     const state = shellState(shell);
     const title = state.title || state.url || 'Browser';
-    try { target.setTitle(title); } catch { /* window mid-teardown */ }
+    try {
+        target.setTitle(state.tabs.length > 1 ? `${title} — ${state.tabs.length} tabs` : title);
+    } catch { /* window mid-teardown */ }
     target.webContents.send('grid:browser-shell-state', state);
+}
+
+function notifyPageActivated(shell) {
+    const target = shell.win;
+    if (!target || target.isDestroyed() || target.webContents.isDestroyed()) return;
+    target.webContents.send('grid:browser-shell-page-activated');
+}
+
+function notifyShortcut(shell, shortcut) {
+    const target = shell.win;
+    if (!target || target.isDestroyed() || target.webContents.isDestroyed()) return;
+    target.webContents.send('grid:browser-shell-shortcut', shortcut);
 }
 
 function layoutShell(shell) {
     if (!shell.win || shell.win.isDestroyed()) return;
     const [width, height] = shell.win.getContentSize();
-    const top = shell.contentFullscreen ? 0 : TOOLBAR_HEIGHT;
-    shell.view.setBounds({ x: 0, y: top, width, height: Math.max(0, height - top) });
+    const top = shell.contentFullscreen ? 0 : shell.chromeHeight;
+    for (const tab of shell.tabs) {
+        if (!tab.view) continue;
+        tab.view.setBounds({ x: 0, y: top, width, height: Math.max(0, height - top) });
+    }
 }
 
 function trackOpener(opener, shell) {
@@ -154,9 +243,6 @@ function trackOpener(opener, shell) {
     if (!set) {
         set = new Set();
         shellsByOpener.set(opener, set);
-        // When the Grid window that spawned these browsers goes away, close
-        // them too — otherwise unmanaged orphans keep the app alive after
-        // the last Grid window closes.
         opener.once('closed', () => {
             const orphans = shellsByOpener.get(opener);
             shellsByOpener.delete(opener);
@@ -168,7 +254,358 @@ function trackOpener(opener, shell) {
     set.add(shell);
 }
 
-export function openExternalBrowser(rawUrl, opener, originId = null) {
+function loadTabUrl(tab, rawUrl) {
+    const url = sanitizeBrowserUrl(rawUrl);
+    const contents = tabContents(tab);
+    if (!url || !contents) return false;
+    tab.pendingUrl = url;
+    tab.lastError = null;
+    contents.loadURL(url).catch((error) => {
+        if (!tab.lastError) {
+            tab.lastError = `Could not load ${url} (${error?.message || error})`;
+        }
+        sendState(tab.shell);
+    });
+    return true;
+}
+
+function openExplicitWindow(shell, rawUrl) {
+    const url = sanitizeBrowserUrl(rawUrl);
+    if (!url || shell.opener.isDestroyed()) return false;
+    try {
+        openExternalBrowser(url, shell.opener, shell.originId);
+        return true;
+    } catch {
+        return false;
+    }
+}
+
+function releaseTab(tab) {
+    if (!tab) return;
+    const shell = tab.shell;
+    if (tab.view) {
+        try { shell.win.contentView.removeChildView(tab.view); } catch { /* detached */ }
+        try { tab.view.webContents.close(); } catch { /* already gone */ }
+        tab.view = null;
+    }
+    if (tab.ephemeralLease && incognitoPartitions) {
+        incognitoPartitions.release(tab.ephemeralLease);
+        tab.ephemeralLease = null;
+    }
+}
+
+function closeTab(shell, tabId, { closeEmptyWindow = true } = {}) {
+    const index = shell.tabs.findIndex((tab) => tab.id === tabId);
+    if (index === -1) return false;
+    const [tab] = shell.tabs.splice(index, 1);
+    const wasActive = shell.activeTabId === tabId;
+    releaseTab(tab);
+    if (wasActive) {
+        shell.contentFullscreen = false;
+        const next = shell.tabs[Math.min(index, shell.tabs.length - 1)] || null;
+        shell.activeTabId = next?.id || null;
+        if (next) activateTab(shell, next.id);
+    }
+    if (shell.tabs.length === 0 && closeEmptyWindow && !shell.win.isDestroyed()) {
+        shell.win.close();
+        return true;
+    }
+    layoutShell(shell);
+    sendState(shell);
+    return true;
+}
+
+function moveTab(shell, tabId, targetIndex) {
+    const from = shell.tabs.findIndex((tab) => tab.id === tabId);
+    const numeric = Number(targetIndex);
+    if (from < 0 || !Number.isInteger(numeric)) return false;
+    const to = Math.max(0, Math.min(shell.tabs.length - 1, numeric));
+    if (from === to) return false;
+    const [tab] = shell.tabs.splice(from, 1);
+    shell.tabs.splice(to, 0, tab);
+    sendState(shell);
+    return true;
+}
+
+function popInTab(shell, tab = activeTab(shell)) {
+    const contents = tabContents(tab);
+    const target = sanitizeGuestUrl(contents?.getURL() || tab?.pendingUrl || '');
+    const opener = shell.opener;
+    if (!target || !opener || opener.isDestroyed()) return false;
+    opener.webContents.send('grid:browser-pop-in', { url: target });
+    opener.focus();
+    closeTab(shell, tab.id);
+    return true;
+}
+
+function wireTab(shell, tab) {
+    const contents = tabContents(tab);
+    if (!contents) return;
+
+    for (const event of ['will-navigate', 'will-redirect', 'will-frame-navigate']) {
+        contents.on(event, (details) => {
+            if (!sanitizeGuestUrl(details?.url)) details.preventDefault();
+        });
+    }
+
+    const identityReady = applyBrowsedIdentity(contents, {
+        userAgent: contents.getUserAgent?.() || ''
+    });
+
+    // Page-created windows stay in this browser's tab strip. A separate OS
+    // window always requires the local chrome or context-menu action.
+    contents.setWindowOpenHandler(({ url, disposition }) => {
+        const target = sanitizeGuestUrl(url);
+        if (!target || !isMaterialPopupDisposition(disposition) || !takePopupToken(tab)) {
+            tab.blockedPopups++;
+            sendState(shell);
+            return { action: 'deny' };
+        }
+        const opened = createTab(shell, {
+            url: target,
+            incognito: tab.incognito,
+            activate: disposition !== 'background-tab'
+        });
+        if (!opened) {
+            tab.blockedPopups++;
+            sendState(shell);
+        }
+        return { action: 'deny' };
+    });
+
+    contents.on('context-menu', (_event, params) => {
+        if (!tabContents(tab) || shell.win.isDestroyed()) return;
+        const alive = () => !shell.win.isDestroyed() && !!tabContents(tab);
+        const withState = (run) => () => {
+            if (!alive()) return;
+            run();
+            sendState(shell);
+        };
+        const history = () => tabHistory(tab);
+        showGuestContextMenu({
+            params,
+            window: shell.win,
+            surface: {
+                kind: 'window',
+                canGoBack: history()?.canGoBack?.() === true,
+                canGoForward: history()?.canGoForward?.() === true,
+                canPopIn: true,
+                allowDownloads: true,
+                allowOpenWindow: true
+            },
+            actions: {
+                back: withState(() => { if (history()?.canGoBack()) history().goBack(); }),
+                forward: withState(() => { if (history()?.canGoForward()) history().goForward(); }),
+                reload: withState(() => { tab.lastError = null; tabContents(tab)?.reload(); }),
+                undo: withState(() => tabContents(tab)?.undo()),
+                redo: withState(() => tabContents(tab)?.redo()),
+                cut: withState(() => tabContents(tab)?.cut()),
+                copy: withState(() => tabContents(tab)?.copy()),
+                paste: withState(() => tabContents(tab)?.paste()),
+                'select-all': withState(() => tabContents(tab)?.selectAll()),
+                'open-link': (item) => {
+                    if (alive()) createTab(shell, {
+                        url: item.url,
+                        incognito: tab.incognito,
+                        activate: true
+                    });
+                },
+                'open-link-window': (item) => {
+                    if (alive()) openExplicitWindow(shell, item.url);
+                },
+                'open-image': (item) => {
+                    if (alive()) createTab(shell, {
+                        url: item.url,
+                        incognito: tab.incognito,
+                        activate: true
+                    });
+                },
+                'open-image-window': (item) => {
+                    if (alive()) openExplicitWindow(shell, item.url);
+                },
+                'copy-link': (item) => copyGuestText(item.url),
+                'copy-image-address': (item) => copyGuestText(item.url),
+                'save-image': (item) => {
+                    if (alive()) tabContents(tab)?.downloadURL(item.url);
+                },
+                'pop-in': () => { if (alive()) popInTab(shell, tab); }
+            }
+        });
+    });
+
+    for (const event of [
+        'did-navigate',
+        'did-navigate-in-page',
+        'page-title-updated',
+        'did-start-loading',
+        'did-stop-loading',
+        'media-started-playing',
+        'media-paused'
+    ]) {
+        contents.on(event, () => {
+            if (event === 'did-navigate') tab.lastError = null;
+            if (event === 'did-navigate' || event === 'did-navigate-in-page') {
+                tab.zoom = contents.getZoomLevel?.() || 0;
+            }
+            tab.pendingUrl = contents.getURL() || tab.pendingUrl;
+            tab.title = contents.getTitle() || tab.title;
+            sendState(shell);
+        });
+    }
+    contents.on('did-fail-load', (_event, code, description, failedUrl, isMainFrame) => {
+        if (!isMainFrame || code === -3) return;
+        tab.lastError = `Could not load ${failedUrl} (${description || code})`;
+        sendState(shell);
+    });
+    contents.on('found-in-page', (_event, result) => {
+        tab.findMatches = result?.matches || 0;
+        tab.findActive = result?.activeMatchOrdinal || 0;
+        sendState(shell);
+    });
+    contents.on('zoom-changed', (_event, direction) => {
+        const step = direction === 'in' ? ZOOM_STEP : direction === 'out' ? -ZOOM_STEP : 0;
+        if (!step) return;
+        tab.zoom = clampZoomLevel(contents.getZoomLevel() + step);
+        contents.setZoomLevel(tab.zoom);
+        sendState(shell);
+    });
+    contents.on('focus', () => {
+        if (shell.activeTabId === tab.id) notifyPageActivated(shell);
+    });
+    contents.on('before-input-event', (event, input = {}) => {
+        const modifier = process.platform === 'darwin' ? input.meta : input.control;
+        if (!modifier || input.type !== 'keyDown' || input.alt) return;
+        const key = String(input.key || '').toLowerCase();
+        if (key === 'l' || key === 't' || key === 'w' || key === 'f') {
+            event.preventDefault();
+            notifyShortcut(shell, key);
+        }
+    });
+    contents.on('enter-html-full-screen', () => {
+        if (shell.activeTabId !== tab.id) {
+            try { contents.executeJavaScript('document.exitFullscreen?.()'); }
+            catch { /* page gone */ }
+            return;
+        }
+        shell.contentFullscreen = true;
+        layoutShell(shell);
+    });
+    contents.on('leave-html-full-screen', () => {
+        shell.contentFullscreen = false;
+        layoutShell(shell);
+    });
+
+    void identityReady.then(() => {
+        if (!tabContents(tab)) return;
+        const target = sanitizeBrowserUrl(tab.pendingUrl || '');
+        if (target) loadTabUrl(tab, target);
+        sendState(shell);
+    });
+}
+
+function ensureTabView(tab) {
+    if (tab.view) return tab.view;
+    const shell = tab.shell;
+    const view = new WebContentsView({
+        webPreferences: {
+            nodeIntegration: false,
+            contextIsolation: true,
+            sandbox: true,
+            partition: tab.partition,
+            plugins: true
+        }
+    });
+    view.setBackgroundColor('#00000000');
+    view.setVisible(tab.id === shell.activeTabId);
+    tab.view = view;
+    shell.win.contentView.addChildView(view);
+    wireTab(shell, tab);
+    if (tab.muted) view.webContents.setAudioMuted(true);
+    layoutShell(shell);
+    return view;
+}
+
+function activateTab(shell, tabId) {
+    const tab = shell.tabs.find((candidate) => candidate.id === tabId);
+    if (!tab) return false;
+    if (shell.contentFullscreen && shell.activeTabId !== tabId) {
+        try { tabContents(activeTab(shell))?.executeJavaScript('document.exitFullscreen?.()'); }
+        catch { /* old page gone */ }
+        shell.contentFullscreen = false;
+    }
+    shell.activeTabId = tab.id;
+    ensureTabView(tab);
+    for (const candidate of shell.tabs) {
+        candidate.view?.setVisible(candidate.id === tab.id);
+    }
+    layoutShell(shell);
+    sendState(shell);
+    return true;
+}
+
+function createTab(shell, {
+    url,
+    incognito = false,
+    activate = true,
+    lazy = false
+} = {}) {
+    if (shell.tabs.length >= MAX_EXTERNAL_BROWSER_TABS) return null;
+    const target = sanitizeBrowserUrl(url);
+    if (!target) return null;
+    let partition = shell.partition;
+    let ephemeralLease = null;
+    if (incognito) {
+        ephemeralLease = incognitoPartitions.acquire(shell.profileScope);
+        partition = ephemeralLease.partition;
+    }
+    const tab = {
+        id: nextTabId++,
+        shell,
+        partition,
+        ephemeralLease,
+        incognito: incognito === true,
+        pendingUrl: target,
+        title: '',
+        lastError: null,
+        blockedPopups: 0,
+        findMatches: 0,
+        findActive: 0,
+        muted: false,
+        zoom: 0,
+        view: null
+    };
+    shell.tabs.push(tab);
+    if (activate || shell.activeTabId == null) shell.activeTabId = tab.id;
+    if (!lazy && tab.id === shell.activeTabId) activateTab(shell, tab.id);
+    else sendState(shell);
+    return tab;
+}
+
+function initializeShell(shell, payload = {}) {
+    if (shell.initialized) return shellState(shell);
+    shell.initialized = true;
+    const restoredState = shell.restoreRequested
+        ? normalizeExternalBrowserRestore(payload)
+        : { tabs: [], activeIndex: 0 };
+    const restored = restoredState.tabs;
+    if (restored.length) {
+        for (const tab of shell.tabs.splice(0)) releaseTab(tab);
+        shell.activeTabId = null;
+        for (const url of restored) {
+            createTab(shell, { url, lazy: true, activate: false });
+        }
+        const index = restoredState.activeIndex;
+        shell.activeTabId = shell.tabs[index]?.id || shell.tabs[0]?.id || null;
+    }
+    if (!shell.tabs.length) {
+        createTab(shell, { url: shell.initialUrl, lazy: true, activate: false });
+        shell.activeTabId = shell.tabs[0]?.id || null;
+    }
+    activateTab(shell, shell.activeTabId);
+    return shellState(shell);
+}
+
+export function openExternalBrowser(rawUrl, opener, originId = null, options = {}) {
     const url = sanitizeBrowserUrl(rawUrl);
     if (!url) throw new Error('Only http(s) web addresses can be opened');
     if (typeof resolveShellUrl !== 'function') throw new Error('External browser windows are unavailable');
@@ -189,187 +626,48 @@ export function openExternalBrowser(rawUrl, opener, originId = null) {
         }
     });
 
-    const view = new WebContentsView({
-        webPreferences: {
-            nodeIntegration: false,
-            contextIsolation: true,
-            sandbox: true,
-            partition,
-            // Chromium's built-in PDF viewer so linked PDFs open in place.
-            plugins: true
-        }
-    });
-    // WebContentsView paints opaque white by default, which flashes over the
-    // toolbar strip during layout. BrowserView did not.
-    view.setBackgroundColor('#00000000');
-
     const shell = {
         id: nextShellId++,
         win,
-        view,
         opener,
         profileScope,
         partition,
-        pendingUrl: url,
-        lastError: null,
+        initialUrl: url,
+        restoreRequested: options.restore === true,
+        initialized: false,
+        chromeHeight: DEFAULT_CHROME_HEIGHT,
         contentFullscreen: false,
-        blockedPopups: 0
+        tabs: [],
+        activeTabId: null
     };
-    // Popups (window.open/target=_blank) never surface an id to the renderer
-    // module, so they inherit the module-opened ancestor's id. Closing that
-    // id closes the whole popup tree — a real module unload leaves nothing
-    // unmanaged behind.
     shell.originId = originId ?? shell.id;
+    createTab(shell, { url, activate: false, lazy: true });
+    shell.activeTabId = shell.tabs[0]?.id || null;
+
     shells.set(shell.id, shell);
-    // Captured now, because by the time 'closed' fires the window is destroyed
-    // and reading win.webContents throws "Object has been destroyed".
     const shellContentsId = win.webContents.id;
     shellsByWebContentsId.set(shellContentsId, shell);
     trackOpener(opener, shell);
 
-    // The shell page is trusted chrome from our own origin. It must never
-    // navigate anywhere else or open windows of its own.
     win.webContents.on('will-navigate', (event) => event.preventDefault());
     win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
     win.webContents.on('did-finish-load', () => sendState(shell));
 
-    // Browsed content stays on the web, and never reaches the local machine:
-    // Grid's backend, its WebSocket router, and Grid's own app all live on
-    // loopback, so guest-initiated navigation uses sanitizeGuestUrl while the
-    // module-initiated open above keeps sanitizeBrowserUrl.
-    //
-    // `will-navigate` alone is not enough. It does not fire for server-side
-    // redirects, so a public URL that 302s to http://localhost:312 would
-    // otherwise commit unchecked.
-    // All three take a `details` event object carrying `.url`; the positional
-    // url argument is long deprecated, and 'will-frame-navigate' never had one.
-    // Subframes are checked too — an iframe pointed at Grid's backend is
-    // exactly the case worth refusing.
-    for (const event of ['will-navigate', 'will-redirect', 'will-frame-navigate']) {
-        view.webContents.on(event, (details) => {
-            if (!sanitizeGuestUrl(details?.url)) details.preventDefault();
-        });
-    }
-    const identityReady = applyBrowsedIdentity(view.webContents, {
-        userAgent: view.webContents.getUserAgent?.() || ''
-    });
-    // Middle/ctrl-clicked links and window.open spawn another managed browser
-    // window for the same opener, subject to a per-origin cap and a token
-    // bucket so a `for(;;) window.open()` cannot carpet the desktop.
-    view.webContents.setWindowOpenHandler(({ url: targetUrl, disposition }) => {
-        if (!isMaterialPopupDisposition(disposition)) {
-            shell.blockedPopups++;
-            sendState(shell);
-            return { action: 'deny' };
-        }
-        openPopupWindow(shell, targetUrl);
-        return { action: 'deny' };
-    });
-
-    // Electron provides no default context menu for a webContents, so a
-    // right-click in the pop-out did nothing either. Same menu as the panel, so
-    // the two surfaces stay consistent.
-    view.webContents.on('context-menu', (_event, params) => {
-        const contents = shell.view?.webContents;
-        if (!shell.win || shell.win.isDestroyed() || !contents || contents.isDestroyed()) return;
-        const alive = () => !shell.win.isDestroyed()
-            && !!shell.view?.webContents && !shell.view.webContents.isDestroyed();
-        const withState = (run) => () => {
-            if (!alive()) return;
-            run();
-            sendState(shell);
-        };
-        const history = () => shell.view.webContents.navigationHistory;
-        showGuestContextMenu({
-            params,
-            window: shell.win,
-            surface: {
-                kind: 'window',
-                // Unlike a panel, a pop-out's view is never re-parented, so the
-                // guest's own history is authoritative here.
-                canGoBack: history().canGoBack(),
-                canGoForward: history().canGoForward(),
-                canPopIn: true,
-                allowDownloads: true
-            },
-            actions: {
-                back: withState(() => { if (history().canGoBack()) history().goBack(); }),
-                forward: withState(() => { if (history().canGoForward()) history().goForward(); }),
-                reload: withState(() => { shell.lastError = null; shell.view.webContents.reload(); }),
-                undo: withState(() => shell.view.webContents.undo()),
-                redo: withState(() => shell.view.webContents.redo()),
-                cut: withState(() => shell.view.webContents.cut()),
-                copy: withState(() => shell.view.webContents.copy()),
-                paste: withState(() => shell.view.webContents.paste()),
-                'select-all': withState(() => shell.view.webContents.selectAll()),
-                'open-link': (item) => { if (alive()) openPopupWindow(shell, item.url); },
-                'open-image': (item) => { if (alive()) openPopupWindow(shell, item.url); },
-                'copy-link': (item) => copyGuestText(item.url),
-                'copy-image-address': (item) => copyGuestText(item.url),
-                'save-image': (item) => { if (alive()) shell.view.webContents.downloadURL(item.url); },
-                'pop-in': () => { if (alive()) popInShell(shell); }
-            }
-        });
-    });
-
-    for (const event of ['did-navigate', 'did-navigate-in-page', 'page-title-updated',
-        'did-start-loading', 'did-stop-loading']) {
-        view.webContents.on(event, () => {
-            if (event === 'did-navigate') shell.lastError = null;
-            sendState(shell);
-        });
-    }
-    view.webContents.on('did-fail-load', (_event, code, description, failedUrl, isMainFrame) => {
-        // -3 is Chromium's benign ERR_ABORTED (e.g. a cancelled navigation).
-        if (!isMainFrame || code === -3) return;
-        shell.lastError = `Could not load ${failedUrl} (${description || code})`;
-        sendState(shell);
-    });
-    view.webContents.on('enter-html-full-screen', () => {
-        shell.contentFullscreen = true;
-        layoutShell(shell);
-    });
-    view.webContents.on('leave-html-full-screen', () => {
-        shell.contentFullscreen = false;
-        layoutShell(shell);
-    });
-
-    win.contentView.addChildView(view);
     for (const event of ['resize', 'maximize', 'unmaximize', 'enter-full-screen', 'leave-full-screen']) {
         win.on(event, () => layoutShell(shell));
     }
-    layoutShell(shell);
 
     win.once('closed', () => {
         shells.delete(shell.id);
         shellsByWebContentsId.delete(shellContentsId);
         shellsByOpener.get(opener)?.delete(shell);
-        // A child view is not destroyed with its window; close its contents
-        // explicitly or the browsed page keeps running after the window goes.
-        try { shell.view.webContents.close(); } catch { /* already gone */ }
+        for (const tab of shell.tabs.splice(0)) releaseTab(tab);
     });
 
     win.loadURL(resolveShellUrl()).catch((error) => {
         console.error('[Browser] Could not load the toolbar shell page:', error);
     });
-    void identityReady.then(() => {
-        if (!shell.view?.webContents || shell.view.webContents.isDestroyed()) return;
-        loadContentUrl(shell, url);
-    });
     return { id: shell.id, url };
-}
-
-// loadURL rejects on ordinary browsing failures (bad DNS, refused
-// connections). Route those into the shared error/state path instead of
-// leaving an unhandled rejection in the main process; did-fail-load usually
-// records the detailed error first, so don't overwrite it.
-function loadContentUrl(shell, url) {
-    shell.view.webContents.loadURL(url).catch((error) => {
-        if (!shell.lastError) {
-            shell.lastError = `Could not load ${url} (${error?.message || error})`;
-        }
-        sendState(shell);
-    });
 }
 
 export function releaseExternalBrowsersForWindow(opener) {
@@ -385,7 +683,6 @@ export function releaseExternalBrowsersForWindow(opener) {
 export function closeExternalBrowser(id, opener) {
     const shell = shells.get(id);
     if (!shell || shell.opener !== opener) return false;
-    // Close the shell and every popup it (transitively) spawned.
     for (const record of shells.values()) {
         if (record.originId !== shell.originId) continue;
         if (record.win && !record.win.isDestroyed()) record.win.close();
@@ -393,8 +690,6 @@ export function closeExternalBrowser(id, opener) {
     return true;
 }
 
-// Resolve the shell record for a toolbar IPC sender, or null when the sender
-// is not the main frame of a shell window this process created.
 function authorizedShell(event) {
     const shell = shellsByWebContentsId.get(event.sender.id);
     if (!shell) return null;
@@ -402,22 +697,52 @@ function authorizedShell(event) {
     return shell;
 }
 
+async function clearBrowserDataFor(shell) {
+    const persistent = prepareBrowserSession(shell.partition);
+    await clearSessionData(persistent, { strict: true });
+    const incognito = incognitoPartitions.current(shell.profileScope);
+    if (incognito) await clearSessionData(incognito.session, { strict: true });
+    let reloaded = 0;
+    for (const record of shells.values()) {
+        if (record.profileScope !== shell.profileScope) continue;
+        for (const tab of record.tabs) {
+            const contents = tabContents(tab);
+            if (!contents) continue;
+            tab.lastError = null;
+            contents.reload();
+            reloaded++;
+        }
+        sendState(record);
+    }
+    return { cleared: true, reloaded };
+}
+
 export function setupExternalBrowserWindows({
     resolveShellUrl: resolver,
     authorizedGridWindow,
     browserProfileForWindow,
-    hardenBrowsedSession
+    hardenBrowsedSession,
+    onBrowsedDownload = null
 }) {
     resolveShellUrl = resolver;
     hardenSession = hardenBrowsedSession;
     profileForWindow = browserProfileForWindow;
+    onDownload = onBrowsedDownload;
+    incognitoPartitions = createEphemeralPartitionPool({
+        createPartition: (scope) => incognitoExternalBrowserPartition(
+            scope,
+            crypto.randomBytes(24).toString('base64url')
+        ),
+        prepare: prepareBrowserSession,
+        clear: (ses) => clearSessionData(ses)
+    });
 
-    // The Grid renderer's narrow bridge: open/close a browser window. URLs
-    // are re-validated here; the renderer's own normalization is only UX.
     ipcMain.handle('grid:browser-open', (event, payload = {}) => {
         const opener = authorizedGridWindow(event);
         if (!opener) throw new Error('Browser window request is not authorized');
-        return openExternalBrowser(payload.url, opener);
+        return openExternalBrowser(payload.url, opener, null, {
+            restore: payload.restore === true
+        });
     });
 
     ipcMain.handle('grid:browser-close', (event, payload = {}) => {
@@ -426,40 +751,133 @@ export function setupExternalBrowserWindows({
         return { closed: closeExternalBrowser(payload.id, opener) };
     });
 
-    // Toolbar commands from a shell window's own chrome page.
-    ipcMain.handle('grid:browser-shell-command', (event, payload = {}) => {
+    ipcMain.handle('grid:browser-shell-command', async (event, payload = {}) => {
         const shell = authorizedShell(event);
         if (!shell) throw new Error('Browser command is not authorized');
-        const contents = shell.view?.webContents;
-        if (!contents || contents.isDestroyed()) return shellState(shell);
+        if (payload.action === 'initialize') return initializeShell(shell, payload);
+        if (!shell.initialized) initializeShell(shell);
+        const tab = activeTab(shell);
+        const contents = tabContents(tab);
+
         switch (payload.action) {
+            case 'new-tab':
+                createTab(shell, {
+                    url: sanitizeBrowserUrl(payload.url) || shell.initialUrl,
+                    activate: payload.activate !== false
+                });
+                break;
+            case 'new-incognito-tab':
+                createTab(shell, {
+                    url: sanitizeBrowserUrl(payload.url) || shell.initialUrl,
+                    incognito: true,
+                    activate: payload.activate !== false
+                });
+                break;
+            case 'activate-tab':
+                activateTab(shell, Number(payload.tabId));
+                break;
+            case 'close-tab':
+                closeTab(shell, Number(payload.tabId));
+                break;
+            case 'move-tab':
+                moveTab(shell, Number(payload.tabId), Number(payload.index));
+                break;
             case 'navigate': {
                 const url = resolveBrowserInput(payload.url);
-                if (url) {
-                    shell.lastError = null;
-                    loadContentUrl(shell, url);
+                if (url && tab) {
+                    ensureTabView(tab);
+                    loadTabUrl(tab, url);
                 }
                 break;
             }
             case 'back':
-                if (contents.navigationHistory.canGoBack()) contents.navigationHistory.goBack();
+                if (tabHistory(tab)?.canGoBack()) tabHistory(tab).goBack();
                 break;
             case 'forward':
-                if (contents.navigationHistory.canGoForward()) contents.navigationHistory.goForward();
+                if (tabHistory(tab)?.canGoForward()) tabHistory(tab).goForward();
                 break;
+            case 'go-history': {
+                const index = Number(payload.index);
+                const entries = tabHistory(tab)?.getAllEntries?.() || [];
+                if (Number.isInteger(index) && index >= 0 && index < entries.length) {
+                    tabHistory(tab).goToIndex(index);
+                }
+                break;
+            }
             case 'reload':
-                shell.lastError = null;
-                contents.reload();
+                if (contents) {
+                    tab.lastError = null;
+                    contents.reload();
+                }
                 break;
             case 'stop':
-                contents.stop();
+                contents?.stop();
                 break;
+            case 'set-muted':
+                {
+                    const target = shell.tabs.find(
+                        (candidate) => candidate.id === Number(payload.tabId)
+                    ) || tab;
+                    const targetContents = tabContents(target);
+                    if (target) {
+                        target.muted = payload.muted === true;
+                        targetContents?.setAudioMuted(target.muted);
+                    }
+                }
+                break;
+            case 'find': {
+                const query = typeof payload.query === 'string' ? payload.query.slice(0, 200) : '';
+                if (!query) contents?.stopFindInPage('clearSelection');
+                else contents?.findInPage(query, {
+                    forward: payload.forward !== false,
+                    findNext: !payload.step
+                });
+                break;
+            }
+            case 'stop-find':
+                contents?.stopFindInPage('clearSelection');
+                if (tab) {
+                    tab.findMatches = 0;
+                    tab.findActive = 0;
+                }
+                break;
+            case 'set-zoom':
+                if (contents && Number.isFinite(Number(payload.level))) {
+                    tab.zoom = clampZoomLevel(payload.level);
+                    contents.setZoomLevel(tab.zoom);
+                }
+                break;
+            case 'new-window': {
+                const opened = openExplicitWindow(
+                    shell,
+                    sanitizeBrowserUrl(payload.url) || contents?.getURL() || tab?.pendingUrl
+                );
+                if (!opened && tab) {
+                    tab.lastError = 'Could not open a new browser window';
+                }
+                break;
+            }
             case 'pop-in':
-                if (popInShell(shell)) return shellState(shell);
+                popInTab(shell, tab);
                 break;
+            case 'clear-data': {
+                const cleared = await clearBrowserDataFor(shell);
+                return { ...shellState(shell), ...cleared };
+            }
+            case 'chrome-height': {
+                const height = Number(payload.height);
+                if (Number.isFinite(height)) {
+                    shell.chromeHeight = Math.round(
+                        Math.min(MAX_CHROME_HEIGHT, Math.max(MIN_CHROME_HEIGHT, height))
+                    );
+                    layoutShell(shell);
+                }
+                break;
+            }
             default:
                 break;
         }
+        sendState(shell);
         return shellState(shell);
     });
 }

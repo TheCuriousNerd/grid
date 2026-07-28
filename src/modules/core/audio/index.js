@@ -38,7 +38,7 @@ export default {
             if (this.manager?.listenerPolicy === 'active-camera') this.manager.setup();
         });
 
-        // Settings → Sound. The levels are kept in memory and patched from the
+        // Settings → Hardware → Sound. The levels are kept in memory and patched from the
         // event rather than re-read from storage, so dragging a slider is
         // audible before the write lands.
         this._onSettingChanged = (detail = {}) => {
@@ -167,7 +167,7 @@ export default {
         },
 
         // Whether this runtime can route Grid's audio to a chosen device at
-        // all. Settings → Sound asks before offering the control.
+        // all. Settings → Hardware → Sound asks before offering the control.
         canSelectOutputDevice() {
             return typeof this.manager?.listener?.context?.setSinkId === 'function';
         }

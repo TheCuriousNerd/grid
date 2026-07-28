@@ -43,7 +43,8 @@ import {
 import { isMaterialPopupDisposition, takePopupToken } from '../electron/browser-popup-policy.js';
 import {
     createBrowsedSessionHardener,
-    normalizeBrowsedUserAgent
+    normalizeBrowsedUserAgent,
+    supportsBrowsedDisplayLoopback
 } from '../electron/browser-session.js';
 import {
     chromeUserAgentMetadata,
@@ -52,6 +53,7 @@ import {
 import { createEphemeralPartitionPool } from '../electron/browser-partition-pool.js';
 import {
     externalBrowserPartition,
+    incognitoExternalBrowserPartition,
     incognitoPanelPartition,
     normalizeBrowserProfileScope,
     persistentPanelPartition
@@ -64,6 +66,12 @@ import {
 import { startServer } from '../server/server.js';
 
 process.env.GRID_DISABLE_P2P = 'true';
+
+test('display capture offers Electron loopback audio only on Windows', () => {
+    assert.equal(supportsBrowsedDisplayLoopback('win32'), true);
+    assert.equal(supportsBrowsedDisplayLoopback('darwin'), false);
+    assert.equal(supportsBrowsedDisplayLoopback('linux'), false);
+});
 
 test('loopback detection sees through every spelling of the local machine', () => {
     for (const hostname of [
@@ -145,7 +153,11 @@ function fakeSession() {
         setPermissionRequestHandler(fn) { calls.permissionRequest++; this.permission = fn; },
         setPermissionCheckHandler(fn) { calls.permissionCheck++; this.check = fn; },
         setDevicePermissionHandler(fn) { calls.device++; this.device = fn; },
-        setDisplayMediaRequestHandler(fn) { calls.displayMedia++; this.display = fn; },
+        setDisplayMediaRequestHandler(fn, options) {
+            calls.displayMedia++;
+            this.display = fn;
+            this.displayOptions = options;
+        },
         on(event, fn) { listeners.set(event, fn); },
         webRequest: {
             onBeforeRequest(fn) { calls.before++; this.handler = fn; },
@@ -243,6 +255,15 @@ test('browser partitions are stable per profile and isolated across profiles', (
     assert.notEqual(
         incognitoPanelPartition(first, 'epoch-token-a'),
         incognitoPanelPartition(first, 'epoch-token-b')
+    );
+    assert.notEqual(
+        incognitoExternalBrowserPartition(first, 'epoch-token-a'),
+        incognitoExternalBrowserPartition(first, 'epoch-token-b')
+    );
+    assert.notEqual(
+        incognitoExternalBrowserPartition(first, 'epoch-token-a'),
+        incognitoPanelPartition(first, 'epoch-token-a'),
+        'panel and desktop incognito jars never meet'
     );
     assert.equal(normalizeBrowserProfileScope('bad'), null);
 });
@@ -361,12 +382,22 @@ test('session hardening is memoized per partition, not globally', () => {
     assert.equal(first, harden('persist:one'));
 });
 
-test('session policy knobs match what each browsed surface needs', () => {
+test('session policy knobs match what each browsed surface needs', async () => {
     const made = new Map();
+    const mediaPrompts = [];
+    const displayPrompts = [];
     const harden = createBrowsedSessionHardener({
         fromPartition(partition) {
             if (!made.has(partition)) made.set(partition, fakeSession());
             return made.get(partition);
+        },
+        async requestMediaPermission(request) {
+            mediaPrompts.push(request);
+            return request.origin !== 'https://blocked.example';
+        },
+        async requestDisplayMedia(request) {
+            displayPrompts.push(request);
+            return { video: { id: 'screen:1:0', name: 'Screen 1' } };
         }
     });
 
@@ -374,13 +405,132 @@ test('session policy knobs match what each browsed surface needs', () => {
     // (its content view runs Chromium's PDF plugin, and browsing a local dev
     // server through it is supported).
     const popout = harden('persist:popout', {
-        allowFullscreen: true, blockLoopback: false, denyDownloads: false, restrictSchemes: false
+        allowFullscreen: true, allowMicrophone: true, allowCamera: true,
+        allowDisplayCapture: true,
+        blockLoopback: false, denyDownloads: false, restrictSchemes: false
     });
     assert.equal(popout.listeners.has('will-download'), false);
     assert.equal(popout.calls.before, 0);
     let granted = null;
     popout.permission(null, 'fullscreen', (value) => { granted = value; });
     assert.equal(granted, true);
+    popout.permission(
+        { getURL: () => 'https://calls.example/room' },
+        'media',
+        (value) => { granted = value; },
+        { mediaTypes: ['audio'], requestingUrl: 'https://calls.example/room' }
+    );
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(granted, true);
+    assert.equal(mediaPrompts.length, 1);
+    granted = null;
+    popout.permission(
+        null,
+        'media',
+        (value) => { granted = value; },
+        { mediaTypes: ['audio'], requestingUrl: 'https://calls.example/another-room' }
+    );
+    assert.equal(granted, true, 'an allowed origin does not prompt again this session');
+    assert.equal(mediaPrompts.length, 1);
+    assert.equal(mediaPrompts[0].origin, 'https://calls.example');
+    assert.deepEqual(mediaPrompts[0].mediaTypes, ['audio']);
+    assert.equal(
+        popout.check(null, 'media', 'https://calls.example', { mediaType: 'audio' }),
+        true,
+        'the allowed origin can keep using its microphone in this session'
+    );
+    assert.equal(
+        popout.check(null, 'media', 'https://other.example', { mediaType: 'audio' }),
+        false,
+        'a grant never crosses origins'
+    );
+    // Camera gets its own grant. Once audio and video are both granted, a mixed
+    // call request proceeds without a third prompt.
+    popout.permission(
+        null,
+        'media',
+        (value) => { granted = value; },
+        { mediaTypes: ['video'], requestingUrl: 'https://calls.example/room' }
+    );
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(granted, true);
+    assert.equal(mediaPrompts.length, 2);
+    assert.deepEqual(mediaPrompts[1].mediaTypes, ['video']);
+    assert.equal(
+        popout.check(null, 'media', 'https://calls.example', { mediaType: 'video' }),
+        true
+    );
+    popout.permission(
+        null,
+        'media',
+        (value) => { granted = value; },
+        { mediaTypes: ['audio', 'video'], requestingUrl: 'https://calls.example/room' }
+    );
+    assert.equal(granted, true);
+    assert.equal(mediaPrompts.length, 2);
+
+    // A fresh origin requesting both devices gets one combined local decision.
+    popout.permission(
+        null,
+        'media',
+        (value) => { granted = value; },
+        { mediaTypes: ['audio', 'video'], requestingUrl: 'https://meeting.example/room' }
+    );
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(granted, true);
+    assert.deepEqual(mediaPrompts.at(-1).mediaTypes, ['audio', 'video']);
+
+    // Empty and unknown media requests fail closed.
+    for (const mediaTypes of [[], undefined, ['audio', 'speaker']]) {
+        granted = null;
+        popout.permission(
+            null,
+            'media',
+            (value) => { granted = value; },
+            { mediaTypes, requestingUrl: 'https://calls.example/room' }
+        );
+        assert.equal(granted, false, JSON.stringify(mediaTypes));
+    }
+    assert.equal(mediaPrompts.length, 3);
+
+    // Display capture is a separate, gesture-bound source picker.
+    let displayStreams = null;
+    popout.display({
+        securityOrigin: 'https://calls.example',
+        userGesture: false,
+        videoRequested: true,
+        audioRequested: true
+    }, (value) => { displayStreams = value; });
+    assert.deepEqual(displayStreams, {}, 'a script-only display request never opens the picker');
+    popout.display({
+        securityOrigin: 'https://calls.example',
+        userGesture: true,
+        videoRequested: true,
+        audioRequested: true
+    }, (value) => { displayStreams = value; });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(displayStreams, { video: { id: 'screen:1:0', name: 'Screen 1' } });
+    assert.equal(displayPrompts.length, 1);
+    assert.equal(popout.displayOptions.useSystemPicker, true);
+
+    const deniedMicrophone = harden('persist:denied-microphone', { allowMicrophone: true });
+    deniedMicrophone.permission(
+        null,
+        'media',
+        (value) => { granted = value; },
+        { mediaTypes: ['audio'], requestingUrl: 'https://blocked.example/call' }
+    );
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(granted, false);
+    assert.equal(mediaPrompts.length, 4);
+    deniedMicrophone.permission(
+        null,
+        'media',
+        (value) => { granted = value; },
+        { mediaTypes: ['audio'], requestingUrl: 'https://blocked.example/retry' }
+    );
+    assert.equal(granted, false, 'a blocked site cannot spam native permission dialogs');
+    assert.equal(mediaPrompts.length, 4);
 
     // Every knob is independent, so a surface that refuses fullscreen still gets
     // the rest of the hardening. (The real panel now GRANTS fullscreen and
@@ -804,18 +954,23 @@ test('the guest context menu offers a link group only for a URL a guest may open
     // written to the clipboard and handed to the window opener.
     const template = buildGuestMenuTemplate({ linkURL: 'example.com/x' }, PANEL_SURFACE);
     assert.equal(menuItem(template, GUEST_MENU_ITEM.OPEN_LINK).url, 'https://example.com/x');
+    assert.equal(menuItem(template, GUEST_MENU_ITEM.OPEN_LINK).label, 'Open link in new tab');
+    assert.equal(
+        menuItem(template, GUEST_MENU_ITEM.OPEN_LINK_WINDOW).label,
+        'Open link in new browser window'
+    );
     assert.equal(menuItem(template, GUEST_MENU_ITEM.COPY_LINK).url, 'https://example.com/x');
-    // Deliberately no "open in a new panel": a panel is placeable geometry, and
-    // the popup handler already refuses to let a page mint one.
+    // A tab stays inside the existing panel; page content still cannot mint
+    // another placeable panel in the user's world.
     assert.equal(menuIds(template).some((id) => /panel/.test(id)), false);
 });
 
-test('a shared guest cannot escape its temporary session through external-open menu items', () => {
+test('a shared guest opens links as tabs without escaping its temporary session', () => {
     const surface = {
         ...PANEL_SURFACE,
         canPopOut: false,
         allowDownloads: false,
-        allowExternalOpen: false
+        allowOpen: true
     };
     const template = buildGuestMenuTemplate({
         linkURL: 'https://example.com/account',
@@ -823,8 +978,16 @@ test('a shared guest cannot escape its temporary session through external-open m
         hasImageContents: true,
         srcURL: 'https://example.com/private.png'
     }, surface);
-    assert.equal(menuItem(template, GUEST_MENU_ITEM.OPEN_LINK), undefined);
-    assert.equal(menuItem(template, GUEST_MENU_ITEM.OPEN_IMAGE), undefined);
+    assert.equal(menuItem(template, GUEST_MENU_ITEM.OPEN_LINK).label, 'Open link in new tab');
+    assert.equal(menuItem(template, GUEST_MENU_ITEM.OPEN_IMAGE).label, 'Open image in new tab');
+    assert.equal(
+        menuItem(template, GUEST_MENU_ITEM.OPEN_LINK_WINDOW).label,
+        'Open link in new browser window'
+    );
+    assert.equal(
+        menuItem(template, GUEST_MENU_ITEM.OPEN_IMAGE_WINDOW).label,
+        'Open image in new browser window'
+    );
     assert.equal(menuItem(template, GUEST_MENU_ITEM.POP_OUT), undefined);
     assert.equal(menuItem(template, GUEST_MENU_ITEM.SAVE_IMAGE), undefined);
     assert.notEqual(menuItem(template, GUEST_MENU_ITEM.COPY_LINK), undefined);
@@ -835,6 +998,10 @@ test('the image group needs a real image, and Save obeys the download policy', (
     const image = { mediaType: 'image', hasImageContents: true, srcURL: 'https://cdn.example/a.png' };
     const shown = buildGuestMenuTemplate(image, PANEL_SURFACE);
     assert.equal(menuItem(shown, GUEST_MENU_ITEM.OPEN_IMAGE).url, 'https://cdn.example/a.png');
+    assert.equal(
+        menuItem(shown, GUEST_MENU_ITEM.OPEN_IMAGE_WINDOW).url,
+        'https://cdn.example/a.png'
+    );
     assert.equal(menuItem(shown, GUEST_MENU_ITEM.COPY_IMAGE_ADDRESS).url, 'https://cdn.example/a.png');
     assert.equal(menuItem(shown, GUEST_MENU_ITEM.SAVE_IMAGE).url, 'https://cdn.example/a.png');
 
@@ -909,6 +1076,32 @@ test('each browsed surface offers only its own handoff', () => {
     });
     assert.notEqual(menuItem(popOut, GUEST_MENU_ITEM.POP_IN), undefined);
     assert.equal(menuItem(popOut, GUEST_MENU_ITEM.POP_OUT), undefined);
+});
+
+test('a desktop browser context menu offers both a tab and an explicit window', () => {
+    const template = buildGuestMenuTemplate({
+        linkURL: 'https://example.com/page',
+        mediaType: 'image',
+        hasImageContents: true,
+        srcURL: 'https://example.com/image.png'
+    }, {
+        kind: 'window',
+        canGoBack: false,
+        canGoForward: false,
+        canPopIn: true,
+        allowDownloads: true,
+        allowOpenWindow: true
+    });
+    assert.equal(menuItem(template, GUEST_MENU_ITEM.OPEN_LINK).label, 'Open link in new tab');
+    assert.equal(
+        menuItem(template, GUEST_MENU_ITEM.OPEN_LINK_WINDOW).label,
+        'Open link in new browser window'
+    );
+    assert.equal(menuItem(template, GUEST_MENU_ITEM.OPEN_IMAGE).label, 'Open image in new tab');
+    assert.equal(
+        menuItem(template, GUEST_MENU_ITEM.OPEN_IMAGE_WINDOW).label,
+        'Open image in new browser window'
+    );
 });
 
 test('no menu descriptor ever carries a role', () => {
