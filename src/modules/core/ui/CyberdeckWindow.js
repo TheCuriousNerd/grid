@@ -692,10 +692,9 @@ async function candidateFromModuleDrop(snapshot) {
  * - Avatar: layered disc design, color, display name,
  *   first/third-person camera switching, Walk/Fly movement, and field-of-view
  *   controls.
- * - Settings: everything the Escape menu used to hold, in three sub-tabs
- *   (SettingsView.js) — General (keybind editor plus controls, visual
- *   effects, selection colors, placement, inventory, object deletion, and
- *   the startup space), Widgets, and Module Settings.
+ * - Settings: everything the Escape menu used to hold, in five sub-tabs
+ *   (SettingsView.js) — General, Keybinds, Hardware (Sound and Camera),
+ *   Widgets, and Module Settings.
  * - Modules: the runtime module manager — every loaded module with its
  *   live state, core modules marked ⬢, enable/disable/reload controls,
  *   uninstall for external modules, and install-from-URL. Rows drag out

@@ -1,7 +1,7 @@
 /**
  * The device's sound preferences: what you hear, and how you talk.
  *
- * Settings → Sound writes these keys through core.storage; core.audio and
+ * Settings → Hardware → Sound writes these keys through core.storage; core.audio and
  * core.voice read them back. They live here rather than beside the pane that
  * edits them because both of those modules need the keys and the normalizing,
  * and neither should have to import a DOM builder to get them.

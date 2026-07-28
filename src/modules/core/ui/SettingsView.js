@@ -7,7 +7,7 @@
  *              (controls, visual effects, selection colors, placement,
  *              inventory, deletion, startup space)
  *   keybinds — the key layout, one row per action
- *   sound    — output levels, audio devices, and how the microphone transmits
+ *   hardware — sound levels/devices, voice transmission, and camera testing
  *   widgets  — visibility and placement for managed screen widgets
  *   modules  — settings contributed by installed modules through
  *              core.ui's registerSettingsSection
@@ -22,7 +22,7 @@
  */
 
 import { formatKeyName } from './HelpContent.js';
-import { createSoundPane } from './SoundSettings.js';
+import { createHardwarePane } from './SoundSettings.js';
 import {
     DEFAULT_SELECTION_DRAG_COLOR,
     DEFAULT_SELECTION_HIGHLIGHT_COLOR,
@@ -60,7 +60,7 @@ const PROTECTED_ACTIONS = new Map([
 const SETTINGS_TABS = [
     ['general', 'General'],
     ['keybinds', 'Keybinds'],
-    ['sound', 'Sound'],
+    ['hardware', 'Hardware'],
     ['widgets', 'Widgets'],
     ['modules', 'Module Settings']
 ];
@@ -88,7 +88,12 @@ export function createSettingsView(grid, {
     ensureSettingsStyles();
     const root = document.createElement('div');
     root.className = 'cyb-settings';
-    let current = SETTINGS_TABS.some(([id]) => id === initialTab) ? initialTab : 'general';
+    // Older placed Cyberdecks serialized `sound`; treat it as the renamed tab
+    // and report the canonical id so the next persistence pass migrates it.
+    const normalizeTab = (id) => id === 'sound'
+        ? 'hardware'
+        : (SETTINGS_TABS.some(([tabId]) => tabId === id) ? id : 'general');
+    let current = normalizeTab(initialTab);
     let pane = null;
 
     const strip = document.createElement('div');
@@ -100,7 +105,7 @@ export function createSettingsView(grid, {
     const buttons = new Map();
 
     const render = (id) => {
-        current = SETTINGS_TABS.some(([tabId]) => tabId === id) ? id : 'general';
+        current = normalizeTab(id);
         for (const [tabId, tabButton] of buttons) {
             const active = tabId === current;
             tabButton.className = 'cyb-subtab' + (active ? ' active' : '');
@@ -113,7 +118,7 @@ export function createSettingsView(grid, {
         pane?._dispose?.();
         body.innerHTML = '';
         pane = current === 'keybinds' ? createKeybindsPane(grid, { notify, onCaptureChange })
-            : current === 'sound' ? createSoundPane(grid, { notify })
+            : current === 'hardware' ? createHardwarePane(grid, { notify })
                 : current === 'widgets' ? createWidgetsPane(grid)
                     : current === 'modules' ? createModuleSettingsPane(grid, { notify })
                         : createGeneralPane(grid, { notify });
@@ -977,6 +982,14 @@ export function ensureSettingsStyles() {
         }
         .cyb-settings-module-body { display:flex;flex-direction:column;gap:8px;min-width:0; }
 
+        .cyb-hardware-group {
+            display:flex;flex-direction:column;gap:12px;padding:12px;
+            border:1px solid rgba(255,255,255,0.1);border-radius:10px;
+            background:rgba(255,255,255,0.025);
+        }
+        .cyb-hardware-group-heading {
+            font-size:14px;font-weight:650;color:#fff;letter-spacing:0.01em;
+        }
         .cyb-sound-slider { flex:0 0 auto;width:130px;max-width:45%;cursor:pointer;accent-color:#6366f1; }
         .cyb-sound-level {
             flex:0 0 auto;min-width:38px;text-align:right;font-size:11px;
@@ -984,6 +997,16 @@ export function ensureSettingsStyles() {
         }
         .cyb-sound-device { max-width:52%; }
         .cyb-sound-ptt-key[hidden] { display:none; }
+        .cyb-hardware-camera-test {
+            flex:0 0 auto;padding:6px 10px;border:1px solid #3f3f46;border-radius:6px;
+            background:#202331;color:#fff;font:inherit;font-size:11px;cursor:pointer;
+        }
+        .cyb-hardware-camera-test:disabled { opacity:0.45;cursor:default; }
+        .cyb-hardware-camera-preview {
+            display:block;width:100%;max-height:260px;object-fit:contain;background:#050608;
+            border:1px solid rgba(255,255,255,0.12);border-radius:8px;
+        }
+        .cyb-hardware-camera-preview[hidden] { display:none; }
 
         .cyb-keybind-list { display:flex;flex-direction:column;gap:6px; }
         .cyb-keybind-reset { align-self:flex-start; }
