@@ -405,6 +405,14 @@ Hook points wired into the core today:
   owner is refused without `replace: true`, sections are purged on owner
   unload, and an old disposer cannot remove a newer replacement. Use a
   namespaced id and feed the returned disposer to `ctx.use()`.
+- **Module actions** (`ui.api.registerModuleAction(action, { owner })`):
+  launcher entries on the owner's Cyberdeck → Modules row — the top action is
+  the row's launch button and all of them fill the row's right-click menu.
+  Same contract as settings sections (foreign-only, reload-carried,
+  owner-purged, token-aware disposers), and an action only runs while its
+  owner is ACTIVE: a paused module keeps its registrations but its row stops
+  offering them. Registrations are bounded to 12 per owner and refused past
+  the bound, so every accepted action stays reachable from the menu.
 - **Key bindings**: rebinding a key that maps to a different action logs a
   warning instead of silently hijacking it.
 
