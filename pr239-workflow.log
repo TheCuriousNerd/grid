@@ -4,7 +4,7 @@ npm warn deprecated inflight@1.0.6: This module is not supported, and leaks memo
 npm warn deprecated glob@7.2.3: Old versions of glob are not supported, and contain widely publicized security vulnerabilities, which have been fixed in the current version. Please update. Support for old versions may be purchased (at exorbitant rates) by contacting i@izs.me
 npm warn deprecated boolean@3.2.0: Package no longer supported. Contact Support at https://www.npmjs.com/support for more info.
 
-added 379 packages, and audited 380 packages in 9s
+added 379 packages, and audited 380 packages in 11s
 
 76 packages are looking for funding
   run `npm fund` for details
@@ -24,528 +24,515 @@ TAP version 13
 # Subtest: loopback detection sees through every spelling of the local machine
 ok 1 - loopback detection sees through every spelling of the local machine
   ---
-  duration_ms: 2.989159
+  duration_ms: 2.042426
   type: 'test'
   ...
 # Subtest: guest navigation refuses the local machine while module-initiated opens keep it
 ok 2 - guest navigation refuses the local machine while module-initiated opens keep it
   ---
-  duration_ms: 0.72747
+  duration_ms: 0.494446
   type: 'test'
   ...
 # Subtest: sign-in-sized redirect URLs pass; only the runaway bound refuses
 ok 3 - sign-in-sized redirect URLs pass; only the runaway bound refuses
   ---
-  duration_ms: 0.396962
+  duration_ms: 0.284343
   type: 'test'
   ...
 # Subtest: a browsed session advertises a Chrome UA with the embedder tokens gone
 ok 4 - a browsed session advertises a Chrome UA with the embedder tokens gone
   ---
-  duration_ms: 1.077956
+  duration_ms: 0.827781
   type: 'test'
   ...
 # Subtest: a browsed guest presents one Chrome identity, string and metadata agreeing
 ok 5 - a browsed guest presents one Chrome identity, string and metadata agreeing
   ---
-  duration_ms: 1.435724
+  duration_ms: 1.020702
   type: 'test'
   ...
 # Subtest: browser partitions are stable per profile and isolated across profiles
 ok 6 - browser partitions are stable per profile and isolated across profiles
   ---
-  duration_ms: 1.090188
+  duration_ms: 0.821518
   type: 'test'
   ...
 # Subtest: the last incognito lease retires its epoch before asynchronous cleanup
-not ok 7 - the last incognito lease retires its epoch before asynchronous cleanup
+ok 7 - the last incognito lease retires its epoch before asynchronous cleanup
   ---
-  duration_ms: 0.911344
+  duration_ms: 0.548708
   type: 'test'
-  location: '/home/runner/work/grid/grid/test/browser-panels.test.mjs:250:1'
-  failureType: 'testCodeFailure'
-  error: 'finishCleanup is not a function'
-  code: 'ERR_TEST_FAILURE'
-  name: 'TypeError'
-  stack: |-
-    TestContext.<anonymous> (file:///home/runner/work/grid/grid/test/browser-panels.test.mjs:268:5)
-    Test.runInAsyncScope (node:async_hooks:214:14)
-    Test.run (node:internal/test_runner/test:1047:25)
-    Test.processPendingSubtests (node:internal/test_runner/test:744:18)
-    Test.postRun (node:internal/test_runner/test:1173:19)
-    Test.run (node:internal/test_runner/test:1101:12)
-    async Test.processPendingSubtests (node:internal/test_runner/test:744:7)
   ...
 # Subtest: the passkey account menu is bounded, filtered, and routes the chosen credential
 ok 8 - the passkey account menu is bounded, filtered, and routes the chosen credential
   ---
-  duration_ms: 0.616402
+  duration_ms: 0.468628
   type: 'test'
   ...
 # Subtest: the Touch ID authenticator is configured only where it can function
 ok 9 - the Touch ID authenticator is configured only where it can function
   ---
-  duration_ms: 1.600272
+  duration_ms: 1.52129
   type: 'test'
   ...
 # Subtest: session hardening is memoized per partition, not globally
 ok 10 - session hardening is memoized per partition, not globally
   ---
-  duration_ms: 0.777965
+  duration_ms: 0.789339
   type: 'test'
   ...
 # Subtest: session policy knobs match what each browsed surface needs
 ok 11 - session policy knobs match what each browsed surface needs
   ---
-  duration_ms: 0.994419
+  duration_ms: 0.656079
   type: 'test'
   ...
 # Subtest: the popup brake limits the rate, not just the count
 ok 12 - the popup brake limits the rate, not just the count
   ---
-  duration_ms: 0.536523
+  duration_ms: 0.368129
   type: 'test'
   ...
 # Subtest: a surface token survives every re-attach a placed panel causes
 ok 13 - a surface token survives every re-attach a placed panel causes
   ---
-  duration_ms: 0.691753
+  duration_ms: 0.582261
   type: 'test'
   ...
 # Subtest: surface authorization checks window, panel and renderer generation
 ok 14 - surface authorization checks window, panel and renderer generation
   ---
-  duration_ms: 0.514633
+  duration_ms: 0.367038
   type: 'test'
   ...
 # Subtest: the registry enumerates live records for whole-jar operations
 ok 15 - the registry enumerates live records for whole-jar operations
   ---
-  duration_ms: 0.300732
+  duration_ms: 0.207268
   type: 'test'
   ...
 # Subtest: surface caps are enforced per window and globally
 ok 16 - surface caps are enforced per window and globally
   ---
-  duration_ms: 0.361436
+  duration_ms: 0.294131
   type: 'test'
   ...
 # Subtest: a detached surface is reaped only after it fails to come back
 ok 17 - a detached surface is reaped only after it fails to come back
   ---
-  duration_ms: 0.359662
+  duration_ms: 0.254126
   type: 'test'
   ...
 # Subtest: panel history is kept by Grid, because the guest loses its own on placement
 ok 18 - panel history is kept by Grid, because the guest loses its own on placement
   ---
-  duration_ms: 0.389539
+  duration_ms: 0.257562
   type: 'test'
   ...
 # Subtest: only Grid chords are taken from a focused guest, and only as a whole key
 ok 19 - only Grid chords are taken from a focused guest, and only as a whole key
   ---
-  duration_ms: 0.502019
+  duration_ms: 0.340067
   type: 'test'
   ...
 # Subtest: guest preferences and attach params are forced, not merely defaulted
 ok 20 - guest preferences and attach params are forced, not merely defaulted
   ---
-  duration_ms: 0.396721
+  duration_ms: 0.245991
   type: 'test'
   ...
-# Machine ID: ms4nr6lfd7xxa0j396a
+# Machine ID: ms4nu7e5wn6iey5g4zp
 # Grid Server running on port 4400
-# Storage backend: /tmp/grid-browser-guards-Z37f3u
+# Storage backend: /tmp/grid-browser-guards-sntOD0
 # [P2P] Disabled by GRID_DISABLE_P2P
 # Subtest: the backend accepts renderer sockets only, and refuses a rebound Host
 ok 21 - the backend accepts renderer sockets only, and refuses a rebound Host
   ---
-  duration_ms: 479.332402
+  duration_ms: 112.097
   type: 'test'
   ...
 # Subtest: the guest context menu offers a link group only for a URL a guest may open
 ok 22 - the guest context menu offers a link group only for a URL a guest may open
   ---
-  duration_ms: 0.806317
+  duration_ms: 0.844882
   type: 'test'
   ...
 # Subtest: a shared guest cannot escape its temporary session through external-open menu items
 ok 23 - a shared guest cannot escape its temporary session through external-open menu items
   ---
-  duration_ms: 0.259665
+  duration_ms: 0.280135
   type: 'test'
   ...
 # Subtest: the image group needs a real image, and Save obeys the download policy
 ok 24 - the image group needs a real image, and Save obeys the download policy
   ---
-  duration_ms: 0.345646
+  duration_ms: 0.376856
   type: 'test'
   ...
 # Subtest: edit items keep a stable shape and take enablement from the renderer
 ok 25 - edit items keep a stable shape and take enablement from the renderer
   ---
-  duration_ms: 0.274774
+  duration_ms: 0.253044
   type: 'test'
   ...
 # Subtest: back and forward come from the surface, never from the page
 ok 26 - back and forward come from the surface, never from the page
   ---
-  duration_ms: 0.186859
+  duration_ms: 0.190386
   type: 'test'
   ...
 # Subtest: each browsed surface offers only its own handoff
 ok 27 - each browsed surface offers only its own handoff
   ---
-  duration_ms: 0.174847
+  duration_ms: 0.17624
   type: 'test'
   ...
 # Subtest: no menu descriptor ever carries a role
 ok 28 - no menu descriptor ever carries a role
   ---
-  duration_ms: 0.596445
+  duration_ms: 0.634198
   type: 'test'
   ...
 # Subtest: page text can never rewrite a menu label
 ok 29 - page text can never rewrite a menu label
   ---
-  duration_ms: 0.35321
+  duration_ms: 0.379261
   type: 'test'
   ...
 # Subtest: a panel partition blackholes hostnames that RESOLVE to loopback
 ok 30 - a panel partition blackholes hostnames that RESOLVE to loopback
   ---
-  duration_ms: 1.833037
+  duration_ms: 1.900009
   type: 'test'
   ...
 # Subtest: the two loopback defenses cover disjoint cases, so both stay
 ok 31 - the two loopback defenses cover disjoint cases, so both stay
   ---
-  duration_ms: 0.526033
+  duration_ms: 0.526466
   type: 'test'
   ...
-# Serving app from /tmp/grid-static-dist-UTAwtl
-# Machine ID: ms4nr6ni8qeriuvg8vd
+# Serving app from /tmp/grid-static-dist-CkexKD
+# Machine ID: ms4nu7gbv4z2p3db47
 # Grid Server running on port 4500
-# Storage backend: /tmp/grid-static-guard-pCPmO2
+# Storage backend: /tmp/grid-static-guard-8ECuRk
 # [P2P] Disabled by GRID_DISABLE_P2P
 # Subtest: the built bundle is behind the same rebound-Host guard as the API
 ok 32 - the built bundle is behind the same rebound-Host guard as the API
   ---
-  duration_ms: 28.549699
+  duration_ms: 31.863244
   type: 'test'
   ...
 # Subtest: a scroll signal from a guest is parsed and bounded
 ok 33 - a scroll signal from a guest is parsed and bounded
   ---
-  duration_ms: 0.633615
+  duration_ms: 0.414417
   type: 'test'
   ...
 # Subtest: a full-screen signal from a page is parsed as hostile input
 ok 34 - a full-screen signal from a page is parsed as hostile input
   ---
-  duration_ms: 0.391232
+  duration_ms: 0.327324
   type: 'test'
   ...
 # Subtest: the panel full-screen shim fills the guest viewport instead of the display
 ok 35 - the panel full-screen shim fills the guest viewport instead of the display
   ---
-  duration_ms: 4.212486
+  duration_ms: 2.681222
   type: 'test'
   ...
 # Subtest: only the isolated watcher reports full screen, and it reports the real gesture
 ok 36 - only the isolated watcher reports full screen, and it reports the real gesture
   ---
-  duration_ms: 1.280945
+  duration_ms: 0.943187
   type: 'test'
   ...
 # Subtest: the shim answers every prefixed spelling of the Fullscreen API
 ok 37 - the shim answers every prefixed spelling of the Fullscreen API
   ---
-  duration_ms: 1.090439
+  duration_ms: 0.761235
   type: 'test'
   ...
 # Subtest: the shim needs a user gesture, so a page cannot cover its own panel unprompted
 ok 38 - the shim needs a user gesture, so a page cannot cover its own panel unprompted
   ---
-  duration_ms: 1.779737
+  duration_ms: 3.498854
   type: 'test'
   ...
 # Subtest: Grid's way out of full screen cannot be shadowed by the page
 ok 39 - Grid's way out of full screen cannot be shadowed by the page
   ---
-  duration_ms: 4.281785
+  duration_ms: 1.429277
   type: 'test'
   ...
 # Subtest: Grid's exit path can leave a real full screen the converter failed to reclaim
 ok 40 - Grid's exit path can leave a real full screen the converter failed to reclaim
   ---
-  duration_ms: 2.814081
+  duration_ms: 1.208353
   type: 'test'
   ...
 # Subtest: a real full screen the shim cannot intercept is converted, not left alone
 ok 41 - a real full screen the shim cannot intercept is converted, not left alone
   ---
-  duration_ms: 14.568508
+  duration_ms: 10.978214
   type: 'test'
   ...
 # Subtest: the surface registry has room for tabbed panels
 ok 42 - the surface registry has room for tabbed panels
   ---
-  duration_ms: 0.361786
+  duration_ms: 0.429645
   type: 'test'
   ...
 # Subtest: a public shared-browser descriptor cannot carry browsing state
 ok 43 - a public shared-browser descriptor cannot carry browsing state
   ---
-  duration_ms: 3.232303
+  duration_ms: 3.381685
   type: 'test'
   ...
 # Subtest: opening a shared browser creates a public safe-parameter window kind
 ok 44 - opening a shared browser creates a public safe-parameter window kind
   ---
-  duration_ms: 2.755843
+  duration_ms: 2.759679
   type: 'test'
   ...
 # Subtest: shared input is bounded, normalized, ordered, and rate limited
 ok 45 - shared input is bounded, normalized, ordered, and rate limited
   ---
-  duration_ms: 0.840742
+  duration_ms: 0.914122
   type: 'test'
   ...
 # Subtest: shared signaling must be verified and fresh
 ok 46 - shared signaling must be verified and fresh
   ---
-  duration_ms: 0.464689
+  duration_ms: 0.454672
   type: 'test'
   ...
 # Subtest: shared signaling bounds SDP, ICE shape, queue memory, and actor rate
 ok 47 - shared signaling bounds SDP, ICE shape, queue memory, and actor rate
   ---
-  duration_ms: 1.269063
+  duration_ms: 1.317868
   type: 'test'
   ...
 # Subtest: an unused display-capture grant expires and is removed
 ok 48 - an unused display-capture grant expires and is removed
   ---
-  duration_ms: 0.329806
+  duration_ms: 0.340338
   type: 'test'
   ...
 # Subtest: duplicate live descriptors cannot evict hosts or survive stale host callbacks
 ok 49 - duplicate live descriptors cannot evict hosts or survive stale host callbacks
   ---
-  duration_ms: 15.802326
+  duration_ms: 15.741998
   type: 'test'
   ...
 # Subtest: a delayed surface capture cannot publish state after its host is replaced
 ok 50 - a delayed surface capture cannot publish state after its host is replaced
   ---
-  duration_ms: 1.381623
+  duration_ms: 1.432944
   type: 'test'
   ...
 # Subtest: rapid surface switches finish on the newest capture even while track replacement waits
 ok 51 - rapid surface switches finish on the newest capture even while track replacement waits
   ---
-  duration_ms: 1.290623
+  duration_ms: 1.322587
   type: 'test'
   ...
 # Subtest: a successful surface switch rejects old-page input and forces media reconnect
 ok 52 - a successful surface switch rejects old-page input and forces media reconnect
   ---
-  duration_ms: 1.124582
+  duration_ms: 1.199757
   type: 'test'
   ...
 # Subtest: failed track replacement stops both the old and replacement captures
 ok 53 - failed track replacement stops both the old and replacement captures
   ---
-  duration_ms: 0.605071
+  duration_ms: 0.623888
   type: 'test'
   ...
 # Subtest: disposing a placed host with a surviving anchor keeps viewers reconnecting
 ok 54 - disposing a placed host with a surviving anchor keeps viewers reconnecting
   ---
-  duration_ms: 3.138989
+  duration_ms: 3.350797
   type: 'test'
   ...
 # Subtest: paused host state and known viewers survive UI and module rebuilds
 ok 55 - paused host state and known viewers survive UI and module rebuilds
   ---
-  duration_ms: 1.6367
+  duration_ms: 3.858477
   type: 'test'
   ...
 # Subtest: duplicate viewer descriptors are rejected before build and stale disposal is fenced
 ok 56 - duplicate viewer descriptors are rejected before build and stale disposal is fenced
   ---
-  duration_ms: 2.852113
+  duration_ms: 3.412442
   type: 'test'
   ...
 # Subtest: stale request completion cannot overwrite or retry a newer negotiation
 ok 57 - stale request completion cannot overwrite or retry a newer negotiation
   ---
-  duration_ms: 1.802019
+  duration_ms: 2.088352
   type: 'test'
   ...
 # Subtest: a new request retires the old peer before its failure can clear the new nonce
 ok 58 - a new request retires the old peer before its failure can clear the new nonce
   ---
-  duration_ms: 1.733621
+  duration_ms: 2.847433
   type: 'test'
   ...
 # Subtest: a proactive request replaces an armed retry without losing the next retry
 ok 59 - a proactive request replaces an armed retry without losing the next retry
   ---
-  duration_ms: 1.024024
+  duration_ms: 1.218483
   type: 'test'
   ...
 # Subtest: a reconnect revokes old control until the current host response grants it
 ok 60 - a reconnect revokes old control until the current host response grants it
   ---
-  duration_ms: 1.769148
+  duration_ms: 5.078944
   type: 'test'
   ...
 # Subtest: a stale-epoch viewer close cleans up its current restarted-host request
 ok 61 - a stale-epoch viewer close cleans up its current restarted-host request
   ---
-  duration_ms: 3.284451
+  duration_ms: 10.609965
   type: 'test'
   ...
 # Subtest: remote input requires control permission, colocation, generation, and sequence
 ok 62 - remote input requires control permission, colocation, generation, and sequence
   ---
-  duration_ms: 0.81317
+  duration_ms: 0.940522
   type: 'test'
   ...
 # Subtest: hot host rebuild carries input ordering while rebinding the media negotiation
 ok 63 - hot host rebuild carries input ordering while rebinding the media negotiation
   ---
-  duration_ms: 0.864967
+  duration_ms: 2.938705
   type: 'test'
   ...
 # Subtest: shared browser authorization fails closed while layer dependencies reload
 ok 64 - shared browser authorization fails closed while layer dependencies reload
   ---
-  duration_ms: 0.187651
+  duration_ms: 0.239318
   type: 'test'
   ...
 # Subtest: view negotiation and ICE use signed targeted signaling and clean up on leave
 ok 65 - view negotiation and ICE use signed targeted signaling and clean up on leave
   ---
-  duration_ms: 1.928896
+  duration_ms: 2.29522
   type: 'test'
   ...
 # Subtest: a delayed leave from a replaced viewer cannot close its successor
 ok 66 - a delayed leave from a replaced viewer cannot close its successor
   ---
-  duration_ms: 0.788253
+  duration_ms: 0.832519
   type: 'test'
   ...
 # Subtest: view request replay protection follows sender, input, and receiver clock epochs
 ok 67 - view request replay protection follows sender, input, and receiver clock epochs
   ---
-  duration_ms: 1.202178
+  duration_ms: 1.312979
   type: 'test'
   ...
 # Subtest: an active stream is revoked when its viewer is no longer colocated
 ok 68 - an active stream is revoked when its viewer is no longer colocated
   ---
-  duration_ms: 0.328264
+  duration_ms: 0.323937
   type: 'test'
   ...
 # Subtest: a nonterminal host rebuild closes a viewer peer and requests immediately
 ok 69 - a nonterminal host rebuild closes a viewer peer and requests immediately
   ---
-  duration_ms: 11.310004
+  duration_ms: 13.05823
   type: 'test'
   ...
 # Subtest: a viewer accepts media only from the anchor owner and renders its stream
 ok 70 - a viewer accepts media only from the anchor owner and renders its stream
   ---
-  duration_ms: 0.621943
+  duration_ms: 0.856625
   type: 'test'
   ...
 # Subtest: an equal-revision reconnect state cannot replace the peer established by its offer
 ok 71 - an equal-revision reconnect state cannot replace the peer established by its offer
   ---
-  duration_ms: 0.628756
+  duration_ms: 0.759633
   type: 'test'
   ...
 # Subtest: a terminal state invalidates its request before a delayed offer can resurrect it
 ok 72 - a terminal state invalidates its request before a delayed offer can resurrect it
   ---
-  duration_ms: 0.381624
+  duration_ms: 0.446306
   type: 'test'
   ...
 # Subtest: a newer control state does not strand an older in-flight media offer
 ok 73 - a newer control state does not strand an older in-flight media offer
   ---
-  duration_ms: 0.435614
+  duration_ms: 0.466453
   type: 'test'
   ...
 # Subtest: stale viewer offer cleanup cannot close a replacement negotiation
 ok 74 - stale viewer offer cleanup cannot close a replacement negotiation
   ---
-  duration_ms: 4.644003
+  duration_ms: 0.70476
   type: 'test'
   ...
 # Subtest: answers stay bound to their peer while control revisions and replacements advance
 ok 75 - answers stay bound to their peer while control revisions and replacements advance
   ---
-  duration_ms: 0.502059
+  duration_ms: 0.514403
   type: 'test'
   ...
 # Subtest: a viewer accepts a restarted host lifecycle only through its current negotiation
 ok 76 - a viewer accepts a restarted host lifecycle only through its current negotiation
   ---
-  duration_ms: 13.599987
+  duration_ms: 9.162523
   type: 'test'
   ...
 # Subtest: owner departure tears down a viewer and owner rejoin requests a fresh stream
 ok 77 - owner departure tears down a viewer and owner rejoin requests a fresh stream
   ---
-  duration_ms: 2.096592
+  duration_ms: 2.090857
   type: 'test'
   ...
 # Subtest: a paused viewer probes once on owner rejoin and resumes only from that negotiation
 ok 78 - a paused viewer probes once on owner rejoin and resumes only from that negotiation
   ---
-  duration_ms: 2.223177
+  duration_ms: 1.52689
   type: 'test'
   ...
 # Subtest: paused subscription probes keep one bounded retry across send failures and lost responses
 ok 79 - paused subscription probes keep one bounded retry across send failures and lost responses
   ---
-  duration_ms: 1.980864
+  duration_ms: 3.417221
   type: 'test'
   ...
 # Subtest: shared browser signaling rebinds to a replacement network module
 ok 80 - shared browser signaling rebinds to a replacement network module
   ---
-  duration_ms: 0.441625
+  duration_ms: 0.580226
   type: 'test'
   ...
 # [Browser] Removed the installed 'ext.web-browser' module; web browsing is built in now. Panels it placed keep working.
 # Subtest: browser URL sanitizer accepts only web addresses
 ok 81 - browser URL sanitizer accepts only web addresses
   ---
-  duration_ms: 1.70631
+  duration_ms: 1.75612
   type: 'test'
   ...
 # Subtest: module URL normalization matches the Electron sanitizer
 ok 82 - module URL normalization matches the Electron sanitizer
   ---
-  duration_ms: 0.244016
+  duration_ms: 0.246883
   type: 'test'
   ...
 # Subtest: browser address input navigates web addresses and searches plain text
 ok 83 - browser address input navigates web addresses and searches plain text
   ---
-  duration_ms: 4.173734
+  duration_ms: 4.32436
   type: 'test'
   ...
 # Subtest: the core browser keeps the external module window kind as an alias
 ok 84 - the core browser keeps the external module window kind as an alias
   ---
-  duration_ms: 2.758658
+  duration_ms: 2.8293
   type: 'test'
   ...
 # [Browser] Could not retire 'ext.web-browser': Error: storage is read-only
@@ -562,240 +549,825 @@ ok 84 - the core browser keeps the external module window kind as an alias
 # Subtest: loading the core browser retires the installable module it replaces
 ok 85 - loading the core browser retires the installable module it replaces
   ---
-  duration_ms: 15.693592
+  duration_ms: 15.66316
   type: 'test'
   ...
 # Subtest: a storage failure while retiring the old module still leaves browsing usable
 ok 86 - a storage failure while retiring the old module still leaves browsing usable
   ---
-  duration_ms: 2.91499
+  duration_ms: 2.162932
   type: 'test'
   ...
 # Subtest: panel content embeds a hardened iframe at the requested URL
 ok 87 - panel content embeds a hardened iframe at the requested URL
   ---
-  duration_ms: 0.275235
+  duration_ms: 0.436918
   type: 'test'
   ...
 # Subtest: the iframe fallback opens searches in a top-level browser tab
 ok 88 - the iframe fallback opens searches in a top-level browser tab
   ---
-  duration_ms: 0.280745
+  duration_ms: 0.263594
   type: 'test'
   ...
 # Subtest: placed browser panels are owner-only and never publish the browsed address
 ok 89 - placed browser panels are owner-only and never publish the browsed address
   ---
-  duration_ms: 0.844059
+  duration_ms: 0.924572
   type: 'test'
   ...
 # Subtest: local addresses go to a desktop window, which is the surface that can open them
 ok 90 - local addresses go to a desktop window, which is the surface that can open them
   ---
-  duration_ms: 3.576938
+  duration_ms: 3.665215
   type: 'test'
   ...
 # Subtest: module opens managed panels without the desktop bridge
 ok 91 - module opens managed panels without the desktop bridge
   ---
-  duration_ms: 0.846723
+  duration_ms: 0.867144
   type: 'test'
   ...
 # Subtest: plain browse opens a managed Grid window even with the desktop bridge
 ok 92 - plain browse opens a managed Grid window even with the desktop bridge
   ---
-  duration_ms: 0.881598
+  duration_ms: 0.885138
   type: 'test'
   ...
 # Subtest: auto mode falls back to a desktop window only when core.ui cannot build one
 ok 93 - auto mode falls back to a desktop window only when core.ui cannot build one
   ---
-  duration_ms: 0.796409
+  duration_ms: 0.704419
   type: 'test'
   ...
 # Subtest: window mode without the desktop bridge fails instead of degrading
 ok 94 - window mode without the desktop bridge fails instead of degrading
   ---
-  duration_ms: 0.541403
+  duration_ms: 0.56015
   type: 'test'
   ...
 # Subtest: module spawns and tracks desktop windows through the bridge
 ok 95 - module spawns and tracks desktop windows through the bridge
   ---
-  duration_ms: 0.95738
+  duration_ms: 0.843601
   type: 'test'
   ...
 # Subtest: panel zoom is stored per host, profile-scoped, and bounded
 ok 96 - panel zoom is stored per host, profile-scoped, and bounded
   ---
-  duration_ms: 22.001246
+  duration_ms: 22.914504
   type: 'test'
   ...
 # Subtest: B toggles the desktop browser panel and leaves placed ones alone
 ok 97 - B toggles the desktop browser panel and leaves placed ones alone
   ---
-  duration_ms: 9.945546
+  duration_ms: 14.688865
   type: 'test'
   ...
 # Subtest: the home page is stored per profile, validated, and resettable
 ok 98 - the home page is stored per profile, validated, and resettable
   ---
-  duration_ms: 0.562902
+  duration_ms: 0.685404
   type: 'test'
   ...
 # Subtest: browsing history is capped, deduped, and kept out of everything replicated
 ok 99 - browsing history is capped, deduped, and kept out of everything replicated
   ---
-  duration_ms: 1263.644805
+  duration_ms: 1288.689934
   type: 'test'
   ...
 # Subtest: a panel remembers the pages it had open, per profile and per anchor
 ok 100 - a panel remembers the pages it had open, per profile and per anchor
   ---
-  duration_ms: 124.433544
+  duration_ms: 127.954075
   type: 'test'
   ...
 # Subtest: a panel opens with tabs, and each tab is its own guest
 ok 101 - a panel opens with tabs, and each tab is its own guest
   ---
-  duration_ms: 462.950877
+  duration_ms: 462.843334
   type: 'test'
   ...
 # Subtest: an incognito tab is ephemeral and leaves no session, history or zoom record
 ok 102 - an incognito tab is ephemeral and leaves no session, history or zoom record
   ---
-  duration_ms: 1358.114943
+  duration_ms: 1358.36424
   type: 'test'
   ...
 # Subtest: right-clicking back or forward walks several pages at once
 ok 103 - right-clicking back or forward walks several pages at once
   ---
-  duration_ms: 2.478603
+  duration_ms: 2.36348
   type: 'test'
   ...
 # Subtest: an unwritable active tab does not reshuffle which tab reopens
 ok 104 - an unwritable active tab does not reshuffle which tab reopens
   ---
-  duration_ms: 456.502456
+  duration_ms: 455.491595
   type: 'test'
   ...
 # Subtest: clear browsing data asks twice, and only the destructive answer reaches main
 ok 105 - clear browsing data asks twice, and only the destructive answer reaches main
   ---
-  duration_ms: 5.093711
+  duration_ms: 3.869512
   type: 'test'
   ...
 # Subtest: the panel address bar searches text submitted with Enter or Go
 ok 106 - the panel address bar searches text submitted with Enter or Go
   ---
-  duration_ms: 4.927751
+  duration_ms: 10.799088
   type: 'test'
   ...
 # Subtest: a shared panel is ephemeral and exposes separate sharing and control toggles
 ok 107 - a shared panel is ephemeral and exposes separate sharing and control toggles
   ---
-  duration_ms: 8.169331
+  duration_ms: 4.857974
   type: 'test'
   ...
 # Subtest: a panel restores the pages it had open instead of a blank address bar
 ok 108 - a panel restores the pages it had open instead of a blank address bar
   ---
-  duration_ms: 3.462703
+  duration_ms: 3.482667
   type: 'test'
   ...
 # Subtest: a page in full screen fills the 2D window and Grid keeps the way out
 ok 109 - a page in full screen fills the 2D window and Grid keeps the way out
   ---
-  duration_ms: 2.381282
+  duration_ms: 1.485193
   type: 'test'
   ...
 # Subtest: the home button navigates home and its context menu sets it
 ok 110 - the home button navigates home and its context menu sets it
   ---
-  duration_ms: 3.412186
+  duration_ms: 3.077918
   type: 'test'
   ...
 # Subtest: history lists visited pages and opens them again
 ok 111 - history lists visited pages and opens them again
   ---
-  duration_ms: 3.139528
+  duration_ms: 3.256423
   type: 'test'
   ...
 # Subtest: a pop-out that fails keeps the tab instead of emptying the panel
 ok 112 - a pop-out that fails keeps the tab instead of emptying the panel
   ---
-  duration_ms: 5.312951
+  duration_ms: 4.502408
   type: 'test'
   ...
 # Subtest: the pop-out asks for a page even when the panel never navigated
 ok 113 - the pop-out asks for a page even when the panel never navigated
   ---
-  duration_ms: 2.831593
+  duration_ms: 2.590936
   type: 'test'
   ...
 # Subtest: find on page reaches the main-process search that had no UI at all
 ok 114 - find on page reaches the main-process search that had no UI at all
   ---
-  duration_ms: 3.278258
+  duration_ms: 3.646103
   type: 'test'
   ...
 # Subtest: a tab closed while its guest is still being created still hands it back
 ok 115 - a tab closed while its guest is still being created still hands it back
   ---
-  duration_ms: 6.885531
+  duration_ms: 6.63789
   type: 'test'
   ...
 # Subtest: the remembered active tab counts among the pages that can be restored
 ok 116 - the remembered active tab counts among the pages that can be restored
   ---
-  duration_ms: 454.305879
+  duration_ms: 454.298094
   type: 'test'
   ...
-# (node:2118) ExperimentalWarning: The MockTimers API is an experimental feature and might change at any time
+# (node:2272) ExperimentalWarning: The MockTimers API is an experimental feature and might change at any time
 # (Use `node --trace-warnings ...` to show where the warning was created)
 # Subtest: the way out of full screen gets out of the way, unless nothing vouched for it
 ok 117 - the way out of full screen gets out of the way, unless nothing vouched for it
   ---
-  duration_ms: 2.757885
+  duration_ms: 2.510675
   type: 'test'
   ...
 # Subtest: a tab says when it is making noise, and can be silenced from the strip
 ok 118 - a tab says when it is making noise, and can be silenced from the strip
   ---
-  duration_ms: 3.120022
+  duration_ms: 3.113044
   type: 'test'
   ...
 # Subtest: a tab context menu can mute, move and close the tab
 ok 119 - a tab context menu can mute, move and close the tab
   ---
-  duration_ms: 4.39173
+  duration_ms: 4.495475
   type: 'test'
   ...
 # Subtest: tabs can be dragged into a different order, and the order is remembered
 ok 120 - tabs can be dragged into a different order, and the order is remembered
   ---
-  duration_ms: 452.076169
+  duration_ms: 452.3463
   type: 'test'
   ...
 # Subtest: a full-screen page leaves the title bar alone, so the window still moves
 ok 121 - a full-screen page leaves the title bar alone, so the window still moves
   ---
-  duration_ms: 6.06531
+  duration_ms: 2.558164
   type: 'test'
   ...
 1..121
 # tests 121
 # suites 0
-# pass 120
-# fail 1
+# pass 121
+# fail 0
 # cancelled 0
 # skipped 0
 # todo 0
-# duration_ms 5829.945743
+# duration_ms 5447.123754
+
+> grid@0.0.0 test:profiles
+> node --test test/profile-manager.test.mjs test/profile-gate.test.mjs test/launch-options.test.mjs test/signed-chat.test.mjs test/party-manager.test.mjs
+
+TAP version 13
+# Subtest: boot parameters accept the spellings a launcher is likely to use
+ok 1 - boot parameters accept the spellings a launcher is likely to use
+  ---
+  duration_ms: 2.433671
+  type: 'test'
+  ...
+# Subtest: an unreadable boot parameter falls back to the stored preference
+ok 2 - an unreadable boot parameter falls back to the stored preference
+  ---
+  duration_ms: 0.294342
+  type: 'test'
+  ...
+# Subtest: stripping launch parameters leaves the rest of the URL intact
+ok 3 - stripping launch parameters leaves the rest of the URL intact
+  ---
+  duration_ms: 2.016268
+  type: 'test'
+  ...
+# Subtest: Electron flags map onto the same boot parameters
+ok 4 - Electron flags map onto the same boot parameters
+  ---
+  duration_ms: 1.131321
+  type: 'test'
+  ...
+# Subtest: an unreadable flag value is ignored on the Electron side too
+ok 5 - an unreadable flag value is ignored on the Electron side too
+  ---
+  duration_ms: 0.372468
+  type: 'test'
+  ...
+# Subtest: the flags open the first window and no later one
+ok 6 - the flags open the first window and no later one
+  ---
+  duration_ms: 0.301425
+  type: 'test'
+  ...
+# [Party] Ignoring party state that was not signed by its leader
+# [Party] Ignoring party state that was not signed by its leader
+# [Party] Ignoring unauthorized party controls
+# Subtest: acceptInvite signs the complete join flow and adds the joiner on both sides
+ok 7 - acceptInvite signs the complete join flow and adds the joiner on both sides
+  ---
+  duration_ms: 9.059829
+  type: 'test'
+  ...
+# Subtest: party state and controls reject forged signers and accept the current leader
+ok 8 - party state and controls reject forged signers and accept the current leader
+  ---
+  duration_ms: 4.514121
+  type: 'test'
+  ...
+# Subtest: pending invitations are read-only projections and invite targets use the live roster
+ok 9 - pending invitations are read-only projections and invite targets use the live roster
+  ---
+  duration_ms: 8.693283
+  type: 'test'
+  ...
+# Subtest: a non-leader departure is signed and converges the remaining party roster
+ok 10 - a non-leader departure is signed and converges the remaining party roster
+  ---
+  duration_ms: 9.947373
+  type: 'test'
+  ...
+# Subtest: late and reloaded presence sources bind once and release the previous source
+ok 11 - late and reloaded presence sources bind once and release the previous source
+  ---
+  duration_ms: 1.017978
+  type: 'test'
+  ...
+# Subtest: Party group mute survives manager reload and leave removes only its voice block
+ok 12 - Party group mute survives manager reload and leave removes only its voice block
+  ---
+  duration_ms: 0.848601
+  type: 'test'
+  ...
+# Subtest: verified leader dissolution revokes pending invitations before they can ghost-join
+ok 13 - verified leader dissolution revokes pending invitations before they can ghost-join
+  ---
+  duration_ms: 2.471262
+  type: 'test'
+  ...
+# Subtest: successful join consumes same-party invitations and stale accepts cannot reinflate it
+ok 14 - successful join consumes same-party invitations and stale accepts cannot reinflate it
+  ---
+  duration_ms: 1.577697
+  type: 'test'
+  ...
+# Subtest: an unreachable inviter leaves a retryable invite and never installs a local party
+ok 15 - an unreachable inviter leaves a retryable invite and never installs a local party
+  ---
+  duration_ms: 1.029169
+  type: 'test'
+  ...
+# Subtest: a missed dissolution is answered with a signed rejection instead of a ghost join
+ok 16 - a missed dissolution is answered with a signed rejection instead of a ghost join
+  ---
+  duration_ms: 3.478269
+  type: 'test'
+  ...
+# Subtest: a dissolution arriving before an older join confirmation cancels the pending join
+ok 17 - a dissolution arriving before an older join confirmation cancels the pending join
+  ---
+  duration_ms: 2.223097
+  type: 'test'
+  ...
+# Subtest: a timed-out confirmation remains retryable and succeeds only after leader state arrives
+ok 18 - a timed-out confirmation remains retryable and succeeds only after leader state arrives
+  ---
+  duration_ms: 6.788643
+  type: 'test'
+  ...
+# [Party] Ignoring party state that was not signed by the current leader
+# [Party] Ignoring unauthorized party member update
+# Subtest: declining after a lost confirmation withdraws the leader-side admission
+ok 19 - declining after a lost confirmation withdraws the leader-side admission
+  ---
+  duration_ms: 6.400826
+  type: 'test'
+  ...
+# Subtest: only one cross-party acceptance can be pending at a time
+ok 20 - only one cross-party acceptance can be pending at a time
+  ---
+  duration_ms: 2.524081
+  type: 'test'
+  ...
+# Subtest: permanent destroy clears live Party state while reload destroy preserves it
+ok 21 - permanent destroy clears live Party state while reload destroy preserves it
+  ---
+  duration_ms: 0.467647
+  type: 'test'
+  ...
+# Subtest: profile actions do not hang when requestAnimationFrame never fires (hidden tab)
+ok 22 - profile actions do not hang when requestAnimationFrame never fires (hidden tab)
+  ---
+  duration_ms: 101.910875
+  type: 'test'
+  ...
+# Subtest: _nextPaint resolves from the animation frame without waiting for the timeout
+ok 23 - _nextPaint resolves from the animation frame without waiting for the timeout
+  ---
+  duration_ms: 2.440454
+  type: 'test'
+  ...
+# Subtest: profile actions complete and surface errors without a requestAnimationFrame global
+ok 24 - profile actions complete and surface errors without a requestAnimationFrame global
+  ---
+  duration_ms: 100.215919
+  type: 'test'
+  ...
+# Subtest: the corner switch follows the profile each view would open
+ok 25 - the corner switch follows the profile each view would open
+  ---
+  duration_ms: 16.692134
+  type: 'test'
+  ...
+# Subtest: touching the switch stages the choice and stops following the selection
+ok 26 - touching the switch stages the choice and stops following the selection
+  ---
+  duration_ms: 0.788047
+  type: 'test'
+  ...
+# Subtest: a launch flag owns the switch instead of the stored preference
+ok 27 - a launch flag owns the switch instead of the stored preference
+  ---
+  duration_ms: 0.415038
+  type: 'test'
+  ...
+# Subtest: a guest launch failure is shown once on the picker it falls back to
+ok 28 - a guest launch failure is shown once on the picker it falls back to
+  ---
+  duration_ms: 0.789741
+  type: 'test'
+  ...
+# Subtest: the switch is withdrawn when the profile store is unreachable
+ok 29 - the switch is withdrawn when the profile store is unreachable
+  ---
+  duration_ms: 0.529212
+  type: 'test'
+  ...
+# Subtest: creating a profile shows the default it will connect with, not a legacy value
+ok 30 - creating a profile shows the default it will connect with, not a legacy value
+  ---
+  duration_ms: 0.556984
+  type: 'test'
+  ...
+# Subtest: securing a legacy profile shows the preference that install already saved
+ok 31 - securing a legacy profile shows the preference that install already saved
+  ---
+  duration_ms: 0.742752
+  type: 'test'
+  ...
+# Subtest: the switch describes the card the user is about to click
+ok 32 - the switch describes the card the user is about to click
+  ---
+  duration_ms: 0.707966
+  type: 'test'
+  ...
+# Subtest: profile vault encrypts identity, rejects a wrong password, and rotates passwords
+ok 33 - profile vault encrypts identity, rejects a wrong password, and rotates passwords
+  ---
+  duration_ms: 63.832912
+  type: 'test'
+  ...
+# Subtest: profile activation binds the desktop browser scope before the session returns
+ok 34 - profile activation binds the desktop browser scope before the session returns
+  ---
+  duration_ms: 5.198563
+  type: 'test'
+  ...
+# Subtest: guest profile opens without a password and upgrades in place
+ok 35 - guest profile opens without a password and upgrades in place
+  ---
+  duration_ms: 15.880673
+  type: 'test'
+  ...
+# Subtest: guest upgrade recovers when the secured vault outlives a failed index write
+ok 36 - guest upgrade recovers when the secured vault outlives a failed index write
+  ---
+  duration_ms: 19.863093
+  type: 'test'
+  ...
+# Subtest: legacy migration preserves identity and removes plaintext secrets only after vault verification
+ok 37 - legacy migration preserves identity and removes plaintext secrets only after vault verification
+  ---
+  duration_ms: 14.521615
+  type: 'test'
+  ...
+# Subtest: encrypted profile backups import without exposing or changing the identity
+ok 38 - encrypted profile backups import without exposing or changing the identity
+  ---
+  duration_ms: 15.659989
+  type: 'test'
+  ...
+# Subtest: leaving a profile shuts Grid down and routes create back to the picker
+ok 39 - leaving a profile shuts Grid down and routes create back to the picker
+  ---
+  duration_ms: 5.288331
+  type: 'test'
+  ...
+# Subtest: deleting the active profile requires its exact display name and removes only its local namespace
+ok 40 - deleting the active profile requires its exact display name and removes only its local namespace
+  ---
+  duration_ms: 8.247947
+  type: 'test'
+  ...
+# Subtest: a failed profile-index commit after shutdown returns to the picker for a retry
+ok 41 - a failed profile-index commit after shutdown returns to the picker for a retry
+  ---
+  duration_ms: 4.94112
+  type: 'test'
+  ...
+# [Storage] Could not finalize legacy profile migration: Error: profile marker unavailable
+#     at Object.completeLegacyFileMigration (file:///home/runner/work/grid/grid/test/profile-manager.test.mjs:691:19)
+#     at StorageManager.completeLegacyFileMigration (file:///home/runner/work/grid/grid/src/modules/core/storage/StorageManager.js:270:61)
+#     at async TestContext.<anonymous> (file:///home/runner/work/grid/grid/test/profile-manager.test.mjs:695:18)
+#     at async Test.run (node:internal/test_runner/test:1054:7)
+#     at async Test.processPendingSubtests (node:internal/test_runner/test:744:7)
+# Subtest: deleting a retryable legacy migration clears owned source files and its old preferences
+ok 42 - deleting a retryable legacy migration clears owned source files and its old preferences
+  ---
+  duration_ms: 4.804043
+  type: 'test'
+  ...
+# Subtest: profile storage namespaces preferences and document filenames
+ok 43 - profile storage namespaces preferences and document filenames
+  ---
+  duration_ms: 0.908853
+  type: 'test'
+  ...
+# Subtest: legacy profile documents are verified in the scoped namespace before duplicate copies are removed
+ok 44 - legacy profile documents are verified in the scoped namespace before duplicate copies are removed
+  ---
+  duration_ms: 0.869429
+  type: 'test'
+  ...
+# Subtest: legacy migration markers remain retryable when the profile index write fails
+ok 45 - legacy migration markers remain retryable when the profile index write fails
+  ---
+  duration_ms: 1.199268
+  type: 'test'
+  ...
+# Subtest: a guest launch opens the guest profile without the picker and reuses it next time
+ok 46 - a guest launch opens the guest profile without the picker and reuses it next time
+  ---
+  duration_ms: 8.842435
+  type: 'test'
+  ...
+# [Profiles] Guest launch could not open a guest profile: Error: Injected save failure for profiles_index.json
+#     at MemoryTransport.save (file:///home/runner/work/grid/grid/test/profile-manager.test.mjs:38:19)
+#     at ProfileManager._saveIndex (file:///home/runner/work/grid/grid/src/profiles/ProfileManager.js:875:30)
+#     at ProfileManager.createGuestProfile (file:///home/runner/work/grid/grid/src/profiles/ProfileManager.js:440:20)
+#     at async ProfileManager.enterGuestProfile (file:///home/runner/work/grid/grid/src/profiles/ProfileManager.js:409:66)
+#     at async ProfileManager.start (file:///home/runner/work/grid/grid/src/profiles/ProfileManager.js:242:33)
+#     at async TestContext.<anonymous> (file:///home/runner/work/grid/grid/test/profile-manager.test.mjs:726:18)
+#     at async Test.run (node:internal/test_runner/test:1054:7)
+#     at async Test.processPendingSubtests (node:internal/test_runner/test:744:7)
+# Subtest: a guest launch that cannot open a guest falls back to the picker with the reason
+ok 47 - a guest launch that cannot open a guest falls back to the picker with the reason
+  ---
+  duration_ms: 3.347143
+  type: 'test'
+  ...
+# Subtest: launch discoverability is stored for the profile the window opens
+ok 48 - launch discoverability is stored for the profile the window opens
+  ---
+  duration_ms: 9.476069
+  type: 'test'
+  ...
+# Subtest: an unrecognized discoverable value is ignored instead of guessed
+ok 49 - an unrecognized discoverable value is ignored instead of guessed
+  ---
+  duration_ms: 3.006986
+  type: 'test'
+  ...
+# Subtest: the picker switch writes only to the profile that is actually opened
+ok 50 - the picker switch writes only to the profile that is actually opened
+  ---
+  duration_ms: 17.041094
+  type: 'test'
+  ...
+# Subtest: a hidden startup that cannot be saved refuses the session and stays retryable
+ok 51 - a hidden startup that cannot be saved refuses the session and stays retryable
+  ---
+  duration_ms: 14.33688
+  type: 'test'
+  ...
+# Subtest: startup discoverability merges into a legacy profile settings document
+ok 52 - startup discoverability merges into a legacy profile settings document
+  ---
+  duration_ms: 3.897444
+  type: 'test'
+  ...
+# Subtest: leaving a profile drops the launch parameters
+ok 53 - leaving a profile drops the launch parameters
+  ---
+  duration_ms: 3.319842
+  type: 'test'
+  ...
+# Subtest: settings that cannot be read are never merged over
+ok 54 - settings that cannot be read are never merged over
+  ---
+  duration_ms: 9.443177
+  type: 'test'
+  ...
+# Subtest: a refused hidden startup leaves no half-created identity behind
+ok 55 - a refused hidden startup leaves no half-created identity behind
+  ---
+  duration_ms: 3.977497
+  type: 'test'
+  ...
+# Subtest: a refused hidden startup leaves the legacy install untouched
+ok 56 - a refused hidden startup leaves the legacy install untouched
+  ---
+  duration_ms: 4.021547
+  type: 'test'
+  ...
+# Subtest: startup discoverability is read for a real target only
+ok 57 - startup discoverability is read for a real target only
+  ---
+  duration_ms: 9.869237
+  type: 'test'
+  ...
+# Subtest: a creation that fails after saving the setting still hides its retry
+ok 58 - a creation that fails after saving the setting still hides its retry
+  ---
+  duration_ms: 5.141696
+  type: 'test'
+  ...
+# Subtest: a profile id that would collide with the unprefixed documents is rejected
+ok 59 - a profile id that would collide with the unprefixed documents is rejected
+  ---
+  duration_ms: 2.980426
+  type: 'test'
+  ...
+# Subtest: the staged setting is written once, so a creation cannot be refused after it commits
+ok 60 - the staged setting is written once, so a creation cannot be refused after it commits
+  ---
+  duration_ms: 11.294357
+  type: 'test'
+  ...
+# Subtest: a profile id that reduces to another profile filename is rejected
+ok 61 - a profile id that reduces to another profile filename is rejected
+  ---
+  duration_ms: 6.971306
+  type: 'test'
+  ...
+# Subtest: the discoverability parameter is spent once, so an in-session reload cannot re-apply it
+ok 62 - the discoverability parameter is spent once, so an in-session reload cannot re-apply it
+  ---
+  duration_ms: 2.795039
+  type: 'test'
+  ...
+# Subtest: chat history bottom tracking drives the jump-to-latest control
+ok 63 - chat history bottom tracking drives the jump-to-latest control
+  ---
+  duration_ms: 1.270131
+  type: 'test'
+  ...
+# Subtest: chat history anchors a retained visible message when the 200-row window advances
+ok 64 - chat history anchors a retained visible message when the 200-row window advances
+  ---
+  duration_ms: 1.062751
+  type: 'test'
+  ...
+# Subtest: chat tabs normalize layer, party, and whisper targets and persist unique tabs
+ok 65 - chat tabs normalize layer, party, and whisper targets and persist unique tabs
+  ---
+  duration_ms: 1.134226
+  type: 'test'
+  ...
+# Subtest: chat message authors expose standard user context menus
+ok 66 - chat message authors expose standard user context menus
+  ---
+  duration_ms: 0.753042
+  type: 'test'
+  ...
+# Subtest: chat toggle is hidden only while the chat window is on the desktop
+ok 67 - chat toggle is hidden only while the chat window is on the desktop
+  ---
+  duration_ms: 0.307757
+  type: 'test'
+  ...
+# Subtest: chat launcher retracts a placed chat window back to the desktop
+ok 68 - chat launcher retracts a placed chat window back to the desktop
+  ---
+  duration_ms: 0.57096
+  type: 'test'
+  ...
+# [Chat] Ignoring invalid or misaddressed direct message
+# [Party] Ignoring invalid or unauthorized party chat message
+# [RoomChat] Initializing collaboration chat manager
+# [RoomChat] Network module: found
+# [RoomChat] Network API: found
+# [RoomChat] Event handlers attached successfully
+# [RoomChat] Initialization complete
+# [RoomChat] Sending delta: {
+#   kind: 'message',
+#   message: {
+#     id: 'f72a30e1-0f89-498e-a89a-0e096c479bc6',
+#     roomId: 'layer-own-key-3',
+#     threadId: null,
+#     text: 'signed room hello',
+#     createdAt: 1785243426885,
+#     status: 'sent',
+#     flags: { filtered: false, reason: null },
+#     author: {
+#       id: 'own-id',
+#       publicKey: 'own-key',
+#       name: 'Own User',
+#       role: 'member',
+#       status: 'active',
+#       color: '\#fff'
+#     }
+#   },
+#   roomId: 'layer-own-key-3'
+# }
+# Subtest: crypto signatures verify the original envelope and reject tampering
+ok 69 - crypto signatures verify the original envelope and reject tampering
+  ---
+  duration_ms: 15.426382
+  type: 'test'
+  ...
+# Subtest: direct messages use signed transport, reject unsigned input, and persist signatures
+ok 70 - direct messages use signed transport, reject unsigned input, and persist signatures
+  ---
+  duration_ms: 2.151422
+  type: 'test'
+  ...
+# Subtest: party chat targets current members, rejects outsiders, and restores verified history
+ok 71 - party chat targets current members, rejects outsiders, and restores verified history
+  ---
+  duration_ms: 3.386447
+  type: 'test'
+  ...
+# [RoomChat] Ignoring unsigned or invalid room update
+# [RoomChat] Ignoring room update from a sender outside the layer
+# [RoomChat] Ignoring room update from a sender outside the layer
+# [RoomChat] Received delta from peer: visitor-peer {
+#   kind: 'message',
+#   message: {
+#     id: 'remote-message',
+#     roomId: 'layer-own-key-3',
+#     text: 'remote signed room hello',
+#     createdAt: 1785243426889,
+#     author: { id: 'visitor-id', publicKey: 'visitor-key', name: 'Visitor' }
+#   }
+# }
+# [RoomChat] Initializing collaboration chat manager
+# [RoomChat] Network module: found
+# [RoomChat] Network API: found
+# [RoomChat] Event handlers attached successfully
+# [RoomChat] Initialization complete
+# [RoomChat] Initializing collaboration chat manager
+# [RoomChat] Network module: found
+# [RoomChat] Network API: found
+# [RoomChat] Event handlers attached successfully
+# [RoomChat] Initialization complete
+# [RoomChat] Initializing collaboration chat manager
+# [RoomChat] Network module: found
+# [RoomChat] Network API: found
+# [RoomChat] Event handlers attached successfully
+# [RoomChat] Initialization complete
+# [RoomChat] Sending delta: {
+#   kind: 'plan',
+#   roomId: 'layer--1',
+#   plan: { agenda: [ [Object] ], objectives: [], pinnedLinks: [] }
+# }
+# Subtest: layer chat targets only authorized visitors and rejects unauthorized room injection
+ok 72 - layer chat targets only authorized visitors and rejects unauthorized room injection
+  ---
+  duration_ms: 9.027027
+  type: 'test'
+  ...
+# [RoomChat] Not connected, queueing delta: {
+#   kind: 'plan',
+#   roomId: 'layer--1',
+#   plan: { agenda: [ [Object] ], objectives: [], pinnedLinks: [ [Object] ] }
+# }
+# [RoomChat] Not connected, queueing delta: {
+#   kind: 'message',
+#   message: {
+#     id: 'c552fc95-0b53-48e5-af9b-1d1f98555f67',
+#     roomId: 'layer--1',
+#     threadId: null,
+#     text: 'queued after plan delta',
+#     createdAt: 1785243426895,
+#     status: 'queued',
+#     flags: { filtered: false, reason: null },
+#     author: {
+#       id: 'own-id',
+#       publicKey: 'own-key',
+#       name: 'Own User',
+#       role: 'member',
+#       status: 'active',
+#       color: '\#fff'
+#     }
+#   },
+#   roomId: 'layer--1'
+# }
+# Subtest: signed non-message room deltas do not get requeued or block offline chat
+ok 73 - signed non-message room deltas do not get requeued or block offline chat
+  ---
+  duration_ms: 3.568127
+  type: 'test'
+  ...
+1..73
+# tests 73
+# suites 0
+# pass 73
+# fail 0
+# cancelled 0
+# skipped 0
+# todo 0
+# duration_ms 968.873507
+
+> grid@0.0.0 build
+> vite build
+
+[36mvite v5.4.21 [32mbuilding for production...[36m[39m
+transforming...
+[32m✓[39m 243 modules transformed.
+rendering chunks...
+[1m[33m[plugin:vite:reporter][39m[22m [33m[plugin vite:reporter] 
+(!) /home/runner/work/grid/grid/node_modules/hash-wasm/dist/index.esm.js is dynamically imported by /home/runner/work/grid/grid/src/modules/core/files/FileManager.js but also statically imported by /home/runner/work/grid/grid/src/profiles/ProfileManager.js, dynamic import will not move module into another chunk.
+[39m
+computing gzip size...
+[2mdist/[22m[32mindex.html                      [39m[1m[2m    0.96 kB[22m[1m[22m[2m │ gzip:     0.56 kB[22m
+[2mdist/[22m[2massets/[22m[32mpdf.worker-BASQQs-o.mjs  [39m[1m[2m2,366.08 kB[22m[1m[22m
+[2mdist/[22m[2massets/[22m[36mpdf.worker-D6iWQS6e.js   [39m[1m[2m    0.09 kB[22m[1m[22m[2m │ gzip:     0.11 kB[22m
+[2mdist/[22m[2massets/[22m[36mpdf-DxNzWohf.js          [39m[1m[33m  532.22 kB[39m[22m[2m │ gzip:   161.49 kB[22m
+[2mdist/[22m[2massets/[22m[36mpdf.worker-BikO81dA.js   [39m[1m[33m1,272.43 kB[39m[22m[2m │ gzip:   399.33 kB[22m
+[2mdist/[22m[2massets/[22m[36mindex-CqF0Ubw4.js        [39m[1m[33m5,119.92 kB[39m[22m[2m │ gzip: 1,436.43 kB[22m
+[33m
+(!) Some chunks are larger than 500 kB after minification. Consider:
+- Using dynamic import() to code-split the application
+- Use build.rollupOptions.output.manualChunks to improve chunking: https://rollupjs.org/configuration-options/#output-manualchunks
+- Adjust chunk size limit for this warning via build.chunkSizeWarningLimit.[39m
+[32m✓ built in 14.14s[39m
+pr239-workflow.log:1349: trailing whitespace.
++[1m[33m[plugin:vite:reporter][39m[22m [33m[plugin vite:reporter] 
 
 apply=0
 install=success
-browser=failure
-profiles=skipped
-build=skipped
-diff=skipped
+browser=success
+profiles=success
+build=success
+diff=failure
