@@ -9,6 +9,9 @@ export const MINIMAP_HIT_RADIUS = 9;
 
 const DEFAULT_CANVAS_SIZE = 216;
 const GRID_STEP = 10;
+const MIN_VIEW_RANGE = 8;
+const MAX_VIEW_RANGE = 120;
+const ZOOM_SENSITIVITY = 0.0015;
 const UPDATE_INTERVAL = 1 / 12;
 const TOOLTIP_OFFSET = 14;
 
@@ -142,6 +145,9 @@ export class Minimap {
         this._markers = [];
         this._pointer = null;
         this._hoveredId = null;
+        this._viewRange = MINIMAP_RANGE;
+        this._pan = { x: 0, z: 0 };
+        this._drag = null;
     }
 
     init() {
@@ -170,6 +176,7 @@ export class Minimap {
         this.grid.modules.on('widget:visibility-changed', ({ id, visible }) => {
             if (id !== MINIMAP_WIDGET_ID) return;
             if (!visible) {
+                this._drag = null;
                 this._clearHover();
                 return;
             }
@@ -179,6 +186,7 @@ export class Minimap {
 
         this._visibilityHandler = () => {
             if (document.visibilityState === 'hidden') {
+                this._drag = null;
                 this._clearHover();
                 return;
             }
@@ -194,6 +202,7 @@ export class Minimap {
         this._visibilityHandler = null;
         this._unregisterKind?.();
         this._unregisterKind = null;
+        this._drag = null;
         this._clearHover();
         this.tooltip?.remove();
         this.tooltip = null;
@@ -231,10 +240,19 @@ export class Minimap {
         canvas.setAttribute(
             'aria-label',
             'North-up minimap centered on you. Purple markers are objects, gold markers are files, and cyan markers are people. '
+            + 'Scroll to zoom, drag to pan, or double-click to reset the view. '
             + 'Point at a marker for its name, or right-click it for that object’s actions.'
         );
-        canvas.addEventListener?.('mousemove', (event) => this._onPointerMove(event));
-        canvas.addEventListener?.('mouseleave', () => this._clearHover());
+        canvas.title = 'Scroll to zoom · drag to pan · double-click to reset';
+        canvas.addEventListener?.('wheel', (event) => this._onWheel(event), { passive: false });
+        canvas.addEventListener?.('pointerdown', (event) => this._onPointerDown(event));
+        canvas.addEventListener?.('pointermove', (event) => this._onPointerMove(event));
+        canvas.addEventListener?.('pointerup', (event) => this._onPointerUp(event));
+        canvas.addEventListener?.('pointercancel', (event) => this._onPointerUp(event));
+        canvas.addEventListener?.('mouseleave', () => {
+            if (!this._drag) this._clearHover();
+        });
+        canvas.addEventListener?.('dblclick', (event) => this._onDoubleClick(event));
         canvas.addEventListener?.('contextmenu', (event) => this._onContextMenu(event));
         content.appendChild(canvas);
 
@@ -267,6 +285,7 @@ export class Minimap {
             },
             onDestroy: () => {
                 if (this.canvas === canvas) {
+                    this._drag = null;
                     this._clearHover();
                     this.canvas = null;
                     this.context = null;
@@ -279,11 +298,16 @@ export class Minimap {
     _draw() {
         const scene = this.grid.modules.get('core.scene');
         const camera = scene?.camera;
-        const center = resolveMinimapCenter(scene);
-        if (!camera?.position || !center) {
+        const playerCenter = resolveMinimapCenter(scene);
+        if (!camera?.position || !playerCenter) {
             this._setMarkers([]);
             return;
         }
+        const center = {
+            x: playerCenter.x + this._pan.x,
+            z: playerCenter.z + this._pan.z
+        };
+        const range = this._viewRange;
 
         const size = this._resizeCanvas();
         if (!(size > 0)) {
@@ -302,7 +326,7 @@ export class Minimap {
 
         ctx.fillStyle = '#080b14';
         ctx.fillRect(0, 0, size, size);
-        this._drawGrid(ctx, center, size);
+        this._drawGrid(ctx, center, range, size);
         this._drawRangeRings(ctx, midpoint, size);
 
         const entities = this.grid.modules.get('core.entities')?.api?.getAll?.() || [];
@@ -311,23 +335,30 @@ export class Minimap {
             .map((entity) => ({
                 entity,
                 kind: getMinimapMarkerKind(entity),
-                point: projectWorldToMinimap(entity.position, center, MINIMAP_RANGE, size)
+                point: projectWorldToMinimap(entity.position, center, range, size),
+                distance: Math.hypot(
+                    Number(entity.position.x) - playerCenter.x,
+                    Number(entity.position.z) - playerCenter.z
+                )
             }))
             .filter(({ point }) => point?.visible)
             .sort((a, b) => (a.kind === 'player' ? 1 : 0) - (b.kind === 'player' ? 1 : 0));
 
-        this._setMarkers(markers.map(({ entity, kind, point }) => ({
+        this._setMarkers(markers.map(({ entity, kind, point, distance }) => ({
             entityId: entity.id,
             kind,
             x: point.x,
             y: point.y,
-            ...describeMinimapMarker(entity, point.distance)
+            ...describeMinimapMarker(entity, distance)
         })));
 
         for (const marker of markers) this._drawMarker(ctx, marker);
 
         camera.getWorldDirection?.(this._forward);
-        this._drawLocalPlayer(ctx, midpoint, normalizeMinimapHeading(this._forward));
+        const playerPoint = projectWorldToMinimap(playerCenter, center, range, size);
+        if (playerPoint?.visible) {
+            this._drawLocalPlayer(ctx, playerPoint.x, playerPoint.y, normalizeMinimapHeading(this._forward));
+        }
         ctx.restore();
 
         this._drawFrame(ctx, midpoint, size);
@@ -352,8 +383,118 @@ export class Minimap {
     _onPointerMove(event) {
         const pointer = this._canvasPoint(event);
         if (!pointer) return;
+        if (this._drag && this._matchesDragPointer(event)) {
+            const size = this._canvasCssSize();
+            if (!(size > 0)) return;
+            const worldUnitsPerPixel = this._viewRange * 2 / size;
+            this._pan.x = this._drag.panX - (pointer.x - this._drag.x) * worldUnitsPerPixel;
+            this._pan.z = this._drag.panZ - (pointer.y - this._drag.y) * worldUnitsPerPixel;
+            this._pointer = pointer;
+            this._hideTooltip();
+            if (this.canvas?.style) this.canvas.style.cursor = 'grabbing';
+            event.preventDefault?.();
+            event.stopPropagation?.();
+            this._redrawNow();
+            return;
+        }
         this._pointer = pointer;
         this._refreshHover();
+    }
+
+    _onPointerDown(event) {
+        if ((event?.button ?? 0) !== 0) return;
+        const pointer = this._canvasPoint(event);
+        if (!pointer) return;
+        this._drag = {
+            pointerId: event?.pointerId,
+            x: pointer.x,
+            y: pointer.y,
+            panX: this._pan.x,
+            panZ: this._pan.z
+        };
+        this.canvas?.setPointerCapture?.(event.pointerId);
+        this._hideTooltip();
+        if (this.canvas?.style) this.canvas.style.cursor = 'grabbing';
+        event.preventDefault?.();
+        event.stopPropagation?.();
+    }
+
+    _onPointerUp(event) {
+        if (!this._drag || !this._matchesDragPointer(event)) return;
+        if (event?.pointerId !== undefined && this.canvas?.hasPointerCapture?.(event.pointerId)) {
+            this.canvas.releasePointerCapture?.(event.pointerId);
+        }
+        this._drag = null;
+        const pointer = this._canvasPoint(event);
+        if (pointer) this._pointer = pointer;
+        this._refreshHover();
+        event.preventDefault?.();
+        event.stopPropagation?.();
+    }
+
+    _matchesDragPointer(event) {
+        return this._drag?.pointerId === undefined
+            || event?.pointerId === undefined
+            || event.pointerId === this._drag.pointerId;
+    }
+
+    _onWheel(event) {
+        const pointer = this._canvasPoint(event);
+        const delta = Number(event?.deltaY);
+        const size = this._canvasCssSize();
+        if (!pointer || !Number.isFinite(delta) || !delta || !(size > 0)) return;
+
+        const oldRange = this._viewRange;
+        const newRange = Math.min(
+            MAX_VIEW_RANGE,
+            Math.max(MIN_VIEW_RANGE, oldRange * Math.exp(delta * ZOOM_SENSITIVITY))
+        );
+        if (newRange === oldRange) {
+            event.preventDefault?.();
+            event.stopPropagation?.();
+            return;
+        }
+
+        // Keep the world point under the cursor stationary while zooming.
+        const horizontal = pointer.x / size * 2 - 1;
+        const vertical = pointer.y / size * 2 - 1;
+        this._pan.x += horizontal * (oldRange - newRange);
+        this._pan.z += vertical * (oldRange - newRange);
+        this._viewRange = newRange;
+        this._updateSubtitle();
+        this._pointer = pointer;
+        event.preventDefault?.();
+        event.stopPropagation?.();
+        this._redrawNow();
+    }
+
+    _onDoubleClick(event) {
+        this._viewRange = MINIMAP_RANGE;
+        this._pan.x = 0;
+        this._pan.z = 0;
+        this._updateSubtitle();
+        const pointer = this._canvasPoint(event);
+        if (pointer) this._pointer = pointer;
+        event.preventDefault?.();
+        event.stopPropagation?.();
+        this._redrawNow();
+    }
+
+    _canvasCssSize() {
+        const rect = this.canvas?.getBoundingClientRect?.();
+        return Math.max(0, Number(rect?.width) || Number(this.canvas?.clientWidth) || 0);
+    }
+
+    _redrawNow() {
+        this._elapsed = UPDATE_INTERVAL;
+        this.update(0);
+    }
+
+    _updateSubtitle() {
+        this.widgetManager?.setSubtitle?.(
+            MINIMAP_WIDGET_ID,
+            `${Math.round(this._viewRange * 2)} units across · north up`
+        );
     }
 
     /**
@@ -464,12 +605,12 @@ export class Minimap {
         return cssSize;
     }
 
-    _drawGrid(ctx, center, size) {
-        const pixelsPerUnit = size / (MINIMAP_RANGE * 2);
-        const minX = center.x - MINIMAP_RANGE;
-        const maxX = center.x + MINIMAP_RANGE;
-        const minZ = center.z - MINIMAP_RANGE;
-        const maxZ = center.z + MINIMAP_RANGE;
+    _drawGrid(ctx, center, range, size) {
+        const pixelsPerUnit = size / (range * 2);
+        const minX = center.x - range;
+        const maxX = center.x + range;
+        const minZ = center.z - range;
+        const maxZ = center.z + range;
 
         ctx.lineWidth = 1;
         for (let worldX = Math.ceil(minX / GRID_STEP) * GRID_STEP; worldX <= maxX; worldX += GRID_STEP) {
@@ -540,10 +681,10 @@ export class Minimap {
         ctx.restore();
     }
 
-    _drawLocalPlayer(ctx, midpoint, heading) {
+    _drawLocalPlayer(ctx, x, y, heading) {
         const perpendicular = { x: -heading.y, y: heading.x };
         ctx.save();
-        ctx.translate(midpoint, midpoint);
+        ctx.translate(x, y);
         ctx.fillStyle = '#ffffff';
         ctx.strokeStyle = '#312e81';
         ctx.lineWidth = 2;
@@ -601,6 +742,9 @@ export class Minimap {
                 border-radius: 50%;
                 background: #080b14;
                 box-shadow: inset 0 0 24px rgba(0, 0, 0, 0.45);
+                cursor: grab;
+                touch-action: none;
+                user-select: none;
             }
             .grid-minimap__tooltip {
                 position: fixed;

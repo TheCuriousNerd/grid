@@ -10,6 +10,7 @@ import {
     findMinimapMarkerAt,
     formatMinimapDistance,
     getMinimapMarkerKind,
+    MINIMAP_RANGE,
     MINIMAP_WIDGET_ID,
     MINIMAP_WIDGET_KIND,
     Minimap,
@@ -451,7 +452,7 @@ test('minimap markers name themselves on hover and reuse the standard object men
     assert.equal(crate.meta, 'Cube · 4 units away');
     assert.equal(ada.meta, 'Person · 4 units away');
 
-    minimap.canvas.dispatch('mousemove', { clientX: crate.x, clientY: crate.y });
+    minimap.canvas.dispatch('pointermove', { clientX: crate.x, clientY: crate.y });
     const tooltip = findAllByClass(document.body, 'grid-minimap__tooltip')[0];
     assert.ok(tooltip, 'hovering a marker should show a tooltip');
     assert.equal(tooltip.hidden, false);
@@ -460,10 +461,10 @@ test('minimap markers name themselves on hover and reuse the standard object men
     assert.equal(tooltip.style.left, `${crate.x + 14}px`);
     assert.equal(minimap.canvas.style.cursor, 'pointer');
 
-    minimap.canvas.dispatch('mousemove', { clientX: ada.x, clientY: ada.y });
+    minimap.canvas.dispatch('pointermove', { clientX: ada.x, clientY: ada.y });
     assert.equal(findAllByClass(tooltip, 'grid-minimap__tooltip-name')[0].textContent, 'Ada');
 
-    minimap.canvas.dispatch('mousemove', { clientX: 10, clientY: 10 });
+    minimap.canvas.dispatch('pointermove', { clientX: 10, clientY: 10 });
     assert.equal(tooltip.hidden, true, 'empty map space should drop the tooltip');
     assert.equal(minimap.canvas.style.cursor, '');
 
@@ -484,7 +485,7 @@ test('minimap markers name themselves on hover and reuse the standard object men
     assert.equal(offMarker.defaultPrevented, false, 'empty space keeps the widget placement menu');
     assert.equal(emitted.length, 1);
 
-    minimap.canvas.dispatch('mousemove', { clientX: crate.x, clientY: crate.y });
+    minimap.canvas.dispatch('pointermove', { clientX: crate.x, clientY: crate.y });
     assert.equal(tooltip.hidden, false);
     widgetManager.widget.visible = false;
     minimap.update(1);
@@ -492,6 +493,110 @@ test('minimap markers name themselves on hover and reuse the standard object men
 
     minimap.destroy();
     assert.equal(findAllByClass(document.body, 'grid-minimap__tooltip').length, 0);
+});
+
+test('minimap wheel zooms at the pointer, drag pans, and double-click resets the view', (t) => {
+    const { context } = installFakeDOM(t);
+    const modules = new Map();
+    modules.set('core.scene', {
+        camera: {
+            position: new THREE.Vector3(0, 5, 0),
+            getWorldDirection(target) { return target.set(0, 0, -1); }
+        }
+    });
+    modules.set('core.entities', {
+        api: {
+            getAll: () => [{
+                id: 'east',
+                type: 'core:cube',
+                position: { x: 10, z: 0 },
+                mesh: { visible: true }
+            }]
+        }
+    });
+
+    const grid = {
+        moduleId: 'core.ui',
+        modules: {
+            get(id) { return modules.get(id) || null; },
+            on() {}
+        }
+    };
+    const widgetManager = {
+        widget: null,
+        subtitle: null,
+        registerKind(kind, builder) {
+            this.builder = builder;
+            return () => {
+                this.widget?._definition?.onDestroy?.();
+                this.widget = null;
+            };
+        },
+        create({ id, kind }) {
+            const definition = this.builder({});
+            this.widget = { id, kind, visible: true, collapsed: false, _definition: definition };
+            definition.onCreate?.(this.widget);
+            return this.widget;
+        },
+        get(id) { return this.widget?.id === id ? this.widget : null; },
+        setSubtitle(id, subtitle) {
+            assert.equal(id, MINIMAP_WIDGET_ID);
+            this.subtitle = subtitle;
+        }
+    };
+
+    const minimap = new Minimap(grid, widgetManager);
+    minimap.init();
+    const initialMarkerX = minimap._markers[0].x;
+    const initialDraws = context.calls.clearRect;
+
+    const zoom = minimap.canvas.dispatch('wheel', {
+        clientX: 162,
+        clientY: 108,
+        deltaY: -120
+    });
+    assert.equal(zoom.defaultPrevented, true);
+    assert.equal(zoom.propagationStopped, true);
+    assert.ok(minimap._viewRange < MINIMAP_RANGE, 'wheel up should zoom in');
+    assert.ok(minimap._pan.x > 0, 'cursor-anchored zoom should shift the view center');
+    assert.equal(widgetManager.subtitle, `${Math.round(minimap._viewRange * 2)} units across · north up`);
+    assert.ok(context.calls.clearRect > initialDraws, 'zoom should redraw immediately');
+    assert.ok(Math.abs(minimap._markers[0].x - initialMarkerX) > 0.1);
+
+    const rangeAfterZoom = minimap._viewRange;
+    const panBeforeDrag = { ...minimap._pan };
+    const down = minimap.canvas.dispatch('pointerdown', {
+        button: 0,
+        pointerId: 7,
+        clientX: 100,
+        clientY: 100
+    });
+    const move = minimap.canvas.dispatch('pointermove', {
+        pointerId: 7,
+        clientX: 130,
+        clientY: 80
+    });
+    minimap.canvas.dispatch('pointerup', {
+        button: 0,
+        pointerId: 7,
+        clientX: 130,
+        clientY: 80
+    });
+    assert.equal(down.defaultPrevented, true);
+    assert.equal(move.defaultPrevented, true);
+    assert.ok(minimap._pan.x < panBeforeDrag.x, 'dragging right should pull map content right');
+    assert.ok(minimap._pan.z > panBeforeDrag.z, 'dragging up should pull map content up');
+    assert.equal(minimap._viewRange, rangeAfterZoom, 'panning should not alter zoom');
+
+    const reset = minimap.canvas.dispatch('dblclick', { clientX: 108, clientY: 108 });
+    assert.equal(reset.defaultPrevented, true);
+    assert.equal(reset.propagationStopped, true);
+    assert.equal(minimap._viewRange, MINIMAP_RANGE);
+    assert.deepEqual(minimap._pan, { x: 0, z: 0 });
+    assert.equal(widgetManager.subtitle, '60 units across · north up');
+    assert.ok(Math.abs(minimap._markers[0].x - initialMarkerX) < 0.001);
+
+    minimap.destroy();
 });
 
 test('Space Map minimap toggle drives the shared widget id and refreshes on change', (t) => {
