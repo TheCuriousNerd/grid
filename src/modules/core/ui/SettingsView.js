@@ -3,8 +3,9 @@
  *
  * Five sub-tabs behind one serializable id, mirroring the Data tab's shell in
  * FileDataView:
- *   general  — every core preference (controls, visual effects, selection
- *              colors, placement, inventory, deletion, startup space)
+ *   general  — core preferences plus the machine-wide Mobile access switch
+ *              (controls, visual effects, selection colors, placement,
+ *              inventory, deletion, startup space)
  *   keybinds — the key layout, one row per action
  *   sound    — output levels, audio devices, and how the microphone transmits
  *   widgets  — visibility and placement for managed screen widgets
@@ -227,6 +228,15 @@ async function fillGeneralPane(grid, pane, { notify }) {
         return picker;
     };
 
+    // Start the server-backed read without holding the rest of General behind
+    // it. _ready still waits below so tests and callers can observe the final
+    // supported/unsupported state.
+    const mobileAccessReady = appendMobileAccessSection(
+        grid,
+        makeSection('Mobile Access'),
+        { notify }
+    );
+
     const controls = makeSection('Controls');
     toggleRow(
         controls,
@@ -353,6 +363,76 @@ async function fillGeneralPane(grid, pane, { notify }) {
     );
 
     appendStartupSpaceSection(grid, makeSection('Startup Space'));
+    await mobileAccessReady;
+}
+
+// The profile gate exposes this setting before a profile is unlocked, but it
+// configures the server rather than the selected profile. Keep the same
+// machine-wide control reachable after entry from the Cyberdeck too. The
+// backend remains authoritative: remote renderers may read the state, while a
+// refused write repaints the last confirmed value.
+async function appendMobileAccessSection(grid, section, { notify }) {
+    const manager = grid.profileManager;
+    if (!manager?.readMobileAccess || !manager?.setMobileAccess) {
+        section.remove();
+        return;
+    }
+
+    const row = settingRow(
+        'Allow mobile access',
+        'Let phones and other devices on your local network or tailnet open this Grid while it runs. This setting is shared by every profile; enable it only on networks you trust.'
+    );
+    const box = document.createElement('input');
+    box.type = 'checkbox';
+    box.className = 'cyb-settings-toggle cyb-mobile-access-toggle';
+    box.title = 'Allow mobile access';
+    box.setAttribute('aria-label', 'Allow mobile access');
+    box.disabled = true;
+    row.appendChild(box);
+
+    const status = document.createElement('div');
+    status.className = 'cyb-settings-description cyb-mobile-access-status';
+    section.append(row, status);
+
+    let confirmed;
+    try {
+        confirmed = await manager.readMobileAccess();
+    } catch {
+        confirmed = null;
+    }
+    if (confirmed === null || confirmed === undefined) {
+        section.remove();
+        return;
+    }
+
+    const paint = (value) => {
+        confirmed = value === true;
+        box.checked = confirmed;
+        box.setAttribute('aria-checked', String(confirmed));
+        status.textContent = confirmed
+            ? 'Mobile access is on for this machine while Grid runs.'
+            : 'Mobile access is off; only this machine can open Grid.';
+    };
+    paint(confirmed);
+    box.disabled = false;
+
+    box.addEventListener('change', async () => {
+        const requested = box.checked;
+        box.disabled = true;
+        status.textContent = 'Saving…';
+        try {
+            const saved = await manager.setMobileAccess(requested);
+            paint(saved);
+            notify?.(`Mobile access: ${saved ? 'on' : 'off'}`);
+        } catch (error) {
+            paint(confirmed);
+            const message = error?.message || 'Mobile access could not be changed';
+            status.textContent = message;
+            notify?.(message, 4000);
+        } finally {
+            box.disabled = false;
+        }
+    });
 }
 
 /** Label + description + control, the shape every settings row shares. */
