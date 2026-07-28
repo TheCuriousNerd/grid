@@ -1175,3 +1175,33 @@ in addition to the ordinary panel empirical contracts at the top of this guide.
   fail-closed revocation on pause, retract, surface change, permission loss,
   reload, and teardown. Do not imply the current product has TURN, recording,
   shared clipboard/file transfer, per-viewer control, or session recovery.
+- The sign-in follow-up flipped panel persistence: ordinary tabs share
+  `persist:grid-panel-browser` by default (so one Google login covers every
+  panel), and the ephemeral partition became the incognito jar — per-tab
+  incognito surfaces (`persist: false`), excluded from session restore,
+  browsing history and per-site zoom writes, with the jar cleared when its
+  last surface releases (`maybeClearEphemeralJar`; every surface now records
+  `record.partition` so the registry can count a jar's survivors). The ⋯
+  menu's "Clear browsing data…" is the user-facing way out of the kept
+  session: a window-authorized IPC (`grid:browser-clear-data`) empties both
+  panel jars and reloads every live non-shared guest in every window, behind
+  an in-chrome confirmation menu. Preserve:
+  the panel jars, the pop-out's, and shared-browser partitions stay unified in
+  no direction; browsed sessions advertise a Chrome-only UA
+  (`normalizeBrowsedUserAgent` strips the Electron and app tokens and reduces
+  the Chrome version to real Chrome's `x.0.0.0` wire form), with one measured
+  exception — a byte-exact Chrome UA from a clean run STILL got "this browser
+  or app may not be secure" from accounts.google.com's full flow (its JS reads
+  the runtime; `window.chrome` is empty in Electron), so exactly the Google
+  accounts hosts (`isGoogleAccountsUrl`) ride a Firefox UA into Google's basic
+  flow, swapped per main-frame navigation at the webContents and enforced for
+  the document request at the session header layer, verified reaching the
+  password challenge; the URL bound is a runaway brake at
+  16 KiB, not a shape judgment — Google's post-login
+  `accounts.youtube.com/accounts/SetSID` redirect measured ~3 KiB and the old
+  2 KiB cap was exactly the "address cannot be opened in a browser panel"
+  login bug; and every browsed session gets the `select-webauthn-account`
+  picker (electron/browser-webauthn.js) — without a listener, Chromium
+  cancels multi-account passkey sign-ins outright. macOS Touch ID passkeys
+  stay env-gated (`GRID_WEBAUTHN_KEYCHAIN_GROUP`) until a signed build's
+  `keychain-access-groups` entitlement carries the same group.

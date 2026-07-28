@@ -44,17 +44,28 @@ import {
     isSharedBrowserActorId,
     isSharedBrowserOpaqueId
 } from './browser-sharing-policy.js';
+import {
+    googleAccountsUserAgent,
+    installGoogleAccountsUaSwap
+} from './browser-session.js';
 import { sanitizeBrowserUrl, sanitizeGuestUrl } from './browser-urls.js';
 
-// No `persist:` prefix: panel cookies are per-session by default. A panel is
-// renderer-adjacent in a way the pop-out is not, and a partition holding live
-// credentials turns any navigation signal into a read oracle. The two
-// partitions are deliberately never unified.
+// The incognito jar. No `persist:` prefix, so it is in-memory and dies with
+// the app; it is additionally cleared the moment the last incognito surface
+// closes (see maybeClearEphemeralJar), so "close the incognito tab" is a real
+// boundary inside one run too. All incognito tabs share it while they overlap,
+// as a browser's incognito window does.
 const PANEL_PARTITION = 'grid-panel-browser';
-// Opt-in, per panel. Signing in to something and losing it on every restart is
-// a poor browser, but a partition holding live credentials turns any
-// navigation signal a module can observe into a read oracle — so persistence
-// is a deliberate act, never the default. Still never the pop-out's jar.
+// The default jar since sessions began persisting by default: one shared
+// partition for every ordinary tab in every panel, so signing in to a site
+// once signs the whole browser surface in — which is what "a browser" means to
+// the person using it. The cost is stated rather than hidden: a partition
+// holding live credentials turns navigation signals a module can observe into
+// a read oracle, which is why the module-facing surface never exposes cookies,
+// full URLs, or page content, and why the pop-out's jar and the shared
+// browser's temporary jars remain strictly separate from this one in both
+// directions. Forgetting is per tab now — an incognito tab — rather than a
+// per-panel opt-out.
 const PERSISTENT_PANEL_PARTITION = 'persist:grid-panel-browser';
 const SHARED_PANEL_PARTITION_PREFIX = 'grid-shared-browser-';
 
@@ -162,6 +173,18 @@ function getOrCreateSharedPartition(record) {
     entry = { partition, ses };
     partitions.set(key, entry);
     return entry;
+}
+
+// Closing the last incognito surface clears the incognito jar, in the same
+// spirit as a browser window's incognito session ending. The jar is in-memory
+// and dies with the app regardless; this makes it also die with the last tab.
+function maybeClearEphemeralJar(released) {
+    const records = Array.isArray(released) ? released : [released];
+    if (!records.some((record) => record && !record.shared && !record.persist)) return;
+    if (!registry || registry.countForPartition(PANEL_PARTITION) > 0) return;
+    // Memoized: this returns the session hardened at setup, never a fresh one.
+    const ses = deps?.hardenBrowsedSession?.(PANEL_PARTITION, {});
+    void Promise.resolve(ses?.clearStorageData?.()).catch(() => {});
 }
 
 function releaseSharedPartition(record) {
@@ -485,6 +508,7 @@ function popOutGuest(record, { url: requestedUrl = null } = {}) {
     if (record.guest && !record.guest.isDestroyed()) {
         try { record.guest.close(); } catch { /* already gone */ }
     }
+    maybeClearEphemeralJar(record);
     releaseWindowFullscreenContainment(owner);
     return { poppedOut: true, ...opened };
 }
@@ -498,6 +522,11 @@ function wireGuest(record, guest) {
             if (!sanitizeGuestUrl(details?.url)) refuseNavigation(record, details);
         });
     }
+
+    // Google's sign-in refuses Electron's runtime however Chrome-shaped the
+    // UA is, so its accounts hosts ride a Firefox UA instead — swapped per
+    // main-frame navigation; see browser-session.js for the measurements.
+    installGoogleAccountsUaSwap(guest, { accountsUserAgent: googleAccountsUserAgent() });
 
     // The real enforcement point. Setting `webview.src` is a programmatic
     // guest loadURL, which none of the will-* events observe, so a `file://`
@@ -839,7 +868,8 @@ export function setupBrowserPanels({
     }
 
     const sweep = setInterval(() => {
-        for (const record of registry.sweepExpired()) {
+        const expired = registry.sweepExpired();
+        for (const record of expired) {
             const guest = record.guest;
             if (guest && !guest.isDestroyed()) guest.close();
             clearTimeout(record.realFullscreenTimer);
@@ -850,6 +880,7 @@ export function setupBrowserPanels({
             record.sharedInputGate?.clear?.();
             releaseSharedPartition(record);
         }
+        maybeClearEphemeralJar(expired);
     }, 5000);
     sweep.unref?.();
 
@@ -1034,8 +1065,13 @@ export function registerBrowserPanelIpc({ authorizedGridWindow, gridWindowGenera
             record.sharedInputGate = createSharedBrowserInputGate();
         } else {
             record.shared = false;
-            record.persist = payload.persist === true;
+            // Persistence is the default; an incognito tab (or a module that
+            // asked for an ephemeral panel) says so explicitly.
+            record.persist = payload.persist !== false;
         }
+        // Recorded on every surface — not just shared ones — so the registry
+        // can count a jar's live surfaces (maybeClearEphemeralJar needs it).
+        record.partition = partitionFor(record);
         // Done at mint, before any guest exists, so the flag is already stable
         // by the time a page can ask for fullscreen.
         containWindowFullscreen(owner);
@@ -1206,6 +1242,7 @@ export function registerBrowserPanelIpc({ authorizedGridWindow, gridWindowGenera
         }
         record.sharedInputGate?.clear?.();
         releaseSharedPartition(record);
+        maybeClearEphemeralJar(record);
         releaseWindowFullscreenContainment(record.ownerKey);
         return { destroyed: true };
     });
@@ -1216,17 +1253,50 @@ export function registerBrowserPanelIpc({ authorizedGridWindow, gridWindowGenera
         if (!owner) throw new Error('Browser panel request is not authorized');
         return { count: registry.countForOwner(owner), total: registry.size };
     });
+
+    // "Clear browsing data…": empty both panel jars — the shared signed-in
+    // one and the incognito one — then reload every live panel guest so no
+    // page keeps rendering a session that no longer exists. Window-authorized
+    // rather than surface-authorized on purpose: the jars are shared by every
+    // panel in every window, so no single surface owns the operation. Shared
+    // browsers are untouched; each has its own temporary partition with its
+    // own lifecycle.
+    ipcMain.handle('grid:browser-clear-data', async (event) => {
+        const owner = authorizedGridWindow(event);
+        if (!owner) throw new Error('Browser panel request is not authorized');
+        for (const partition of [PERSISTENT_PANEL_PARTITION, PANEL_PARTITION]) {
+            // Memoized: these return the sessions hardened at setup.
+            const ses = deps.hardenBrowsedSession(partition, {});
+            await ses?.clearStorageData?.();
+            await ses?.clearCache?.();
+        }
+        let reloaded = 0;
+        for (const record of registry.all()) {
+            if (record.shared) continue;
+            const guest = record.guest;
+            if (!guest || guest.isDestroyed()) continue;
+            record.lastError = null;
+            try {
+                guest.reload();
+                reloaded++;
+            } catch { /* mid-teardown */ }
+            pushState(record);
+        }
+        return { cleared: true, reloaded };
+    });
 }
 
 export function releaseBrowserPanelsForWindow(win) {
     if (!registry) return;
-    for (const record of registry.releaseOwner(win)) {
+    const released = registry.releaseOwner(win);
+    for (const record of released) {
         leaveGuestFullscreen(record, { push: false });
         clearTimeout(record.realFullscreenTimer);
         if (record.guest && !record.guest.isDestroyed()) record.guest.close();
         record.sharedInputGate?.clear?.();
         releaseSharedPartition(record);
     }
+    maybeClearEphemeralJar(released);
     // The window is going away; drop its bookkeeping rather than leaving it as
     // a Map/Set key. No flag to restore — the window is closing — but the
     // fullscreen listener must come off before the window is destroyed.
@@ -1237,13 +1307,15 @@ export function releaseBrowserPanelsForWindow(win) {
 
 export function releaseBrowserPanelGeneration(win, generation) {
     if (!registry) return;
-    for (const record of registry.releaseGeneration(win, generation)) {
+    const released = registry.releaseGeneration(win, generation);
+    for (const record of released) {
         leaveGuestFullscreen(record, { push: false });
         clearTimeout(record.realFullscreenTimer);
         if (record.guest && !record.guest.isDestroyed()) record.guest.close();
         record.sharedInputGate?.clear?.();
         releaseSharedPartition(record);
     }
+    maybeClearEphemeralJar(released);
     // A reloading renderer keeps its window, so the flag must come back if it
     // has no panels left — otherwise reloading Grid once would cost the window
     // its OS fullscreen for the rest of the session.

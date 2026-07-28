@@ -122,18 +122,7 @@ export function buildBrowserGuestContent(
     go.textContent = 'Go';
     go.style.cssText = `padding:5px 12px;${BUTTON_CSS}`;
 
-    const findButton = navButton(doc, '⌕', 'Find on page');
-    const historyButton = navButton(doc, '🕘', 'History');
-    const zoomOut = navButton(doc, '−', 'Zoom out');
-    const zoomLabel = doc.createElement('button');
-    zoomLabel.type = 'button';
-    zoomLabel.textContent = '100%';
-    zoomLabel.title = 'Reset zoom';
-    zoomLabel.setAttribute('aria-label', zoomLabel.title);
-    zoomLabel.style.cssText = 'min-width:42px;padding:5px 4px;font-size:11px;' +
-        `font-variant-numeric:tabular-nums;${BUTTON_CSS}`;
-    const zoomIn = navButton(doc, '+', 'Zoom in');
-    const staySignedIn = navButton(doc, '🔒', 'Stay signed in on this panel');
+    const newIncognito = navButton(doc, '🕶', 'New incognito tab');
     const shareLive = navButton(
         doc,
         sharedMode ? 'LIVE' : '◉',
@@ -146,16 +135,19 @@ export function buildBrowserGuestContent(
         'View only — remote control is off',
         { width: 46 }
     );
-    const popOut = navButton(doc, '⇱', 'Open in a desktop browser window');
+    // Find, history, zoom and the desktop-browser handoff live behind one ⋯
+    // menu on the right, so the toolbar row stays navigation plus address.
+    const menuButton = navButton(doc, '⋯', 'Browser menu');
 
-    bar.append(back, forward, reload, home, address, go, findButton, historyButton,
-        zoomOut, zoomLabel, zoomIn, staySignedIn, shareLive, allowControl, popOut);
+    bar.append(back, forward, reload, home, address, go, newIncognito,
+        shareLive, allowControl, menuButton);
     allowControl.style.display = sharedMode ? '' : 'none';
     if (sharedMode) {
-        // Shared browsing always uses a new ephemeral main-process partition.
-        // Neither of these operations makes sense across that boundary.
-        staySignedIn.style.display = 'none';
-        popOut.style.display = 'none';
+        // Shared browsing always uses a new ephemeral main-process partition,
+        // so keeping a signed-in jar apart makes no sense across it. The ⋯
+        // menu stays — find, history and zoom all apply to a shared page —
+        // and its pop-out item disables itself there.
+        newIncognito.style.display = 'none';
     }
 
     // Find on page. The main process has had findInPage and its match counts all
@@ -219,7 +211,11 @@ export function buildBrowserGuestContent(
     const panel = {
         tabs: [],
         activeId: null,
-        persist: !sharedMode && params.persist === true,
+        // Signing in and keeping it is what a browser does, so persistence is
+        // the default; forgetting is the deliberate act, chosen per tab with an
+        // incognito tab. A module may still ask for an ephemeral panel with
+        // `persist: false`, which opens every tab incognito.
+        persist: !sharedMode && params.persist !== false,
         shareEnabled: sharedMode,
         allowControl: false,
         fullscreen: false,
@@ -267,8 +263,10 @@ export function buildBrowserGuestContent(
         if (sharedMode) return;
         // Only tabs with an address can be restored, so the active index has to be
         // counted among those — against the full list it points at the wrong page
-        // whenever an earlier tab is still on its empty address bar.
-        const restorable = panel.tabs.filter((tab) => tab.url);
+        // whenever an earlier tab is still on its empty address bar. Incognito
+        // tabs are never written: an address that survives the tab in a
+        // localStorage record is exactly what incognito promises not to leave.
+        const restorable = panel.tabs.filter((tab) => tab.url && !tab.incognito);
         if (scope) {
             writePlacedTabs(scope, {
                 tabs: restorable.map((tab) => tab.url),
@@ -424,7 +422,7 @@ export function buildBrowserGuestContent(
     const renderTabs = () => {
         const signature = panel.tabs.map((tab) => [tab.id, tab.title || labelForUrl(tab.url),
             tab.loading ? 1 : 0, tab.id === panel.activeId ? 1 : 0,
-            tab.audible ? 1 : 0, tab.muted ? 1 : 0].join(' ')).join('\n');
+            tab.audible ? 1 : 0, tab.muted ? 1 : 0, tab.incognito ? 1 : 0].join(' ')).join('\n');
         if (signature === stripSignature) return;
         // Main may report a title/loading change in the middle of a gesture.
         // Replacing the captured chip would cancel that drag, so defer the rebuild
@@ -439,18 +437,33 @@ export function buildBrowserGuestContent(
             const active = tab.id === panel.activeId;
             chip.setAttribute('role', 'tab');
             chip.setAttribute('aria-selected', String(active));
+            // An incognito tab wears its jar on the chip — violet, with the
+            // glasses — so which tabs will be forgotten is never a surprise.
+            const activeBg = tab.incognito ? '#1a1226' : '#0d1116';
+            const idleBg = tab.incognito ? '#221a30' : '#151a21';
             chip.style.cssText = 'display:flex;align-items:center;gap:4px;flex:0 1 auto;' +
-                'min-width:0;max-width:180px;padding:4px 6px;border:1px solid #2a3138;' +
+                'min-width:0;max-width:180px;padding:4px 6px;border:1px solid ' +
+                `${tab.incognito ? '#43325e' : '#2a3138'};` +
                 'border-bottom:none;border-radius:6px 6px 0 0;cursor:pointer;font-size:11px;' +
                 'user-select:none;touch-action:none;' +
-                `background:${active ? '#0d1116' : '#151a21'};color:${active ? '#e8eef5' : '#9aa7b6'};`;
-            chip.title = 'Drag to reorder; right-click for tab options';
+                `background:${active ? activeBg : idleBg};color:${active ? '#e8eef5' : '#9aa7b6'};`;
+            chip.title = tab.incognito
+                ? 'Incognito tab — nothing is saved; drag to reorder; right-click for tab options'
+                : 'Drag to reorder; right-click for tab options';
+
+            if (tab.incognito) {
+                const mark = doc.createElement('span');
+                mark.textContent = '🕶';
+                mark.setAttribute('aria-hidden', 'true');
+                mark.style.cssText = 'flex:none;font-size:10px;line-height:14px;';
+                chip.appendChild(mark);
+            }
 
             const label = doc.createElement('span');
             label.textContent = tab.loading && !tab.title
                 ? 'Loading…'
-                : (tab.title || labelForUrl(tab.url));
-            label.title = tab.url || 'New tab';
+                : (tab.title || labelForUrl(tab.url, tab.incognito ? 'Incognito tab' : 'New tab'));
+            label.title = tab.url || (tab.incognito ? 'Incognito tab' : 'New tab');
             label.style.cssText = 'flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;' +
                 'white-space:nowrap;';
             chip.appendChild(label);
@@ -536,28 +549,35 @@ export function buildBrowserGuestContent(
             if (!panel.tabs.some((tab) => tab.id === id)) chipsByTab.delete(id);
         }
 
+        const capped = panel.tabs.length >= MAX_PANEL_TABS;
         const newTab = doc.createElement('button');
         newTab.type = 'button';
         newTab.textContent = '+';
-        newTab.title = panel.tabs.length >= MAX_PANEL_TABS
+        newTab.title = capped
             ? `A panel holds up to ${MAX_PANEL_TABS} tabs`
-            : 'New tab';
+            : 'New tab — right-click for a new incognito tab';
         newTab.setAttribute('aria-label', 'New tab');
-        newTab.disabled = panel.tabs.length >= MAX_PANEL_TABS;
+        newTab.disabled = capped;
         newTab.style.cssText = 'flex:none;width:24px;padding:4px 0;margin-left:2px;border:none;' +
             'border-radius:6px;background:transparent;color:#9aa7b6;cursor:pointer;font-size:14px;' +
             'line-height:1;';
         newTab.addEventListener('click', () => { void openTab({ url: homeUrl(), activate: true }); });
+        newTab.addEventListener('contextmenu', (event) => {
+            event.preventDefault();
+            event.stopPropagation();
+            void openTab({ url: homeUrl(), activate: true, incognito: true });
+        });
         newTabButton = newTab;
         nodes.push(newTab);
         tabStrip.replaceChildren(...nodes);
-    };
-
-    const syncZoomChrome = (tab) => {
-        const level = tab?.zoom || 0;
-        zoomLabel.textContent = `${formatZoomPercent(level)}%`;
-        zoomOut.disabled = level <= PANEL_MIN_ZOOM_LEVEL;
-        zoomIn.disabled = level >= PANEL_MAX_ZOOM_LEVEL;
+        // The toolbar's incognito button obeys the same cap as +.
+        if (!sharedMode) {
+            newIncognito.disabled = capped;
+            newIncognito.title = capped
+                ? `A panel holds up to ${MAX_PANEL_TABS} tabs`
+                : 'New incognito tab — nothing it does is saved';
+            newIncognito.setAttribute('aria-label', newIncognito.title);
+        }
     };
 
     const syncToolbar = () => {
@@ -568,7 +588,13 @@ export function buildBrowserGuestContent(
         reload.title = tab?.loading ? 'Stop' : 'Reload';
         reload.setAttribute('aria-label', reload.title);
         if (tab && doc.activeElement !== address) address.value = tab.url || '';
-        syncZoomChrome(tab);
+        // The address bar shares the tab's telling: violet means this page is
+        // in the incognito jar.
+        address.style.background = tab?.incognito ? '#160f20' : '#0d1116';
+        address.style.borderColor = tab?.incognito ? '#43325e' : '#2a3138';
+        address.title = tab?.incognito
+            ? 'Incognito tab — history and sign-ins are not saved'
+            : '';
 
         const fullscreenNote = panel.fullscreen
             ? (panel.contained
@@ -689,8 +715,9 @@ export function buildBrowserGuestContent(
 
         // State arrives on every loading toggle and in-page navigation, so only
         // touch the stored records when something they hold actually changed.
+        // An incognito tab leaves no trace in the profile's browsing history.
         const titleArrived = tab.title && tab.title !== previousTitle;
-        if (tab.url && (tab.url !== previousUrl || titleArrived)) {
+        if (tab.url && (tab.url !== previousUrl || titleArrived) && !tab.incognito) {
             rememberVisit({ url: tab.url, title: tab.title });
         }
         if (tab.url !== previousUrl) persistSession();
@@ -718,7 +745,7 @@ export function buildBrowserGuestContent(
         renderTabs();
     };
 
-    async function openTab({ url = null, activate = true } = {}) {
+    async function openTab({ url = null, activate = true, incognito = false } = {}) {
         if (panel.tabs.length >= MAX_PANEL_TABS) return null;
         const host = doc.createElement('div');
         const hostId = `grid-browser-${nextHostId++}`;
@@ -745,7 +772,10 @@ export function buildBrowserGuestContent(
             audible: false,
             muted: false,
             error: null,
-            unsubscribe: null
+            unsubscribe: null,
+            // An ephemeral-panel tab IS an incognito tab and says so, rather
+            // than quietly behaving like one.
+            incognito: !sharedMode && (incognito === true || !panel.persist)
         };
         panel.tabs.push(tab);
         if (activate || panel.activeId === null) {
@@ -757,7 +787,7 @@ export function buildBrowserGuestContent(
 
         tab.ready = bridge.browserPanel.create({
             url: tab.url || null,
-            persist: panel.persist,
+            persist: panel.persist && !tab.incognito,
             ...(sharedMode
                 ? {
                     shared: true,
@@ -948,6 +978,11 @@ export function buildBrowserGuestContent(
                     label: tab.muted ? 'Unmute tab' : 'Mute tab',
                     enabled: true,
                     run: () => toggleTabMute(tab)
+                },
+                {
+                    label: 'New incognito tab',
+                    enabled: panel.tabs.length < MAX_PANEL_TABS && !sharedMode,
+                    run: () => { void openTab({ url: homeUrl(), activate: true, incognito: true }); }
                 },
                 {
                     label: 'Move tab left',
@@ -1153,7 +1188,6 @@ export function buildBrowserGuestContent(
         event.stopPropagation();
         openHomeMenu();
     });
-    findButton.addEventListener('click', () => toggleFind());
     findInput.addEventListener('input', () => runFind());
     findInput.addEventListener('keydown', (event) => {
         if (event.key === 'Escape') { toggleFind(false); return; }
@@ -1163,7 +1197,104 @@ export function buildBrowserGuestContent(
     findPrev.addEventListener('click', () => runFind({ forward: false, step: true }));
     findNext.addEventListener('click', () => runFind({ forward: true, step: true }));
     findClose.addEventListener('click', () => toggleFind(false));
-    historyButton.addEventListener('click', () => toggleHistory());
+
+    // The ⋯ menu: everything that reads or reshapes the current page, kept off
+    // the toolbar row so the address bar keeps its width. Items are built at
+    // open, so zoom bounds and the pop-out's availability are current.
+    const openBrowserMenu = () => {
+        const tab = activeTab();
+        const level = tab?.zoom || 0;
+        openChromeMenu({
+            label: 'Browser menu',
+            left: (menuButton.offsetLeft || 0) + (menuButton.offsetWidth || 26)
+                - CHROME_MENU_WIDTH,
+            top: (bar.offsetTop || 0) + (bar.offsetHeight || 34),
+            items: [
+                {
+                    label: 'Find on page',
+                    enabled: true,
+                    run: () => toggleFind(true)
+                },
+                {
+                    label: 'History',
+                    enabled: true,
+                    run: () => toggleHistory(true)
+                },
+                {
+                    label: 'Zoom in',
+                    enabled: level < PANEL_MAX_ZOOM_LEVEL,
+                    divider: true,
+                    run: () => setZoom((activeTab()?.zoom || 0) + PANEL_ZOOM_STEP)
+                },
+                {
+                    label: 'Zoom out',
+                    enabled: level > PANEL_MIN_ZOOM_LEVEL,
+                    run: () => setZoom((activeTab()?.zoom || 0) - PANEL_ZOOM_STEP)
+                },
+                {
+                    label: `Reset zoom — now ${formatZoomPercent(level)}%`,
+                    enabled: level !== 0,
+                    run: () => setZoom(0)
+                },
+                {
+                    label: 'Open in a desktop browser window',
+                    enabled: !sharedMode && !!tab?.surfaceId,
+                    divider: true,
+                    run: () => { void popOutActiveTab(); }
+                },
+                {
+                    label: 'Clear browsing data…',
+                    enabled: !sharedMode
+                        && typeof bridge.browserPanel.clearData === 'function',
+                    divider: true,
+                    run: () => openClearDataConfirm()
+                }
+            ]
+        });
+    };
+    menuButton.addEventListener('click', openBrowserMenu);
+
+    // Clearing signs every panel out of every site, so the menu asks twice —
+    // the second menu IS the confirmation, in the same chrome idiom, with the
+    // harmless answer listed last where a hasty second click lands.
+    const openClearDataConfirm = () => {
+        openChromeMenu({
+            label: 'Clear browsing data',
+            left: (menuButton.offsetLeft || 0) + (menuButton.offsetWidth || 26)
+                - CHROME_MENU_WIDTH,
+            top: (bar.offsetTop || 0) + (bar.offsetHeight || 34),
+            items: [
+                {
+                    label: 'Sign out of every site and clear data',
+                    enabled: true,
+                    run: () => { void clearBrowsingData(); }
+                },
+                {
+                    label: 'Keep browsing data',
+                    enabled: true,
+                    run: () => {}
+                }
+            ]
+        });
+    };
+    let clearingData = false;
+    const clearBrowsingData = async () => {
+        if (clearingData) return;
+        clearingData = true;
+        try {
+            // Main empties both jars and reloads every affected guest itself,
+            // in every window — nothing more to drive from here.
+            await bridge.browserPanel.clearData();
+        } catch (error) {
+            const tab = activeTab();
+            if (tab) {
+                tab.error = error?.message || 'Could not clear browsing data';
+                syncToolbar();
+            }
+        } finally {
+            clearingData = false;
+        }
+    };
     // Pointer events, and the capture, are both load-bearing. Measured: the press
     // lands on this strip as a trusted mousedown, and then not one move follows —
     // once the pointer is over the page the compositor routes moves to the guest,
@@ -1194,53 +1325,22 @@ export function buildBrowserGuestContent(
         if (!tab) return;
         const next = clampPanelZoom(level);
         send(tab, 'set-zoom', { level: next });
-        // Optimistic, so repeated clicks compound instead of all stepping from
-        // the same stale level while the state push is in flight.
+        // Optimistic, so repeated steps compound instead of all stepping from
+        // the same stale level while the state push is in flight. An incognito
+        // tab reads the profile's remembered zoom but never writes it.
         tab.zoom = next;
-        syncZoomChrome(tab);
-        if (tab.zoomHost) rememberHostZoom(tab.zoomHost, next);
+        if (tab.zoomHost && !tab.incognito) rememberHostZoom(tab.zoomHost, next);
     };
-    zoomOut.addEventListener('click', () => setZoom((activeTab()?.zoom || 0) - PANEL_ZOOM_STEP));
-    zoomIn.addEventListener('click', () => setZoom((activeTab()?.zoom || 0) + PANEL_ZOOM_STEP));
-    zoomLabel.addEventListener('click', () => setZoom(0));
 
-    const syncPersistChrome = () => {
-        staySignedIn.style.color = panel.persist ? '#a78bfa' : '#cfd8e3';
-        staySignedIn.title = panel.persist
-            ? 'Staying signed in on this panel — click to forget on exit'
-            : 'Stay signed in on this panel';
-        staySignedIn.setAttribute('aria-label', staySignedIn.title);
-        staySignedIn.setAttribute('aria-pressed', String(panel.persist));
-    };
-    syncPersistChrome();
-
-    // A surface's session is fixed when its guest attaches, so changing this
-    // means new surfaces. Every tab reloads, which is the same cost placement
-    // already has, and the addresses are carried across.
-    staySignedIn.addEventListener('click', async () => {
-        staySignedIn.disabled = true;
-        const open = panel.tabs.map((tab) => tab.url);
-        const activeIndex = Math.max(0, panel.tabs.findIndex((tab) => tab.id === panel.activeId));
-        panel.persist = !panel.persist;
-        syncPersistChrome();
-        try {
-            for (const tab of [...panel.tabs]) {
-                tab.host.remove();
-                await releaseTabSurface(tab);
-            }
-            panel.tabs = [];
-            panel.activeId = null;
-            for (const [index, url] of open.entries()) {
-                // The panel can be closed mid-recreate, and minting surfaces into
-                // a released panel would leave guests nobody owns.
-                if (released) break;
-                await openTab({ url, activate: index === activeIndex });
-            }
-        } catch {
-            panel.persist = !panel.persist;
-            syncPersistChrome();
-        }
-        staySignedIn.disabled = false;
+    // Sessions persist by default, so the deliberate act is the ephemeral one:
+    // a fresh incognito tab in the shared in-memory jar, which main clears when
+    // the last incognito surface anywhere closes. This replaced the old
+    // per-panel "stay signed in" toggle when persistence became the default —
+    // per tab is both what browsers trained everyone to expect and a smaller
+    // boundary to reason about than a whole panel flipping jars at once.
+    newIncognito.style.color = '#a78bfa';
+    newIncognito.addEventListener('click', () => {
+        void openTab({ url: homeUrl(), activate: true, incognito: true });
     });
 
     const syncSharingChrome = () => {
@@ -1304,10 +1404,11 @@ export function buildBrowserGuestContent(
         }
     });
 
-    popOut.addEventListener('click', async () => {
+    let popOutBusy = false;
+    const popOutActiveTab = async () => {
         const tab = activeTab();
-        if (!tab?.surfaceId) return;
-        popOut.disabled = true;
+        if (!tab?.surfaceId || popOutBusy) return;
+        popOutBusy = true;
         try {
             // The address is a suggestion for a panel sitting on about:blank;
             // main prefers the page it actually has.
@@ -1326,9 +1427,10 @@ export function buildBrowserGuestContent(
             // up — so say what happened and leave the tab alone.
             tab.error = error?.message || 'Could not open a browser window';
             syncToolbar();
+        } finally {
+            popOutBusy = false;
         }
-        popOut.disabled = false;
-    });
+    };
 
     // ------------------------------------------------------------- controller
     // What the module drives the panel through, so it never touches surface ids

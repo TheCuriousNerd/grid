@@ -86,6 +86,110 @@ export function loopbackBlackholePacUrl(encode = (value) => Buffer.from(value).t
     return `data:application/x-ns-proxy-autoconfig;base64,${encode(LOOPBACK_BLACKHOLE_PAC)}`;
 }
 
+// What a browsed page reads in `navigator.userAgent`. Electron's default
+// carries an `Electron/x.y.z` product token (and, in packaged builds, an
+// app-name token), and identity providers refuse embedded browsers by exactly
+// that kind of token — Google's "This browser or app may not be secure" is the
+// canonical case. A browsed page has no legitimate use for knowing it is
+// inside Grid, so every browsed session advertises the plain Chrome UA that
+// remains once the embedder tokens are gone. Measured on Electron 43: the
+// guest UA was `Mozilla/5.0 (...) Chrome/150.0.7871.129 Electron/43.2.0
+// Safari/537.36`, and Google served its real sign-in flow once only the
+// Chrome tokens were left. Grid's own renderer windows are untouched — this
+// runs only per browsed partition, never on the app default session.
+export function normalizeBrowsedUserAgent(userAgent, products = []) {
+    if (typeof userAgent !== 'string' || userAgent === '') return null;
+    let cleaned = userAgent;
+    for (const product of ['Electron', ...products]) {
+        if (typeof product !== 'string' || product === '') continue;
+        const escaped = product.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        cleaned = cleaned.replace(new RegExp(`\\s?\\b${escaped}/\\S+`, 'gi'), '');
+    }
+    // Real Chrome has sent a REDUCED version in the UA string since Chromium's
+    // UA-reduction shipped — `Chrome/150.0.0.0` — with the full build version
+    // available only through client hints. Electron leaves the full build in
+    // the string, and "full version in the UA, reduced-format everywhere real
+    // Chrome roams" is exactly the kind of inconsistency sign-in bot checks
+    // key on. Measured on Google's rejected page: the string carried
+    // 150.0.7871.129 where a real Chrome says 150.0.0.0.
+    cleaned = cleaned.replace(/\b(Chrome\/\d+)\.\d+\.\d+\.\d+/, '$1.0.0.0');
+    cleaned = cleaned.replace(/ {2,}/g, ' ').trim();
+    return cleaned || null;
+}
+
+// The one deliberate exception to the Chrome UA: Google's sign-in hosts see
+// Firefox. Measured 2026-07-28 on Electron 43, from a clean run — byte-exact
+// reduced Chrome UA, Chromium-only client-hint brands, fresh profile, no
+// DevTools port — accounts.google.com's full sign-in flow still answered
+// "This browser or app may not be secure". Its JavaScript reads the runtime,
+// not the headers, and Electron differs from real Chrome in ways no header
+// can hide (`window.chrome` is an empty object, for one); shimming main-world
+// Chrome artifacts into arbitrary pages is an arms race Grid does not enter.
+// A Firefox UA gets Google's basic sign-in flow, which runs none of that —
+// the long-standing answer used by Electron wrapper apps. Exactly the
+// accounts hosts are swapped, main-frame documents only, so YouTube, Gmail
+// and the signed-in web keep seeing Chrome once the login lands.
+const GOOGLE_ACCOUNTS_HOSTS = new Set(['accounts.google.com', 'accounts.youtube.com']);
+
+export function isGoogleAccountsUrl(url) {
+    let hostname;
+    try {
+        hostname = new URL(url).hostname.toLowerCase();
+    } catch {
+        return false;
+    }
+    if (GOOGLE_ACCOUNTS_HOSTS.has(hostname)) return true;
+    // Google's ccTLD account hosts (accounts.google.de, accounts.google.co.uk)
+    // appear in cross-domain sign-in chains. Anchored, so a lookalike host
+    // that merely STARTS with accounts.google. cannot ride along.
+    return /^accounts\.google\.[a-z]{2,3}(\.[a-z]{2})?$/.test(hostname);
+}
+
+export function googleAccountsUserAgent(platform = process.platform) {
+    const os = platform === 'darwin'
+        ? 'Macintosh; Intel Mac OS X 10.15'
+        : platform === 'win32'
+            ? 'Windows NT 10.0; Win64; x64'
+            : 'X11; Linux x86_64';
+    // Firefox froze its OS token years ago; only the version advances, and
+    // Google only needs to see a supported Firefox.
+    return `Mozilla/5.0 (${os}; rv:140.0) Gecko/20100101 Firefox/140.0`;
+}
+
+/**
+ * Follow a browsed webContents' main-frame navigation in and out of Google's
+ * sign-in hosts, swapping its UA so `navigator.userAgent` and every
+ * subresource header agree with the document being shown. The session-level
+ * header rewrite in the hardener covers the document request itself, which
+ * can be in flight before these events run.
+ */
+export function installGoogleAccountsUaSwap(contents, {
+    accountsUserAgent,
+    isAccountsUrl = isGoogleAccountsUrl
+} = {}) {
+    if (!contents?.on || typeof contents.setUserAgent !== 'function') return;
+    if (typeof accountsUserAgent !== 'string' || accountsUserAgent === '') return;
+    const defaultUserAgent = contents.getUserAgent?.() || '';
+    const apply = (url) => {
+        const wanted = isAccountsUrl(url) ? accountsUserAgent : defaultUserAgent;
+        if (!wanted) return;
+        if ((contents.getUserAgent?.() || '') !== wanted) contents.setUserAgent(wanted);
+    };
+    for (const event of ['will-navigate', 'will-redirect']) {
+        contents.on(event, (details) => {
+            // will-navigate is main-frame by definition; will-redirect carries
+            // the flag. An iframe must never flip its embedder's UA.
+            if (details?.isMainFrame === false) return;
+            if (typeof details?.url === 'string') apply(details.url);
+        });
+    }
+    // A programmatic src assignment reaches neither will-* event, but its
+    // subresources still follow the webContents UA set here.
+    contents.on('did-start-navigation', (_event, url, _isInPlace, isMainFrame) => {
+        if (isMainFrame && typeof url === 'string') apply(url);
+    });
+}
+
 // Browsed pages are arbitrary. Grant only capabilities that cannot reach
 // devices, location, notifications, or the user's screen.
 const BASE_ALLOWED_PERMISSIONS = ['pointerLock', 'clipboard-sanitized-write'];
@@ -95,7 +199,14 @@ const BASE_ALLOWED_PERMISSIONS = ['pointerLock', 'clipboard-sanitized-write'];
 // loopback check below is what keeps a page off Grid's own WebSocket router.
 const NETWORK_SCHEMES = new Set(['http:', 'https:', 'ws:', 'wss:']);
 
-export function createBrowsedSessionHardener({ fromPartition }) {
+export function createBrowsedSessionHardener({
+    fromPartition,
+    userAgentProducts = [],
+    // Called once per fresh partition, after the policy above is installed.
+    // This is where the caller attaches Electron-flavored extras this pure
+    // module cannot know about (today: the WebAuthn account picker).
+    prepare = null
+}) {
     if (typeof fromPartition !== 'function') {
         throw new TypeError('createBrowsedSessionHardener needs a fromPartition function');
     }
@@ -122,6 +233,32 @@ export function createBrowsedSessionHardener({ fromPartition }) {
 
         const ses = fromPartition(partition);
         hardened.set(partition, ses);
+
+        // Every browsed surface presents the same clean Chrome UA; see
+        // normalizeBrowsedUserAgent for why.
+        const cleanedUserAgent = normalizeBrowsedUserAgent(
+            ses.getUserAgent?.(), userAgentProducts);
+        if (cleanedUserAgent) ses.setUserAgent?.(cleanedUserAgent);
+
+        // The Google sign-in exception, at the header layer: the first hop
+        // into an accounts host can be a server redirect that is already in
+        // flight before any webContents-level swap runs, so the document
+        // header is decided here. Main-frame documents only — an accounts
+        // iframe embedded in someone else's page must not flip that page's
+        // own requests.
+        const accountsUserAgent = googleAccountsUserAgent();
+        ses.webRequest?.onBeforeSendHeaders?.((details, callback) => {
+            if (details.resourceType === 'mainFrame' && isGoogleAccountsUrl(details.url)) {
+                callback({
+                    requestHeaders: {
+                        ...details.requestHeaders,
+                        'User-Agent': accountsUserAgent
+                    }
+                });
+                return;
+            }
+            callback({ requestHeaders: details.requestHeaders });
+        });
 
         const allowed = new Set(
             allowFullscreen ? [...BASE_ALLOWED_PERMISSIONS, 'fullscreen'] : BASE_ALLOWED_PERMISSIONS
@@ -164,6 +301,14 @@ export function createBrowsedSessionHardener({ fromPartition }) {
                 console.error(
                     `[Browser] Could not blackhole resolved loopback for '${partition}':`, error);
             });
+        }
+
+        if (typeof prepare === 'function') {
+            try {
+                prepare(ses, partition);
+            } catch (error) {
+                console.error(`[Browser] Session prepare hook failed for '${partition}':`, error);
+            }
         }
 
         if (restrictSchemes || blockLoopback) {
