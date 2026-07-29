@@ -80,10 +80,13 @@ restore discoverability from inside the session.
 Production Electron uses:
 
 ```text
-<Electron app.getPath('userData')>/grid_data/
+<Electron app.getPath('appData')>/grid/grid_data/
 ```
 
-On macOS this is normally `~/Library/Application Support/grid/grid_data/`.
+The `grid` user-data directory is intentionally pinned to its original name,
+independently of the displayed product name, so a Grid Zero upgrade reuses
+existing profiles, identities, spaces, settings, and blobs. On macOS this is
+normally `~/Library/Application Support/grid/grid_data/`.
 `npm run mvp` sets `DEV_LOCAL_DATA=true`, so its data is written to the
 repository's `grid_data/` directory instead. Browser development uses the data
 directory of the separately started Grid server.
