@@ -118,6 +118,7 @@ npm run test:templates  # Compatibility alias for existing automation
 npm run test:modules    # Source module loading, reload rollback, hash pins
 npm run test:legacy     # Legacy-format registry and built-in migrations
 npm run test:update     # Self-update service, routes, and guards
+npm run test:feedback   # Alpha feedback module and GitHub/relay submission service
 npm run test:addons     # Self-contained server add-on discovery and routing
 npm run test:inventory  # Inventory, module chips, Cyberdeck surfaces
 npm run test:browser    # Browsed-content policy: guest URLs, sessions, panels, menus
@@ -207,7 +208,8 @@ src/
     ├── voice/                      WebRTC voice, VAD, spatial audio
     ├── console/                    In-world console and module commands
     ├── legacy/                     Registry of deprecated formats and their migrations
-    └── update/                     Self-update surface for source checkouts
+    ├── update/                     Self-update surface for source checkouts
+    └── feedback/                   Temporary alpha issue-reporting widget and form
 
 electron/main.js                    Electron process and embedded HTTP server
 electron/release-updater.js         Packaged-build update state machine (electron-updater)
@@ -238,11 +240,14 @@ Core load order is defined explicitly in `Engine.js`: foundation (`storage`,
 `ui`), collaboration (`network`, `chat`, `permissions`, `entities`, `spaces`,
 `presence`), creator/content systems (`files`, `components`, `physics`,
 `navigation`, `inventory`, `browser`), voice, the maintenance leaves (`legacy`,
-`update`), then installed external modules. `core.legacy` is the owner-aware
+`update`, `feedback`), then installed external modules. `core.legacy` is the owner-aware
 registry of deprecated formats: entries detect legacy state and, when a safe
 unattended conversion exists, migrate it (`legacy` console command; other
 modules may register their own entries and they survive a core.legacy reload).
 `core.update` fronts the backend's loopback-only `/api/update` routes.
+`core.feedback` is a non-essential, isolated alpha surface: it registers one
+managed circular widget and one non-placeable managed window and submits only
+through the guarded `/api/feedback` server route.
 Do not reorder it casually. `browser` sits last in the creator/content group
 because it registers a window kind and a console command, and its placed-panel
 owner gate reads `core.users`.
@@ -1169,6 +1174,7 @@ Choose tests based on the changed surface, and report what was not exercised.
 | Legacy migrations | `npm run test:legacy`; a migration must re-detect before writing, never touch a foreign identity's namespace, and refuse while `legacyFiles` is still pending |
 | Self-update service/routes | `npm run test:update` and `npm run test:remote`; confirm a foreign origin is refused, apply refuses a dirty tree and diverged history, install/build steps run only when their inputs changed, and an invalid channel is a 400 |
 | Packaged release updates | `npm run test:update`; support detection must name why a build cannot self-replace, downloads stay explicit, and errors (unsigned macOS, missing feed) surface with their hint instead of hanging |
+| Alpha feedback widget/service | `npm run test:feedback`, `npm run test:widgets`, and `npm run build`; confirm the bug launcher hides/restores from Settings, drag does not submit/open, non-bug types hide reproduction fields, and no real GitHub issue is created during routine QA |
 | Entity/world interaction | Spawn, persist/reload, select/raycast, transform, undo/redo, delete/restore |
 | Managed window | `npm run test:windows`; desktop drag/resize/scroll/maximize, public/private placement, wheel, resize, retract, persistence reload, owner unload, and UI reload; a public resize must reach a second profile while private kind/params remain owner-local |
 | Browsed web content | `npm run test:browser`; the panel reload matrix below; right-click, full screen, zoom, and Ctrl/Cmd+Shift shortcuts in both a desktop and a placed panel |
