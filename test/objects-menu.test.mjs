@@ -674,6 +674,8 @@ class FakeElement {
         if (selector === '.context-menu-item:not(.disabled)') {
             return this.classList.contains('context-menu-item') && !this.classList.contains('disabled');
         }
+        const attribute = selector.match(/^\[([^=]+)="([^"]+)"\]$/);
+        if (attribute) return this.getAttribute(attribute[1]) === attribute[2];
         if (selector.startsWith('.')) return this.classList.contains(selector.slice(1));
         if (selector.startsWith('#')) return this.id === selector.slice(1);
         return this.tagName === selector.toUpperCase();
@@ -1004,6 +1006,37 @@ test('undo and redo chords are claimed before Z can move the player down', (t) =
     assert.equal(controlUndo.defaultPrevented, true);
     assert.equal(undos, 2, 'Control+Z follows the same protected path on Windows/Linux');
     assert.equal(controller.keys.down, false);
+
+    const tree = harness.document.createElement('div');
+    tree.setAttribute('role', 'tree');
+    const treeItem = harness.document.createElement('div');
+    treeItem.setAttribute('role', 'treeitem');
+    tree.append(treeItem);
+    harness.document.body.append(tree);
+
+    const treeUndo = harness.window.dispatch('keydown', {
+        code: 'KeyZ',
+        key: 'z',
+        metaKey: true,
+        target: treeItem
+    });
+    assert.equal(treeUndo.defaultPrevented, false,
+        'a focused Objects tree keeps ownership of Command+Z');
+    assert.equal(undos, 2, 'world undo does not run behind a focused Objects tree');
+    assert.equal(controller.keys.down, false);
+
+    let duplicates = 0;
+    interactions._duplicateSelection = () => { duplicates++; };
+    const treeDuplicate = harness.window.dispatch('keydown', {
+        code: 'KeyD',
+        key: 'd',
+        metaKey: true,
+        target: treeItem
+    });
+    assert.equal(treeDuplicate.defaultPrevented, false,
+        'a focused Objects tree keeps ownership of Command+D');
+    assert.equal(duplicates, 0, 'world duplication does not run behind a focused Objects tree');
+    assert.equal(controller.keys.right, false);
 
     harness.window.dispatch('keydown', {
         code: 'KeyZ',
