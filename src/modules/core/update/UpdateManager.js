@@ -34,6 +34,7 @@ export class UpdateManager {
         this.grid = grid;
         this.ctx = ctx;
         this.apiBase = resolveServerApiBase('/api/update');
+        this.appSettingsUrl = resolveServerApiBase('/api/app-settings');
         this.lastCheck = null;
         this.applying = false;
         this._autoTimer = 0;
@@ -86,6 +87,36 @@ export class UpdateManager {
 
     _releaseBridge() {
         return globalThis.gridDesktop?.releaseUpdates || null;
+    }
+
+    // Whether a machine-wide token is STORED (the state Store/Clear manage).
+    // Release checks may still authenticate without one, through GH_TOKEN in
+    // the environment or the committed pre-public default.
+    async isGithubTokenStored() {
+        const response = await fetch(this.appSettingsUrl, { signal: this.ctx.signal });
+        if (!response.ok) throw new Error(`App settings unavailable (${response.status})`);
+        return (await response.json())?.githubTokenConfigured === true;
+    }
+
+    // Store (a string) or clear (null) the machine-wide GitHub token used by
+    // release checks and downloads. The route is host-machine-guarded, so a
+    // remote or mobile renderer gets a 403 surfaced as the thrown error; the
+    // response never echoes the token, only whether one is now configured.
+    async setGithubToken(token) {
+        const response = await fetch(this.appSettingsUrl, {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ githubToken: token ?? null }),
+            signal: this.ctx.signal
+        });
+        let payload = null;
+        try {
+            payload = await response.json();
+        } catch { /* non-JSON body; the status check below reports it */ }
+        if (!response.ok) {
+            throw new Error(payload?.error || `Could not store the token (${response.status})`);
+        }
+        return payload?.githubTokenConfigured === true;
     }
 
     async check(channel = this.getChannel()) {
@@ -257,7 +288,7 @@ export class UpdateManager {
                     this.grid.storage.set('lastNotifiedRelease', tag);
                     this._notify(
                         `Grid ${tag} is available (you have ${result.appVersion}). ` +
-                        'Run `update apply` or use Cyberdeck → Settings → Module Settings.',
+                        'Run `update apply` or use Cyberdeck → System.',
                         10000
                     );
                 }
@@ -269,7 +300,7 @@ export class UpdateManager {
                     this._notify(
                         `Grid update available: ${result.behind} new ` +
                         `commit${result.behind === 1 ? '' : 's'} on ${result.upstream}. ` +
-                        'Run `update apply` or use Cyberdeck → Settings → Module Settings.',
+                        'Run `update apply` or use Cyberdeck → System.',
                         10000
                     );
                 }

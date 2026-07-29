@@ -836,10 +836,20 @@ Windows target and the mac zip target exist for the updater; dmg and portable
 remain for manual installs.
 
 While the repository is PRIVATE, the publish config carries `private: true`
-(baked into `app-update.yml`) and every updating machine needs `GH_TOKEN` with
-repo read access in its environment — the server-side release check reads the
-same variable. Do not embed a token in a distributed build: anyone can extract
-it, and it grants repo read. Before distributing to real users, either make
+(baked into `app-update.yml`) and every updating machine needs a GitHub token
+with repo read access. Store one from Cyberdeck → System — it persists in the
+machine-wide `grid_data/app_settings.json`, is read live by the server-side
+release check and by Electron's release downloader, and is reported outward
+only as configured/not-configured — or set `GH_TOKEN` in the environment
+(packaged apps launched from Finder/Explorer have no shell environment, which
+is what the stored token exists to cover). Use a fine-grained read-only token.
+For the current pre-public friends-testing phase, `server/github-token.js`
+additionally carries a committed fine-grained read-only default token at the
+LOWEST precedence, so fresh installs update without setup. When the repository
+goes public, REVOKE that token on GitHub and null the constant — deleting the
+line is not enough, git history keeps the value. Beyond that temporary
+default, do not embed a token in a distributed build: anyone can extract it,
+and it grants repo read. Before distributing to real users, either make
 the repository (and its releases) public — then REMOVE `private: true` and
 rebuild — or publish artifacts to a separate public releases-only repository
 and point `build.publish` (and package.json `repository`) at it.

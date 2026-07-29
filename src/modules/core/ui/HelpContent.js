@@ -51,7 +51,7 @@ function buildControlsPage(grid) {
         toggleSpaceMap: 'Space map',
         toggleObjectsMenu: 'Objects menu',
         toggleInventory: 'Inventory window',
-        toggleCyberdeck: 'Cyberdeck (profile, avatar, settings, modules, data)',
+        toggleCyberdeck: 'Cyberdeck (profile, avatar, settings, modules, data, system)',
         toggleFriends: 'Friends window (list, requests, blocked)',
         toggleParty: 'Party list',
         toggleNetworkPanel: 'Network panel',
@@ -398,6 +398,9 @@ const BUILT_IN_HELP_PAGES = [
                     and exact source artifact when available, or drag the chip back onto this tab to reclaim it.</li>
                 <li><strong>Data</strong> — review transfer/storage usage, inspect previews, set automatic
                     download/cache rules, and configure large-file storage.</li>
+                <li><strong>System</strong> — keep this install healthy: check for and apply Grid
+                    updates (git commits or GitHub releases, including the stored read-only GitHub
+                    token a private repository needs), and detect or migrate legacy data formats.</li>
             </ul>
             <p class="help-note">Import backups from the profile picker. Profile switching, locking, and
             creating another profile live in the <kbd>ESC</kbd> menu. Your private Cyberdeck tabs are local-only;

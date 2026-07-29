@@ -120,7 +120,7 @@ export default {
                 you whether this install still carries it, and migrates the
                 ones that are safe to convert unattended.</p>
                 <p>Run <code>legacy scan</code> in the console, or use
-                Cyberdeck → Settings → Module Settings → Legacy Data. Entries
+                Cyberdeck → System. Entries
                 marked report-only need a decision only you can make (for
                 example, securing a plaintext identity needs a password — use
                 the profile picker for that).</p>
@@ -136,6 +136,7 @@ export default {
             description: 'Deprecated data formats this install still carries, and their migrations',
             icon: '🧳',
             order: 410,
+            system: true, // renders in Cyberdeck → System, not Module Settings
             render: (container) => this._renderSettings(container)
         }, { owner: grid.moduleId }));
     },
@@ -165,7 +166,7 @@ export default {
             this.grid.storage.set('lastNotifiedScan', fingerprint);
             this.grid.modules.get('core.ui')?.api?.showNotification?.(
                 `${present.length} legacy data format${present.length === 1 ? '' : 's'} detected. ` +
-                'Run `legacy scan` in the console or open Cyberdeck → Settings → Module Settings.',
+                'Run `legacy scan` in the console or open Cyberdeck → System.',
                 10000
             );
         } catch (error) {
@@ -173,8 +174,8 @@ export default {
         }
     },
 
-    // Cyberdeck → Settings → Module Settings → Legacy Data. Rebuilt on every
-    // deck refresh; scan results render in place.
+    // Cyberdeck → System → Legacy Data. Rebuilt on every deck refresh; scan
+    // results render in place.
     _renderSettings(container) {
         const manager = this.manager;
         if (!manager) {

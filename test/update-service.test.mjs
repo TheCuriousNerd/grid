@@ -513,6 +513,31 @@ test('a release check authenticates with a token when one is configured, and not
     const withoutToken = createUpdateService({ repoRoot: root, logger: quietLogger, fetchImpl });
     await withoutToken.check({ channel: 'release' });
     assert.equal(seen[1], null, 'no token means no Authorization header');
+
+    // A getter is consulted per check, so a token stored or cleared
+    // mid-session applies without recreating the service.
+    let liveToken = null;
+    const withGetter = createUpdateService({
+        repoRoot: root, logger: quietLogger, fetchImpl, githubToken: () => liveToken
+    });
+    await withGetter.check({ channel: 'release' });
+    assert.equal(seen[2], null, 'an empty getter adds no header');
+    liveToken = 'stored-token';
+    await withGetter.check({ channel: 'release' });
+    assert.equal(seen[3], 'Bearer stored-token', 'the same service picks up a newly stored token');
+    const status = await withGetter.getStatus();
+    assert.equal(status.channels.release.tokenConfigured, true,
+        'status reports token presence without exposing the value');
+    assert.ok(!JSON.stringify(status).includes('stored-token'),
+        'the token value never appears in status output');
+
+    const throwingGetter = createUpdateService({
+        repoRoot: root, logger: quietLogger, fetchImpl,
+        githubToken: () => { throw new Error('settings unreadable'); }
+    });
+    const degraded = await throwingGetter.check({ channel: 'release' });
+    assert.equal(seen[4], null, 'a throwing getter degrades to unauthenticated');
+    assert.equal(degraded.supported, true, 'the check itself still runs');
 });
 
 test('a git checkout keeps the source channel as default but can check releases explicitly', async (t) => {
