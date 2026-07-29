@@ -69,7 +69,7 @@
     },
     "dependencies": {
         "body-parser": "^2.2.1",
-        "cors": "^2.2.5",
+        "cors": "^2.8.5",
         "electron-updater": "^6.8.9",
         "express": "^5.2.1",
         "hash-wasm": "^4.12.0",
