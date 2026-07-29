@@ -35,6 +35,7 @@
         "test:physics": "node --test test/spatial-query.test.mjs test/physics-world.test.mjs test/physics-module.test.mjs",
         "test:navigation": "node --test test/navigation-mesh.test.mjs test/navigation-ai.test.mjs test/navigation-module.test.mjs",
         "test:input": "node --test test/input-controller.test.mjs test/touch-controls.test.mjs",
+        "test:webxr": "node --test test/webxr-input-model.test.mjs test/webxr-session.test.mjs test/transform-gesture-manager.test.mjs",
         "test:remote": "GRID_DISABLE_P2P=true node --test test/remote-access.test.mjs",
         "test:camera": "node --test test/camera-fov.test.mjs test/third-person-camera.test.mjs",
         "test:profiles": "node --test test/profile-manager.test.mjs test/profile-gate.test.mjs test/launch-options.test.mjs test/signed-chat.test.mjs test/party-manager.test.mjs",
@@ -68,7 +69,7 @@
     },
     "dependencies": {
         "body-parser": "^2.2.1",
-        "cors": "^2.8.5",
+        "cors": "^2.2.5",
         "electron-updater": "^6.8.9",
         "express": "^5.2.1",
         "hash-wasm": "^4.12.0",
