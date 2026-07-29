@@ -1,9 +1,11 @@
+import { GRID_PRODUCT_NAME } from '../../../core/appInfo.js';
+
 const TOUR_KIND = 'welcome-tour';
 
 export const TOUR_SLIDES = Object.freeze([
     Object.freeze({
         id: 'welcome',
-        eyebrow: 'WELCOME TO GRID',
+        eyebrow: `WELCOME TO ${GRID_PRODUCT_NAME.toUpperCase()}`,
         title: 'A desktop you can walk through',
         body: 'Grid turns windows, files, and creative tools into a space you can arrange around yourself. Everything in this tour is local to your profile unless you choose to share it.',
         bullets: [
@@ -250,7 +252,7 @@ export class WelcomeTour {
         this._render(root);
 
         return {
-            title: 'Welcome to Grid',
+            title: `Welcome to ${GRID_PRODUCT_NAME}`,
             content: root,
             width: 780,
             height: 610,
@@ -446,6 +448,7 @@ export class WelcomeTour {
             .welcome-tour {
                 --tour-accent: #7c83ff;
                 --tour-cyan: #56d7ef;
+                container-type: inline-size;
                 display: flex;
                 flex-direction: column;
                 gap: 0;
@@ -469,7 +472,8 @@ export class WelcomeTour {
             }
             .tour-stage {
                 display: grid; grid-template-columns: minmax(260px, .92fr) minmax(320px, 1.08fr);
-                gap: 30px; flex: 1 1 auto; min-height: 0; padding: 30px 32px 22px;
+                gap: 30px; flex: 1 1 auto; min-height: 0; overflow: auto;
+                overscroll-behavior: contain; padding: 30px 32px 22px;
             }
             .tour-visual {
                 position: relative; min-height: 330px; overflow: hidden; align-self: stretch;
@@ -513,7 +517,8 @@ export class WelcomeTour {
             .tour-tip::before { content: 'TIP  '; color: #aab0ff; font-weight: 800; letter-spacing: .12em; }
             .tour-footer {
                 display: grid; grid-template-columns: 1fr auto 1fr; align-items: center; gap: 16px;
-                flex: 0 0 auto; padding: 14px 20px; border-top: 1px solid rgba(255,255,255,.08);
+                position: relative; z-index: 1; flex: 0 0 auto; padding: 14px 20px;
+                border-top: 1px solid rgba(255,255,255,.08);
                 background: rgba(7,8,15,.44);
             }
             .tour-footer button {
@@ -617,7 +622,10 @@ export class WelcomeTour {
                 display: grid; place-items: center; height: 27px; border: 1px solid #555b78; border-bottom-width: 3px;
                 border-radius: 5px; background: #24273a; color: #e9ebfa; font: 700 10px ui-monospace, monospace;
             }
-            .tour-key-cluster kbd:first-child { grid-column: 2; }
+            .tour-key-cluster kbd:nth-child(1) { grid-column: 2; grid-row: 1; }
+            .tour-key-cluster kbd:nth-child(2) { grid-column: 1; grid-row: 2; }
+            .tour-key-cluster kbd:nth-child(3) { grid-column: 2; grid-row: 2; }
+            .tour-key-cluster kbd:nth-child(4) { grid-column: 3; grid-row: 2; }
             .tour-mouse-card, .tour-interact-card {
                 position: absolute; right: 5%; width: 92px; padding: 9px 10px; border: 1px solid rgba(255,255,255,.11);
                 border-radius: 7px; background: rgba(20,22,38,.9);
@@ -723,7 +731,7 @@ export class WelcomeTour {
             .tour-creative-window i { display: block; height: 4px; margin-top: 7px; border-radius: 3px; background: rgba(255,255,255,.1); }
             .tour-prefab-chip { right: 8%; top: 14%; }
 
-            @media (max-width: 700px) {
+            @container (max-width: 700px) {
                 .tour-stage {
                     display: block; overflow: auto; padding: 18px;
                 }

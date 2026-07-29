@@ -3,6 +3,11 @@ import test from 'node:test';
 import * as THREE from 'three';
 
 import {
+    GRID_AUTHOR,
+    GRID_PRODUCT_NAME,
+    GRID_VERSION
+} from '../src/core/appInfo.js';
+import {
     AVATAR_DISC_CENTER_HEIGHT,
     AVATAR_DISC_EFFECTS,
     AVATAR_DISC_MOTION_STYLES,
@@ -5332,8 +5337,16 @@ test('System sections render in the System pane and stay out of Module Settings'
     assert.equal(moduleBodies[0].dataset.settingsSection, 'ext.demo:options');
 
     registry.unregisterSection('core.update:updates');
-    assert.match(createSystemPane(harness.grid).querySelector('.cyb-mod-empty').textContent,
-        /No system controls are available/);
+    const aboutOnly = createSystemPane(harness.grid);
+    assert.deepEqual(
+        aboutOnly.querySelector('.cyb-system-subtabs')
+            .querySelectorAll('.cyb-subtab')
+            .map((tab) => tab.textContent),
+        ['About']
+    );
+    assert.equal(aboutOnly.querySelector('.cyb-about-version').textContent, `Version ${GRID_VERSION}`);
+    assert.equal(aboutOnly.querySelector('.cyb-about-maker').textContent, `Made by ${GRID_AUTHOR}`);
+    assert.equal(aboutOnly.querySelector('.cyb-about-brand').textContent, GRID_PRODUCT_NAME);
 });
 
 test('System maintenance sections are keyboard-ready sub-tabs with one active task', (t) => {
@@ -5375,7 +5388,7 @@ test('System maintenance sections are keyboard-ready sub-tabs with one active ta
         onTabChange: (id) => selected.push(id)
     });
     const tabs = pane.querySelector('.cyb-system-subtabs').querySelectorAll('.cyb-subtab');
-    assert.deepEqual(tabs.map((tab) => tab.textContent), ['Updates', 'Legacy Data']);
+    assert.deepEqual(tabs.map((tab) => tab.textContent), ['Updates', 'Legacy Data', 'About']);
     assert.equal(tabs[1].getAttribute('aria-selected'), 'true');
     assert.deepEqual(selected, ['core.legacy:migrations']);
     assert.equal(pane.querySelectorAll('.cyb-settings-module-body').length, 1,
@@ -5385,11 +5398,19 @@ test('System maintenance sections are keyboard-ready sub-tabs with one active ta
     assert.equal(pane.querySelector('.cyb-settings-owner'), null,
         'Grid-owned maintenance does not repeat generic module attribution');
 
+    tabs[2].dispatch('click');
+    assert.equal(disposedLegacy, 1, 'opening About tears down the active maintenance task');
+    assert.equal(pane.querySelector('.cyb-about-version').textContent, `Version ${GRID_VERSION}`);
+    assert.equal(pane.querySelector('.cyb-about-maker').textContent, `Made by ${GRID_AUTHOR}`);
+
     tabs[0].dispatch('click');
-    assert.equal(disposedLegacy, 1, 'switching tasks tears down the previous builder');
     assert.equal(pane.querySelector('.cyb-settings-module-body').dataset.settingsSection,
         'core.update:updates');
-    assert.deepEqual(selected, ['core.legacy:migrations', 'core.update:updates']);
+    assert.deepEqual(selected, [
+        'core.legacy:migrations',
+        'core.ui:about',
+        'core.update:updates'
+    ]);
 
     const event = tabs[0].dispatch('keydown', { key: 'ArrowRight' });
     assert.equal(event.defaultPrevented, true);
@@ -5725,6 +5746,7 @@ test('Escape menu keeps the profile session and nothing else', (t) => {
     menu.injectStyles = () => {};
     menu.createInterface();
 
+    assert.equal(menu.container.querySelector('.mm-logo').textContent, 'GRID ZERO');
     assert.equal(menu.container.querySelectorAll('.mm-nav-item').length, 0,
         'the Spaces, Keybinds, and Settings tabs are gone');
     assert.equal(menu.container.querySelectorAll('.mm-profile-action').length, 4);

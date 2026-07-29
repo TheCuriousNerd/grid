@@ -1,8 +1,30 @@
 import assert from 'node:assert/strict';
+import path from 'node:path';
 import test from 'node:test';
 
+import {
+    resolveGridUserDataPath,
+    STABLE_USER_DATA_DIRECTORY
+} from '../electron/data-paths.js';
 import { launchQueryParams, parseLaunchFlags, spendLaunchFlags } from '../electron/launch-flags.js';
 import { LAUNCH_PARAMS, parseLaunchOptions, stripLaunchParams } from '../src/core/launchOptions.js';
+
+test('the packaged product rename preserves the existing Electron data directory', () => {
+    const appDataPath = path.join(path.parse(process.cwd()).root, 'app-data');
+    const projectRoot = path.join(path.parse(process.cwd()).root, 'checkout', 'grid');
+
+    assert.equal(STABLE_USER_DATA_DIRECTORY, 'grid');
+    assert.equal(resolveGridUserDataPath({
+        appDataPath,
+        projectRoot,
+        devLocalData: false
+    }), path.join(appDataPath, 'grid'));
+    assert.equal(resolveGridUserDataPath({
+        appDataPath,
+        projectRoot,
+        devLocalData: true
+    }), projectRoot);
+});
 
 test('boot parameters accept the spellings a launcher is likely to use', () => {
     assert.deepEqual(parseLaunchOptions('?guest=1'), { guest: true, discoverable: null });
@@ -45,7 +67,10 @@ test('Electron flags map onto the same boot parameters', () => {
     assert.deepEqual(launchQueryParams(flags()), {});
 
     // A packaged launch has no script path in argv.
-    assert.deepEqual(parseLaunchFlags(['/Applications/Grid.app/Contents/MacOS/Grid', '--guest']), {
+    assert.deepEqual(parseLaunchFlags([
+        '/Applications/Grid Zero.app/Contents/MacOS/Grid Zero',
+        '--guest'
+    ]), {
         guest: true,
         discoverable: null,
         ignored: []

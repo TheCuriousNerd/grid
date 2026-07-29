@@ -7,6 +7,8 @@
 // toggle remains a binding that may never be cleared away. That guard moved
 // into the keybind editor with the editor itself — see PROTECTED_ACTIONS in
 // SettingsView.js, which protects this action and the Cyberdeck's toggle.
+import { GRID_PRODUCT_NAME } from '../../../core/appInfo.js';
+
 const MENU_TOGGLE_ACTION = 'toggleMainMenu';
 
 export class MainMenu {
@@ -70,7 +72,7 @@ export class MainMenu {
 
         const logo = document.createElement('div');
         logo.className = 'mm-logo';
-        logo.textContent = 'GRID OS';
+        logo.textContent = GRID_PRODUCT_NAME.toUpperCase();
         card.appendChild(logo);
 
         card.appendChild(this._createProfileSessionPanel());

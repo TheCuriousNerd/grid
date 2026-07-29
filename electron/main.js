@@ -28,6 +28,7 @@ import {
     releaseExternalBrowsersForWindow,
     setupExternalBrowserWindows
 } from './browser-windows.js';
+import { resolveGridUserDataPath } from './data-paths.js';
 import { launchQueryParams, parseLaunchFlags, spendLaunchFlags } from './launch-flags.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -36,9 +37,15 @@ const isViteRendererDev = process.env.npm_lifecycle_event === 'electron';
 
 // Determine data directory: use project folder for dev, App Support for production
 const isDevLocalData = process.env.DEV_LOCAL_DATA === 'true';
-const userDataPath = isDevLocalData
-    ? path.join(__dirname, '..')
-    : app.getPath('userData');
+const userDataPath = resolveGridUserDataPath({
+    appDataPath: app.getPath('appData'),
+    projectRoot: path.join(__dirname, '..'),
+    devLocalData: isDevLocalData
+});
+if (!isDevLocalData) {
+    fs.mkdirSync(userDataPath, { recursive: true });
+    app.setPath('userData', userDataPath);
+}
 const dataDir = path.join(userDataPath, 'grid_data');
 
 console.log(`Data directory: ${dataDir} (dev local: ${isDevLocalData})`);
