@@ -1404,14 +1404,19 @@ export function buildBrowserGuestContent(
             top: (bar.offsetTop || 0) + (bar.offsetHeight || 34),
             items: [
                 {
-                    label: 'New browser window',
-                    enabled: !!tab?.surfaceId,
-                    run: () => { void openActiveInNewWindow(); }
+                    label: 'New window',
+                    enabled: !!tab?.surfaceId && typeof options.onOpenWindow === 'function',
+                    run: () => { void openActiveInNewGridWindow(); }
                 },
                 {
                     label: 'New incognito tab',
                     enabled: !sharedMode && panel.tabs.length < MAX_PANEL_TABS,
                     run: openIncognitoTab
+                },
+                {
+                    label: 'New external window',
+                    enabled: !!tab?.surfaceId,
+                    run: () => { void openActiveInNewExternalWindow(); }
                 },
                 {
                     label: 'Find on page',
@@ -1597,21 +1602,41 @@ export function buildBrowserGuestContent(
     });
 
     let popOutBusy = false;
-    let openWindowBusy = false;
-    const openActiveInNewWindow = async () => {
+    let openGridWindowBusy = false;
+    let openExternalWindowBusy = false;
+    const currentPageUrl = () =>
+        normalizeWebUrl(activeTab()?.url) || normalizeWebUrl(address.value) || homeUrl();
+
+    const openActiveInNewGridWindow = async () => {
         const tab = activeTab();
-        if (!tab?.surfaceId || openWindowBusy) return;
-        openWindowBusy = true;
+        if (!tab?.surfaceId
+            || typeof options.onOpenWindow !== 'function'
+            || openGridWindowBusy) return;
+        openGridWindowBusy = true;
         try {
-            const result = await bridge.browserPanel.command(tab.surfaceId, 'open-window', {
-                url: normalizeWebUrl(address.value) || homeUrl()
-            });
-            if (!result?.openedWindow) throw new Error('No browser window opened');
+            await options.onOpenWindow({ url: currentPageUrl() });
         } catch (error) {
-            tab.error = error?.message || 'Could not open a browser window';
+            tab.error = error?.message || 'Could not open a new window';
             syncToolbar();
         } finally {
-            openWindowBusy = false;
+            openGridWindowBusy = false;
+        }
+    };
+
+    const openActiveInNewExternalWindow = async () => {
+        const tab = activeTab();
+        if (!tab?.surfaceId || openExternalWindowBusy) return;
+        openExternalWindowBusy = true;
+        try {
+            const result = await bridge.browserPanel.command(tab.surfaceId, 'open-window', {
+                url: currentPageUrl()
+            });
+            if (!result?.openedWindow) throw new Error('No external window opened');
+        } catch (error) {
+            tab.error = error?.message || 'Could not open an external window';
+            syncToolbar();
+        } finally {
+            openExternalWindowBusy = false;
         }
     };
 
