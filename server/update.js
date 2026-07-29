@@ -125,10 +125,15 @@ export function createUpdateService({ repoRoot, logger = console, fetchImpl = nu
     const isCheckout = fs.existsSync(path.join(root, '.git'));
     const fetchFn = fetchImpl || globalThis.fetch;
     // A private repository's releases are invisible to unauthenticated API
-    // calls. The owner's own machines can supply a token through the
-    // environment; distributed builds must not embed one (see AGENTS.md on
-    // private-repo updates).
-    const token = githubToken || process.env.GH_TOKEN || process.env.GITHUB_TOKEN || null;
+    // calls. The read-only token stored in this machine's app settings (set
+    // from Cyberdeck → System) comes through as a getter so a token saved or
+    // cleared mid-session applies to the next check without a restart; the
+    // environment and the committed pre-public default are the caller's
+    // fallbacks (see AGENTS.md on private-repo updates).
+    const resolveToken = () => {
+        const configured = typeof githubToken === 'function' ? githubToken() : githubToken;
+        return configured || process.env.GH_TOKEN || process.env.GITHUB_TOKEN || null;
+    };
 
     // This install's own identity for the release channel: the version and
     // repository slug of the package.json it runs from (in a packaged app
@@ -274,6 +279,7 @@ export function createUpdateService({ repoRoot, logger = console, fetchImpl = nu
         if (typeof fetchFn !== 'function') {
             return { channel: 'release', supported: false, reason: 'fetch-unavailable', checkedAt };
         }
+        const token = resolveToken();
         const headers = {
             Accept: 'application/vnd.github+json',
             'X-GitHub-Api-Version': '2022-11-28',
@@ -308,7 +314,7 @@ export function createUpdateService({ repoRoot, logger = console, fetchImpl = nu
                 detail: `${info.slug.owner}/${info.slug.repo} has no published releases` +
                     (token
                         ? ' visible to the configured token'
-                        : ' (a private repository needs GH_TOKEN set for this machine to see them)'),
+                        : ' (a private repository needs a read-only GitHub token — set one in Cyberdeck → System or export GH_TOKEN)'),
                 checkedAt
             };
             state.lastReleaseCheck = result;
@@ -659,7 +665,9 @@ export function createUpdateService({ repoRoot, logger = console, fetchImpl = nu
                 source: support.supported
                     ? { supported: true }
                     : { supported: false, reason: support.reason },
-                release: { configured: !!info.slug }
+                // tokenConfigured says only that release checks will
+                // authenticate — the token itself never leaves this process.
+                release: { configured: !!info.slug, tokenConfigured: !!resolveToken() }
             },
             lastReleaseCheck: state.lastReleaseCheck
         };

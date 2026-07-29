@@ -803,7 +803,8 @@ test('the mobile access switch relaxes the guards at runtime and persists', {
         // The machine's own renderer flips it, live.
         const enabled = await putSettings(port, true, localOrigin);
         assert.equal(enabled.status, 200);
-        assert.deepEqual(JSON.parse(enabled.body), { mobileAccess: true });
+        assert.deepEqual(JSON.parse(enabled.body),
+            { mobileAccess: true, githubTokenConfigured: false });
 
         // A proxied phone now works end to end with zero configuration…
         const app = await request(port, '/index.html', phoneGet);
@@ -891,7 +892,7 @@ test('the mobile access switch relaxes the guards at runtime and persists', {
         const persisted = JSON.parse(
             await fs.readFile(path.join(dataDir, 'app_settings.json'), 'utf8')
         );
-        assert.deepEqual(persisted, { mobileAccess: true });
+        assert.deepEqual(persisted, { mobileAccess: true, githubToken: null });
         const initialLeaf = await fs.readFile(
             path.join(dataDir, '.grid-local-https', 'server-cert.pem'),
             'utf8'

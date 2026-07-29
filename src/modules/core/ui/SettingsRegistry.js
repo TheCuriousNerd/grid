@@ -36,6 +36,10 @@ function normalizeSection(section, owner) {
         description: cleanText(section.description, '', 300),
         icon: cleanText(section.icon, '🧩', 12) || '🧩',
         order: Number.isFinite(order) ? order : 1000,
+        // System sections render in the Cyberdeck's top-level System tab
+        // (host maintenance: updates, legacy migrations) instead of
+        // Settings → Module Settings.
+        system: section.system === true,
         render: section.render,
         owner
     });
@@ -45,9 +49,11 @@ function normalizeSection(section, owner) {
  * Owner-aware registry for module-contributed settings.
  *
  * The Cyberdeck's Settings → Module Settings sub-tab is the single surface for
- * preferences that belong to a module rather than to Grid itself. There are no
- * built-in sections: every entry is foreign, so all of them are carried across a
- * core.ui hot reload and removed when their owning module unloads.
+ * preferences that belong to a module rather than to Grid itself; sections
+ * registered with `system: true` render in the deck's top-level System tab
+ * instead (host maintenance such as updates and legacy migrations). There are
+ * no built-in sections: every entry is foreign, so all of them are carried
+ * across a core.ui hot reload and removed when their owning module unloads.
  *
  * Definitions stay runtime-local. Only the sub-tab id is ever written into
  * Cyberdeck window params, so a placed deck never serializes a module's DOM
@@ -160,8 +166,8 @@ export class SettingsRegistry {
     }
 
     listSummaries() {
-        return this.listSections().map(({ id, label, description, icon, order, owner }) => ({
-            id, label, description, icon, order, owner
+        return this.listSections().map(({ id, label, description, icon, order, system, owner }) => ({
+            id, label, description, icon, order, system, owner
         }));
     }
 

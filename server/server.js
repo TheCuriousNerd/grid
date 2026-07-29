@@ -14,6 +14,7 @@ import { Transform } from 'stream';
 import { pipeline } from 'stream/promises';
 import { createAddonHost, isExpectedGridBrowserRequest } from './addons.js';
 import { createUpdateService, UPDATE_CHANNELS } from './update.js';
+import { DEFAULT_GITHUB_TOKEN } from './github-token.js';
 import {
     collectLocalHttpsNames,
     ensureLocalHttpsIdentity
@@ -496,28 +497,47 @@ async function startServerLocked(
     // the guards below, so flipping the switch needs no restart. A missing or
     // unreadable file fails closed to loopback-only.
     const APP_SETTINGS_FILE = path.join(DATA_DIR, 'app_settings.json');
-    const appSettings = { mobileAccess: false };
+    const appSettings = { mobileAccess: false, githubToken: null };
+    // A GitHub token is a single secret-shaped line; anything else (objects,
+    // whitespace runs, kilobytes of noise) is a mistake, not a token.
+    const normalizeGithubToken = (value) => {
+        if (typeof value !== 'string') return null;
+        const token = value.trim();
+        return token && token.length <= 255 && /^[\x21-\x7e]+$/.test(token) ? token : null;
+    };
     try {
         if (fs.existsSync(APP_SETTINGS_FILE)) {
             const raw = JSON.parse(fs.readFileSync(APP_SETTINGS_FILE, 'utf-8'));
             appSettings.mobileAccess = raw?.mobileAccess === true;
+            appSettings.githubToken = normalizeGithubToken(raw?.githubToken);
         }
     } catch (error) {
         console.warn(`[Grid] Ignoring unreadable app settings: ${error.message}`);
     }
     const mobileAccessEnabled = () => appSettings.mobileAccess === true;
-    const setMobileAccess = (enabled) => {
-        const next = enabled === true;
-        // Persist before the live flag moves: a failed write must leave the
-        // running guards, the stored state, and what the picker reports all
-        // agreeing. Mutating first would widen access in memory while the
-        // endpoint returns 500 and the switch still shows off.
+    // Persist before the live values move: a failed write must leave the
+    // running guards, the stored state, and what callers report all agreeing.
+    // Mutating first would widen access in memory while the endpoint returns
+    // 500 and the switch still shows off.
+    const persistAppSettings = (next) => {
         fs.writeFileSync(
             APP_SETTINGS_FILE,
-            JSON.stringify({ mobileAccess: next }, null, 2)
+            JSON.stringify(next, null, 2)
         );
-        appSettings.mobileAccess = next;
+        Object.assign(appSettings, next);
     };
+    const setMobileAccess = (enabled) => {
+        persistAppSettings({ ...appSettings, mobileAccess: enabled === true });
+    };
+    // The self-update GitHub token, stored machine-wide because updates are a
+    // machine concern, not a profile one. Read-only repo access is all it
+    // should ever carry; it is written through the host-machine-guarded
+    // app-settings route and never reported back out — routes expose only
+    // whether one is configured.
+    const setGithubToken = (token) => {
+        persistAppSettings({ ...appSettings, githubToken: normalizeGithubToken(token) });
+    };
+    const githubTokenConfigured = () => !!appSettings.githubToken;
     if (mobileAccessEnabled()) {
         console.log('[Grid] Mobile access is enabled: LAN/tailnet clients may connect as renderers.');
     }
@@ -748,7 +768,16 @@ async function startServerLocked(
     // parameters anywhere — the service runs a fixed git/npm command
     // sequence, and packaged installs (no .git) report the source channel
     // unsupported instead of mounting an ability they cannot honor.
-    const updateService = createUpdateService({ repoRoot: path.join(__dirname, '..') });
+    const updateService = createUpdateService({
+        repoRoot: path.join(__dirname, '..'),
+        // Live getter: a token saved in Cyberdeck → System applies to the
+        // next release check without a server restart. Precedence: stored
+        // token, then the environment, then the committed pre-public default
+        // (revoked once the repository goes public).
+        githubToken: () => appSettings.githubToken ||
+            process.env.GH_TOKEN || process.env.GITHUB_TOKEN ||
+            DEFAULT_GITHUB_TOKEN
+    });
     app.use('/api/update', (req, res, next) => {
         if (isAuthorizedRendererHttpRequest(req)) return next();
         return res.status(403).json({ error: 'Local Grid update access only' });
@@ -810,6 +839,8 @@ async function startServerLocked(
             : null;
         return res.json({
             mobileAccess: mobileAccessEnabled(),
+            // Presence only — the token itself is never readable over HTTP.
+            githubTokenConfigured: githubTokenConfigured(),
             localHttps
         });
     });
@@ -832,16 +863,37 @@ async function startServerLocked(
         if (!isHostMachineWriteRequest(req)) {
             return res.status(403).json({ error: 'App settings can only be changed on this machine' });
         }
-        if (typeof req.body?.mobileAccess !== 'boolean') {
+        const hasMobileAccess = req.body?.mobileAccess !== undefined;
+        const hasGithubToken = Object.prototype.hasOwnProperty.call(req.body || {}, 'githubToken');
+        if (!hasMobileAccess && !hasGithubToken) {
+            return res.status(400).json({ error: 'Provide mobileAccess and/or githubToken' });
+        }
+        if (hasMobileAccess && typeof req.body.mobileAccess !== 'boolean') {
             return res.status(400).json({ error: 'mobileAccess must be a boolean' });
         }
+        // null or '' clears the stored token; anything else must survive
+        // normalization (one printable line, at most 255 characters).
+        if (hasGithubToken && req.body.githubToken !== null && req.body.githubToken !== '' &&
+            !normalizeGithubToken(req.body.githubToken)) {
+            return res.status(400).json({ error: 'githubToken must be one printable line of at most 255 characters, or null to clear it' });
+        }
         try {
-            setMobileAccess(req.body.mobileAccess);
+            if (hasMobileAccess) setMobileAccess(req.body.mobileAccess);
+            if (hasGithubToken) setGithubToken(req.body.githubToken);
         } catch (error) {
             return res.status(500).json({ error: `Could not persist app settings: ${error.message}` });
         }
-        console.log(`[Grid] Mobile access ${mobileAccessEnabled() ? 'enabled' : 'disabled'} from the profile picker/API`);
-        return res.json({ mobileAccess: mobileAccessEnabled() });
+        if (hasMobileAccess) {
+            console.log(`[Grid] Mobile access ${mobileAccessEnabled() ? 'enabled' : 'disabled'} from the profile picker/API`);
+        }
+        if (hasGithubToken) {
+            // The value never reaches the log; only the transition does.
+            console.log(`[Grid] Self-update GitHub token ${githubTokenConfigured() ? 'stored' : 'cleared'}`);
+        }
+        return res.json({
+            mobileAccess: mobileAccessEnabled(),
+            githubTokenConfigured: githubTokenConfigured()
+        });
     });
 
     // API Routes

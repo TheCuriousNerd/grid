@@ -6,6 +6,7 @@ import { fileURLToPath } from 'url';
 import electronUpdater from 'electron-updater';
 
 import { startServer } from '../server/server.js';
+import { DEFAULT_GITHUB_TOKEN } from '../server/github-token.js';
 import { createReleaseUpdater, releaseUpdaterSupport } from './release-updater.js';
 import {
     registerBrowserPanelIpc,
@@ -346,6 +347,26 @@ try {
 } catch (error) {
     console.warn('electron-updater unavailable:', error?.message || error);
 }
+// The stored self-update token lives in the server's machine-wide app
+// settings file. Read it fresh per updater verb (the file is a few hundred
+// bytes) so a token stored or cleared in Cyberdeck → System reaches the next
+// download without an app restart. A packaged app launched from
+// Finder/Explorer has no shell environment, so GH_TOKEN alone cannot cover
+// private-repo downloads there.
+const storedGithubToken = () => {
+    let stored = null;
+    try {
+        const raw = JSON.parse(fs.readFileSync(path.join(dataDir, 'app_settings.json'), 'utf-8'));
+        const token = typeof raw?.githubToken === 'string' ? raw.githubToken.trim() : '';
+        stored = token && token.length <= 255 ? token : null;
+    } catch {
+        // No settings file yet, or unreadable — fall through.
+    }
+    // Same precedence as the server's release check: stored token, then the
+    // environment, then the committed pre-public default (see
+    // server/github-token.js — revoked once the repository goes public).
+    return stored || process.env.GH_TOKEN || process.env.GITHUB_TOKEN || DEFAULT_GITHUB_TOKEN;
+};
 const releaseUpdater = createReleaseUpdater({
     autoUpdater: autoUpdaterInstance,
     support: releaseUpdaterSupport({
@@ -353,7 +374,8 @@ const releaseUpdater = createReleaseUpdater({
         resourcesPath: process.resourcesPath,
         existsSync: fs.existsSync,
         joinPath: path.join
-    })
+    }),
+    getAuthToken: storedGithubToken
 });
 releaseUpdater.onChange((state) => {
     for (const win of gridWindows) {
