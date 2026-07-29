@@ -8,6 +8,11 @@ import {
 } from '../src/modules/core/ui/HelpMenu.js';
 import { HelpRegistry } from '../src/modules/core/ui/HelpRegistry.js';
 import { openOutboundLink, safeOutboundUrl } from '../src/modules/core/ui/OutboundLinks.js';
+import {
+    TOUR_SLIDES,
+    WelcomeTour,
+    normalizeTourIndex
+} from '../src/modules/core/ui/WelcomeTour.js';
 
 function createHarness() {
     const listeners = new Map();
@@ -251,6 +256,106 @@ test('internal Help links navigate in place or open a new tab', () => {
     assert.equal(menu._handlePageLink(root, { ...event, ctrlKey: true }), true);
     assert.equal(root._help.tabs.length, 2);
     assert.deepEqual(root._help.tabs[1], { history: ['objects'], pos: 0 });
+});
+
+test('the Help toolbar entry point reopens the visual tour', () => {
+    let opened = 0;
+    const menu = new HelpMenu({
+        modules: {
+            get(id) {
+                return id === 'core.ui'
+                    ? { api: { openTutorial: () => { opened += 1; return {}; } } }
+                    : null;
+            }
+        }
+    }, { windows: new Set() });
+
+    assert.equal(menu._openTutorial(), true);
+    assert.equal(opened, 1);
+});
+
+test('the welcome tour covers the first-session workflow in a bounded gallery', () => {
+    assert.deepEqual(TOUR_SLIDES.map(({ id }) => id), [
+        'welcome',
+        'movement',
+        'windows',
+        'window-movement',
+        'files',
+        'create'
+    ]);
+    assert.equal(new Set(TOUR_SLIDES.map(({ id }) => id)).size, TOUR_SLIDES.length);
+    assert.ok(TOUR_SLIDES.every((slide) =>
+        slide.title && slide.body && slide.bullets.length >= 3 && slide.tip));
+    assert.ok(TOUR_SLIDES.some((slide) => slide.action === 'inventory'));
+    assert.ok(TOUR_SLIDES.some((slide) => slide.action === 'objects'));
+
+    assert.equal(normalizeTourIndex(-20), 0);
+    assert.equal(normalizeTourIndex(2.9), 2);
+    assert.equal(normalizeTourIndex(999), TOUR_SLIDES.length - 1);
+    assert.equal(normalizeTourIndex('nope'), 0);
+});
+
+test('tour launch actions focus an existing desktop window instead of toggling it closed', () => {
+    let activated = 0;
+    let toggled = 0;
+    const existing = {
+        kind: 'space-map',
+        entityId: null,
+        activate() { activated += 1; }
+    };
+    const ui = {
+        windowManager: { windows: new Set([existing]) },
+        spaceMap: { toggle() { toggled += 1; } }
+    };
+    const grid = {
+        modules: {
+            get(id) {
+                if (id === 'core.ui') return ui;
+                return null;
+            }
+        }
+    };
+    const tour = new WelcomeTour(grid, ui.windowManager);
+
+    assert.equal(tour._openAction('space-map'), true);
+    assert.equal(activated, 1);
+    assert.equal(toggled, 0);
+    assert.equal(tour._openAction('unknown'), false);
+});
+
+test('an open welcome tour preserves its slide and minimized state across a UI reload', () => {
+    const root = { _tour: { index: 4 } };
+    const firstWindow = {
+        kind: 'welcome-tour',
+        entityId: null,
+        minimized: true,
+        params: { slide: 1 },
+        body: { querySelector: () => root }
+    };
+    const first = new WelcomeTour({}, { windows: new Set([firstWindow]) });
+    const state = first.captureState();
+    assert.deepEqual(state, { open: true, slide: 4, minimized: true });
+
+    let openedAt = null;
+    let minimized = 0;
+    const replacementWindow = {
+        minimized: false,
+        minimize() {
+            minimized += 1;
+            this.minimized = true;
+        }
+    };
+    const replacement = new WelcomeTour({}, { windows: new Set() });
+    replacement.open = ({ slide }) => {
+        openedAt = slide;
+        return replacementWindow;
+    };
+
+    assert.equal(replacement.restore(state), replacementWindow);
+    assert.equal(openedAt, 4);
+    assert.equal(minimized, 1);
+    assert.equal(replacementWindow.minimized, true);
+    assert.equal(replacement.restore(null), null);
 });
 
 function pageAnchor(href, extra = {}) {
