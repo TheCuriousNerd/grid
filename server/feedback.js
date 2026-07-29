@@ -3,6 +3,7 @@ import path from 'path';
 
 const REQUEST_TIMEOUT_MS = 20_000;
 const GITHUB_API_VERSION = '2026-03-10';
+export const FEEDBACK_REQUEST_LIMIT_BYTES = 128 * 1024;
 const DEFAULT_LIMITS = Object.freeze({
     title: 160,
     description: 12_000,
@@ -195,7 +196,8 @@ export function formatGithubIssue(feedback, {
 async function readJsonResponse(response) {
     try {
         return await response.json();
-    } catch {
+    } catch (error) {
+        if (error?.name === 'AbortError') throw error;
         return null;
     }
 }
@@ -268,7 +270,7 @@ export function createFeedbackService({
         const timer = setTimeout(() => controller.abort(), requestTimeoutMs);
         timer.unref?.();
         try {
-            return await fetchImpl(url, {
+            const response = await fetchImpl(url, {
                 method: 'POST',
                 headers: {
                     'Content-Type': 'application/json',
@@ -277,6 +279,8 @@ export function createFeedbackService({
                 body: JSON.stringify(body),
                 signal: controller.signal
             });
+            const payload = await readJsonResponse(response);
+            return { response, payload };
         } catch (error) {
             if (error?.name === 'AbortError') {
                 throw new FeedbackError('Feedback submission timed out', {
@@ -310,7 +314,7 @@ export function createFeedbackService({
             const headers = config.relayToken
                 ? { Authorization: `Bearer ${config.relayToken}` }
                 : {};
-            const response = await postJson(config.relayUrl, {
+            const { response, payload } = await postJson(config.relayUrl, {
                 headers,
                 body: {
                     type: feedback.type,
@@ -318,7 +322,6 @@ export function createFeedbackService({
                     body: issue.body
                 }
             });
-            const payload = await readJsonResponse(response);
             if (!response.ok) {
                 logger?.warn?.(
                     `[Feedback] Relay refused submission (${response.status})`
@@ -339,7 +342,7 @@ export function createFeedbackService({
         const endpoint = `https://api.github.com/repos/` +
             `${encodeURIComponent(repositorySlug.owner)}/` +
             `${encodeURIComponent(repositorySlug.repo)}/issues`;
-        const response = await postJson(endpoint, {
+        const { response, payload } = await postJson(endpoint, {
             headers: {
                 Accept: 'application/vnd.github+json',
                 Authorization: `Bearer ${config.githubToken}`,
@@ -348,7 +351,6 @@ export function createFeedbackService({
             },
             body: issue
         });
-        const payload = await readJsonResponse(response);
         if (!response.ok) {
             logger?.warn?.(
                 `[Feedback] GitHub issue creation failed (${response.status})`

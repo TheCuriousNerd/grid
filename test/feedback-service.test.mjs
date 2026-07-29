@@ -4,6 +4,7 @@ import test from 'node:test';
 import {
     createFeedbackRateLimiter,
     createFeedbackService,
+    FEEDBACK_REQUEST_LIMIT_BYTES,
     FeedbackError,
     formatGithubIssue,
     normalizeFeedback
@@ -47,6 +48,27 @@ test('feedback validation bounds required and optional fields', () => {
         }),
         /maximum 160 characters/
     );
+});
+
+test('feedback request cap admits every advertised text limit in UTF-8', () => {
+    const maximal = {
+        type: 'bug',
+        title: '界'.repeat(160),
+        description: '界'.repeat(12_000),
+        steps: '界'.repeat(6_000),
+        expected: '界'.repeat(6_000),
+        environment: {
+            runtime: '界'.repeat(40),
+            platform: '界'.repeat(120),
+            userAgent: '界'.repeat(500),
+            language: '界'.repeat(40),
+            viewport: '界'.repeat(40)
+        }
+    };
+    const encodedBytes = Buffer.byteLength(JSON.stringify(maximal));
+    assert.ok(encodedBytes > 32 * 1024);
+    assert.ok(encodedBytes < FEEDBACK_REQUEST_LIMIT_BYTES);
+    assert.doesNotThrow(() => normalizeFeedback(maximal));
 });
 
 test('issue formatting is reviewable and omits optional system data when unchecked', () => {
@@ -158,6 +180,39 @@ test('relay mode takes precedence and forwards no GitHub credential', async () =
     assert.equal(calls[0].url, 'https://feedback.example.test/grid');
     assert.equal(calls[0].init.headers.Authorization, 'Bearer relay-secret');
     assert.doesNotMatch(calls[0].init.body, /must-not-be-forwarded/);
+});
+
+test('submission timeout remains active while the response body is read', async () => {
+    const service = createFeedbackService({
+        repoRoot: process.cwd(),
+        repository: 'example/grid',
+        relayUrl: 'https://feedback.example.test/grid',
+        requestTimeoutMs: 10,
+        fetchImpl: async (_url, init) => ({
+            ok: true,
+            status: 201,
+            json: () => new Promise((resolve, reject) => {
+                const slowBody = setTimeout(() => resolve({ number: 1 }), 100);
+                init.signal.addEventListener('abort', () => {
+                    clearTimeout(slowBody);
+                    const error = new Error('aborted');
+                    error.name = 'AbortError';
+                    reject(error);
+                }, { once: true });
+            })
+        })
+    });
+
+    await assert.rejects(
+        service.submit({
+            type: 'bug',
+            title: 'Slow response',
+            description: 'The response body never finishes.'
+        }),
+        (error) => error instanceof FeedbackError
+            && error.status === 504
+            && error.code === 'feedback-timeout'
+    );
 });
 
 test('feedback rate limiter accepts a bounded burst and then recovers', () => {

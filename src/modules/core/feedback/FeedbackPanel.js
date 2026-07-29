@@ -27,7 +27,13 @@ function setNotice(notice, text, tone = 'neutral') {
     notice.dataset.tone = tone;
 }
 
-export function createFeedbackPanel(manager) {
+const FEEDBACK_TYPES = new Set(['bug', 'idea', 'feedback']);
+
+function restoredText(value, maxLength) {
+    return typeof value === 'string' ? value.slice(0, maxLength) : '';
+}
+
+export function createFeedbackPanel(manager, initialState = null) {
     const controller = new AbortController();
     const root = element('div', 'grid-feedback');
     const intro = element(
@@ -113,6 +119,18 @@ export function createFeedbackPanel(manager) {
         'Draft text stays in this window until you submit it. Attachments and screenshots are not sent.'
     );
 
+    typeSelect.value = FEEDBACK_TYPES.has(initialState?.type)
+        ? initialState.type
+        : 'bug';
+    titleInput.value = restoredText(initialState?.title, titleInput.maxLength);
+    descriptionInput.value = restoredText(
+        initialState?.description,
+        descriptionInput.maxLength
+    );
+    stepsInput.value = restoredText(initialState?.steps, stepsInput.maxLength);
+    expectedInput.value = restoredText(initialState?.expected, expectedInput.maxLength);
+    systemCheckbox.checked = initialState?.includeSystemInfo !== false;
+
     const actions = element('div', 'grid-feedback__actions');
     const repositoryButton = element('button', 'grid-feedback__button', 'Open repository');
     repositoryButton.type = 'button';
@@ -147,8 +165,15 @@ export function createFeedbackPanel(manager) {
     typeSelect.addEventListener('change', syncType);
     syncType();
 
-    repositoryButton.addEventListener('click', () => {
-        void manager.openRepository(repositoryUrl);
+    repositoryButton.addEventListener('click', async () => {
+        const opened = await manager.openRepository(repositoryUrl);
+        if (!controller.signal.aborted && !opened) {
+            setNotice(
+                notice,
+                'Could not determine or open this build’s feedback repository.',
+                'warning'
+            );
+        }
     });
 
     form.addEventListener('submit', async (event) => {
@@ -239,6 +264,14 @@ export function createFeedbackPanel(manager) {
             );
         });
 
+    root.captureState = () => ({
+        type: typeSelect.value,
+        title: titleInput.value,
+        description: descriptionInput.value,
+        steps: stepsInput.value,
+        expected: expectedInput.value,
+        includeSystemInfo: systemCheckbox.checked
+    });
     root.dispose = () => controller.abort();
     return root;
 }

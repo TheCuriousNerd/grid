@@ -84,5 +84,5 @@ built-in alpha token.
   mode.
 
 Both routes use Grid's renderer Origin/Host/address guard. Feedback JSON is
-parsed under a 32 KiB request cap; the form's individual fields are bounded
+parsed under a 128 KiB request cap; the form's individual fields are bounded
 more tightly.
