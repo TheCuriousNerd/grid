@@ -1,0 +1,273 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import WebXRModule from '../src/modules/core/webxr/index.js';
+import { XRInteractionManager } from '../src/modules/core/webxr/XRInteractionManager.js';
+
+test('concurrent WebXR exits share one browser end and teardown', async () => {
+    let resolveEnd;
+    let endCalls = 0;
+    let teardownCalls = 0;
+    const session = {
+        end() {
+            endCalls++;
+            return new Promise((resolve) => { resolveEnd = resolve; });
+        }
+    };
+    const instance = {
+        session,
+        exitPromise: null,
+        async _teardownSession(value) {
+            assert.equal(value, session);
+            teardownCalls++;
+            this.session = null;
+            return true;
+        }
+    };
+
+    const first = WebXRModule.api.exit.call(instance);
+    const second = WebXRModule.api.exit.call(instance);
+    assert.equal(first, second);
+    assert.equal(endCalls, 1);
+
+    resolveEnd();
+    assert.equal(await first, true);
+    assert.equal(teardownCalls, 1);
+    assert.equal(instance.exitPromise, null);
+});
+
+test('a failed browser session end still performs local teardown', async () => {
+    const expected = new Error('session already lost');
+    let teardownCalls = 0;
+    const session = {
+        async end() { throw expected; }
+    };
+    const instance = {
+        session,
+        exitPromise: null,
+        async _teardownSession(value) {
+            assert.equal(value, session);
+            teardownCalls++;
+            this.session = null;
+            return true;
+        }
+    };
+
+    const originalWarn = console.warn;
+    const warnings = [];
+    console.warn = (...args) => warnings.push(args);
+    try {
+        assert.equal(await WebXRModule.api.exit.call(instance), true);
+    } finally {
+        console.warn = originalWarn;
+    }
+    assert.equal(teardownCalls, 1);
+    assert.equal(warnings.length, 1);
+    assert.equal(warnings[0][1], expected);
+});
+
+test('an authored camera must release presentation before WebXR entry', () => {
+    const scene = {
+        api: {
+            getCameraDirector: () => ({ isNavigationSuspended: () => true })
+        }
+    };
+    assert.throws(
+        () => WebXRModule._captureEntryCamera.call({}, scene),
+        /Exit the active authored camera/
+    );
+});
+
+test('camera and movement modes are temporary and restored after XR', () => {
+    let mode = 'third';
+    let walkMode = true;
+    let resetCalls = 0;
+    const modeChanges = [];
+    const walkChanges = [];
+    const position = {
+        x: 4, y: 5, z: 6,
+        clone() { return { x: this.x, y: this.y, z: this.z }; },
+        copy(value) { this.x = value.x; this.y = value.y; this.z = value.z; return this; }
+    };
+    const quaternion = {
+        x: 0, y: 0, z: 0, w: 1,
+        clone() { return { x: this.x, y: this.y, z: this.z, w: this.w }; },
+        copy(value) { this.x = value.x; this.y = value.y; this.z = value.z; this.w = value.w; return this; }
+    };
+    const scale = {
+        x: 1, y: 1, z: 1,
+        clone() { return { x: this.x, y: this.y, z: this.z }; },
+        copy(value) { this.x = value.x; this.y = value.y; this.z = value.z; return this; }
+    };
+    const camera = {
+        isCamera: true,
+        position,
+        quaternion,
+        scale,
+        updateMatrixWorld() {},
+        getWorldPosition(target) { return target.set(position.x, position.y, position.z); },
+        getWorldQuaternion(target) {
+            return target.set(quaternion.x, quaternion.y, quaternion.z, quaternion.w);
+        }
+    };
+    const scene = {
+        camera,
+        renderCamera: camera,
+        api: {
+            getCameraDirector: () => ({ isNavigationSuspended: () => false }),
+            getCameraMode: () => mode,
+            setCameraMode(next) { modeChanges.push(next); mode = next; return next; },
+            getWalkMode: () => walkMode,
+            setWalkMode(next) { walkChanges.push(next); walkMode = next; return next; },
+            resetMovement() { resetCalls++; return true; }
+        }
+    };
+    const instance = {
+        grid: { modules: { get: (id) => id === 'core.scene' ? scene : null } },
+        entryCameraState: null
+    };
+
+    const state = WebXRModule._captureEntryCamera.call(instance, scene);
+    assert.equal(state.previousCameraMode, 'third');
+    assert.equal(state.previousWalkMode, true);
+    assert.equal(mode, 'first');
+    assert.equal(walkMode, false);
+    instance.entryCameraState = state;
+    assert.equal(WebXRModule._restoreEntryCamera.call(instance), true);
+    assert.equal(mode, 'third');
+    assert.equal(walkMode, true);
+    assert.deepEqual(modeChanges, ['first', 'third']);
+    assert.deepEqual(walkChanges, [false, true]);
+    assert.equal(resetCalls, 1);
+});
+
+test('each immersive frame drains desktop input before scene movement runs', () => {
+    let releases = 0;
+    const scene = {
+        velocity: { set(x, y, z) { this.value = [x, y, z]; } },
+        freeLookDelta: { x: 4, y: -3 }
+    };
+    const input = {
+        controller: { _releaseAllInputState() { releases++; } }
+    };
+    const instance = {
+        grid: {
+            modules: {
+                get(id) {
+                    if (id === 'core.input') return input;
+                    if (id === 'core.scene') return scene;
+                    return null;
+                }
+            }
+        }
+    };
+
+    WebXRModule._prepareXRFrameInput.call(instance);
+    assert.equal(releases, 1);
+    assert.deepEqual(scene.velocity.value, [0, 0, 0]);
+    assert.deepEqual(scene.freeLookDelta, { x: 0, y: 0 });
+});
+
+
+test('the renderer animation loop is installed before Three starts the XR session', async () => {
+    const order = [];
+    const referenceSpace = {};
+    let animationLoop = null;
+    let activeSession = null;
+    const renderer = {
+        xr: {
+            enabled: false,
+            setReferenceSpaceType() {},
+            async setSession(session) {
+                order.push('setSession');
+                assert.equal(typeof animationLoop, 'function');
+                activeSession = session;
+            },
+            getSession: () => activeSession,
+            getReferenceSpace: () => referenceSpace
+        },
+        setAnimationLoop(callback) {
+            order.push(callback ? 'setAnimationLoop' : 'clearAnimationLoop');
+            animationLoop = callback;
+        }
+    };
+    const listeners = new Map();
+    const session = {
+        inputSources: [],
+        enabledFeatures: [],
+        addEventListener(type, handler) { listeners.set(type, handler); },
+        removeEventListener(type) { listeners.delete(type); }
+    };
+    const scene = { renderer };
+    const grid = {
+        engine: {
+            acquireFrameDriver(_token, install) {
+                const cleanup = install(() => true);
+                return () => cleanup?.();
+            }
+        },
+        modules: {
+            get(id) { return id === 'core.scene' ? scene : null; },
+            emit() {}
+        }
+    };
+    const instance = {
+        grid,
+        destroyed: false,
+        enabled: true,
+        session: null,
+        renderer: null,
+        interactions: null,
+        transformGestures: {},
+        currentFrame: null,
+        sessionAnnounced: false,
+        entryCameraState: null,
+        _captureEntryCamera: () => ({ camera: {}, desiredWorldPosition: {}, desiredWorldYaw: {} }),
+        _attachTransformGestures: () => true,
+        _calibrateReferenceSpace() {},
+        _emitStatus: () => ({}),
+        _notify() {}
+    };
+
+    assert.equal(await WebXRModule._configureSession.call(instance, session), true);
+    assert.ok(order.indexOf('setAnimationLoop') < order.indexOf('setSession'));
+    instance.interactions?.destroy?.();
+});
+
+test('successful select and squeeze events sample their final tracked pose', () => {
+    const selectSource = {};
+    const squeezeSource = {};
+    const selectState = { trigger: 'select', selectCompleted: false };
+    const squeezeState = { trigger: 'squeeze', squeezeCompleted: false };
+    const sampled = [];
+    const instance = {
+        activeGrabs: new Map([
+            [selectSource, selectState],
+            [squeezeSource, squeezeState]
+        ]),
+        suppressedSelects: new Set(),
+        _updateGrab(source, state, frame) {
+            sampled.push({ source, state, frame });
+            return true;
+        },
+        _cancelUnavailableGrab() {
+            assert.fail('a valid final sample must not cancel the gesture');
+        },
+        _activateFromRay() {
+            assert.fail('an active select gesture must not fall through to ray activation');
+        }
+    };
+    const selectFrame = { id: 'select-final' };
+    const squeezeFrame = { id: 'squeeze-final' };
+
+    assert.equal(XRInteractionManager.prototype.handleSelect.call(instance, {
+        inputSource: selectSource,
+        frame: selectFrame
+    }), true);
+    assert.equal(XRInteractionManager.prototype.handleSqueeze.call(instance, {
+        inputSource: squeezeSource,
+        frame: squeezeFrame
+    }), true);
+    assert.equal(selectState.selectCompleted, true);
+    assert.equal(squeezeState.squeezeCompleted, true);
+    assert.deepEqual(sampled.map(({ frame }) => frame), [selectFrame, squeezeFrame]);
+});
