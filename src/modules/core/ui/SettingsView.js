@@ -25,6 +25,11 @@
 import { formatKeyName } from './HelpContent.js';
 import { createHardwarePane } from './SoundSettings.js';
 import {
+    GRID_AUTHOR,
+    GRID_PRODUCT_NAME,
+    GRID_VERSION
+} from '../../../core/appInfo.js';
+import {
     DEFAULT_SELECTION_DRAG_COLOR,
     DEFAULT_SELECTION_HIGHLIGHT_COLOR,
     SELECTION_DRAG_COLOR_SETTING,
@@ -966,19 +971,16 @@ export function createSystemPane(grid, {
     ensureSettingsStyles();
     const registry = grid.modules.get('core.ui')?.settingsRegistry || null;
     const sections = (registry?.listSections?.() || []).filter((section) => section.system);
+    const tabs = [
+        ...sections.map((section) => ({
+            id: section.id,
+            label: section.label,
+            section
+        })),
+        { id: 'core.ui:about', label: 'About', section: null }
+    ];
     const root = document.createElement('div');
     root.className = 'cyb-settings cyb-system-view';
-
-    if (!sections.length) {
-        const emptyPane = createSectionsPane(grid, [], {
-            notify,
-            emptyText: 'No system controls are available.',
-            emptyHint: 'The update and legacy modules add their controls here once they load.'
-        });
-        root.appendChild(emptyPane);
-        root._dispose = () => emptyPane._dispose?.();
-        return root;
-    }
 
     const strip = document.createElement('div');
     strip.className = 'cyb-subtabs cyb-system-subtabs';
@@ -987,15 +989,15 @@ export function createSystemPane(grid, {
     const body = document.createElement('div');
     body.className = 'cyb-subtab-body cyb-system-subtab-body';
     const buttons = new Map();
-    let current = sections.some((section) => section.id === initialTab)
+    let current = tabs.some((tab) => tab.id === initialTab)
         ? initialTab
-        : sections[0].id;
+        : tabs[0].id;
     let pane = null;
 
     const render = (id) => {
-        current = sections.some((section) => section.id === id) ? id : sections[0].id;
-        for (const [sectionId, button] of buttons) {
-            const active = sectionId === current;
+        current = tabs.some((tab) => tab.id === id) ? id : tabs[0].id;
+        for (const [tabId, button] of buttons) {
+            const active = tabId === current;
             button.className = 'cyb-subtab' + (active ? ' active' : '');
             button.setAttribute('aria-selected', String(active));
             button.tabIndex = active ? 0 : -1;
@@ -1003,32 +1005,34 @@ export function createSystemPane(grid, {
 
         pane?._dispose?.();
         body.innerHTML = '';
-        const section = sections.find((candidate) => candidate.id === current);
-        pane = createSystemSectionPane(grid, section, { notify });
+        const tab = tabs.find((candidate) => candidate.id === current);
+        pane = tab.section
+            ? createSystemSectionPane(grid, tab.section, { notify })
+            : createSystemAboutPane();
         body.appendChild(pane);
         onTabChange?.(current);
     };
 
-    for (const section of sections) {
+    for (const item of tabs) {
         const tab = document.createElement('button');
         tab.type = 'button';
         tab.className = 'cyb-subtab';
         tab.setAttribute('role', 'tab');
-        tab.textContent = section.label;
-        tab.addEventListener('click', () => render(section.id));
+        tab.textContent = item.label;
+        tab.addEventListener('click', () => render(item.id));
         tab.addEventListener('keydown', (event) => {
             if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
             event.preventDefault();
-            const index = sections.findIndex((candidate) => candidate.id === section.id);
+            const index = tabs.findIndex((candidate) => candidate.id === item.id);
             const nextIndex = event.key === 'Home' ? 0
-                : event.key === 'End' ? sections.length - 1
-                    : (index + (event.key === 'ArrowRight' ? 1 : -1) + sections.length)
-                        % sections.length;
-            const nextId = sections[nextIndex].id;
+                : event.key === 'End' ? tabs.length - 1
+                    : (index + (event.key === 'ArrowRight' ? 1 : -1) + tabs.length)
+                        % tabs.length;
+            const nextId = tabs[nextIndex].id;
             render(nextId);
             buttons.get(nextId)?.focus();
         });
-        buttons.set(section.id, tab);
+        buttons.set(item.id, tab);
         strip.appendChild(tab);
     }
 
@@ -1036,6 +1040,45 @@ export function createSystemPane(grid, {
     root._dispose = () => pane?._dispose?.();
     render(current);
     return root;
+}
+
+function createSystemAboutPane() {
+    const pane = document.createElement('div');
+    pane.className = 'cyb-settings-pane cyb-system-section cyb-about';
+
+    const intro = document.createElement('div');
+    intro.className = 'cyb-system-intro';
+    const icon = document.createElement('div');
+    icon.className = 'cyb-system-icon';
+    icon.textContent = 'ℹ️';
+    icon.setAttribute('aria-hidden', 'true');
+    const copy = document.createElement('div');
+    copy.className = 'cyb-system-intro-copy';
+    const title = document.createElement('div');
+    title.className = 'cyb-system-title';
+    title.textContent = 'About';
+    const description = document.createElement('div');
+    description.className = 'cyb-settings-description cyb-system-description';
+    description.textContent = 'Information about this Grid installation.';
+    copy.append(title, description);
+    intro.append(icon, copy);
+
+    const card = document.createElement('div');
+    card.className = 'cyb-system-card cyb-about-card';
+    const brand = document.createElement('div');
+    brand.className = 'cyb-about-brand';
+    brand.textContent = GRID_PRODUCT_NAME;
+    const version = document.createElement('div');
+    version.className = 'cyb-about-version';
+    version.textContent = `Version ${GRID_VERSION}`;
+    const maker = document.createElement('div');
+    maker.className = 'cyb-about-maker';
+    maker.textContent = `Made by ${GRID_AUTHOR}`;
+    card.append(brand, version, maker);
+
+    pane.append(intro, card);
+    pane._dispose = () => {};
+    return pane;
 }
 
 /**
@@ -1193,6 +1236,14 @@ export function ensureSettingsStyles() {
             border:1px solid rgba(99,102,241,0.2);color:#c7d2fe;
             font-size:12px;line-height:1.45;
         }
+        .cyb-about-card { align-items:flex-start;padding:18px; }
+        .cyb-about-brand {
+            color:#fff;font-size:20px;font-weight:800;letter-spacing:2.5px;
+        }
+        .cyb-about-version {
+            color:#c7d2fe;font:12px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace;
+        }
+        .cyb-about-maker { color:rgba(255,255,255,0.58);font-size:12px; }
         .cyb-legacy-list { display:flex;flex-direction:column;gap:8px; }
         .cyb-legacy-row { gap:7px; }
         .cyb-legacy-row-heading { display:flex;align-items:center;gap:8px;min-width:0; }

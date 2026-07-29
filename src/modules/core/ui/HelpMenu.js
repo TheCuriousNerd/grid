@@ -1,6 +1,7 @@
 import { HELP_PAGES, getHelpPage } from './HelpContent.js';
 import { isHelpPageId } from './HelpRegistry.js';
 import { openOutboundLink, safeOutboundUrl } from './OutboundLinks.js';
+import { GRID_PRODUCT_NAME } from '../../../core/appInfo.js';
 
 const MAX_HELP_TABS = 12;
 const MAX_HELP_HISTORY = 64;
@@ -704,7 +705,7 @@ export class HelpMenu {
         const hero = document.createElement('div');
         hero.className = 'help-hero';
         hero.innerHTML = `
-            <h2>Welcome to Grid</h2>
+            <h2>Welcome to ${GRID_PRODUCT_NAME}</h2>
             <p>Grid's built-in manual and module documentation live together here. Pick a topic,
             follow links between pages, search the whole manual, or use <strong>+</strong> to keep
             several pages handy.</p>

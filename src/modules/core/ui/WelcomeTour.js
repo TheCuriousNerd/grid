@@ -1,9 +1,11 @@
+import { GRID_PRODUCT_NAME } from '../../../core/appInfo.js';
+
 const TOUR_KIND = 'welcome-tour';
 
 export const TOUR_SLIDES = Object.freeze([
     Object.freeze({
         id: 'welcome',
-        eyebrow: 'WELCOME TO GRID',
+        eyebrow: `WELCOME TO ${GRID_PRODUCT_NAME.toUpperCase()}`,
         title: 'A desktop you can walk through',
         body: 'Grid turns windows, files, and creative tools into a space you can arrange around yourself. Everything in this tour is local to your profile unless you choose to share it.',
         bullets: [
@@ -250,7 +252,7 @@ export class WelcomeTour {
         this._render(root);
 
         return {
-            title: 'Welcome to Grid',
+            title: `Welcome to ${GRID_PRODUCT_NAME}`,
             content: root,
             width: 780,
             height: 610,
