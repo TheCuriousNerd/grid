@@ -1,6 +1,11 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
+import {
+    GRID_AUTHOR,
+    GRID_PRODUCT_NAME,
+    GRID_VERSION
+} from '../src/core/appInfo.js';
 import { ProfileGate } from '../src/profiles/ProfileGate.js';
 
 function makeGate() {
@@ -225,6 +230,22 @@ test('profile actions complete and surface errors without a requestAnimationFram
     assert.equal(button.disabled, false);
     assert.equal(button.textContent, 'Unlock Profile');
     assert.equal(gate._busy, false);
+});
+
+test('the profile picker footer identifies the version and maker', async () => {
+    const document = new FakeDocument();
+    const gate = new ProfileGate(makeManagerStub(), document);
+
+    gate.open({});
+    await settle();
+
+    const about = findNode(document, (node) => node.className === 'profile-about');
+    assert.ok(about);
+    assert.equal(GRID_PRODUCT_NAME, 'Grid Zero');
+    assert.equal(about.textContent,
+        `${GRID_PRODUCT_NAME} ${GRID_VERSION} · Made by ${GRID_AUTHOR}`);
+    assert.equal(findNode(document, (node) => node.className === 'profile-brand').textContent,
+        'GRID ZERO');
 });
 
 test('the corner switch follows the profile each view would open', async () => {

@@ -1,12 +1,10 @@
-# openGRID
-> #### *GRID Really Isnt a Desktop*
+# Grid Zero
 
-
-openGRID is a local-first spatial creation and collaboration environment. It runs in
+Grid Zero is a local-first spatial creation and collaboration environment. It runs in
 Electron or a browser and combines a Three.js world, editable objects and files,
 creator components, managed 2D/3D UI, local profiles, and LAN multiplayer.
 
-openGRID is under active development. The sections below describe what is in the
+Grid Zero is under active development. The sections below describe what is in the
 current source; planned work is kept separate under [What is next?](#what-is-next).
 
 ## What works today

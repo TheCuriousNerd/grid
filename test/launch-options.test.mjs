@@ -45,7 +45,10 @@ test('Electron flags map onto the same boot parameters', () => {
     assert.deepEqual(launchQueryParams(flags()), {});
 
     // A packaged launch has no script path in argv.
-    assert.deepEqual(parseLaunchFlags(['/Applications/Grid.app/Contents/MacOS/Grid', '--guest']), {
+    assert.deepEqual(parseLaunchFlags([
+        '/Applications/Grid Zero.app/Contents/MacOS/Grid Zero',
+        '--guest'
+    ]), {
         guest: true,
         discoverable: null,
         ignored: []
