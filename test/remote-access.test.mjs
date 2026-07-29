@@ -893,6 +893,11 @@ test('the mobile access switch relaxes the guards at runtime and persists', {
             await fs.readFile(path.join(dataDir, 'app_settings.json'), 'utf8')
         );
         assert.deepEqual(persisted, { mobileAccess: true, githubToken: null });
+        if (process.platform !== 'win32') {
+            const mode = (await fs.stat(path.join(dataDir, 'app_settings.json'))).mode & 0o777;
+            assert.equal(mode, 0o600,
+                'the settings file that can hold a GitHub token is owner-only');
+        }
         const initialLeaf = await fs.readFile(
             path.join(dataDir, '.grid-local-https', 'server-cert.pem'),
             'utf8'

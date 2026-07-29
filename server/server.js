@@ -505,8 +505,17 @@ async function startServerLocked(
         const token = value.trim();
         return token && token.length <= 255 && /^[\x21-\x7e]+$/.test(token) ? token : null;
     };
+    // The file can hold the GitHub token, so it stays owner-only. chmod also
+    // repairs files an older version created with the default umask — a
+    // creation-time mode alone would leave those readable.
+    const restrictAppSettingsFile = () => {
+        try {
+            fs.chmodSync(APP_SETTINGS_FILE, 0o600);
+        } catch { /* e.g. Windows ACLs; the write mode below still applies */ }
+    };
     try {
         if (fs.existsSync(APP_SETTINGS_FILE)) {
+            restrictAppSettingsFile();
             const raw = JSON.parse(fs.readFileSync(APP_SETTINGS_FILE, 'utf-8'));
             appSettings.mobileAccess = raw?.mobileAccess === true;
             appSettings.githubToken = normalizeGithubToken(raw?.githubToken);
@@ -522,8 +531,11 @@ async function startServerLocked(
     const persistAppSettings = (next) => {
         fs.writeFileSync(
             APP_SETTINGS_FILE,
-            JSON.stringify(next, null, 2)
+            JSON.stringify(next, null, 2),
+            { mode: 0o600 }
         );
+        // writeFileSync applies its mode only when creating the file.
+        restrictAppSettingsFile();
         Object.assign(appSettings, next);
     };
     const setMobileAccess = (enabled) => {
