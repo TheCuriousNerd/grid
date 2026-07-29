@@ -1395,8 +1395,11 @@ test('a shared panel is ephemeral and exposes separate sharing and control toggl
     // desktop window; no shared cookies or device grants cross with it.
     const sharedIncognito = await browserMenuItem(content, 'New incognito tab');
     assert.equal(sharedIncognito.disabled, true);
-    const sharedNewWindow = await browserMenuItem(content, 'New browser window');
-    assert.equal(sharedNewWindow.disabled, false);
+    const sharedNewWindow = await browserMenuItem(content, 'New window');
+    assert.equal(sharedNewWindow.disabled, true,
+        'the bare panel builder has no managed-window callback');
+    const sharedExternalWindow = await browserMenuItem(content, 'New external window');
+    assert.equal(sharedExternalWindow.disabled, false);
     const sharedPopOut = await browserMenuItem(content, 'Move current tab to a browser window');
     assert.equal(sharedPopOut.disabled, true);
     const sharedClear = await browserMenuItem(content, 'Clear browsing data…');
@@ -1624,7 +1627,38 @@ test('history lists visited pages and opens them again', async (t) => {
     await content._gridBrowserPanel.release();
 });
 
-test('New browser window keeps the source tab and sends the current page', async (t) => {
+test('New window opens a managed Grid window and keeps the source tab', async (t) => {
+    const { grid } = createStorageGrid();
+    globalThis.grid = grid;
+    t.after(() => { delete globalThis.grid; });
+    const bridge = createPanelBridge();
+    const opened = [];
+    const content = buildBrowserGuestContent(
+        { url: 'https://example.com/current' },
+        createPanelDocument(),
+        bridge,
+        {
+            onOpenWindow(details) {
+                opened.push(details);
+                return { desktop: false };
+            }
+        }
+    );
+    await settle();
+    bridge.push('surface-1', { url: 'https://example.com/current' });
+
+    await (await browserMenuItem(content, 'New window')).fire('click');
+    await settle();
+
+    assert.deepEqual(opened, [{ url: 'https://example.com/current' }]);
+    assert.deepEqual(bridge.calls.commands, []);
+    assert.deepEqual(bridge.calls.destroyed, []);
+    assert.deepEqual(bridge.calls.forgotten, []);
+    assert.equal(content.findAll((node) => node.getAttribute('data-grid-browser-host')).length, 1);
+    await content._gridBrowserPanel.release();
+});
+
+test('New external window keeps the source tab and sends the current page', async (t) => {
     const { grid } = createStorageGrid();
     globalThis.grid = grid;
     t.after(() => { delete globalThis.grid; });
@@ -1637,7 +1671,7 @@ test('New browser window keeps the source tab and sends the current page', async
     await settle();
     bridge.push('surface-1', { url: 'https://example.com/current' });
 
-    await (await browserMenuItem(content, 'New browser window')).fire('click');
+    await (await browserMenuItem(content, 'New external window')).fire('click');
     await settle();
 
     assert.deepEqual(bridge.calls.commands.at(-1), {
