@@ -1719,6 +1719,59 @@ test('the edge-to-edge setting updates maximized windows live and survives start
     assert.equal(win.el.dataset.gridWindowEdgeToEdge, 'false');
 });
 
+test('a maximized edge-to-edge window ignores title-bar drags until double-click restore', (t) => {
+    const { manager } = createHarness(t);
+    const listeners = new Map();
+    window.addEventListener = (type, listener) => {
+        if (!listeners.has(type)) listeners.set(type, new Set());
+        listeners.get(type).add(listener);
+    };
+    window.removeEventListener = (type, listener) => listeners.get(type)?.delete(listener);
+
+    manager._setMaximizeWindowsEdgeToEdge(true);
+    const win = manager.create({
+        title: 'Notes',
+        x: 140,
+        y: 90,
+        width: 300,
+        height: 200,
+        resizable: true
+    });
+    win.el.getBoundingClientRect = () => ({
+        width: 300,
+        height: 200,
+        left: 140,
+        top: 90
+    });
+    win.toggleMaximize();
+
+    let prevented = 0;
+    win.header.dispatch('mousedown', {
+        clientX: 240,
+        clientY: 12,
+        target: win.titleEl,
+        preventDefault: () => { prevented++; }
+    });
+
+    assert.equal(prevented, 0);
+    assert.equal(listeners.get('mousemove')?.size || 0, 0,
+        'a maximized title-bar press does not arm a drag');
+    assert.equal(listeners.get('mouseup')?.size || 0, 0);
+    assert.equal(win.isMaximized(), true);
+    assert.equal(win.el.style.left, '0px');
+    assert.equal(win.el.style.top, '0px');
+    assert.equal(win.el.style.width, `${window.innerWidth}px`);
+    assert.equal(win.el.style.height, `${window.innerHeight}px`);
+    assert.equal(win.el.dataset.gridWindowEdgeToEdge, 'true');
+
+    win.header.dispatch('dblclick', { target: win.titleEl });
+    assert.equal(win.isMaximized(), false);
+    assert.equal(win.el.style.left, '140px');
+    assert.equal(win.el.style.top, '90px');
+    assert.equal(win.el.style.width, '300px');
+    assert.equal(win.el.style.height, '200px');
+});
+
 test('double-clicking the title bar toggles maximize on a desktop window', (t) => {
     const { manager } = createHarness(t);
     const win = manager.create({ title: 'Notes', width: 300, height: 200, resizable: true });
