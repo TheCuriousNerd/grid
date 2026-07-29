@@ -403,7 +403,10 @@ export default {
                     : false,
                 onControlChanged: (enabled) => registration
                     ? manager.setHostControl(descriptor.shareId, enabled, registration)
-                    : false
+                    : false,
+                onOpenWindow: ({ url: windowUrl } = {}) => {
+                    return this.api?.open?.(windowUrl || null, { mode: 'panel' });
+                }
             }
         );
         registration = manager.registerHost(descriptor, content, { entityId });
@@ -529,6 +532,9 @@ export default {
                             error?.message || 'Could not start browser sharing', 5000
                         );
                     });
+                },
+                onOpenWindow: ({ url } = {}) => {
+                    return this.api?.open?.(url || null, { mode: 'panel' });
                 }
             }));
         };
@@ -761,8 +767,10 @@ export default {
                 window instead of a panel. A panel browses in a session that is
                 deliberately cut off from the local machine, so your dev server
                 would not load in one.</p>
-                <p>In the desktop app, the ⋯ menu's <strong>New browser window</strong>
-                opens the current address without closing its tab.
+                <p>In the desktop app, the ⋯ menu's <strong>New window</strong>
+                opens the current address in another managed Grid window without
+                closing its tab. <strong>New external window</strong> opens that
+                address in a separate desktop browser shell.
                 <strong>Move current tab to a browser window</strong> — or
                 <code>browse window &lt;url&gt;</code> — hands the tab to a real
                 browser window with an isolated cookie session, separate both from
@@ -891,6 +899,9 @@ export default {
                                 error?.message || 'Could not start browser sharing', 5000
                             );
                         });
+                    },
+                    onOpenWindow: ({ url: windowUrl } = {}) => {
+                        return self.api.open(windowUrl || null, { mode: 'panel' });
                     }
                 });
                 // core.ui attaches the handle to the content node itself, for every
