@@ -711,7 +711,7 @@ async function candidateFromModuleDrop(snapshot) {
  * read-only, built from the roster and live presence.
  *
  * Registered as window kind 'cyberdeck' with params
- * { user, tab, dataTab, settingsTab }, so a placed-in-world copy rebuilds
+ * { user, tab, dataTab, settingsTab, systemTab }, so a placed-in-world copy rebuilds
  * after reload — and peers adopting it see a read-only profile of the same
  * user, never their own data in it.
  */
@@ -994,7 +994,8 @@ export class CyberdeckWindow {
             user: key,
             tab: tab || 'profile',
             dataTab: 'overview',
-            settingsTab: 'general'
+            settingsTab: 'general',
+            systemTab: 'core.update:updates'
         };
         return this.windowManager.create({
             ...this._buildOptions(params),
@@ -1021,6 +1022,7 @@ export class CyberdeckWindow {
             tab: params.tab || 'profile',
             dataTab: params.dataTab || 'overview',
             settingsTab: params.settingsTab || 'general',
+            systemTab: params.systemTab || 'core.update:updates',
             moduleCoreExpanded: false,
             moduleFilter: '',
             privateTabs
@@ -1219,7 +1221,7 @@ export class CyberdeckWindow {
         } else if (state.tab === 'data' && info.isSelf && state.privateTabs) {
             this._renderDataPane(pane, root);
         } else if (state.tab === 'system' && info.isSelf && state.privateTabs) {
-            this._renderSystemPane(pane);
+            this._renderSystemPane(pane, root);
         } else {
             this._renderProfilePane(pane, info);
         }
@@ -1251,6 +1253,7 @@ export class CyberdeckWindow {
         root._paramsRef.tab = root._cyb.tab;
         root._paramsRef.dataTab = root._cyb.dataTab;
         root._paramsRef.settingsTab = root._cyb.settingsTab;
+        root._paramsRef.systemTab = root._cyb.systemTab;
     }
 
     // --- Settings tab ---
@@ -1304,8 +1307,13 @@ export class CyberdeckWindow {
     // migrations). The pane exposes its disposer under a deck-owned name so
     // every teardown path (re-render, window close, core.ui unload) can stop
     // its status poller.
-    _renderSystemPane(pane) {
+    _renderSystemPane(pane, root) {
         const view = createSystemPane(this.grid, {
+            initialTab: root._cyb.systemTab,
+            onTabChange: (systemTab) => {
+                root._cyb.systemTab = systemTab;
+                this._syncParams(root);
+            },
             notify: (message, duration) => this._notify(message, duration)
         });
         view.classList.add('cyb-system');

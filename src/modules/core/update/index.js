@@ -186,13 +186,22 @@ export default {
         }
 
         container.innerHTML = '';
+        const statusCard = document.createElement('div');
+        statusCard.className = 'cyb-system-card cyb-update-status-card';
+        const statusHeading = document.createElement('div');
+        statusHeading.className = 'cyb-system-card-heading';
+        statusHeading.textContent = 'Update status';
         const status = document.createElement('div');
-        status.style.whiteSpace = 'pre-wrap';
+        status.className = 'cyb-system-status cyb-update-status';
         status.textContent = 'Loading update status...';
 
         const channelRow = document.createElement('label');
-        channelRow.style.cssText = 'display:flex;gap:6px;align-items:center;margin-top:10px;';
+        channelRow.className = 'cyb-system-field';
+        const channelLabel = document.createElement('span');
+        channelLabel.className = 'cyb-system-field-label';
+        channelLabel.textContent = 'Update channel';
         const channelSelect = document.createElement('select');
+        channelSelect.className = 'cyb-settings-select cyb-system-select';
         for (const [value, label] of [
             ['auto', 'Auto (commits on a checkout, releases when packaged)'],
             ['commits', 'Commits (git upstream)'],
@@ -204,61 +213,78 @@ export default {
             channelSelect.appendChild(option);
         }
         channelSelect.value = manager.getChannel();
-        channelRow.append(document.createTextNode('Follow:'), channelSelect);
+        channelRow.append(channelLabel, channelSelect);
 
         const controls = document.createElement('div');
-        controls.style.cssText = 'display:flex;gap:8px;margin-top:10px;flex-wrap:wrap;';
+        controls.className = 'cyb-system-actions';
 
-        const makeButton = (label) => {
+        const makeButton = (label, className = '') => {
             const button = document.createElement('button');
+            button.type = 'button';
+            button.className = `cyb-btn ${className}`.trim();
             button.textContent = label;
             controls.appendChild(button);
             return button;
         };
         const checkButton = makeButton('Check now');
-        const applyButton = makeButton('Update now');
+        const applyButton = makeButton('Update now', 'cyb-btn-primary');
         const restartButton = makeButton('Restart Grid');
         restartButton.style.display = 'none';
 
         const autoRow = document.createElement('label');
-        autoRow.style.cssText = 'display:flex;gap:6px;align-items:center;margin-top:10px;';
+        autoRow.className = 'cyb-system-switch';
         const autoToggle = document.createElement('input');
         autoToggle.type = 'checkbox';
         autoToggle.checked = manager.isAutoCheckEnabled();
         autoRow.append(autoToggle, document.createTextNode('Check for updates automatically'));
+        statusCard.append(statusHeading, status, channelRow, controls, autoRow);
 
         // The stored GitHub token: read-only repository access for release
         // checks and downloads while the repository is private. Writes go to
         // the host-machine-guarded app-settings route; the value itself is
         // write-only from here — status reports only whether one is stored.
         const tokenBlock = document.createElement('div');
-        tokenBlock.style.cssText = 'display:flex;flex-direction:column;gap:6px;margin-top:14px;';
+        tokenBlock.className = 'cyb-system-card cyb-update-token-card';
+        const tokenHeading = document.createElement('div');
+        tokenHeading.className = 'cyb-system-card-heading';
+        tokenHeading.textContent = 'Private release access';
         const tokenStatus = document.createElement('div');
+        tokenStatus.className = 'cyb-system-status cyb-update-token-status';
         tokenStatus.textContent = 'GitHub token: checking...';
         const tokenControls = document.createElement('div');
-        tokenControls.style.cssText = 'display:flex;gap:8px;flex-wrap:wrap;';
+        tokenControls.className = 'cyb-system-token-controls';
         const tokenInput = document.createElement('input');
         tokenInput.type = 'password';
         tokenInput.placeholder = 'GitHub token (read-only repo access)';
         tokenInput.autocomplete = 'off';
-        tokenInput.style.flex = '1 1 180px';
+        tokenInput.className = 'cyb-input cyb-system-token-input';
         const tokenSave = document.createElement('button');
+        tokenSave.type = 'button';
+        tokenSave.className = 'cyb-btn cyb-btn-primary';
         tokenSave.textContent = 'Store token';
         const tokenClear = document.createElement('button');
+        tokenClear.type = 'button';
+        tokenClear.className = 'cyb-btn';
         tokenClear.textContent = 'Clear';
         tokenControls.append(tokenInput, tokenSave, tokenClear);
         const tokenHint = document.createElement('div');
-        tokenHint.style.cssText = 'font-size:11px;opacity:0.7;';
+        tokenHint.className = 'cyb-settings-description';
         tokenHint.textContent = 'Stored on this machine only and sent only to api.github.com. ' +
             'Needed for release checks and downloads while the repository is private; ' +
             'use a fine-grained token limited to read-only repository access.';
-        tokenBlock.append(tokenStatus, tokenControls, tokenHint);
+        tokenBlock.append(tokenHeading, tokenStatus, tokenControls, tokenHint);
 
+        const activityCard = document.createElement('div');
+        activityCard.className = 'cyb-system-card cyb-system-activity';
+        activityCard.hidden = true;
+        const activityHeading = document.createElement('div');
+        activityHeading.className = 'cyb-system-card-heading';
+        activityHeading.textContent = 'Update activity';
         const log = document.createElement('pre');
-        log.style.cssText = 'margin-top:10px;max-height:180px;overflow:auto;font-size:11px;' +
-            'white-space:pre-wrap;display:none;';
+        log.className = 'cyb-system-log';
+        activityCard.append(activityHeading, log);
 
-        container.append(status, channelRow, controls, autoRow, tokenBlock, log);
+        container.append(statusCard, tokenBlock, activityCard);
 
         let disposed = false;
         const resolvedChannel = (snapshot) => {
@@ -286,7 +312,7 @@ export default {
                 const finishedUpdate = result?.ok && result.reason === 'updated';
                 restartButton.style.display = finishedUpdate ? '' : 'none';
                 if (snapshot.job?.log?.length && (snapshot.phase === 'updating' || finishedUpdate || result?.ok === false)) {
-                    log.style.display = '';
+                    activityCard.hidden = false;
                     log.textContent = snapshot.job.log.join('\n');
                 }
             } catch (error) {
@@ -316,7 +342,7 @@ export default {
         applyButton.addEventListener('click', async () => {
             applyButton.disabled = true;
             checkButton.disabled = true;
-            log.style.display = '';
+            activityCard.hidden = false;
             log.textContent = 'Starting update...';
             const appendLog = (line) => { log.textContent += `\n${line}`; };
             try {
