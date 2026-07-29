@@ -185,9 +185,10 @@ export default {
 
         container.innerHTML = '';
         const summary = document.createElement('div');
+        summary.className = 'cyb-system-summary cyb-legacy-summary';
         summary.textContent = 'Scanning...';
         const list = document.createElement('div');
-        list.style.cssText = 'display:flex;flex-direction:column;gap:8px;margin-top:10px;';
+        list.className = 'cyb-legacy-list';
         container.append(summary, list);
 
         let disposed = false;
@@ -201,21 +202,36 @@ export default {
                 : `All ${entries.length} known legacy surfaces are clean.`;
             for (const entry of entries) {
                 const row = document.createElement('div');
-                const status = entry.lastResult?.error ? '⚠️'
+                row.className = 'cyb-system-card cyb-legacy-row';
+                const statusSymbol = entry.lastResult?.error ? '⚠️'
                     : entry.lastResult?.present ? (entry.actionable ? '🔁' : '👀')
                         : '✅';
-                const title = document.createElement('div');
-                title.textContent = `${status} ${entry.title}${entry.actionable ? '' : ' (report-only)'}`;
-                row.appendChild(title);
+                const statusLabel = entry.lastResult?.error ? 'Scan failed'
+                    : entry.lastResult?.present ? (entry.actionable ? 'Ready to migrate' : 'Needs attention')
+                        : 'Clean';
+                const heading = document.createElement('div');
+                heading.className = 'cyb-legacy-row-heading';
+                const status = document.createElement('span');
+                status.className = 'cyb-legacy-status';
+                status.textContent = statusSymbol;
+                status.title = statusLabel;
+                status.setAttribute('aria-label', statusLabel);
+                const title = document.createElement('span');
+                title.className = 'cyb-legacy-title';
+                title.textContent = `${entry.title}${entry.actionable ? '' : ' · report-only'}`;
+                heading.append(status, title);
+                row.appendChild(heading);
                 const detailText = entry.lastResult?.error || entry.lastResult?.detail || entry.description;
                 if (detailText) {
                     const detail = document.createElement('div');
-                    detail.style.cssText = 'font-size:11px;opacity:0.8;';
+                    detail.className = 'cyb-settings-description cyb-legacy-detail';
                     detail.textContent = detailText;
                     row.appendChild(detail);
                 }
                 if (entry.actionable && entry.lastResult?.present) {
                     const button = document.createElement('button');
+                    button.type = 'button';
+                    button.className = 'cyb-btn cyb-btn-small cyb-legacy-migrate';
                     button.textContent = 'Migrate';
                     button.addEventListener('click', async () => {
                         button.disabled = true;
