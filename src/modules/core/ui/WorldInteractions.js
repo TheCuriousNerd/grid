@@ -461,8 +461,10 @@ export class WorldInteractions {
         input?.api?.on?.(DELETE_SELECTION_ACTION, this._onDeleteSelection);
 
         // Global shortcuts: Ctrl/Cmd+Z undo, Ctrl/Cmd+Shift+Z / Ctrl+Y redo,
-        // Ctrl/Cmd+D duplicate selection.
-        window.addEventListener('keydown', this._onGlobalKeyDown);
+        // Ctrl/Cmd+D duplicate selection. Claim chords in capture phase so
+        // preventDefault() is visible to core.input before its bubble-phase
+        // listener can interpret the physical Z as the "move down" binding.
+        window.addEventListener('keydown', this._onGlobalKeyDown, true);
         window.addEventListener('paste', this._onClipboardPaste);
 
         // Window kind so placed/persisted properties windows can be rebuilt
@@ -501,7 +503,7 @@ export class WorldInteractions {
             try { end(); } catch (e) { /* gesture wasn't active */ }
         }
 
-        window.removeEventListener('keydown', this._onGlobalKeyDown);
+        window.removeEventListener('keydown', this._onGlobalKeyDown, true);
         window.removeEventListener('paste', this._onClipboardPaste);
         this.grid.modules.get('core.input')?.api?.off?.(
             DELETE_SELECTION_ACTION,
