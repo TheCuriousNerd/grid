@@ -879,6 +879,7 @@ export function createWidgetsPane(grid) {
  * so anything a section set up has to come back down with pane._dispose.
  */
 function createSectionsPane(grid, sections, { notify = null, emptyText, emptyHint } = {}) {
+    ensureSettingsStyles();
     const pane = document.createElement('div');
     pane.className = 'cyb-settings-pane';
     const disposers = [];
@@ -957,14 +958,131 @@ export function createModuleSettingsPane(grid, { notify = null } = {}) {
  * preferences so the deck has one place for keeping the install itself
  * healthy.
  */
-export function createSystemPane(grid, { notify = null } = {}) {
+export function createSystemPane(grid, {
+    initialTab = null,
+    onTabChange = null,
+    notify = null
+} = {}) {
+    ensureSettingsStyles();
     const registry = grid.modules.get('core.ui')?.settingsRegistry || null;
     const sections = (registry?.listSections?.() || []).filter((section) => section.system);
-    return createSectionsPane(grid, sections, {
-        notify,
-        emptyText: 'No system controls are available.',
-        emptyHint: 'The update and legacy modules add their controls here once they load.'
-    });
+    const root = document.createElement('div');
+    root.className = 'cyb-settings cyb-system-view';
+
+    if (!sections.length) {
+        const emptyPane = createSectionsPane(grid, [], {
+            notify,
+            emptyText: 'No system controls are available.',
+            emptyHint: 'The update and legacy modules add their controls here once they load.'
+        });
+        root.appendChild(emptyPane);
+        root._dispose = () => emptyPane._dispose?.();
+        return root;
+    }
+
+    const strip = document.createElement('div');
+    strip.className = 'cyb-subtabs cyb-system-subtabs';
+    strip.setAttribute('role', 'tablist');
+    strip.setAttribute('aria-label', 'System maintenance views');
+    const body = document.createElement('div');
+    body.className = 'cyb-subtab-body cyb-system-subtab-body';
+    const buttons = new Map();
+    let current = sections.some((section) => section.id === initialTab)
+        ? initialTab
+        : sections[0].id;
+    let pane = null;
+
+    const render = (id) => {
+        current = sections.some((section) => section.id === id) ? id : sections[0].id;
+        for (const [sectionId, button] of buttons) {
+            const active = sectionId === current;
+            button.className = 'cyb-subtab' + (active ? ' active' : '');
+            button.setAttribute('aria-selected', String(active));
+            button.tabIndex = active ? 0 : -1;
+        }
+
+        pane?._dispose?.();
+        body.innerHTML = '';
+        const section = sections.find((candidate) => candidate.id === current);
+        pane = createSystemSectionPane(grid, section, { notify });
+        body.appendChild(pane);
+        onTabChange?.(current);
+    };
+
+    for (const section of sections) {
+        const tab = document.createElement('button');
+        tab.type = 'button';
+        tab.className = 'cyb-subtab';
+        tab.setAttribute('role', 'tab');
+        tab.textContent = section.label;
+        tab.addEventListener('click', () => render(section.id));
+        tab.addEventListener('keydown', (event) => {
+            if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+            event.preventDefault();
+            const index = sections.findIndex((candidate) => candidate.id === section.id);
+            const nextIndex = event.key === 'Home' ? 0
+                : event.key === 'End' ? sections.length - 1
+                    : (index + (event.key === 'ArrowRight' ? 1 : -1) + sections.length)
+                        % sections.length;
+            const nextId = sections[nextIndex].id;
+            render(nextId);
+            buttons.get(nextId)?.focus();
+        });
+        buttons.set(section.id, tab);
+        strip.appendChild(tab);
+    }
+
+    root.append(strip, body);
+    root._dispose = () => pane?._dispose?.();
+    render(current);
+    return root;
+}
+
+/**
+ * Render one host-maintenance task at a time. System sections are first-party
+ * surfaces rather than the mixed-owner list in Module Settings, so the active
+ * section gets a compact task header and its controls get the full pane width.
+ */
+function createSystemSectionPane(grid, section, { notify = null } = {}) {
+    const pane = document.createElement('div');
+    pane.className = 'cyb-settings-pane cyb-system-section';
+    const registry = grid.modules.get('core.ui')?.settingsRegistry || null;
+
+    const intro = document.createElement('div');
+    intro.className = 'cyb-system-intro';
+    const icon = document.createElement('div');
+    icon.className = 'cyb-system-icon';
+    icon.textContent = section.icon;
+    icon.setAttribute('aria-hidden', 'true');
+    const copy = document.createElement('div');
+    copy.className = 'cyb-system-intro-copy';
+    const title = document.createElement('div');
+    title.className = 'cyb-system-title';
+    title.textContent = section.label;
+    copy.appendChild(title);
+    if (section.description) {
+        const description = document.createElement('div');
+        description.className = 'cyb-settings-description cyb-system-description';
+        description.textContent = section.description;
+        copy.appendChild(description);
+    }
+    // A third-party module may register a system surface. Keep that provenance
+    // visible without repeating "Provided by core.*" on Grid's own sections.
+    if (!section.owner.startsWith('core.')) {
+        const owner = document.createElement('div');
+        owner.className = 'cyb-settings-owner';
+        owner.textContent = `Provided by ${section.owner}`;
+        copy.appendChild(owner);
+    }
+    intro.append(icon, copy);
+
+    const content = document.createElement('div');
+    content.className = 'cyb-settings-module-body cyb-system-content';
+    content.dataset.settingsSection = section.id;
+    const dispose = registry.renderSection(section.id, content, { notify });
+    pane._dispose = () => dispose?.();
+    pane.append(intro, content);
+    return pane;
 }
 
 // --- Styles ---
@@ -1013,6 +1131,78 @@ export function ensureSettingsStyles() {
             padding:5px;font:inherit;font-size:11px;flex:0 0 auto;cursor:pointer;
         }
         .cyb-settings-module-body { display:flex;flex-direction:column;gap:8px;min-width:0; }
+
+        .cyb-system-view { gap:14px; }
+        .cyb-system-subtabs {
+            padding:3px;background:rgba(0,0,0,0.22);
+            border:1px solid rgba(255,255,255,0.08);border-radius:9px;
+        }
+        .cyb-system-subtabs .cyb-subtab {
+            border-color:transparent;background:transparent;padding:7px 12px;
+        }
+        .cyb-system-subtabs .cyb-subtab.active {
+            background:rgba(99,102,241,0.26);border-color:rgba(99,102,241,0.45);
+            box-shadow:0 1px 8px rgba(0,0,0,0.16);
+        }
+        .cyb-system-section { gap:14px; }
+        .cyb-system-intro {
+            display:flex;align-items:flex-start;gap:11px;padding:2px 2px 13px;
+            border-bottom:1px solid rgba(255,255,255,0.08);
+        }
+        .cyb-system-icon {
+            display:flex;align-items:center;justify-content:center;flex:0 0 auto;
+            width:32px;height:32px;border-radius:9px;font-size:16px;
+            background:rgba(99,102,241,0.14);border:1px solid rgba(99,102,241,0.25);
+        }
+        .cyb-system-intro-copy { min-width:0;display:flex;flex-direction:column;gap:2px; }
+        .cyb-system-title { color:#f8fafc;font-size:15px;font-weight:650;line-height:1.3; }
+        .cyb-system-description { margin:0;max-width:66ch; }
+        .cyb-system-content { gap:12px; }
+        .cyb-system-card {
+            display:flex;flex-direction:column;gap:10px;padding:12px;
+            border:1px solid rgba(255,255,255,0.1);border-radius:10px;
+            background:rgba(255,255,255,0.035);
+        }
+        .cyb-system-card-heading {
+            color:rgba(255,255,255,0.88);font-size:12px;font-weight:650;
+        }
+        .cyb-system-status {
+            margin:0;padding:9px 10px;border-radius:7px;background:rgba(0,0,0,0.26);
+            color:rgba(255,255,255,0.72);font-size:11px;line-height:1.5;
+            white-space:pre-wrap;overflow-wrap:anywhere;
+        }
+        .cyb-system-field, .cyb-system-switch {
+            display:flex;align-items:center;gap:8px;min-width:0;
+        }
+        .cyb-system-field { justify-content:space-between;flex-wrap:wrap; }
+        .cyb-system-field-label { color:rgba(255,255,255,0.62);font-size:11px; }
+        .cyb-system-select { flex:1 1 240px;max-width:100%; }
+        .cyb-system-switch { color:rgba(255,255,255,0.7);font-size:11px;cursor:pointer; }
+        .cyb-system-switch input { cursor:pointer;accent-color:#6366f1; }
+        .cyb-system-actions { display:flex;gap:8px;flex-wrap:wrap; }
+        .cyb-system-actions .cyb-btn { flex:0 0 auto; }
+        .cyb-system-token-controls { display:flex;gap:8px;flex-wrap:wrap; }
+        .cyb-system-token-input { min-width:0;flex:1 1 220px; }
+        .cyb-system-log {
+            margin:0;max-height:180px;overflow:auto;font:11px/1.5 ui-monospace,monospace;
+            white-space:pre-wrap;color:rgba(255,255,255,0.7);
+        }
+        .cyb-system-activity[hidden] { display:none; }
+        .cyb-system-summary {
+            padding:10px 12px;border-radius:8px;background:rgba(99,102,241,0.09);
+            border:1px solid rgba(99,102,241,0.2);color:#c7d2fe;
+            font-size:12px;line-height:1.45;
+        }
+        .cyb-legacy-list { display:flex;flex-direction:column;gap:8px; }
+        .cyb-legacy-row { gap:7px; }
+        .cyb-legacy-row-heading { display:flex;align-items:center;gap:8px;min-width:0; }
+        .cyb-legacy-status {
+            display:inline-flex;align-items:center;justify-content:center;flex:0 0 auto;
+            width:24px;height:24px;border-radius:7px;background:rgba(255,255,255,0.06);
+        }
+        .cyb-legacy-title { min-width:0;color:rgba(255,255,255,0.86);font-size:12px;font-weight:600; }
+        .cyb-legacy-detail { margin:0 0 0 32px; }
+        .cyb-legacy-migrate { align-self:flex-start;margin-left:32px; }
 
         .cyb-hardware-group {
             display:flex;flex-direction:column;gap:12px;padding:12px;
