@@ -192,6 +192,26 @@ export class WelcomeTour {
         document.getElementById('welcome-tour-styles')?.remove();
     }
 
+    captureState() {
+        const win = [...(this.windowManager?.windows || [])].find(
+            (candidate) => candidate.kind === TOUR_KIND && !candidate.entityId
+        );
+        if (!win) return null;
+        const root = win.body?.querySelector?.('.welcome-tour');
+        return {
+            open: true,
+            slide: normalizeTourIndex(root?._tour?.index ?? win.params?.slide),
+            minimized: win.minimized === true
+        };
+    }
+
+    restore(state) {
+        if (state?.open !== true) return null;
+        const win = this.open({ slide: state.slide });
+        if (state.minimized === true && win && !win.minimized) win.minimize?.();
+        return win;
+    }
+
     open({ slide = 0 } = {}) {
         const index = normalizeTourIndex(slide);
         const existing = [...(this.windowManager?.windows || [])].find(
