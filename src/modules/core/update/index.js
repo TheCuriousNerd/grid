@@ -4,7 +4,7 @@ import { UpdateManager } from './UpdateManager.js';
 //
 // The server does the privileged work (fetch, fast-forward, install, rebuild)
 // behind loopback-only routes; this module is the user surface: an `update`
-// console command, a Cyberdeck settings section, and a periodic background
+// console command, a Cyberdeck → System section, and a periodic background
 // check that notifies when upstream has new commits.
 export default {
     async onLoad(grid, ctx) {
@@ -140,10 +140,15 @@ export default {
                 releases; <code>update channel</code> overrides it.</p>
                 <p>Use the <code>update</code> console command
                 (<code>update check</code>, <code>update apply</code>,
-                <code>update restart</code>) or Cyberdeck → Settings →
-                Module Settings → Updates. An automatic check runs in the
-                background and notifies once per new commit set or release;
-                turn it off with <code>update auto off</code>.</p>
+                <code>update restart</code>) or Cyberdeck → System. An
+                automatic check runs in the background and notifies once per
+                new commit set or release; turn it off with
+                <code>update auto off</code>.</p>
+                <p>While the repository is private, release checks and
+                downloads need a GitHub token with read-only repository
+                access. Store one in Cyberdeck → System (it stays on this
+                machine and is never sent anywhere but api.github.com), or
+                set <code>GH_TOKEN</code> in the environment.</p>
                 <p>Updates never touch local work: a checkout with uncommitted
                 changes or local commits is left alone and reported instead.
                 A packaged build that cannot replace itself — the portable
@@ -157,6 +162,7 @@ export default {
             description: 'Keep Grid current from git commits or GitHub releases',
             icon: '⬆️',
             order: 400,
+            system: true, // renders in Cyberdeck → System, not Module Settings
             render: (container) => this._renderSettings(container)
         }, { owner: grid.moduleId }));
     },
@@ -170,8 +176,8 @@ export default {
         this.manager = null;
     },
 
-    // Cyberdeck → Settings → Module Settings → Updates. Rebuilt on every deck
-    // refresh; returns a disposer for its status poller.
+    // Cyberdeck → System → Updates. Rebuilt on every deck refresh; returns a
+    // disposer for its status poller.
     _renderSettings(container) {
         const manager = this.manager;
         if (!manager) {
@@ -221,11 +227,38 @@ export default {
         autoToggle.checked = manager.isAutoCheckEnabled();
         autoRow.append(autoToggle, document.createTextNode('Check for updates automatically'));
 
+        // The stored GitHub token: read-only repository access for release
+        // checks and downloads while the repository is private. Writes go to
+        // the host-machine-guarded app-settings route; the value itself is
+        // write-only from here — status reports only whether one is stored.
+        const tokenBlock = document.createElement('div');
+        tokenBlock.style.cssText = 'display:flex;flex-direction:column;gap:6px;margin-top:14px;';
+        const tokenStatus = document.createElement('div');
+        tokenStatus.textContent = 'GitHub token: checking...';
+        const tokenControls = document.createElement('div');
+        tokenControls.style.cssText = 'display:flex;gap:8px;flex-wrap:wrap;';
+        const tokenInput = document.createElement('input');
+        tokenInput.type = 'password';
+        tokenInput.placeholder = 'GitHub token (read-only repo access)';
+        tokenInput.autocomplete = 'off';
+        tokenInput.style.flex = '1 1 180px';
+        const tokenSave = document.createElement('button');
+        tokenSave.textContent = 'Store token';
+        const tokenClear = document.createElement('button');
+        tokenClear.textContent = 'Clear';
+        tokenControls.append(tokenInput, tokenSave, tokenClear);
+        const tokenHint = document.createElement('div');
+        tokenHint.style.cssText = 'font-size:11px;opacity:0.7;';
+        tokenHint.textContent = 'Stored on this machine only and sent only to api.github.com. ' +
+            'Needed for release checks and downloads while the repository is private; ' +
+            'use a fine-grained token limited to read-only repository access.';
+        tokenBlock.append(tokenStatus, tokenControls, tokenHint);
+
         const log = document.createElement('pre');
         log.style.cssText = 'margin-top:10px;max-height:180px;overflow:auto;font-size:11px;' +
             'white-space:pre-wrap;display:none;';
 
-        container.append(status, channelRow, controls, autoRow, log);
+        container.append(status, channelRow, controls, autoRow, tokenBlock, log);
 
         let disposed = false;
         const resolvedChannel = (snapshot) => {
@@ -308,8 +341,53 @@ export default {
             await refresh();
         });
         restartButton.addEventListener('click', () => { manager.restart(); });
+        // Reports the STORED machine token — what Store/Clear manage. Checks
+        // can still authenticate without one (GH_TOKEN, or the committed
+        // pre-public default), which the fallback wording covers.
+        const refreshTokenStatus = async () => {
+            try {
+                const stored = await manager.isGithubTokenStored();
+                if (disposed) return;
+                tokenStatus.textContent = stored
+                    ? 'GitHub token: stored for this machine (overrides every fallback).'
+                    : 'GitHub token: none stored — updates use GH_TOKEN or the built-in read-only default when available.';
+            } catch (error) {
+                if (!disposed) tokenStatus.textContent = `GitHub token: status unavailable (${error?.message || error})`;
+            }
+        };
+        const submitToken = async (value, doneMessage) => {
+            tokenSave.disabled = true;
+            tokenClear.disabled = true;
+            let stored = false;
+            try {
+                await manager.setGithubToken(value);
+                stored = true;
+                tokenInput.value = '';
+                this.grid.modules.get('core.ui')?.api?.showNotification?.(doneMessage, 6000);
+            } catch (error) {
+                // Leave the failure visible (a remote renderer's 403 lands
+                // here); refreshing the status line would overwrite it.
+                tokenStatus.textContent = `GitHub token: ${error?.message || error}`;
+            }
+            tokenSave.disabled = false;
+            tokenClear.disabled = false;
+            if (stored) await refreshTokenStatus();
+            await refresh();
+        };
+        tokenSave.addEventListener('click', () => {
+            const value = tokenInput.value.trim();
+            if (!value) {
+                tokenStatus.textContent = 'GitHub token: enter a token to store.';
+                return;
+            }
+            submitToken(value, 'GitHub token stored for updates on this machine.');
+        });
+        tokenClear.addEventListener('click', () => {
+            submitToken(null, 'GitHub token cleared.');
+        });
 
         refresh();
+        refreshTokenStatus();
         // Poll only while a job is visible; a 3s cadence keeps the pane live
         // during an update without hammering the API when idle.
         const timer = setInterval(refresh, 3000);

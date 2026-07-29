@@ -246,6 +246,10 @@ ctx.use(ui.registerSettingsSection({
 }, { owner: grid.moduleId }));
 ```
 
+Passing `system: true` moves the section out of Module Settings and into the
+Cyberdeck's top-level **System** tab instead — reserved for host maintenance
+surfaces (self-update, legacy-data migrations), not per-module preferences.
+
 `render(container, context)` runs every time the sub-tab is shown and owns the
 DOM it appends. `context` carries `{ notify }`, where `notify(message)` raises a
 Grid notification; like Help page builders, it never receives `core.ui`'s scoped

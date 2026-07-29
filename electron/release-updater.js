@@ -26,11 +26,11 @@ const INSTALL_ERROR_HINTS = [
     },
     {
         match: /HttpError: 404|status 404/i,
-        hint: 'The release feed was not found. Releases must be published with electron-builder (which uploads latest*.yml); a private repository additionally needs GH_TOKEN set on this machine.'
+        hint: 'The release feed was not found. Releases must be published with electron-builder (which uploads latest*.yml); a private repository additionally needs a GitHub token — store one in Cyberdeck → System or set GH_TOKEN on this machine.'
     },
     {
         match: /HttpError: 401|HttpError: 403|status 40[13]/i,
-        hint: 'GitHub refused the release download. For a private repository, set GH_TOKEN on this machine to a token with repo read access.'
+        hint: 'GitHub refused the release download. For a private repository, store a token with repo read access in Cyberdeck → System (or set GH_TOKEN on this machine).'
     }
 ];
 
@@ -45,7 +45,7 @@ export function releaseUpdaterSupport({ isPackaged, resourcesPath, existsSync, j
     return { supported: true };
 }
 
-export function createReleaseUpdater({ autoUpdater, support, logger = console }) {
+export function createReleaseUpdater({ autoUpdater, support, logger = console, getAuthToken = null }) {
     const state = {
         supported: support?.supported === true && !!autoUpdater,
         reason: support?.supported === true
@@ -69,6 +69,25 @@ export function createReleaseUpdater({ autoUpdater, support, logger = console })
             try { listener(current); } catch { /* a listener must not break the rest */ }
         }
     };
+    // A private repository's release feed and assets need credentials.
+    // getAuthToken is resolved before every network verb (not once at
+    // construction) so a token stored or cleared from Cyberdeck → System
+    // applies to the next check without an app restart. electron-updater
+    // still falls back to GH_TOKEN in the environment when no header is set.
+    const applyAuthToken = () => {
+        if (typeof getAuthToken !== 'function' || !autoUpdater) return;
+        let token = null;
+        try {
+            token = getAuthToken() || null;
+        } catch (error) {
+            logger?.warn?.('[ReleaseUpdater] Auth token unavailable:', error?.message || error);
+        }
+        const headers = { ...(autoUpdater.requestHeaders || {}) };
+        if (token) headers.authorization = `Bearer ${token}`;
+        else delete headers.authorization;
+        autoUpdater.requestHeaders = Object.keys(headers).length ? headers : null;
+    };
+
     const fail = (error) => {
         const message = String(error?.message || error || 'update failed').slice(0, 1000);
         state.phase = 'error';
@@ -137,6 +156,7 @@ export function createReleaseUpdater({ autoUpdater, support, logger = console })
         async check() {
             if (!state.supported) return snapshot();
             try {
+                applyAuthToken();
                 await autoUpdater.checkForUpdates();
             } catch (error) {
                 fail(error);
@@ -152,6 +172,7 @@ export function createReleaseUpdater({ autoUpdater, support, logger = console })
                 state.error = null;
                 state.hint = null;
                 emit();
+                applyAuthToken();
                 await autoUpdater.downloadUpdate();
             } catch (error) {
                 fail(error);
