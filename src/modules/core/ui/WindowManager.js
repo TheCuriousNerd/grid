@@ -2345,6 +2345,13 @@ export class WindowManager {
         const beginWindowDrag = (e) => {
             if (!this.windows.has(win) || e.button !== 0) return false;
             if (beginPlacedDrag(e)) return true;
+            // A desktop-maximized window has no meaningful drag position.
+            // Letting this gesture install move handlers leaves it marked
+            // maximized while mouse-up clamps it back to the ordinary inset
+            // bounds. Besides shrinking an edge-to-edge window, that creates
+            // an impossible half-maximized state. Double-click remains the
+            // explicit title-bar gesture that restores the saved rect.
+            if (win.preMaximize !== null) return false;
             e.preventDefault();
 
             const offsetX = e.clientX - el.offsetLeft;
