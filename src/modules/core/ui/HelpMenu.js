@@ -259,7 +259,15 @@ export class HelpMenu {
             }
         };
 
-        toolbar.append(backBtn, fwdBtn, homeBtn, search);
+        const tourBtn = document.createElement('button');
+        tourBtn.type = 'button';
+        tourBtn.className = 'help-tour-btn';
+        tourBtn.title = 'Reopen the welcome tour';
+        tourBtn.setAttribute('aria-label', 'Reopen the welcome tour');
+        tourBtn.textContent = '✦ Tour';
+        tourBtn.onclick = () => this._openTutorial();
+
+        toolbar.append(backBtn, fwdBtn, homeBtn, search, tourBtn);
 
         const tabstrip = document.createElement('div');
         tabstrip.className = 'help-tabs';
@@ -278,6 +286,10 @@ export class HelpMenu {
 
         root.append(toolbar, tabstrip, page);
         root._els = { search, tabstrip, page, backBtn, fwdBtn };
+    }
+
+    _openTutorial() {
+        return !!this.grid.modules.get('core.ui')?.api?.openTutorial?.();
     }
 
     _sync(root) {
@@ -923,6 +935,22 @@ export class HelpMenu {
                 border-color: rgba(99,102,241,0.6);
             }
             .help-search::placeholder { color: rgba(255,255,255,0.35); }
+            .help-tour-btn {
+                flex-shrink: 0;
+                padding: 6px 11px;
+                border: 1px solid rgba(86,215,239,0.35);
+                border-radius: 6px;
+                background: rgba(86,215,239,0.1);
+                color: #9ae9f7;
+                font-size: 12px;
+                font-weight: 700;
+                white-space: nowrap;
+                cursor: pointer;
+            }
+            .help-tour-btn:hover {
+                background: rgba(86,215,239,0.2);
+                color: #d7f8ff;
+            }
 
             /* Tab strip: scrolls horizontally when tabs overflow. */
             .help-tabs {
