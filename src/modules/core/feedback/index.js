@@ -170,25 +170,73 @@ export default {
         this.ctx = ctx;
         this.manager = new FeedbackManager(grid, ctx);
         this._activeWindow = null;
+        this._activePanel = null;
         this._launcherDrag = null;
         this._launcherDragListeners = null;
         this._suppressLauncherClick = false;
+        this._surfaceDisposers = [];
+        this._surfacesActive = false;
+        this._disabledState = null;
+        this._pendingDraft = ctx.previousState?.draft || null;
         this.api.open = this.api.open.bind(this);
 
         installStyles(ctx);
+        ctx.use(() => this._deactivateSurfaces());
+        this._activateSurfaces();
 
-        const ui = grid.modules.get('core.ui')?.api;
+        if (ctx.previousState?.windowOpen === true) {
+            this.open();
+        }
+    },
+
+    onDisable() {
+        this._disabledState = this._captureState();
+        this._deactivateSurfaces();
+    },
+
+    onEnable() {
+        const state = this._disabledState;
+        this._disabledState = null;
+        this._pendingDraft = state?.draft || null;
+        this._activateSurfaces();
+        if (state?.windowOpen === true) this.open();
+    },
+
+    onUnload(_grid, { reloading } = {}) {
+        const state = reloading ? this._captureState() : null;
+        this._deactivateSurfaces();
+        this._launcherDrag = null;
+        this._activeWindow = null;
+        this._activePanel = null;
+        this._disabledState = null;
+        this._pendingDraft = null;
+        this.manager = null;
+        this.ctx = null;
+        this.grid = null;
+        if (state) return state;
+    },
+
+    _activateSurfaces() {
+        if (this._surfacesActive) return;
+        const ui = this.grid?.modules?.get('core.ui')?.api;
         if (!ui) throw new Error('core.feedback requires core.ui');
 
-        ctx.use(ui.registerWindowKind(
+        const disposers = [];
+        this._surfaceDisposers = disposers;
+        const track = (disposer) => {
+            if (typeof disposer === 'function') disposers.push(disposer);
+            return disposer;
+        };
+
+        track(ui.registerWindowKind(
             FEEDBACK_WINDOW_KIND,
             () => this._buildWindowOptions()
         ));
-        ctx.use(ui.registerWidgetKind(
+        track(ui.registerWidgetKind(
             FEEDBACK_WIDGET_KIND,
             () => this._buildWidgetOptions(),
             {
-                owner: grid.moduleId,
+                owner: this.grid.moduleId,
                 label: 'Feedback button',
                 description: 'Round launcher for sending alpha feedback and bug reports.',
                 defaultPlacement: 'bottom-right',
@@ -202,8 +250,8 @@ export default {
             params: {}
         });
 
-        ctx.use(ui.registerHelpPage?.({
-            id: `${grid.moduleId}:manual`,
+        track(ui.registerHelpPage?.({
+            id: `${this.grid.moduleId}:manual`,
             icon: '🐞',
             title: 'Send feedback',
             blurb: 'Report a bug or idea directly from Grid during the alpha.',
@@ -222,21 +270,48 @@ export default {
                 show the repository as unavailable while it remains private
                 unless your account has access.</p>
             `
-        }, { owner: grid.moduleId }));
+        }, { owner: this.grid.moduleId }));
+
+        this._surfacesActive = true;
     },
 
-    onUnload() {
+    _deactivateSurfaces() {
+        if (!this._surfacesActive && !this._surfaceDisposers?.length) return;
+        this._surfacesActive = false;
         this._detachLauncherDragListeners();
         this._launcherDrag = null;
+        for (const dispose of [...(this._surfaceDisposers || [])].reverse()) {
+            try {
+                dispose();
+            } catch (error) {
+                console.warn('[Feedback] Could not remove a feedback surface:', error);
+            }
+        }
+        this._surfaceDisposers = [];
         this._activeWindow = null;
-        this.manager = null;
-        this.ctx = null;
-        this.grid = null;
+        this._activePanel = null;
     },
 
-    _buildWindowOptions() {
+    _captureState() {
+        if (this._disabledState && !this._surfacesActive) {
+            return {
+                windowOpen: this._disabledState.windowOpen === true,
+                draft: this._disabledState.draft || null
+            };
+        }
+        const windowOpen = this._activeWindow?.el?.isConnected === true;
+        return {
+            windowOpen,
+            draft: windowOpen
+                ? (this._activePanel?.captureState?.() || null)
+                : (this._pendingDraft || null)
+        };
+    },
+
+    _buildWindowOptions(initialState = null) {
         const manager = this.manager;
-        const content = createFeedbackPanel(manager);
+        const content = createFeedbackPanel(manager, initialState);
+        this._activePanel = content;
         return {
             title: 'Send feedback',
             content,
@@ -248,6 +323,7 @@ export default {
             placeable: false,
             onDispose: () => {
                 content.dispose?.();
+                if (this._activePanel === content) this._activePanel = null;
                 this._activeWindow = null;
             }
         };
@@ -309,18 +385,21 @@ export default {
     },
 
     open() {
+        if (!this._surfacesActive) return null;
         if (this._activeWindow?.el?.isConnected) {
             this._activeWindow.activate();
             return this._activeWindow;
         }
         const ui = this.grid?.modules?.get('core.ui')?.api;
         if (!ui) return null;
-        const options = this._buildWindowOptions();
+        const draft = this._pendingDraft;
+        const options = this._buildWindowOptions(draft);
         this._activeWindow = ui.createWindow({
             kind: FEEDBACK_WINDOW_KIND,
             params: {},
             ...options
         });
+        if (this._activeWindow) this._pendingDraft = null;
         return this._activeWindow;
     },
 

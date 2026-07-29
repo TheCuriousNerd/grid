@@ -1,26 +1,38 @@
 import { resolveServerApiBase } from '../../../core/serverEndpoint.js';
 import { openOutboundLink } from '../ui/OutboundLinks.js';
 
-export const DEFAULT_REPOSITORY_URL = 'https://github.com/TheCuriousNerd/grid';
-
-function combinedSignal(...values) {
+export function combineAbortSignals(...values) {
     const signals = values.filter((signal) => signal?.aborted !== undefined);
-    if (!signals.length) return undefined;
-    if (signals.length === 1) return signals[0];
+    if (!signals.length) return { signal: undefined, dispose() {} };
+    if (signals.length === 1) return { signal: signals[0], dispose() {} };
     if (typeof globalThis.AbortSignal?.any === 'function') {
-        return globalThis.AbortSignal.any(signals);
+        return {
+            signal: globalThis.AbortSignal.any(signals),
+            dispose() {}
+        };
     }
 
     const controller = new AbortController();
-    const abort = () => controller.abort();
+    let listening = true;
+    const dispose = () => {
+        if (!listening) return;
+        listening = false;
+        for (const signal of signals) {
+            signal.removeEventListener?.('abort', abort);
+        }
+    };
+    const abort = () => {
+        dispose();
+        controller.abort();
+    };
     for (const signal of signals) {
         if (signal.aborted) {
-            controller.abort();
+            abort();
             break;
         }
         signal.addEventListener('abort', abort, { once: true });
     }
-    return controller.signal;
+    return { signal: controller.signal, dispose };
 }
 
 async function responsePayload(response) {
@@ -40,15 +52,20 @@ export class FeedbackManager {
     }
 
     async _fetch(path, init = {}, signal = null) {
-        const response = await fetch(`${this.apiBase}${path}`, {
-            ...init,
-            signal: combinedSignal(this.ctx?.signal, signal)
-        });
-        const payload = await responsePayload(response);
-        if (!response.ok) {
-            throw new Error(payload?.error || `Feedback service failed (${response.status})`);
+        const combined = combineAbortSignals(this.ctx?.signal, signal);
+        try {
+            const response = await fetch(`${this.apiBase}${path}`, {
+                ...init,
+                signal: combined.signal
+            });
+            const payload = await responsePayload(response);
+            if (!response.ok) {
+                throw new Error(payload?.error || `Feedback service failed (${response.status})`);
+            }
+            return payload;
+        } finally {
+            combined.dispose();
         }
-        return payload;
     }
 
     async getStatus({ signal = null, refresh = false } = {}) {
@@ -88,9 +105,15 @@ export class FeedbackManager {
     }
 
     async openRepository(url = null) {
-        const target = url
-            || this.lastStatus?.repositoryUrl
-            || DEFAULT_REPOSITORY_URL;
+        let target = url || this.lastStatus?.repositoryUrl || null;
+        if (!target) {
+            try {
+                target = (await this.getStatus({ refresh: true }))?.repositoryUrl || null;
+            } catch {
+                return false;
+            }
+        }
+        if (!target) return false;
         return await openOutboundLink(this.grid, target);
     }
 }

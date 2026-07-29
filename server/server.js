@@ -17,7 +17,8 @@ import { createUpdateService, UPDATE_CHANNELS } from './update.js';
 import {
     createFeedbackRateLimiter,
     createFeedbackService,
-    FeedbackError
+    FeedbackError,
+    FEEDBACK_REQUEST_LIMIT_BYTES
 } from './feedback.js';
 import { DEFAULT_GITHUB_TOKEN } from './github-token.js';
 import {
@@ -708,7 +709,7 @@ async function startServerLocked(
     // Feedback is a small text form. Parse it under a tight cap before the
     // general storage-oriented JSON parser below; body-parser marks the
     // request as parsed, so the later 50 MiB parser leaves it alone.
-    app.use('/api/feedback', bodyParser.json({ limit: '32kb' }));
+    app.use('/api/feedback', bodyParser.json({ limit: FEEDBACK_REQUEST_LIMIT_BYTES }));
     app.use('/api/feedback', (error, _req, res, next) => {
         if (!error) return next();
         if (error?.type === 'entity.too.large') {
