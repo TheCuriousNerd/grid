@@ -358,7 +358,9 @@ const storedGithubToken = () => {
     try {
         const raw = JSON.parse(fs.readFileSync(path.join(dataDir, 'app_settings.json'), 'utf-8'));
         const token = typeof raw?.githubToken === 'string' ? raw.githubToken.trim() : '';
-        stored = token && token.length <= 255 ? token : null;
+        // Same shape rule as the server's normalization: one printable line.
+        // Control characters or newlines must never reach a request header.
+        stored = token && token.length <= 255 && /^[\x21-\x7e]+$/.test(token) ? token : null;
     } catch {
         // No settings file yet, or unreadable — fall through.
     }

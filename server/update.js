@@ -131,7 +131,15 @@ export function createUpdateService({ repoRoot, logger = console, fetchImpl = nu
     // environment and the committed pre-public default are the caller's
     // fallbacks (see AGENTS.md on private-repo updates).
     const resolveToken = () => {
-        const configured = typeof githubToken === 'function' ? githubToken() : githubToken;
+        let configured = null;
+        try {
+            configured = typeof githubToken === 'function' ? githubToken() : githubToken;
+        } catch (error) {
+            // A getter that reads settings from disk can fail; an
+            // unauthenticated check beats no check at all.
+            logger?.warn?.('[Update] GitHub token getter failed; checking unauthenticated:',
+                error?.message || error);
+        }
         return configured || process.env.GH_TOKEN || process.env.GITHUB_TOKEN || null;
     };
 

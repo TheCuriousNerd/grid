@@ -530,6 +530,14 @@ test('a release check authenticates with a token when one is configured, and not
         'status reports token presence without exposing the value');
     assert.ok(!JSON.stringify(status).includes('stored-token'),
         'the token value never appears in status output');
+
+    const throwingGetter = createUpdateService({
+        repoRoot: root, logger: quietLogger, fetchImpl,
+        githubToken: () => { throw new Error('settings unreadable'); }
+    });
+    const degraded = await throwingGetter.check({ channel: 'release' });
+    assert.equal(seen[4], null, 'a throwing getter degrades to unauthenticated');
+    assert.equal(degraded.supported, true, 'the check itself still runs');
 });
 
 test('a git checkout keeps the source channel as default but can check releases explicitly', async (t) => {
