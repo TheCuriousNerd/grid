@@ -39,6 +39,7 @@ import {
     createKeybindsPane,
     createModuleSettingsPane,
     createSettingsView,
+    createSystemPane,
     createWidgetsPane,
     wouldStrandProtectedAction
 } from '../src/modules/core/ui/SettingsView.js';
@@ -1258,7 +1259,12 @@ test('installed external rows can rescan source and stop without uninstalling', 
     assert.ok(stop, 'right-click also exposes the runtime stop');
 
     rescan.action();
-    await new Promise((resolve) => setImmediate(resolve));
+    // The rescan chain crosses a real crypto digest, whose completion can
+    // land after any single tick; wait for the notification instead of
+    // racing it.
+    for (let i = 0; i < 50 && !notifications.length; i++) {
+        await new Promise((resolve) => setImmediate(resolve));
+    }
     assert.deepEqual(rescanned, ['ext.utility']);
     assert.ok(notifications.some((text) =>
         /ext\.utility installed URL rescan complete — 1 caution; running-module scan unchanged/
@@ -4803,11 +4809,16 @@ test('Closing a deck tears down its panes so a pending capture cannot outlive it
     const data = harness.document.createElement('div');
     data.className = 'file-data-manager';
     data._disposeFileDataView = () => { disposedData++; };
-    root.append(settings, data);
+    let disposedSystem = 0;
+    const system = harness.document.createElement('div');
+    system.className = 'cyb-system';
+    system._disposeSystemView = () => { disposedSystem++; };
+    root.append(settings, data, system);
 
     harness.windowManager.create(options).close();
     assert.equal(disposedSettings, 1, 'the settings view releases its key capture');
     assert.equal(disposedData, 1, 'the data view stops polling');
+    assert.equal(disposedSystem, 1, 'the system pane stops its update-status poller');
 });
 
 test('Cyberdeck defaults to a useful content workspace while keeping compact minimums', (t) => {
@@ -5285,6 +5296,82 @@ test('A settings section that throws is contained to its own block', (t) => {
     const bodies = pane.querySelectorAll('.cyb-settings-module-body');
     assert.match(bodies[0].textContent, /Broken could not be displayed: bad builder/);
     assert.equal(bodies[1].textContent, 'still here');
+});
+
+test('System sections render in the System pane and stay out of Module Settings', (t) => {
+    const harness = settingsHarness(t);
+    const registry = new SettingsRegistry(harness.grid);
+    registry.init();
+    harness.grid._settingsRegistry = registry;
+
+    registry.registerSection({
+        id: 'core.update:updates',
+        label: 'Updates',
+        icon: '⬆️',
+        order: 400,
+        system: true,
+        render: (container) => { container.textContent = 'update controls'; }
+    }, { owner: 'core.update' });
+    registry.registerSection({
+        id: 'ext.demo:options',
+        label: 'Demo Options',
+        render: (container) => { container.textContent = 'demo control'; }
+    }, { owner: 'ext.demo' });
+
+    const systemPane = createSystemPane(harness.grid);
+    const systemBodies = systemPane.querySelectorAll('.cyb-settings-module-body');
+    assert.equal(systemBodies.length, 1, 'only system sections belong to the System tab');
+    assert.equal(systemBodies[0].dataset.settingsSection, 'core.update:updates');
+    assert.equal(systemBodies[0].textContent, 'update controls');
+
+    const modulesPane = createModuleSettingsPane(harness.grid);
+    const moduleBodies = modulesPane.querySelectorAll('.cyb-settings-module-body');
+    assert.equal(moduleBodies.length, 1, 'system sections leave Module Settings');
+    assert.equal(moduleBodies[0].dataset.settingsSection, 'ext.demo:options');
+
+    registry.unregisterSection('core.update:updates');
+    assert.match(createSystemPane(harness.grid).querySelector('.cyb-mod-empty').textContent,
+        /No system controls are available/);
+});
+
+test('The Cyberdeck System tab lists in the strip, renders system sections, and disposes them', (t) => {
+    const harness = createHarness(t);
+    const registry = new SettingsRegistry(harness.grid);
+    registry.init();
+    const baseGet = harness.grid.modules.get;
+    harness.grid.modules.get = (id) => id === 'core.ui'
+        ? { settingsRegistry: registry, api: {} }
+        : baseGet(id);
+
+    let disposed = 0;
+    registry.registerSection({
+        id: 'core.update:updates',
+        label: 'Updates',
+        system: true,
+        render: (container) => {
+            container.textContent = 'update controls';
+            return () => { disposed++; };
+        }
+    }, { owner: 'core.update' });
+
+    const root = harness.document.createElement('div');
+    root.className = 'cyb-root';
+    root._cyb = { user: 'me', tab: 'system', privateTabs: true };
+    harness.cyberdeck._resolveUser = () => ({
+        isSelf: true, key: 'me', name: 'Me', profile: {}, presence: null, online: true
+    });
+    harness.cyberdeck._render(root);
+
+    const labels = root.querySelectorAll('.cyb-tab').map((tab) => tab.textContent);
+    assert.ok(labels.includes('🖥️ System'), 'the private deck offers a System tab');
+    const body = root.querySelector('.cyb-settings-module-body');
+    assert.equal(body.dataset.settingsSection, 'core.update:updates');
+    assert.equal(body.textContent, 'update controls');
+    assert.equal(typeof root.querySelector('.cyb-system')._disposeSystemView, 'function',
+        'the pane hands its teardown to every deck dispose path');
+
+    harness.cyberdeck._render(root);
+    assert.equal(disposed, 1, 'a re-render releases the previous pane\'s section teardown');
 });
 
 test('Settings sections survive a core.ui reload and leave with their module', (t) => {

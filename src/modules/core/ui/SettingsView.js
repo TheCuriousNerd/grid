@@ -10,7 +10,8 @@
  *   hardware — sound levels/devices, voice transmission, and camera testing
  *   widgets  — visibility and placement for managed screen widgets
  *   modules  — settings contributed by installed modules through
- *              core.ui's registerSettingsSection
+ *              core.ui's registerSettingsSection (sections flagged
+ *              system:true render in the deck's System tab instead)
  *
  * Keybinds used to be the tail of General, which meant scrolling past every
  * preference to reach the one surface people open Settings for most. It is its
@@ -871,30 +872,34 @@ export function createWidgetsPane(grid) {
 
 // --- Module settings ---
 
-/** Settings contributed by installed modules, one section per registration. */
-export function createModuleSettingsPane(grid, { notify = null } = {}) {
+/**
+ * Shared shell for panes built from registered settings sections. Renders the
+ * given sections as attributed blocks; when there are none, shows the empty
+ * text and hint instead. The returned pane is rebuilt on every deck refresh,
+ * so anything a section set up has to come back down with pane._dispose.
+ */
+function createSectionsPane(grid, sections, { notify = null, emptyText, emptyHint } = {}) {
     const pane = document.createElement('div');
     pane.className = 'cyb-settings-pane';
-    // This pane is rebuilt on every deck refresh, so anything a section set up
-    // has to come back down with it.
     const disposers = [];
     pane._dispose = () => {
         while (disposers.length) disposers.pop()();
     };
 
     const registry = grid.modules.get('core.ui')?.settingsRegistry || null;
-    const sections = registry?.listSections?.() || [];
 
     if (!sections.length) {
         const empty = document.createElement('div');
         empty.className = 'cyb-mod-empty';
-        empty.textContent = 'No installed module has added settings.';
+        empty.textContent = emptyText;
         pane.appendChild(empty);
 
-        const hint = document.createElement('div');
-        hint.className = 'cyb-hint';
-        hint.textContent = 'Modules register their own settings here; install one from the Modules tab.';
-        pane.appendChild(hint);
+        if (emptyHint) {
+            const hint = document.createElement('div');
+            hint.className = 'cyb-hint';
+            hint.textContent = emptyHint;
+            pane.appendChild(hint);
+        }
         return pane;
     }
 
@@ -933,6 +938,33 @@ export function createModuleSettingsPane(grid, { notify = null } = {}) {
     }
 
     return pane;
+}
+
+/** Settings contributed by installed modules, one section per registration. */
+export function createModuleSettingsPane(grid, { notify = null } = {}) {
+    const registry = grid.modules.get('core.ui')?.settingsRegistry || null;
+    const sections = (registry?.listSections?.() || []).filter((section) => !section.system);
+    return createSectionsPane(grid, sections, {
+        notify,
+        emptyText: 'No installed module has added settings.',
+        emptyHint: 'Modules register their own settings here; install one from the Modules tab.'
+    });
+}
+
+/**
+ * The Cyberdeck's System tab: host-maintenance sections (updates, legacy
+ * migrations) registered with system:true, kept apart from per-module
+ * preferences so the deck has one place for keeping the install itself
+ * healthy.
+ */
+export function createSystemPane(grid, { notify = null } = {}) {
+    const registry = grid.modules.get('core.ui')?.settingsRegistry || null;
+    const sections = (registry?.listSections?.() || []).filter((section) => section.system);
+    return createSectionsPane(grid, sections, {
+        notify,
+        emptyText: 'No system controls are available.',
+        emptyHint: 'The update and legacy modules add their controls here once they load.'
+    });
 }
 
 // --- Styles ---

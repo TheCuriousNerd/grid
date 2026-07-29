@@ -114,6 +114,47 @@ test('up to date and error paths report instead of hanging', async () => {
     assert.ok(!autoUpdater.calls.some((call) => Array.isArray(call) && call[0] === 'install'));
 });
 
+test('the auth token is resolved fresh per verb and never lingers after clearing', async () => {
+    const autoUpdater = makeAutoUpdater();
+    let token = null;
+    const updater = createReleaseUpdater({
+        autoUpdater,
+        support: { supported: true },
+        logger: quietLogger,
+        getAuthToken: () => token
+    });
+
+    await updater.check();
+    assert.equal(autoUpdater.requestHeaders, null, 'no token means no auth header');
+
+    token = 'stored-token';
+    await updater.check();
+    assert.equal(autoUpdater.requestHeaders.authorization, 'Bearer stored-token',
+        'a token stored after construction reaches the next check');
+
+    autoUpdater.emit('update-available', { version: '0.2.0' });
+    await updater.download();
+    assert.equal(autoUpdater.requestHeaders.authorization, 'Bearer stored-token');
+
+    token = null;
+    autoUpdater.emit('update-available', { version: '0.2.0' });
+    await updater.check();
+    assert.equal(autoUpdater.requestHeaders, null, 'a cleared token clears the header');
+});
+
+test('a throwing token getter degrades to unauthenticated instead of failing the verb', async () => {
+    const autoUpdater = makeAutoUpdater();
+    const updater = createReleaseUpdater({
+        autoUpdater,
+        support: { supported: true },
+        logger: quietLogger,
+        getAuthToken: () => { throw new Error('settings unreadable'); }
+    });
+    await updater.check();
+    assert.deepEqual(autoUpdater.calls, ['check'], 'the check still runs');
+    assert.equal(autoUpdater.requestHeaders, null);
+});
+
 test('a rejecting check or download surfaces as the error state', async () => {
     const autoUpdater = makeAutoUpdater();
     autoUpdater.checkForUpdates = async () => { throw new Error('HttpError: 404'); };

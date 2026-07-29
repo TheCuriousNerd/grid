@@ -30,6 +30,7 @@ import {
 } from './FileDataView.js';
 import {
     createSettingsView,
+    createSystemPane,
     removeSettingsStyles
 } from './SettingsView.js';
 import {
@@ -687,7 +688,7 @@ async function candidateFromModuleDrop(snapshot) {
 /**
  * CyberdeckWindow - your deck (C key, rebindable as 'toggleCyberdeck').
  *
- * Five tabs for yourself:
+ * Six tabs for yourself:
  * - Profile: editable display name, bio, identity key.
  * - Avatar: layered disc design, color, display name,
  *   first/third-person camera switching, Walk/Fly movement, and field-of-view
@@ -702,6 +703,9 @@ async function candidateFromModuleDrop(snapshot) {
  *   regular objects; drag a chip back onto the tab to reclaim it.
  * - Data: local-only traffic and storage, model preview limits, cache cleanup,
  *   and automatic download/storage-cap settings.
+ * - System: host maintenance — the update controls (commits/releases channels,
+ *   the stored GitHub token) and legacy-data migrations, rendered from
+ *   settings sections registered with system:true.
  *
  * Opened for another user (View Profile anywhere) it shows their profile
  * read-only, built from the roster and live presence.
@@ -912,6 +916,11 @@ export class CyberdeckWindow {
         for (const view of document.querySelectorAll('.cyb-settings')) {
             view._disposeSettingsView?.();
         }
+        // System panes poll update status while visible; their timers must
+        // not outlive the module that owns the API they poll.
+        for (const view of document.querySelectorAll('.cyb-system')) {
+            view._disposeSystemView?.();
+        }
         this._keyCapture = false;
         document.getElementById('cyberdeck-styles')?.remove();
         removeFileDataStyles();
@@ -955,7 +964,7 @@ export class CyberdeckWindow {
 
     // Open the deck: own (all tabs) by default, or any user's read-only
     // profile by public key (falls back to user id for peers without one).
-    // tab is one of 'profile'|'avatar'|'settings'|'modules'|'data'.
+    // tab is one of 'profile'|'avatar'|'settings'|'modules'|'data'|'system'.
     open(userKey = null, tab = null) {
         const me = this.grid.modules.get('core.users')?.api?.getCurrentUser?.();
         const key = userKey || me?.publicKey || me?.id || null;
@@ -1032,6 +1041,7 @@ export class CyberdeckWindow {
             onDispose: () => {
                 root.querySelector('.file-data-manager')?._disposeFileDataView?.();
                 root.querySelector('.cyb-settings')?._disposeSettingsView?.();
+                root.querySelector('.cyb-system')?._disposeSystemView?.();
             },
             // The default gives content-heavy panes useful working room while
             // the minimum still lets a user keep a compact deck.
@@ -1153,13 +1163,14 @@ export class CyberdeckWindow {
         const tabs = info.isSelf && state.privateTabs
             ? [['profile', '👤 Profile'], ['avatar', '🎨 Avatar'],
                 ['settings', '⚙️ Settings'], ['modules', '🧩 Modules'],
-                ['data', '💾 Data']]
+                ['data', '💾 Data'], ['system', '🖥️ System']]
             : [['profile', '👤 Profile']];
         if (!tabs.some(([id]) => id === state.tab)) state.tab = 'profile';
         this._syncParams(root);
 
         root.querySelector('.file-data-manager')?._disposeFileDataView?.();
         root.querySelector('.cyb-settings')?._disposeSettingsView?.();
+        root.querySelector('.cyb-system')?._disposeSystemView?.();
         root.innerHTML = '';
 
         if (tabs.length > 1) {
@@ -1207,6 +1218,8 @@ export class CyberdeckWindow {
             this._renderModulesPane(pane);
         } else if (state.tab === 'data' && info.isSelf && state.privateTabs) {
             this._renderDataPane(pane, root);
+        } else if (state.tab === 'system' && info.isSelf && state.privateTabs) {
+            this._renderSystemPane(pane);
         } else {
             this._renderProfilePane(pane, info);
         }
@@ -1282,6 +1295,22 @@ export class CyberdeckWindow {
             },
             notify: (message) => this._notify(message)
         }));
+    }
+
+    // --- System tab ---
+
+    // Host maintenance, built from settings sections registered with
+    // system:true (core.update's channels/token controls, core.legacy's
+    // migrations). The pane exposes its disposer under a deck-owned name so
+    // every teardown path (re-render, window close, core.ui unload) can stop
+    // its status poller.
+    _renderSystemPane(pane) {
+        const view = createSystemPane(this.grid, {
+            notify: (message, duration) => this._notify(message, duration)
+        });
+        view.classList.add('cyb-system');
+        view._disposeSystemView = view._dispose;
+        pane.appendChild(view);
     }
 
     // --- Profile tab ---
