@@ -1027,6 +1027,7 @@ function createPanelBridge({ createFails = false, deferCreate = false } = {}) {
                 }
                 if (action === 'open-window') {
                     if (bridge.openWindowFails) throw new Error('Too many browser windows are open');
+                    if (bridge.openWindowReturnsEmpty) return { openedWindow: false };
                     return { openedWindow: true, id: 8, url: payload?.url || 'https://example.com/' };
                 }
                 return { attached: true };
@@ -1050,6 +1051,7 @@ function createPanelBridge({ createFails = false, deferCreate = false } = {}) {
         calls,
         popOutFails: false,
         openWindowFails: false,
+        openWindowReturnsEmpty: false,
         /** Resolve every create() that is waiting, in order. */
         flushCreates() { for (const resolve of deferred.splice(0)) resolve(); },
         /** Push a main-process state object at a surface. */
@@ -1646,6 +1648,9 @@ test('New window opens a managed Grid window and keeps the source tab', async (t
     );
     await settle();
     bridge.push('surface-1', { url: 'https://example.com/current' });
+    const address = content.find((node) =>
+        node.placeholder === 'Search or enter a web address');
+    address.value = 'https://draft.example/not-submitted';
 
     await (await browserMenuItem(content, 'New window')).fire('click');
     await settle();
@@ -1670,6 +1675,9 @@ test('New external window keeps the source tab and sends the current page', asyn
     );
     await settle();
     bridge.push('surface-1', { url: 'https://example.com/current' });
+    const address = content.find((node) =>
+        node.placeholder === 'Search or enter a web address');
+    address.value = 'https://draft.example/not-submitted';
 
     await (await browserMenuItem(content, 'New external window')).fire('click');
     await settle();
@@ -1682,6 +1690,12 @@ test('New external window keeps the source tab and sends the current page', asyn
     assert.deepEqual(bridge.calls.destroyed, []);
     assert.deepEqual(bridge.calls.forgotten, []);
     assert.equal(content.findAll((node) => node.getAttribute('data-grid-browser-host')).length, 1);
+
+    bridge.openWindowReturnsEmpty = true;
+    await (await browserMenuItem(content, 'New external window')).fire('click');
+    await settle();
+    const status = content.children[0].children.at(-1);
+    assert.match(status.textContent, /No external window opened/);
     await content._gridBrowserPanel.release();
 });
 

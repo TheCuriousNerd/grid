@@ -1605,7 +1605,7 @@ export function buildBrowserGuestContent(
     let openGridWindowBusy = false;
     let openExternalWindowBusy = false;
     const currentPageUrl = () =>
-        normalizeWebUrl(address.value) || normalizeWebUrl(activeTab()?.url) || homeUrl();
+        normalizeWebUrl(activeTab()?.url) || normalizeWebUrl(address.value) || homeUrl();
 
     const openActiveInNewGridWindow = async () => {
         const tab = activeTab();
@@ -1631,7 +1631,7 @@ export function buildBrowserGuestContent(
             const result = await bridge.browserPanel.command(tab.surfaceId, 'open-window', {
                 url: currentPageUrl()
             });
-            if (!result?.openedWindow) throw new Error('No browser window opened');
+            if (!result?.openedWindow) throw new Error('No external window opened');
         } catch (error) {
             tab.error = error?.message || 'Could not open an external window';
             syncToolbar();
