@@ -94,19 +94,22 @@ test('movement defaults reserve Control for shortcuts while saved custom down bi
     controller.dispose();
 });
 
-test('polled movement actions do not warn about missing listeners', (t) => {
+test('key dispatch stays silent for polled and listener-driven actions', (t) => {
     const previousWindow = globalThis.window;
     const previousDocument = globalThis.document;
+    const previousLog = console.log;
     const previousWarn = console.warn;
     const fakeWindow = new FakeWindow();
     const body = target('BODY');
-    const warnings = [];
+    const logs = [];
     let controller = null;
     globalThis.window = fakeWindow;
     globalThis.document = { activeElement: body };
-    console.warn = (...args) => warnings.push(args);
+    console.log = (...args) => logs.push(['log', ...args]);
+    console.warn = (...args) => logs.push(['warn', ...args]);
     t.after(() => {
         controller?.dispose();
+        console.log = previousLog;
         console.warn = previousWarn;
         if (previousWindow === undefined) delete globalThis.window;
         else globalThis.window = previousWindow;
@@ -118,15 +121,16 @@ test('polled movement actions do not warn about missing listeners', (t) => {
     fakeWindow.dispatch('keydown', { code: 'KeyW', target: body, repeat: false });
     fakeWindow.dispatch('keydown', { code: 'KeyW', target: body, repeat: true });
     assert.equal(controller.keys.forward, true);
-    assert.deepEqual(warnings, [],
-        'movement is consumed by getKeys() polling rather than action listeners');
 
     fakeWindow.dispatch('keyup', { code: 'KeyW', target: body });
-    controller.bind('KeyX', 'unhandledAction');
+    let presses = 0;
+    controller.bind('KeyX', 'handledAction');
+    controller.on('handledAction', () => presses++);
     fakeWindow.dispatch('keydown', { code: 'KeyX', target: body, repeat: false });
-    assert.deepEqual(warnings, [[
-        "InputController: No listeners for action 'unhandledAction'"
-    ]], 'listener-driven actions still expose missing consumers');
+    assert.equal(presses, 1);
+    controller.bind('KeyY', 'unhandledAction');
+    fakeWindow.dispatch('keydown', { code: 'KeyY', target: body, repeat: false });
+    assert.deepEqual(logs, [], 'routine key dispatch must not write to the console');
 });
 
 test('a cleared action stays cleared instead of reverting to its default key', (t) => {
