@@ -1,11 +1,11 @@
 {
     "name": "grid",
     "private": true,
-    "version": "0.0.0",
+    "version": "0.0.1",
     "type": "module",
     "main": "electron/main.js",
-    "description": "Grid OS",
-    "author": "User",
+    "description": "Grid Zero",
+    "author": "The Curious Nerd",
     "repository": {
         "type": "git",
         "url": "https://github.com/TheCuriousNerd/grid.git"
@@ -82,6 +82,7 @@
     },
     "build": {
         "appId": "com.grid.app",
+        "productName": "Grid Zero",
         "directories": {
             "output": "dist-electron"
         },

@@ -24,6 +24,7 @@ import CoreConsole from '../modules/core/console/index.js';
 import CoreLegacy from '../modules/core/legacy/index.js';
 import CoreUpdate from '../modules/core/update/index.js';
 import CoreFeedback from '../modules/core/feedback/index.js';
+import { GRID_PRODUCT_NAME } from './appInfo.js';
 
 // Dev-only hot module replacement: editing a core module (or anything it
 // imports) hot-swaps it in the running world via reloadModule instead of
@@ -202,7 +203,7 @@ export class Engine {
         const users = this.modules.get('core.users');
 
         if (ui) {
-            let welcomeMsg = 'Welcome to Grid OS';
+            let welcomeMsg = `Welcome to ${GRID_PRODUCT_NAME}`;
             if (users) {
                 const profile = users.api.getCurrentUser();
                 if (profile && profile.name) {
