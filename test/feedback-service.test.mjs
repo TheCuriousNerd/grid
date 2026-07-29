@@ -148,7 +148,7 @@ test('direct mode creates an issue with a dedicated token and fixed repository',
     const body = JSON.parse(calls[0].init.body);
     assert.equal(body.title, '[Bug] Button is stuck');
     assert.match(body.body, /## Environment/);
-    assert.match(body.body, /Grid version: 0\.0\.0/);
+    assert.match(body.body, /Grid version: 0\.0\.1/);
 });
 
 test('relay mode takes precedence and forwards no GitHub credential', async () => {
