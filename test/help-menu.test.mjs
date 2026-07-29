@@ -323,6 +323,41 @@ test('tour launch actions focus an existing desktop window instead of toggling i
     assert.equal(tour._openAction('unknown'), false);
 });
 
+test('an open welcome tour preserves its slide and minimized state across a UI reload', () => {
+    const root = { _tour: { index: 4 } };
+    const firstWindow = {
+        kind: 'welcome-tour',
+        entityId: null,
+        minimized: true,
+        params: { slide: 1 },
+        body: { querySelector: () => root }
+    };
+    const first = new WelcomeTour({}, { windows: new Set([firstWindow]) });
+    const state = first.captureState();
+    assert.deepEqual(state, { open: true, slide: 4, minimized: true });
+
+    let openedAt = null;
+    let minimized = 0;
+    const replacementWindow = {
+        minimized: false,
+        minimize() {
+            minimized += 1;
+            this.minimized = true;
+        }
+    };
+    const replacement = new WelcomeTour({}, { windows: new Set() });
+    replacement.open = ({ slide }) => {
+        openedAt = slide;
+        return replacementWindow;
+    };
+
+    assert.equal(replacement.restore(state), replacementWindow);
+    assert.equal(openedAt, 4);
+    assert.equal(minimized, 1);
+    assert.equal(replacementWindow.minimized, true);
+    assert.equal(replacement.restore(null), null);
+});
+
 function pageAnchor(href, extra = {}) {
     return {
         target: '',

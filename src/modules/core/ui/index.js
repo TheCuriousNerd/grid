@@ -109,6 +109,7 @@ export default {
         // widgets only after that handoff, so no stale UI closure is used.
         this.windowManager.restore();
         this.widgetManager.restore();
+        this.welcomeTour.restore(ctx?.previousState?.welcomeTourState);
 
         // Bind API
         this.api.showNotification = this.api.showNotification.bind(this);
@@ -317,6 +318,9 @@ export default {
         const moduleActions = reloading && this.moduleActionsRegistry
             ? this.moduleActionsRegistry.captureState()
             : null;
+        const welcomeTourState = reloading && this.welcomeTour
+            ? this.welcomeTour.captureState()
+            : null;
 
         // Reverse creation order; each destroy is isolated so one broken
         // component can't leave the rest of the UI half-alive.
@@ -347,14 +351,16 @@ export default {
         this.minimap = this.widgetManager = this.windowManager = null;
         this.mainMenu = this.manager = null;
 
-        if (windowKinds || widgetState || helpPages || settingsSections || moduleActions) {
+        if (windowKinds || widgetState || helpPages || settingsSections
+            || moduleActions || welcomeTourState) {
             return {
                 windowKinds,
                 windowKindDuplicateParams,
                 widgetState,
                 helpPages,
                 settingsSections,
-                moduleActions
+                moduleActions,
+                welcomeTourState
             };
         }
     },
