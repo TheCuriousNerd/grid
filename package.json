@@ -54,6 +54,7 @@
         "electron": "concurrently -k \"vite\" \"wait-on tcp:5173 && electron electron/main.js\"",
         "electron:dev": "concurrently -k \"vite\" \"wait-on tcp:5173 && DEV_LOCAL_DATA=true electron electron/main.js\"",
         "build:mac": "vite build && electron-builder --mac",
+        "build:mac:unsigned": "vite build && electron-builder --mac --dir -c.mac.identity=null",
         "build:win": "vite build && electron-builder --win",
         "build:all": "npm run build:mac && npm run build:win",
         "publish:mac": "vite build && electron-builder --mac --publish always",
