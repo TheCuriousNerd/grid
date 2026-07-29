@@ -215,6 +215,10 @@ export class Engine {
                 const lastRun = storage.api.get('lastRun');
                 if (lastRun) {
                     ui.api.showNotification(`Last login: ${new Date(lastRun).toLocaleTimeString()}`, 5000);
+                } else {
+                    // A profile sees the visual tour once. Help keeps the
+                    // explicit way back in after this first-login launch.
+                    ui.api.openTutorial?.();
                 }
                 storage.api.set('lastRun', Date.now());
             }
