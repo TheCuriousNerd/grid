@@ -12,6 +12,7 @@ import { PushToTalkWidget } from './PushToTalkWidget.js';
 import { MobileKeyboardWidget } from './MobileKeyboardWidget.js';
 import { ObjectsMenu } from './ObjectsMenu.js';
 import { HelpMenu } from './HelpMenu.js';
+import { WelcomeTour } from './WelcomeTour.js';
 import { HelpRegistry } from './HelpRegistry.js';
 import { SettingsRegistry } from './SettingsRegistry.js';
 import { ModuleActionsRegistry } from './ModuleActionsRegistry.js';
@@ -88,6 +89,9 @@ export default {
         this.objectsMenu = new ObjectsMenu(grid, this.windowManager);
         this.objectsMenu.init();
 
+        this.welcomeTour = new WelcomeTour(grid, this.windowManager);
+        this.welcomeTour.init();
+
         this.helpMenu = new HelpMenu(grid, this.windowManager, this.helpRegistry);
         this.helpMenu.init();
 
@@ -133,6 +137,7 @@ export default {
         this.api.registerHelpPage = this.api.registerHelpPage.bind(this);
         this.api.listHelpPages = this.api.listHelpPages.bind(this);
         this.api.openHelpPage = this.api.openHelpPage.bind(this);
+        this.api.openTutorial = this.api.openTutorial.bind(this);
         this.api.registerSettingsSection = this.api.registerSettingsSection.bind(this);
         this.api.listSettingsSections = this.api.listSettingsSections.bind(this);
         this.api.registerModuleAction = this.api.registerModuleAction.bind(this);
@@ -317,6 +322,7 @@ export default {
         // component can't leave the rest of the UI half-alive.
         const components = [
             this.partyHUD, this.friendsWindow, this.cyberdeck, this.helpMenu,
+            this.welcomeTour,
             this.moduleActionsRegistry,
             this.settingsRegistry, this.helpRegistry, this.objectsMenu,
             this.worldInteractions, this.chatPanel, this.contextMenu,
@@ -332,7 +338,8 @@ export default {
                 console.error('[UI] Error destroying component:', e);
             }
         }
-        this.partyHUD = this.friendsWindow = this.cyberdeck = this.helpMenu = this.helpRegistry = this.objectsMenu = null;
+        this.partyHUD = this.friendsWindow = this.cyberdeck = this.helpMenu = this.welcomeTour = null;
+        this.helpRegistry = this.objectsMenu = null;
         this.settingsRegistry = this.moduleActionsRegistry = null;
         this.worldInteractions = this.chatPanel = this.contextMenu = null;
         this.spaceMap = this.mobileKeyboardWidget = this.pushToTalkWidget = null;
@@ -493,6 +500,12 @@ export default {
 
         openHelpPage(pageId, options) {
             return this.helpMenu.openPage(pageId, options);
+        },
+
+        // Reopen the non-placeable first-login slideshow. Help keeps a
+        // permanent toolbar button for this same entry point.
+        openTutorial(options) {
+            return this.welcomeTour?.open?.(options) || null;
         },
 
         // Contribute a settings section to the Cyberdeck's
