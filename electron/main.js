@@ -20,6 +20,8 @@ import {
     releaseBrowserPanelsForWindow,
     setupBrowserPanels
 } from './browser-panels.js';
+import { registerDesktopSharingIpc } from './desktop-sharing.js';
+import { createDisplayCaptureBroker } from './display-capture.js';
 import { normalizeBrowserProfileScope } from './browser-partitions.js';
 import {
     createBrowsedSessionHardener,
@@ -36,6 +38,7 @@ import {
 } from './browser-windows.js';
 import { resolveGridUserDataPath } from './data-paths.js';
 import { launchQueryParams, parseLaunchFlags, spendLaunchFlags } from './launch-flags.js';
+import { setupRustDeskIntegration } from './rustdesk.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const releaseFeedConfig = (() => {
@@ -89,6 +92,8 @@ const gridWindowOrigins = new Map();
 const missingFileJobsByWindow = new Map();
 const gridWindowGenerations = new Map();
 const gridWindowBrowserProfiles = new WeakMap();
+const displayCaptureBroker = createDisplayCaptureBroker();
+let desktopSharing = null;
 const browserProfileForWindow = (win) => gridWindowBrowserProfiles.get(win) || null;
 
 function browsedMediaName(mediaTypes = []) {
@@ -262,7 +267,9 @@ const cancelWindowMissingFileSearches = (win) => {
 };
 
 const retireWindowMissingFileSearches = (win) => {
-    gridWindowGenerations.set(win, (gridWindowGenerations.get(win) || 0) + 1);
+    const generation = (gridWindowGenerations.get(win) || 0) + 1;
+    gridWindowGenerations.set(win, generation);
+    desktopSharing?.releaseGeneration?.(win, generation);
     cancelWindowMissingFileSearches(win);
 };
 
@@ -493,7 +500,46 @@ app.whenReady().then(async () => {
         createToken: () => crypto.randomBytes(24).toString('base64url')
     });
     app.on('web-contents-created', (_event, contents) => panels.attach(contents));
-    registerBrowserPanelIpc({ authorizedGridWindow, gridWindowGeneration });
+    registerBrowserPanelIpc({
+        authorizedGridWindow,
+        gridWindowGeneration,
+        displayCaptureBroker
+    });
+
+    desktopSharing = registerDesktopSharingIpc({
+        ipcMain,
+        desktopCapturer,
+        dialog,
+        auth: authorizedGridWindow,
+        generation: gridWindowGeneration,
+        broker: displayCaptureBroker,
+        // PipeWire's getSources call is itself a one-source portal picker.
+        // The macOS/Windows catalog + Grid confirmation + live recheck flow
+        // would prompt twice and cannot safely re-identify that portal source.
+        pipeWirePortal: process.platform === 'linux'
+            && (String(process.env.XDG_SESSION_TYPE || '').toLowerCase() === 'wayland'
+                || Boolean(process.env.WAYLAND_DISPLAY)),
+        // Sharing Grid itself recursively is almost always an accidental
+        // hall-of-mirrors and may expose another local profile window. A whole
+        // display can still contain Grid when the user explicitly chooses it.
+        excludeSource(source, { type } = {}) {
+            if (type !== 'window') return false;
+            // BrowserWindow.getAllWindows() is process-local, so this also
+            // covers Grid-owned external browser shells without excluding
+            // unrelated Electron applications.
+            for (const win of BrowserWindow.getAllWindows()) {
+                try {
+                    if (!win.isDestroyed() && win.getMediaSourceId?.() === source?.id) {
+                        return true;
+                    }
+                } catch {
+                    // A closing Grid window is already unusable as a source.
+                }
+            }
+            return false;
+        }
+    });
+    setupRustDeskIntegration({ ipcMain, authorizedGridWindow });
 
     createWindow();
 
@@ -550,6 +596,7 @@ const createWindow = () => {
     });
     win.once('closed', () => {
         retireWindowMissingFileSearches(win);
+        desktopSharing?.releaseOwner?.(win);
         releaseBrowserPanelsForWindow(win);
         releaseExternalBrowsersForWindow(win);
         gridWindowBrowserProfiles.delete(win);

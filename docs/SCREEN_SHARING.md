@@ -1,0 +1,155 @@
+# Screen Sharing and RustDesk
+
+## Current scope
+
+`core.desktops` provides an opt-in, owner-authoritative **Screen Share** managed
+window. In the Electron app, the owner explicitly chooses an application window
+or display. The owner gets a local video preview that can stay as a 2D Grid
+window or be placed into the 3D world. Authorized colocated users see the same
+live pixels through WebRTC.
+
+The console entry points are:
+
+```text
+share
+share window
+share screen
+share rustdesk
+```
+
+`screen-share` and `window-share` are dedicated shortcuts for display-only and
+window-only selection. The RustDesk form opens the Screen Share panel and
+launches an installed, allowlisted RustDesk application; once its native window
+is visible, the owner clicks **Choose source**. Grid does not inspect RustDesk
+credentials, connection IDs, address books, configuration, or traffic.
+
+This first version is video-only and remote viewers are always view-only. The
+owner operates the original native application window. Electron desktop capture
+provides pixels, not a supported way to inject input into an arbitrary external
+OS window.
+
+## Public and private state
+
+The placed public anchor contains only:
+
+```js
+{
+  version: 1,
+  shareId: "<opaque id>",
+  generation: "<opaque id>"
+}
+```
+
+The source ID, source type, application/window title, thumbnail, RustDesk
+process state, and raw `MediaStream` object remain owner-local. They are not
+persisted in a space, replicated in an entity, or serialized into signaling
+messages; only the encoded media tracks cross authorized peer connections. This
+metadata boundary does not redact the video: credentials, connection IDs,
+notifications, or any other content visibly rendered inside the selected
+source are part of the shared pixels.
+
+The Electron main process owns the source selection. The renderer receives only
+an opaque selection capability and a display label for its local chrome. The
+capability is bound to the exact Grid window, renderer generation, and share
+descriptor. A full renderer restart, app restart, terminal close, or explicit
+release invalidates it. A restored anchor therefore returns with **Choose
+source** rather than silently recapturing the desktop.
+
+Duplicating an anchor creates a fresh descriptor and no source selection.
+
+## Capture boundary
+
+Shared browsers and Screen Share use one display-capture broker for Grid's
+renderer session. Electron exposes only one `setDisplayMediaRequestHandler` per
+session, so installing independent permissive handlers would let the last
+feature overwrite the first feature's policy.
+
+Each capture follows this path:
+
+1. A user gesture opens a native, default-Cancel source picker.
+   One Grid window may have only one picker open at a time, even across
+   different Screen Share panels.
+2. Electron enumerates the requested `window`, `screen`, or combined source
+   class and excludes Grid's own application windows from window capture.
+   Displays without a stable, bounded Electron `display_id` fail closed.
+3. The chosen raw `DesktopCapturerSource.id` stays in the main process.
+4. Immediately before `getDisplayMedia()`, the preload asks main to prepare the
+   opaque selection.
+5. Main rechecks the Grid window, renderer generation, descriptor, selection,
+   and live source, then creates a five-second, one-use grant for that exact
+   requesting frame.
+6. The shared broker consumes the grant and returns only the selected
+   `DesktopCapturerSource`. Requests without a live grant are denied.
+7. The resulting `MediaStream` stays in Grid's trusted renderer and is attached
+   to peer connections; it never crosses `contextBridge`.
+
+Application-window capabilities authorize one actual capture. Native window
+handles can be recycled, so pausing, capture loss, or a renderer/module/UI
+reload clears the window selection and requires the owner to choose it again.
+A display selection may resume only while its stable main-process display
+identity still matches. Neither identity is exposed in the public anchor or
+renderer signaling.
+
+Capture is bounded to an ideal 1280×720 at 20 fps, with maxima of 1920×1080 and
+30 fps. System audio is not requested. Audio capture is a separate privacy
+decision because platform support differs and loopback may include unrelated
+applications.
+
+On Linux, Electron's PipeWire path supplies one portal-selected source for both
+screen and window capture. Grid disables this initial catalog-based flow on a
+Wayland/PipeWire session rather than opening redundant portal prompts or
+re-binding an unverifiable source. Linux/Wayland needs a dedicated single-portal
+flow before it is a supported production path.
+
+## Viewer authorization
+
+Screen Share uses the shared-surface transport already exercised by the shared
+browser, but has separate `desktop-share-*` signaling types. A viewer is
+accepted only while:
+
+- the public anchor is placed in the world;
+- presence reports the viewer as actively colocated;
+- the viewer may visit the anchor's layer; and
+- signed, targeted signaling matches the current share, generation, lifecycle,
+  and negotiation.
+
+Losing colocation or layer access closes the peer connection. Retracting the
+anchor closes viewers but may keep the owner's local 2D preview alive. Pausing,
+closing, source-track termination, renderer loss, or module teardown stops the
+capture and connections. After an application-window capture stops, the owner
+must explicitly choose that window again. A manually paused or module-reloaded
+display may resume without another picker while its display identity still
+matches; an OS-ended display track or renderer loss requires a fresh choice.
+
+The viewer UI does not enable or send pointer, wheel, or keyboard input, and the
+host transport independently refuses to grant control for a desktop share.
+
+Electron does not provide a way to abort an in-flight `getDisplayMedia()` call.
+If the platform call itself never settles, reload that Grid window before
+starting another capture. Grid deliberately keeps the shared capture queue
+closed in that case so the late request cannot consume another share's grant.
+
+## RustDesk boundary
+
+The stock installed RustDesk client has no supported public API for embedding
+its decoded framebuffer and input channel inside Grid. The current adapter
+therefore does two narrow things:
+
+- detects a fixed allowlist of standard RustDesk installation locations; and
+- launches that detected executable with an empty argument list.
+
+Renderer code cannot provide a path, remote ID, password, URL, or command-line
+argument. Installation paths and launch errors are redacted at IPC.
+
+After launch, the owner waits for the native RustDesk window and explicitly
+chooses it like any other application window. RustDesk remains responsible for
+its own remote-session security; Grid creates a second, explicit presentation
+boundary for the selected pixels. The child process receives an allowlisted
+launch environment rather than Grid's complete environment, and no
+renderer-provided argument or working directory is accepted.
+
+Direct owner input inside the Grid preview is future work. Plausible supported
+paths are a separately configured RustDesk web client or a deliberately
+permissioned, platform-specific accessibility/input service. Either requires
+its own consent, focus, coordinate, keyboard, rate, lifecycle, and audit design;
+it must not be approximated by silently granting remote viewers control.

@@ -232,6 +232,52 @@ contextBridge.exposeInMainWorld('gridDesktop', Object.freeze({
         return await ipcRenderer.invoke('grid:browser-close', { id });
     },
 
+    // First-party OS window/display sharing. Electron main owns the real
+    // DesktopCapturerSource and returns only a short-lived opaque selection id;
+    // the MediaStream remains in this trusted renderer.
+    desktopShare: Object.freeze({
+        available: true,
+
+        async choose(descriptor, mode = 'all') {
+            return await ipcRenderer.invoke('grid:desktop-sharing-choose', {
+                descriptor,
+                mode
+            });
+        },
+
+        async current(descriptor) {
+            return await ipcRenderer.invoke('grid:desktop-sharing-current', {
+                descriptor
+            });
+        },
+
+        async prepare(selectionId, descriptor) {
+            return await ipcRenderer.invoke('grid:desktop-sharing-prepare', {
+                selectionId,
+                descriptor
+            });
+        },
+
+        async release(descriptor, selectionId = null) {
+            return await ipcRenderer.invoke('grid:desktop-sharing-release', {
+                descriptor,
+                ...(selectionId ? { selectionId } : {})
+            });
+        }
+    }),
+
+    // Narrow installed-app adapter: no renderer-provided executable, remote
+    // identity, password, URL, or argument is accepted by main.
+    rustDesk: Object.freeze({
+        async status() {
+            return await ipcRenderer.invoke('grid:rustdesk-status', {});
+        },
+
+        async launch() {
+            return await ipcRenderer.invoke('grid:rustdesk-launch', {});
+        }
+    }),
+
     browserPanel: Object.freeze({
         available: true,
 
