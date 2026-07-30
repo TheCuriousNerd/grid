@@ -5695,15 +5695,22 @@ export class FileManager {
     // backend has fingerprinted and registered their exact source files.
     async searchMissingFilesOnDesktop(targets = null, {
         onProgress = null,
-        signal = null
+        signal = null,
+        knownLocations = false
     } = {}) {
         const storage = this.grid.modules.get('core.storage')?.api;
-        if (typeof storage?.canSearchMissingFiles !== 'function' ||
-            storage.canSearchMissingFiles() !== true ||
-            typeof storage.startMissingFileSearch !== 'function' ||
+        const canStart = knownLocations
+            ? storage?.canSearchKnownFileLocations?.() === true
+            : storage?.canSearchMissingFiles?.() === true;
+        const startSearch = knownLocations
+            ? storage?.startKnownLocationMissingFileSearch
+            : storage?.startMissingFileSearch;
+        if (!canStart || typeof startSearch !== 'function' ||
             typeof storage.getMissingFileSearch !== 'function' ||
             typeof storage.cancelMissingFileSearch !== 'function') {
-            throw new Error('Searching this computer requires the Grid desktop app');
+            throw new Error(knownLocations
+                ? 'Checking known file locations requires the Grid desktop app'
+                : 'Searching this computer requires the Grid desktop app');
         }
         const sourceTargets = targets == null ? await this.listMissingFiles() : Array.from(targets || []);
         const deduped = new Map();
@@ -5728,7 +5735,7 @@ export class FileManager {
         const scope = this._createRecoveryAbortScope(signal);
         let jobId = null;
         try {
-            const started = await storage.startMissingFileSearch(searchTargets);
+            const started = await startSearch.call(storage, searchTargets);
             jobId = started?.jobId || null;
             this._throwIfRecoveryAborted(scope.signal);
             if (started?.cancelled === true) {
@@ -5796,6 +5803,13 @@ export class FileManager {
         } finally {
             scope.cleanup();
         }
+    }
+
+    async searchMissingFilesAtKnownLocations(targets = null, options = {}) {
+        return await this.searchMissingFilesOnDesktop(targets, {
+            ...options,
+            knownLocations: true
+        });
     }
 
     // Browse every complete local storage entry, including desktop references

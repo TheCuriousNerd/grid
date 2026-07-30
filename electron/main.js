@@ -83,6 +83,7 @@ for (const ignored of launchFlags.ignored) {
 let serverPort = 312;
 let createFileReferenceToken = null;
 let startMissingFileSearchJob = null;
+let startKnownLocationMissingFileSearchJob = null;
 let cancelMissingFileSearchJob = null;
 const gridWindows = new Set();
 const gridWindowOrigins = new Map();
@@ -266,6 +267,20 @@ const retireWindowMissingFileSearches = (win) => {
     cancelWindowMissingFileSearches(win);
 };
 
+const trackWindowMissingFileSearch = (win, started) => {
+    let jobs = missingFileJobsByWindow.get(win);
+    if (!jobs) {
+        jobs = new Set();
+        missingFileJobsByWindow.set(win, jobs);
+    }
+    jobs.add(started.jobId);
+    void Promise.resolve(started.done).finally(() => {
+        const current = missingFileJobsByWindow.get(win);
+        current?.delete(started.jobId);
+        if (current?.size === 0) missingFileJobsByWindow.delete(win);
+    });
+};
+
 // The renderer can ask the embedded backend to prepare an opaque capability,
 // but the absolute source path never crosses the local HTTP API. Only a
 // BrowserWindow created by this process may use the authority.
@@ -331,22 +346,29 @@ ipcMain.handle('grid:start-missing-file-search', async (event, payload = {}) => 
     if (selection.canceled || selection.filePaths.length !== 1) return { cancelled: true };
     try {
         const started = startMissingFileSearchJob(selection.filePaths[0], payload.targets);
-        let jobs = missingFileJobsByWindow.get(win);
-        if (!jobs) {
-            jobs = new Set();
-            missingFileJobsByWindow.set(win, jobs);
-        }
-        jobs.add(started.jobId);
-        void Promise.resolve(started.done).finally(() => {
-            const current = missingFileJobsByWindow.get(win);
-            current?.delete(started.jobId);
-            if (current?.size === 0) missingFileJobsByWindow.delete(win);
-        });
+        trackWindowMissingFileSearch(win, started);
         return { cancelled: false, jobId: started.jobId };
     } catch (error) {
         // Backend validation errors are deliberately path-free. Do not serialize
         // the native dialog result or a raw filesystem error back to the page.
         throw new Error(error?.message || 'Could not search the selected folder');
+    }
+});
+
+// Retry the exact original paths retained in the backend's private reference
+// catalog. No picker is needed and no path crosses into or out of the renderer.
+ipcMain.handle('grid:start-known-location-missing-file-search', async (event, payload = {}) => {
+    const win = authorizedGridWindow(event);
+    if (!win) throw new Error('Missing-file search is not authorized');
+    if (typeof startKnownLocationMissingFileSearchJob !== 'function') {
+        throw new Error('Known-location file search is unavailable');
+    }
+    try {
+        const started = startKnownLocationMissingFileSearchJob(payload.targets);
+        trackWindowMissingFileSearch(win, started);
+        return { cancelled: false, jobId: started.jobId };
+    } catch (error) {
+        throw new Error(error?.message || 'Could not check known file locations');
     }
 });
 
@@ -459,6 +481,7 @@ app.whenReady().then(async () => {
         serverPort = port;
         createFileReferenceToken = started.createFileReferenceToken;
         startMissingFileSearchJob = started.startMissingFileSearch;
+        startKnownLocationMissingFileSearchJob = started.startKnownLocationMissingFileSearch;
         cancelMissingFileSearchJob = started.cancelMissingFileSearch;
         console.log(`Background server started on port ${port}`);
         if (started.httpsPort) {

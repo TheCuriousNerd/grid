@@ -160,11 +160,12 @@ export class MissingFilesWindow {
                 <div class="gmff-intro-icon" aria-hidden="true">⌕</div>
                 <div>
                     <strong>Reconnect files already known to Grid</strong>
-                    <p>Choose a folder to search; subfolders are included. Grid compares SHA-256 hashes and restores exact matches only.</p>
+                    <p>Grid first checks each original location it still knows. For moved files, choose a folder for a recursive SHA-256 search.</p>
                 </div>
             </section>
             <div class="gmff-actions">
-                <button type="button" class="gmff-btn primary gmff-search">Choose Folder to Search…</button>
+                <button type="button" class="gmff-btn gmff-known" hidden>Check Known Locations</button>
+                <button type="button" class="gmff-btn primary gmff-search">Deep Search a Folder…</button>
                 <button type="button" class="gmff-btn gmff-refresh">Refresh</button>
                 <button type="button" class="gmff-btn danger gmff-cancel" hidden>Cancel</button>
             </div>
@@ -180,6 +181,7 @@ export class MissingFilesWindow {
         `;
 
         const search = root.querySelector('.gmff-search');
+        const knownSearch = root.querySelector('.gmff-known');
         const refreshButton = root.querySelector('.gmff-refresh');
         const cancel = root.querySelector('.gmff-cancel');
         const input = root.querySelector('.gmff-folder-input');
@@ -201,11 +203,15 @@ export class MissingFilesWindow {
         let missing = [];
         let operation = null;
         let refreshGeneration = 0;
+        let autoSearchAttempted = false;
 
         const filesApi = () => this.grid.modules.get('core.files')?.api || null;
         const desktopSearchAvailable = () =>
             this.grid.modules.get('core.storage')?.api?.canSearchMissingFiles?.() === true &&
             typeof filesApi()?.searchMissingFilesOnDesktop === 'function';
+        const knownLocationSearchAvailable = () =>
+            this.grid.modules.get('core.storage')?.api?.canSearchKnownFileLocations?.() === true &&
+            typeof filesApi()?.searchMissingFilesAtKnownLocations === 'function';
 
         const showMessage = (text, error = false) => {
             message.textContent = text || '';
@@ -215,6 +221,7 @@ export class MissingFilesWindow {
         const setBusy = (value) => {
             busy = value;
             search.disabled = value || missing.length === 0;
+            knownSearch.disabled = value || missing.length === 0;
             refreshButton.disabled = value;
             cancel.hidden = !value;
             progress.hidden = !value;
@@ -245,6 +252,7 @@ export class MissingFilesWindow {
                 list.replaceChildren();
                 showMessage('All known files are available locally.');
                 search.disabled = true;
+                knownSearch.disabled = true;
                 return;
             }
 
@@ -289,6 +297,7 @@ export class MissingFilesWindow {
             }
             list.replaceChildren(...rows);
             search.disabled = busy;
+            knownSearch.disabled = busy;
             if (!busy) showMessage('Choose a folder that may contain these files. Renamed files can still be found.');
         };
 
@@ -308,7 +317,12 @@ export class MissingFilesWindow {
                 const result = await api.listMissingFiles();
                 if (disposed || generation !== refreshGeneration) return;
                 missing = Array.isArray(result) ? result : (Array.isArray(result?.files) ? result.files : []);
+                knownSearch.hidden = !knownLocationSearchAvailable();
                 renderRows();
+                if (!autoSearchAttempted && missing.length > 0 && knownLocationSearchAvailable()) {
+                    autoSearchAttempted = true;
+                    queueMicrotask(() => void runKnownLocationSearch());
+                }
             } catch (error) {
                 if (!disposed && generation === refreshGeneration) {
                     search.disabled = true;
@@ -351,7 +365,7 @@ export class MissingFilesWindow {
             }
         };
 
-        const finishOperation = async (result = {}) => {
+        const finishOperation = async (result = {}, { noMatchText = null } = {}) => {
             if (disposed) return;
             setBusy(false);
             operation = null;
@@ -361,7 +375,41 @@ export class MissingFilesWindow {
                 showMessage('Search cancelled. Exact matches already restored remain available.');
             } else {
                 const completion = describeRecoveryCompletion(result);
-                showMessage(completion.text, completion.error);
+                const noMatches = recoveryCount(result) === 0 && matchCount(result) === 0 &&
+                    asCount(result.failed) === 0;
+                showMessage(noMatches && noMatchText ? noMatchText : completion.text, completion.error);
+            }
+        };
+
+        const runKnownLocationSearch = async () => {
+            if (busy || !missing.length) return;
+            const api = filesApi();
+            if (typeof api?.searchMissingFilesAtKnownLocations !== 'function') return;
+            autoSearchAttempted = true;
+            operation = new AbortController();
+            setBusy(true);
+            progress.classList.add('indeterminate');
+            progressLabel.textContent = 'Checking original file locations…';
+            showMessage('Verifying files at their last known locations.');
+            try {
+                const result = await api.searchMissingFilesAtKnownLocations(missing, {
+                    signal: operation.signal,
+                    onProgress: updateProgress
+                });
+                await finishOperation(result || {}, {
+                    noMatchText: 'No missing files were found at their last known locations. Try a deep folder search for files that moved.'
+                });
+            } catch (error) {
+                if (disposed) return;
+                const aborted = operation?.signal?.aborted || error?.name === 'AbortError';
+                setBusy(false);
+                operation = null;
+                await refresh();
+                if (!disposed) {
+                    showMessage(aborted
+                        ? 'Known-location check cancelled.'
+                        : (error?.message || 'Known-location check failed.'), !aborted);
+                }
             }
         };
 
@@ -426,6 +474,7 @@ export class MissingFilesWindow {
             if (desktopSearchAvailable()) void runDesktopSearch();
             else input.click();
         });
+        knownSearch.addEventListener('click', () => void runKnownLocationSearch());
         refreshButton.addEventListener('click', () => void refresh());
         cancel.addEventListener('click', () => operation?.abort());
         input.addEventListener('change', () => {

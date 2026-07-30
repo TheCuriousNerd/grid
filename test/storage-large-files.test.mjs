@@ -262,6 +262,9 @@ test('the production preload derives file authority only from the File brand che
                         if (channel === 'grid:start-missing-file-search') {
                             return { cancelled: false, jobId: 'recovery-job-1' };
                         }
+                        if (channel === 'grid:start-known-location-missing-file-search') {
+                            return { cancelled: false, jobId: 'known-recovery-job-1' };
+                        }
                         return { token: `token-${calls.length}` };
                     }
                 },
@@ -339,6 +342,16 @@ test('the production preload derives file authority only from the File brand che
     assert.equal(calls[1].payload.targets[0].hash, 'a'.repeat(64));
     assert.equal(calls[1].payload.targets[0].size, 123);
     assert.equal(calls[1].payload.targets[1].size, null);
+
+    const knownRecovery = await exposed.startKnownLocationMissingFileSearch([
+        { hash: 'c'.repeat(64), size: 456, sourcePath: '/must/not/cross' }
+    ]);
+    assert.equal(calls[2].channel, 'grid:start-known-location-missing-file-search');
+    assert.equal(JSON.stringify(calls[2].payload).includes('sourcePath'), false);
+    assert.equal(calls[2].payload.targets[0].hash, 'c'.repeat(64));
+    assert.equal(calls[2].payload.targets[0].size, 456);
+    assert.equal(knownRecovery.cancelled, false);
+    assert.equal(knownRecovery.jobId, 'known-recovery-job-1');
 });
 
 test('partial chunk storage preserves the backend rejection for the transfer UI', async (t) => {
@@ -1272,6 +1285,49 @@ test('native missing-file recovery recursively repairs references without exposi
     assert.equal((await json(await fetch(`${base}/blob/${second.hash}/status`))).available, true);
     assert.equal((await json(await fetch(
         `${base}/blob/${sha256(unknownSizeBytes)}/status`))).available, true);
+});
+
+test('known-location recovery rechecks exact private source paths without enumerating folders', async (t) => {
+    const container = await fs.mkdtemp(path.join(os.tmpdir(), 'grid-known-location-recovery-'));
+    const dataDir = path.join(container, 'grid-data');
+    const sourceDir = path.join(container, 'sources');
+    await fs.mkdir(sourceDir, { recursive: true });
+    const started = await startServer(32500 + (process.pid % 1000), dataDir);
+    const base = `http://127.0.0.1:${started.port}/api/storage`;
+    t.after(async () => {
+        await closeStartedServer(started);
+        await fs.rm(container, { recursive: true, force: true });
+    });
+
+    const bytes = Buffer.from('same bytes restored at the exact original path');
+    const source = path.join(sourceDir, 'original.bin');
+    await fs.writeFile(source, bytes);
+    const reference = await createReference(started, base, source);
+
+    // Replacing the inode breaks the stored fingerprint even when the bytes
+    // are identical. The quick pass must verify the full hash before adopting
+    // this new generation at the same private path.
+    await fs.rename(source, path.join(sourceDir, 'old-generation.bin'));
+    await fs.writeFile(source, bytes);
+    assert.equal((await json(await fetch(
+        `${base}/blob/${reference.hash}/status`))).broken, true);
+
+    const launched = started.startKnownLocationMissingFileSearch([
+        { hash: reference.hash, size: bytes.length },
+        { hash: 'e'.repeat(64), size: bytes.length }
+    ]);
+    const completed = await waitForRecoveryJob(base, launched.jobId);
+    assert.equal(completed.state, 'complete');
+    assert.equal(completed.scannedDirectories, 0);
+    assert.equal(completed.scannedFiles, 1);
+    assert.equal(completed.matchedCount, 1);
+    assert.equal(completed.matches[0].hash, reference.hash);
+    assert.equal(completed.remainingCount, 1);
+    assert.equal(JSON.stringify({ launched, completed }).includes(sourceDir), false);
+    assert.equal(JSON.stringify({ launched, completed }).includes('sourcePath'), false);
+    assert.deepEqual(
+        Buffer.from(await (await fetch(`${base}/blob/${reference.hash}`)).arrayBuffer()),
+        bytes);
 });
 
 test('server shutdown cancels recovery before the final catalog commit', async (t) => {
