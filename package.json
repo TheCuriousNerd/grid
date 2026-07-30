@@ -113,7 +113,7 @@
             "extendInfo": {
                 "NSMicrophoneUsageDescription": "Grid uses the microphone for voice chat and when you allow a website to record audio.",
                 "NSCameraUsageDescription": "Grid uses the camera when you test it in Hardware settings or allow a website to use video.",
-                "NSAudioCaptureUsageDescription": "Grid captures system audio only when you explicitly share a screen with audio."
+                "NSAudioCaptureUsageDescription": "Grid captures computer audio only when you explicitly share a screen or window with audio."
             }
         },
         "win": {

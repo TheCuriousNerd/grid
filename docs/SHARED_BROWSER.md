@@ -186,8 +186,9 @@ The shared partition:
 - allows only web network schemes (`http`, `https`, `ws`, and `wss`);
 - rejects literal loopback names and blackholes names that resolve to loopback;
 - denies downloads;
-- denies device, media, location, notification, display-capture, and similar
-  permissions; and
+- denies device, location, notification, and similar permissions;
+- grants microphone/camera only through the local owner's native site prompt,
+  and display capture only through the local source picker; and
 - grants only the small common panel set needed for page behavior, including
   contained fullscreen, pointer lock, and sanitized clipboard writes.
 

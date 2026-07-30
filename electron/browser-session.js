@@ -17,10 +17,24 @@
 
 import { isLoopbackHostname } from './browser-urls.js';
 
-// Electron 43 exposes desktop-capture loopback audio only on Windows. Keep the
-// platform decision pure so the main-process picker and its tests cannot drift.
-export function supportsBrowsedDisplayLoopback(platform = process.platform) {
-    return platform === 'win32';
+// Every fallback picker offers whole displays and individual application
+// windows. macOS 15+ normally bypasses this list for the native system picker,
+// but keeping the fallback at parity matters for Windows and older Macs.
+export const BROWSED_DISPLAY_SOURCE_TYPES = Object.freeze(['screen', 'window']);
+
+// Electron 43 supports desktop audio through Windows loopback and through
+// Apple's screen-capture audio APIs on macOS 13+. macOS 14.2+ uses CoreAudio
+// Tap and requires NSAudioCaptureUsageDescription, which the packaged Grid app
+// declares. Keep the platform/version decision pure so the picker and its tests
+// cannot drift, and fail closed when an Electron macOS version is unavailable.
+export function supportsBrowsedDisplayLoopback(
+    platform = process.platform,
+    systemVersion = process.getSystemVersion?.() || ''
+) {
+    if (platform === 'win32') return true;
+    if (platform !== 'darwin') return false;
+    const major = Number.parseInt(String(systemVersion).split('.')[0], 10);
+    return Number.isInteger(major) && major >= 13;
 }
 
 // A PAC script that sends anything resolving to a loopback (or unspecified)

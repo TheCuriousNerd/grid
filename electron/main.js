@@ -22,6 +22,7 @@ import {
 } from './browser-panels.js';
 import { normalizeBrowserProfileScope } from './browser-partitions.js';
 import {
+    BROWSED_DISPLAY_SOURCE_TYPES,
     createBrowsedSessionHardener,
     supportsBrowsedDisplayLoopback
 } from './browser-session.js';
@@ -132,12 +133,18 @@ async function requestBrowsedDisplayMedia({ origin, request, context = 'browser'
     const audioRequested = request?.audioRequested === true;
     const shareSystemAudio = audioRequested && supportsBrowsedDisplayLoopback();
     const sources = await desktopCapturer.getSources({
-        types: ['screen'],
+        types: BROWSED_DISPLAY_SOURCE_TYPES,
         thumbnailSize: { width: 0, height: 0 }
     });
     if (!sources.length) return null;
     const shared = context === 'shared browser';
-    const buttons = [...sources.map((source) => source.name), 'Cancel'];
+    const buttons = [
+        ...sources.map((source) => {
+            const kind = source.id?.startsWith('screen:') ? 'Screen' : 'Window';
+            return `${kind}: ${source.name || 'Unnamed'}`;
+        }),
+        'Cancel'
+    ];
     const cancelId = buttons.length - 1;
     const parent = BrowserWindow.getFocusedWindow();
     const options = {
@@ -146,12 +153,12 @@ async function requestBrowsedDisplayMedia({ origin, request, context = 'browser'
         defaultId: cancelId,
         cancelId,
         noLink: true,
-        title: 'Share your screen',
-        message: `Choose a screen to share with ${origin}`,
+        title: 'Share a screen or window',
+        message: `Choose what to share with ${origin}`,
         detail: `${shared ? 'This request came from a shared browser. ' : ''}`
-            + 'Nothing is shared until you choose a screen.'
+            + 'Nothing is shared until you choose a source.'
             + (shareSystemAudio
-                ? ' The selected screen will include system audio.'
+                ? ' Computer audio will also be shared and may include sound from other applications.'
                 : audioRequested ? ' System audio is unavailable on this platform.' : '')
     };
     const result = parent && !parent.isDestroyed()

@@ -42,6 +42,7 @@ import {
 } from '../electron/browser-fullscreen.js';
 import { isMaterialPopupDisposition, takePopupToken } from '../electron/browser-popup-policy.js';
 import {
+    BROWSED_DISPLAY_SOURCE_TYPES,
     createBrowsedSessionHardener,
     normalizeBrowsedUserAgent,
     supportsBrowsedDisplayLoopback
@@ -67,9 +68,14 @@ import { startServer } from '../server/server.js';
 
 process.env.GRID_DISABLE_P2P = 'true';
 
-test('display capture offers Electron loopback audio only on Windows', () => {
+test('display capture offers screens and windows with audio on Windows and modern macOS', () => {
+    assert.deepEqual(BROWSED_DISPLAY_SOURCE_TYPES, ['screen', 'window']);
     assert.equal(supportsBrowsedDisplayLoopback('win32'), true);
-    assert.equal(supportsBrowsedDisplayLoopback('darwin'), false);
+    assert.equal(supportsBrowsedDisplayLoopback('darwin', '12.7.6'), false);
+    assert.equal(supportsBrowsedDisplayLoopback('darwin', '13.0'), true);
+    assert.equal(supportsBrowsedDisplayLoopback('darwin', '14.2.1'), true);
+    assert.equal(supportsBrowsedDisplayLoopback('darwin', '26.5.1'), true);
+    assert.equal(supportsBrowsedDisplayLoopback('darwin', ''), false);
     assert.equal(supportsBrowsedDisplayLoopback('linux'), false);
 });
 

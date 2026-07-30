@@ -641,10 +641,10 @@ export default {
                 It never reuses this private panel's cookies, and its public anchor
                 contains opaque sharing ids only — no URL, query string, history,
                 cookies or surface id. Downloads and local-machine addresses remain
-                unavailable. A shared page can request a microphone, camera or
-                screen, but only the local owner can approve the native prompt or
-                source picker. Closing the shared window stops its streams and
-                clears that temporary session.</p>
+                unavailable. A shared page can request a microphone, camera,
+                screen or application window, but only the local owner can approve
+                the native prompt or source picker. Closing the shared window stops
+                its streams and clears that temporary session.</p>
                 <p>In the desktop app the panel hosts real browsing sessions, so
                 sites that refuse to be embedded in a frame still render, and you
                 can sign in. In a plain browser the panel falls back to a
@@ -678,11 +678,13 @@ export default {
                 layer you have switched away from — the speaker is how you find
                 what is making the noise, and how you stop it.</p>
                 <p><strong>Hardware and screen sharing.</strong> A site can request
-                a microphone, camera, both together, or a screen in a panel,
-                shared browser or desktop browser window. Grid names the site and
-                asks locally before granting hardware; screen capture additionally
-                requires choosing a source. A remote participant can cause the
-                request to appear in a shared browser, but cannot approve it.</p>
+                a microphone, camera, both together, or a screen/application window
+                in a panel, shared browser or desktop browser window. Grid names the
+                site and asks locally before granting hardware; display capture
+                additionally requires choosing a source. When the site requests
+                audio, Windows and supported macOS versions include computer audio.
+                A remote participant can cause the request to appear in a shared
+                browser, but cannot approve it.</p>
                 <p><strong>Home.</strong> <strong>⌂</strong> goes to your home page.
                 Right-click it to set the current page as home, open home in a new
                 tab, or go back to the default.</p>
