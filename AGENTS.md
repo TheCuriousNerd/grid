@@ -126,7 +126,7 @@ npm run test:code-ide   # Code IDE add-on
 npm run build           # Browser bundle in dist/, including PDF runtime assets
 npm run preview         # Preview dist/; run the backend separately for full features
 npm run build:mac       # macOS package in dist-electron/
-npm run build:win       # Windows portable builds (x64 + 32-bit) in dist-electron/
+npm run build:win       # Windows installer + portable builds (x64 + 32-bit) in dist-electron/
 npm run build:all       # macOS, then Windows
 ```
 

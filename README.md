@@ -87,7 +87,7 @@ npm run server       # Backend only, starts at port 312
 npm run serve:remote # Build + serve one proxy-ready renderer/API/WS origin
 npm run preview      # Preview dist/; start the backend for full features
 npm run build:mac    # macOS package in dist-electron/
-npm run build:win    # Windows portable builds (x64 + 32-bit) in dist-electron/
+npm run build:win    # Windows installer + portable builds (x64 + 32-bit) in dist-electron/
 ```
 
 The backend tries port 312 and increments if it is occupied. Browser clients can

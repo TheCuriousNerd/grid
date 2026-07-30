@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import test from 'node:test';
 
 import {
@@ -9,6 +10,10 @@ import {
     formatGithubIssue,
     normalizeFeedback
 } from '../server/feedback.js';
+
+const PACKAGE_VERSION = JSON.parse(
+    readFileSync(new URL('../package.json', import.meta.url), 'utf8')
+).version;
 
 test('feedback validation bounds required and optional fields', () => {
     const normalized = normalizeFeedback({
@@ -148,7 +153,7 @@ test('direct mode creates an issue with a dedicated token and fixed repository',
     const body = JSON.parse(calls[0].init.body);
     assert.equal(body.title, '[Bug] Button is stuck');
     assert.match(body.body, /## Environment/);
-    assert.match(body.body, /Grid version: 0\.0\.0/);
+    assert.ok(body.body.includes(`Grid version: ${PACKAGE_VERSION}`));
 });
 
 test('relay mode takes precedence and forwards no GitHub credential', async () => {
