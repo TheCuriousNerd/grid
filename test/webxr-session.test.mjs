@@ -77,6 +77,60 @@ test('an authored camera must release presentation before WebXR entry', () => {
     );
 });
 
+test('WebXR entry refuses a paused runtime dependency before requesting a session', async () => {
+    let emitted = 0;
+    const instance = {
+        enabled: true,
+        destroyed: false,
+        session: null,
+        enterPromise: null,
+        lastError: null,
+        grid: {
+            modules: {
+                getState(id) {
+                    return id === 'core.ui' ? 'disabled' : 'active';
+                }
+            }
+        },
+        _inactiveSessionDependency: WebXRModule._inactiveSessionDependency,
+        _sessionDependencyError: WebXRModule._sessionDependencyError,
+        _emitStatus() { emitted++; }
+    };
+
+    await assert.rejects(
+        WebXRModule.api.enter.call(instance),
+        /WebXR requires 'core\.ui' to be active; it is disabled/
+    );
+    assert.equal(instance.lastError, "WebXR requires 'core.ui' to be active; it is disabled");
+    assert.equal(emitted, 1);
+});
+
+test('pausing a runtime dependency begins synchronous WebXR teardown', async () => {
+    const listeners = new Map();
+    const grid = {
+        moduleId: 'core.webxr',
+        modules: {
+            get() { return null; },
+            on(event, handler) { listeners.set(event, handler); },
+            emit() {}
+        }
+    };
+    const instance = {
+        ...WebXRModule,
+        api: { ...WebXRModule.api },
+        preparedFor: null,
+        _prepareForDependencyUnload(id) {
+            this.preparedFor = id;
+        }
+    };
+
+    await WebXRModule.onLoad.call(instance, grid, {});
+    instance.session = {};
+    listeners.get('module:disabled')?.({ id: 'core.scene' });
+
+    assert.equal(instance.preparedFor, 'core.scene');
+});
+
 test('camera and movement modes are temporary and restored after XR', () => {
     let mode = 'third';
     let walkMode = true;
@@ -206,6 +260,7 @@ test('the renderer animation loop is installed before Three starts the XR sessio
             }
         },
         modules: {
+            getState() { return 'active'; },
             get(id) { return id === 'core.scene' ? scene : null; },
             emit() {}
         }
@@ -223,6 +278,8 @@ test('the renderer animation loop is installed before Three starts the XR sessio
         entryCameraState: null,
         _captureEntryCamera: () => ({ camera: {}, desiredWorldPosition: {}, desiredWorldYaw: {} }),
         _attachTransformGestures: () => true,
+        _inactiveSessionDependency: WebXRModule._inactiveSessionDependency,
+        _sessionDependencyError: WebXRModule._sessionDependencyError,
         _calibrateReferenceSpace() {},
         _emitStatus: () => ({}),
         _notify() {}

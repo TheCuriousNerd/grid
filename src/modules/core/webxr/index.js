@@ -78,11 +78,19 @@ export default {
                 }
             }
         });
+        grid.modules.on('module:disabled', ({ id } = {}) => {
+            if (!DEPENDENCY_SESSION_BOUNDARIES.has(id)) return;
+            if (this.session) this._prepareForDependencyUnload(id);
+            if (id === 'core.ui') this._detachTransformGestures();
+        });
         grid.modules.on('module:loaded', ({ id } = {}) => {
             if (id === 'core.ui') {
                 this._attachTransformGestures();
                 this._registerModuleAction(this.grid, this.ctx);
             }
+        });
+        grid.modules.on('module:enabled', ({ id } = {}) => {
+            if (id === 'core.ui') this._attachTransformGestures();
         });
         // Placed DOM windows are not composited into the headset. core.scene
         // enables their punch layer before every render, so disable it again at
@@ -433,6 +441,23 @@ export default {
         }
     },
 
+    _inactiveSessionDependency() {
+        for (const id of DEPENDENCY_SESSION_BOUNDARIES) {
+            const state = this.grid?.modules?.getState?.(id);
+            if (state !== 'active') return { id, state: state || 'unavailable' };
+        }
+        return null;
+    },
+
+    _sessionDependencyError() {
+        const dependency = this._inactiveSessionDependency();
+        return dependency
+            ? new Error(
+                `WebXR requires '${dependency.id}' to be active; it is ${dependency.state}`
+            )
+            : null;
+    },
+
     _prepareForDependencyUnload(id) {
         // Stop XR callbacks synchronously before the dependency starts tearing
         // down. Keep Engine's external-driver lease until the session end path,
@@ -464,6 +489,8 @@ export default {
         if (this.destroyed || !this.enabled) {
             throw new Error('The WebXR module is not active');
         }
+        const dependencyError = this._sessionDependencyError();
+        if (dependencyError) throw dependencyError;
         const scene = this.grid?.modules?.get?.('core.scene');
         const renderer = scene?.renderer;
         if (!renderer?.xr || typeof renderer.setAnimationLoop !== 'function') {
@@ -629,6 +656,12 @@ export default {
             }
             if (this.session) return Promise.resolve(true);
             if (this.enterPromise) return this.enterPromise;
+            const dependencyError = this._sessionDependencyError();
+            if (dependencyError) {
+                this.lastError = dependencyError.message;
+                this._emitStatus();
+                return Promise.reject(dependencyError);
+            }
             const xr = globalThis.navigator?.xr;
             if (!xr?.requestSession) {
                 const secureHint = globalThis.isSecureContext === false

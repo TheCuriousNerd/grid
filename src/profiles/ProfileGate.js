@@ -1,3 +1,9 @@
+import {
+    GRID_AUTHOR,
+    GRID_PRODUCT_NAME,
+    GRID_VERSION
+} from '../core/appInfo.js';
+
 export class ProfileGate {
     constructor(manager, documentRef = document) {
         this.manager = manager;
@@ -84,7 +90,7 @@ export class ProfileGate {
         header.className = 'profile-header';
         const brand = this.document.createElement('div');
         brand.className = 'profile-brand';
-        brand.textContent = 'GRID OS';
+        brand.textContent = GRID_PRODUCT_NAME.toUpperCase();
         // Mobile access sits above Discoverable: the machine-wide switch over
         // the per-profile one. Both live outside the panel so they survive
         // every view change.
@@ -99,6 +105,10 @@ export class ProfileGate {
         this.panel = this.document.createElement('div');
         this.panel.className = 'profile-panel';
         shell.appendChild(this.panel);
+        const about = this.document.createElement('footer');
+        about.className = 'profile-about';
+        about.textContent = `${GRID_PRODUCT_NAME} ${GRID_VERSION} · Made by ${GRID_AUTHOR}`;
+        shell.appendChild(about);
         this.root.appendChild(shell);
         this.document.body.appendChild(this.root);
         this._injectStyles();
@@ -750,6 +760,7 @@ export class ProfileGate {
             .profile-discover-knob { position:absolute;top:2px;left:2px;width:16px;height:16px;border-radius:50%;background:rgba(255,255,255,.7);transition:transform .15s,background .15s; }
             .profile-discover-switch.on .profile-discover-knob { transform:translateX(16px);background:#fff; }
             .profile-panel { padding:30px;border:1px solid rgba(255,255,255,.1);border-radius:16px;background:rgba(22,22,28,.94);box-shadow:0 28px 80px rgba(0,0,0,.48); }
+            .profile-about { margin:14px 4px 0;color:rgba(255,255,255,.38);font:11px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace;text-align:center;letter-spacing:.02em; }
             .profile-panel h1 { margin:0;font-size:27px;font-weight:500;letter-spacing:-.02em; }
             .profile-description { margin:9px 0 24px;color:rgba(255,255,255,.58);font-size:14px;line-height:1.55; }
             .profile-list { display:flex;flex-direction:column;gap:10px;margin-bottom:18px; }

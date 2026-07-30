@@ -45,7 +45,42 @@ export function releaseUpdaterSupport({ isPackaged, resourcesPath, existsSync, j
     return { supported: true };
 }
 
-export function createReleaseUpdater({ autoUpdater, support, logger = console, getAuthToken = null }) {
+function githubReleaseFeed(github) {
+    const owner = typeof github?.owner === 'string' ? github.owner.trim() : '';
+    const repo = typeof github?.repo === 'string' ? github.repo.trim() : '';
+    if (!owner || !repo) return null;
+    return {
+        provider: 'github',
+        owner,
+        repo,
+        private: github.private === true
+    };
+}
+
+export function githubReleaseFeedFromPackage(packageData) {
+    const configured = packageData?.build?.publish;
+    const entries = Array.isArray(configured)
+        ? configured
+        : (configured && typeof configured === 'object' ? [configured] : []);
+    return githubReleaseFeed(entries.find((entry) => entry?.provider === 'github'));
+}
+
+// electron-builder deliberately removes its `build` field from the
+// package.json embedded in app.asar. The packaged source of truth is therefore
+// resources/app-update.yml, not package.json. Keep parsing outside this module
+// so the updater wrapper stays independent of a particular YAML library.
+export function githubReleaseFeedFromUpdateConfig(updateConfig) {
+    if (updateConfig?.provider !== 'github') return null;
+    return githubReleaseFeed(updateConfig);
+}
+
+export function createReleaseUpdater({
+    autoUpdater,
+    support,
+    logger = console,
+    getAuthToken = null,
+    getFeedConfig = null
+}) {
     const state = {
         supported: support?.supported === true && !!autoUpdater,
         reason: support?.supported === true
@@ -70,11 +105,14 @@ export function createReleaseUpdater({ autoUpdater, support, logger = console, g
         }
     };
     // A private repository's release feed and assets need credentials.
-    // getAuthToken is resolved before every network verb (not once at
-    // construction) so a token stored or cleared from Cyberdeck → System
-    // applies to the next check without an app restart. electron-updater
-    // still falls back to GH_TOKEN in the environment when no header is set.
-    const applyAuthToken = () => {
+    // electron-updater chooses its GitHub provider before its first request:
+    // requestHeaders alone do not select PrivateGitHubProvider. Rebuild the
+    // feed from the public package configuration before every check and pass
+    // the current machine token as the provider token. This also resets the
+    // cached provider when the token is stored, replaced, or cleared without
+    // an app restart. Headers remain useful for the corresponding asset
+    // download, which follows the successful check's provider.
+    const applyAuthToken = ({ configureFeed = false } = {}) => {
         if (typeof getAuthToken !== 'function' || !autoUpdater) return;
         let token = null;
         try {
@@ -86,6 +124,17 @@ export function createReleaseUpdater({ autoUpdater, support, logger = console, g
         if (token) headers.authorization = `Bearer ${token}`;
         else delete headers.authorization;
         autoUpdater.requestHeaders = Object.keys(headers).length ? headers : null;
+
+        if (configureFeed && typeof getFeedConfig === 'function' &&
+            typeof autoUpdater.setFeedURL === 'function') {
+            const configured = getFeedConfig();
+            if (configured && typeof configured === 'object') {
+                const feed = { ...configured };
+                if (token) feed.token = token;
+                else delete feed.token;
+                autoUpdater.setFeedURL(feed);
+            }
+        }
     };
 
     const fail = (error) => {
@@ -156,7 +205,7 @@ export function createReleaseUpdater({ autoUpdater, support, logger = console, g
         async check() {
             if (!state.supported) return snapshot();
             try {
-                applyAuthToken();
+                applyAuthToken({ configureFeed: true });
                 await autoUpdater.checkForUpdates();
             } catch (error) {
                 fail(error);

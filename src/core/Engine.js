@@ -24,6 +24,8 @@ import CoreAssets from '../modules/core/assets/index.js';
 import CoreConsole from '../modules/core/console/index.js';
 import CoreLegacy from '../modules/core/legacy/index.js';
 import CoreUpdate from '../modules/core/update/index.js';
+import CoreFeedback from '../modules/core/feedback/index.js';
+import { GRID_PRODUCT_NAME } from './appInfo.js';
 
 // Dev-only hot module replacement: editing a core module (or anything it
 // imports) hot-swaps it in the running world via reloadModule instead of
@@ -64,6 +66,7 @@ if (import.meta.hot) {
         ['core.voice', '../modules/core/voice/index.js'],
         ['core.legacy', '../modules/core/legacy/index.js'],
         ['core.update', '../modules/core/update/index.js'],
+        ['core.feedback', '../modules/core/feedback/index.js'],
     ];
 
     // Serialize reloads: a shared file (e.g. Entity.js) can invalidate
@@ -152,10 +155,13 @@ export class Engine {
         await this.modules.loadModule('core.voice', CoreVoice);
 
         // Maintenance leaf modules, last: core.legacy registers the migration
-        // catalog (other modules' registrations survive its reloads), and
-        // core.update only talks to the backend's loopback-only `/api/update` routes and to core.console/core.ui.
+        // catalog (other modules' registrations survive its reloads),
+        // core.update talks to the backend's loopback-guarded update routes,
+        // and the temporary alpha core.feedback surface stays isolated behind
+        // the managed widget/window registries and /api/feedback.
         await this.modules.loadModule('core.legacy', CoreLegacy);
         await this.modules.loadModule('core.update', CoreUpdate);
+        await this.modules.loadModule('core.feedback', CoreFeedback);
 
         // Phase 6: User-installed external modules (persisted via
         // `mod install <url>`). Loaded after core so they can depend on
@@ -205,7 +211,7 @@ export class Engine {
         const users = this.modules.get('core.users');
 
         if (ui) {
-            let welcomeMsg = 'Welcome to Grid OS';
+            let welcomeMsg = `Welcome to ${GRID_PRODUCT_NAME}`;
             if (users) {
                 const profile = users.api.getCurrentUser();
                 if (profile && profile.name) {
@@ -218,6 +224,10 @@ export class Engine {
                 const lastRun = storage.api.get('lastRun');
                 if (lastRun) {
                     ui.api.showNotification(`Last login: ${new Date(lastRun).toLocaleTimeString()}`, 5000);
+                } else {
+                    // A profile sees the visual tour once. Help keeps the
+                    // explicit way back in after this first-login launch.
+                    ui.api.openTutorial?.();
                 }
                 storage.api.set('lastRun', Date.now());
             }

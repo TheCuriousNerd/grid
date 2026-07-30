@@ -166,7 +166,10 @@ Grid's current post-processing manager already falls back to direct scene
 rendering while `renderer.xr.isPresenting`, so stereo XR never attempts to run the
 single-camera desktop `EffectComposer` pipeline.
 
-Dependency unloads synchronously stop XR callbacks and cancel active previews before requesting session exit, so a hot-swap cannot keep mutating a renderer or world surface that is being replaced.
+Dependency pauses and unloads synchronously stop XR callbacks and cancel active
+previews before requesting session exit, so a disabled module or hot-swap cannot
+leave WebXR mutating an inactive renderer or world surface. Entry is also refused
+while a required runtime dependency is not active.
 
 ## Verification
 
@@ -184,6 +187,7 @@ The suite verifies:
 - successful versus cancelled `select`/`squeeze` commit decisions;
 - concurrent session-exit requests sharing one browser end/teardown path;
 - failed browser session end still forcing deterministic local teardown;
+- entry refusal and synchronous teardown when a runtime dependency is paused;
 - authored-camera refusal plus temporary camera and movement-mode restoration;
 - desktop input and residual camera motion being drained before immersive frames;
 - final tracked poses being sampled on successful `select` and `squeeze`;

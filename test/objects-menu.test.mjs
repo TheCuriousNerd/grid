@@ -29,6 +29,7 @@ import {
     getGoToPose,
     normalizeFileViewerTarget
 } from '../src/modules/core/ui/WorldInteractions.js';
+import { InputController } from '../src/modules/core/input/InputController.js';
 import {
     hydrateMarkdownView,
     isMarkdownFile,
@@ -673,6 +674,8 @@ class FakeElement {
         if (selector === '.context-menu-item:not(.disabled)') {
             return this.classList.contains('context-menu-item') && !this.classList.contains('disabled');
         }
+        const attribute = selector.match(/^\[([^=]+)="([^"]+)"\]$/);
+        if (attribute) return this.getAttribute(attribute[1]) === attribute[2];
         if (selector.startsWith('.')) return this.classList.contains(selector.slice(1));
         if (selector.startsWith('#')) return this.id === selector.slice(1);
         return this.tagName === selector.toUpperCase();
@@ -786,12 +789,44 @@ function createHarness(t, { entities = [], activeIds = [], currentUser = null, l
         option.value = value;
         return option;
     };
-    globalThis.window = {
+    const windowListeners = new Map();
+    const fakeWindow = {
         innerWidth: 1280,
         innerHeight: 800,
-        addEventListener() {},
-        removeEventListener() {}
+        addEventListener(type, listener, options = false) {
+            const capture = options === true || options?.capture === true;
+            if (!windowListeners.has(type)) windowListeners.set(type, []);
+            windowListeners.get(type).push({ listener, capture });
+        },
+        removeEventListener(type, listener, options = false) {
+            const capture = options === true || options?.capture === true;
+            const entries = windowListeners.get(type);
+            if (!entries) return;
+            const index = entries.findIndex((entry) =>
+                entry.listener === listener && entry.capture === capture);
+            if (index >= 0) entries.splice(index, 1);
+        },
+        dispatch(type, overrides = {}) {
+            const originalPreventDefault = overrides.preventDefault;
+            const event = {
+                defaultPrevented: false,
+                ...overrides
+            };
+            event.preventDefault = () => {
+                event.defaultPrevented = true;
+                originalPreventDefault?.();
+            };
+            const entries = [...(windowListeners.get(type) || [])];
+            for (const { listener, capture } of entries) {
+                if (capture) listener(event);
+            }
+            for (const { listener, capture } of entries) {
+                if (!capture) listener(event);
+            }
+            return event;
+        }
     };
+    globalThis.window = fakeWindow;
 
     const storage = new Map();
     const storageWrites = [];
@@ -915,10 +950,107 @@ function createHarness(t, { entities = [], activeIds = [], currentUser = null, l
         contextMenus,
         emitted,
         listeners,
+        window: fakeWindow,
         windowManager,
         modulesById
     };
 }
+
+test('undo and redo chords are claimed before Z can move the player down', (t) => {
+    let controller = null;
+    let interactions = null;
+    t.after(() => {
+        interactions?.destroy();
+        controller?.dispose();
+    });
+
+    const harness = createHarness(t);
+    controller = new InputController();
+    interactions = new WorldInteractions(harness.grid, harness.windowManager);
+    interactions.init();
+
+    let undos = 0;
+    let redos = 0;
+    interactions.history.undo = () => { undos++; };
+    interactions.history.redo = () => { redos++; };
+
+    const commandUndo = harness.window.dispatch('keydown', {
+        code: 'KeyZ',
+        key: 'z',
+        metaKey: true,
+        target: harness.document.body
+    });
+    assert.equal(commandUndo.defaultPrevented, true);
+    assert.equal(undos, 1);
+    assert.equal(controller.keys.down, false,
+        'Command+Z must not also activate the default KeyZ movement binding');
+
+    const commandRedo = harness.window.dispatch('keydown', {
+        code: 'KeyZ',
+        key: 'z',
+        metaKey: true,
+        shiftKey: true,
+        target: harness.document.body
+    });
+    assert.equal(commandRedo.defaultPrevented, true);
+    assert.equal(redos, 1);
+    assert.equal(controller.keys.down, false,
+        'Command+Shift+Z must not also activate the default KeyZ movement binding');
+
+    const controlUndo = harness.window.dispatch('keydown', {
+        code: 'KeyZ',
+        key: 'z',
+        ctrlKey: true,
+        target: harness.document.body
+    });
+    assert.equal(controlUndo.defaultPrevented, true);
+    assert.equal(undos, 2, 'Control+Z follows the same protected path on Windows/Linux');
+    assert.equal(controller.keys.down, false);
+
+    const tree = harness.document.createElement('div');
+    tree.setAttribute('role', 'tree');
+    const treeItem = harness.document.createElement('div');
+    treeItem.setAttribute('role', 'treeitem');
+    tree.append(treeItem);
+    harness.document.body.append(tree);
+
+    const treeUndo = harness.window.dispatch('keydown', {
+        code: 'KeyZ',
+        key: 'z',
+        metaKey: true,
+        target: treeItem
+    });
+    assert.equal(treeUndo.defaultPrevented, false,
+        'a focused Objects tree keeps ownership of Command+Z');
+    assert.equal(undos, 2, 'world undo does not run behind a focused Objects tree');
+    assert.equal(controller.keys.down, false);
+
+    let duplicates = 0;
+    interactions._duplicateSelection = () => { duplicates++; };
+    const treeDuplicate = harness.window.dispatch('keydown', {
+        code: 'KeyD',
+        key: 'd',
+        metaKey: true,
+        target: treeItem
+    });
+    assert.equal(treeDuplicate.defaultPrevented, false,
+        'a focused Objects tree keeps ownership of Command+D');
+    assert.equal(duplicates, 0, 'world duplication does not run behind a focused Objects tree');
+    assert.equal(controller.keys.right, false);
+
+    harness.window.dispatch('keydown', {
+        code: 'KeyZ',
+        key: 'z',
+        target: harness.document.body
+    });
+    assert.equal(controller.keys.down, true, 'unmodified Z remains the move-down binding');
+    harness.window.dispatch('keyup', {
+        code: 'KeyZ',
+        key: 'z',
+        target: harness.document.body
+    });
+    assert.equal(controller.keys.down, false);
+});
 
 test('disposing object Properties releases the active component editor', (t) => {
     const object = makeEntity('component-host', 'core:cube', {

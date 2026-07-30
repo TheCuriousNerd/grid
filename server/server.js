@@ -14,6 +14,12 @@ import { Transform } from 'stream';
 import { pipeline } from 'stream/promises';
 import { createAddonHost, isExpectedGridBrowserRequest } from './addons.js';
 import { createUpdateService, UPDATE_CHANNELS } from './update.js';
+import {
+    createFeedbackRateLimiter,
+    createFeedbackService,
+    FeedbackError,
+    FEEDBACK_REQUEST_LIMIT_BYTES
+} from './feedback.js';
 import { DEFAULT_GITHUB_TOKEN } from './github-token.js';
 import {
     collectLocalHttpsNames,
@@ -696,6 +702,24 @@ async function startServerLocked(
         if (isAuthorizedRendererHttpRequest(req)) return next();
         return res.status(403).json({ error: 'Local Grid storage access only' });
     });
+    app.use('/api/feedback', (req, res, next) => {
+        if (isAuthorizedRendererHttpRequest(req)) return next();
+        return res.status(403).json({ error: 'Local Grid feedback access only' });
+    });
+    // Feedback is a small text form. Parse it under a tight cap before the
+    // general storage-oriented JSON parser below; body-parser marks the
+    // request as parsed, so the later 50 MiB parser leaves it alone.
+    app.use('/api/feedback', bodyParser.json({ limit: FEEDBACK_REQUEST_LIMIT_BYTES }));
+    app.use('/api/feedback', (error, _req, res, next) => {
+        if (!error) return next();
+        if (error?.type === 'entity.too.large') {
+            return res.status(413).json({ error: 'Feedback is too large' });
+        }
+        if (error instanceof SyntaxError) {
+            return res.status(400).json({ error: 'Feedback must be valid JSON' });
+        }
+        return next(error);
+    });
     app.use((req, res, next) => {
         const isLongBlobIngest = req.method === 'POST' &&
             /^\/api\/storage\/blob(?:\/[a-f0-9]{64})?\/?$/.test(req.path) &&
@@ -771,6 +795,49 @@ async function startServerLocked(
             isBuiltInLoopbackHostHeader(req.get('host'));
         return !!(localBrowser || localTool);
     };
+
+    // Alpha feedback. The renderer never receives a GitHub or relay
+    // credential over HTTP: this local route either forwards to a configured
+    // hosted relay or uses an Issues-write token in the server process. During
+    // the private alpha, the built-in repository token is the final fallback;
+    // an explicit feedback token or relay can replace it without a code change.
+    const feedbackService = createFeedbackService({
+        repoRoot: path.join(__dirname, '..'),
+        githubToken: () => process.env.GRID_FEEDBACK_GITHUB_TOKEN
+            || DEFAULT_GITHUB_TOKEN
+            || null,
+        relayUrl: () => process.env.GRID_FEEDBACK_RELAY_URL || null,
+        relayToken: () => process.env.GRID_FEEDBACK_RELAY_TOKEN || null
+    });
+    const feedbackRateLimiter = createFeedbackRateLimiter();
+    app.get('/api/feedback/status', (_req, res) => {
+        res.set('Cache-Control', 'no-store');
+        return res.json(feedbackService.status());
+    });
+    app.post('/api/feedback', async (req, res) => {
+        const clientKey = req.socket.remoteAddress || 'local';
+        if (!feedbackRateLimiter.check(clientKey)) {
+            return res.status(429).json({
+                error: 'Too many feedback submissions; please wait before trying again',
+                code: 'feedback-rate-limited'
+            });
+        }
+        try {
+            return res.status(201).json(await feedbackService.submit(req.body));
+        } catch (error) {
+            if (error instanceof FeedbackError) {
+                return res.status(error.status).json({
+                    error: error.message,
+                    code: error.code
+                });
+            }
+            console.error('[Feedback] Submission failed:', error);
+            return res.status(500).json({
+                error: 'Feedback submission failed',
+                code: 'feedback-failed'
+            });
+        }
+    });
 
     // Self-update (core.update): fast-forward this checkout to its upstream
     // and rebuild, or answer release-channel version checks. Status and check

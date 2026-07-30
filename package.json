@@ -1,11 +1,11 @@
 {
     "name": "grid",
     "private": true,
-    "version": "0.0.0",
+    "version": "0.0.2",
     "type": "module",
     "main": "electron/main.js",
-    "description": "Grid OS",
-    "author": "User",
+    "description": "Grid Zero",
+    "author": "The Curious Nerd",
     "repository": {
         "type": "git",
         "url": "https://github.com/TheCuriousNerd/grid.git"
@@ -44,6 +44,7 @@
         "test:templates": "node --test test/object-templates.test.mjs",
         "test:modules": "node --test test/module-manager.test.mjs test/module-scanner.test.mjs test/module-scanner-hardening.test.mjs test/hello-grid-module.test.mjs",
         "test:update": "GRID_DISABLE_P2P=true node --test test/update-service.test.mjs test/release-updater.test.mjs",
+        "test:feedback": "GRID_DISABLE_P2P=true node --test test/feedback-service.test.mjs test/feedback-module.test.mjs",
         "test:legacy": "node --test test/legacy-manager.test.mjs",
         "test:addons": "GRID_DISABLE_P2P=true node --test test/server-addon-loader.test.mjs",
         "test:code-ide": "GRID_DISABLE_P2P=true node --test public/modules/code-ide/test/ide.test.mjs",
@@ -54,6 +55,7 @@
         "electron": "concurrently -k \"vite\" \"wait-on tcp:5173 && electron electron/main.js\"",
         "electron:dev": "concurrently -k \"vite\" \"wait-on tcp:5173 && DEV_LOCAL_DATA=true electron electron/main.js\"",
         "build:mac": "vite build && electron-builder --mac",
+        "build:mac:unsigned": "vite build && electron-builder --mac --dir -c.mac.identity=null",
         "build:win": "vite build && electron-builder --win",
         "build:all": "npm run build:mac && npm run build:win",
         "publish:mac": "vite build && electron-builder --mac --publish always",
@@ -73,6 +75,7 @@
         "electron-updater": "^6.8.9",
         "express": "^5.2.1",
         "hash-wasm": "^4.12.0",
+        "js-yaml": "^4.1.0",
         "marked": "^15.0.12",
         "node-forge": "^1.4.0",
         "pdfjs-dist": "^6.1.200",
@@ -81,6 +84,7 @@
     },
     "build": {
         "appId": "com.grid.app",
+        "productName": "Grid Zero",
         "directories": {
             "output": "dist-electron"
         },

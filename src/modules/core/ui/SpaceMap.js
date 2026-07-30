@@ -1188,7 +1188,7 @@ export class SpaceMap {
         const visibilityOptions = [
             ['private', 'Private', 'Only you and people with an explicit grant can enter.'],
             ['friends', 'Friends', 'Your accepted friends can enter as Viewers unless overridden.'],
-            ['public', 'Public', 'Anyone connected to your openGRID network can enter as a Viewer.']
+            ['public', 'Public', 'Anyone connected to your Grid network can enter as a Viewer.']
         ];
         const visibilityList = document.createElement('div');
         visibilityList.className = 'sm-visibility-list';

@@ -2,7 +2,13 @@ import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import test from 'node:test';
 
-import { createReleaseUpdater, releaseUpdaterSupport } from '../electron/release-updater.js';
+import {
+    createReleaseUpdater,
+    githubReleaseFeedFromPackage,
+    githubReleaseFeedFromUpdateConfig,
+    releaseUpdaterSupport
+} from '../electron/release-updater.js';
+import { UpdateManager } from '../src/modules/core/update/UpdateManager.js';
 
 const quietLogger = { log() {}, warn() {}, error() {} };
 
@@ -13,6 +19,10 @@ function makeAutoUpdater() {
     updater.autoDownload = true;
     updater.autoInstallOnAppQuit = false;
     updater.calls = [];
+    updater.feedConfigs = [];
+    updater.setFeedURL = (config) => {
+        updater.feedConfigs.push({ ...config });
+    };
     updater.checkForUpdates = async () => { updater.calls.push('check'); };
     updater.downloadUpdate = async () => { updater.calls.push('download'); };
     updater.quitAndInstall = (...args) => { updater.calls.push(['install', ...args]); };
@@ -34,6 +44,48 @@ test('support detection names why a build cannot self-replace', () => {
     assert.deepEqual(makeSupport({ hasConfig: false }),
         { supported: false, reason: 'no-update-config' });
     assert.deepEqual(makeSupport(), { supported: true });
+});
+
+test('GitHub feed configuration is derived without carrying package credentials', () => {
+    assert.deepEqual(githubReleaseFeedFromPackage({
+        build: {
+            publish: [{
+                provider: 'github',
+                owner: ' TheCuriousNerd ',
+                repo: ' grid ',
+                private: true,
+                token: 'must-not-be-copied'
+            }]
+        }
+    }), {
+        provider: 'github',
+        owner: 'TheCuriousNerd',
+        repo: 'grid',
+        private: true
+    });
+    assert.equal(githubReleaseFeedFromPackage({ build: { publish: [] } }), null);
+    assert.equal(githubReleaseFeedFromPackage({
+        build: { publish: [{ provider: 'github', owner: '', repo: 'grid' }] }
+    }), null);
+});
+
+test('packaged app-update configuration selects the private GitHub feed', () => {
+    assert.deepEqual(githubReleaseFeedFromUpdateConfig({
+        owner: ' TheCuriousNerd ',
+        repo: ' grid ',
+        provider: 'github',
+        private: true,
+        updaterCacheDirName: 'grid-updater'
+    }), {
+        provider: 'github',
+        owner: 'TheCuriousNerd',
+        repo: 'grid',
+        private: true
+    });
+    assert.equal(githubReleaseFeedFromUpdateConfig({
+        provider: 'generic',
+        url: 'https://updates.example.invalid'
+    }), null);
 });
 
 test('an unsupported updater refuses every verb without touching electron-updater', async () => {
@@ -142,6 +194,47 @@ test('the auth token is resolved fresh per verb and never lingers after clearing
     assert.equal(autoUpdater.requestHeaders, null, 'a cleared token clears the header');
 });
 
+test('the current token selects the private GitHub provider before each check', async () => {
+    const autoUpdater = makeAutoUpdater();
+    let token = 'first-token';
+    const updater = createReleaseUpdater({
+        autoUpdater,
+        support: { supported: true },
+        logger: quietLogger,
+        getAuthToken: () => token,
+        getFeedConfig: () => ({
+            provider: 'github',
+            owner: 'TheCuriousNerd',
+            repo: 'grid',
+            private: true
+        })
+    });
+
+    await updater.check();
+    assert.deepEqual(autoUpdater.feedConfigs.at(-1), {
+        provider: 'github',
+        owner: 'TheCuriousNerd',
+        repo: 'grid',
+        private: true,
+        token: 'first-token'
+    });
+
+    token = 'replacement-token';
+    await updater.check();
+    assert.equal(autoUpdater.feedConfigs.at(-1).token, 'replacement-token',
+        'a replacement token rebuilds electron-updater\'s cached provider');
+
+    token = null;
+    await updater.check();
+    assert.deepEqual(autoUpdater.feedConfigs.at(-1), {
+        provider: 'github',
+        owner: 'TheCuriousNerd',
+        repo: 'grid',
+        private: true
+    }, 'clearing the token rebuilds the feed without a credential');
+    assert.equal(autoUpdater.requestHeaders, null);
+});
+
 test('a throwing token getter degrades to unauthenticated instead of failing the verb', async () => {
     const autoUpdater = makeAutoUpdater();
     const updater = createReleaseUpdater({
@@ -168,4 +261,23 @@ test('a rejecting check or download surfaces as the error state', async () => {
     assert.equal(state.phase, 'error');
     assert.match(state.error, /404/);
     assert.match(state.hint, /latest\*\.yml|release feed/i);
+});
+
+test('release updater errors are not mislabeled as an incapable build', () => {
+    const manager = new UpdateManager({
+        modules: { get: () => null },
+        storage: { get() {}, set() {} }
+    }, {
+        signal: new AbortController().signal,
+        setTimeout() {}
+    });
+    const description = manager.describeReleaseOutcome({
+        openedReleasePage: true,
+        reason: 'updater-error',
+        detail: '404 GET https://github.com/example/private/releases.atom',
+        hint: 'Check the GitHub token.'
+    });
+    assert.match(description, /Automatic update failed/);
+    assert.match(description, /404 GET/);
+    assert.doesNotMatch(description, /cannot replace itself/);
 });

@@ -4,10 +4,16 @@ import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import electronUpdater from 'electron-updater';
+import { load as loadYaml } from 'js-yaml';
 
 import { startServer } from '../server/server.js';
 import { DEFAULT_GITHUB_TOKEN } from '../server/github-token.js';
-import { createReleaseUpdater, releaseUpdaterSupport } from './release-updater.js';
+import {
+    createReleaseUpdater,
+    githubReleaseFeedFromPackage,
+    githubReleaseFeedFromUpdateConfig,
+    releaseUpdaterSupport
+} from './release-updater.js';
 import {
     registerBrowserPanelIpc,
     releaseBrowserPanelGeneration,
@@ -28,17 +34,40 @@ import {
     releaseExternalBrowsersForWindow,
     setupExternalBrowserWindows
 } from './browser-windows.js';
+import { resolveGridUserDataPath } from './data-paths.js';
 import { launchQueryParams, parseLaunchFlags, spendLaunchFlags } from './launch-flags.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const releaseFeedConfig = (() => {
+    try {
+        const packagedConfigPath = path.join(process.resourcesPath, 'app-update.yml');
+        if (fs.existsSync(packagedConfigPath)) {
+            const updateConfig = loadYaml(fs.readFileSync(packagedConfigPath, 'utf-8'));
+            return githubReleaseFeedFromUpdateConfig(updateConfig);
+        }
+        const packageData = JSON.parse(
+            fs.readFileSync(path.join(__dirname, '..', 'package.json'), 'utf-8')
+        );
+        return githubReleaseFeedFromPackage(packageData);
+    } catch (error) {
+        console.warn('Release update configuration unavailable:', error?.message || error);
+        return null;
+    }
+})();
 
 const isViteRendererDev = process.env.npm_lifecycle_event === 'electron';
 
 // Determine data directory: use project folder for dev, App Support for production
 const isDevLocalData = process.env.DEV_LOCAL_DATA === 'true';
-const userDataPath = isDevLocalData
-    ? path.join(__dirname, '..')
-    : app.getPath('userData');
+const userDataPath = resolveGridUserDataPath({
+    appDataPath: app.getPath('appData'),
+    projectRoot: path.join(__dirname, '..'),
+    devLocalData: isDevLocalData
+});
+if (!isDevLocalData) {
+    fs.mkdirSync(userDataPath, { recursive: true });
+    app.setPath('userData', userDataPath);
+}
 const dataDir = path.join(userDataPath, 'grid_data');
 
 console.log(`Data directory: ${dataDir} (dev local: ${isDevLocalData})`);
@@ -377,7 +406,8 @@ const releaseUpdater = createReleaseUpdater({
         existsSync: fs.existsSync,
         joinPath: path.join
     }),
-    getAuthToken: storedGithubToken
+    getAuthToken: storedGithubToken,
+    getFeedConfig: () => releaseFeedConfig
 });
 releaseUpdater.onChange((state) => {
     for (const win of gridWindows) {
