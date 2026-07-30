@@ -7,7 +7,11 @@ import electronUpdater from 'electron-updater';
 
 import { startServer } from '../server/server.js';
 import { DEFAULT_GITHUB_TOKEN } from '../server/github-token.js';
-import { createReleaseUpdater, releaseUpdaterSupport } from './release-updater.js';
+import {
+    createReleaseUpdater,
+    githubReleaseFeedFromPackage,
+    releaseUpdaterSupport
+} from './release-updater.js';
 import {
     registerBrowserPanelIpc,
     releaseBrowserPanelGeneration,
@@ -32,6 +36,17 @@ import { resolveGridUserDataPath } from './data-paths.js';
 import { launchQueryParams, parseLaunchFlags, spendLaunchFlags } from './launch-flags.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const releaseFeedConfig = (() => {
+    try {
+        const packageData = JSON.parse(
+            fs.readFileSync(path.join(__dirname, '..', 'package.json'), 'utf-8')
+        );
+        return githubReleaseFeedFromPackage(packageData);
+    } catch (error) {
+        console.warn('Release update configuration unavailable:', error?.message || error);
+        return null;
+    }
+})();
 
 const isViteRendererDev = process.env.npm_lifecycle_event === 'electron';
 
@@ -384,7 +399,8 @@ const releaseUpdater = createReleaseUpdater({
         existsSync: fs.existsSync,
         joinPath: path.join
     }),
-    getAuthToken: storedGithubToken
+    getAuthToken: storedGithubToken,
+    getFeedConfig: () => releaseFeedConfig
 });
 releaseUpdater.onChange((state) => {
     for (const win of gridWindows) {
