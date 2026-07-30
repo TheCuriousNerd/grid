@@ -388,6 +388,12 @@ export class UpdateManager {
                 : 'Already current.';
         }
         if (outcome.openedReleasePage) {
+            if (outcome.reason === 'updater-error') {
+                return 'Automatic update failed' +
+                    (outcome.detail ? ` — ${outcome.detail}` : '') +
+                    (outcome.hint ? `. ${outcome.hint}` : '') +
+                    '; opened the release page for a manual download.';
+            }
             return 'This build cannot replace itself' +
                 (outcome.hint ? ` (${outcome.hint})` : '') +
                 '; opened the release page to download the new build.';
