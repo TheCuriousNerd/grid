@@ -4,12 +4,14 @@ import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import electronUpdater from 'electron-updater';
+import { load as loadYaml } from 'js-yaml';
 
 import { startServer } from '../server/server.js';
 import { DEFAULT_GITHUB_TOKEN } from '../server/github-token.js';
 import {
     createReleaseUpdater,
     githubReleaseFeedFromPackage,
+    githubReleaseFeedFromUpdateConfig,
     releaseUpdaterSupport
 } from './release-updater.js';
 import {
@@ -38,6 +40,11 @@ import { launchQueryParams, parseLaunchFlags, spendLaunchFlags } from './launch-
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const releaseFeedConfig = (() => {
     try {
+        const packagedConfigPath = path.join(process.resourcesPath, 'app-update.yml');
+        if (fs.existsSync(packagedConfigPath)) {
+            const updateConfig = loadYaml(fs.readFileSync(packagedConfigPath, 'utf-8'));
+            return githubReleaseFeedFromUpdateConfig(updateConfig);
+        }
         const packageData = JSON.parse(
             fs.readFileSync(path.join(__dirname, '..', 'package.json'), 'utf-8')
         );

@@ -5,8 +5,10 @@ import test from 'node:test';
 import {
     createReleaseUpdater,
     githubReleaseFeedFromPackage,
+    githubReleaseFeedFromUpdateConfig,
     releaseUpdaterSupport
 } from '../electron/release-updater.js';
+import { UpdateManager } from '../src/modules/core/update/UpdateManager.js';
 
 const quietLogger = { log() {}, warn() {}, error() {} };
 
@@ -64,6 +66,25 @@ test('GitHub feed configuration is derived without carrying package credentials'
     assert.equal(githubReleaseFeedFromPackage({ build: { publish: [] } }), null);
     assert.equal(githubReleaseFeedFromPackage({
         build: { publish: [{ provider: 'github', owner: '', repo: 'grid' }] }
+    }), null);
+});
+
+test('packaged app-update configuration selects the private GitHub feed', () => {
+    assert.deepEqual(githubReleaseFeedFromUpdateConfig({
+        owner: ' TheCuriousNerd ',
+        repo: ' grid ',
+        provider: 'github',
+        private: true,
+        updaterCacheDirName: 'grid-updater'
+    }), {
+        provider: 'github',
+        owner: 'TheCuriousNerd',
+        repo: 'grid',
+        private: true
+    });
+    assert.equal(githubReleaseFeedFromUpdateConfig({
+        provider: 'generic',
+        url: 'https://updates.example.invalid'
     }), null);
 });
 
@@ -240,4 +261,23 @@ test('a rejecting check or download surfaces as the error state', async () => {
     assert.equal(state.phase, 'error');
     assert.match(state.error, /404/);
     assert.match(state.hint, /latest\*\.yml|release feed/i);
+});
+
+test('release updater errors are not mislabeled as an incapable build', () => {
+    const manager = new UpdateManager({
+        modules: { get: () => null },
+        storage: { get() {}, set() {} }
+    }, {
+        signal: new AbortController().signal,
+        setTimeout() {}
+    });
+    const description = manager.describeReleaseOutcome({
+        openedReleasePage: true,
+        reason: 'updater-error',
+        detail: '404 GET https://github.com/example/private/releases.atom',
+        hint: 'Check the GitHub token.'
+    });
+    assert.match(description, /Automatic update failed/);
+    assert.match(description, /404 GET/);
+    assert.doesNotMatch(description, /cannot replace itself/);
 });

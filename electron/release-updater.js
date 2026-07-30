@@ -45,12 +45,7 @@ export function releaseUpdaterSupport({ isPackaged, resourcesPath, existsSync, j
     return { supported: true };
 }
 
-export function githubReleaseFeedFromPackage(packageData) {
-    const configured = packageData?.build?.publish;
-    const entries = Array.isArray(configured)
-        ? configured
-        : (configured && typeof configured === 'object' ? [configured] : []);
-    const github = entries.find((entry) => entry?.provider === 'github');
+function githubReleaseFeed(github) {
     const owner = typeof github?.owner === 'string' ? github.owner.trim() : '';
     const repo = typeof github?.repo === 'string' ? github.repo.trim() : '';
     if (!owner || !repo) return null;
@@ -60,6 +55,23 @@ export function githubReleaseFeedFromPackage(packageData) {
         repo,
         private: github.private === true
     };
+}
+
+export function githubReleaseFeedFromPackage(packageData) {
+    const configured = packageData?.build?.publish;
+    const entries = Array.isArray(configured)
+        ? configured
+        : (configured && typeof configured === 'object' ? [configured] : []);
+    return githubReleaseFeed(entries.find((entry) => entry?.provider === 'github'));
+}
+
+// electron-builder deliberately removes its `build` field from the
+// package.json embedded in app.asar. The packaged source of truth is therefore
+// resources/app-update.yml, not package.json. Keep parsing outside this module
+// so the updater wrapper stays independent of a particular YAML library.
+export function githubReleaseFeedFromUpdateConfig(updateConfig) {
+    if (updateConfig?.provider !== 'github') return null;
+    return githubReleaseFeed(updateConfig);
 }
 
 export function createReleaseUpdater({
