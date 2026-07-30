@@ -5,6 +5,7 @@ import {
     DESKTOP_SHARING_IPC,
     registerDesktopSharingIpc
 } from '../electron/desktop-sharing.js';
+import { createDisplaySourcePickerCoordinator } from '../electron/display-source-picker.js';
 
 const DESCRIPTOR = {
     version: 1,
@@ -46,7 +47,7 @@ function source(id, name, details = {}) {
 
 function registerHarness({
     sources = [source('window:rustdesk:0', 'RustDesk')],
-    showMessageBox = async () => ({ response: 0 }),
+    chooseSource = async ({ sources: choices }) => choices[0] || null,
     excludeSource = null,
     pipeWirePortal = false,
     getSources = null
@@ -78,17 +79,18 @@ function registerHarness({
             return this.sources;
         }
     };
-    const dialog = {
+    const picker = {
         calls: [],
-        async showMessageBox(...args) {
-            this.calls.push(args);
-            return await showMessageBox(...args);
+        async choose(options) {
+            this.calls.push(options);
+            return await chooseSource(options);
         }
     };
     const registration = registerDesktopSharingIpc({
         ipcMain,
         desktopCapturer,
-        dialog,
+        chooseSource: (options) => picker.choose(options),
+        pickerCoordinator: createDisplaySourcePickerCoordinator(),
         auth: (event) => event.owner === owner ? owner : null,
         generation: () => ownerGeneration,
         broker,
@@ -102,7 +104,7 @@ function registerHarness({
         event: fakeEvent(owner),
         broker,
         desktopCapturer,
-        dialog,
+        picker,
         registration,
         setGeneration(value) {
             ownerGeneration = value;
@@ -112,19 +114,16 @@ function registerHarness({
 
 test('desktop IPC picker defaults to Cancel and distinguishes cancel from unavailable', async () => {
     const cancelled = registerHarness({
-        showMessageBox: async (_owner, options) => ({
-            response: options.cancelId
-        })
+        chooseSource: async () => null
     });
     const chooseCancelled = cancelled.ipcMain.handlers.get(DESKTOP_SHARING_IPC.choose);
     const result = await chooseCancelled(cancelled.event, {
         descriptor: DESCRIPTOR,
         mode: 'window'
     });
-    const options = cancelled.dialog.calls[0][1];
-    assert.equal(options.defaultId, options.cancelId);
-    assert.equal(options.buttons.at(-1), 'Cancel');
-    assert.match(options.detail, /Everything visible inside the selected source/);
+    const options = cancelled.picker.calls[0];
+    assert.equal(options.target, 'Grid');
+    assert.match(options.privacyMessage, /Everything visible inside the selected source/);
     assert.deepEqual(result, {
         selected: false,
         cancelled: true,
@@ -281,20 +280,27 @@ test('window selections authorize one capture and then require a fresh choice', 
 });
 
 test('desktop IPC rejects a picker result after renderer generation changes', async () => {
-    let finishDialog;
+    let pickerSignal;
+    let pickerCalls = 0;
     const harness = registerHarness({
-        showMessageBox: () => new Promise((resolve) => {
-            finishDialog = resolve;
-        })
+        chooseSource: ({ sources, signal }) => {
+            pickerCalls++;
+            if (pickerCalls > 1) return Promise.resolve(sources[0]);
+            return new Promise((resolve) => {
+                pickerSignal = signal;
+                signal.addEventListener('abort', () => resolve(null), { once: true });
+            });
+        }
     });
     const choose = harness.ipcMain.handlers.get(DESKTOP_SHARING_IPC.choose);
     const pending = choose(harness.event, {
         descriptor: DESCRIPTOR,
         mode: 'window'
     });
-    await Promise.resolve();
+    while (!pickerSignal) await Promise.resolve();
     harness.setGeneration(4);
-    finishDialog({ response: 0 });
+    assert.equal(harness.registration.releaseGeneration(harness.owner, 4), 0);
+    assert.equal(pickerSignal.aborted, true);
 
     assert.deepEqual(await pending, {
         selected: false,
@@ -302,18 +308,23 @@ test('desktop IPC rejects a picker result after renderer generation changes', as
         reason: 'stale'
     });
     assert.equal(harness.registration.selections.size, 0);
+    assert.equal((await choose(harness.event, {
+        descriptor: DESCRIPTOR,
+        mode: 'window'
+    })).selected, true,
+    'retiring the stale generation releases the owner-wide picker lease');
     harness.registration.dispose();
 });
 
-test('one owner cannot stack native pickers across different share descriptors', async () => {
+test('one owner cannot stack source pickers across different share descriptors', async () => {
     let finishFirst;
-    let dialogCount = 0;
+    let pickerCount = 0;
     const harness = registerHarness({
-        showMessageBox: () => {
-            dialogCount++;
-            if (dialogCount > 1) return Promise.resolve({ response: 0 });
+        chooseSource: ({ sources }) => {
+            pickerCount++;
+            if (pickerCount > 1) return Promise.resolve(sources[0]);
             return new Promise((resolve) => {
-                finishFirst = resolve;
+                finishFirst = () => resolve(sources[0]);
             });
         }
     });
@@ -332,9 +343,9 @@ test('one owner cannot stack native pickers across different share descriptors',
         reason: 'busy',
         message: 'A source picker is already open for this Grid window'
     });
-    assert.equal(dialogCount, 1);
+    assert.equal(pickerCount, 1);
 
-    finishFirst({ response: 0 });
+    finishFirst();
     const selected = await first;
     assert.equal(selected.selected, true);
     assert.equal(harness.registration.selections.current({
@@ -346,7 +357,50 @@ test('one owner cannot stack native pickers across different share descriptors',
         descriptor: OTHER_DESCRIPTOR,
         mode: 'window'
     })).selected, true, 'the owner mutex is released after the first picker settles');
-    assert.equal(dialogCount, 2);
+    assert.equal(pickerCount, 2);
+    harness.registration.dispose();
+});
+
+test('picker cancellation is fenced to the exact desktop-share descriptor', async () => {
+    let pickerSignal;
+    let pickerCalls = 0;
+    const harness = registerHarness({
+        chooseSource: ({ sources, signal }) => {
+            pickerCalls++;
+            if (pickerCalls > 1) return Promise.resolve(sources[0]);
+            return new Promise((resolve) => {
+                pickerSignal = signal;
+                signal.addEventListener('abort', () => resolve(null), { once: true });
+            });
+        }
+    });
+    const choose = harness.ipcMain.handlers.get(DESKTOP_SHARING_IPC.choose);
+    const cancelPicker = harness.ipcMain.handlers.get(
+        DESKTOP_SHARING_IPC.cancelPicker
+    );
+    const pending = choose(harness.event, {
+        descriptor: DESCRIPTOR,
+        mode: 'window'
+    });
+    while (!pickerSignal) await Promise.resolve();
+
+    assert.deepEqual(await cancelPicker(harness.event, {
+        descriptor: OTHER_DESCRIPTOR
+    }), { cancelled: false });
+    assert.equal(pickerSignal.aborted, false);
+    assert.deepEqual(await cancelPicker(harness.event, {
+        descriptor: DESCRIPTOR
+    }), { cancelled: true });
+    assert.equal(pickerSignal.aborted, true);
+    assert.deepEqual(await pending, {
+        selected: false,
+        cancelled: true,
+        reason: 'stale'
+    });
+    assert.equal((await choose(harness.event, {
+        descriptor: OTHER_DESCRIPTOR,
+        mode: 'window'
+    })).selected, true, 'exact cancellation releases the owner-wide picker lease');
     harness.registration.dispose();
 });
 
@@ -404,8 +458,29 @@ test('screen identity is bound to the native display id after choice and before 
 });
 
 test('source liveness rejects closed, renamed, or newly excluded window handles', async () => {
+    const sharedPrefix = 'R'.repeat(120);
+    const renamedDuringPicker = registerHarness({
+        getSources: async (_options, call) => [
+            source(
+                'window:rustdesk:0',
+                `${sharedPrefix}${call === 1 ? ' first' : ' second'}`
+            )
+        ]
+    });
+    const chooseRenamed = renamedDuringPicker.ipcMain.handlers.get(
+        DESKTOP_SHARING_IPC.choose
+    );
+    assert.equal((await chooseRenamed(renamedDuringPicker.event, {
+        descriptor: DESCRIPTOR,
+        mode: 'window'
+    })).reason, 'source-changed',
+    'a long same-prefix rename is detected after the picker');
+    renamedDuringPicker.registration.dispose();
+
     let excluded = false;
+    const preparePrefix = 'P'.repeat(120);
     const harness = registerHarness({
+        sources: [source('window:rustdesk:0', `${preparePrefix} first`)],
         excludeSource: () => excluded
     });
     const choose = harness.ipcMain.handlers.get(DESKTOP_SHARING_IPC.choose);
@@ -417,7 +492,7 @@ test('source liveness rejects closed, renamed, or newly excluded window handles'
     assert.equal(selected.selected, true);
 
     harness.desktopCapturer.sources = [
-        source('window:rustdesk:0', 'Different window')
+        source('window:rustdesk:0', `${preparePrefix} second`)
     ];
     assert.deepEqual(await prepare(harness.event, {
         descriptor: DESCRIPTOR,
@@ -474,6 +549,7 @@ test('every desktop-sharing IPC verb rejects an unauthorized sender', async () =
     const unauthorized = fakeEvent({ isDestroyed: () => false });
     const calls = [
         [DESKTOP_SHARING_IPC.choose, { descriptor: DESCRIPTOR, mode: 'window' }],
+        [DESKTOP_SHARING_IPC.cancelPicker, { descriptor: DESCRIPTOR }],
         [DESKTOP_SHARING_IPC.current, { descriptor: DESCRIPTOR }],
         [DESKTOP_SHARING_IPC.prepare, {
             descriptor: DESCRIPTOR,

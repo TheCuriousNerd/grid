@@ -13,6 +13,7 @@ const SOURCE_TYPES = new Set(['screen', 'window']);
 const MAX_SOURCE_ID_LENGTH = 512;
 const MAX_SOURCE_DISPLAY_ID_LENGTH = 256;
 const MAX_SOURCE_LABEL_LENGTH = 120;
+const MAX_SOURCE_TITLE_FINGERPRINT_LENGTH = 4096;
 
 export function isDesktopSharingOpaqueId(value) {
     return typeof value === 'string' && OPAQUE_ID_RE.test(value);
@@ -79,6 +80,14 @@ function cleanSourceLabel(value, fallback) {
     return label || fallback;
 }
 
+function sourceTitleFingerprint(source) {
+    const title = source?.name;
+    return typeof title === 'string'
+        && title.length <= MAX_SOURCE_TITLE_FINGERPRINT_LENGTH
+        ? title
+        : null;
+}
+
 /**
  * Normalize and bound Electron's source list before it reaches native UI.
  * Returned entries are main-process-only because `source` still contains its
@@ -87,7 +96,8 @@ function cleanSourceLabel(value, fallback) {
 export function filterDesktopSharingSources(sources, {
     mode = 'all',
     excludeSource = null,
-    maxSources = DESKTOP_SHARING_MAX_PICKER_SOURCES
+    maxSources = DESKTOP_SHARING_MAX_PICKER_SOURCES,
+    requireDisplayId = true
 } = {}) {
     const allowed = new Set(desktopSharingSourceTypes(mode));
     if (!allowed.size || !Array.isArray(sources)) return [];
@@ -100,10 +110,12 @@ export function filterDesktopSharingSources(sources, {
     for (const source of sources) {
         const type = desktopSharingSourceType(source);
         if (!type || !allowed.has(type) || seen.has(source.id)) continue;
+        const titleFingerprint = sourceTitleFingerprint(source);
+        if (titleFingerprint === null) continue;
         const displayId = type === 'screen'
             ? desktopSharingSourceDisplayId(source)
             : null;
-        if (type === 'screen' && !displayId) continue;
+        if (type === 'screen' && requireDisplayId !== false && !displayId) continue;
         let excluded = false;
         if (typeof excludeSource === 'function') {
             try {
@@ -119,6 +131,7 @@ export function filterDesktopSharingSources(sources, {
         result.push({
             source,
             type,
+            titleFingerprint,
             ...(displayId ? { displayId } : {}),
             label: cleanSourceLabel(
                 source.name,
@@ -215,6 +228,7 @@ export function createDesktopSharingSelectionRegistry({
             sourceType: record.sourceType,
             mode: record.mode,
             label: record.label,
+            titleFingerprint: record.titleFingerprint,
             ...(record.displayId ? { displayId: record.displayId } : {})
         }
         : null;
@@ -238,11 +252,13 @@ export function createDesktopSharingSelectionRegistry({
             const displayId = sourceType === 'screen'
                 ? desktopSharingSourceDisplayId(source)
                 : null;
+            const titleFingerprint = sourceTitleFingerprint(source);
             if (owner === null || owner === undefined
                 || !Number.isSafeInteger(ownerGeneration) || ownerGeneration < 0
                 || !parsed || !normalizedMode
                 || !SOURCE_TYPES.has(sourceType)
                 || !source || desktopSharingSourceType(source) !== sourceType
+                || titleFingerprint === null
                 || (sourceType === 'screen' && !displayId)
                 || (normalizedMode !== 'all' && normalizedMode !== sourceType)) {
                 return null;
@@ -265,6 +281,7 @@ export function createDesktopSharingSelectionRegistry({
                 mode: normalizedMode,
                 source,
                 sourceType,
+                titleFingerprint,
                 displayId,
                 label: cleanSourceLabel(
                     label,

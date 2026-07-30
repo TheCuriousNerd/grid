@@ -1,5 +1,13 @@
 import crypto from 'crypto';
-import { app, BrowserWindow, desktopCapturer, dialog, ipcMain, session } from 'electron';
+import {
+    app,
+    BrowserWindow,
+    desktopCapturer,
+    dialog,
+    ipcMain,
+    session,
+    webContents
+} from 'electron';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
@@ -27,6 +35,11 @@ import {
     createBrowsedSessionHardener,
     supportsBrowsedDisplayLoopback
 } from './browser-session.js';
+import { createBrowsedDisplayMediaRequester } from './browsed-display-capture.js';
+import {
+    chooseDisplaySource,
+    createDisplaySourcePickerCoordinator
+} from './display-source-picker.js';
 import {
     configureWebAuthnPlatformAuthenticator,
     installWebAuthnAccountPicker
@@ -59,6 +72,9 @@ const releaseFeedConfig = (() => {
 })();
 
 const isViteRendererDev = process.env.npm_lifecycle_event === 'electron';
+const pipeWirePortal = process.platform === 'linux'
+    && (String(process.env.XDG_SESSION_TYPE || '').toLowerCase() === 'wayland'
+        || Boolean(process.env.WAYLAND_DISPLAY));
 
 // Determine data directory: use project folder for dev, App Support for production
 const isDevLocalData = process.env.DEV_LOCAL_DATA === 'true';
@@ -93,8 +109,29 @@ const missingFileJobsByWindow = new Map();
 const gridWindowGenerations = new Map();
 const gridWindowBrowserProfiles = new WeakMap();
 const displayCaptureBroker = createDisplayCaptureBroker();
+const displaySourcePickerCoordinator = createDisplaySourcePickerCoordinator();
 let desktopSharing = null;
 const browserProfileForWindow = (win) => gridWindowBrowserProfiles.get(win) || null;
+
+// Sharing Grid itself recursively is almost always an accidental
+// hall-of-mirrors and may expose another local profile window. A whole display
+// can still contain Grid when the user explicitly chooses it.
+const isGridOwnedWindowSource = (source, { type } = {}) => {
+    if (type !== 'window') return false;
+    // BrowserWindow.getAllWindows() is process-local, so this also covers
+    // Grid-owned external browser shells without excluding unrelated Electron
+    // applications.
+    for (const win of BrowserWindow.getAllWindows()) {
+        try {
+            if (!win.isDestroyed() && win.getMediaSourceId?.() === source?.id) {
+                return true;
+            }
+        } catch {
+            // A closing Grid window is already unusable as a source.
+        }
+    }
+    return false;
+};
 
 function browsedMediaName(mediaTypes = []) {
     const microphone = mediaTypes.includes('audio');
@@ -132,43 +169,16 @@ async function requestBrowsedMediaPermission({
     return result.response === 0;
 }
 
-async function requestBrowsedDisplayMedia({ origin, request, context = 'browser' }) {
-    if (typeof origin !== 'string' || origin === '') return null;
-    const audioRequested = request?.audioRequested === true;
-    const shareSystemAudio = audioRequested && supportsBrowsedDisplayLoopback();
-    const sources = await desktopCapturer.getSources({
-        types: ['screen'],
-        thumbnailSize: { width: 0, height: 0 }
-    });
-    if (!sources.length) return null;
-    const shared = context === 'shared browser';
-    const buttons = [...sources.map((source) => source.name), 'Cancel'];
-    const cancelId = buttons.length - 1;
-    const parent = BrowserWindow.getFocusedWindow();
-    const options = {
-        type: 'question',
-        buttons,
-        defaultId: cancelId,
-        cancelId,
-        noLink: true,
-        title: 'Share your screen',
-        message: `Choose a screen to share with ${origin}`,
-        detail: `${shared ? 'This request came from a shared browser. ' : ''}`
-            + 'Nothing is shared until you choose a screen.'
-            + (shareSystemAudio
-                ? ' The selected screen will include system audio.'
-                : audioRequested ? ' System audio is unavailable on this platform.' : '')
-    };
-    const result = parent && !parent.isDestroyed()
-        ? await dialog.showMessageBox(parent, options)
-        : await dialog.showMessageBox(options);
-    const source = sources[result.response];
-    if (!source) return null;
-    return {
-        video: source,
-        ...(shareSystemAudio ? { audio: 'loopback' } : {})
-    };
-}
+const requestBrowsedDisplayMedia = createBrowsedDisplayMediaRequester({
+    BrowserWindowClass: BrowserWindow,
+    webContentsModule: webContents,
+    desktopCapturer,
+    chooseSource: (options) => chooseDisplaySource(BrowserWindow, options),
+    pickerCoordinator: displaySourcePickerCoordinator,
+    excludeSource: isGridOwnedWindowSource,
+    supportsLoopback: supportsBrowsedDisplayLoopback,
+    pipeWirePortal
+});
 
 // One hardener for the whole app, so its per-partition memo is shared by every
 // browsed-content surface.
@@ -180,6 +190,8 @@ const hardenBrowsedSession = createBrowsedSessionHardener({
     userAgentProducts: [app.getName()],
     requestMediaPermission: requestBrowsedMediaPermission,
     requestDisplayMedia: requestBrowsedDisplayMedia,
+    configureDisplayCaptureSession: (ses, options) =>
+        displayCaptureBroker.configureSession(ses, options),
     // Passkeys: without this picker, an authenticator holding two accounts
     // for one site has the whole sign-in cancelled (see browser-webauthn.js).
     prepare: (ses) => installWebAuthnAccountPicker(ses)
@@ -509,35 +521,16 @@ app.whenReady().then(async () => {
     desktopSharing = registerDesktopSharingIpc({
         ipcMain,
         desktopCapturer,
-        dialog,
+        chooseSource: (options) => chooseDisplaySource(BrowserWindow, options),
+        pickerCoordinator: displaySourcePickerCoordinator,
         auth: authorizedGridWindow,
         generation: gridWindowGeneration,
         broker: displayCaptureBroker,
         // PipeWire's getSources call is itself a one-source portal picker.
         // The macOS/Windows catalog + Grid confirmation + live recheck flow
         // would prompt twice and cannot safely re-identify that portal source.
-        pipeWirePortal: process.platform === 'linux'
-            && (String(process.env.XDG_SESSION_TYPE || '').toLowerCase() === 'wayland'
-                || Boolean(process.env.WAYLAND_DISPLAY)),
-        // Sharing Grid itself recursively is almost always an accidental
-        // hall-of-mirrors and may expose another local profile window. A whole
-        // display can still contain Grid when the user explicitly chooses it.
-        excludeSource(source, { type } = {}) {
-            if (type !== 'window') return false;
-            // BrowserWindow.getAllWindows() is process-local, so this also
-            // covers Grid-owned external browser shells without excluding
-            // unrelated Electron applications.
-            for (const win of BrowserWindow.getAllWindows()) {
-                try {
-                    if (!win.isDestroyed() && win.getMediaSourceId?.() === source?.id) {
-                        return true;
-                    }
-                } catch {
-                    // A closing Grid window is already unusable as a source.
-                }
-            }
-            return false;
-        }
+        pipeWirePortal,
+        excludeSource: isGridOwnedWindowSource
     });
     setupRustDeskIntegration({ ipcMain, authorizedGridWindow });
 

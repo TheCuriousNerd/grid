@@ -59,19 +59,22 @@ Duplicating an anchor creates a fresh descriptor and no source selection.
 
 ## Capture boundary
 
-Shared browsers and Screen Share use one display-capture broker for Grid's
-renderer session. Electron exposes only one `setDisplayMediaRequestHandler` per
-session, so installing independent permissive handlers would let the last
-feature overwrite the first feature's policy.
+Shared browsers and Screen Share use one display-capture broker across
+Electron sessions. Electron exposes only one `setDisplayMediaRequestHandler`
+per session, so the broker is the sole owner: an exact short-lived Grid grant
+wins when one exists, an authorized browsed session may use its site picker as
+a fallback, and every other request is denied.
 
 Each capture follows this path:
 
-1. A user gesture opens a native, default-Cancel source picker.
+1. A user gesture opens Grid's sandboxed thumbnail source picker.
    One Grid window may have only one picker open at a time, even across
-   different Screen Share panels.
+   different Screen Share panels and browsed-page requests.
 2. Electron enumerates the requested `window`, `screen`, or combined source
    class and excludes Grid's own application windows from window capture.
-   Displays without a stable, bounded Electron `display_id` fail closed.
+   Persistent Screen Share displays without a stable, bounded Electron
+   `display_id` fail closed. A site's one-shot choice is instead revalidated
+   immediately and never becomes a reusable selection.
 3. The chosen raw `DesktopCapturerSource.id` stays in the main process.
 4. Immediately before `getDisplayMedia()`, the preload asks main to prepare the
    opaque selection.

@@ -12,6 +12,7 @@ import {
 
 export const DESKTOP_SHARING_IPC = Object.freeze({
     choose: 'grid:desktop-sharing-choose',
+    cancelPicker: 'grid:desktop-sharing-cancel-picker',
     current: 'grid:desktop-sharing-current',
     prepare: 'grid:desktop-sharing-prepare',
     release: 'grid:desktop-sharing-release'
@@ -19,17 +20,6 @@ export const DESKTOP_SHARING_IPC = Object.freeze({
 
 function descriptorFromPayload(payload) {
     return parseDesktopSharingDescriptor(payload?.descriptor || payload);
-}
-
-function pickerButtons(entries) {
-    const counts = new Map();
-    return entries.map((entry) => {
-        const prefix = entry.type === 'screen' ? 'Screen' : 'Window';
-        const base = `${prefix}: ${entry.label}`;
-        const occurrence = (counts.get(base) || 0) + 1;
-        counts.set(base, occurrence);
-        return occurrence === 1 ? base : `${base} (${occurrence})`;
-    });
 }
 
 function rendererSelection(selection, {
@@ -66,7 +56,8 @@ function rendererSelection(selection, {
 export function registerDesktopSharingIpc({
     ipcMain,
     desktopCapturer,
-    dialog,
+    chooseSource,
+    pickerCoordinator,
     auth,
     generation,
     broker,
@@ -77,7 +68,8 @@ export function registerDesktopSharingIpc({
 } = {}) {
     if (typeof ipcMain?.handle !== 'function'
         || typeof desktopCapturer?.getSources !== 'function'
-        || typeof dialog?.showMessageBox !== 'function'
+        || typeof chooseSource !== 'function'
+        || typeof pickerCoordinator?.run !== 'function'
         || typeof auth !== 'function'
         || typeof generation !== 'function'
         || typeof broker?.prepare !== 'function'
@@ -87,7 +79,36 @@ export function registerDesktopSharingIpc({
     const selections = registry || createDesktopSharingSelectionRegistry({
         createSelectionId
     });
-    const pendingPickers = new WeakMap();
+    const activePickers = new WeakMap();
+    const activePickerTokens = new Set();
+
+    const withPickerAbort = async (context, task) => {
+        const token = {
+            owner: context.owner,
+            ownerGeneration: context.ownerGeneration,
+            descriptor: context.descriptor,
+            controller: new AbortController()
+        };
+        activePickers.set(context.owner, token);
+        activePickerTokens.add(token);
+        try {
+            return await task(token.controller.signal);
+        } finally {
+            if (activePickers.get(context.owner) === token) {
+                activePickers.delete(context.owner);
+            }
+            activePickerTokens.delete(token);
+        }
+    };
+
+    const abortOwnerPicker = (owner, shouldAbort = () => true) => {
+        const token = activePickers.get(owner);
+        if (!token || !shouldAbort(token)) return false;
+        activePickers.delete(owner);
+        activePickerTokens.delete(token);
+        token.controller.abort();
+        return true;
+    };
 
     const contextFor = (event, payload) => {
         const owner = auth(event);
@@ -118,149 +139,153 @@ export function registerDesktopSharingIpc({
                 message: 'Linux PipeWire sharing needs Grid’s dedicated portal flow'
             });
         }
-        if (pendingPickers.has(context.owner)) {
+        const chooseTask = async (pickerSignal) => {
+            if (pickerSignal.aborted) {
+                return rendererSelection(null, { cancelled: true, reason: 'stale' });
+            }
+            const expectedSelectionId = selections.current(context)?.selectionId || null;
+            const mode = normalizeDesktopSharingMode(payload.mode, 'all');
+            const types = desktopSharingSourceTypes(mode);
+            let entries;
+            try {
+                const sources = await desktopCapturer.getSources({
+                    types,
+                    thumbnailSize: { width: 320, height: 180 },
+                    fetchWindowIcons: true
+                });
+                if (pickerSignal.aborted || !ownerStillCurrent(context)) {
+                    return rendererSelection(null, { cancelled: true, reason: 'stale' });
+                }
+                entries = filterDesktopSharingSources(sources, {
+                    mode,
+                    excludeSource: typeof excludeSource === 'function'
+                        ? (source, details) => excludeSource(source, {
+                            ...details,
+                            owner: context.owner
+                        })
+                        : null
+                });
+            } catch {
+                if (pickerSignal.aborted || !ownerStillCurrent(context)) {
+                    return rendererSelection(null, { cancelled: true, reason: 'stale' });
+                }
+                throw new Error('Could not enumerate shareable screens and windows');
+            }
+            if (!entries.length) {
+                return rendererSelection(null, {
+                    reason: 'unavailable',
+                    message: 'No capturable screens or windows are available'
+                });
+            }
+
+            let selectedSource;
+            try {
+                selectedSource = await chooseSource({
+                    parent: context.owner,
+                    sources: entries.map((entry) => entry.source),
+                    target: 'Grid',
+                    privacyMessage: 'Everything visible inside the selected source can be shared with authorized viewers.',
+                    signal: pickerSignal
+                });
+            } catch {
+                if (pickerSignal.aborted || !ownerStillCurrent(context)) {
+                    return rendererSelection(null, { cancelled: true, reason: 'stale' });
+                }
+                throw new Error('Could not open the screen-sharing picker');
+            }
+            if (pickerSignal.aborted || !ownerStillCurrent(context)) {
+                return rendererSelection(null, { cancelled: true, reason: 'stale' });
+            }
+            const entry = entries.find((candidate) => candidate.source === selectedSource);
+            if (!entry) {
+                return rendererSelection(null, { cancelled: true, reason: 'cancelled' });
+            }
+            const currentSelectionId = selections.current(context)?.selectionId || null;
+            if (currentSelectionId !== expectedSelectionId) {
+                return rendererSelection(null, { cancelled: true, reason: 'stale' });
+            }
+
+            // The picker may stay open while windows close, rename, or reuse an
+            // OS handle. Re-enumerate and require the exact id/type/title
+            // fingerprint before minting a renderer capability.
+            let liveEntries;
+            try {
+                const liveSources = await desktopCapturer.getSources({
+                    types,
+                    thumbnailSize: { width: 0, height: 0 },
+                    fetchWindowIcons: false
+                });
+                if (pickerSignal.aborted || !ownerStillCurrent(context)) {
+                    return rendererSelection(null, { cancelled: true, reason: 'stale' });
+                }
+                liveEntries = filterDesktopSharingSources(liveSources, {
+                    mode,
+                    excludeSource: typeof excludeSource === 'function'
+                        ? (source, details) => excludeSource(source, {
+                            ...details,
+                            owner: context.owner
+                        })
+                        : null
+                });
+            } catch {
+                if (pickerSignal.aborted || !ownerStillCurrent(context)) {
+                    return rendererSelection(null, { cancelled: true, reason: 'stale' });
+                }
+                return rendererSelection(null, {
+                    reason: 'unavailable',
+                    message: 'The selected source could not be verified'
+                });
+            }
+            const liveEntry = liveEntries.find((candidate) => (
+                candidate.source?.id === entry.source?.id
+                && candidate.type === entry.type
+                && candidate.titleFingerprint === entry.titleFingerprint
+                && (entry.type !== 'screen'
+                    || candidate.displayId === entry.displayId)
+            ));
+            if (!liveEntry) {
+                return rendererSelection(null, {
+                    reason: 'source-changed',
+                    message: 'The selected source changed or closed. Choose it again.'
+                });
+            }
+            if ((selections.current(context)?.selectionId || null) !== expectedSelectionId) {
+                return rendererSelection(null, { cancelled: true, reason: 'stale' });
+            }
+            const selection = selections.select({
+                ...context,
+                mode,
+                source: liveEntry.source,
+                sourceType: liveEntry.type,
+                label: liveEntry.label
+            });
+            if (!selection) throw new Error('Too many desktop shares are selected');
+            return rendererSelection(selection);
+        };
+        const coordinated = await pickerCoordinator.run(
+            context.owner,
+            () => withPickerAbort(context, chooseTask)
+        );
+        if (!coordinated.acquired) {
             return rendererSelection(null, {
                 reason: 'busy',
                 message: 'A source picker is already open for this Grid window'
             });
         }
-        const pickerToken = {};
-        pendingPickers.set(context.owner, pickerToken);
-        const chooseTask = (async () => {
-        const expectedSelectionId = selections.current(context)?.selectionId || null;
-        const mode = normalizeDesktopSharingMode(payload.mode, 'all');
-        const types = desktopSharingSourceTypes(mode);
-        let entries;
-        try {
-            const sources = await desktopCapturer.getSources({
-                types,
-                thumbnailSize: { width: 0, height: 0 },
-                fetchWindowIcons: false
-            });
-            if (!ownerStillCurrent(context)) {
-                return rendererSelection(null, { cancelled: true, reason: 'stale' });
-            }
-            entries = filterDesktopSharingSources(sources, {
-                mode,
-                excludeSource: typeof excludeSource === 'function'
-                    ? (source, details) => excludeSource(source, {
-                        ...details,
-                        owner: context.owner
-                    })
-                    : null
-            });
-        } catch {
-            if (!ownerStillCurrent(context)) {
-                return rendererSelection(null, { cancelled: true, reason: 'stale' });
-            }
-            throw new Error('Could not enumerate shareable screens and windows');
-        }
-        if (!entries.length) {
-            return rendererSelection(null, {
-                reason: 'unavailable',
-                message: 'No capturable screens or windows are available'
-            });
-        }
+        return coordinated.value;
+    });
 
-        const buttons = [...pickerButtons(entries), 'Cancel'];
-        const cancelId = buttons.length - 1;
-        const options = {
-            type: 'question',
-            buttons,
-            defaultId: cancelId,
-            cancelId,
-            noLink: true,
-            title: 'Share a screen or window',
-            message: mode === 'screen'
-                ? 'Choose a screen to share in Grid'
-                : mode === 'window'
-                    ? 'Choose a window to share in Grid'
-                    : 'Choose a screen or window to share in Grid',
-            detail: 'Everything visible inside the selected source can be shared with authorized viewers. Nothing is shared until you choose it.'
-        };
-
-        let choice;
-        try {
-            choice = await dialog.showMessageBox(context.owner, options);
-        } catch {
-            if (!ownerStillCurrent(context)) {
-                return rendererSelection(null, { cancelled: true, reason: 'stale' });
-            }
-            throw new Error('Could not open the screen-sharing picker');
-        }
-        if (!ownerStillCurrent(context)) {
-            return rendererSelection(null, { cancelled: true, reason: 'stale' });
-        }
-        const entry = entries[choice?.response];
-        if (!entry) {
-            return rendererSelection(null, { cancelled: true, reason: 'cancelled' });
-        }
-        const currentSelectionId = selections.current(context)?.selectionId || null;
-        if (currentSelectionId !== expectedSelectionId) {
-            return rendererSelection(null, { cancelled: true, reason: 'stale' });
-        }
-
-        // The native dialog may stay open while windows close, rename, or reuse
-        // an OS handle. Re-enumerate and require the exact id/type/label
-        // fingerprint before minting a renderer capability.
-        let liveEntries;
-        try {
-            const liveSources = await desktopCapturer.getSources({
-                types,
-                thumbnailSize: { width: 0, height: 0 },
-                fetchWindowIcons: false
-            });
-            if (!ownerStillCurrent(context)) {
-                return rendererSelection(null, { cancelled: true, reason: 'stale' });
-            }
-            liveEntries = filterDesktopSharingSources(liveSources, {
-                mode,
-                excludeSource: typeof excludeSource === 'function'
-                    ? (source, details) => excludeSource(source, {
-                        ...details,
-                        owner: context.owner
-                    })
-                    : null
-            });
-        } catch {
-            return rendererSelection(null, {
-                reason: 'unavailable',
-                message: 'The selected source could not be verified'
-            });
-        }
-        const liveEntry = liveEntries.find((candidate) => (
-            candidate.source?.id === entry.source?.id
-            && candidate.type === entry.type
-            && candidate.label === entry.label
-            && (entry.type !== 'screen'
-                || candidate.displayId === entry.displayId)
-        ));
-        if (!liveEntry) {
-            return rendererSelection(null, {
-                reason: 'source-changed',
-                message: 'The selected source changed or closed. Choose it again.'
-            });
-        }
-        if ((selections.current(context)?.selectionId || null) !== expectedSelectionId) {
-            return rendererSelection(null, { cancelled: true, reason: 'stale' });
-        }
-        const selection = selections.select({
-            ...context,
-            mode,
-            source: liveEntry.source,
-            sourceType: liveEntry.type,
-            label: liveEntry.label
-        });
-        if (!selection) throw new Error('Too many desktop shares are selected');
-        return rendererSelection(selection);
-        })();
-        try {
-            return await chooseTask;
-        } finally {
-            if (pendingPickers.get(context.owner) === pickerToken) {
-                pendingPickers.delete(context.owner);
-            }
-        }
+    ipcMain.handle(DESKTOP_SHARING_IPC.cancelPicker, (event, payload = {}) => {
+        const context = contextFor(event, payload);
+        const cancelled = abortOwnerPicker(
+            context.owner,
+            (token) => (
+                token.ownerGeneration === context.ownerGeneration
+                && token.descriptor.shareId === context.descriptor.shareId
+                && token.descriptor.generation === context.descriptor.generation
+            )
+        );
+        return { cancelled };
     });
 
     ipcMain.handle(DESKTOP_SHARING_IPC.current, (event, payload = {}) => {
@@ -314,7 +339,7 @@ export function registerDesktopSharingIpc({
         const liveEntry = entries.find((candidate) => (
             candidate.source?.id === selected.source?.id
             && candidate.type === selected.sourceType
-            && candidate.label === selected.label
+            && candidate.titleFingerprint === selected.titleFingerprint
             && (selected.sourceType !== 'screen'
                 || candidate.displayId === selected.displayId)
         ));
@@ -377,14 +402,24 @@ export function registerDesktopSharingIpc({
         selections,
 
         releaseOwner(owner) {
+            abortOwnerPicker(owner);
             return selections.releaseOwner(owner);
         },
 
         releaseGeneration(owner, currentGeneration) {
+            abortOwnerPicker(
+                owner,
+                (token) => token.ownerGeneration !== currentGeneration
+            );
             return selections.releaseGeneration(owner, currentGeneration);
         },
 
         dispose() {
+            for (const token of [...activePickerTokens]) {
+                activePickers.delete(token.owner);
+                activePickerTokens.delete(token);
+                token.controller.abort();
+            }
             for (const channel of Object.values(DESKTOP_SHARING_IPC)) {
                 ipcMain.removeHandler?.(channel);
             }

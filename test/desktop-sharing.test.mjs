@@ -790,9 +790,14 @@ test('stale Screen Share disposal cannot release a replacement selection', async
     const oldRegistration = {};
     const replacementRegistration = {};
     const released = [];
+    const cancelled = [];
     const previousDesktop = globalThis.gridDesktop;
     globalThis.gridDesktop = {
         desktopShare: {
+            async cancelPicker(...args) {
+                cancelled.push(args);
+                return { cancelled: true };
+            },
             async release(...args) {
                 released.push(args);
                 return { released: true };
@@ -819,6 +824,7 @@ test('stale Screen Share disposal cannot release a replacement selection', async
     options.onDispose();
     await Promise.resolve();
     assert.equal(released.length, 0);
+    assert.equal(cancelled.length, 0);
     assert.equal(desktops.localShares.get(descriptor.shareId).registration,
         replacementRegistration);
     globalThis.gridDesktop = previousDesktop;
@@ -848,6 +854,7 @@ test('a delayed current lookup cannot replace a newly chosen source', async (t) 
     globalThis.gridDesktop = {
         desktopShare: {
             choose: async () => newSelection,
+            async cancelPicker() { return { cancelled: false }; },
             current: () => new Promise((resolve) => {
                 resolveCurrent = resolve;
             }),
@@ -920,6 +927,7 @@ test('a missing current capability makes a carried host inert', async (t) => {
     globalThis.gridDesktop = {
         desktopShare: {
             async choose() { return { selected: false, cancelled: true }; },
+            async cancelPicker() { return { cancelled: false }; },
             async current() { return { selected: false }; },
             async prepare() { return { prepared: false }; },
             async release() { return { released: false }; }
@@ -1025,10 +1033,15 @@ test('module reload releases unplaced 2D selections and carries only live anchor
     const desktop = createSharedBrowserDescriptor(() =>
         '22345678-1234-1234-1234-123456789012');
     const released = [];
+    const cancelled = [];
     const destroyedPanels = [];
     const previousDesktop = globalThis.gridDesktop;
     globalThis.gridDesktop = {
         desktopShare: {
+            async cancelPicker(descriptor) {
+                cancelled.push(descriptor.shareId);
+                return { cancelled: true };
+            },
             async release(descriptor, selectionId) {
                 released.push([descriptor.shareId, selectionId]);
                 return { released: true };
@@ -1076,6 +1089,7 @@ test('module reload releases unplaced 2D selections and carries only live anchor
         rustDesk: true
     }]);
     assert.deepEqual(released, [[desktop.shareId, 'selection_desktop_123']]);
+    assert.deepEqual(new Set(cancelled), new Set([placed.shareId, desktop.shareId]));
     assert.deepEqual(new Set(destroyedPanels), new Set([placed.shareId, desktop.shareId]));
     globalThis.gridDesktop = previousDesktop;
 });
@@ -1087,6 +1101,10 @@ test('module reload revokes a placed window source and carries an inert host', a
     const previousDesktop = globalThis.gridDesktop;
     globalThis.gridDesktop = {
         desktopShare: {
+            async cancelPicker(active) {
+                calls.push(['cancel-picker', active.shareId]);
+                return { cancelled: true };
+            },
             async release(active, selectionId) {
                 calls.push(['release', active.shareId, selectionId]);
                 return { released: false };
@@ -1137,6 +1155,8 @@ test('module reload revokes a placed window source and carries an inert host', a
     assert.ok(calls.some((entry) => entry[0] === 'surface' && entry[2] === null));
     assert.ok(calls.some((entry) => entry[0] === 'release'
         && entry[2] === 'selection_window_1234567890'));
+    assert.ok(calls.some((entry) => entry[0] === 'cancel-picker'
+        && entry[1] === descriptor.shareId));
     globalThis.gridDesktop = previousDesktop;
 });
 
@@ -1202,6 +1222,7 @@ test('core.desktops opens a public safe descriptor and registers mode-specific c
     globalThis.gridDesktop = {
         desktopShare: {
             async choose() {},
+            async cancelPicker() {},
             async current() {},
             async prepare() {},
             async release() {}

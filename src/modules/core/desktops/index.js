@@ -25,6 +25,7 @@ export const DESKTOP_SHARE_SIGNAL = Object.freeze({
 export function hasDesktopShareBridge(target = globalThis) {
     const bridge = target?.gridDesktop?.desktopShare;
     return typeof bridge?.choose === 'function'
+        && typeof bridge?.cancelPicker === 'function'
         && typeof bridge?.current === 'function'
         && typeof bridge?.prepare === 'function'
         && typeof bridge?.release === 'function';
@@ -53,6 +54,11 @@ export default {
                     registration,
                     { notify: !anchorStillLive }
                 );
+                if (removed) {
+                    void globalThis.gridDesktop?.desktopShare?.cancelPicker?.(
+                        descriptor
+                    );
+                }
                 const local = this.localShares?.get(descriptor.shareId);
                 if (removed
                     && !anchorStillLive
@@ -562,6 +568,9 @@ export default {
         // leave a later share transmitting.
         const releases = [];
         for (const local of this.localShares.values()) {
+            releases.push(Promise.resolve(
+                bridge?.cancelPicker?.(local.descriptor)
+            ).catch(() => {}));
             void this.manager?.setHostShareEnabled?.(
                 local.descriptor.shareId,
                 false,
@@ -603,6 +612,14 @@ export default {
 
     async onUnload(_grid, { reloading } = {}) {
         const manager = this.manager;
+        const bridge = globalThis.gridDesktop?.desktopShare;
+        // Module reload does not replace Electron's BrowserWindow generation,
+        // so explicitly retire every descriptor-owned picker before carrying
+        // any placed hosts into the replacement module.
+        await Promise.allSettled(
+            [...this.localShares.values()].map((local) =>
+                Promise.resolve(bridge?.cancelPicker?.(local.descriptor)))
+        );
         // Let any already-issued current() IPC resolve while its exact local
         // registration is still present. This prevents the old callback from
         // mistaking a placed-share reload handoff for terminal abandonment.
@@ -672,7 +689,7 @@ export default {
                 continue;
             }
             releases.push(Promise.resolve(
-                globalThis.gridDesktop?.desktopShare?.release?.(
+                bridge?.release?.(
                     descriptor,
                     selection.selectionId
                 )

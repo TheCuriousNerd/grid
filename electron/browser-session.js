@@ -172,6 +172,10 @@ export function createBrowsedSessionHardener({
     // DesktopCapturerSource. Main supplies both and returns the streams object
     // that Electron's display-media callback accepts.
     requestDisplayMedia = null,
+    // Electron permits only one display-media handler per Session. Main can
+    // supply the shared broker so exact Grid grants and ordinary website
+    // requests are multiplexed without either feature replacing the other.
+    configureDisplayCaptureSession = null,
     // Called once per fresh partition, after the policy above is installed.
     // This is where the caller attaches Electron-flavored extras this pure
     // module cannot know about (today: the WebAuthn account picker).
@@ -226,6 +230,17 @@ export function createBrowsedSessionHardener({
         ses.setPermissionRequestHandler?.((webContents, permission, callback, details = {}) => {
             if (allowed.has(permission)) {
                 callback(true);
+                return;
+            }
+            // Electron 43 reports a getDisplayMedia() permission request as
+            // `media` with an exact empty mediaTypes array before it invokes
+            // setDisplayMediaRequestHandler. Camera/microphone requests always
+            // name their device types, so this narrow shape can pass without
+            // bypassing the separate hardware prompt.
+            if (permission === 'media'
+                && Array.isArray(details.mediaTypes)
+                && details.mediaTypes.length === 0) {
+                callback(allowDisplayCapture && typeof requestDisplayMedia === 'function');
                 return;
             }
             // `media` covers camera AND microphone. Unknown media kinds fail
@@ -313,32 +328,52 @@ export function createBrowsedSessionHardener({
         // getDisplayMedia has its own source-selection path. Even on a surface
         // that permits it, the request needs a real user gesture and a local
         // picker decision before any DesktopCapturerSource crosses back.
-        ses.setDisplayMediaRequestHandler?.((request, callback) => {
+        const displayMediaFallback = ({ request } = {}) => {
             if (!allowDisplayCapture
                 || typeof requestDisplayMedia !== 'function'
                 || request?.userGesture !== true
                 || request?.videoRequested !== true) {
-                callback({});
-                return;
+                return null;
             }
             const origin = webOrigin(
                 request.securityOrigin,
                 request.frame?.url
             );
-            if (!origin) {
-                callback({});
-                return;
-            }
-            void Promise.resolve()
-                .then(() => requestDisplayMedia({
-                    origin,
-                    request,
-                    session: ses,
-                    context: permissionContext
-                }))
-                .then((streams) => callback(streams && typeof streams === 'object' ? streams : {}))
-                .catch(() => callback({}));
-        }, allowDisplayCapture ? { useSystemPicker: true } : undefined);
+            if (!origin) return null;
+            return requestDisplayMedia({
+                origin,
+                request,
+                session: ses,
+                context: permissionContext
+            });
+        };
+        if (typeof configureDisplayCaptureSession === 'function') {
+            configureDisplayCaptureSession(ses, {
+                fallback: displayMediaFallback
+            });
+        } else {
+            // The broker is optional for this pure module's isolated tests and
+            // embedders. Explicitly disable Electron's experimental macOS
+            // system picker: when available it bypasses this handler entirely.
+            ses.setDisplayMediaRequestHandler?.((request, callback) => {
+                let result;
+                try {
+                    result = displayMediaFallback({ request });
+                } catch {
+                    callback({});
+                    return;
+                }
+                if (!result) {
+                    callback({});
+                    return;
+                }
+                void Promise.resolve(result)
+                    .then((streams) => callback(
+                        streams && typeof streams === 'object' ? streams : {}
+                    ))
+                    .catch(() => callback({}));
+            }, { useSystemPicker: false });
+        }
 
         // A download policy is supplied rather than decided here, because
         // choosing a destination needs Electron APIs this module deliberately

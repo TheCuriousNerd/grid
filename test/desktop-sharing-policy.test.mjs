@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import {
+    DISPLAY_CAPTURE_EXPIRED_FRAME_LIMIT,
     createDisplayCaptureBroker,
     displayCaptureFrameKey
 } from '../electron/display-capture.js';
@@ -27,9 +28,10 @@ const OTHER_DESCRIPTOR = {
 function fakeSession() {
     return {
         installs: 0,
-        setDisplayMediaRequestHandler(handler) {
+        setDisplayMediaRequestHandler(handler, options) {
             this.installs++;
             this.displayHandler = handler;
+            this.displayOptions = options;
         }
     };
 }
@@ -71,6 +73,7 @@ test('display-capture broker installs once and consumes exact-frame async grants
         resolve: () => Promise.reject(new Error('source disappeared'))
     });
     assert.equal(session.installs, 1);
+    assert.deepEqual(session.displayOptions, { useSystemPicker: false });
     assert.equal(broker.pending(session), 2);
 
     assert.deepEqual(await requestCapture(session, frame(99, 99)), {},
@@ -84,6 +87,157 @@ test('display-capture broker installs once and consumes exact-frame async grants
     assert.deepEqual(await requestCapture(session, otherFrame), {},
         'resolver rejection denies instead of escaping');
     assert.equal(broker.pending(session), 0);
+});
+
+test('display-capture broker gives exact grants priority over one session fallback', async () => {
+    const broker = createDisplayCaptureBroker();
+    const session = fakeSession();
+    const grantedFrame = frame(12, 34);
+    const websiteFrame = frame(56, 78);
+    const grantedVideo = { id: 'grid-selected-window' };
+    const websiteVideo = { id: 'website-selected-screen' };
+    const fallback = async ({ request }) => (
+        request.frame === websiteFrame ? { video: websiteVideo } : null
+    );
+
+    assert.equal(broker.configureSession(session, { fallback }), true);
+    assert.equal(broker.configureSession(session, { fallback }), true,
+        're-applying the same fallback is idempotent');
+    assert.throws(() => broker.configureSession(session, {
+        fallback: () => ({ video: { id: 'replacement' } })
+    }), /already has a fallback/);
+    assert.equal(session.installs, 1);
+
+    broker.prepare({
+        session,
+        frame: grantedFrame,
+        context: { kind: 'desktop', selectionId: 'exact' },
+        resolve: () => ({ video: grantedVideo })
+    });
+    assert.deepEqual(await requestCapture(session, grantedFrame), { video: grantedVideo },
+        'a prepared Grid grant wins without invoking the website fallback');
+    assert.deepEqual(await requestCapture(session, websiteFrame), { video: websiteVideo });
+    assert.deepEqual(await requestCapture(session, frame(90, 91)), {});
+});
+
+test('display-capture broker denies same-frame overlap while an exact resolver is in flight', async () => {
+    const broker = createDisplayCaptureBroker();
+    const session = fakeSession();
+    const ownerFrame = frame(12, 34);
+    const exactVideo = { id: 'grid-selected-window' };
+    const fallbackVideo = { id: 'website-selected-screen' };
+    let fallbackCalls = 0;
+    let finishResolver;
+
+    broker.configureSession(session, {
+        fallback: () => {
+            fallbackCalls++;
+            return { video: fallbackVideo };
+        }
+    });
+    broker.prepare({
+        session,
+        frame: ownerFrame,
+        context: { kind: 'desktop', selectionId: 'exact' },
+        resolve: () => new Promise((resolve) => {
+            finishResolver = resolve;
+        })
+    });
+
+    const first = requestCapture(session, ownerFrame);
+    while (!finishResolver) await Promise.resolve();
+    assert.throws(() => broker.prepare({
+        session,
+        frame: ownerFrame,
+        context: { kind: 'browser', surfaceId: 'overlap' },
+        resolve: () => ({ video: { id: 'cross-wired-source' } })
+    }), /already being prepared/);
+    assert.deepEqual(await requestCapture(session, ownerFrame), {},
+        'a concurrent request cannot fall through to the website picker');
+    assert.equal(fallbackCalls, 0);
+
+    finishResolver({ video: exactVideo });
+    assert.deepEqual(await first, { video: exactVideo });
+    assert.deepEqual(await requestCapture(session, ownerFrame), { video: fallbackVideo },
+        'the ordinary website fallback is available after the exact resolver settles');
+    assert.equal(fallbackCalls, 1);
+});
+
+test('display-capture broker spends an expired exact grant as a denial before fallback', async () => {
+    let now = 1_000;
+    let fallbackCalls = 0;
+    const broker = createDisplayCaptureBroker({
+        now: () => now,
+        ttlMs: 50,
+        setTimer: () => ({ unref() {} }),
+        clearTimer() {}
+    });
+    const session = fakeSession();
+    const ownerFrame = frame(7, 8);
+    const fallbackVideo = { id: 'website-selected-screen' };
+
+    broker.configureSession(session, {
+        fallback: () => {
+            fallbackCalls++;
+            return { video: fallbackVideo };
+        }
+    });
+    broker.prepare({
+        session,
+        frame: ownerFrame,
+        context: { kind: 'desktop', selectionId: 'expired' },
+        resolve: () => ({ video: { id: 'stale-grid-source' } })
+    });
+    now += 51;
+
+    assert.deepEqual(await requestCapture(session, ownerFrame), {},
+        'the request matched to the expired exact grant fails closed');
+    assert.equal(fallbackCalls, 0);
+    assert.deepEqual(await requestCapture(session, ownerFrame), { video: fallbackVideo },
+        'a later request with no exact intent may use the website fallback');
+    assert.equal(fallbackCalls, 1);
+});
+
+test('display-capture broker bounds unspent expired-frame denials', async () => {
+    const timers = [];
+    let fallbackCalls = 0;
+    const broker = createDisplayCaptureBroker({
+        ttlMs: 50,
+        setTimer: (callback) => {
+            timers.push(callback);
+            return { unref() {} };
+        },
+        clearTimer() {}
+    });
+    const session = fakeSession();
+    const fallbackVideo = { id: 'website-selected-screen' };
+    broker.configureSession(session, {
+        fallback: () => {
+            fallbackCalls++;
+            return { video: fallbackVideo };
+        }
+    });
+
+    for (let index = 0; index <= DISPLAY_CAPTURE_EXPIRED_FRAME_LIMIT; index++) {
+        broker.prepare({
+            session,
+            frame: frame(1, index),
+            context: { kind: 'desktop', selectionId: `selection-${index}` },
+            resolve: () => ({ video: { id: `grid-source-${index}` } })
+        });
+        timers.shift()();
+    }
+
+    assert.equal(broker.pending(session), 0);
+    assert.deepEqual(
+        await requestCapture(session, frame(1, DISPLAY_CAPTURE_EXPIRED_FRAME_LIMIT)),
+        {},
+        'a retained recent tombstone still denies the first matching request'
+    );
+    assert.equal(fallbackCalls, 0);
+    assert.deepEqual(await requestCapture(session, frame(1, 0)), { video: fallbackVideo },
+        'the bounded queue eventually retires its oldest never-used tombstone');
+    assert.equal(fallbackCalls, 1);
 });
 
 test('display-capture grants reject overlap, expire, and release only exact context', async () => {
@@ -100,6 +254,13 @@ test('display-capture grants reject overlap, expire, and release only exact cont
     });
     const session = fakeSession();
     const ownerFrame = frame(7, 8);
+    let fallbackCalls = 0;
+    broker.configureSession(session, {
+        fallback: () => {
+            fallbackCalls++;
+            return { video: { generation: 'website' } };
+        }
+    });
     const first = broker.prepare({
         session,
         frame: ownerFrame,
@@ -126,6 +287,9 @@ test('display-capture grants reject overlap, expire, and release only exact cont
     assert.equal(broker.pending(session), 0,
         'the scheduled expiry removes an unused grant without a media request');
     assert.equal(first.release(), false, 'the timer already retired the exact grant');
+    assert.deepEqual(await requestCapture(session, ownerFrame), {},
+        'a timer-expired exact grant denies its matching request');
+    assert.equal(fallbackCalls, 0);
 
     broker.prepare({
         session,
@@ -135,6 +299,7 @@ test('display-capture grants reject overlap, expire, and release only exact cont
     });
     now += 51;
     assert.deepEqual(await requestCapture(session, ownerFrame), {});
+    assert.equal(fallbackCalls, 0);
     assert.equal(broker.pending(session), 0);
     assert.equal(displayCaptureFrameKey({ processId: 'bad', routingId: 2 }), null);
 });
@@ -174,6 +339,8 @@ test('desktop source filtering honors modes, Grid exclusion, deduplication, and 
     assert.equal(entries[1].label.length, 120);
     assert.equal(entries[1].source.id, 'window:rustdesk:0',
         'source ids remain available only in the internal picker entry');
+    assert.equal(entries[1].titleFingerprint, sources[2].name,
+        'the exact bounded title stays in the main-process picker entry');
     assert.equal(entries[0].displayId, 'display-1001',
         'the native display identity stays in the internal picker entry');
 
@@ -206,6 +373,23 @@ test('desktop source filtering honors modes, Grid exclusion, deduplication, and 
         ], { mode: 'screen' }),
         [],
         'screens without a bounded nonempty native display id fail closed'
+    );
+    assert.deepEqual(
+        filterDesktopSharingSources([
+            { id: 'screen:2:0', name: 'Missing display id' },
+            { id: 'window:terminal:0', name: 'Terminal' }
+        ], {
+            mode: 'all',
+            requireDisplayId: false
+        }).map((entry) => ({
+            id: entry.source.id,
+            displayId: entry.displayId
+        })),
+        [
+            { id: 'screen:2:0', displayId: undefined },
+            { id: 'window:terminal:0', displayId: undefined }
+        ],
+        'one-shot capture can admit a screen without persisting a display identity'
     );
     assert.equal(desktopSharingSourceDisplayId(sources[0]), 'display-1001');
     assert.equal(desktopSharingSourceDisplayId({ display_id: '0' }), '0',
@@ -275,6 +459,18 @@ test('desktop selections are bounded and exact-owner/generation/descriptor capab
         }).source,
         firstSource,
         'the source object is available only through the main-process resolver'
+    );
+    assert.equal('titleFingerprint' in first, false,
+        'renderer summaries do not expose the exact-title fingerprint');
+    assert.equal(
+        registry.resolve({
+            owner,
+            ownerGeneration: 3,
+            descriptor: DESCRIPTOR,
+            selectionId: first.selectionId
+        }).titleFingerprint,
+        firstSource.name,
+        'the exact title fingerprint is available only through the main-process resolver'
     );
 
     assert.equal(registry.select({

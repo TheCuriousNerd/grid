@@ -5,6 +5,7 @@
 // shaped object, and tests can exercise the complete one-shot boundary in Node.
 
 export const DISPLAY_CAPTURE_GRANT_TTL_MS = 5_000;
+export const DISPLAY_CAPTURE_EXPIRED_FRAME_LIMIT = 128;
 
 const FRAME_KEY_RE = /^\d+:\d+$/;
 
@@ -71,11 +72,32 @@ export function createDisplayCaptureBroker({
         return true;
     };
 
+    const rememberExpired = (state, key) => {
+        // A frame that never follows through must not grow session state
+        // without bound. Keep the newest intents; each is still spent by the
+        // first matching request or superseded by a fresh explicit prepare.
+        state.expired.delete(key);
+        state.expired.add(key);
+        while (state.expired.size > DISPLAY_CAPTURE_EXPIRED_FRAME_LIMIT) {
+            state.expired.delete(state.expired.values().next().value);
+        }
+    };
+
+    const expire = (state, key, expected) => {
+        if (!drop(state, key, expected)) return false;
+        rememberExpired(state, key);
+        return true;
+    };
+
     const take = (state, key) => {
+        if (state.inFlight.has(key)) return { kind: 'deny' };
+        if (state.expired.delete(key)) return { kind: 'deny' };
         const grant = state.grants.get(key);
-        if (!grant) return null;
+        if (!grant) return { kind: 'none' };
         drop(state, key, grant);
-        return now() <= grant.expiresAt ? grant : null;
+        if (now() > grant.expiresAt) return { kind: 'deny' };
+        state.inFlight.add(key);
+        return { kind: 'grant', grant };
     };
 
     const settle = (callback, value) => {
@@ -93,21 +115,41 @@ export function createDisplayCaptureBroker({
         const existing = sessions.get(session);
         if (existing) return existing;
 
-        const state = { grants: new Map() };
+        const state = {
+            grants: new Map(),
+            expired: new Set(),
+            inFlight: new Set(),
+            fallback: null
+        };
         session.setDisplayMediaRequestHandler((request, callback) => {
             if (typeof callback !== 'function') return;
             const key = displayCaptureFrameKey(request?.frame);
-            const grant = key ? take(state, key) : null;
-            if (!grant) {
-                settle(callback, {});
-                return;
-            }
+            const taken = key ? take(state, key) : { kind: 'none' };
 
             let settled = false;
             const finish = (value) => {
                 if (settled) return;
                 settled = true;
                 settle(callback, captureStreams(value) || {});
+            };
+            if (taken.kind === 'deny') {
+                finish(null);
+                return;
+            }
+            if (taken.kind === 'none') {
+                if (typeof state.fallback !== 'function') {
+                    finish(null);
+                    return;
+                }
+                void Promise.resolve()
+                    .then(() => state.fallback({ request, session }))
+                    .then(finish, () => finish(null));
+                return;
+            }
+            const grant = taken.grant;
+            const finishGrant = (value) => {
+                state.inFlight.delete(key);
+                finish(value);
             };
             void Promise.resolve()
                 .then(() => grant.resolve({
@@ -116,8 +158,8 @@ export function createDisplayCaptureBroker({
                     frameKey: key,
                     context: grant.context
                 }))
-                .then(finish, () => finish(null));
-        });
+                .then(finishGrant, () => finishGrant(null));
+        }, { useSystemPicker: false });
         sessions.set(session, state);
         states.add(state);
         return state;
@@ -146,16 +188,20 @@ export function createDisplayCaptureBroker({
         // Two capture features share this handler. Replacing an outstanding
         // grant could make the earlier getDisplayMedia() consume the newer
         // feature's source, so overlap must fail closed.
-        if (state.grants.has(key)) {
+        if (state.grants.has(key) || state.inFlight.has(key)) {
             throw new Error('Another display capture is already being prepared');
         }
+        // A fresh explicit capture supersedes a stale expired intent. Without
+        // another prepare, the expired intent instead denies the next request
+        // from this frame rather than accidentally reaching the site fallback.
+        state.expired.delete(key);
         const grant = {
             resolve,
             context,
             expiresAt: now() + lifetime,
             timer: null
         };
-        grant.timer = setTimer(() => drop(state, key, grant), lifetime);
+        grant.timer = setTimer(() => expire(state, key, grant), lifetime);
         grant.timer?.unref?.();
         state.grants.set(key, grant);
 
@@ -185,12 +231,28 @@ export function createDisplayCaptureBroker({
         for (const [key, grant] of [...state.grants]) {
             if (drop(state, key, grant)) cleared++;
         }
+        state.expired.clear();
         return cleared;
     };
 
     return {
         prepare,
         release,
+
+        configureSession(session, { fallback = null } = {}) {
+            if (fallback !== null && typeof fallback !== 'function') {
+                throw new TypeError('Display capture fallback must be a function');
+            }
+            const state = ensureSession(session);
+            if (!state) return false;
+            if (fallback !== null) {
+                if (state.fallback && state.fallback !== fallback) {
+                    throw new Error('Display capture session already has a fallback');
+                }
+                state.fallback = fallback;
+            }
+            return true;
+        },
 
         install(session) {
             return !!ensureSession(session);

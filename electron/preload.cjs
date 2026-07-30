@@ -251,6 +251,12 @@ contextBridge.exposeInMainWorld('gridDesktop', Object.freeze({
             });
         },
 
+        async cancelPicker(descriptor) {
+            return await ipcRenderer.invoke('grid:desktop-sharing-cancel-picker', {
+                descriptor
+            });
+        },
+
         async prepare(selectionId, descriptor) {
             return await ipcRenderer.invoke('grid:desktop-sharing-prepare', {
                 selectionId,
