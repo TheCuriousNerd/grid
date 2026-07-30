@@ -7,6 +7,7 @@
 // to reach it.
 
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
 import fs from 'node:fs/promises';
 import http from 'node:http';
 import os from 'node:os';
@@ -51,6 +52,12 @@ import {
     chromeUserAgentMetadata,
     chromeVersionsFromUserAgent
 } from '../electron/browser-identity.js';
+import {
+    buildBrowsedDisplaySourcePickerHtml,
+    describeBrowsedDisplaySources,
+    parseBrowsedDisplaySourceChoice
+} from '../electron/browser-source-picker-policy.js';
+import { chooseBrowsedDisplaySource } from '../electron/browser-source-picker.js';
 import { createEphemeralPartitionPool } from '../electron/browser-partition-pool.js';
 import {
     externalBrowserPartition,
@@ -77,6 +84,167 @@ test('display capture offers screens and windows with audio on Windows and moder
     assert.equal(supportsBrowsedDisplayLoopback('darwin', '26.5.1'), true);
     assert.equal(supportsBrowsedDisplayLoopback('darwin', ''), false);
     assert.equal(supportsBrowsedDisplayLoopback('linux'), false);
+});
+
+test('display capture picker disambiguates duplicate windows without trusting source text', () => {
+    const image = (data, empty = false) => ({
+        isEmpty: () => empty,
+        toDataURL: () => data
+    });
+    const thumbnail = 'data:image/png;base64,AA==';
+    const icon = 'data:image/png;base64,AQ==';
+    const descriptors = describeBrowsedDisplaySources([
+        {
+            id: 'window:1:0',
+            name: '<Same title>',
+            thumbnail: image(thumbnail),
+            appIcon: image(icon)
+        },
+        {
+            id: 'window:2:0',
+            name: '<Same title>',
+            thumbnail: image(thumbnail),
+            appIcon: image(icon)
+        },
+        {
+            id: 'screen:1:0',
+            name: 'Display 1',
+            thumbnail: image('', true),
+            appIcon: image(icon)
+        }
+    ]);
+    assert.deepEqual(
+        descriptors.map(({ kind, name, duplicateLabel, thumbnail: preview, appIcon }) => ({
+            kind, name, duplicateLabel, preview, appIcon
+        })),
+        [
+            {
+                kind: 'Window', name: '<Same title>', duplicateLabel: '1 of 2',
+                preview: thumbnail, appIcon: icon
+            },
+            {
+                kind: 'Window', name: '<Same title>', duplicateLabel: '2 of 2',
+                preview: thumbnail, appIcon: icon
+            },
+            {
+                kind: 'Screen', name: 'Display 1', duplicateLabel: null,
+                preview: null, appIcon: null
+            }
+        ]
+    );
+    const html = buildBrowsedDisplaySourcePickerHtml(descriptors, {
+        origin: 'https://calls.example/<unsafe>',
+        shareComputerAudio: true
+    });
+    assert.match(html, /data:image\/png;base64,AA==/);
+    assert.match(html, /1 of 2/);
+    assert.match(html, /&lt;Same title&gt;/);
+    assert.doesNotMatch(html, /<Same title>/);
+    assert.match(html, /https:\/\/calls\.example\/&lt;unsafe&gt;/);
+    assert.match(html, /Computer audio will also be shared/);
+    const unavailable = buildBrowsedDisplaySourcePickerHtml(descriptors, {
+        audioUnavailable: true
+    });
+    assert.match(unavailable, /Computer audio is unavailable/);
+    assert.doesNotMatch(unavailable, /System audio is unavailable/);
+});
+
+test('display capture picker accepts only bounded choices from its private scheme', () => {
+    assert.equal(parseBrowsedDisplaySourceChoice('grid-capture-source://select/0', 2), 0);
+    assert.equal(parseBrowsedDisplaySourceChoice('grid-capture-source://select/1', 2), 1);
+    assert.equal(parseBrowsedDisplaySourceChoice('grid-capture-source://cancel/', 2), null);
+    for (const url of [
+        'grid-capture-source://select/2',
+        'grid-capture-source://select/-1',
+        'grid-capture-source://select/1?extra=1',
+        'https://example.com/0',
+        'not a url'
+    ]) {
+        assert.equal(parseBrowsedDisplaySourceChoice(url, 2), undefined, url);
+    }
+});
+
+test('display capture picker keeps its BrowserWindow sandboxed and returns the chosen source', async () => {
+    class FakeWebContents extends EventEmitter {
+        setWindowOpenHandler(handler) {
+            this.openHandler = handler;
+        }
+
+        loadURL(url) {
+            this.loadedUrl = url;
+            return Promise.resolve();
+        }
+    }
+    class FakeBrowserWindow extends EventEmitter {
+        static last = null;
+
+        constructor(options) {
+            super();
+            this.options = options;
+            this.webContents = new FakeWebContents();
+            this.destroyed = false;
+            FakeBrowserWindow.last = this;
+        }
+
+        isDestroyed() {
+            return this.destroyed;
+        }
+
+        close() {
+            this.destroyed = true;
+            this.emit('closed');
+        }
+
+        show() {
+            this.shown = true;
+        }
+
+        loadURL(url) {
+            return this.webContents.loadURL(url);
+        }
+    }
+    const image = {
+        isEmpty: () => false,
+        toDataURL: () => 'data:image/png;base64,AA=='
+    };
+    const sources = [
+        { id: 'screen:1:0', name: 'Display', thumbnail: image },
+        { id: 'window:2:0', name: 'Window', thumbnail: image, appIcon: image }
+    ];
+    const selection = chooseBrowsedDisplaySource(FakeBrowserWindow, {
+        sources,
+        origin: 'https://calls.example',
+        shareComputerAudio: true
+    });
+    const picker = FakeBrowserWindow.last;
+    assert.deepEqual(
+        picker.options.webPreferences,
+        {
+            sandbox: true,
+            contextIsolation: true,
+            nodeIntegration: false,
+            webviewTag: false
+        }
+    );
+    assert.deepEqual(picker.webContents.openHandler(), { action: 'deny' });
+    assert.match(decodeURIComponent(picker.webContents.loadedUrl), /Choose what to share/);
+    let blocked = false;
+    picker.webContents.emit(
+        'will-navigate',
+        { preventDefault() { blocked = true; } },
+        'https://example.com/'
+    );
+    assert.equal(blocked, true);
+    assert.equal(picker.destroyed, false);
+    let prevented = false;
+    picker.webContents.emit(
+        'will-navigate',
+        { preventDefault() { prevented = true; } },
+        'grid-capture-source://select/1'
+    );
+    assert.equal(prevented, true);
+    assert.equal(await selection, sources[1]);
+    assert.equal(picker.destroyed, true);
 });
 
 test('loopback detection sees through every spelling of the local machine', () => {

@@ -678,11 +678,12 @@ export default {
                 layer you have switched away from — the speaker is how you find
                 what is making the noise, and how you stop it.</p>
                 <p><strong>Hardware and screen sharing.</strong> A site can request
-                a microphone, camera, both together, or a screen/application window
-                in a panel, shared browser or desktop browser window. Grid names the
-                site and asks locally before granting hardware; display capture
-                additionally requires choosing a source. When the site requests
-                audio, Windows and supported macOS versions include computer audio.
+                a microphone, camera, both together, or a screen or
+                application window in a panel, shared browser or desktop browser
+                window. Grid names the site and asks locally before granting
+                hardware; display capture additionally requires choosing a source.
+                When the site requests audio, Windows and supported macOS versions
+                include computer audio.
                 A remote participant can cause the request to appear in a shared
                 browser, but cannot approve it.</p>
                 <p><strong>Home.</strong> <strong>⌂</strong> goes to your home page.

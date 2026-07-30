@@ -26,6 +26,7 @@ import {
     createBrowsedSessionHardener,
     supportsBrowsedDisplayLoopback
 } from './browser-session.js';
+import { chooseBrowsedDisplaySource } from './browser-source-picker.js';
 import {
     configureWebAuthnPlatformAuthenticator,
     installWebAuthnAccountPicker
@@ -134,37 +135,20 @@ async function requestBrowsedDisplayMedia({ origin, request, context = 'browser'
     const shareSystemAudio = audioRequested && supportsBrowsedDisplayLoopback();
     const sources = await desktopCapturer.getSources({
         types: BROWSED_DISPLAY_SOURCE_TYPES,
-        thumbnailSize: { width: 0, height: 0 }
+        thumbnailSize: { width: 320, height: 180 },
+        fetchWindowIcons: true
     });
     if (!sources.length) return null;
     const shared = context === 'shared browser';
-    const buttons = [
-        ...sources.map((source) => {
-            const kind = source.id?.startsWith('screen:') ? 'Screen' : 'Window';
-            return `${kind}: ${source.name || 'Unnamed'}`;
-        }),
-        'Cancel'
-    ];
-    const cancelId = buttons.length - 1;
     const parent = BrowserWindow.getFocusedWindow();
-    const options = {
-        type: 'question',
-        buttons,
-        defaultId: cancelId,
-        cancelId,
-        noLink: true,
-        title: 'Share a screen or window',
-        message: `Choose what to share with ${origin}`,
-        detail: `${shared ? 'This request came from a shared browser. ' : ''}`
-            + 'Nothing is shared until you choose a source.'
-            + (shareSystemAudio
-                ? ' Computer audio will also be shared and may include sound from other applications.'
-                : audioRequested ? ' System audio is unavailable on this platform.' : '')
-    };
-    const result = parent && !parent.isDestroyed()
-        ? await dialog.showMessageBox(parent, options)
-        : await dialog.showMessageBox(options);
-    const source = sources[result.response];
+    const source = await chooseBrowsedDisplaySource(BrowserWindow, {
+        parent,
+        sources,
+        origin,
+        shared,
+        shareComputerAudio: shareSystemAudio,
+        audioUnavailable: audioRequested && !shareSystemAudio
+    });
     if (!source) return null;
     return {
         video: source,
