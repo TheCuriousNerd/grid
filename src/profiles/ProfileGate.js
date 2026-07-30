@@ -799,7 +799,10 @@ export class ProfileGate {
             .profile-legacy-summary { display:flex;flex-direction:column;gap:5px;margin-bottom:18px;padding:15px;border:1px solid rgba(99,102,241,.3);border-radius:9px;background:rgba(99,102,241,.08); }
             .profile-legacy-summary span { color:rgba(255,255,255,.5);font:12px ui-monospace,SFMono-Regular,Menlo,monospace; }
             .profile-back { margin-bottom:20px; }
-            @media (max-width:600px) { .profile-gate{padding:16px}.profile-panel{padding:22px}.profile-actions{flex-direction:column}.profile-card{align-items:flex-start;flex-direction:column}.profile-card-used{align-self:flex-start} }
+            /* iOS magnifies focused controls whose computed text size is below
+               16px. Keep the keyboard autofocus, but leave Grid's visual
+               viewport at the app's normal scale when the gate goes away. */
+            @media (max-width:600px) { .profile-gate{padding:16px}.profile-panel{padding:22px}.profile-actions{flex-direction:column}.profile-card{align-items:flex-start;flex-direction:column}.profile-card-used{align-self:flex-start}.profile-field input{font-size:16px} }
         `;
         this.document.head.appendChild(style);
     }

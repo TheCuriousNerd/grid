@@ -248,6 +248,17 @@ test('the profile picker footer identifies the version and maker', async () => {
         'GRID ZERO');
 });
 
+test('mobile profile inputs keep the keyboard from magnifying the app viewport', () => {
+    const document = new FakeDocument();
+    const gate = new ProfileGate(makeManagerStub(), document);
+
+    gate._injectStyles();
+
+    const styles = document.getElementById('grid-profile-gate-styles')?.textContent || '';
+    assert.match(styles,
+        /@media \(max-width:600px\)[^{]*\{[^}]*?(?:[^}]*\}[^}]*)*\.profile-field input\{font-size:16px\}/);
+});
+
 test('the corner switch follows the profile each view would open', async () => {
     const document = new FakeDocument();
     const alex = makeProfile('aaaaaaaa', 'Alex');
