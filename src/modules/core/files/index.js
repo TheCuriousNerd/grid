@@ -338,6 +338,8 @@ export default {
         this.api.listMissingFiles = this.api.listMissingFiles.bind(this);
         this.api.restoreMissingFiles = this.api.restoreMissingFiles.bind(this);
         this.api.searchMissingFilesOnDesktop = this.api.searchMissingFilesOnDesktop.bind(this);
+        this.api.searchMissingFilesAtKnownLocations =
+            this.api.searchMissingFilesAtKnownLocations.bind(this);
         this.api.openMissingFileFinder = this.api.openMissingFileFinder.bind(this);
         this.api.clearOldRemoteData = this.api.clearOldRemoteData.bind(this);
         this.api.getDownloadCachePolicy = this.api.getDownloadCachePolicy.bind(this);
@@ -585,6 +587,10 @@ export default {
 
         async searchMissingFilesOnDesktop(targets, options = {}) {
             return await this.manager.searchMissingFilesOnDesktop(targets, options);
+        },
+
+        async searchMissingFilesAtKnownLocations(targets, options = {}) {
+            return await this.manager.searchMissingFilesAtKnownLocations(targets, options);
         },
 
         openMissingFileFinder() {
