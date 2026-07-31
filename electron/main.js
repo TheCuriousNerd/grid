@@ -356,13 +356,38 @@ ipcMain.handle('grid:start-missing-file-search', async (event, payload = {}) => 
 });
 
 // Retry the exact original paths retained in the backend's private reference
-// catalog. No picker is needed and no path crosses into or out of the renderer.
+// catalog. The native confirmation is the per-search user authority: renderer
+// code can request the prompt, but no retained path is read until the user
+// explicitly approves this bounded pass. No path crosses the IPC boundary.
 ipcMain.handle('grid:start-known-location-missing-file-search', async (event, payload = {}) => {
     const win = authorizedGridWindow(event);
     if (!win) throw new Error('Missing-file search is not authorized');
+    const generation = gridWindowGenerations.get(win) || 0;
+    const ownerStillCurrent = () => !win.isDestroyed() &&
+        gridWindows.has(win) &&
+        gridWindowGenerations.get(win) === generation;
     if (typeof startKnownLocationMissingFileSearchJob !== 'function') {
         throw new Error('Known-location file search is unavailable');
     }
+
+    let confirmation;
+    try {
+        confirmation = await dialog.showMessageBox(win, {
+            type: 'question',
+            buttons: ['Check Known Locations', 'Cancel'],
+            defaultId: 1,
+            cancelId: 1,
+            noLink: true,
+            title: 'Check original file locations?',
+            message: 'Allow Grid to check the original locations of these missing files?',
+            detail: 'Grid will read and hash only the exact file paths it retained when '
+                + 'these files were imported. It will not scan their folders.'
+        });
+    } catch {
+        if (!ownerStillCurrent()) return { cancelled: true };
+        throw new Error('Could not request permission to check known file locations');
+    }
+    if (!ownerStillCurrent() || confirmation.response !== 0) return { cancelled: true };
     try {
         const started = startKnownLocationMissingFileSearchJob(payload.targets);
         trackWindowMissingFileSearch(win, started);

@@ -382,7 +382,7 @@ export class MissingFilesWindow {
         };
 
         const runKnownLocationSearch = async () => {
-            if (busy || !missing.length) return;
+            if (disposed || busy || !missing.length) return;
             const api = filesApi();
             if (typeof api?.searchMissingFilesAtKnownLocations !== 'function') return;
             autoSearchAttempted = true;

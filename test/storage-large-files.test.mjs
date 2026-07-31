@@ -228,6 +228,13 @@ test('the sandboxed Electron preload is self-contained', async () => {
     assert.doesNotMatch(main, /\.once\(['"]render-process-gone['"]/);
     assert.match(main, /gridWindowGenerations/);
     assert.match(main, /cancelMissingFileSearch/);
+    const knownLocationHandler = main.slice(
+        main.indexOf("ipcMain.handle('grid:start-known-location-missing-file-search'"),
+        main.indexOf("ipcMain.handle('grid:relaunch'")
+    );
+    assert.match(knownLocationHandler, /dialog\.showMessageBox/);
+    assert.match(knownLocationHandler, /defaultId:\s*1/);
+    assert.match(knownLocationHandler, /confirmation\.response\s*!==\s*0/);
 });
 
 test('the production preload derives file authority only from the File brand check', async () => {
