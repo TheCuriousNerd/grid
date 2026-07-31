@@ -88,6 +88,10 @@ class FakeElement {
         return node;
     }
 
+    remove() {
+        this.parentNode?.removeChild(this);
+    }
+
     replaceChildren(...nodes) {
         this.children.forEach((child) => { child.parentNode = null; });
         this.children = [];
@@ -608,4 +612,66 @@ test('asset thumbnails preview local images and videos and fall back to kind ico
         { hash, name: 'far.png', mimeType: 'image/png', available: false });
     assert.equal(remote.querySelector('.ce-asset-thumb-media'), null,
         'remote-only assets never fetch bytes for a thumbnail');
+});
+
+function installIntersectionObserver(t) {
+    const previous = globalThis.IntersectionObserver;
+    const instances = [];
+    globalThis.IntersectionObserver = class {
+        constructor(callback) {
+            this.callback = callback;
+            this.targets = new Set();
+            this.disconnects = 0;
+            instances.push(this);
+        }
+
+        observe(element) { this.targets.add(element); }
+
+        unobserve(element) { this.targets.delete(element); }
+
+        disconnect() {
+            this.disconnects++;
+            this.targets.clear();
+        }
+    };
+    t.after(() => {
+        if (previous === undefined) delete globalThis.IntersectionObserver;
+        else globalThis.IntersectionObserver = previous;
+    });
+    return instances;
+}
+
+test('picker thumbnail observers release their rows on rerender and retire on close', async (t) => {
+    installDOM(t);
+    const instances = installIntersectionObserver(t);
+    const hash = 'b'.repeat(64);
+    const editor = createEditorWithFiles({
+        getBlobUrl: (requested) => `/api/storage/blob/${requested}`,
+        listCurrentSpaceFiles: async () => [
+            { hash, name: 'pic.png', mimeType: 'image/png', size: 10, available: true }
+        ],
+        listLocalStorageFiles: async () => []
+    });
+    const control = editor._buildAssetControl(
+        { id: 'component-7', properties: {} }, 'texture', { assetKind: 'image/' }, null);
+    const choose = control.querySelectorAll('button')
+        .find((button) => button.textContent === 'Choose');
+
+    choose.dispatch('click');
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(instances.length, 1, 'opening the picker creates one observer');
+    assert.equal(editor._thumbObservers.size, 1);
+    assert.equal(instances[0].targets.size, 1, 'the image row thumbnail is observed');
+
+    const search = control.querySelector('.ce-search');
+    search.value = 'pic';
+    search.dispatch('input');
+    assert.ok(instances[0].disconnects >= 1,
+        'a list rerender drops the replaced rows from the observer');
+    assert.equal(instances[0].targets.size, 1, 'the fresh rows are observed again');
+
+    choose.dispatch('click');
+    assert.equal(control.querySelector('.ce-asset-picker'), null, 'the picker closed');
+    assert.equal(editor._thumbObservers.size, 0,
+        'closing the picker retires its observer instead of keeping it for the editor lifetime');
 });

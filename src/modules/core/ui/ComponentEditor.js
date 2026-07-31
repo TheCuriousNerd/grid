@@ -742,8 +742,7 @@ export class ComponentEditor {
         this._destroyed = true;
         this._setEditorFocus(null);
         this._draggedComponentId = null;
-        for (const observer of this._thumbObservers) observer.disconnect?.();
-        this._thumbObservers.clear();
+        this._disposeThumbnailObservers();
         for (const url of this._thumbObjectUrls) URL.revokeObjectURL(url);
         this._thumbObjectUrls.clear();
         for (const session of this._liveEdits.values()) {
@@ -828,6 +827,10 @@ export class ComponentEditor {
 
     render() {
         if (!this.root || this._destroyed) return;
+        // A rebuild discards any open asset picker along with the rest of the
+        // DOM, so every thumbnail observer belongs to elements about to be
+        // dropped and must not outlive them.
+        this._disposeThumbnailObservers();
         // Every edit — a removed gradient stop, a picked colour, a removed
         // component — rebuilds the whole editor. The editor itself does not
         // scroll; its window body does, so the offset is captured here and put
@@ -4288,8 +4291,22 @@ export class ComponentEditor {
             observe: (element, load) => {
                 loaders.set(element, load);
                 observer.observe(element);
+            },
+            // Drops every currently observed element (a list rerender is about
+            // to replace them) while keeping the observer usable for the next
+            // batch of rows.
+            clear: () => observer.disconnect(),
+            // Fully retires the observer when its picker closes.
+            dispose: () => {
+                observer.disconnect();
+                this._thumbObservers.delete(observer);
             }
         };
+    }
+
+    _disposeThumbnailObservers() {
+        for (const observer of this._thumbObservers) observer.disconnect?.();
+        this._thumbObservers.clear();
     }
 
     _buildAssetThumbnail(file, { observer = null } = {}) {
@@ -4406,10 +4423,13 @@ export class ComponentEditor {
             void this._dropAsset(component, key, schema, event.dataTransfer);
         });
 
+        let pickerObserver = null;
         choose.addEventListener('click', () => {
             const existing = container.querySelector('.ce-asset-picker');
             if (existing) {
                 existing.remove();
+                pickerObserver?.dispose();
+                pickerObserver = null;
                 return;
             }
             // Re-list on every open so a file added since the last look is
@@ -4430,8 +4450,13 @@ export class ComponentEditor {
             container.appendChild(picker);
 
             let files = [];
-            const thumbObserver = this._thumbnailObserver();
+            pickerObserver = this._thumbnailObserver();
+            const thumbObserver = pickerObserver;
             const renderFiles = () => {
+                // The rows this observer watched are about to be replaced;
+                // stop tracking them so a search keystroke cannot accumulate
+                // detached elements inside the observer.
+                thumbObserver?.clear();
                 const query = search.value.trim().toLocaleLowerCase();
                 const visible = files.filter((file) => !query || [
                     file.name, file.hash, file.mimeType, ...(file.aliases || [])
