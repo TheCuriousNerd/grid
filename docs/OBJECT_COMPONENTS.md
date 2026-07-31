@@ -128,6 +128,22 @@ read-only rendering, and editor controls traverse the same normalized tree.
 Unknown fields remain serializable unless a schema explicitly disallows them.
 Asset fields are content-addressed manifests, not media bytes.
 
+A field may also declare a `group` label (purely editor metadata, ignored by
+validation). The editor renders each group as one collapsible section per
+name, in first-appearance order, with ungrouped fields keeping their flat
+position between sections. A section whose values differ from their defaults
+starts open and carries a small modified marker; the user's open/collapse
+choice is remembered for the editor's lifetime. Particle / Effects is the
+reference user: its ~40 fields render as Playback, Emission, Shape, Motion,
+Color & Size, Rotation, Texture, Placement, and Gizmos sections.
+
+The asset control shows a thumbnail beside the current selection and inside
+every picker row: images and videos preview their actual pixels when the
+bytes are locally available (rows lazy-load as they scroll into view and a
+remote-only asset never downloads bytes for a thumbnail), and every other
+kind shows a stable file-kind icon. The picker re-lists files each time it
+opens, so a file added since the last look is immediately choosable.
+
 Recursive definitions use child schemas rather than an untyped JSON leaf:
 
 ```javascript
@@ -212,8 +228,10 @@ Evaluation outside the keyed range clamps to the end values; zero- and
 one-key curves evaluate to `0` and the single key's value respectively.
 Schema options: `minValue`/`maxValue` bound `v` during validation and set the
 editor's vertical axis labels (default 0..1). The editor is a canvas strip:
-drag keys (commits on release), double-click empty space to add a key, and
-right-click a key to remove it.
+drag keys (the world previews live while dragging and the change commits on
+release as one undo entry), double-click empty space to add a key, and
+right-click a key to remove it. The last key cannot be removed — a curve
+needs at least one — and a cancelled drag restores the original keys.
 
 **`gradient`** serializes as 1-32 ascending stops of serialized hex colors:
 
@@ -228,9 +246,11 @@ Colors use the shared `#RRGGBB` / `#RRGGBBAA` form, so alpha survives the
 same way it does for `color` fields. `evaluateGradient` lerps the RGB
 channels and alpha between neighboring stops and returns a serialized color
 string. The editor shows the gradient over an alpha checkerboard, drags stop
-handles along the bar (commits on release), adds a stop with the interpolated
-color when the empty bar is clicked, and edits the selected stop with the
-standard color+alpha control; the last stop cannot be removed.
+handles along the bar (the world previews live while dragging and the change
+commits on release), adds a stop with the interpolated color when the empty
+bar is clicked, and edits the selected stop with an exact position-percent
+input plus the standard color+alpha control; the last stop cannot be
+removed.
 
 **`objectRef`** is `null` or a non-empty stable object ID string (at most 128
 characters). The editor lists the entities in the active space by display
