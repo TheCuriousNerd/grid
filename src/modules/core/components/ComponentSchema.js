@@ -20,7 +20,7 @@ const REFERENCE_SCOPE_SET = new Set(REFERENCE_SCOPES);
 const REFERENCE_STATE_SET = new Set(REFERENCE_STATES);
 const STRUCTURAL_METADATA_KEYS = new Set([
     'type', 'label', 'description', 'default', 'required', 'editor', 'control',
-    'visibleWhen', 'readOnly', 'deprecated', 'validate'
+    'visibleWhen', 'readOnly', 'deprecated', 'validate', 'group'
 ]);
 
 function isPlainObject(value) {

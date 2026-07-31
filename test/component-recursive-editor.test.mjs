@@ -3,6 +3,45 @@ import test from 'node:test';
 
 import { ComponentEditor } from '../src/modules/core/ui/ComponentEditor.js';
 
+class FakeClassList {
+    constructor(owner) {
+        this.owner = owner;
+    }
+
+    _set() {
+        return new Set(String(this.owner.className || '').split(/\s+/).filter(Boolean));
+    }
+
+    _write(set) {
+        this.owner.className = [...set].join(' ');
+    }
+
+    add(...names) {
+        const set = this._set();
+        names.forEach((name) => set.add(name));
+        this._write(set);
+    }
+
+    remove(...names) {
+        const set = this._set();
+        names.forEach((name) => set.delete(name));
+        this._write(set);
+    }
+
+    toggle(name, force) {
+        const set = this._set();
+        const next = force === undefined ? !set.has(name) : !!force;
+        if (next) set.add(name);
+        else set.delete(name);
+        this._write(set);
+        return next;
+    }
+
+    contains(name) {
+        return this._set().has(name);
+    }
+}
+
 class FakeElement {
     constructor(tagName) {
         this.tagName = String(tagName).toUpperCase();
@@ -18,6 +57,17 @@ class FakeElement {
         this.checked = false;
         this.style = {};
         this.dataset = {};
+        this.isConnected = true;
+        this.classList = new FakeClassList(this);
+    }
+
+    getBoundingClientRect() {
+        return {
+            left: 0,
+            top: 0,
+            width: Number(this.width) || 280,
+            height: Number(this.height) || 96
+        };
     }
 
     append(...nodes) {
@@ -36,6 +86,10 @@ class FakeElement {
         if (index >= 0) this.children.splice(index, 1);
         node.parentNode = null;
         return node;
+    }
+
+    remove() {
+        this.parentNode?.removeChild(this);
     }
 
     replaceChildren(...nodes) {
@@ -381,4 +435,243 @@ test('curve key row edits and removes the selected key, not its neighbor', (t) =
         'the selected middle key must be the one removed');
     assert.equal(editor._curveSelections.get(selectionKey), 0,
         'selection falls back to the previous key');
+});
+
+test('curve drags preview live values, commit on release, and restore on cancel', (t) => {
+    installDOM(t);
+    const editor = createEditor();
+    const previews = [];
+    const changes = [];
+    const original = [{ t: 0, v: 0 }, { t: 1, v: 10 }];
+    const control = editor._buildCurveControl(
+        original,
+        { label: 'Size over lifetime', minValue: 0, maxValue: 10 },
+        (next) => changes.push(next),
+        { onInput: (next) => previews.push(next) }
+    );
+    const canvas = control.querySelector('.ce-curve-canvas');
+
+    // Key 1 sits at t=0, v=0 → pixel (26, 82) inside the 280x96 canvas.
+    canvas.dispatch('pointerdown', { button: 0, pointerId: 7, clientX: 26, clientY: 82 });
+    canvas.dispatch('pointermove', { pointerId: 7, clientX: 149, clientY: 45 });
+    assert.equal(previews.length, 1, 'dragging previews the moved key');
+    assert.equal(changes.length, 0, 'no commit while the drag is live');
+    assert.ok(Math.abs(previews[0][0].t - 0.5) < 0.01);
+    assert.ok(Math.abs(previews[0][0].v - 5) < 0.2);
+
+    canvas.dispatch('pointerup', { pointerId: 7, clientX: 149, clientY: 45 });
+    assert.equal(changes.length, 1, 'releasing the drag commits once');
+
+    // A cancelled drag must restore the original keys through a final commit
+    // so the live-preview edit session is closed rather than left pending.
+    const cancelPreviews = [];
+    const cancelChanges = [];
+    const cancelControl = editor._buildCurveControl(
+        original,
+        { label: 'Size over lifetime', minValue: 0, maxValue: 10 },
+        (next) => cancelChanges.push(next),
+        { onInput: (next) => cancelPreviews.push(next) }
+    );
+    const cancelCanvas = cancelControl.querySelector('.ce-curve-canvas');
+    cancelCanvas.dispatch('pointerdown', { button: 0, pointerId: 8, clientX: 26, clientY: 82 });
+    cancelCanvas.dispatch('pointermove', { pointerId: 8, clientX: 149, clientY: 45 });
+    cancelCanvas.dispatch('pointercancel', { pointerId: 8 });
+    assert.equal(cancelChanges.length, 1);
+    assert.deepEqual(cancelChanges[0], [{ t: 0, v: 0 }, { t: 1, v: 10 }],
+        'cancel commits the original keys back');
+});
+
+test('curve context menu removal keeps at least one key', (t) => {
+    installDOM(t);
+    const editor = createEditor();
+    const changes = [];
+    const single = editor._buildCurveControl(
+        [{ t: 0.5, v: 5 }],
+        { label: 'Size over lifetime', minValue: 0, maxValue: 10 },
+        (next) => changes.push(next),
+        {}
+    );
+    // The only key sits at t=0.5, v=5 → pixel (149, 45).
+    single.querySelector('.ce-curve-canvas')
+        .dispatch('contextmenu', { clientX: 149, clientY: 45 });
+    assert.equal(changes.length, 0, 'the last key cannot be removed');
+
+    const pair = editor._buildCurveControl(
+        [{ t: 0, v: 0 }, { t: 1, v: 10 }],
+        { label: 'Size over lifetime', minValue: 0, maxValue: 10 },
+        (next) => changes.push(next),
+        {}
+    );
+    pair.querySelector('.ce-curve-canvas')
+        .dispatch('contextmenu', { clientX: 26, clientY: 82 });
+    assert.equal(changes.length, 1, 'removal still works above one key');
+    assert.deepEqual(changes[0], [{ t: 1, v: 10 }]);
+});
+
+test('gradient stop row exposes an exact position input', (t) => {
+    installDOM(t);
+    const editor = createEditor();
+    const changes = [];
+    const control = editor._buildGradientControl(
+        { id: 'component-3' },
+        'colorOverLife',
+        [{ t: 0, color: '#ff0000' }, { t: 1, color: '#00ff00' }],
+        (next) => changes.push(next)
+    );
+    const positionInput = control.querySelectorAll('.ce-curve-number')[0];
+    assert.ok(positionInput, 'the selected stop has a position input');
+    assert.equal(positionInput.value, '0');
+    positionInput.value = '25';
+    positionInput.dispatch('change');
+    assert.equal(changes.length, 1);
+    assert.ok(Math.abs(changes[0][0].t - 0.25) < 1e-9,
+        'typing a percent moves the selected stop exactly');
+    assert.equal(changes[0][0].color.toLowerCase().slice(0, 7), '#ff0000');
+});
+
+test('grouped fields render one collapsible section with modified-state defaults', (t) => {
+    installDOM(t);
+    const editor = createEditor();
+    const definition = {
+        type: 'probe',
+        defaultProperties: { rate: 20, looping: true },
+        propertySchema: {}
+    };
+    const section = {
+        name: 'Emission',
+        entries: [
+            ['rate', { type: 'number', label: 'Rate', group: 'Emission' }],
+            ['looping', { type: 'boolean', label: 'Looping', group: 'Emission' }]
+        ]
+    };
+    const modified = editor._buildFieldGroup(
+        { id: 'component-4', properties: { rate: 55 } }, definition, section, []);
+    assert.equal(modified.tagName, 'DETAILS');
+    assert.equal(modified.open, true, 'sections holding changed values start open');
+    assert.ok(modified.querySelector('.ce-group-modified'), 'changed sections are marked');
+    assert.equal(modified.querySelector('.ce-group-count').textContent, '2');
+    assert.equal(modified.querySelectorAll('.ce-field').length, 2);
+
+    const pristine = editor._buildFieldGroup(
+        { id: 'component-4', properties: {} }, definition, section, []);
+    assert.equal(pristine.open, false, 'untouched sections start collapsed');
+
+    // A user toggle wins over the modified-state default on rebuild.
+    modified.open = false;
+    modified.dispatch('toggle');
+    const rebuilt = editor._buildFieldGroup(
+        { id: 'component-4', properties: { rate: 55 } }, definition, section, []);
+    assert.equal(rebuilt.open, false, 'the stored toggle is preserved across rebuilds');
+});
+
+function createEditorWithFiles(files) {
+    const modules = new Map([
+        ['core.files', { api: files }],
+        ['core.components', { api: {
+            getComponents: () => [],
+            listDefinitions: () => []
+        } }]
+    ]);
+    return new ComponentEditor({ modules: {
+        get: (id) => modules.get(id) || null,
+        emit() {}
+    } }, {
+        target: { kind: 'object', id: 'entity-1' },
+        targetKind: 'object'
+    });
+}
+
+test('asset thumbnails preview local images and videos and fall back to kind icons', (t) => {
+    installDOM(t);
+    const hash = 'a'.repeat(64);
+    const editor = createEditorWithFiles({
+        getBlobUrl: (requested) => `/api/storage/blob/${requested}`
+    });
+
+    const image = editor._buildAssetThumbnail(
+        { hash, name: 'photo.png', mimeType: 'image/png' });
+    const imageMedia = image.querySelector('.ce-asset-thumb-media');
+    assert.ok(imageMedia, 'a locally available image loads a preview');
+    assert.equal(imageMedia.tagName, 'IMG');
+    assert.equal(imageMedia.src, `/api/storage/blob/${hash}`);
+
+    const video = editor._buildAssetThumbnail(
+        { hash, name: 'clip.mp4', mimeType: 'video/mp4' });
+    const videoMedia = video.querySelector('.ce-asset-thumb-media');
+    assert.equal(videoMedia?.tagName, 'VIDEO');
+    assert.equal(videoMedia.muted, true);
+    assert.equal(videoMedia.preload, 'metadata');
+
+    const model = editor._buildAssetThumbnail(
+        { hash, name: 'ship.glb', mimeType: 'model/gltf-binary' });
+    assert.equal(model.querySelector('.ce-asset-thumb-media'), null,
+        'models keep the kind icon');
+    assert.equal(model.querySelector('.ce-asset-thumb-icon').textContent, '🧊');
+
+    const remote = editor._buildAssetThumbnail(
+        { hash, name: 'far.png', mimeType: 'image/png', available: false });
+    assert.equal(remote.querySelector('.ce-asset-thumb-media'), null,
+        'remote-only assets never fetch bytes for a thumbnail');
+});
+
+function installIntersectionObserver(t) {
+    const previous = globalThis.IntersectionObserver;
+    const instances = [];
+    globalThis.IntersectionObserver = class {
+        constructor(callback) {
+            this.callback = callback;
+            this.targets = new Set();
+            this.disconnects = 0;
+            instances.push(this);
+        }
+
+        observe(element) { this.targets.add(element); }
+
+        unobserve(element) { this.targets.delete(element); }
+
+        disconnect() {
+            this.disconnects++;
+            this.targets.clear();
+        }
+    };
+    t.after(() => {
+        if (previous === undefined) delete globalThis.IntersectionObserver;
+        else globalThis.IntersectionObserver = previous;
+    });
+    return instances;
+}
+
+test('picker thumbnail observers release their rows on rerender and retire on close', async (t) => {
+    installDOM(t);
+    const instances = installIntersectionObserver(t);
+    const hash = 'b'.repeat(64);
+    const editor = createEditorWithFiles({
+        getBlobUrl: (requested) => `/api/storage/blob/${requested}`,
+        listCurrentSpaceFiles: async () => [
+            { hash, name: 'pic.png', mimeType: 'image/png', size: 10, available: true }
+        ],
+        listLocalStorageFiles: async () => []
+    });
+    const control = editor._buildAssetControl(
+        { id: 'component-7', properties: {} }, 'texture', { assetKind: 'image/' }, null);
+    const choose = control.querySelectorAll('button')
+        .find((button) => button.textContent === 'Choose');
+
+    choose.dispatch('click');
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(instances.length, 1, 'opening the picker creates one observer');
+    assert.equal(editor._thumbObservers.size, 1);
+    assert.equal(instances[0].targets.size, 1, 'the image row thumbnail is observed');
+
+    const search = control.querySelector('.ce-search');
+    search.value = 'pic';
+    search.dispatch('input');
+    assert.ok(instances[0].disconnects >= 1,
+        'a list rerender drops the replaced rows from the observer');
+    assert.equal(instances[0].targets.size, 1, 'the fresh rows are observed again');
+
+    choose.dispatch('click');
+    assert.equal(control.querySelector('.ce-asset-picker'), null, 'the picker closed');
+    assert.equal(editor._thumbObservers.size, 0,
+        'closing the picker retires its observer instead of keeping it for the editor lifetime');
 });
