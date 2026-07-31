@@ -667,9 +667,11 @@ const BUILT_IN_HELP_PAGES = [
             The original must remain at the same path and stay unchanged; if it moves, changes, or its drive is
             offline, Grid keeps the object but marks the referenced bytes unavailable.</p>
             <p>If Grid can no longer open known file bytes, choose <strong>Cyberdeck → Data → Find missing
-            files…</strong>, then select a folder to search. Grid includes its subfolders and reconnects only
-            byte-for-byte SHA-256 matches, so renamed files can be found without trusting their names. Folder
-            locations remain private to this device.</p>
+            files…</strong>. The desktop app first retries the exact original locations retained for
+            reference-backed imports. If a file moved, choose <strong>Deep Search a Folder…</strong>; Grid
+            includes that folder's subfolders and reconnects only byte-for-byte SHA-256 matches, so renamed
+            files can be found without trusting their names. File and folder locations remain private to this
+            device.</p>
             <p class="help-note">Want to carry files between spaces? Press <kbd>I</kbd> for your personal
             Inventory — see the “Inventory” help page.</p>
         `

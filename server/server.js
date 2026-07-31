@@ -2135,11 +2135,12 @@ async function startServerLocked(
         let descriptor;
         try {
             const canonical = safeReferencePath(staged.sourcePath);
+            const recoveryRoot = staged.rootPath || job.rootPath;
             // Re-establish the user's directory grant at commit time. A parent
             // directory may have been swapped for a symlink or junction during
             // a long scan even though the exact inode fingerprint still exists.
             if (!canonical || canonical !== staged.sourcePath ||
-                !isPathInsideRoot(job.rootPath, canonical) ||
+                !recoveryRoot || !isPathInsideRoot(recoveryRoot, canonical) ||
                 isPathInsideDataDirectory(canonical)) return null;
             descriptor = openReadOnlyNoFollow(canonical);
             const fingerprint = descriptorFingerprint(descriptor);
@@ -2220,7 +2221,7 @@ async function startServerLocked(
         }
         job.remainingCount = Math.max(0, job.totalTargets - job.committedHashes.size);
     };
-    const adoptRecoveryMatch = (job, sourcePath, candidate) => {
+    const adoptRecoveryMatch = (job, sourcePath, candidate, recoveryRoot = job.rootPath) => {
         const target = job.targets.get(candidate.hash);
         if (!target || (target.size !== null && target.size !== candidate.size)) return false;
         if (job.controller.signal.aborted || referenceStateStopped) throw recoveryAbortError();
@@ -2237,6 +2238,7 @@ async function startServerLocked(
             } else {
                 job.pendingReferences.set(candidate.hash, {
                     sourcePath,
+                    rootPath: recoveryRoot,
                     size: candidate.size,
                     fingerprint: candidate.fingerprint,
                     target
@@ -2268,9 +2270,50 @@ async function startServerLocked(
             if (job.controller.signal.aborted || referenceStateStopped) throw recoveryAbortError();
             job.state = 'scanning';
             job.updatedAt = Date.now();
-            const directories = [job.rootPath];
+            const knownCandidates = Array.isArray(job.knownCandidates)
+                ? job.knownCandidates
+                : null;
+            if (knownCandidates) {
+                for (const known of knownCandidates) {
+                    if (job.controller.signal.aborted || referenceStateStopped) throw recoveryAbortError();
+                    if (job.targets.size === 0) break;
+                    const target = job.targets.get(known.hash);
+                    if (!target) continue;
+                    let stat;
+                    try { stat = await fs.promises.lstat(known.sourcePath); } catch {
+                        job.skippedEntries++;
+                        continue;
+                    }
+                    if (stat.isSymbolicLink() || !stat.isFile()) {
+                        job.skippedEntries++;
+                        continue;
+                    }
+                    job.scannedFiles++;
+                    job.updatedAt = Date.now();
+                    if (target.size !== null && target.size !== stat.size) continue;
+                    const canonicalFile = safeReferencePath(known.sourcePath);
+                    if (!canonicalFile || canonicalFile !== known.sourcePath) {
+                        job.skippedEntries++;
+                        continue;
+                    }
+                    const recoveryRoot = path.dirname(canonicalFile);
+                    job.candidateFiles++;
+                    let candidate;
+                    try {
+                        candidate = await hashRecoveryCandidate(job, canonicalFile);
+                    } catch (error) {
+                        if (error?.code === 'ABORT_ERR') throw error;
+                        job.skippedEntries++;
+                        continue;
+                    }
+                    if (!candidate || candidate.hash !== known.hash ||
+                        !job.targets.has(candidate.hash)) continue;
+                    adoptRecoveryMatch(job, canonicalFile, candidate, recoveryRoot);
+                }
+            }
 
-            while (directories.length > 0 && job.targets.size > 0) {
+            const directories = job.rootPath ? [job.rootPath] : [];
+            while (!knownCandidates && directories.length > 0 && job.targets.size > 0) {
                 if (job.controller.signal.aborted || referenceStateStopped) throw recoveryAbortError();
                 const requestedDirectory = directories.pop();
                 let canonicalDirectory;
@@ -2400,6 +2443,7 @@ async function startServerLocked(
             delete job.targets;
             delete job.hashesBySize;
             delete job.unknownHashes;
+            delete job.knownCandidates;
             delete job.pendingReferences;
             delete job.controller;
             delete job.resolveDone;
@@ -2442,6 +2486,77 @@ async function startServerLocked(
             id: jobId,
             state: 'queued',
             rootPath,
+            targets: normalized,
+            hashesBySize,
+            unknownHashes,
+            pendingReferences: new Map(),
+            committedHashes: new Set(),
+            scannedFiles: 0,
+            scannedDirectories: 0,
+            candidateFiles: 0,
+            hashedFiles: 0,
+            hashedBytes: 0,
+            totalTargets: normalized.size,
+            remainingCount: normalized.size,
+            matches: [],
+            skippedEntries: 0,
+            error: null,
+            controller: new AbortController(),
+            done,
+            resolveDone,
+            createdAt: Date.now(),
+            updatedAt: Date.now(),
+            finishedAt: null
+        };
+        recoveryJobs.set(jobId, job);
+        setImmediate(() => { void runRecoveryJob(job); });
+        return { jobId, done };
+    };
+    // A quick, path-private recovery pass for broken reference-backed files.
+    // The renderer supplies only hashes and sizes. The backend looks up each
+    // exact original path in its private catalog and re-hashes that file; it
+    // does not enumerate the containing directory or expose any path.
+    const startKnownLocationMissingFileSearch = (targets) => {
+        if (referenceStateStopped) throw requestError('Missing-file search is unavailable', 503);
+        pruneReferenceState();
+        if (recoveryJobs.size >= MAX_RECOVERY_JOBS) {
+            for (const [jobId, job] of recoveryJobs) {
+                if (['queued', 'scanning'].includes(job.state)) continue;
+                recoveryJobs.delete(jobId);
+                if (recoveryJobs.size < MAX_RECOVERY_JOBS) break;
+            }
+        }
+        if (recoveryJobs.size >= MAX_RECOVERY_JOBS) {
+            throw requestError('Too many missing-file searches are active', 503);
+        }
+        const normalized = normalizeRecoveryTargets(targets);
+        for (const hash of [...normalized.keys()]) {
+            if (!recoveryTargetNeedsRepair(hash)) normalized.delete(hash);
+        }
+        const hashesBySize = new Map();
+        const unknownHashes = new Set();
+        for (const target of normalized.values()) {
+            if (target.size === null) unknownHashes.add(target.hash);
+            else {
+                if (!hashesBySize.has(target.size)) hashesBySize.set(target.size, new Set());
+                hashesBySize.get(target.size).add(target.hash);
+            }
+        }
+        const knownCandidates = [];
+        for (const target of normalized.values()) {
+            const sourcePath = blobReferences[target.hash]?.sourcePath;
+            if (typeof sourcePath === 'string') {
+                knownCandidates.push({ hash: target.hash, sourcePath });
+            }
+        }
+        const jobId = crypto.randomUUID();
+        let resolveDone;
+        const done = new Promise((resolve) => { resolveDone = resolve; });
+        const job = {
+            id: jobId,
+            state: 'queued',
+            rootPath: null,
+            knownCandidates,
             targets: normalized,
             hashesBySize,
             unknownHashes,
@@ -3920,6 +4035,7 @@ async function startServerLocked(
                     addonHost,
                     createFileReferenceToken,
                     startMissingFileSearch,
+                    startKnownLocationMissingFileSearch,
                     cancelMissingFileSearch,
                     updateService
                 });
