@@ -11,6 +11,7 @@ import {
     WORLD_SAVE_DRAG_MIME,
     worldSaveDescriptorToFile
 } from '../spaces/WorldSaveFile.js';
+import { attachFilePreview } from './FileInfoFormat.js';
 import { LOCAL_FILE_PROPERTIES_KIND, LocalFileProperties } from './LocalFileProperties.js';
 import { PrefabPane } from './ObjectTemplatePane.js';
 import { StoredItemProperties } from './StoredItemProperties.js';
@@ -472,7 +473,11 @@ export class InventoryWindow {
             .ginv-tile:hover { background:rgba(99,102,241,0.15); }
             .ginv-tile.ginv-selected { background:rgba(99,102,241,0.28); border-color:#6366f1; }
             .ginv-tile.ginv-drop-hover { background:rgba(0,230,118,0.2); border-color:#00e676; }
+            .ginv-preview { display:flex; align-items:center; justify-content:center;
+                width:64px; height:46px; flex:0 0 auto; border-radius:5px;
+                background:rgba(15,23,42,0.5); overflow:hidden; }
             .ginv-icon { font-size:22px; line-height:1.2; }
+            .ginv-rows .ginv-preview { width:40px; height:32px; }
             .ginv-rows .ginv-icon { font-size:15px; flex:0 0 auto; }
             .ginv-name { max-width:100%; overflow:hidden; color:#ddd; line-height:1.25;
                 display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical;
@@ -496,12 +501,13 @@ export class InventoryWindow {
                 outline-offset:-3px; }
             .ginv-local-file.ginv-selected { background:rgba(99,102,241,0.28);
                 border-color:#6366f1; }
-            .ginv-local-file { display:grid; grid-template-columns:24px minmax(0, 1fr) auto;
+            .ginv-local-file { display:grid; grid-template-columns:40px minmax(0, 1fr) auto;
                 align-items:center; gap:7px; min-height:38px; padding:4px 6px; border-radius:6px;
                 border:1px solid transparent; cursor:grab; }
             .ginv-local-list.ginv-grid .ginv-local-file { display:flex; flex-direction:column;
                 justify-content:center; gap:4px; min-width:0; min-height:104px; padding:8px 6px;
                 text-align:center; }
+            .ginv-local-list.ginv-grid .ginv-preview { width:84px; height:58px; }
             .ginv-local-list.ginv-grid .ginv-icon { font-size:25px; }
             .ginv-local-list.ginv-grid .ginv-local-main { width:100%; }
             .ginv-local-list.ginv-grid .ginv-local-meta { justify-content:center; flex-wrap:wrap; }
@@ -1239,9 +1245,12 @@ export class InventoryWindow {
             ? `${file.name}\n${file.hash}`
             : `${file.name}\n${file.hash}\nDrag to copy into the space`;
 
+        const preview = document.createElement('div');
+        preview.className = 'ginv-preview';
         const icon = document.createElement('span');
         icon.className = 'ginv-icon';
         icon.textContent = this._iconFor(file);
+        preview.appendChild(icon);
 
         const main = document.createElement('div');
         main.className = 'ginv-local-main';
@@ -1266,7 +1275,17 @@ export class InventoryWindow {
         const size = document.createElement('span');
         size.className = 'ginv-local-size';
         size.textContent = this._formatSize(file.size || 0);
-        row.append(icon, main, size);
+        row.append(preview, main, size);
+        if (file.available !== false) {
+            attachFilePreview(this.grid, preview, {
+                id: `local:${file.hash}`,
+                hash: file.hash,
+                name: file.name,
+                mimeType: file.mimeType,
+                size: file.size,
+                thumbnail: true
+            });
+        }
         row.addEventListener('click', (event) => {
             event.stopPropagation();
             if (root) this._selectLocalRow(root, file.hash, event);
@@ -1565,9 +1584,12 @@ export class InventoryWindow {
         tile.setAttribute('aria-selected', String(selected));
         if (selected) tile.classList.add('ginv-selected');
 
+        const preview = document.createElement('div');
+        preview.className = 'ginv-preview';
         const icon = document.createElement('span');
         icon.className = 'ginv-icon';
         icon.textContent = this._iconFor(meta);
+        preview.appendChild(icon);
 
         const name = document.createElement('span');
         name.className = 'ginv-name';
@@ -1589,7 +1611,16 @@ export class InventoryWindow {
                     : this._formatSize(meta.size || 0);
         }
 
-        tile.append(icon, name, sub);
+        tile.append(preview, name, sub);
+        if (!meta.isDirectory && meta.itemType !== 'module') {
+            attachFilePreview(this.grid, preview, {
+                hash: meta.hash,
+                name: meta.name,
+                mimeType: meta.mimeType,
+                size: meta.size,
+                thumbnail: true
+            });
+        }
 
         tile.addEventListener('click', (e) => {
             e.stopPropagation();
