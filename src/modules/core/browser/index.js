@@ -611,7 +611,7 @@ export default {
 
         ctx.use(ui?.registerHelpPage?.({
             id: `${grid.moduleId}:manual`,
-            icon: '🌐',
+            icon: 'grid:browser',
             title: 'Web Browser',
             blurb: 'Browse the web in a placeable Grid panel or a desktop browser window.',
             section: 'Create & Organize',

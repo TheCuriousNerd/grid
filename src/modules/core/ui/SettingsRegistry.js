@@ -1,9 +1,16 @@
+import { isGridIconToken } from './icons/GridIcon.js';
+
 const CORE_SETTINGS_OWNER = 'core.ui';
 const SECTION_ID_RE = /^[a-z0-9](?:[a-z0-9._:-]{0,127})$/;
 
 function cleanText(value, fallback = '', maxLength = 240) {
     const text = String(value ?? fallback).trim();
     return text.slice(0, maxLength);
+}
+
+function cleanIcon(value, fallback = 'grid:settings') {
+    const raw = String(value ?? fallback).trim();
+    return isGridIconToken(raw) ? raw : (cleanText(raw, fallback, 12) || fallback);
 }
 
 export function isSettingsSectionId(value) {
@@ -34,7 +41,7 @@ function normalizeSection(section, owner) {
         id,
         label,
         description: cleanText(section.description, '', 300),
-        icon: cleanText(section.icon, '🧩', 12) || '🧩',
+        icon: cleanIcon(section.icon),
         order: Number.isFinite(order) ? order : 1000,
         // System sections render in the Cyberdeck's top-level System tab
         // (host maintenance: updates, legacy migrations) instead of

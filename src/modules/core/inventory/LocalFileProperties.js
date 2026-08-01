@@ -9,6 +9,7 @@ import {
     formatTimestamp,
     makeCopyable
 } from './FileInfoFormat.js';
+import { renderIconValue } from '../ui/icons/GridIcon.js';
 
 export const LOCAL_FILE_PROPERTIES_KIND = 'local-file-properties';
 
@@ -252,7 +253,7 @@ export class LocalFileProperties {
             'display:flex;justify-content:center;align-items:center;min-height:48px;' +
             'margin-bottom:10px;';
         const icon = document.createElement('span');
-        icon.textContent = fileKindIcon(file.mimeType, file.name || '');
+        renderIconValue(icon, fileKindIcon(file.mimeType, file.name || ''), { size: 28 });
         icon.style.cssText = 'font-size:40px;line-height:1;';
         preview.appendChild(icon);
         pane.appendChild(preview);

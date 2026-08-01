@@ -1,4 +1,5 @@
 import { getLayerChatRoomId } from '../network/RoomChatManager.js';
+import { setGridIcon } from './icons/GridIcon.js';
 
 const CHAT_WINDOW_KIND = 'chat';
 export const CHAT_TOGGLE_WIDGET_KIND = 'core.ui:chat-toggle';
@@ -195,7 +196,7 @@ export class ChatPanel {
                 },
                 contextMenuItems: (widget) => [{
                     label: 'Hide chat button',
-                    icon: '✕',
+                    icon: 'grid:close',
                     action: () => widget.hide()
                 }],
                 onDestroy: () => {
@@ -227,7 +228,14 @@ export class ChatPanel {
         this.toggleButton.className = 'chat-toggle';
         this.toggleButton.title = 'Open chat';
         this.toggleButton.setAttribute('aria-label', 'Open chat');
-        this.toggleButton.innerHTML = '💬<span class="chat-unread" hidden></span>';
+        const icon = document.createElement('span');
+        icon.className = 'chat-toggle-icon';
+        icon.setAttribute('aria-hidden', 'true');
+        setGridIcon(icon, 'messages', { size: 22 });
+        const unread = document.createElement('span');
+        unread.className = 'chat-unread';
+        unread.hidden = true;
+        this.toggleButton.append(icon, unread);
         this.toggleButton.addEventListener('mousedown', (event) => this._beginToggleDrag(event));
         this.toggleButton.addEventListener('click', (event) => {
             if (this._suppressToggleClick) {
@@ -455,13 +463,13 @@ export class ChatPanel {
         const add = document.createElement('button');
         add.type = 'button';
         add.className = 'chat-tab-add';
-        add.textContent = '+';
+        setGridIcon(add, 'plus', { size: 16 });
         add.title = 'Open chat tab';
         add.setAttribute('aria-label', 'Open chat tab');
         const clear = document.createElement('button');
         clear.type = 'button';
         clear.className = 'chat-clear';
-        clear.textContent = '🗑';
+        setGridIcon(clear, 'delete', { size: 16 });
         clear.title = 'Clear this local chat history';
         clear.setAttribute('aria-label', 'Clear this local chat history');
         top.append(status, tabs, add, clear);
@@ -1066,8 +1074,8 @@ export class ChatPanel {
             return [
                 { header: `${label} (you)` },
                 { separator: true },
-                { label: 'View Profile', icon: '👤', action: () => openProfile() },
-                { label: 'Customize Avatar', icon: '🎨', action: () => openProfile('avatar') }
+                { label: 'View Profile', icon: 'grid:profile', action: () => openProfile() },
+                { label: 'Customize Avatar', icon: 'grid:palette', action: () => openProfile('avatar') }
             ];
         }
 
@@ -1083,19 +1091,19 @@ export class ChatPanel {
             { separator: true },
             {
                 label: 'View Profile',
-                icon: '👤',
+                icon: 'grid:profile',
                 action: () => this.grid.modules.get('core.ui')?.api?.showUserProfile?.(publicKey)
             },
             {
                 label: 'Send Message',
-                icon: '💬',
+                icon: 'grid:messages',
                 action: () => this.grid.modules.get('core.ui')?.api?.openChat?.({
                     type: 'dm', publicKey, title: label
                 })
             },
             {
                 label: 'Block User',
-                icon: '🚫',
+                icon: 'grid:ban',
                 action: () => this.grid.modules.get('core.users')?.api?.blockUser?.(publicKey)
             }
         ];

@@ -6,6 +6,7 @@ import {
     MAXIMIZE_WINDOWS_EDGE_TO_EDGE_SETTING,
     normalizeMaximizeWindowsEdgeToEdge
 } from './WindowPreferences.js';
+import { appendIconLabel, setGridIcon } from './icons/GridIcon.js';
 
 export const PRIVATE_WINDOW_ANCHOR_KIND = 'core:private-window';
 // Punch meshes render only on this layer, enabled solely on the main render
@@ -26,14 +27,6 @@ const WINDOW_EDGE_RESIZE_HANDLE_SIZE = 7;
 // reroutes the subsequent motion into the guest process.
 const ELECTRON_GUEST_RESIZE_CLEARANCE = 9;
 const WINDOW_BODY_VERTICAL_PADDING = ELECTRON_GUEST_RESIZE_CLEARANCE + 1;
-const MAXIMIZE_ICON =
-    '<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" ' +
-    'stroke-width="2.5" stroke-linejoin="round" aria-hidden="true">' +
-    '<rect x="4" y="4" width="16" height="16" rx="1"/></svg>';
-const RESTORE_ICON =
-    '<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" ' +
-    'stroke-width="2.5" stroke-linejoin="round" aria-hidden="true">' +
-    '<rect x="4" y="9" width="11" height="11" rx="1"/><path d="M9 9 V4 H20 V15 H15"/></svg>';
 const PLACED_WINDOW_HEADER_GAP = 8;
 const PLACED_WINDOW_OCCLUSION_INTERVAL_SECONDS = 0.25;
 const PLACED_WINDOW_OCCLUSION_EPSILON = 0.001;
@@ -2104,9 +2097,7 @@ export class WindowManager {
         const isPlaceable = placeable !== false;
         const isPrivatePlacement = isPlaceable && privatePlacement === true;
         const toggle3dBtn = chromeBtn('Place in world (visible to others)');
-        toggle3dBtn.innerHTML =
-            '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round">' +
-            '<path d="M12 2 L21 7 V17 L12 22 L3 17 V7 Z"/><path d="M12 12 L21 7 M12 12 L3 7 M12 12 V22"/></svg>';
+        setGridIcon(toggle3dBtn, 'cube', { size: 13 });
         const privacyBtn = chromeBtn('Make world placement private');
         privacyBtn.className = 'grid-window-privacy-toggle';
         privacyBtn.hidden = !isPlaceable;
@@ -2116,26 +2107,23 @@ export class WindowManager {
         privateBadge.hidden = true;
         privateBadge.title = 'Private window — contents are visible only to you';
         privateBadge.setAttribute('aria-label', privateBadge.title);
-        privateBadge.innerHTML =
-            '<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11 V7 A4 4 0 0 1 16 7 V11"/></svg>' +
-            '<span>Private</span>';
+        appendIconLabel(privateBadge, 'lock', 'Private', { size: 12 });
         const move3dBtn = chromeBtn('Move window in 3D — drag');
         move3dBtn.className = 'grid-window-move-3d';
         move3dBtn.hidden = true;
         move3dBtn.disabled = true;
-        move3dBtn.innerHTML =
-            '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2 V22 M2 12 H22"/><path d="M9 5 L12 2 L15 5 M9 19 L12 22 L15 19 M5 9 L2 12 L5 15 M19 9 L22 12 L19 15"/></svg>';
+        setGridIcon(move3dBtn, 'move', { size: 13 });
         const minimizeBtn = chromeBtn('Minimize');
-        minimizeBtn.textContent = '−';
+        setGridIcon(minimizeBtn, 'minus', { size: 13 });
         // Only for a window the user can actually resize; maximizing one with a
         // fixed size would be a control that visibly does nothing.
         const maximizeBtn = chromeBtn('Maximize');
         maximizeBtn.className = 'grid-window-maximize';
         maximizeBtn.hidden = !resizable;
         maximizeBtn.disabled = !resizable;
-        maximizeBtn.innerHTML = MAXIMIZE_ICON;
+        setGridIcon(maximizeBtn, 'windowMaximize', { size: 13 });
         const closeBtn = chromeBtn('Close');
-        closeBtn.textContent = '✕';
+        setGridIcon(closeBtn, 'close', { size: 13 });
 
         header.append(
             titleEl,
@@ -2272,9 +2260,7 @@ export class WindowManager {
             privacyBtn.setAttribute('aria-label', privacyLabel);
             privacyBtn.setAttribute('aria-pressed', String(isPrivate));
             privacyBtn.style.color = isPrivate ? '#a78bfa' : '#aaa';
-            privacyBtn.innerHTML = isPrivate
-                ? '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11 V7 A4 4 0 0 1 16 7 V11"/></svg>'
-                : '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11 V7 A4 4 0 0 1 16 7"/></svg>';
+            setGridIcon(privacyBtn, isPrivate ? 'lock' : 'lockOpen', { size: 13 });
             if (!win.entityId) {
                 toggle3dBtn.title = isPrivate
                     ? 'Place private window in world (contents visible only to you)'
@@ -2706,7 +2692,7 @@ export class WindowManager {
                 ? 'none'
                 : win.resizable ? 'both' : 'none';
         }
-        button.innerHTML = maximized ? RESTORE_ICON : MAXIMIZE_ICON;
+        setGridIcon(button, maximized ? 'windowRestore' : 'windowMaximize', { size: 13 });
         button.title = maximized ? 'Restore' : 'Maximize';
         button.setAttribute('aria-label', button.title);
         button.setAttribute('aria-pressed', String(maximized));
@@ -3007,7 +2993,7 @@ export class WindowManager {
         const closeBtn = document.createElement('button');
         closeBtn.type = 'button';
         closeBtn.className = 'grid-window-minimized-close';
-        closeBtn.textContent = '✕';
+        setGridIcon(closeBtn, 'close', { size: 14 });
         closeBtn.title = `Close ${win.title}`;
         closeBtn.setAttribute('aria-label', `Close ${win.title}`);
 

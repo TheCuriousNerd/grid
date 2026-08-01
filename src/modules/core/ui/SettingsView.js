@@ -24,6 +24,7 @@
 
 import { formatKeyName } from './HelpContent.js';
 import { createHardwarePane } from './SoundSettings.js';
+import { appendIconLabel, isGridIconToken, renderIconValue, setGridIcon } from './icons/GridIcon.js';
 import {
     GRID_AUTHOR,
     GRID_PRODUCT_NAME,
@@ -693,7 +694,7 @@ export function createKeybindSection(grid, { notify = null, onCaptureChange = nu
         const clear = document.createElement('button');
         clear.type = 'button';
         clear.className = 'cyb-keybind-clear';
-        clear.textContent = '✕';
+        setGridIcon(clear, 'close', { size: 14 });
         clear.title = `Clear ${formatKeyName(code)} from "${action}"`;
         clear.setAttribute('aria-label', clear.title);
         clear.onclick = (event) => {
@@ -725,7 +726,7 @@ export function createKeybindSection(grid, { notify = null, onCaptureChange = nu
         const desc = document.createElement('div');
         desc.className = 'cyb-settings-description';
         desc.textContent = 'Click a slot, then press the new key. Esc cancels, Backspace clears. '
-            + 'Use ✕ to clear a key and leave the action unbound.';
+            + 'Use the clear button to leave an action unbound.';
         section.appendChild(desc);
 
         if (input.api.resetBindings) {
@@ -915,7 +916,11 @@ function createSectionsPane(grid, sections, { notify = null, emptyText, emptyHin
 
         const heading = document.createElement('div');
         heading.className = 'cyb-settings-heading';
-        heading.textContent = `${section.icon} ${section.label}`;
+        if (isGridIconToken(section.icon)) {
+            appendIconLabel(heading, section.icon, section.label, { size: 18 });
+        } else {
+            heading.textContent = `${section.icon} ${section.label}`;
+        }
         block.appendChild(heading);
 
         // Attribution is visible text, not a tooltip: a section chooses its own
@@ -1050,7 +1055,7 @@ function createSystemAboutPane() {
     intro.className = 'cyb-system-intro';
     const icon = document.createElement('div');
     icon.className = 'cyb-system-icon';
-    icon.textContent = 'ℹ️';
+    setGridIcon(icon, 'info', { size: 20 });
     icon.setAttribute('aria-hidden', 'true');
     const copy = document.createElement('div');
     copy.className = 'cyb-system-intro-copy';
@@ -1095,7 +1100,7 @@ function createSystemSectionPane(grid, section, { notify = null } = {}) {
     intro.className = 'cyb-system-intro';
     const icon = document.createElement('div');
     icon.className = 'cyb-system-icon';
-    icon.textContent = section.icon;
+    renderIconValue(icon, section.icon, { size: 24 });
     icon.setAttribute('aria-hidden', 'true');
     const copy = document.createElement('div');
     copy.className = 'cyb-system-intro-copy';

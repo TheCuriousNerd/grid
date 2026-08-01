@@ -1,5 +1,6 @@
 import { LegacyManager } from './LegacyManager.js';
 import { builtinMigrations } from './builtinMigrations.js';
+import { setGridIcon } from '../ui/icons/GridIcon.js';
 
 // How long after boot the automatic legacy scan waits. Migration state
 // changes rarely; boot bandwidth belongs to space restore and presence.
@@ -106,7 +107,7 @@ export default {
         const ui = grid.modules.get('core.ui');
         ctx.use(ui?.api?.registerHelpPage?.({
             id: `${grid.moduleId}:manual`,
-            icon: '🧳',
+            icon: 'grid:archive',
             title: 'Legacy Data',
             blurb: 'Detect deprecated data formats and migrate them to the modern ones.',
             section: 'System',
@@ -134,7 +135,7 @@ export default {
             id: 'core.legacy:migrations',
             label: 'Legacy Data',
             description: 'Deprecated data formats this install still carries, and their migrations',
-            icon: '🧳',
+            icon: 'grid:archive',
             order: 410,
             system: true, // renders in Cyberdeck → System, not Module Settings
             render: (container) => this._renderSettings(container)
@@ -203,9 +204,9 @@ export default {
             for (const entry of entries) {
                 const row = document.createElement('div');
                 row.className = 'cyb-system-card cyb-legacy-row';
-                const statusSymbol = entry.lastResult?.error ? '⚠️'
-                    : entry.lastResult?.present ? (entry.actionable ? '🔁' : '👀')
-                        : '✅';
+                const statusIcon = entry.lastResult?.error ? 'warning'
+                    : entry.lastResult?.present ? (entry.actionable ? 'refresh' : 'visibility')
+                        : 'checkCircle';
                 const statusLabel = entry.lastResult?.error ? 'Scan failed'
                     : entry.lastResult?.present ? (entry.actionable ? 'Ready to migrate' : 'Needs attention')
                         : 'Clean';
@@ -213,7 +214,12 @@ export default {
                 heading.className = 'cyb-legacy-row-heading';
                 const status = document.createElement('span');
                 status.className = 'cyb-legacy-status';
-                status.textContent = statusSymbol;
+                setGridIcon(status, statusIcon, {
+                    size: 18,
+                    tone: entry.lastResult?.error
+                        ? 'danger'
+                        : entry.lastResult?.present ? 'warning' : 'success'
+                });
                 status.title = statusLabel;
                 status.setAttribute('aria-label', statusLabel);
                 const title = document.createElement('span');

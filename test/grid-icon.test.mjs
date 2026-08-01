@@ -1,0 +1,116 @@
+import assert from 'node:assert/strict';
+import { readdir, readFile } from 'node:fs/promises';
+import test from 'node:test';
+
+import { GRID_ICON_NAMES } from '../src/modules/core/ui/icons/IconManifest.js';
+import { GRID_ICON_NODES } from '../src/modules/core/ui/icons/icons.generated.js';
+import {
+    createGridIcon,
+    gridIconName,
+    hasGridIcon,
+    iconToken,
+    isGridIconToken
+} from '../src/modules/core/ui/icons/GridIcon.js';
+
+class FakeElement {
+    constructor(tagName, ownerDocument) {
+        this.tagName = tagName.toUpperCase();
+        this.ownerDocument = ownerDocument;
+        this.attributes = new Map();
+        this.children = [];
+        this.dataset = {};
+        this.style = {};
+        this.className = '';
+        this.classList = {
+            add: (...names) => {
+                const values = new Set(this.className.split(/\s+/).filter(Boolean));
+                names.forEach((name) => values.add(name));
+                this.className = [...values].join(' ');
+            }
+        };
+    }
+
+    setAttribute(name, value) {
+        this.attributes.set(name, String(value));
+    }
+
+    getAttribute(name) {
+        return this.attributes.get(name) ?? null;
+    }
+
+    appendChild(child) {
+        this.children.push(child);
+        return child;
+    }
+}
+
+function createFakeDocument() {
+    const document = {
+        head: null,
+        createElement(tagName) {
+            return new FakeElement(tagName, document);
+        },
+        createElementNS(_namespace, tagName) {
+            return new FakeElement(tagName, document);
+        },
+        getElementById() {
+            return null;
+        }
+    };
+    document.head = document.createElement('head');
+    return document;
+}
+
+test('the semantic catalog and generated icon data stay complete', async () => {
+    assert.ok(GRID_ICON_NAMES.length >= 120, 'the core catalog remains broad enough for Grid UI');
+    assert.deepEqual(Object.keys(GRID_ICON_NODES).sort(), [...GRID_ICON_NAMES].sort());
+
+    const files = (await readdir(new URL('../public/icons/grid/', import.meta.url)))
+        .filter((name) => name.endsWith('.svg'))
+        .sort();
+    assert.deepEqual(files, GRID_ICON_NAMES.map((name) => `${name}.svg`).sort());
+
+    const sample = await readFile(new URL('../public/icons/grid/settings.svg', import.meta.url), 'utf8');
+    assert.match(sample, /viewBox="0 0 24 24"/);
+    assert.match(sample, /stroke="currentColor"/);
+    assert.doesNotMatch(sample, /<script/i);
+});
+
+test('semantic tokens reject unknown names and round-trip known names', () => {
+    assert.equal(hasGridIcon('settings'), true);
+    assert.equal(iconToken('settings'), 'grid:settings');
+    assert.equal(gridIconName('grid:settings'), 'settings');
+    assert.equal(isGridIconToken('grid:settings'), true);
+    assert.equal(isGridIconToken('settings'), false);
+    assert.throws(() => iconToken('missingIcon'), /Unknown Grid icon/);
+});
+
+test('icons render consistent accessible rounded monoline SVG', () => {
+    const document = createFakeDocument();
+    const icon = createGridIcon('settings', {
+        document,
+        size: 18,
+        strokeWidth: 2,
+        tone: 'accent',
+        label: 'Settings'
+    });
+
+    assert.equal(icon.tagName, 'SVG');
+    assert.equal(icon.getAttribute('viewBox'), '0 0 24 24');
+    assert.equal(icon.getAttribute('width'), '18');
+    assert.equal(icon.getAttribute('height'), '18');
+    assert.equal(icon.getAttribute('fill'), 'none');
+    assert.equal(icon.getAttribute('stroke'), 'currentColor');
+    assert.equal(icon.getAttribute('stroke-width'), '2');
+    assert.equal(icon.getAttribute('stroke-linecap'), 'round');
+    assert.equal(icon.getAttribute('stroke-linejoin'), 'round');
+    assert.equal(icon.getAttribute('role'), 'img');
+    assert.equal(icon.getAttribute('aria-label'), 'Settings');
+    assert.equal(icon.dataset.icon, 'settings');
+    assert.equal(icon.dataset.tone, 'accent');
+    assert.ok(icon.children.length > 0);
+
+    const decorative = createGridIcon('close', { document });
+    assert.equal(decorative.getAttribute('aria-hidden'), 'true');
+    assert.equal(decorative.getAttribute('role'), null);
+});

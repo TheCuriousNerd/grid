@@ -33,6 +33,7 @@ import {
     createSystemPane,
     removeSettingsStyles
 } from './SettingsView.js';
+import { appendIconLabel, renderIconValue, setGridIcon } from './icons/GridIcon.js';
 import {
     DEFAULT_CAMERA_FOV,
     MIN_CAMERA_FOV,
@@ -1163,10 +1164,10 @@ export class CyberdeckWindow {
         const info = this._resolveUser(state.user);
 
         const tabs = info.isSelf && state.privateTabs
-            ? [['profile', '👤 Profile'], ['avatar', '🎨 Avatar'],
-                ['settings', '⚙️ Settings'], ['modules', '🧩 Modules'],
-                ['data', '💾 Data'], ['system', '🖥️ System']]
-            : [['profile', '👤 Profile']];
+            ? [['profile', 'grid:profile', 'Profile'], ['avatar', 'grid:palette', 'Avatar'],
+                ['settings', 'grid:settings', 'Settings'], ['modules', 'grid:puzzle', 'Modules'],
+                ['data', 'grid:database', 'Data'], ['system', 'grid:desktop', 'System']]
+            : [['profile', 'grid:profile', 'Profile']];
         if (!tabs.some(([id]) => id === state.tab)) state.tab = 'profile';
         this._syncParams(root);
 
@@ -1180,14 +1181,14 @@ export class CyberdeckWindow {
             strip.className = 'cyb-tabs';
             strip.setAttribute('role', 'tablist');
             strip.setAttribute('aria-label', 'Cyberdeck views');
-            for (const [id, label] of tabs) {
+            for (const [id, icon, label] of tabs) {
                 const tab = document.createElement('button');
                 tab.type = 'button';
                 tab.setAttribute('role', 'tab');
                 tab.setAttribute('aria-selected', String(state.tab === id));
                 tab.tabIndex = state.tab === id ? 0 : -1;
                 tab.className = 'cyb-tab' + (state.tab === id ? ' active' : '');
-                tab.textContent = label;
+                appendIconLabel(tab, icon, label, { size: 17 });
                 tab.onclick = () => {
                     state.tab = id;
                     this._render(root);
@@ -1697,7 +1698,7 @@ export class CyberdeckWindow {
 
         const copy = document.createElement('button');
         copy.className = 'cyb-btn cyb-btn-small';
-        copy.textContent = '⧉ Copy';
+        appendIconLabel(copy, 'copy', 'Copy', { size: 16 });
         copy.title = 'Copy full public key';
         copy.onclick = () => {
             navigator.clipboard?.writeText(keyText).then(() => {
@@ -2159,7 +2160,7 @@ export class CyberdeckWindow {
         const reroll = document.createElement('button');
         reroll.type = 'button';
         reroll.className = 'cyb-btn cyb-btn-small cyb-disc-reroll';
-        reroll.textContent = '🎲 Reroll signature';
+        appendIconLabel(reroll, 'refresh', 'Reroll signature', { size: 16 });
         reroll.onclick = () => commitDisc({
             ...currentDisc,
             style: 'signature',
@@ -2168,7 +2169,7 @@ export class CyberdeckWindow {
         const resetVariant = document.createElement('button');
         resetVariant.type = 'button';
         resetVariant.className = 'cyb-btn cyb-btn-small cyb-disc-variant-reset';
-        resetVariant.textContent = '↺ First';
+        appendIconLabel(resetVariant, 'reset', 'First', { size: 16 });
         resetVariant.title = 'Back to the arrangement your key produces on its own';
         resetVariant.onclick = () => commitDisc({ ...currentDisc, variant: 0 });
         signatureLine.append(signatureValue, reroll, resetVariant);
@@ -2291,7 +2292,7 @@ export class CyberdeckWindow {
         const resetDisc = document.createElement('button');
         resetDisc.type = 'button';
         resetDisc.className = 'cyb-btn cyb-btn-small cyb-disc-reset';
-        resetDisc.textContent = '↺ Reset disc signature';
+        appendIconLabel(resetDisc, 'reset', 'Reset disc signature', { size: 16 });
         resetDisc.title = 'Restore Relay, graphite shell, identity-derived secondary glow, ' +
             'an Identity-glow forward marker, 76% detail, and 34% motion';
         resetDisc.onclick = () => commitDisc(null);
@@ -2343,7 +2344,7 @@ export class CyberdeckWindow {
         const saveButton = document.createElement('button');
         saveButton.type = 'button';
         saveButton.className = 'cyb-btn cyb-btn-small cyb-disc-preset-add';
-        saveButton.textContent = '💾 Save';
+        appendIconLabel(saveButton, 'save', 'Save', { size: 16 });
         saveButton.onclick = () => {
             if (!this._saveDiscPreset(presetName.value, currentDisc)) return;
             presetName.value = '';
@@ -2384,7 +2385,7 @@ export class CyberdeckWindow {
                 const remove = document.createElement('button');
                 remove.type = 'button';
                 remove.className = 'cyb-btn cyb-btn-icon cyb-disc-preset-remove';
-                remove.textContent = '×';
+                setGridIcon(remove, 'close', { size: 15 });
                 remove.title = `Forget “${preset.name}”`;
                 remove.onclick = () => {
                     this._deleteDiscPreset(preset.name);
@@ -2542,7 +2543,7 @@ export class CyberdeckWindow {
 
         const reset = document.createElement('button');
         reset.className = 'cyb-btn cyb-btn-small';
-        reset.textContent = '↺ Identity color';
+        appendIconLabel(reset, 'reset', 'Identity color', { size: 16 });
         reset.title = 'Back to the color derived from your public key';
         reset.onclick = () => {
             const derived = this.grid.modules.get('core.crypto')?.api
@@ -2565,10 +2566,13 @@ export class CyberdeckWindow {
 
         const camButtons = document.createElement('div');
         camButtons.className = 'cyb-cam-buttons';
-        for (const [value, label] of [['first', '🧿 First Person'], ['third', '🛸 Third Person']]) {
+        for (const [value, iconName, label] of [
+            ['first', 'focus', 'First Person'],
+            ['third', 'avatar', 'Third Person']
+        ]) {
             const btn = document.createElement('button');
             btn.className = 'cyb-btn cyb-cam-btn' + (mode === value ? ' active' : '');
-            btn.textContent = label;
+            appendIconLabel(btn, iconName, label, { size: 16 });
             btn.disabled = !sceneApi?.setCameraMode;
             // Live lookup: core.scene can hot-swap under this closure.
             btn.onclick = () =>
@@ -2653,7 +2657,7 @@ export class CyberdeckWindow {
 
         const resetFov = document.createElement('button');
         resetFov.className = 'cyb-btn cyb-btn-small';
-        resetFov.textContent = '↺ 75°';
+        appendIconLabel(resetFov, 'reset', '75°', { size: 16 });
         resetFov.title = 'Reset field of view to 75 degrees';
         resetFov.disabled = !sceneApi?.setCameraFov;
         resetFov.onclick = () => {
@@ -2701,7 +2705,7 @@ export class CyberdeckWindow {
         const reset = document.createElement('button');
         reset.type = 'button';
         reset.className = 'cyb-btn cyb-btn-small';
-        reset.textContent = '↺ Reset';
+        appendIconLabel(reset, 'reset', 'Reset', { size: 16 });
         reset.title = 'Reset third-person position and rotation offsets';
         reset.disabled = typeof sceneApi?.resetThirdPersonOffsets !== 'function';
         reset.onclick = () => this.grid.modules.get('core.scene')?.api
@@ -2809,7 +2813,7 @@ export class CyberdeckWindow {
             || typeof sceneApi?.setWalkMode === 'function';
         button.className = 'cyb-btn cyb-cam-btn cyb-walk-mode-btn' +
             (enabled ? ' active' : '');
-        button.textContent = enabled ? '🚶 Walk Mode: On' : '🚶 Walk Mode: Off';
+        appendIconLabel(button, 'move', enabled ? 'Walk Mode: On' : 'Walk Mode: Off', { size: 16 });
         button.disabled = !available;
         button.title =
             'Walk Mode adds gravity and jumping. Double-press your Jump/Fly Up key ' +
@@ -3515,13 +3519,13 @@ export class CyberdeckWindow {
 
         const safeBtn = document.createElement('button');
         safeBtn.className = 'cyb-btn cyb-mod-safe';
-        safeBtn.textContent = '🛟 Safe mode';
+        appendIconLabel(safeBtn, 'shieldCheck', 'Safe mode', { size: 16 });
         safeBtn.title = 'Unload every external module now, skip them all at the next launch, and re-enable every core module';
         safeBtn.onclick = () => this._confirmSafeMode(safeBtn);
 
         const sortBtn = document.createElement('button');
         sortBtn.className = 'cyb-btn cyb-mod-sort' + (sortable ? ' cyb-btn-warn' : '');
-        sortBtn.textContent = '⇅ Auto-sort';
+        appendIconLabel(sortBtn, 'sort', 'Auto-sort', { size: 16 });
         sortBtn.title = 'Order external modules so anything they depend on loads first (applies at the next launch)';
         sortBtn.onclick = () => this._moduleOp(async () => {
             const result = this.grid.modules.autoSortInstalled();
@@ -3738,7 +3742,7 @@ export class CyberdeckWindow {
             rect.bottom + 4,
             pages.slice(0, 12).map((page) => ({
                 label: `Help page: ${page.title}`,
-                icon: page.icon || '📖',
+                icon: page.icon || 'grid:book',
                 action: () => open(page)
             }))
         );
@@ -3902,7 +3906,7 @@ export class CyberdeckWindow {
         this.grid.modules.get('core.ui')?.api?.showContextMenu?.(rect.left, rect.bottom + 4, [
             {
                 label: `Safe mode: disable all ${externals.length} external module${externals.length === 1 ? '' : 's'}, run core only`,
-                icon: '⚠️',
+                icon: 'grid:warning',
                 action: () => this._moduleOp(async () => {
                     const result = await this.grid.modules.enterSafeMode();
                     if (result.alreadyRunning) {
@@ -4132,7 +4136,7 @@ export class CyberdeckWindow {
         const actionBtn = (label, title, handler) => {
             const btn = document.createElement('button');
             btn.className = 'cyb-btn cyb-btn-icon';
-            btn.textContent = label;
+            renderIconValue(btn, label, { size: 17 });
             btn.title = title;
             btn.onclick = (e) => {
                 e.stopPropagation();
@@ -4158,7 +4162,7 @@ export class CyberdeckWindow {
         // row that manages it, not only from Help's own index and search.
         const helpPages = options.helpPages || [];
         if (helpPages.length) {
-            actions.appendChild(actionBtn('📖',
+            actions.appendChild(actionBtn('grid:book',
                 helpPages.length === 1
                     ? `Open the manual page “${helpPages[0].title}”`
                     : `Open one of this module's ${helpPages.length} manual pages`,
@@ -4185,7 +4189,7 @@ export class CyberdeckWindow {
                 for (const page of helpPages.slice(0, 12)) {
                     items.push({
                         label: `Help page: ${page.title}`,
-                        icon: page.icon || '📖',
+                        icon: page.icon || 'grid:book',
                         action: () => this._openModuleManual([page], el)
                     });
                 }
@@ -4195,7 +4199,7 @@ export class CyberdeckWindow {
                 if (row.installed) {
                     items.push({
                         label: 'Rescan source',
-                        icon: '🔍',
+                        icon: 'grid:search',
                         action: () => void this._rescanModule(row)
                     });
                 }
@@ -4203,14 +4207,14 @@ export class CyberdeckWindow {
                     (row.state === 'active' || row.state === 'disabled')) {
                     items.push({
                         label: 'Stop now (keep installed)',
-                        icon: '⏹',
+                        icon: 'grid:stop',
                         action: () => void this._moduleOp(() =>
                             this.grid.modules.unloadModule(row.id))
                     });
                 }
                 items.push({
                     label: `Clear related data for ${row.id}…`,
-                    icon: '🧹',
+                    icon: 'grid:clean',
                     action: () => void this._clearModuleData(row)
                 });
             }
@@ -4225,11 +4229,11 @@ export class CyberdeckWindow {
                 if (row.disabledPersistent) {
                     // The 'off at launch' badge says "enable to clear the
                     // flag" — give the row the affordance to do exactly that.
-                    actions.appendChild(actionBtn('▶', 'Keep at launch (clear the disable flag)',
+                    actions.appendChild(actionBtn('grid:play', 'Keep at launch (clear the disable flag)',
                         () => this._moduleOp(() =>
                             this.grid.modules.setEnabled(row.id, true, { persist: true }))));
                 }
-                actions.appendChild(actionBtn('⏸',
+                actions.appendChild(actionBtn('grid:pause',
                     isEssential
                         ? 'Pause until restart (essential — cannot be disabled persistently)'
                         : row.isCore
@@ -4239,10 +4243,10 @@ export class CyberdeckWindow {
                         ? this.grid.modules.setEnabled(row.id, false)
                         : this.grid.modules.setEnabled(row.id, false, { persist: true }))));
             } else {
-                actions.appendChild(actionBtn('▶', 'Enable',
+                actions.appendChild(actionBtn('grid:play', 'Enable',
                     () => this._moduleOp(() => this.grid.modules.enableInstalled(row.id))));
             }
-            actions.appendChild(actionBtn('↺', 'Reload (hot swap)', (btn) => {
+            actions.appendChild(actionBtn('grid:refresh', 'Reload (hot swap)', (btn) => {
                 btn.disabled = true;
                 this._moduleOp(async () => {
                     if (row.installKind === 'code' && row.code) {
@@ -4270,7 +4274,7 @@ export class CyberdeckWindow {
             // direct loadOrReloadFromCode — always verifies the sha256 pin
             // via _loadInstalledEntry (a record missing its pin must fail
             // closed, not get a fresh pin computed).
-            actions.appendChild(actionBtn('▶',
+            actions.appendChild(actionBtn('grid:play',
                 row.disabledPersistent ? 'Enable and load now' : 'Load now',
                 () => this._moduleOp(() => this.grid.modules.enableInstalled(row.id))));
         }
@@ -4279,19 +4283,19 @@ export class CyberdeckWindow {
             if (row.installed &&
                 (row.state === 'active' || row.state === 'disabled')) {
                 actions.appendChild(actionBtn(
-                    '⏹',
+                    'grid:stop',
                     'Stop now — fully unload this session, keep installed, and leave the next-launch setting unchanged',
                     () => this._moduleOp(() => this.grid.modules.unloadModule(row.id))
                 ));
             }
             // Uninstall drops the persisted entry too; a loaded-but-not-
             // installed external is just unloaded.
-            actions.appendChild(actionBtn('🗑', row.installed ? 'Uninstall' : 'Unload', (btn) => {
+            actions.appendChild(actionBtn('grid:delete', row.installed ? 'Uninstall' : 'Unload', (btn) => {
                 const rect = btn.getBoundingClientRect();
                 this.grid.modules.get('core.ui')?.api?.showContextMenu?.(rect.left, rect.bottom + 4, [
                     {
                         label: row.installed ? `Uninstall ${row.id}` : `Unload ${row.id}`,
-                        icon: '⚠️',
+                        icon: 'grid:warning',
                         action: () => this._moduleOp(() => row.installed
                             ? this.grid.modules.uninstall(row.id)
                             : this.grid.modules.unloadModule(row.id))
@@ -4302,7 +4306,7 @@ export class CyberdeckWindow {
                 const exact = row.installKind === 'code' ||
                     /^[a-f0-9]{64}$/.test(row.artifact?.hash || '');
                 actions.appendChild(actionBtn(
-                    '⇩',
+                    'grid:download',
                     exact
                         ? 'Export exact pinned module source'
                         : 'Fetch and export the module URL’s current source',
@@ -4318,7 +4322,7 @@ export class CyberdeckWindow {
             const handle = document.createElement('button');
             handle.type = 'button';
             handle.className = 'cyb-mod-handle';
-            handle.textContent = '⠿';
+            setGridIcon(handle, 'menu', { size: 16 });
             handle.title = 'Load order: drag the row, or focus this and use Arrow Up/Down';
             handle.setAttribute('aria-label', `Load order for ${row.id}`);
             handle.addEventListener('keydown', (e) => {
