@@ -5,9 +5,11 @@ import { GRID_ICON_SOURCES } from '../src/modules/core/ui/icons/IconManifest.js'
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const sourcePath = resolve(root, 'node_modules/@tabler/icons/tabler-nodes-outline.json');
+const licensePath = resolve(root, 'node_modules/@tabler/icons/LICENSE');
 const outputPath = resolve(root, 'src/modules/core/ui/icons/icons.generated.js');
 const svgDirectory = resolve(root, 'public/icons/grid');
 const catalog = JSON.parse(await readFile(sourcePath, 'utf8'));
+const license = await readFile(licensePath, 'utf8');
 
 const icons = {};
 for (const [semanticName, sourceName] of Object.entries(GRID_ICON_SOURCES)) {
@@ -21,6 +23,7 @@ const source = `${banner}// Tabler Icons are MIT licensed: https://github.com/ta
     `export const GRID_ICON_NODES = Object.freeze(${JSON.stringify(icons, null, 4)});\n`;
 await writeFile(outputPath, source);
 await mkdir(svgDirectory, { recursive: true });
+await writeFile(resolve(svgDirectory, 'LICENSE.txt'), license);
 for (const [semanticName, nodes] of Object.entries(icons)) {
     const body = nodes.map(([tag, attributes]) => {
         const serialized = Object.entries(attributes)

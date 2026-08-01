@@ -753,10 +753,7 @@ test('Space Map can jump to the active layer spawn component', async (t) => {
     const root = document.createElement('div');
 
     new SpaceMap(grid, { registerKind() {} })._renderMapTab(root, spaces);
-    const button = findAllByTag(root, 'button').find(
-        (candidate) => candidate.children?.some?.(
-            (child) => child.textContent?.includes?.('Go to Layer Spawn'))
-    );
+    const [button] = findAllByClass(root, 'sm-spawn-btn');
     assert.ok(button);
     assert.equal(button.disabled, false);
     await button.onclick();
@@ -766,10 +763,7 @@ test('Space Map can jump to the active layer spawn component', async (t) => {
     spawnPoint.enabled = false;
     const disabledRoot = document.createElement('div');
     new SpaceMap(grid, { registerKind() {} })._renderMapTab(disabledRoot, spaces);
-    const disabledButton = findAllByTag(disabledRoot, 'button').find(
-        (candidate) => candidate.children?.some?.(
-            (child) => child.textContent?.includes?.('Go to Layer Spawn'))
-    );
+    const [disabledButton] = findAllByClass(disabledRoot, 'sm-spawn-btn');
     assert.equal(disabledButton.disabled, true);
 });
 

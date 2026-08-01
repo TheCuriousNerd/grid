@@ -5533,6 +5533,13 @@ test('Settings sections require an owner and a usable definition', (t) => {
         { id: 'ext.demo:options', label: 'Second', render: () => {} }, { owner: 'ext.other' }),
     null, 'a second owner cannot silently take over a section id');
     assert.equal(registry.getSection('ext.demo:options').label, 'First');
+    registry.registerSection({
+        id: 'ext.demo:unknown-icon',
+        label: 'Unknown icon',
+        icon: 'grid:not-an-icon',
+        render: () => {}
+    }, { owner: 'ext.demo' });
+    assert.equal(registry.getSection('ext.demo:unknown-icon').icon, 'grid:settings');
 });
 
 function moduleActionsGrid() {
@@ -5637,6 +5644,13 @@ test('Module actions require an owner and a usable definition, and sort primary 
         { owner: 'ext.demo' });
     assert.deepEqual(registry.listActions().map((action) => action.id),
         ['ext.demo:main', 'ext.demo:early', 'ext.demo:open']);
+    registry.registerAction({
+        id: 'ext.demo:unknown-icon',
+        label: 'Unknown icon',
+        icon: 'grid:not-an-icon',
+        run: () => {}
+    }, { owner: 'ext.demo' });
+    assert.equal(registry.getAction('ext.demo:unknown-icon').icon, 'grid:sparkles');
 });
 
 test('Module actions are bounded per owner at registration and carry-over, never trimmed at render', (t) => {

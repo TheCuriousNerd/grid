@@ -9,7 +9,8 @@ import {
     gridIconName,
     hasGridIcon,
     iconToken,
-    isGridIconToken
+    isGridIconToken,
+    renderIconValue
 } from '../src/modules/core/ui/icons/GridIcon.js';
 
 class FakeElement {
@@ -26,7 +27,16 @@ class FakeElement {
                 const values = new Set(this.className.split(/\s+/).filter(Boolean));
                 names.forEach((name) => values.add(name));
                 this.className = [...values].join(' ');
-            }
+            },
+            toggle: (name, force) => {
+                const values = new Set(this.className.split(/\s+/).filter(Boolean));
+                const enabled = force === undefined ? !values.has(name) : !!force;
+                if (enabled) values.add(name);
+                else values.delete(name);
+                this.className = [...values].join(' ');
+                return enabled;
+            },
+            contains: (name) => this.className.split(/\s+/).includes(name)
         };
     }
 
@@ -41,6 +51,11 @@ class FakeElement {
     appendChild(child) {
         this.children.push(child);
         return child;
+    }
+
+    replaceChildren(...children) {
+        this.children = [...children];
+        this.textContent = '';
     }
 }
 
@@ -74,6 +89,24 @@ test('the semantic catalog and generated icon data stay complete', async () => {
     assert.match(sample, /viewBox="0 0 24 24"/);
     assert.match(sample, /stroke="currentColor"/);
     assert.doesNotMatch(sample, /<script/i);
+
+    const license = await readFile(new URL('../public/icons/grid/LICENSE.txt', import.meta.url), 'utf8');
+    assert.match(license, /Copyright \(c\) 2020-2026 Paweł Kuna/);
+    assert.match(license, /Permission is hereby granted, free of charge/);
+    assert.match(license, /THE SOFTWARE IS PROVIDED "AS IS"/);
+});
+
+test('icon-only rendering centers known icons and clears the marker for text fallbacks', () => {
+    const document = createFakeDocument();
+    const button = document.createElement('button');
+
+    renderIconValue(button, 'grid:settings');
+    assert.equal(button.classList.contains('has-grid-icon'), true);
+    assert.equal(button.children[0].dataset.icon, 'settings');
+
+    renderIconValue(button, 'grid:not-an-icon');
+    assert.equal(button.classList.contains('has-grid-icon'), false);
+    assert.equal(button.textContent, 'grid:not-an-icon');
 });
 
 test('semantic tokens reject unknown names and round-trip known names', () => {

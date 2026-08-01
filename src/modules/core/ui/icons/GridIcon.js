@@ -22,6 +22,16 @@ const clearTarget = (target) => {
     if (Array.isArray(target.children)) target.children.length = 0;
     target.textContent = '';
 };
+const setTargetHasGridIcon = (target, hasIcon) => {
+    if (target.classList?.toggle) {
+        target.classList.toggle('has-grid-icon', hasIcon);
+        return;
+    }
+    const classes = new Set(String(target.className || '').split(/\s+/).filter(Boolean));
+    if (hasIcon) classes.add('has-grid-icon');
+    else classes.delete('has-grid-icon');
+    target.className = [...classes].join(' ');
+};
 
 export function ensureGridIconStyles(targetDocument = globalThis.document) {
     if (!targetDocument?.head || targetDocument.getElementById?.('grid-icon-styles')) return;
@@ -141,6 +151,7 @@ export function renderIconValue(target, value, options = {}) {
     if (!target) return target;
     clearTarget(target);
     const name = gridIconName(value);
+    setTargetHasGridIcon(target, !!name);
     if (name) {
         target.appendChild(createGridIcon(name, {
             document: target.ownerDocument || globalThis.document,
@@ -159,6 +170,7 @@ export function setGridIcon(target, name, options = {}) {
 export function appendIconLabel(target, name, label, options = {}) {
     if (!target) return target;
     clearTarget(target);
+    setTargetHasGridIcon(target, false);
     const resolvedName = gridIconName(name) || name;
     const targetDocument = target.ownerDocument || globalThis.document;
     target.append(

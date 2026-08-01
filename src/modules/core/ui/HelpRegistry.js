@@ -11,7 +11,9 @@ function cleanText(value, fallback = '', maxLength = 240) {
 
 function cleanIcon(value, fallback = 'grid:book') {
     const raw = String(value ?? fallback).trim();
-    return isGridIconToken(raw) ? raw : (cleanText(raw, fallback, 12) || fallback);
+    if (isGridIconToken(raw)) return raw;
+    if (raw.startsWith('grid:')) return fallback;
+    return cleanText(raw, fallback, 12) || fallback;
 }
 
 function normalizeKeywords(value) {
