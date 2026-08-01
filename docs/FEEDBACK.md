@@ -4,19 +4,23 @@
 early tester period. It owns:
 
 - the configurable circular bug launcher;
-- the non-placeable managed feedback window;
-- the renderer client for `/api/feedback`.
+- the handoff to `https://feedback.gridzero.dev/` through `core.browser`.
 
-The server owns submission. No feedback route returns a GitHub or relay
-credential to the renderer, and the feedback module does not read profile
+The launcher no longer creates its own feedback window. It resolves the browser
+module live on every click and opens the hosted form in a normal Grid browser
+panel, where the user can review and submit the report.
+
+The local server submission API remains available for compatibility. No
+feedback route returns a GitHub or relay credential to the renderer, and the
+feedback module does not read profile
 identity, spaces, messages, files, or other user data. Optional system
-information is listed in the form before submission.
+information is bounded by the API validation described below.
 
 The launcher uses the shared corner-slot widget system. It begins in
 `bottom-right:vertical:2`, after chat and push-to-talk, can be dragged or
 movement-locked, and can be hidden and restored under Cyberdeck → Settings →
-Widgets. Disabling or removing `core.feedback` removes its live widget, window,
-and Help registration without changing `core.ui`.
+Widgets. Disabling or removing `core.feedback` removes its live widget and Help
+registration without changing `core.ui` or an already-open browser panel.
 
 ## Submission modes
 

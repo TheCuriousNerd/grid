@@ -154,7 +154,7 @@ export class Engine {
         // catalog (other modules' registrations survive its reloads),
         // core.update talks to the backend's loopback-guarded update routes,
         // and the temporary alpha core.feedback surface stays isolated behind
-        // the managed widget/window registries and /api/feedback.
+        // its managed widget while handing the hosted form to core.browser.
         await this.modules.loadModule('core.legacy', CoreLegacy);
         await this.modules.loadModule('core.update', CoreUpdate);
         await this.modules.loadModule('core.feedback', CoreFeedback);
