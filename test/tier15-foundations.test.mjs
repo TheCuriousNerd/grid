@@ -160,9 +160,12 @@ test('shader assets are bounded, content addressed, and post passes fail indepen
     assert.equal(manager.get(handle.hash).status, 'error');
 
     const stack = new PostProcessStack();
-    const first = stack.register('space', { id: 'first', order: 2, effect: 'bloom' });
-    stack.register('space', { id: 'second', order: 1, effect: 'outline', inputs: ['depth', 'normal'] });
+    const owner = Symbol('space');
+    const first = stack.register(owner, { id: 'first', order: 2, effect: 'bloom' });
+    stack.register(owner, { id: 'second', order: 1, effect: 'outline', inputs: ['depth', 'normal'] });
     assert.deepEqual(stack.list().map((pass) => pass.id), ['second', 'first']);
+    assert.equal('owner' in stack.list()[0], false);
+    assert.equal('owner' in stack.diagnostics()[0], false);
     first.fail(new Error('bad pass'));
     assert.deepEqual(stack.list().map((pass) => pass.id), ['second']);
     assert.deepEqual(stack.requirements(), ['depth', 'normal']);

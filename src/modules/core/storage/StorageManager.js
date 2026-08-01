@@ -627,12 +627,29 @@ export class StorageManager {
         }
     }
 
+    canSearchKnownFileLocations() {
+        try {
+            return typeof globalThis.window?.gridDesktop
+                ?.startKnownLocationMissingFileSearch === 'function';
+        } catch {
+            return false;
+        }
+    }
+
     // The desktop bridge opens the native directory picker and starts the scan
     // inside the embedded backend. The selected path never reaches this method.
     async startMissingFileSearch(targets) {
         const start = globalThis.window?.gridDesktop?.startMissingFileSearch;
         if (typeof start !== 'function') {
             throw new Error('Missing-file search requires the Grid desktop app');
+        }
+        return await start(targets);
+    }
+
+    async startKnownLocationMissingFileSearch(targets) {
+        const start = globalThis.window?.gridDesktop?.startKnownLocationMissingFileSearch;
+        if (typeof start !== 'function') {
+            throw new Error('Known-location file search requires the Grid desktop app');
         }
         return await start(targets);
     }

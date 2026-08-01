@@ -1702,6 +1702,46 @@ test('desktop missing-file search forwards unknown sizes and publishes verified 
     assert.equal(JSON.stringify(result).includes('/private/found.bin'), false);
 });
 
+test('known-location search uses the path-private desktop starter', async (t) => {
+    const hash = 'a'.repeat(64);
+    const storage = makeStorage();
+    let knownTargets = null;
+    let deepStarterCalled = false;
+    storage.api.canSearchKnownFileLocations = () => true;
+    storage.api.startKnownLocationMissingFileSearch = async (targets) => {
+        knownTargets = structuredClone(targets);
+        return { cancelled: false, jobId: 'known-location-job' };
+    };
+    storage.api.startMissingFileSearch = async () => {
+        deepStarterCalled = true;
+        return { cancelled: false, jobId: 'wrong-job' };
+    };
+    storage.api.getMissingFileSearch = async () => ({
+        jobId: 'known-location-job',
+        state: 'complete',
+        totalTargets: 1,
+        matchedCount: 0,
+        remainingCount: 1,
+        matches: []
+    });
+    storage.api.cancelMissingFileSearch = async () => true;
+    const manager = new FileManager(makeGrid({
+        network: new NetworkHub().add('local-peer', 'local-key'),
+        storage,
+        userKey: 'local-key'
+    }));
+    t.after(() => manager.destroy());
+
+    const result = await manager.searchMissingFilesAtKnownLocations([
+        { hash, size: 81, sourcePath: '/private/must-not-cross' }
+    ]);
+    assert.deepEqual(knownTargets, [{ hash, size: 81 }]);
+    assert.equal(deepStarterCalled, false);
+    assert.equal(result.state, 'complete');
+    assert.equal(result.restoredCount, 0);
+    assert.equal(JSON.stringify(result).includes('/private/'), false);
+});
+
 test('desktop missing-file search cancellation stops the native job', async (t) => {
     const hash = '8'.repeat(64);
     const storage = makeStorage();

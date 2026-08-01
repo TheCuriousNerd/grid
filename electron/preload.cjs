@@ -508,6 +508,18 @@ contextBridge.exposeInMainWorld('gridDesktop', Object.freeze({
         });
     },
 
+    async startKnownLocationMissingFileSearch(targets) {
+        if (Array.isArray(targets) && targets.length > 10_000) {
+            throw new Error('Too many missing files were supplied');
+        }
+        const pathFreeTargets = Array.isArray(targets)
+            ? targets.map((target) => ({ hash: target?.hash, size: target?.size }))
+            : targets;
+        return await ipcRenderer.invoke('grid:start-known-location-missing-file-search', {
+            targets: pathFreeTargets
+        });
+    },
+
     canReferenceFile(file) {
         return supportedPathFor(file) !== null;
     },
