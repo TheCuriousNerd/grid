@@ -553,7 +553,7 @@ export class PostProcessStack {
         return [...this.passes.values()]
             .filter((pass) => pass.enabled && pass.status !== 'error')
             .sort((a, b) => a.order - b.order || a.id.localeCompare(b.id))
-            .map((pass) => clone(pass));
+            .map(({ owner: _owner, ...pass }) => clone(pass));
     }
 
     requirements() {
@@ -561,7 +561,8 @@ export class PostProcessStack {
     }
 
     diagnostics() {
-        return [...this.passes.values()].map((pass) => clone(pass));
+        return [...this.passes.values()]
+            .map(({ owner: _owner, ...pass }) => clone(pass));
     }
 
     destroy() {
