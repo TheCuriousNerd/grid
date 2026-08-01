@@ -46,7 +46,10 @@ current source; planned work is kept separate under [What is next?](#what-is-nex
 | LAN discovery | UDP broadcast and server mesh |
 | Identity | ECDSA signing; Argon2id/AES-256-GCM profile vaults |
 
-WebXR and RustDesk-powered remote desktops are not implemented yet.
+WebXR and direct in-panel remote-desktop input are not implemented yet. The
+Electron app can explicitly share an OS window or display into a placeable,
+view-only-for-peers Screen Share surface; `share rustdesk` launches an installed
+RustDesk client and lets the owner select its native session window.
 
 ## Getting started
 
@@ -290,6 +293,8 @@ specifications and intentionally describe more than the current runtime.
 | [Objects and Components](./docs/OBJECT_COMPONENTS.md) | Current runtime | Object/space components, editor, behaviors, Prefabs, persistence |
 | [VFX and Shader Architecture](./docs/VFX_AND_SHADERS.md) | Current runtime | Particle, material-shader, and camera-effect contracts and safety boundaries |
 | [Widget System](./docs/WIDGET_SYSTEM.md) | Current runtime | Managed widgets, persistence, movement locking, hot reload |
+| [Shared Browser](./docs/SHARED_BROWSER.md) | Current runtime | Owner-authoritative shared web sessions, WebRTC, input and privacy boundaries |
+| [Screen Sharing and RustDesk](./docs/SCREEN_SHARING.md) | Current runtime | Placeable OS capture, view-only peer streaming, and installed RustDesk launch boundary |
 | [Module Hot Loading & Hooks](./docs/HOT_RELOAD.md) | Current runtime | Lifecycle, contexts, hooks, external modules, HMR |
 | [Console Commands](./docs/CONSOLE_COMMANDS.md) | Current runtime | Built-in commands and extension command registration |
 | [Smoke Tests](./docs/SMOKE_TESTS.md) | Current runtime | Fast server/WebSocket validation and targeted test map |
@@ -313,7 +318,8 @@ Current high-value gaps include:
   current runtime loader treats installed code as trusted.
 - Continue the explicit VFX/particle roadmap, including collision, events,
   sub-emitters, mesh/ribbon renderers, and GPU scalability.
-- Add WebXR and remote-desktop integration.
+- Add WebXR, direct owner-only input for shared native windows, and production
+  TURN/audio policy for Screen Share.
 
 See [MVP Task List](./docs/MVP_TASK_LIST.md) and
 [Component Power Roadmap](./docs/COMPONENT_ROADMAP.md) for the detailed backlog.

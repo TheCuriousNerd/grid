@@ -415,6 +415,16 @@ test('session policy knobs match what each browsed surface needs', async () => {
     popout.permission(null, 'fullscreen', (value) => { granted = value; });
     assert.equal(granted, true);
     popout.permission(
+        null,
+        'media',
+        (value) => { granted = value; },
+        { mediaTypes: [], requestingUrl: 'https://calls.example/room' }
+    );
+    assert.equal(granted, true,
+        'Electron 43 display-media preflight reaches the picker instead of being denied');
+    assert.equal(mediaPrompts.length, 0,
+        'display-media preflight never grants or prompts for camera/microphone');
+    popout.permission(
         { getURL: () => 'https://calls.example/room' },
         'media',
         (value) => { granted = value; },
@@ -480,8 +490,9 @@ test('session policy knobs match what each browsed surface needs', async () => {
     assert.equal(granted, true);
     assert.deepEqual(mediaPrompts.at(-1).mediaTypes, ['audio', 'video']);
 
-    // Empty and unknown media requests fail closed.
-    for (const mediaTypes of [[], undefined, ['audio', 'speaker']]) {
+    // Missing and unknown media requests fail closed. The exact empty array is
+    // reserved for Electron 43's display-media preflight above.
+    for (const mediaTypes of [undefined, ['audio', 'speaker']]) {
         granted = null;
         popout.permission(
             null,
@@ -511,7 +522,8 @@ test('session policy knobs match what each browsed surface needs', async () => {
     await new Promise((resolve) => setImmediate(resolve));
     assert.deepEqual(displayStreams, { video: { id: 'screen:1:0', name: 'Screen 1' } });
     assert.equal(displayPrompts.length, 1);
-    assert.equal(popout.displayOptions.useSystemPicker, true);
+    assert.equal(popout.displayOptions.useSystemPicker, false,
+        'the experimental macOS picker would bypass Grid’s handler entirely');
 
     const deniedMicrophone = harden('persist:denied-microphone', { allowMicrophone: true });
     deniedMicrophone.permission(
@@ -545,6 +557,14 @@ test('session policy knobs match what each browsed surface needs', async () => {
     assert.equal(granted, false);
     panel.permission(null, 'pointerLock', (value) => { granted = value; });
     assert.equal(granted, true);
+    panel.permission(
+        null,
+        'media',
+        (value) => { granted = value; },
+        { mediaTypes: [], requestingUrl: 'https://calls.example/room' }
+    );
+    assert.equal(granted, false,
+        'a surface without display capture still denies Electron’s empty-media preflight');
     for (const permission of ['geolocation', 'notifications', 'media', 'display-capture', 'midi']) {
         panel.permission(null, permission, (value) => { granted = value; });
         assert.equal(granted, false, permission);
