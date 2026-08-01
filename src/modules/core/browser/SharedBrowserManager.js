@@ -37,6 +37,41 @@ export const SHARED_BROWSER_SIGNAL_LIMITS = Object.freeze({
 
 const MAX_REQUEST_REPLAY_SCOPES_PER_VIEWER = 8;
 const SHARED_BROWSER_REQUEST_INTERVAL_MS = 750;
+const MIN_RETIRED_INPUT_ACTORS = 32;
+const CARRIED_VIEWER_RECONNECT_GRACE_MS = 10_000;
+const VIEWER_SUBSCRIPTION_LEASE_MS = 45_000;
+const VIEWER_PAUSED_PROBE_INTERVAL_MS = 15_000;
+const DISPLAY_CAPTURE_QUEUE_STATE = Symbol.for('grid.displayCaptureQueue.v1');
+
+function displayCaptureQueueState() {
+    const existing = globalThis[DISPLAY_CAPTURE_QUEUE_STATE];
+    if (existing?.version === 1 && existing.tail?.then) return existing;
+    const state = { version: 1, tail: Promise.resolve() };
+    Object.defineProperty(globalThis, DISPLAY_CAPTURE_QUEUE_STATE, {
+        value: state,
+        configurable: false,
+        enumerable: false,
+        writable: false
+    });
+    return state;
+}
+
+// Shared browser guests and OS desktop shares both call getDisplayMedia() from
+// Grid's top-level renderer. Serialize the complete prepare/capture boundary so
+// one feature can never consume another feature's short-lived main-process
+// grant. Do not release this queue on a renderer-side timeout:
+// getDisplayMedia() is not abortable, and a late same-frame request could then
+// consume a newer feature's grant. A renderer reload retires that frame and is
+// the safe recovery for a platform call that never settles.
+export function runSerializedDisplayCapture(task) {
+    if (typeof task !== 'function') {
+        return Promise.reject(new TypeError('Display capture work must be a function'));
+    }
+    const state = displayCaptureQueueState();
+    const run = state.tail.catch(() => {}).then(task);
+    state.tail = run.catch(() => {});
+    return run;
+}
 
 function utf8Bytes(value) {
     const text = String(value ?? '');
@@ -109,7 +144,14 @@ function normalizeLifecycleRevision(value) {
 export function buildSharedBrowserViewer(
     descriptor,
     doc = globalThis.document,
-    { onInput = null } = {}
+    {
+        onInput = null,
+        label = 'Shared browser',
+        waitingText = 'Waiting for the owner to share this browser…',
+        pausedText = 'The owner paused browser sharing.',
+        controlSupported = true,
+        videoFit = 'fill'
+    } = {}
 ) {
     const parsed = parseSharedBrowserParams(descriptor);
     if (!parsed) throw new Error('Shared browser descriptor is invalid');
@@ -117,7 +159,7 @@ export function buildSharedBrowserViewer(
     const container = doc.createElement('div');
     container.tabIndex = 0;
     container.setAttribute('role', 'application');
-    container.setAttribute('aria-label', 'Shared browser');
+    container.setAttribute('aria-label', label);
     container.style.cssText = 'display:flex;flex-direction:column;width:100%;height:100%;' +
         'min-height:0;background:#080b0f;color:#e8eef5;outline:none;';
 
@@ -132,7 +174,7 @@ export function buildSharedBrowserViewer(
     status.style.cssText = 'flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;' +
         'white-space:nowrap;color:#9aa7b6;';
     const control = doc.createElement('span');
-    control.textContent = 'View only';
+    control.textContent = controlSupported ? 'View only' : 'Owner control only';
     control.style.cssText = 'flex:none;padding:2px 7px;border:1px solid #39424e;' +
         'border-radius:999px;color:#cfd8e3;';
     banner.append(live, status, control);
@@ -147,9 +189,11 @@ export function buildSharedBrowserViewer(
     // controls carrying this marker. Without it remote scrolling works in 2D
     // and silently becomes world zoom at grazing 3D angles.
     video.setAttribute('data-grid-window-wheel-control', 'true');
-    video.style.cssText = 'display:block;width:100%;height:100%;object-fit:fill;background:#05070a;';
+    const objectFit = videoFit === 'contain' ? 'contain' : 'fill';
+    video.style.cssText = `display:block;width:100%;height:100%;object-fit:${objectFit};` +
+        'background:#05070a;';
     const empty = doc.createElement('div');
-    empty.textContent = 'Waiting for the owner to share this browser…';
+    empty.textContent = waitingText;
     empty.style.cssText = 'position:absolute;inset:0;display:flex;align-items:center;' +
         'justify-content:center;padding:24px;text-align:center;color:#718096;' +
         'font:13px system-ui,sans-serif;pointer-events:none;';
@@ -273,19 +317,23 @@ export function buildSharedBrowserViewer(
         setState(next = {}) {
             if (destroyed) return;
             if (typeof next.sharing === 'boolean') sharing = next.sharing;
-            if (typeof next.allowControl === 'boolean') allowControl = next.allowControl;
+            if (typeof next.allowControl === 'boolean') {
+                allowControl = controlSupported && next.allowControl;
+            }
             live.textContent = sharing ? '● SHARED' : '● PAUSED';
             live.style.color = sharing ? '#5ee7a0' : '#f5b85c';
-            control.textContent = allowControl ? 'Control allowed' : 'View only';
+            control.textContent = controlSupported
+                ? (allowControl ? 'Control allowed' : 'View only')
+                : 'Owner control only';
             control.style.color = allowControl ? '#a78bfa' : '#cfd8e3';
             video.style.cursor = allowControl ? 'pointer' : 'default';
             if (typeof next.status === 'string' && next.status) status.textContent = next.status;
             if (!sharing) {
                 video.srcObject = null;
                 empty.style.display = 'flex';
-                empty.textContent = 'The owner paused browser sharing.';
+                empty.textContent = pausedText;
             } else {
-                empty.textContent = 'Waiting for the owner to share this browser…';
+                empty.textContent = waitingText;
             }
         },
         destroy() {
@@ -311,13 +359,15 @@ export class SharedBrowserManager {
         document = globalThis.document,
         mediaDevices = globalThis.navigator?.mediaDevices,
         RTCPeerConnection = globalThis.RTCPeerConnection,
-        reloadHosts = null
+        reloadHosts = null,
+        signals = SHARED_BROWSER_SIGNAL
     } = {}) {
         this.grid = grid;
         this.bridge = bridge;
         this.document = document;
         this.mediaDevices = mediaDevices;
         this.RTCPeerConnection = RTCPeerConnection;
+        this.signals = signals;
         this.hosts = new Map();
         // Desired share/control state and known viewers outlive a transient
         // DOM/module rebuild even though guests, streams, and peer connections
@@ -336,18 +386,19 @@ export class SharedBrowserManager {
         this.timers = new Set();
         this.revalidateTimer = null;
         this.boundNetwork = null;
+        this.suspended = false;
         this.destroyed = false;
     }
 
     start() {
         this.handlers = {
-            [SHARED_BROWSER_SIGNAL.request]: (event) => this._onRequest(event),
-            [SHARED_BROWSER_SIGNAL.offer]: (event) => this._onOffer(event),
-            [SHARED_BROWSER_SIGNAL.answer]: (event) => this._onAnswer(event),
-            [SHARED_BROWSER_SIGNAL.ice]: (event) => this._onIce(event),
-            [SHARED_BROWSER_SIGNAL.state]: (event) => this._onState(event),
-            [SHARED_BROWSER_SIGNAL.input]: (event) => this._onInput(event),
-            [SHARED_BROWSER_SIGNAL.leave]: (event) => this._onLeave(event),
+            [this.signals.request]: (event) => this._onRequest(event),
+            [this.signals.offer]: (event) => this._onOffer(event),
+            [this.signals.answer]: (event) => this._onAnswer(event),
+            [this.signals.ice]: (event) => this._onIce(event),
+            [this.signals.state]: (event) => this._onState(event),
+            [this.signals.input]: (event) => this._onInput(event),
+            [this.signals.leave]: (event) => this._onLeave(event),
             'peer-left': (peer) => this._onPeerLeft(peer),
             'peer-joined': (peer) => this._onPeerJoined(peer),
             'connected': () => {
@@ -363,7 +414,7 @@ export class SharedBrowserManager {
     }
 
     rebindNetwork() {
-        if (this.destroyed || !this.handlers) return false;
+        if (this.destroyed || this.suspended || !this.handlers) return false;
         const network = this._network();
         if (network === this.boundNetwork) return !!network?.on;
         for (const [event, handler] of Object.entries(this.handlers)) {
@@ -390,10 +441,12 @@ export class SharedBrowserManager {
     }
 
     _send(publicKey, type, payload) {
+        if (this.suspended || this.destroyed) return false;
         return this._network()?.sendSignedToPublicKey?.(publicKey, type, payload);
     }
 
     _validEvent(event) {
+        if (this.suspended || this.destroyed) return false;
         const network = this._network();
         const localClockId = typeof network?.getNetworkClockId === 'function'
             ? network.getNetworkClockId()
@@ -409,9 +462,9 @@ export class SharedBrowserManager {
         const signer = typeof event?.signer === 'string' ? event.signer : '';
         if (!signer) return false;
         const limits = SHARED_BROWSER_SIGNAL_LIMITS;
-        const maximum = type === SHARED_BROWSER_SIGNAL.offer
+        const maximum = type === this.signals.offer
             ? limits.maxOffersPerWindow
-            : type === SHARED_BROWSER_SIGNAL.answer
+            : type === this.signals.answer
                 ? limits.maxAnswersPerWindow
                 : limits.maxIcePerWindow;
         const now = Number.isFinite(Number(event.receivedAt))
@@ -462,23 +515,107 @@ export class SharedBrowserManager {
             && permissions.canUserVisitLayer(publicKey, Number(layerId)) === true;
     }
 
-    _forgetHostViewer(host, publicKey) {
+    _forgetHostViewer(host, publicKey, { preserveSuspended = false } = {}) {
         this._closeHostPeer(host, publicKey);
         host.viewers?.delete(publicKey);
+        host.carriedViewers?.delete(publicKey);
+        if (host.carriedViewers?.size === 0) host.carriedViewerDeadline = 0;
+        if (!preserveSuspended) host.suspendedSubscribers?.delete(publicKey);
         host.requestAt?.delete(publicKey);
         host.requestSignedAt?.delete(publicKey);
+        host.viewerActivityAt?.delete(publicKey);
         host.inputGenerations?.delete(publicKey);
         host.inputSequences?.delete(publicKey);
         host.negotiations?.delete(publicKey);
         host.inputGate?.forget?.(publicKey);
-        if ((host.viewers?.size || 0) === 0 && host.peers.size === 0) {
+        if ((host.viewers?.size || 0) === 0
+            && host.peers.size === 0
+            && !host.keepCaptureAlive) {
             this._stopCapture(host);
         }
     }
 
+    _rememberSuspendedHostSubscribers(host) {
+        if (!host?.suspendedSubscribers) return;
+        for (const publicKey of host.viewers || []) {
+            const inputGeneration = host.inputGenerations?.get(publicKey);
+            if (!isSharedBrowserActorId(publicKey)
+                || !isSharedBrowserOpaqueId(inputGeneration)) continue;
+            const negotiationId = host.negotiations?.get(publicKey);
+            host.suspendedSubscribers.delete(publicKey);
+            host.suspendedSubscribers.set(publicKey, {
+                inputGeneration,
+                ...(isSharedBrowserOpaqueId(negotiationId) ? { negotiationId } : {})
+            });
+        }
+        const limit = this._retiredInputActorLimit(host);
+        while (host.suspendedSubscribers.size > limit) {
+            host.suspendedSubscribers.delete(
+                host.suspendedSubscribers.keys().next().value
+            );
+        }
+    }
+
+    _refreshHostViewerLeases(host, now = Date.now()) {
+        for (const publicKey of host?.viewers || []) {
+            host.viewerActivityAt?.set(publicKey, now);
+        }
+    }
+
+    _retiredInputActorLimit(host) {
+        return Math.min(
+            SHARED_BROWSER_SIGNAL_LIMITS.maxSignalActors,
+            Math.max(
+                MIN_RETIRED_INPUT_ACTORS,
+                (Number(host?.maxViewers) || 1) * 4
+            )
+        );
+    }
+
+    _retireHostInputGeneration(host, publicKey, inputGeneration) {
+        if (!host?.retiredInputGenerations
+            || !isSharedBrowserActorId(publicKey)
+            || !isSharedBrowserOpaqueId(inputGeneration)) return false;
+        let retired = host.retiredInputGenerations.get(publicKey);
+        if (!retired) retired = new Set();
+        retired.add(inputGeneration);
+        while (retired.size > 4) retired.delete(retired.values().next().value);
+        // Refresh insertion order for a bounded actor LRU. This retains more
+        // tombstones than the simultaneous viewer cap while preventing churn
+        // by sequential colocated viewers from growing host memory forever.
+        host.retiredInputGenerations.delete(publicKey);
+        host.retiredInputGenerations.set(publicKey, retired);
+        const retiredActorLimit = this._retiredInputActorLimit(host);
+        while (host.retiredInputGenerations.size > retiredActorLimit) {
+            host.retiredInputGenerations.delete(
+                host.retiredInputGenerations.keys().next().value
+            );
+        }
+        return true;
+    }
+
+    _pruneHostViewerLeases(host, now = Date.now()) {
+        if (!host?.viewers || !host?.viewerActivityAt) return;
+        for (const publicKey of [...host.viewers]) {
+            if (host.peers?.has(publicKey) || host.carriedViewers?.has(publicKey)) continue;
+            const lastActivityAt = Number(host.viewerActivityAt.get(publicKey));
+            if (Number.isFinite(lastActivityAt)
+                && now - lastActivityAt <= VIEWER_SUBSCRIPTION_LEASE_MS) continue;
+            this._forgetHostViewer(host, publicKey);
+        }
+    }
+
     _revalidateHosts() {
-        if (this.destroyed) return;
+        if (this.destroyed || this.suspended) return;
         for (const host of this.hosts.values()) {
+            if (host.carriedViewerDeadline
+                && Date.now() >= host.carriedViewerDeadline) {
+                for (const publicKey of [...(host.carriedViewers || [])]) {
+                    this._forgetHostViewer(host, publicKey);
+                }
+                host.carriedViewerDeadline = 0;
+            }
+            this._pruneHostViewerLeases(host);
             for (const publicKey of [...(host.viewers || [])]) {
                 if (this._canView(publicKey, host, { requireSharing: false })) continue;
                 this._forgetHostViewer(host, publicKey);
@@ -529,6 +666,60 @@ export class SharedBrowserManager {
                 || inputSequences.some(([known]) => known === publicKey)) continue;
             inputSequences.push([publicKey, Number(sequence)]);
         }
+        const retiredInputGenerations = [];
+        const rawRetiredInputGenerations = record?.retiredInputGenerations instanceof Map
+            ? [...record.retiredInputGenerations]
+            : Array.isArray(record?.retiredInputGenerations)
+                ? record.retiredInputGenerations
+                : [];
+        for (const entry of rawRetiredInputGenerations) {
+            if (!Array.isArray(entry) || entry.length < 2) continue;
+            const [publicKey, rawGenerations] = entry;
+            if (!isSharedBrowserActorId(publicKey)
+                || retiredInputGenerations.some(([known]) => known === publicKey)) continue;
+            const generations = [];
+            const candidates = rawGenerations instanceof Set
+                ? [...rawGenerations]
+                : Array.isArray(rawGenerations)
+                    ? rawGenerations
+                    : [];
+            for (const inputGeneration of candidates) {
+                if (!isSharedBrowserOpaqueId(inputGeneration)
+                    || generations.includes(inputGeneration)) continue;
+                generations.push(inputGeneration);
+                if (generations.length >= 4) break;
+            }
+            if (!generations.length) continue;
+            retiredInputGenerations.push([publicKey, generations]);
+            if (retiredInputGenerations.length
+                >= SHARED_BROWSER_SIGNAL_LIMITS.maxSignalActors) break;
+        }
+        const suspendedSubscribers = [];
+        const rawSuspendedSubscribers = record?.suspendedSubscribers instanceof Map
+            ? [...record.suspendedSubscribers]
+            : Array.isArray(record?.suspendedSubscribers)
+                ? record.suspendedSubscribers
+                : [];
+        for (const entry of rawSuspendedSubscribers) {
+            if (!Array.isArray(entry) || entry.length < 2) continue;
+            const [publicKey, subscriber] = entry;
+            const inputGeneration = subscriber?.inputGeneration;
+            const negotiationId = subscriber?.negotiationId;
+            if (!isSharedBrowserActorId(publicKey)
+                || !isSharedBrowserOpaqueId(inputGeneration)
+                || suspendedSubscribers.some(([known]) => known === publicKey)
+                || (negotiationId != null
+                    && !isSharedBrowserOpaqueId(negotiationId))) continue;
+            suspendedSubscribers.push([
+                publicKey,
+                {
+                    inputGeneration,
+                    ...(negotiationId ? { negotiationId } : {})
+                }
+            ]);
+            if (suspendedSubscribers.length
+                >= SHARED_BROWSER_SIGNAL_LIMITS.maxSignalActors) break;
+        }
         return {
             descriptor,
             anchorEntityId,
@@ -537,6 +728,8 @@ export class SharedBrowserManager {
             viewers,
             inputGenerations,
             inputSequences,
+            retiredInputGenerations,
+            suspendedSubscribers,
             lifecycleId: isSharedBrowserOpaqueId(record?.lifecycleId)
                 ? record.lifecycleId
                 : randomOpaqueId(),
@@ -553,6 +746,8 @@ export class SharedBrowserManager {
             viewers: [...(host?.viewers || [])],
             inputGenerations: host?.inputGenerations,
             inputSequences: host?.inputSequences,
+            retiredInputGenerations: host?.retiredInputGenerations,
+            suspendedSubscribers: host?.suspendedSubscribers,
             lifecycleId: this._hostLifecycleId(host),
             revision: this._hostRevision(host)
         });
@@ -572,6 +767,12 @@ export class SharedBrowserManager {
             viewers: [...record.viewers],
             inputGenerations: record.inputGenerations.map((entry) => [...entry]),
             inputSequences: record.inputSequences.map((entry) => [...entry]),
+            retiredInputGenerations: record.retiredInputGenerations.map(
+                ([publicKey, generations]) => [publicKey, [...generations]]
+            ),
+            suspendedSubscribers: record.suspendedSubscribers.map(
+                ([publicKey, subscriber]) => [publicKey, { ...subscriber }]
+            ),
             lifecycleId: record.lifecycleId,
             revision: record.revision
         }));
@@ -642,7 +843,17 @@ export class SharedBrowserManager {
                 && (reserved.anchorEntityId || null) === (entityId || null));
     }
 
-    registerHost(descriptor, content, { entityId = null } = {}) {
+    registerHost(descriptor, content, {
+        entityId = null,
+        captureStream = null,
+        controlSupported = true,
+        keepCaptureAlive = false,
+        onStream = null,
+        onCaptureEnded = null,
+        reconnectOnCaptureEnd = true,
+        initialShareEnabled = true,
+        maxViewers = SHARED_BROWSER_SIGNAL_LIMITS.maxSignalActors
+    } = {}) {
         const parsed = parseSharedBrowserParams(descriptor);
         if (!parsed || !content) return null;
         if (!this.canRegisterHost(parsed, { entityId })) return null;
@@ -655,6 +866,28 @@ export class SharedBrowserManager {
         }
         const carried = this.rebuildHosts.get(parsed.shareId);
         if (carried) this.rebuildHosts.delete(parsed.shareId);
+        const viewerLimit = Number.isSafeInteger(Number(maxViewers))
+            ? Math.min(
+                SHARED_BROWSER_SIGNAL_LIMITS.maxSignalActors,
+                Math.max(1, Number(maxViewers))
+            )
+            : SHARED_BROWSER_SIGNAL_LIMITS.maxSignalActors;
+        const carriedViewers = new Set((carried?.viewers || []).slice(0, viewerLimit));
+        const carriedAt = Date.now();
+        const retiredInputGenerations = new Map(
+            (carried?.retiredInputGenerations || []).map(
+                ([publicKey, generations]) => [publicKey, new Set(generations)]
+            )
+        );
+        while (retiredInputGenerations.size
+            > this._retiredInputActorLimit({ maxViewers: viewerLimit })) {
+            retiredInputGenerations.delete(retiredInputGenerations.keys().next().value);
+        }
+        const suspendedSubscribers = new Map(
+            (carried?.suspendedSubscribers || []).slice(
+                -this._retiredInputActorLimit({ maxViewers: viewerLimit })
+            )
+        );
         const host = {
             descriptor: parsed,
             content,
@@ -664,8 +897,15 @@ export class SharedBrowserManager {
             // last anchor separately so undo can rebuild that exact identity
             // without allowing a copied descriptor to take over the session.
             anchorEntityId: entityId || null,
-            shareEnabled: carried?.shareEnabled ?? true,
-            allowControl: carried?.allowControl ?? false,
+            shareEnabled: carried?.shareEnabled ?? (initialShareEnabled === true),
+            allowControl: controlSupported && (carried?.allowControl ?? false),
+            controlSupported: controlSupported === true,
+            keepCaptureAlive: keepCaptureAlive === true,
+            captureStream: typeof captureStream === 'function' ? captureStream : null,
+            onStream: typeof onStream === 'function' ? onStream : null,
+            onCaptureEnded: typeof onCaptureEnded === 'function' ? onCaptureEnded : null,
+            reconnectOnCaptureEnd: reconnectOnCaptureEnd === true,
+            maxViewers: viewerLimit,
             lifecycleId: carried?.lifecycleId || randomOpaqueId(),
             revision: carried?.revision || 1,
             surfaceId: content._gridBrowserPanel?.activeSurfaceId || null,
@@ -674,11 +914,20 @@ export class SharedBrowserManager {
             capturePromise: null,
             capturePromiseSurfaceId: null,
             peers: new Map(),
-            viewers: new Set(carried?.viewers || []),
+            viewers: new Set(carriedViewers),
+            carriedViewers,
+            carriedViewerDeadline: carriedViewers.size
+                ? carriedAt + CARRIED_VIEWER_RECONNECT_GRACE_MS
+                : 0,
             requestAt: new Map(),
             requestSignedAt: new Map(),
+            viewerActivityAt: new Map(
+                [...carriedViewers].map((publicKey) => [publicKey, carriedAt])
+            ),
             inputGenerations: new Map(carried?.inputGenerations || []),
             inputSequences: new Map(carried?.inputSequences || []),
+            retiredInputGenerations,
+            suspendedSubscribers,
             negotiations: new Map(),
             inputGate: createSharedBrowserInputGate()
         };
@@ -694,14 +943,14 @@ export class SharedBrowserManager {
         if (host.entityId) host.anchorEntityId = host.entityId;
         if (!host.entityId) {
             this._advanceHostRevision(host);
-            void this._broadcastHostState(host, 'Shared browser left the world', {
+            void this._broadcastHostState(host, 'Shared surface left the world', {
                 sharing: false
             });
             this._closeHostPeers(host);
-            this._stopCapture(host);
+            if (!host.keepCaptureAlive) this._stopCapture(host);
         } else if (!wasPlaced) {
             this._advanceHostRevision(host);
-            void this._broadcastHostState(host, 'Shared browser returned', {
+            void this._broadcastHostState(host, 'Shared surface returned', {
                 sharing: host.shareEnabled,
                 reconnect: true
             });
@@ -718,10 +967,11 @@ export class SharedBrowserManager {
         const requestedSurfaceId = host.surfaceId;
         if (!host.stream) return true;
         if (!host.surfaceId) {
+            this._refreshHostViewerLeases(host);
             this._stopCapture(host);
             this._closeHostPeers(host);
             this._advanceHostRevision(host);
-            await this._broadcastHostState(host, 'Shared page unavailable', {
+            await this._broadcastHostState(host, 'Shared source unavailable', {
                 reconnect: true
             });
             return true;
@@ -745,13 +995,14 @@ export class SharedBrowserManager {
         if (this.hosts.get(shareId) !== host
             || host.surfaceId !== requestedSurfaceId) return false;
         if (replacement && host.captureSurfaceId === requestedSurfaceId) {
+            this._refreshHostViewerLeases(host);
             this._closeHostPeers(host);
-            if ((host.viewers?.size || 0) === 0) {
+            if ((host.viewers?.size || 0) === 0 && !host.keepCaptureAlive) {
                 this._stopCapture(host);
                 return true;
             }
             this._advanceHostRevision(host);
-            await this._broadcastHostState(host, 'Shared page changed — reconnecting…', {
+            await this._broadcastHostState(host, 'Shared source changed — reconnecting…', {
                 reconnect: true
             });
             return true;
@@ -759,6 +1010,7 @@ export class SharedBrowserManager {
         // Never leave peers watching the previous tab after the owner's active
         // tab has changed. If the replacement cannot be captured, stop at the
         // boundary and let viewers reconnect to the right surface later.
+        this._refreshHostViewerLeases(host);
         this._stopCapture(host);
         this._closeHostPeers(host);
         this._advanceHostRevision(host);
@@ -768,27 +1020,69 @@ export class SharedBrowserManager {
         return true;
     }
 
-    async setHostShareEnabled(shareId, enabled, expected = null) {
+    async setHostShareEnabled(shareId, enabled, expected = null, options = null) {
         const host = this.hosts.get(shareId);
         if (!host || (expected && host !== expected)) return false;
         const next = enabled === true;
-        if (host.shareEnabled === next) return true;
-        host.shareEnabled = next;
-        this._advanceHostRevision(host);
         if (!next) {
+            if (!host.shareEnabled && !host.stream) {
+                if (options?.resumeProbe === true) {
+                    this._advanceHostRevision(host);
+                    void this._broadcastHostState(host, 'Sharing paused', {
+                        sharing: false,
+                        reconnect: true
+                    }).catch(() => {});
+                }
+                return true;
+            }
+            host.shareEnabled = false;
+            this._advanceHostRevision(host);
             host.allowControl = false;
-            await this._broadcastHostState(host, 'Sharing paused');
+            // Pause/disable is a local privacy boundary. Revoke tracks and peer
+            // senders synchronously; a slow signing or network path must never
+            // keep media live while the owner waits for this promise.
+            this._refreshHostViewerLeases(host);
             this._closeHostPeers(host);
             this._stopCapture(host);
-        } else {
-            await this._broadcastHostState(host, 'Sharing resumed');
+            void this._broadcastHostState(host, 'Sharing paused', {
+                reconnect: true
+            }).catch(() => {});
+            return true;
         }
+
+        if (this.suspended || this.destroyed) return false;
+        if (host.shareEnabled && (!host.keepCaptureAlive || host.stream)) return true;
+        if (host.keepCaptureAlive && !host.surfaceId) return false;
+
+        host.shareEnabled = true;
+        if (host.keepCaptureAlive) {
+            try {
+                const stream = await this._captureHost(host);
+                if (!stream) throw new Error('Capture did not start');
+            } catch (error) {
+                host.shareEnabled = false;
+                host.allowControl = false;
+                this._stopCapture(host);
+                console.warn('[Browser] Could not resume shared capture:', error?.message || error);
+                await this._broadcastHostState(host, 'Capture unavailable', {
+                    sharing: false,
+                    reconnect: true
+                });
+                return false;
+            }
+        }
+
+        this._advanceHostRevision(host);
+        await this._broadcastHostState(host, 'Sharing resumed');
         return true;
     }
 
     async setHostControl(shareId, enabled, expected = null) {
         const host = this.hosts.get(shareId);
-        if (!host || (expected && host !== expected) || !host.shareEnabled) return false;
+        if (!host
+            || (expected && host !== expected)
+            || !host.shareEnabled
+            || (enabled === true && !host.controlSupported)) return false;
         host.allowControl = enabled === true;
         this._advanceHostRevision(host);
         await this._broadcastHostState(
@@ -820,7 +1114,21 @@ export class SharedBrowserManager {
             });
         } else {
             this.rebuildHosts.delete(shareId);
-            void this._broadcastHostState(host, 'Owner stopped sharing', { sharing: false });
+            const suspendedSubscribers = new Map(host.suspendedSubscribers || []);
+            void Promise.allSettled([
+                this._broadcastHostState(
+                    host,
+                    'Owner stopped sharing',
+                    { sharing: false }
+                ),
+                this._broadcastSuspendedHostState(
+                    host,
+                    suspendedSubscribers,
+                    'Owner stopped sharing',
+                    { sharing: false }
+                )
+            ]);
+            host.suspendedSubscribers?.clear();
         }
         this._closeHostPeers(host);
         this._stopCapture(host);
@@ -838,7 +1146,10 @@ export class SharedBrowserManager {
                 && existing.ownerKey === ownerKey);
     }
 
-    createViewer(descriptor, ownerKey, { entityId = null } = {}) {
+    createViewer(descriptor, ownerKey, {
+        entityId = null,
+        viewerOptions = null
+    } = {}) {
         const parsed = parseSharedBrowserParams(descriptor);
         if (!parsed || !isSharedBrowserActorId(ownerKey)) return null;
         if (!this.canCreateViewer(parsed, ownerKey, { entityId })) return null;
@@ -846,6 +1157,7 @@ export class SharedBrowserManager {
         if (previous) this.unregisterViewer(parsed.shareId, previous);
         let viewer = null;
         const controller = buildSharedBrowserViewer(parsed, this.document, {
+            ...(viewerOptions && typeof viewerOptions === 'object' ? viewerOptions : {}),
             onInput: (input) => {
                 if (viewer) this._queueViewerInput(parsed.shareId, input, viewer);
             }
@@ -897,10 +1209,18 @@ export class SharedBrowserManager {
             this.timers.delete(viewer.retryTimer);
             viewer.retryTimer = null;
         }
+        this._sendViewerLeave(viewer);
+        this._closeViewerPeer(viewer);
+        viewer.controller.destroy();
+        return true;
+    }
+
+    _sendViewerLeave(viewer) {
+        if (!viewer) return false;
         const hasCurrentNegotiation = isSharedBrowserOpaqueId(viewer.negotiationId);
         const lifecycleMatchesCurrentNegotiation = !hasCurrentNegotiation
             || viewer.negotiationLifecycleId === viewer.lifecycleId;
-        void this._send(viewer.ownerKey, SHARED_BROWSER_SIGNAL.leave, {
+        void this._send(viewer.ownerKey, this.signals.leave, {
             ...viewer.descriptor,
             inputGeneration: viewer.inputGeneration,
             ...(hasCurrentNegotiation
@@ -911,17 +1231,22 @@ export class SharedBrowserManager {
                 ? { lifecycleId: viewer.lifecycleId }
                 : {})
         });
-        this._closeViewerPeer(viewer);
-        viewer.controller.destroy();
         return true;
     }
 
     _requestViewer(viewer, { allowPaused = false } = {}) {
         const pausedProbe = allowPaused === true && viewer?.sharing === false;
         if (this.destroyed
+            || this.suspended
             || (!viewer.sharing && !pausedProbe)
             || this.viewers.get(viewer.descriptor.shareId) !== viewer) return;
         if (pausedProbe && isSharedBrowserOpaqueId(viewer.probeNegotiationId)) return;
+        if (pausedProbe) {
+            viewer.retryMs = Math.max(
+                Number(viewer.retryMs) || 0,
+                VIEWER_PAUSED_PROBE_INTERVAL_MS
+            );
+        }
         const now = Date.now();
         if (now - viewer.requestedAt < 1_000) return;
         viewer.requestedAt = now;
@@ -956,7 +1281,7 @@ export class SharedBrowserManager {
             allowControl: false,
             status: pausedProbe ? 'Checking owner state…' : 'Requesting live view…'
         });
-        void Promise.resolve(this._send(viewer.ownerKey, SHARED_BROWSER_SIGNAL.request, {
+        void Promise.resolve(this._send(viewer.ownerKey, this.signals.request, {
             ...viewer.descriptor,
             inputGeneration: viewer.inputGeneration,
             negotiationId
@@ -978,6 +1303,7 @@ export class SharedBrowserManager {
     _scheduleViewerRetry(viewer, { allowPaused = false } = {}) {
         const pausedProbe = allowPaused === true && viewer?.sharing === false;
         if (this.destroyed
+            || this.suspended
             || (!viewer.sharing && !pausedProbe)
             || this.viewers.get(viewer.descriptor.shareId) !== viewer) return;
         if (viewer.retryTimer) return;
@@ -996,13 +1322,16 @@ export class SharedBrowserManager {
             }
             this._requestViewer(viewer);
         }, viewer.retryMs);
+        timer.unref?.();
         this.timers.add(timer);
         viewer.retryTimer = timer;
         viewer.retryMs = Math.min(15_000, viewer.retryMs * 2);
     }
 
     async _captureHost(host, { replace = false } = {}) {
-        if (!host.shareEnabled || !host.surfaceId) return null;
+        if (this.destroyed || this.suspended || !host.shareEnabled || !host.surfaceId) {
+            return null;
+        }
         if (!replace && host.stream && host.captureSurfaceId === host.surfaceId) return host.stream;
         if (host.capturePromise) {
             if (host.capturePromiseSurfaceId === host.surfaceId) {
@@ -1017,33 +1346,81 @@ export class SharedBrowserManager {
         }
         const surfaceId = host.surfaceId;
         const attempt = (async () => {
-            const prepared = await this.bridge?.prepareCapture?.(
-                surfaceId,
-                host.descriptor.shareId,
-                host.descriptor.generation
-            );
-            if (!prepared?.prepared) throw new Error('The shared page is not ready to capture');
-            if (typeof this.mediaDevices?.getDisplayMedia !== 'function') {
-                throw new Error('Live browser capture is unavailable');
-            }
-            const stream = await this.mediaDevices.getDisplayMedia({
-                video: { frameRate: { ideal: 20, max: 30 } },
-                audio: true
+            const stream = await runSerializedDisplayCapture(async () => {
+                // This attempt may have waited behind another browser/desktop
+                // capture. Recheck after acquiring the shared queue so a pause,
+                // disable, source change, or host replacement cancels it before
+                // getDisplayMedia can start.
+                if (this.hosts.get(host.descriptor.shareId) !== host
+                    || host.surfaceId !== surfaceId
+                    || !host.shareEnabled
+                    || this.destroyed
+                    || this.suspended) {
+                    return null;
+                }
+                if (host.captureStream) {
+                    return await host.captureStream({
+                        surfaceId,
+                        descriptor: host.descriptor,
+                        mediaDevices: this.mediaDevices
+                    });
+                }
+                const prepared = await this.bridge?.prepareCapture?.(
+                    surfaceId,
+                    host.descriptor.shareId,
+                    host.descriptor.generation
+                );
+                if (!prepared?.prepared) throw new Error('The shared page is not ready to capture');
+                if (typeof this.mediaDevices?.getDisplayMedia !== 'function') {
+                    throw new Error('Live browser capture is unavailable');
+                }
+                return await this.mediaDevices.getDisplayMedia({
+                    video: { frameRate: { ideal: 20, max: 30 } },
+                    audio: true
+                });
             });
+            if (!stream || typeof stream.getTracks !== 'function') {
+                throw new Error('Shared capture did not return a media stream');
+            }
             if (this.hosts.get(host.descriptor.shareId) !== host
                 || host.surfaceId !== surfaceId
-                || !host.shareEnabled) {
+                || !host.shareEnabled
+                || this.destroyed
+                || this.suspended) {
                 stream.getTracks?.().forEach((track) => track.stop());
                 return null;
             }
             const previous = host.stream;
             host.stream = stream;
             host.captureSurfaceId = surfaceId;
+            try { host.onStream?.(stream); } catch { /* presentation callback is best effort */ }
             for (const track of stream.getTracks?.() || []) {
                 track.addEventListener?.('ended', () => {
                     if (host.stream !== stream) return;
+                    this._refreshHostViewerLeases(host);
                     this._stopCapture(host);
                     this._advanceHostRevision(host);
+                    if (!host.reconnectOnCaptureEnd) {
+                        host.shareEnabled = false;
+                        host.allowControl = false;
+                        host.surfaceId = null;
+                        void this._broadcastHostState(
+                            host,
+                            'Sharing stopped by the owner',
+                            { sharing: false, reconnect: true }
+                        );
+                        this._closeHostPeers(host);
+                        try {
+                            void Promise.resolve(host.onCaptureEnded?.({
+                                descriptor: host.descriptor,
+                                surfaceId
+                            })).catch(() => {});
+                        } catch {
+                            // Capture is already revoked; presentation cleanup
+                            // is best effort.
+                        }
+                        return;
+                    }
                     void this._broadcastHostState(
                         host,
                         'Capture interrupted — reconnecting…',
@@ -1091,7 +1468,14 @@ export class SharedBrowserManager {
         const stream = host.stream;
         host.stream = null;
         host.captureSurfaceId = null;
+        try { host.onStream?.(null); } catch { /* presentation callback is best effort */ }
         stream?.getTracks?.().forEach((track) => track.stop());
+    }
+
+    async startHostCapture(shareId, expected = null) {
+        const host = this.hosts.get(shareId);
+        if (!host || (expected && host !== expected)) return null;
+        return await this._captureHost(host);
     }
 
     _makePeerConnection({
@@ -1115,7 +1499,7 @@ export class SharedBrowserManager {
                     : event.candidate
             );
             if (!candidate) return;
-            void this._send(publicKey, SHARED_BROWSER_SIGNAL.ice, {
+            void this._send(publicKey, this.signals.ice, {
                 ...descriptor,
                 inputGeneration,
                 negotiationId,
@@ -1137,6 +1521,12 @@ export class SharedBrowserManager {
             || !this._canView(event.signer, host, { requireSharing: false })) return false;
         if (!isSharedBrowserOpaqueId(payload.inputGeneration)
             || !isSharedBrowserOpaqueId(payload.negotiationId)) return false;
+        if (host.retiredInputGenerations?.get(event.signer)?.has(
+            payload.inputGeneration
+        )) return false;
+        this._pruneHostViewerLeases(host);
+        if (!host.viewers.has(event.signer)
+            && host.viewers.size >= host.maxViewers) return false;
         if (!host.requestAt) host.requestAt = new Map();
         if (!host.requestSignedAt) host.requestSignedAt = new Map();
         const requestedAt = Number(event.receivedNetworkAt) || Date.now();
@@ -1195,8 +1585,15 @@ export class SharedBrowserManager {
         }
         host.negotiations.set(event.signer, payload.negotiationId);
         host.viewers.add(event.signer);
+        host.suspendedSubscribers?.delete(event.signer);
+        host.viewerActivityAt?.set(event.signer, Date.now());
+        host.carriedViewers?.delete(event.signer);
+        if (host.carriedViewers?.size === 0) host.carriedViewerDeadline = 0;
         if (!host.shareEnabled) {
-            await this._sendHostState(host, event.signer, 'Sharing paused', { sharing: false });
+            await this._sendHostState(host, event.signer, 'Sharing paused', {
+                sharing: false,
+                reconnect: true
+            });
             return false;
         }
         const negotiationRevision = this._hostRevision(host);
@@ -1264,7 +1661,7 @@ export class SharedBrowserManager {
                 this._closeHostPeer(host, event.signer, peer);
                 return false;
             }
-            await this._send(event.signer, SHARED_BROWSER_SIGNAL.offer, {
+            await this._send(event.signer, this.signals.offer, {
                 ...host.descriptor,
                 inputGeneration,
                 negotiationId,
@@ -1301,7 +1698,7 @@ export class SharedBrowserManager {
 
     async _onOffer(event) {
         if (!this._validEvent(event)
-            || !this._acceptSignalRate(event, SHARED_BROWSER_SIGNAL.offer)) return false;
+            || !this._acceptSignalRate(event, this.signals.offer)) return false;
         const payload = event.payload;
         const sdp = normalizeSharedBrowserSdp(payload?.sdp);
         if (!sdp) return false;
@@ -1407,7 +1804,7 @@ export class SharedBrowserManager {
                 this._closeViewerPeer(viewer, { expectedPc: pc });
                 return false;
             }
-            await this._send(viewer.ownerKey, SHARED_BROWSER_SIGNAL.answer, {
+            await this._send(viewer.ownerKey, this.signals.answer, {
                 ...viewer.descriptor,
                 inputGeneration,
                 negotiationId,
@@ -1436,7 +1833,7 @@ export class SharedBrowserManager {
 
     async _onAnswer(event) {
         if (!this._validEvent(event)
-            || !this._acceptSignalRate(event, SHARED_BROWSER_SIGNAL.answer)) return false;
+            || !this._acceptSignalRate(event, this.signals.answer)) return false;
         const payload = event.payload;
         const sdp = normalizeSharedBrowserSdp(payload?.sdp);
         if (!sdp) return false;
@@ -1500,7 +1897,7 @@ export class SharedBrowserManager {
 
     async _onIce(event) {
         if (!this._validEvent(event)
-            || !this._acceptSignalRate(event, SHARED_BROWSER_SIGNAL.ice)) return false;
+            || !this._acceptSignalRate(event, this.signals.ice)) return false;
         const payload = event.payload;
         const candidate = normalizeSharedBrowserIceCandidate(payload?.candidate);
         const revision = normalizeLifecycleRevision(payload?.revision);
@@ -1638,13 +2035,15 @@ export class SharedBrowserManager {
             this.timers.delete(viewer.retryTimer);
             viewer.retryTimer = null;
         }
-        viewer.retryMs = 1_500;
         if (payload.negotiationId === viewer.probeNegotiationId) {
             viewer.probeNegotiationId = null;
         }
         viewer.revision = revision;
         viewer.resumeOnOwnerJoin = false;
         viewer.sharing = payload.sharing !== false;
+        viewer.retryMs = viewer.sharing
+            ? 1_500
+            : VIEWER_PAUSED_PROBE_INTERVAL_MS;
         viewer.allowControl = payload.allowControl === true;
         viewer.controller.setState({
             sharing: viewer.sharing,
@@ -1668,6 +2067,13 @@ export class SharedBrowserManager {
         }
         if (!viewer.sharing) {
             this._closeViewerPeer(viewer, { invalidateNegotiation: true });
+            // The host may clear its bounded subscriber set while disabled.
+            // Keep one exponentially backed-off paused probe alive so the same
+            // colocated viewer can re-establish a slot after owner re-enable
+            // without requiring a network disconnect/rejoin.
+            if (payload.reconnect === true) {
+                this._scheduleViewerRetry(viewer, { allowPaused: true });
+            }
         }
         else if (shouldReconnect) {
             if (viewer.retryTimer) {
@@ -1755,7 +2161,7 @@ export class SharedBrowserManager {
                     || viewer.negotiationId !== negotiationId
                     || viewer.lifecycleId !== lifecycleId) return false;
                 const sequence = ++viewer.sequence;
-                return await this._send(viewer.ownerKey, SHARED_BROWSER_SIGNAL.input, {
+                return await this._send(viewer.ownerKey, this.signals.input, {
                     ...viewer.descriptor,
                     actor,
                     inputGeneration: viewer.inputGeneration,
@@ -1772,7 +2178,25 @@ export class SharedBrowserManager {
         const inputGeneration = host.inputGenerations?.get(publicKey);
         if (!isSharedBrowserOpaqueId(inputGeneration)) return false;
         const negotiationId = host.negotiations?.get(publicKey);
-        return await this._send(publicKey, SHARED_BROWSER_SIGNAL.state, {
+        return await this._sendHostStateRecord(
+            host,
+            publicKey,
+            { inputGeneration, negotiationId },
+            status,
+            overrides
+        );
+    }
+
+    async _sendHostStateRecord(
+        host,
+        publicKey,
+        { inputGeneration, negotiationId } = {},
+        status,
+        overrides = {}
+    ) {
+        if (!isSharedBrowserActorId(publicKey)
+            || !isSharedBrowserOpaqueId(inputGeneration)) return false;
+        return await this._send(publicKey, this.signals.state, {
             ...host.descriptor,
             inputGeneration,
             lifecycleId: this._hostLifecycleId(host),
@@ -1792,24 +2216,57 @@ export class SharedBrowserManager {
         ));
     }
 
+    async _broadcastSuspendedHostState(host, subscribers, status, overrides = {}) {
+        const records = subscribers instanceof Map
+            ? subscribers
+            : host.suspendedSubscribers;
+        if (!records?.size) return;
+        await Promise.allSettled([...records].map(([publicKey, subscriber]) => (
+            host.viewers?.has(publicKey)
+                ? false
+                : this._sendHostStateRecord(
+                    host,
+                    publicKey,
+                    subscriber,
+                    status,
+                    overrides
+                )
+        )));
+    }
+
     _onLeave(event) {
         if (!this._validEvent(event)) return false;
         const payload = event.payload;
         const host = this.hosts.get(payload?.shareId);
+        const inputGeneration = payload?.inputGeneration;
         const lifecycleMatches = isSharedBrowserOpaqueId(payload?.lifecycleId)
             && payload.lifecycleId === this._hostLifecycleId(host);
         const pendingNegotiationMatches = payload?.lifecycleId == null
             && isSharedBrowserOpaqueId(payload?.negotiationId)
             && host?.negotiations?.get(event.signer) === payload.negotiationId;
+        // Signing is asynchronous. During suspend, an owner's leave can arrive
+        // before the viewer request that minted its negotiation. Retire that
+        // input generation even when there is no current host-side record yet,
+        // so the delayed request cannot consume a bounded viewer slot.
+        const preRequestRetirement = payload?.lifecycleId == null
+            && isSharedBrowserOpaqueId(payload?.negotiationId);
         if (!host
             || !this._matches(payload, host)
-            || !isSharedBrowserOpaqueId(payload?.inputGeneration)
-            || (!lifecycleMatches && !pendingNegotiationMatches)
-            || host.inputGenerations?.get(event.signer) !== payload.inputGeneration) {
+            || !isSharedBrowserOpaqueId(inputGeneration)
+            || (!lifecycleMatches && !pendingNegotiationMatches && !preRequestRetirement)) {
             return false;
         }
-        this._forgetHostViewer(host, event.signer);
-        return true;
+        this._retireHostInputGeneration(host, event.signer, inputGeneration);
+        const closesCurrent = host.inputGenerations?.get(event.signer) === inputGeneration
+            && (lifecycleMatches || pendingNegotiationMatches);
+        if (closesCurrent) {
+            this._forgetHostViewer(host, event.signer);
+            return true;
+        }
+        // A leave that beats its request is accepted as a nonce tombstone. A
+        // delayed leave from an older established generation is ignored after
+        // recording that old nonce and cannot close the current successor.
+        return preRequestRetirement && !lifecycleMatches;
     }
 
     _onPeerLeft(peer) {
@@ -1909,13 +2366,76 @@ export class SharedBrowserManager {
         return true;
     }
 
+    suspend() {
+        if (this.destroyed || this.suspended) return false;
+        // Tell every remote owner to retire this viewer's current generation
+        // before outbound signaling is blocked. Rotate immediately so a resume
+        // request cannot be confused with an in-flight pre-suspend request.
+        for (const viewer of this.viewers.values()) {
+            this._sendViewerLeave(viewer);
+            viewer.inputGeneration = randomOpaqueId();
+            viewer.sequence = 0;
+            viewer.sendChain = Promise.resolve();
+        }
+        this.suspended = true;
+        for (const [event, handler] of Object.entries(this.handlers || {})) {
+            this.boundNetwork?.off?.(event, handler);
+        }
+        this.boundNetwork = null;
+        clearInterval(this.revalidateTimer);
+        this.revalidateTimer = null;
+        for (const timer of this.timers) clearTimeout(timer);
+        this.timers.clear();
+        for (const host of this.hosts.values()) {
+            this._rememberSuspendedHostSubscribers(host);
+            this._closeHostPeers(host);
+            this._stopCapture(host);
+            // Leave/peer-left events are intentionally unbound while suspended.
+            // Forget subscriptions now so a viewer that departs during the
+            // disabled interval cannot occupy a bounded slot forever. Still
+            // eligible viewers establish fresh nonces when they request again.
+            for (const publicKey of [...(host.viewers || [])]) {
+                this._forgetHostViewer(host, publicKey, { preserveSuspended: true });
+            }
+        }
+        for (const viewer of this.viewers.values()) {
+            viewer.resumeAfterSuspend = viewer.sharing === true;
+            viewer.retryTimer = null;
+            this._closeViewerPeer(viewer, { invalidateNegotiation: true });
+            viewer.controller.setState({
+                sharing: false,
+                allowControl: false,
+                status: 'Screen sharing is disabled locally'
+            });
+        }
+        this.pendingIce.clear();
+        this.signalRates.clear();
+        return true;
+    }
+
+    resume() {
+        if (this.destroyed || !this.suspended) return false;
+        this.suspended = false;
+        for (const viewer of this.viewers.values()) {
+            if (viewer.resumeAfterSuspend) viewer.sharing = true;
+            viewer.resumeAfterSuspend = false;
+            viewer.requestedAt = 0;
+            viewer.retryMs = 1_500;
+        }
+        this.rebindNetwork();
+        this.revalidateTimer = setInterval(() => this._revalidateHosts(), 1_000);
+        this.revalidateTimer?.unref?.();
+        return true;
+    }
+
     destroy(options = null) {
-        this.destroyed = true;
+        if (this.destroyed) return;
         for (const [event, handler] of Object.entries(this.handlers || {})) {
             this.boundNetwork?.off?.(event, handler);
         }
         this.boundNetwork = null;
         this.handlers = null;
+        this.suspended = false;
         clearInterval(this.revalidateTimer);
         this.revalidateTimer = null;
         for (const timer of this.timers) clearTimeout(timer);
@@ -1924,6 +2444,10 @@ export class SharedBrowserManager {
         for (const shareId of [...this.hosts.keys()]) {
             this.unregisterHost(shareId, null, options);
         }
+        // unregisterViewer/unregisterHost intentionally send their final leave,
+        // stopped, or reconnect messages. Mark the manager dead only after
+        // those outbound operations have been initiated.
+        this.destroyed = true;
         this.pendingIce.clear();
         this.signalRates.clear();
     }
