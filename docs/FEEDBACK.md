@@ -10,11 +10,12 @@ The launcher no longer creates its own feedback window. It resolves the browser
 module live on every click and opens the hosted form in a normal Grid browser
 panel, where the user can review and submit the report.
 
-The local server submission API remains available for compatibility. No
-feedback route returns a GitHub or relay credential to the renderer, and the
-feedback module does not read profile
-identity, spaces, messages, files, or other user data. Optional system
-information is bounded by the API validation described below.
+The hosted form posts to its own same-origin `/api/feedback` service. That
+service owns access control, validation, rate limiting, and repository
+credentials; the browser never receives those credentials. It does not call
+back into the user's local Grid server, whose `/api/feedback` routes remain
+available only for compatibility with direct API callers. The feedback module
+does not read profile identity, spaces, messages, files, or other user data.
 
 The launcher uses the shared corner-slot widget system. It begins in
 `bottom-right:vertical:2`, after chat and push-to-talk, can be dragged or
@@ -22,7 +23,10 @@ movement-locked, and can be hidden and restored under Cyberdeck → Settings →
 Widgets. Disabling or removing `core.feedback` removes its live widget and Help
 registration without changing `core.ui` or an already-open browser panel.
 
-## Submission modes
+## Legacy local submission service
+
+The settings and routes below describe the compatibility service hosted by the
+local Grid server. They do not change the launcher's hosted destination.
 
 During the private alpha, Grid's built-in fine-grained repository token is the
 final direct-GitHub fallback. It has Issues write access so fresh installs can
