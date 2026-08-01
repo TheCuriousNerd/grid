@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
+import path from 'node:path';
 import test from 'node:test';
+import vm from 'node:vm';
 
 import {
     DESKTOP_SHARING_IPC,
@@ -542,6 +545,57 @@ test('prepare fails closed when renderer generation changes during liveness enum
     assert.deepEqual(await pending, { prepared: false, reason: 'stale' });
     assert.equal(harness.broker.prepareCalls.length, 0);
     harness.registration.dispose();
+});
+
+test('desktop preload release requires and forwards an exact selection id', async () => {
+    const preload = await fs.readFile(
+        path.join(process.cwd(), 'electron', 'preload.cjs'),
+        'utf8'
+    );
+    const calls = [];
+    let exposed = null;
+    const context = {
+        require(specifier) {
+            assert.equal(specifier, 'electron');
+            return {
+                contextBridge: {
+                    exposeInMainWorld(_name, value) { exposed = value; }
+                },
+                ipcRenderer: {
+                    on() {},
+                    removeListener() {},
+                    async invoke(channel, payload) {
+                        calls.push({ channel, payload });
+                        return { released: true };
+                    }
+                },
+                webUtils: {
+                    getPathForFile() { throw new Error('not used'); }
+                }
+            };
+        },
+        window: { addEventListener() {} },
+        document: { addEventListener() {} },
+        setTimeout,
+        clearTimeout
+    };
+    vm.runInNewContext(preload, context, { filename: 'electron/preload.cjs' });
+
+    await assert.rejects(
+        exposed.desktopShare.release(DESCRIPTOR),
+        /Desktop sharing selection is required/
+    );
+    assert.equal(calls.length, 0, 'missing selection authority never reaches IPC');
+
+    const selectionId = 'selection_1234567890';
+    assert.deepEqual(
+        await exposed.desktopShare.release(DESCRIPTOR, selectionId),
+        { released: true }
+    );
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].channel, DESKTOP_SHARING_IPC.release);
+    assert.equal(calls[0].payload.descriptor, DESCRIPTOR);
+    assert.equal(calls[0].payload.selectionId, selectionId);
 });
 
 test('every desktop-sharing IPC verb rejects an unauthorized sender', async () => {

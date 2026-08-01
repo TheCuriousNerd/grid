@@ -264,10 +264,13 @@ contextBridge.exposeInMainWorld('gridDesktop', Object.freeze({
             });
         },
 
-        async release(descriptor, selectionId = null) {
+        async release(descriptor, selectionId) {
+            if (typeof selectionId !== 'string' || selectionId.length === 0) {
+                throw new TypeError('Desktop sharing selection is required');
+            }
             return await ipcRenderer.invoke('grid:desktop-sharing-release', {
                 descriptor,
-                ...(selectionId ? { selectionId } : {})
+                selectionId
             });
         }
     }),
