@@ -715,12 +715,16 @@ export class StorageManager {
         }
     }
 
-    getBlobUrl(hash, { downloadName = null } = {}) {
+    getBlobUrl(hash, { downloadName = null, preview = false } = {}) {
         if (typeof hash !== 'string' || !/^[a-f0-9]{64}$/.test(hash)) return null;
         const url = `${this.apiBase}/blob/${hash}`;
-        return typeof downloadName === 'string' && downloadName.length > 0
-            ? `${url}?download=${encodeURIComponent(downloadName.slice(0, 255))}`
-            : url;
+        const params = new URLSearchParams();
+        if (typeof downloadName === 'string' && downloadName.length > 0) {
+            params.set('download', downloadName.slice(0, 255));
+        }
+        if (preview === true) params.set('preview', '1');
+        const query = params.toString();
+        return query ? `${url}?${query}` : url;
     }
 
     // start is inclusive and end is exclusive, matching Blob.slice(). Returns

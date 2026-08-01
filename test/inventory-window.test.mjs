@@ -317,6 +317,39 @@ function installDom(t, { autoRestore = true } = {}) {
     return { document, window: fakeWindow, restore };
 }
 
+function installIntersectionObserver(t) {
+    const previous = globalThis.IntersectionObserver;
+    const instances = [];
+    class FakeIntersectionObserver {
+        constructor(callback, options = {}) {
+            this.callback = callback;
+            this.options = options;
+            this.targets = new Set();
+            this.disconnected = false;
+            instances.push(this);
+        }
+
+        observe(target) {
+            this.targets.add(target);
+        }
+
+        disconnect() {
+            this.disconnected = true;
+            this.targets.clear();
+        }
+
+        enter(target) {
+            this.callback([{ target, isIntersecting: true }]);
+        }
+    }
+    globalThis.IntersectionObserver = FakeIntersectionObserver;
+    t.after(() => {
+        if (previous === undefined) delete globalThis.IntersectionObserver;
+        else globalThis.IntersectionObserver = previous;
+    });
+    return instances;
+}
+
 // Rows stacked top to bottom, tall enough that a band can pick a subset.
 function stackRects(elements, { top = 100, height = 20, left = 10, right = 210 } = {}) {
     elements.forEach((element, index) => {
@@ -830,9 +863,14 @@ test('stored image and video items replace their icons with local thumbnails', a
             makeItem('audio', 'song.mp3', { hash: audioHash, mimeType: 'audio/mpeg' })
         ],
         filesApi: {
-            getAuthoritativeFileSize: async (_id, meta) => meta.size,
-            hasBlobFor: async (hash) => hash !== audioHash,
-            getBlobUrl: (hash) => `/api/storage/blob/${hash}`
+            getLocalStorageStatus: async (hash) => ({
+                available: hash !== audioHash,
+                size: 100
+            }),
+            getBlobUrl: (hash, options) => {
+                assert.deepEqual(options, { preview: true });
+                return `/api/storage/blob/${hash}?preview=1`;
+            }
         }
     });
 
@@ -847,10 +885,11 @@ test('stored image and video items replace their icons with local thumbnails', a
     const image = imagePreview.querySelector('img');
     const video = videoPreview.querySelector('video');
 
-    assert.equal(image.src, `/api/storage/blob/${imageHash}`);
-    assert.equal(video.src, `/api/storage/blob/${videoHash}`);
+    assert.equal(image.src, `/api/storage/blob/${imageHash}?preview=1`);
+    assert.equal(video.src, `/api/storage/blob/${videoHash}?preview=1`);
     assert.equal(video.muted, true);
     assert.equal(video.preload, 'metadata');
+    assert.equal(video.alt, undefined, 'only images receive alt text');
     assert.ok(imagePreview.querySelector('.ginv-icon'),
         'the image icon stays visible until decoding succeeds');
     assert.ok(videoPreview.querySelector('.ginv-icon'),
@@ -864,6 +903,42 @@ test('stored image and video items replace their icons with local thumbnails', a
         'media without an intrinsic visual thumbnail keeps its type icon');
     assert.equal(audioPreview.querySelector('img'), null);
     assert.equal(audioPreview.querySelector('video'), null);
+});
+
+test('thumbnail work starts near the viewport and reuses cached source state', async (t) => {
+    const observers = installIntersectionObserver(t);
+    const hash = 'd'.repeat(64);
+    let statusReads = 0;
+    const harness = createHarness(t, {
+        items: [makeItem('image', 'photo.png', { hash, mimeType: 'image/png' })],
+        filesApi: {
+            getLocalStorageStatus: async () => {
+                statusReads++;
+                return { available: true, size: 100 };
+            },
+            getBlobUrl: () => `/api/storage/blob/${hash}?preview=1`
+        }
+    });
+
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    let preview = tiles(harness.root)[0].querySelector('.ginv-preview');
+    assert.equal(statusReads, 0, 'offscreen rows do not probe storage');
+    assert.equal(preview.querySelector('img'), null);
+    const firstObserver = observers.find((observer) => observer.targets.has(preview));
+    assert.equal(firstObserver.options.rootMargin, '160px');
+    firstObserver.enter(preview);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(statusReads, 1);
+    assert.ok(preview.querySelector('img'));
+
+    harness.window._renderInto(harness.root);
+    assert.equal(firstObserver.disconnected, true, 'a rebuild releases the old observer');
+    preview = tiles(harness.root)[0].querySelector('.ginv-preview');
+    const secondObserver = observers.find((observer) => observer.targets.has(preview));
+    secondObserver.enter(preview);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(statusReads, 1, 'the content-addressed availability result is cached');
+    assert.ok(preview.querySelector('img'));
 });
 
 // --- Local Files tab -----------------------------------------------------
@@ -919,9 +994,8 @@ test('Local Files rows use the same image and video thumbnail path', async (t) =
     const harness = createHarness(t, {
         localFiles: [image, video],
         filesApi: {
-            getAuthoritativeFileSize: async (_id, meta) => meta.size,
-            hasBlobFor: async () => true,
-            getBlobUrl: (hash) => `/api/storage/blob/${hash}`
+            getLocalStorageStatus: async () => ({ available: true, size: 2048 }),
+            getBlobUrl: (hash) => `/api/storage/blob/${hash}?preview=1`
         }
     });
     await openLocalTab(harness);

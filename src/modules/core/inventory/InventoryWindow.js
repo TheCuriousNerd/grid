@@ -185,6 +185,9 @@ export class InventoryWindow {
         this._destroyed = true;
         this._marquee?.destroy();
         this._marquee = null;
+        for (const root of document.querySelectorAll?.('.ginv-root') || []) {
+            this._disposeFilePreviews(root);
+        }
         this.templatePane?.destroy?.();
         const input = this.grid.modules.get('core.input');
         if (input?.api && this._toggleHandler) {
@@ -1181,6 +1184,7 @@ export class InventoryWindow {
             return comparison * directionMultiplier;
         });
 
+        this._disposeFilePreviews(list);
         list.replaceChildren();
         if (state.loading && !state.loaded) {
             this._appendLocalMessage(list, 'Loading local files…');
@@ -1491,6 +1495,7 @@ export class InventoryWindow {
         const list = root._invList;
         list.classList.toggle('ginv-grid', prefs.view === 'grid');
         list.classList.toggle('ginv-rows', prefs.view !== 'grid');
+        this._disposeFilePreviews(list);
         list.innerHTML = '';
 
         if (!records.length) {
@@ -1700,6 +1705,12 @@ export class InventoryWindow {
         if (/(zip|tar|gzip|rar|7z)/.test(m)) return '🗜️';
         if (m.startsWith('text/') || /(json|xml|javascript)/.test(m)) return '📄';
         return '📦';
+    }
+
+    _disposeFilePreviews(container) {
+        for (const preview of container?.querySelectorAll?.('.ginv-preview') || []) {
+            preview._disposeFilePreview?.();
+        }
     }
 
     _formatSize(bytes) {

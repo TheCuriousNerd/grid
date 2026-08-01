@@ -386,6 +386,15 @@ test('partial chunk storage preserves the backend rejection for the transfer UI'
     };
 
     const manager = new StorageManager('grid');
+    const previewHash = 'f'.repeat(64);
+    assert.equal(
+        manager.getBlobUrl(previewHash, { preview: true }),
+        `http://localhost:312/api/storage/blob/${previewHash}?preview=1`
+    );
+    assert.equal(
+        manager.getBlobUrl(previewHash, { downloadName: 'media file.png', preview: true }),
+        `http://localhost:312/api/storage/blob/${previewHash}?download=media+file.png&preview=1`
+    );
     const result = await manager.savePartialChunk(
         'a'.repeat(64),
         0,
@@ -567,6 +576,19 @@ test('streaming blob store supports ranges, resumable chunks, sparse TiB metadat
         headers: { 'Content-Type': 'application/octet-stream' },
         body: original
     }));
+
+    const metadataPath = path.join(dataDir, 'blob_metadata.json');
+    const accessBeforePreview = JSON.parse(await fs.readFile(metadataPath, 'utf8'))
+        [originalHash].lastAccessAt;
+    const previewRead = await fetch(`${base}/blob/${originalHash}?preview=1`, {
+        headers: { Range: 'bytes=0-3' }
+    });
+    assert.equal(previewRead.status, 206);
+    await previewRead.arrayBuffer();
+    const accessAfterPreview = JSON.parse(await fs.readFile(metadataPath, 'utf8'))
+        [originalHash].lastAccessAt;
+    assert.equal(accessAfterPreview, accessBeforePreview,
+        'thumbnail reads must not mark a managed copy as recently opened');
 
     const range = await fetch(`${base}/blob/${originalHash}`, {
         headers: { Range: 'bytes=2-8' }
@@ -1002,6 +1024,16 @@ test('private local-file references avoid copies, fail closed, survive restart, 
     assert.equal(completed.referenced, true);
     assert.equal(JSON.stringify(completed).includes(source), false);
     await assert.rejects(fs.access(path.join(dataDir, 'blobs', completed.hash)), { code: 'ENOENT' });
+
+    const referenceCatalogPath = path.join(dataDir, 'blob_references.json');
+    const accessBeforePreview = JSON.parse(await fs.readFile(referenceCatalogPath, 'utf8'))
+        .references[completed.hash].lastAccessAt;
+    const previewHead = await fetch(`${base}/blob/${completed.hash}?preview=1`, { method: 'HEAD' });
+    assert.equal(previewHead.status, 200);
+    const accessAfterPreview = JSON.parse(await fs.readFile(referenceCatalogPath, 'utf8'))
+        .references[completed.hash].lastAccessAt;
+    assert.equal(accessAfterPreview, accessBeforePreview,
+        'thumbnail probes must not mark a referenced original as recently opened');
 
     const head = await fetch(`${base}/blob/${completed.hash}`, { method: 'HEAD' });
     assert.equal(head.status, 200);
