@@ -11,6 +11,10 @@ import {
     validateBehaviorAsset
 } from '../src/modules/core/navigation/BehaviorTreeRuntime.js';
 import { NAVIGATION_COMPONENT_DEFINITIONS } from '../src/modules/core/navigation/NavigationComponents.js';
+import {
+    createComponentPropertySchema,
+    validateComponentSchema
+} from '../src/modules/core/components/ComponentSchema.js';
 
 async function navigationService() {
     const data = await buildNavigationMesh({
@@ -231,4 +235,42 @@ test('navigation component definitions expose the complete Tier 14 authoring sur
         assert.equal(definition.version, 1);
         assert.equal(typeof definition.createRuntime, 'function');
     }
+});
+
+test('area costs and blackboards are structured, validated editor fields rather than raw JSON', () => {
+    const agent = NAVIGATION_COMPONENT_DEFINITIONS.find(({ type }) => type === 'navigation-agent');
+    const tree = NAVIGATION_COMPONENT_DEFINITIONS.find(({ type }) => type === 'behavior-tree');
+
+    const areaCosts = agent.propertySchema.areaCosts;
+    assert.equal(areaCosts.type, 'map');
+    assert.equal(areaCosts.values.type, 'number');
+    const agentSchema = createComponentPropertySchema(
+        agent.propertySchema, agent.defaultProperties);
+    const goodAgent = validateComponentSchema(agentSchema, {
+        ...agent.defaultProperties,
+        areaCosts: { water: 4, road: 0.5 }
+    });
+    assert.deepEqual(goodAgent.filter((error) => error.path.startsWith('properties.areaCosts')), []);
+    const badAgent = validateComponentSchema(agentSchema, {
+        ...agent.defaultProperties,
+        areaCosts: { water: 'expensive' }
+    });
+    assert.ok(badAgent.some((error) => error.path === 'properties.areaCosts.water'),
+        'non-numeric area costs are reported at their exact path');
+
+    const blackboard = tree.propertySchema.blackboard;
+    assert.equal(blackboard.type, 'map');
+    assert.equal(blackboard.values.type, 'union');
+    const treeSchema = createComponentPropertySchema(
+        tree.propertySchema, tree.defaultProperties);
+    const goodTree = validateComponentSchema(treeSchema, {
+        ...tree.defaultProperties,
+        blackboard: {
+            name: 'guard',
+            alerted: false,
+            patrols: 3,
+            waypoints: { list: [1, 2, 3] }
+        }
+    });
+    assert.deepEqual(goodTree.filter((error) => error.path.startsWith('properties.blackboard')), []);
 });

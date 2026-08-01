@@ -782,7 +782,10 @@ export class ProfileGate {
             .profile-button:disabled { opacity:.55;cursor:wait; }
             .profile-form { display:flex;flex-direction:column;gap:15px; }
             .profile-field { display:flex;flex-direction:column;gap:6px;color:rgba(255,255,255,.64);font-size:12px;font-weight:600; }
-            .profile-field input { box-sizing:border-box;width:100%;padding:11px 12px;border:1px solid rgba(255,255,255,.14);border-radius:7px;background:rgba(0,0,0,.28);color:#fff;font:14px inherit;outline:none; }
+            /* iOS magnifies focused controls whose computed text size is below
+               16px, regardless of viewport width. Keep keyboard autofocus
+               without changing Grid's visual viewport scale. */
+            .profile-field input { box-sizing:border-box;width:100%;padding:11px 12px;border:1px solid rgba(255,255,255,.14);border-radius:7px;background:rgba(0,0,0,.28);color:#fff;font:16px inherit;outline:none; }
             .profile-field input:focus { border-color:#818cf8;box-shadow:0 0 0 3px rgba(99,102,241,.16); }
             .profile-field input::placeholder { color:rgba(255,255,255,.27); }
             .profile-status { min-height:18px;color:#fca5a5;font-size:12px;line-height:1.45; }

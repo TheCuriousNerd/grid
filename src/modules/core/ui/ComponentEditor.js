@@ -416,6 +416,28 @@ function formatBytes(bytes) {
     return `${value >= 10 ? value.toFixed(0) : value.toFixed(1)} ${units[unit]}`;
 }
 
+const ASSET_KIND_ICONS = {
+    image: '🖼️',
+    video: '🎞️',
+    audio: '🎵',
+    model: '🧊',
+    script: '📜',
+    document: '📄',
+    file: '📦'
+};
+
+function assetPreviewKind(file) {
+    const mime = String(file?.mimeType || '').toLocaleLowerCase();
+    const extension = fileExtension(file?.name);
+    if (mime.startsWith('image/') || MEDIA_SCREEN_IMAGE_EXTENSIONS.has(extension)) return 'image';
+    if (mime.startsWith('video/') || MEDIA_SCREEN_VIDEO_EXTENSIONS.has(extension)) return 'video';
+    if (mime.startsWith('audio/') || AUDIO_EXTENSIONS.has(extension)) return 'audio';
+    if (MODEL_EXTENSIONS.has(extension)) return 'model';
+    if (SCRIPT_EXTENSIONS.has(extension)) return 'script';
+    if (mime === 'application/pdf' || extension === 'pdf') return 'document';
+    return 'file';
+}
+
 export function formatMediaTime(value, { unknown = '--:--' } = {}) {
     if (value === null || value === undefined || value === '') return unknown;
     const seconds = Number(value);
@@ -465,6 +487,9 @@ export class ComponentEditor {
         this._timers = new Set();
         this._assetCache = null;
         this._assetPromise = null;
+        this._thumbObjectUrls = new Set();
+        this._thumbObservers = new Set();
+        this._openGroups = new Map();
         this._externalActionTargets = new Set();
         this._actionDrafts = new Map();
         this._gradientSelections = new Map();
@@ -594,15 +619,26 @@ export class ComponentEditor {
             .ce-asset-control { display:flex;flex-direction:column;gap:6px;min-width:0; }
             .ce-asset-control.drop-ready { outline:2px solid rgba(129,140,248,.75);outline-offset:3px;border-radius:6px; }
             .ce-asset-current { display:flex;align-items:center;justify-content:space-between;gap:6px;min-width:0; }
-            .ce-asset-name { min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#e2e8f0; }
+            .ce-asset-name { flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#e2e8f0; }
             .ce-asset-picker { border:1px solid rgba(255,255,255,.12);border-radius:7px;padding:7px;background:#0b1120;display:flex;flex-direction:column;gap:6px; }
             .ce-asset-list { max-height:190px;overflow:auto;display:flex;flex-direction:column;gap:3px; }
             .ce-asset-row { display:flex;align-items:center;justify-content:space-between;gap:8px;text-align:left;width:100%;border:0;border-radius:5px;background:transparent;color:#e5e7eb;padding:6px;cursor:pointer;font:inherit; }
             .ce-asset-row:hover:not(:disabled) { background:rgba(99,102,241,.2); }
             .ce-asset-row:disabled { opacity:.5;cursor:not-allowed; }
-            .ce-asset-row-main { min-width:0; }
+            .ce-asset-row-main { min-width:0;flex:1; }
             .ce-asset-row-name { overflow:hidden;text-overflow:ellipsis;white-space:nowrap; }
             .ce-asset-row-meta { color:#64748b;font-size:9px; }
+            .ce-asset-thumb { position:relative;width:34px;height:34px;flex:none;display:inline-flex;align-items:center;justify-content:center;border:1px solid rgba(255,255,255,.1);border-radius:5px;overflow:hidden;background:rgba(148,163,184,.1); }
+            .ce-asset-thumb-icon { font-size:14px;line-height:1;opacity:.85; }
+            .ce-asset-thumb-media { position:absolute;inset:0;width:100%;height:100%;object-fit:cover;background:#020617; }
+            .ce-group { border:1px solid rgba(255,255,255,.09);border-radius:7px;background:rgba(2,6,23,.35); }
+            .ce-group > summary { list-style:none;display:flex;align-items:center;gap:6px;padding:6px 8px;color:#a5b4fc;font-size:10px;font-weight:650;text-transform:uppercase;letter-spacing:.06em;cursor:pointer;user-select:none; }
+            .ce-group > summary::-webkit-details-marker { display:none; }
+            .ce-group > summary::before { content:"▶";font-size:8px;color:#64748b;transition:transform .12s ease; }
+            .ce-group[open] > summary::before { transform:rotate(90deg); }
+            .ce-group-count { color:#64748b;font-weight:400;letter-spacing:0;text-transform:none; }
+            .ce-group-modified { width:5px;height:5px;border-radius:50%;background:#818cf8; }
+            .ce-group-body { display:flex;flex-direction:column;gap:9px;padding:8px;border-top:1px solid rgba(255,255,255,.08); }
             .ce-vector-control { display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:5px;min-width:0; }
             .ce-vector-control.axes-2 { grid-template-columns:repeat(2,minmax(0,1fr)); }
             .ce-vector-axis { display:grid;grid-template-columns:13px 1fr;align-items:center;gap:3px;color:#64748b;font-size:9px; }
@@ -706,6 +742,9 @@ export class ComponentEditor {
         this._destroyed = true;
         this._setEditorFocus(null);
         this._draggedComponentId = null;
+        this._disposeThumbnailObservers();
+        for (const url of this._thumbObjectUrls) URL.revokeObjectURL(url);
+        this._thumbObjectUrls.clear();
         for (const session of this._liveEdits.values()) {
             if (session.timer) clearTimeout(session.timer);
         }
@@ -788,6 +827,10 @@ export class ComponentEditor {
 
     render() {
         if (!this.root || this._destroyed) return;
+        // A rebuild discards any open asset picker along with the rest of the
+        // DOM, so every thumbnail observer belongs to elements about to be
+        // dropped and must not outlive them.
+        this._disposeThumbnailObservers();
         // Every edit — a removed gradient stop, a picked colour, a removed
         // component — rebuilds the whole editor. The editor itself does not
         // scroll; its window body does, so the offset is captured here and put
@@ -1437,9 +1480,7 @@ export class ComponentEditor {
             empty.textContent = 'This component has no editable properties.';
             body.appendChild(empty);
         }
-        for (const [key, schema] of entries) {
-            body.appendChild(this._buildField(component, definition, key, schema, components));
-        }
+        this._appendFieldSections(body, component, definition, entries, components);
         if (runtimeControls.length) {
             const runtime = document.createElement('div');
             runtime.className = 'ce-runtime-controls';
@@ -1451,6 +1492,82 @@ export class ComponentEditor {
         }
         card.appendChild(body);
         return card;
+    }
+
+    // Fields that declare a `group` render inside one collapsible section per
+    // group name, in first-appearance order; ungrouped fields keep their flat
+    // position between sections.
+    _appendFieldSections(parent, component, definition, entries, components) {
+        const sections = [];
+        const sectionsByName = new Map();
+        for (const entry of entries) {
+            const groupName = typeof entry[1].group === 'string' && entry[1].group.trim()
+                ? entry[1].group.trim()
+                : null;
+            if (!groupName) {
+                sections.push({ name: null, entries: [entry] });
+                continue;
+            }
+            let section = sectionsByName.get(groupName);
+            if (!section) {
+                section = { name: groupName, entries: [] };
+                sectionsByName.set(groupName, section);
+                sections.push(section);
+            }
+            section.entries.push(entry);
+        }
+        for (const section of sections) {
+            if (!section.name) {
+                const [[key, schema]] = section.entries;
+                parent.appendChild(this._buildField(component, definition, key, schema, components));
+            } else {
+                parent.appendChild(this._buildFieldGroup(component, definition, section, components));
+            }
+        }
+    }
+
+    _buildFieldGroup(component, definition, section, components) {
+        const stateKey = `${component.id}:${section.name}`;
+        const modified = section.entries.some(([key, schema]) => {
+            if (!Object.prototype.hasOwnProperty.call(component.properties || {}, key)) return false;
+            const ownedKeys = schema.editor === 'direction3d' && Array.isArray(schema.keys)
+                ? schema.keys
+                : [key];
+            return ownedKeys.some((ownedKey) => {
+                const fallback = Object.prototype.hasOwnProperty.call(
+                    definition.defaultProperties || {}, ownedKey)
+                    ? definition.defaultProperties[ownedKey]
+                    : schema.default;
+                if (fallback === undefined) return true;
+                const saved = (component.properties || {})[ownedKey];
+                return saved !== undefined && JSON.stringify(saved) !== JSON.stringify(fallback);
+            });
+        });
+        const group = document.createElement('details');
+        group.className = 'ce-group';
+        const stored = this._openGroups.get(stateKey);
+        group.open = stored !== undefined ? stored : modified;
+        const summary = document.createElement('summary');
+        const title = document.createElement('span');
+        title.textContent = section.name;
+        const count = document.createElement('span');
+        count.className = 'ce-group-count';
+        count.textContent = String(section.entries.length);
+        summary.append(title, count);
+        if (modified) {
+            const dot = document.createElement('span');
+            dot.className = 'ce-group-modified';
+            dot.title = 'Contains values changed from their defaults';
+            summary.appendChild(dot);
+        }
+        const groupBody = document.createElement('div');
+        groupBody.className = 'ce-group-body';
+        for (const [key, schema] of section.entries) {
+            groupBody.appendChild(this._buildField(component, definition, key, schema, components));
+        }
+        group.append(summary, groupBody);
+        group.addEventListener('toggle', () => this._openGroups.set(stateKey, group.open));
+        return group;
     }
 
     _clearDropIndicators() {
@@ -1578,7 +1695,7 @@ export class ComponentEditor {
         } else if (type === 'json') {
             control = this._buildJSONControl(value, (nextValue) => {
                 this._setProperty(component, key, nextValue);
-            }, schema.placeholder);
+            }, schema.placeholder, schema.rows);
         } else if (type === 'boolean') {
             control = document.createElement('input');
             control.type = 'checkbox';
@@ -1659,11 +1776,14 @@ export class ComponentEditor {
             });
         } else if (type === 'curve') {
             control = this._buildCurveControl(value, schema, (nextValue) => {
-                this._setProperty(component, key, nextValue);
-            }, { selectionKey: `${component.id}:${key}` });
+                this._previewProperty(component, key, nextValue, { final: true });
+            }, {
+                selectionKey: `${component.id}:${key}`,
+                onInput: (nextValue) => this._previewProperty(component, key, nextValue)
+            });
         } else if (type === 'gradient') {
             control = this._buildGradientControl(component, key, value, (nextValue) => {
-                this._setProperty(component, key, nextValue);
+                this._previewProperty(component, key, nextValue, { final: true });
             });
         } else if (type === 'objectRef') {
             control = this._buildObjectRefControl(value, (nextValue) => {
@@ -2305,7 +2425,7 @@ export class ComponentEditor {
         }
         if (type === 'json' || type === 'object' || type === 'asset'
             || (type === 'any' && (Array.isArray(current) || isPlainRecord(current)))) {
-            const control = this._buildJSONControl(current, emit, schema.placeholder);
+            const control = this._buildJSONControl(current, emit, schema.placeholder, schema.rows);
             return readOnly ? this._disableSchemaControl(control) : control;
         }
         const control = schema.multiline || schema.editor === 'textarea'
@@ -3052,7 +3172,7 @@ export class ComponentEditor {
         return container;
     }
 
-    _buildCurveControl(value, schema, onChange, { selectionKey = null } = {}) {
+    _buildCurveControl(value, schema, onChange, { selectionKey = null, onInput = null } = {}) {
         let keys = sanitizeCurve(value);
         let selected = Math.min(
             selectionKey ? this._curveSelections.get(selectionKey) ?? -1 : -1,
@@ -3302,6 +3422,7 @@ export class ComponentEditor {
             keys[dragIndex] = { ...keys[dragIndex], t: point.t, v: point.v };
             hint.textContent = `t ${formatNumber(point.t)} · value ${formatNumber(point.v)}`;
             draw();
+            onInput?.(sanitizeCurve(keys));
         });
         canvas.addEventListener('pointerup', (event) => {
             if (this.readOnly || dragIndex < 0) return;
@@ -3320,11 +3441,16 @@ export class ComponentEditor {
         canvas.addEventListener('pointercancel', (event) => {
             if (dragIndex < 0) return;
             canvas.releasePointerCapture?.(event.pointerId);
+            const previewed = dragged && !!onInput;
             dragIndex = -1;
+            dragged = false;
             hint.textContent = defaultHint;
             keys = sanitizeCurve(value);
             buildKeyRow();
             draw();
+            // A live preview may already have applied intermediate keys;
+            // committing the restored originals closes that edit session.
+            if (previewed) onChange(keys);
         });
         canvas.addEventListener('dblclick', (event) => {
             if (this.readOnly || keys.length >= CURVE_MAX_KEYS) return;
@@ -3344,6 +3470,9 @@ export class ComponentEditor {
             const index = keyAt(point.x, point.y);
             if (index < 0) return;
             event.preventDefault();
+            // A curve needs at least one key; removing the last one would
+            // leave an invalid value the registry rejects.
+            if (keys.length <= 1) return;
             keys = sanitizeCurve(keys.filter((_, candidate) => candidate !== index));
             if (selected >= 0) {
                 rememberSelection(index < selected
@@ -3391,7 +3520,7 @@ export class ComponentEditor {
         hint.className = 'ce-gradient-hint';
         hint.textContent = this.readOnly
             ? 'Gradient stops are read-only here.'
-            : 'Click the bar to add a stop; drag a stop to move it.';
+            : `Click the bar to add a stop; drag a stop to move it. ${stops.length}/${GRADIENT_MAX_STOPS} stops.`;
         container.append(bar, stopRow, hint);
 
         const handles = [];
@@ -3422,11 +3551,34 @@ export class ComponentEditor {
             stopRow.replaceChildren();
             const stop = stops[selected];
             if (!stop) return;
+            const positionInput = document.createElement('input');
+            positionInput.type = 'number';
+            positionInput.className = 'ce-input ce-curve-number';
+            positionInput.min = '0';
+            positionInput.max = '100';
+            positionInput.step = '1';
+            positionInput.title = 'Stop position %';
+            positionInput.setAttribute('aria-label', 'Selected gradient stop position percent');
+            positionInput.value = String(Math.round(stop.t * 100));
+            positionInput.disabled = this.readOnly;
+            positionInput.addEventListener('keydown', (event) => event.stopPropagation());
+            positionInput.addEventListener('change', () => {
+                const numeric = Number(positionInput.value);
+                if (!Number.isFinite(numeric)) return;
+                const nextStop = { ...stop, t: Math.min(1, Math.max(0, numeric / 100)) };
+                commitStops(stops.map((candidate, index) =>
+                    index === selected ? nextStop : candidate), nextStop);
+            });
             const colorControl = this._buildColorControl(stop.color, (nextColor) => {
                 const next = stops.map((candidate, index) => index === selected
                     ? { ...candidate, color: nextColor }
                     : candidate);
                 commitStops(next, next[selected]);
+            }, (nextColor) => {
+                this._previewProperty(component, key, sanitizeGradient(
+                    stops.map((candidate, index) => index === selected
+                        ? { ...candidate, color: nextColor }
+                        : candidate)));
             });
             const remove = document.createElement('button');
             remove.className = 'ce-btn danger';
@@ -3439,7 +3591,7 @@ export class ComponentEditor {
                 this._gradientSelections.set(selectionKey, Math.max(0, selected - 1));
                 onChange(sanitizeGradient(stops.filter((_, index) => index !== selected)));
             });
-            stopRow.append(colorControl, remove);
+            stopRow.append(positionInput, colorControl, remove);
         };
 
         stops.forEach((stop, index) => {
@@ -3469,6 +3621,7 @@ export class ComponentEditor {
                 moved = true;
                 stops[index] = { ...stops[index], t };
                 refresh();
+                this._previewProperty(component, key, sanitizeGradient(stops));
             });
             handle.addEventListener('pointerup', (event) => {
                 if (pointer !== event.pointerId) return;
@@ -3481,9 +3634,14 @@ export class ComponentEditor {
                 if (pointer !== event.pointerId) return;
                 handle.releasePointerCapture?.(event.pointerId);
                 pointer = null;
+                const previewed = moved;
+                moved = false;
                 stops = sanitizeGradient(value);
                 if (!stops.length) stops = [{ t: 0, color: '#ffffff' }];
                 refresh();
+                // Close the live-preview session by committing the restored
+                // original stops; otherwise external renders stay deferred.
+                if (previewed) onChange(stops);
             });
             bar.appendChild(handle);
             handles.push(handle);
@@ -4114,11 +4272,116 @@ export class ComponentEditor {
         return container;
     }
 
+    // Lazily loads picker-row previews as they scroll into view so a large
+    // asset library never decodes every image or video up front.
+    _thumbnailObserver() {
+        if (typeof IntersectionObserver !== 'function') return null;
+        const loaders = new WeakMap();
+        const observer = new IntersectionObserver((observed) => {
+            for (const entry of observed) {
+                if (!entry.isIntersecting) continue;
+                observer.unobserve(entry.target);
+                const load = loaders.get(entry.target);
+                loaders.delete(entry.target);
+                load?.();
+            }
+        }, { rootMargin: '96px' });
+        this._thumbObservers.add(observer);
+        return {
+            observe: (element, load) => {
+                loaders.set(element, load);
+                observer.observe(element);
+            },
+            // Drops every currently observed element (a list rerender is about
+            // to replace them) while keeping the observer usable for the next
+            // batch of rows.
+            clear: () => observer.disconnect(),
+            // Fully retires the observer when its picker closes.
+            dispose: () => {
+                observer.disconnect();
+                this._thumbObservers.delete(observer);
+            }
+        };
+    }
+
+    _disposeThumbnailObservers() {
+        for (const observer of this._thumbObservers) observer.disconnect?.();
+        this._thumbObservers.clear();
+    }
+
+    _buildAssetThumbnail(file, { observer = null } = {}) {
+        const thumb = document.createElement('span');
+        thumb.className = 'ce-asset-thumb';
+        thumb.setAttribute('aria-hidden', 'true');
+        const kind = assetPreviewKind(file);
+        const icon = document.createElement('span');
+        icon.className = 'ce-asset-thumb-icon';
+        icon.textContent = ASSET_KIND_ICONS[kind] || ASSET_KIND_ICONS.file;
+        thumb.appendChild(icon);
+        if ((kind === 'image' || kind === 'video') && file?.hash
+            && file.broken !== true && file.available !== false) {
+            if (observer) observer.observe(thumb, () => this._loadAssetThumbnail(thumb, file, kind));
+            else this._loadAssetThumbnail(thumb, file, kind);
+        }
+        return thumb;
+    }
+
+    _loadAssetThumbnail(thumb, file, kind) {
+        if (this._destroyed || !thumb.isConnected) return;
+        const files = this.grid.modules.get('core.files')?.api;
+        const attach = (url, onError) => {
+            let media;
+            if (kind === 'video') {
+                media = document.createElement('video');
+                media.muted = true;
+                media.playsInline = true;
+                media.preload = 'metadata';
+                // The very first frame of many clips is black; a slight seek
+                // produces a representative poster without playing anything.
+                media.addEventListener('loadedmetadata', () => {
+                    const duration = Number(media.duration);
+                    if (Number.isFinite(duration) && duration > 0.2) media.currentTime = 0.1;
+                }, { once: true });
+            } else {
+                media = document.createElement('img');
+                media.alt = '';
+                media.decoding = 'async';
+            }
+            media.className = 'ce-asset-thumb-media';
+            media.addEventListener('error', () => {
+                media.remove();
+                onError?.();
+            }, { once: true });
+            media.src = url;
+            thumb.appendChild(media);
+        };
+        // Blob bytes already on the local store serve over HTTP; a freshly
+        // added file that has not finished storing falls back to its in-memory
+        // Blob. Remote-only assets keep the kind icon — a thumbnail must never
+        // trigger a download.
+        const fallbackToLocalBlob = () => {
+            if (this._destroyed || !thumb.isConnected || !file.fileId) return;
+            const blob = files?.getFileBlob?.(file.fileId);
+            if (typeof Blob === 'undefined' || !(blob instanceof Blob)) return;
+            const url = URL.createObjectURL(blob);
+            this._thumbObjectUrls.add(url);
+            attach(url, null);
+        };
+        const direct = files?.getBlobUrl?.(file.hash) || null;
+        if (direct) attach(direct, fallbackToLocalBlob);
+        else fallbackToLocalBlob();
+    }
+
     _buildAssetControl(component, key, schema, value) {
         const container = document.createElement('div');
         container.className = 'ce-asset-control';
         const current = document.createElement('div');
         current.className = 'ce-asset-current';
+        const currentThumb = value
+            ? this._buildAssetThumbnail(isPlainRecord(value)
+                ? value
+                : { name: typeof value === 'string' ? value : '' })
+            : null;
         const name = document.createElement('span');
         name.className = 'ce-asset-name';
         name.textContent = value?.name || (typeof value === 'string' ? value : 'No asset selected');
@@ -4136,6 +4399,7 @@ export class ComponentEditor {
         clear.disabled = this.readOnly || !value;
         clear.addEventListener('click', () => this._setProperty(component, key, null));
         actions.append(choose, clear);
+        if (currentThumb) current.appendChild(currentThumb);
         current.append(name, actions);
         container.appendChild(current);
         const acceptsDrop = (event) => {
@@ -4159,12 +4423,19 @@ export class ComponentEditor {
             void this._dropAsset(component, key, schema, event.dataTransfer);
         });
 
+        let pickerObserver = null;
         choose.addEventListener('click', () => {
             const existing = container.querySelector('.ce-asset-picker');
             if (existing) {
                 existing.remove();
+                pickerObserver?.dispose();
+                pickerObserver = null;
                 return;
             }
+            // Re-list on every open so a file added since the last look is
+            // immediately choosable without reopening the editor.
+            this._assetPromise = null;
+            this._assetCache = null;
             const picker = document.createElement('div');
             picker.className = 'ce-asset-picker';
             const search = document.createElement('input');
@@ -4179,7 +4450,13 @@ export class ComponentEditor {
             container.appendChild(picker);
 
             let files = [];
+            pickerObserver = this._thumbnailObserver();
+            const thumbObserver = pickerObserver;
             const renderFiles = () => {
+                // The rows this observer watched are about to be replaced;
+                // stop tracking them so a search keystroke cannot accumulate
+                // detached elements inside the observer.
+                thumbObserver?.clear();
                 const query = search.value.trim().toLocaleLowerCase();
                 const visible = files.filter((file) => !query || [
                     file.name, file.hash, file.mimeType, ...(file.aliases || [])
@@ -4197,6 +4474,7 @@ export class ComponentEditor {
                     row.type = 'button';
                     row.className = 'ce-asset-row';
                     row.disabled = file.broken === true || !file.hash;
+                    row.appendChild(this._buildAssetThumbnail(file, { observer: thumbObserver }));
                     const main = document.createElement('span');
                     main.className = 'ce-asset-row-main';
                     const fileName = document.createElement('div');
@@ -4821,10 +5099,10 @@ export class ComponentEditor {
         return container;
     }
 
-    _buildJSONControl(value, onChange, placeholder = '') {
+    _buildJSONControl(value, onChange, placeholder = '', rows = 4) {
         const control = document.createElement('textarea');
         control.className = 'ce-textarea';
-        control.rows = 4;
+        control.rows = Math.max(2, Math.round(Number(rows) || 4));
         control.placeholder = placeholder || '{}';
         try {
             control.value = JSON.stringify(value ?? null, null, 2);
@@ -5114,15 +5392,7 @@ export class ComponentDraftEditor extends ComponentEditor {
             empty.textContent = 'This component has no editable default properties.';
             fragment.appendChild(empty);
         }
-        for (const [key, schema] of entries) {
-            fragment.appendChild(this._buildField(
-                component,
-                definition,
-                key,
-                schema,
-                [component]
-            ));
-        }
+        this._appendFieldSections(fragment, component, definition, entries, [component]);
         this.root.replaceChildren(fragment);
     }
 

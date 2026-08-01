@@ -627,12 +627,29 @@ export class StorageManager {
         }
     }
 
+    canSearchKnownFileLocations() {
+        try {
+            return typeof globalThis.window?.gridDesktop
+                ?.startKnownLocationMissingFileSearch === 'function';
+        } catch {
+            return false;
+        }
+    }
+
     // The desktop bridge opens the native directory picker and starts the scan
     // inside the embedded backend. The selected path never reaches this method.
     async startMissingFileSearch(targets) {
         const start = globalThis.window?.gridDesktop?.startMissingFileSearch;
         if (typeof start !== 'function') {
             throw new Error('Missing-file search requires the Grid desktop app');
+        }
+        return await start(targets);
+    }
+
+    async startKnownLocationMissingFileSearch(targets) {
+        const start = globalThis.window?.gridDesktop?.startKnownLocationMissingFileSearch;
+        if (typeof start !== 'function') {
+            throw new Error('Known-location file search requires the Grid desktop app');
         }
         return await start(targets);
     }
@@ -698,12 +715,16 @@ export class StorageManager {
         }
     }
 
-    getBlobUrl(hash, { downloadName = null } = {}) {
+    getBlobUrl(hash, { downloadName = null, preview = false } = {}) {
         if (typeof hash !== 'string' || !/^[a-f0-9]{64}$/.test(hash)) return null;
         const url = `${this.apiBase}/blob/${hash}`;
-        return typeof downloadName === 'string' && downloadName.length > 0
-            ? `${url}?download=${encodeURIComponent(downloadName.slice(0, 255))}`
-            : url;
+        const params = new URLSearchParams();
+        if (typeof downloadName === 'string' && downloadName.length > 0) {
+            params.set('download', downloadName.slice(0, 255));
+        }
+        if (preview === true) params.set('preview', '1');
+        const query = params.toString();
+        return query ? `${url}?${query}` : url;
     }
 
     // start is inclusive and end is exclusive, matching Blob.slice(). Returns

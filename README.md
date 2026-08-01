@@ -52,7 +52,10 @@ current source; planned work is kept separate under [What is next?](#what-is-nex
 
 WebXR has an initial immersive interaction slice targeting Apple Vision Pro and
 Meta Quest; see [WebXR](./docs/WEBXR.md) for the hardware test matrix.
-RustDesk-powered remote desktops are not implemented yet.
+Electron app can explicitly share an OS window or display into a placeable,
+view-only-for-peers Screen Share surface; `share rustdesk` launches an installed
+RustDesk client and lets the owner select its native session window. Direct
+in-panel remote-desktop input is not implemented yet.
 
 ## Getting started
 
@@ -224,8 +227,8 @@ The core load order is:
 storage → crypto → console → users → input
 scene → audio → assets → ui
 network → chat → permissions → entities → spaces → presence → webxr
-files → components → physics → navigation → inventory → browser → voice
-legacy → update
+files → components → physics → navigation → inventory → browser → desktops → voice
+legacy → update → feedback
 ```
 
 Important runtime boundaries:
@@ -257,7 +260,7 @@ src/
     ├── scene/ audio/ assets/ ui/ webxr/
     ├── network/ chat/ permissions/
     ├── entities/ spaces/ presence/
-    └── files/ components/ physics/ navigation/ inventory/ browser/ voice/ console/
+    └── files/ components/ physics/ navigation/ inventory/ browser/ desktops/ voice/ console/
 electron/                      Sandboxed desktop shell and preload bridge
 server/                        HTTP storage, WebSocket routing, P2P mesh
 public/                        Static assets and example external module
@@ -309,6 +312,8 @@ specifications and intentionally describe more than the current runtime.
 | [WebXR](./docs/WEBXR.md) | Initial runtime slice | Vision Pro gaze-and-pinch, Quest hands/controllers, session lifecycle, object grabbing, current limits |
 | [VFX and Shader Architecture](./docs/VFX_AND_SHADERS.md) | Current runtime | Particle, material-shader, and camera-effect contracts and safety boundaries |
 | [Widget System](./docs/WIDGET_SYSTEM.md) | Current runtime | Managed widgets, persistence, movement locking, hot reload |
+| [Shared Browser](./docs/SHARED_BROWSER.md) | Current runtime | Owner-authoritative shared web sessions, WebRTC, input and privacy boundaries |
+| [Screen Sharing and RustDesk](./docs/SCREEN_SHARING.md) | Current runtime | Placeable OS capture, view-only peer streaming, and installed RustDesk launch boundary |
 | [Module Hot Loading & Hooks](./docs/HOT_RELOAD.md) | Current runtime | Lifecycle, contexts, hooks, external modules, HMR |
 | [Console Commands](./docs/CONSOLE_COMMANDS.md) | Current runtime | Built-in commands and extension command registration |
 | [Smoke Tests](./docs/SMOKE_TESTS.md) | Current runtime | Fast server/WebSocket validation and targeted test map |
@@ -334,7 +339,9 @@ Current high-value gaps include:
   sub-emitters, mesh/ribbon renderers, and GPU scalability.
 - Expand the first WebXR slice with locomotion, visible hand/controller models,
   haptics, spatial UI, passthrough/AR capabilities, and hardware-tested comfort
-  and performance settings; add remote-desktop integration.
+  and performance settings.
+- Add direct owner-only input for shared native windows and production TURN/audio
+  policy for Screen Share.
 
 See [MVP Task List](./docs/MVP_TASK_LIST.md) and
 [Component Power Roadmap](./docs/COMPONENT_ROADMAP.md) for the detailed backlog.

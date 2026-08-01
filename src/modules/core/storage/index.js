@@ -36,7 +36,10 @@ export default {
         this.api.releaseLocalFileReference = this.api.releaseLocalFileReference.bind(this);
         this.api.cancelLocalFileReference = this.api.cancelLocalFileReference.bind(this);
         this.api.canSearchMissingFiles = this.api.canSearchMissingFiles.bind(this);
+        this.api.canSearchKnownFileLocations = this.api.canSearchKnownFileLocations.bind(this);
         this.api.startMissingFileSearch = this.api.startMissingFileSearch.bind(this);
+        this.api.startKnownLocationMissingFileSearch =
+            this.api.startKnownLocationMissingFileSearch.bind(this);
         this.api.getMissingFileSearch = this.api.getMissingFileSearch.bind(this);
         this.api.cancelMissingFileSearch = this.api.cancelMissingFileSearch.bind(this);
         this.api.loadBlob = this.api.loadBlob.bind(this);
@@ -128,8 +131,16 @@ export default {
             return this.manager.canSearchMissingFiles();
         },
 
+        canSearchKnownFileLocations() {
+            return this.manager.canSearchKnownFileLocations();
+        },
+
         async startMissingFileSearch(targets) {
             return await this.manager.startMissingFileSearch(targets);
+        },
+
+        async startKnownLocationMissingFileSearch(targets) {
+            return await this.manager.startKnownLocationMissingFileSearch(targets);
         },
 
         async getMissingFileSearch(jobId) {

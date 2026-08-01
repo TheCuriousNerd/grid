@@ -122,6 +122,7 @@ npm run test:feedback   # Alpha feedback module and GitHub/relay submission serv
 npm run test:addons     # Self-contained server add-on discovery and routing
 npm run test:inventory  # Inventory, module chips, Cyberdeck surfaces
 npm run test:browser    # Browsed-content policy: guest URLs, sessions, panels, menus
+npm run test:desktops   # OS screen/window sharing and RustDesk launch boundary
 npm run test:code-ide   # Code IDE add-on
 npm run build           # Browser bundle in dist/, including PDF runtime assets
 npm run preview         # Preview dist/; run the backend separately for full features
@@ -239,7 +240,7 @@ Core load order is defined explicitly in `Engine.js`: foundation (`storage`,
 `crypto`, `console`, `users`, `input`), rendering (`scene`, `audio`, `assets`,
 `ui`), collaboration (`network`, `chat`, `permissions`, `entities`, `spaces`,
 `presence`), creator/content systems (`files`, `components`, `physics`,
-`navigation`, `inventory`, `browser`), voice, the maintenance leaves (`legacy`,
+`navigation`, `inventory`, `browser`, `desktops`), voice, the maintenance leaves (`legacy`,
 `update`, `feedback`), then installed external modules. `core.legacy` is the owner-aware
 registry of deprecated formats: entries detect legacy state and, when a safe
 unattended conversion exists, migrate it (`legacy` console command; other
@@ -248,9 +249,11 @@ modules may register their own entries and they survive a core.legacy reload).
 `core.feedback` is a non-essential, isolated alpha surface: it registers one
 managed circular widget and one non-placeable managed window and submits only
 through the guarded `/api/feedback` server route.
-Do not reorder it casually. `browser` sits last in the creator/content group
-because it registers a window kind and a console command, and its placed-panel
-owner gate reads `core.users`.
+Do not reorder it casually. `browser` sits near the end of the creator/content
+group because it registers a window kind and a console command, and its
+placed-panel owner gate reads `core.users`. `desktops` follows it because Screen
+Share reuses the shared-surface transport implementation while keeping separate
+signaling and Electron source authority.
 
 `core.browser` was `ext.web-browser`, an installable external module, until the
 browser-panel follow-up work. Two compatibility obligations came with the move
@@ -656,6 +659,55 @@ Current limits are part of the contract: public STUN but no TURN relay, no
 recording, shared clipboard, file transfer, per-viewer control, or shared
 session recovery. See `docs/SHARED_BROWSER.md` for the detailed signing,
 generation, capture, input, and two-client verification matrix.
+
+### Screen Share and RustDesk boundary
+
+`core.desktops:share` is a public, owner-authoritative managed-window kind for
+an explicitly chosen OS window or display. Use `share [window|screen|rustdesk]`;
+`screen-share` and `window-share` are dedicated mode-specific commands. The
+RustDesk path opens the panel and launches a detected allowlisted installation;
+the owner chooses its native window once it is visible. It does not read
+RustDesk credentials/configuration or embed its native protocol.
+
+The public anchor uses the same narrow descriptor shape shown above. Source id,
+source type, application/window title, thumbnail, RustDesk state, and capture
+stream object remain owner-local and never enter entity params or signaling;
+only encoded media tracks cross authorized peer connections. Electron main owns
+the real `DesktopCapturerSource`; renderer code receives only an opaque
+selection bound to the exact Grid window, renderer generation, share id, and
+generation. Restored or duplicated anchors must come back without a source and
+must never silently resume desktop capture.
+
+Owner-local metadata is not pixel redaction: passwords, connection IDs,
+notifications, or any other content visibly rendered inside the chosen source
+are part of the stream. Picker copy and documentation must make that distinction
+clear.
+
+Shared browser and Screen Share must use the single broker in
+`electron/display-capture.js`: an Electron Session has only one
+`setDisplayMediaRequestHandler`, so a second independent handler would overwrite
+the first feature's policy. Both paths prepare an exact-frame, one-shot,
+five-second grant immediately before `getDisplayMedia()`. Desktop capture is
+video-only for now, targets 1280×720 at 20 fps (1920×1080/30 fps maxima), and
+excludes Grid's own application windows from the native window picker.
+Picker concurrency is one modal per owning Grid window, across all share
+descriptors. Screen sources require a bounded, nonempty Electron `display_id`
+that stays main-process-only. Window source capabilities authorize one actual
+capture because native window handles are recyclable: pause, capture loss, or
+UI/module/renderer reload must clear the selection and require another explicit
+choice. A screen selection may be reused only while its stable display identity
+still matches.
+Electron's Linux PipeWire path returns one portal-selected source for both
+screens and windows. The initial catalog-based flow fails closed on detected
+Wayland/PipeWire sessions; keep it disabled until `core.desktops` has a
+dedicated single-portal selection and liveness flow.
+
+The owner previews the stream in 2D or 3D and operates the original native
+window. Every remote viewer is view-only: the viewer does not emit input and the
+host transport independently refuses to enable it. `desktopCapturer` supplies
+pixels, not external-window input injection; direct owner-only input inside Grid
+requires a separately permissioned RustDesk web or platform accessibility
+backend. See `docs/SCREEN_SHARING.md`.
 
 ## Files, Media, Models, and PDF
 
@@ -1179,6 +1231,7 @@ Choose tests based on the changed surface, and report what was not exercised.
 | Managed window | `npm run test:windows`; desktop drag/resize/scroll/maximize, public/private placement, wheel, resize, retract, persistence reload, owner unload, and UI reload; a public resize must reach a second profile while private kind/params remain owner-local |
 | Browsed web content | `npm run test:browser`; the panel reload matrix below; right-click, full screen, zoom, and Ctrl/Cmd+Shift shortcuts in both a desktop and a placed panel |
 | Shared browser | `npm run test:browser`, `npm run build`, and the two-client matrix below; verify the narrow anchor, temporary partition, live/pause/control/revoke/reconnect lifecycle, and full teardown |
+| Screen Share / RustDesk | `npm run test:desktops`, `npm run test:browser`, `npm run test:windows`, and `npm run build`; verify explicit default-Cancel selection, 2D preview, place/retract, view-only second client, source change/end, renderer/module/UI reload, redacted RustDesk launch, and no source metadata in the anchor |
 | Managed widget | `npm run test:widgets`; stable-id restore, six-region and four-corner docking, free drag, movement lock, hide/re-enable from Cyberdeck, owner unload, persistence, and UI reload |
 | Help/manual page | `npm run test:help`; links/history/search, cross-module and outbound links, owner unload, UI reload, placed-window restore |
 | Files/models/media | Fresh local bytes, persisted blob restore, remote/transfer path, cleanup |

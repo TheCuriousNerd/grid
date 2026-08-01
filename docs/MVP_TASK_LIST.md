@@ -196,7 +196,9 @@ Done when:
 - [ ] Permission-enforced external-module installation, consent, isolation, and distribution
 - [ ] Multi-provider file failover/resume/cross-network bridging
 - [ ] Plaza merge hardening (close the offline-node tombstone resurrection edge case)
-- [ ] WebXR and remote-desktop integration
+- [ ] Expand the initial WebXR and Screen Share/RustDesk slices with physical XR
+  validation, locomotion/spatial UI, direct owner-only remote input, and
+  production TURN/audio policy
 - [ ] Remaining UI/runtime cleanup and boot log noise reduction
 - [ ] Advanced particle/VFX composition, collision/events, renderer types, and
   GPU/LOD budget work tracked in `COMPONENT_ROADMAP.md`
@@ -209,4 +211,4 @@ above has landed. Next:
 1. Real-LAN discovery validation on separate hardware
 2. Bundle/VFX performance and Plaza merge hardening
 3. Deep permissions plus an enforceable external-module trust model
-4. Multi-provider transfer resilience, WebXR, and remote desktops
+4. Multi-provider transfer resilience plus WebXR and Screen Share follow-up work

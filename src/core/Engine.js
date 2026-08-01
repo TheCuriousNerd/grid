@@ -17,6 +17,7 @@ import CorePhysics from '../modules/core/physics/index.js';
 import CoreNavigation from '../modules/core/navigation/index.js';
 import CoreInventory from '../modules/core/inventory/index.js';
 import CoreBrowser from '../modules/core/browser/index.js';
+import CoreDesktops from '../modules/core/desktops/index.js';
 import CoreVoice from '../modules/core/voice/index.js';
 import CoreChat from '../modules/core/chat/index.js';
 import CoreAudio from '../modules/core/audio/index.js';
@@ -63,6 +64,7 @@ if (import.meta.hot) {
         ['core.navigation', '../modules/core/navigation/index.js'],
         ['core.inventory', '../modules/core/inventory/index.js'],
         ['core.browser', '../modules/core/browser/index.js'],
+        ['core.desktops', '../modules/core/desktops/index.js'],
         ['core.voice', '../modules/core/voice/index.js'],
         ['core.legacy', '../modules/core/legacy/index.js'],
         ['core.update', '../modules/core/update/index.js'],
@@ -150,6 +152,9 @@ export class Engine {
         // `browse` command) and after core.users, whose identity the placed-panel
         // owner gate depends on.
         await this.modules.loadModule('core.browser', CoreBrowser);
+        // Screen sharing reuses the hardened shared-surface transport while
+        // keeping OS source selection and RustDesk launch authority in Electron.
+        await this.modules.loadModule('core.desktops', CoreDesktops);
 
         // Phase 5: Voice
         await this.modules.loadModule('core.voice', CoreVoice);

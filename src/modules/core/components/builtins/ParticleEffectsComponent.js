@@ -1988,19 +1988,22 @@ export function createParticleEffectsComponentDefinition() {
             showVolume: false
         },
         propertySchema: {
-            autoplay: { type: 'boolean', label: 'Autoplay' },
+            autoplay: { type: 'boolean', label: 'Autoplay', group: 'Playback' },
             syncPlayback: {
                 type: 'boolean',
                 label: 'Synchronize effect timing',
+                group: 'Playback',
                 description: 'Shares start, stop, pause, restart, reset, and burst timing while each peer renders particles locally.'
             },
             seed: {
                 type: 'integer', label: 'Random seed', min: 0, max: MAX_PARTICLE_SEED,
+                group: 'Playback',
                 description: 'Makes particle variation reproducible. Restart the effect to replay this seed.'
             },
             simulationMode: {
                 type: 'enum',
                 label: 'Simulation timing',
+                group: 'Playback',
                 options: [
                     { value: 'fixed', label: 'Fixed 60 Hz (consistent)' },
                     { value: 'frame', label: 'Per frame (legacy)' }
@@ -2009,45 +2012,55 @@ export function createParticleEffectsComponentDefinition() {
             },
             playbackSpeed: {
                 type: 'number', label: 'Playback speed', min: 0, max: 4, step: 0.05,
+                editor: 'range-number', group: 'Playback',
                 description: 'Scales emission and particle aging. 0 freezes time without changing the authored state.'
             },
-            rate: { type: 'number', label: 'Particles per second', min: 0, max: 1000, step: 1 },
+            rate: {
+                type: 'number', label: 'Particles per second', min: 0, max: 1000, step: 1,
+                editor: 'range-number', sliderMax: 200, group: 'Emission'
+            },
             rateOverDistance: {
                 type: 'number', label: 'Particles per world unit', min: 0, max: 1000, step: 0.1,
+                group: 'Emission',
                 visibleWhen: { property: 'simulationSpace', equals: 'world' },
                 description: 'Emits along movement in world space so fast-moving objects leave continuous trails.'
             },
             maxParticles: {
                 type: 'integer', label: 'Maximum live particles',
-                min: 1, max: MAX_PARTICLE_COUNT
+                min: 1, max: MAX_PARTICLE_COUNT, group: 'Emission'
             },
             duration: {
                 type: 'number', label: 'Emission duration seconds', min: 0, max: 3600, step: 0.1,
+                group: 'Emission',
                 description: 'How long the emitter runs after starting; 0 keeps it running forever.'
             },
             looping: {
-                type: 'boolean', label: 'Looping',
+                type: 'boolean', label: 'Looping', group: 'Emission',
                 description: 'Restart emission when the duration elapses instead of stopping.'
             },
             startDelay: {
                 type: 'number', label: 'Start delay seconds', min: 0, max: 60, step: 0.05,
+                group: 'Emission',
                 description: 'Waits this long after Start or Autoplay before emitting.'
             },
             prewarm: {
-                type: 'boolean', label: 'Prewarm',
+                type: 'boolean', label: 'Prewarm', group: 'Emission',
                 description: 'Pre-simulates one particle lifetime on start so the effect begins fully populated.'
             },
             burstCount: {
                 type: 'integer', label: 'Burst count', min: 1, max: MAX_PARTICLE_COUNT,
+                group: 'Emission',
                 description: 'Particles per burst, for both the Burst action and scheduled bursts.'
             },
             burstInterval: {
                 type: 'number', label: 'Burst interval seconds', min: 0, max: 3600, step: 0.05,
+                group: 'Emission',
                 description: 'Emits a scheduled burst this often while emitting; 0 disables scheduled bursts.'
             },
             shape: {
                 type: 'enum',
                 label: 'Emitter shape',
+                group: 'Shape',
                 options: [
                     { value: 'point', label: 'Point' },
                     { value: 'sphere', label: 'Sphere' },
@@ -2062,27 +2075,32 @@ export function createParticleEffectsComponentDefinition() {
             },
             shapeRadius: {
                 type: 'number', label: 'Shape radius', min: 0, max: 1000, step: 0.05,
+                editor: 'range-number', sliderMax: 10, group: 'Shape',
                 visibleWhen: shapeParamsVisible,
                 description: 'Radius of the sphere, hemisphere, circle, or cone base.'
             },
             radiusThickness: {
                 type: 'number', label: 'Radius thickness', min: 0, max: 1, step: 0.05,
+                editor: 'range-number', group: 'Shape',
                 visibleWhen: shapeParamsVisible,
                 description: 'Where inside the radius particles spawn: 0 fills the whole volume, 1 uses only the surface or edge.'
             },
             arc: {
                 type: 'number', label: 'Arc degrees', min: 0, max: 360, step: 1,
+                editor: 'range-number', group: 'Shape',
                 visibleWhen: shapeParamsVisible,
                 description: 'Azimuth range around the authored direction that the shape emits through.'
             },
             boxSize: {
                 type: 'vector3', label: 'Box size', min: 0, max: 1000,
+                group: 'Shape',
                 visibleWhen: { property: 'shape', equals: 'box' },
                 description: 'Extents of the box volume, aligned with the object’s local axes.'
             },
             directionX: {
                 type: 'number', label: 'Direction', min: -1, max: 1, step: 0.1,
                 editor: 'direction3d',
+                group: 'Shape',
                 keys: ['directionX', 'directionY', 'directionZ'],
                 defaultDirection: { x: 0, y: 1, z: 0 },
                 description: 'Travel direction for point/cone/box; orients the disc, dome, or arc for circle, hemisphere, and sphere.'
@@ -2097,37 +2115,51 @@ export function createParticleEffectsComponentDefinition() {
             },
             spread: {
                 type: 'number', label: 'Spread degrees', min: 0, max: 180, step: 1,
+                editor: 'range-number', group: 'Shape',
                 visibleWhen: directionVisible
             },
-            speed: { type: 'number', label: 'Initial speed', min: 0, max: 1000, step: 0.1 },
+            speed: {
+                type: 'number', label: 'Initial speed', min: 0, max: 1000, step: 0.1,
+                editor: 'range-number', sliderMax: 20, group: 'Motion'
+            },
             speedVariance: {
                 type: 'number', label: 'Speed variance', min: 0, max: 1, step: 0.05,
+                editor: 'range-number', group: 'Motion',
                 description: 'Randomizes each particle’s speed by up to this fraction.'
             },
-            lifetime: { type: 'number', label: 'Lifetime seconds', min: 0.05, max: 120, step: 0.05 },
+            lifetime: {
+                type: 'number', label: 'Lifetime seconds', min: 0.05, max: 120, step: 0.05,
+                editor: 'range-number', sliderMax: 12, group: 'Motion'
+            },
             lifetimeVariance: {
                 type: 'number', label: 'Lifetime variance', min: 0, max: 1, step: 0.05,
+                editor: 'range-number', group: 'Motion',
                 description: 'Randomizes each particle’s lifetime by up to this fraction.'
             },
             gravity: {
                 type: 'vector3', label: 'Gravity', min: -1000, max: 1000,
+                group: 'Motion',
                 description: 'Constant acceleration applied to every particle, in units per second squared.'
             },
             damping: {
                 type: 'number', label: 'Damping', min: 0, max: 10, step: 0.1,
+                editor: 'range-number', group: 'Motion',
                 description: 'Slows particles over time, like air drag.'
             },
             noiseStrength: {
                 type: 'number', label: 'Noise strength', min: 0, max: 100, step: 0.5,
+                editor: 'range-number', sliderMax: 20, group: 'Motion',
                 description: 'Turbulence force applied to particle velocities; 0 disables noise.'
             },
             noiseFrequency: {
                 type: 'number', label: 'Noise frequency', min: 0.1, max: 10, step: 0.1,
+                editor: 'range-number', group: 'Motion',
                 description: 'Spatial scale of the turbulence; higher values swirl more tightly.'
             },
             simulationSpace: {
                 type: 'enum',
                 label: 'Simulation space',
+                group: 'Motion',
                 options: [
                     { value: 'local', label: 'Local (follow object)' },
                     { value: 'world', label: 'World (trail behind)' }
@@ -2136,59 +2168,78 @@ export function createParticleEffectsComponentDefinition() {
             },
             colorOverLife: {
                 type: 'gradient', label: 'Color over lifetime',
+                group: 'Color & Size',
                 description: 'Tint and transparency of each particle across its life; stops support alpha.'
             },
             fadeOut: {
-                type: 'boolean', label: 'Fade out',
+                type: 'boolean', label: 'Fade out', group: 'Color & Size',
                 description: 'Additionally fades every particle to fully transparent by the end of its life.'
             },
             sizeOverLife: {
                 type: 'curve', label: 'Size over lifetime', minValue: 0, maxValue: 100,
+                group: 'Color & Size',
                 description: 'World-space particle size across each particle’s life.'
             },
             startRotation: {
                 type: 'number', label: 'Start rotation degrees', min: 0, max: 360, step: 1,
+                editor: 'range-number', group: 'Rotation',
                 description: 'Each particle starts at a random sprite angle between minus and plus this value.'
             },
             rotationSpeed: {
-                type: 'number', label: 'Rotation speed deg/s', min: -3600, max: 3600, step: 1
+                type: 'number', label: 'Rotation speed deg/s', min: -3600, max: 3600, step: 1,
+                editor: 'range-number', sliderMin: -720, sliderMax: 720, group: 'Rotation'
             },
             rotationSpeedVariance: {
                 type: 'number', label: 'Rotation speed variance', min: 0, max: 1, step: 0.05,
+                editor: 'range-number', group: 'Rotation',
                 description: 'Randomizes each particle’s rotation speed by up to this fraction.'
             },
             blending: {
                 type: 'enum',
                 label: 'Blending',
+                group: 'Texture',
                 options: PARTICLE_BLENDING_OPTIONS.map((option) => ({ ...option })),
                 description: 'Controls how particles combine with the scene. '
                     + 'Subtractive and Multiply preserve texture alpha, soft edges, and lifetime fades.'
             },
             texture: {
                 type: 'asset', assetKind: 'image/', label: 'Particle texture',
+                group: 'Texture',
                 description: 'Optional sprite image sampled instead of the built-in soft disc.'
             },
             tilesX: {
                 type: 'integer', label: 'Flipbook columns', min: 1, max: 16,
+                group: 'Texture',
                 description: 'Horizontal tiles in the texture sheet; leave at 1 for a plain sprite.'
             },
             tilesY: {
                 type: 'integer', label: 'Flipbook rows', min: 1, max: 16,
+                group: 'Texture',
                 description: 'Vertical tiles in the texture sheet; leave at 1 for a plain sprite.'
             },
             frameOverLife: {
                 type: 'boolean', label: 'Animate frames over lifetime',
+                group: 'Texture',
                 description: 'Plays through the flipbook across each particle’s life; off always shows the first tile.'
             },
-            offsetX: { type: 'number', label: 'Local offset X', min: -10000, max: 10000, step: 0.1 },
-            offsetY: { type: 'number', label: 'Local offset Y', min: -10000, max: 10000, step: 0.1 },
-            offsetZ: { type: 'number', label: 'Local offset Z', min: -10000, max: 10000, step: 0.1 },
+            offsetX: {
+                type: 'number', label: 'Local offset X', min: -10000, max: 10000, step: 0.1,
+                group: 'Placement'
+            },
+            offsetY: {
+                type: 'number', label: 'Local offset Y', min: -10000, max: 10000, step: 0.1,
+                group: 'Placement'
+            },
+            offsetZ: {
+                type: 'number', label: 'Local offset Z', min: -10000, max: 10000, step: 0.1,
+                group: 'Placement'
+            },
             showGizmo: {
-                type: 'boolean', label: 'Show direction gizmo',
+                type: 'boolean', label: 'Show direction gizmo', group: 'Gizmos',
                 description: 'Shows the emitter direction and authored emission solid angle.'
             },
             showVolume: {
-                type: 'boolean', label: 'Show emitter volume',
+                type: 'boolean', label: 'Show emitter volume', group: 'Gizmos',
                 description: 'Shows the emitter shape, or the estimated travel volume for point emitters.'
             }
         },

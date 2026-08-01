@@ -824,7 +824,14 @@ export function createNavigationAgentComponentDefinition() {
             stuckDistancePerSecond: { type: 'number', label: 'Stuck movement threshold', min: 0, max: 1000 },
             updateRateHz: { type: 'number', label: 'Target update rate', min: 1, max: 60 },
             sleepWhenIdle: { type: 'boolean', label: 'Sleep without a destination' },
-            areaCosts: { type: 'object', label: 'Area costs' },
+            areaCosts: {
+                type: 'map',
+                label: 'Area costs',
+                description: 'Path cost multiplier per named navigation area; higher values make the agent avoid that area.',
+                defaultKey: 'area',
+                maxProperties: 64,
+                values: { type: 'number', label: 'Cost multiplier', min: 0.001, max: 100000, step: 0.1, default: 1 }
+            },
             authorityMode: { type: 'enum', label: 'Simulation authority', options: [
                 { value: 'local', label: 'Local only' }, { value: 'owner', label: 'Object owner' },
                 { value: 'server', label: 'Server' }
@@ -895,8 +902,24 @@ export function createBehaviorTreeComponentDefinition() {
             authorityMode: 'local', simulationId: '', authorityRevision: 0
         },
         propertySchema: {
-            asset: { type: 'json', label: 'Behavior tree / state graph asset' },
-            blackboard: { type: 'object', editor: 'blackboard', label: 'Initial blackboard' },
+            asset: { type: 'json', label: 'Behavior tree / state graph asset', rows: 10 },
+            blackboard: {
+                type: 'map',
+                label: 'Initial blackboard',
+                description: 'Seed values the tree can read and write at runtime.',
+                defaultKey: 'key',
+                maxProperties: 64,
+                values: {
+                    type: 'union',
+                    variantLabel: 'Value type',
+                    variants: [
+                        { tag: 'text', label: 'Text', schema: { type: 'string', default: '' } },
+                        { tag: 'number', label: 'Number', schema: { type: 'number', step: 0.1, default: 0 } },
+                        { tag: 'toggle', label: 'On / off', schema: { type: 'boolean', default: false } },
+                        { tag: 'json', label: 'Structured (JSON)', schema: { type: 'json' } }
+                    ]
+                }
+            },
             perceptionSensor: { type: 'componentRef', label: 'Perception sensor', required: false },
             updateRateHz: { type: 'number', label: 'Tick rate', min: 1, max: 30 },
             cpuBudgetMs: { type: 'number', label: 'Scheduler CPU budget', min: 0.25, max: 20 },

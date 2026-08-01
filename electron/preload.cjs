@@ -232,6 +232,61 @@ contextBridge.exposeInMainWorld('gridDesktop', Object.freeze({
         return await ipcRenderer.invoke('grid:browser-close', { id });
     },
 
+    // First-party OS window/display sharing. Electron main owns the real
+    // DesktopCapturerSource and returns only a short-lived opaque selection id;
+    // the MediaStream remains in this trusted renderer.
+    desktopShare: Object.freeze({
+        available: true,
+
+        async choose(descriptor, mode = 'all') {
+            return await ipcRenderer.invoke('grid:desktop-sharing-choose', {
+                descriptor,
+                mode
+            });
+        },
+
+        async current(descriptor) {
+            return await ipcRenderer.invoke('grid:desktop-sharing-current', {
+                descriptor
+            });
+        },
+
+        async cancelPicker(descriptor) {
+            return await ipcRenderer.invoke('grid:desktop-sharing-cancel-picker', {
+                descriptor
+            });
+        },
+
+        async prepare(selectionId, descriptor) {
+            return await ipcRenderer.invoke('grid:desktop-sharing-prepare', {
+                selectionId,
+                descriptor
+            });
+        },
+
+        async release(descriptor, selectionId) {
+            if (typeof selectionId !== 'string' || selectionId.length === 0) {
+                throw new TypeError('Desktop sharing selection is required');
+            }
+            return await ipcRenderer.invoke('grid:desktop-sharing-release', {
+                descriptor,
+                selectionId
+            });
+        }
+    }),
+
+    // Narrow installed-app adapter: no renderer-provided executable, remote
+    // identity, password, URL, or argument is accepted by main.
+    rustDesk: Object.freeze({
+        async status() {
+            return await ipcRenderer.invoke('grid:rustdesk-status', {});
+        },
+
+        async launch() {
+            return await ipcRenderer.invoke('grid:rustdesk-launch', {});
+        }
+    }),
+
     browserPanel: Object.freeze({
         available: true,
 
@@ -452,6 +507,18 @@ contextBridge.exposeInMainWorld('gridDesktop', Object.freeze({
             ? targets.map((target) => ({ hash: target?.hash, size: target?.size }))
             : targets;
         return await ipcRenderer.invoke('grid:start-missing-file-search', {
+            targets: pathFreeTargets
+        });
+    },
+
+    async startKnownLocationMissingFileSearch(targets) {
+        if (Array.isArray(targets) && targets.length > 10_000) {
+            throw new Error('Too many missing files were supplied');
+        }
+        const pathFreeTargets = Array.isArray(targets)
+            ? targets.map((target) => ({ hash: target?.hash, size: target?.size }))
+            : targets;
+        return await ipcRenderer.invoke('grid:start-known-location-missing-file-search', {
             targets: pathFreeTargets
         });
     },

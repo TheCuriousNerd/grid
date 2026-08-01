@@ -228,6 +228,13 @@ test('the sandboxed Electron preload is self-contained', async () => {
     assert.doesNotMatch(main, /\.once\(['"]render-process-gone['"]/);
     assert.match(main, /gridWindowGenerations/);
     assert.match(main, /cancelMissingFileSearch/);
+    const knownLocationHandler = main.slice(
+        main.indexOf("ipcMain.handle('grid:start-known-location-missing-file-search'"),
+        main.indexOf("ipcMain.handle('grid:relaunch'")
+    );
+    assert.match(knownLocationHandler, /dialog\.showMessageBox/);
+    assert.match(knownLocationHandler, /defaultId:\s*1/);
+    assert.match(knownLocationHandler, /confirmation\.response\s*!==\s*0/);
 });
 
 test('the production preload derives file authority only from the File brand check', async () => {
@@ -261,6 +268,9 @@ test('the production preload derives file authority only from the File brand che
                         calls.push({ channel, payload });
                         if (channel === 'grid:start-missing-file-search') {
                             return { cancelled: false, jobId: 'recovery-job-1' };
+                        }
+                        if (channel === 'grid:start-known-location-missing-file-search') {
+                            return { cancelled: false, jobId: 'known-recovery-job-1' };
                         }
                         return { token: `token-${calls.length}` };
                     }
@@ -339,6 +349,16 @@ test('the production preload derives file authority only from the File brand che
     assert.equal(calls[1].payload.targets[0].hash, 'a'.repeat(64));
     assert.equal(calls[1].payload.targets[0].size, 123);
     assert.equal(calls[1].payload.targets[1].size, null);
+
+    const knownRecovery = await exposed.startKnownLocationMissingFileSearch([
+        { hash: 'c'.repeat(64), size: 456, sourcePath: '/must/not/cross' }
+    ]);
+    assert.equal(calls[2].channel, 'grid:start-known-location-missing-file-search');
+    assert.equal(JSON.stringify(calls[2].payload).includes('sourcePath'), false);
+    assert.equal(calls[2].payload.targets[0].hash, 'c'.repeat(64));
+    assert.equal(calls[2].payload.targets[0].size, 456);
+    assert.equal(knownRecovery.cancelled, false);
+    assert.equal(knownRecovery.jobId, 'known-recovery-job-1');
 });
 
 test('partial chunk storage preserves the backend rejection for the transfer UI', async (t) => {
@@ -366,6 +386,15 @@ test('partial chunk storage preserves the backend rejection for the transfer UI'
     };
 
     const manager = new StorageManager('grid');
+    const previewHash = 'f'.repeat(64);
+    assert.equal(
+        manager.getBlobUrl(previewHash, { preview: true }),
+        `http://localhost:312/api/storage/blob/${previewHash}?preview=1`
+    );
+    assert.equal(
+        manager.getBlobUrl(previewHash, { downloadName: 'media file.png', preview: true }),
+        `http://localhost:312/api/storage/blob/${previewHash}?download=media+file.png&preview=1`
+    );
     const result = await manager.savePartialChunk(
         'a'.repeat(64),
         0,
@@ -547,6 +576,19 @@ test('streaming blob store supports ranges, resumable chunks, sparse TiB metadat
         headers: { 'Content-Type': 'application/octet-stream' },
         body: original
     }));
+
+    const metadataPath = path.join(dataDir, 'blob_metadata.json');
+    const accessBeforePreview = JSON.parse(await fs.readFile(metadataPath, 'utf8'))
+        [originalHash].lastAccessAt;
+    const previewRead = await fetch(`${base}/blob/${originalHash}?preview=1`, {
+        headers: { Range: 'bytes=0-3' }
+    });
+    assert.equal(previewRead.status, 206);
+    await previewRead.arrayBuffer();
+    const accessAfterPreview = JSON.parse(await fs.readFile(metadataPath, 'utf8'))
+        [originalHash].lastAccessAt;
+    assert.equal(accessAfterPreview, accessBeforePreview,
+        'thumbnail reads must not mark a managed copy as recently opened');
 
     const range = await fetch(`${base}/blob/${originalHash}`, {
         headers: { Range: 'bytes=2-8' }
@@ -983,6 +1025,16 @@ test('private local-file references avoid copies, fail closed, survive restart, 
     assert.equal(JSON.stringify(completed).includes(source), false);
     await assert.rejects(fs.access(path.join(dataDir, 'blobs', completed.hash)), { code: 'ENOENT' });
 
+    const referenceCatalogPath = path.join(dataDir, 'blob_references.json');
+    const accessBeforePreview = JSON.parse(await fs.readFile(referenceCatalogPath, 'utf8'))
+        .references[completed.hash].lastAccessAt;
+    const previewHead = await fetch(`${base}/blob/${completed.hash}?preview=1`, { method: 'HEAD' });
+    assert.equal(previewHead.status, 200);
+    const accessAfterPreview = JSON.parse(await fs.readFile(referenceCatalogPath, 'utf8'))
+        .references[completed.hash].lastAccessAt;
+    assert.equal(accessAfterPreview, accessBeforePreview,
+        'thumbnail probes must not mark a referenced original as recently opened');
+
     const head = await fetch(`${base}/blob/${completed.hash}`, { method: 'HEAD' });
     assert.equal(head.status, 200);
     assert.equal(Number(head.headers.get('content-length')), bytes.length);
@@ -1272,6 +1324,49 @@ test('native missing-file recovery recursively repairs references without exposi
     assert.equal((await json(await fetch(`${base}/blob/${second.hash}/status`))).available, true);
     assert.equal((await json(await fetch(
         `${base}/blob/${sha256(unknownSizeBytes)}/status`))).available, true);
+});
+
+test('known-location recovery rechecks exact private source paths without enumerating folders', async (t) => {
+    const container = await fs.mkdtemp(path.join(os.tmpdir(), 'grid-known-location-recovery-'));
+    const dataDir = path.join(container, 'grid-data');
+    const sourceDir = path.join(container, 'sources');
+    await fs.mkdir(sourceDir, { recursive: true });
+    const started = await startServer(32500 + (process.pid % 1000), dataDir);
+    const base = `http://127.0.0.1:${started.port}/api/storage`;
+    t.after(async () => {
+        await closeStartedServer(started);
+        await fs.rm(container, { recursive: true, force: true });
+    });
+
+    const bytes = Buffer.from('same bytes restored at the exact original path');
+    const source = path.join(sourceDir, 'original.bin');
+    await fs.writeFile(source, bytes);
+    const reference = await createReference(started, base, source);
+
+    // Replacing the inode breaks the stored fingerprint even when the bytes
+    // are identical. The quick pass must verify the full hash before adopting
+    // this new generation at the same private path.
+    await fs.rename(source, path.join(sourceDir, 'old-generation.bin'));
+    await fs.writeFile(source, bytes);
+    assert.equal((await json(await fetch(
+        `${base}/blob/${reference.hash}/status`))).broken, true);
+
+    const launched = started.startKnownLocationMissingFileSearch([
+        { hash: reference.hash, size: bytes.length },
+        { hash: 'e'.repeat(64), size: bytes.length }
+    ]);
+    const completed = await waitForRecoveryJob(base, launched.jobId);
+    assert.equal(completed.state, 'complete');
+    assert.equal(completed.scannedDirectories, 0);
+    assert.equal(completed.scannedFiles, 1);
+    assert.equal(completed.matchedCount, 1);
+    assert.equal(completed.matches[0].hash, reference.hash);
+    assert.equal(completed.remainingCount, 1);
+    assert.equal(JSON.stringify({ launched, completed }).includes(sourceDir), false);
+    assert.equal(JSON.stringify({ launched, completed }).includes('sourcePath'), false);
+    assert.deepEqual(
+        Buffer.from(await (await fetch(`${base}/blob/${reference.hash}`)).arrayBuffer()),
+        bytes);
 });
 
 test('server shutdown cancels recovery before the final catalog commit', async (t) => {
