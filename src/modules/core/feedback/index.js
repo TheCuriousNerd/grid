@@ -1,4 +1,4 @@
-export const FEEDBACK_URL = 'https://feedback.gridzero.dev/';
+export const FEEDBACK_URL = 'https://feedback.gridzero.dev/access?code=cyber';
 export const FEEDBACK_WIDGET_KIND = 'core.feedback:launcher';
 export const FEEDBACK_WIDGET_ID = 'core.feedback:launcher';
 

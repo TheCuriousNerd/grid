@@ -4,11 +4,12 @@
 early tester period. It owns:
 
 - the configurable circular bug launcher;
-- the handoff to `https://feedback.gridzero.dev/` through `core.browser`.
+- the handoff to the hosted feedback site's access link through `core.browser`.
 
 The launcher no longer creates its own feedback window. It resolves the browser
 module live on every click and opens the hosted form in a normal Grid browser
-panel, where the user can review and submit the report.
+panel. The access link carries the alpha code so launches from Grid skip the
+manual gate and go directly to the report form.
 
 The hosted form posts to its own same-origin `/api/feedback` service. That
 service owns access control, validation, rate limiting, and repository
