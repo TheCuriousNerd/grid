@@ -50,7 +50,8 @@
         "test:addons": "GRID_DISABLE_P2P=true node --test test/server-addon-loader.test.mjs",
         "test:code-ide": "GRID_DISABLE_P2P=true node --test public/modules/code-ide/test/ide.test.mjs",
         "test:inventory": "node --test test/file-type-support.test.mjs test/cyberdeck-window.test.mjs test/inventory-window.test.mjs",
-        "test:browser": "GRID_DISABLE_P2P=true node --test test/web-browser.test.mjs test/browser-panels.test.mjs test/browser-sharing.test.mjs test/browser-window-shell.test.mjs",
+        "test:browser": "GRID_DISABLE_P2P=true node --test test/web-browser.test.mjs test/browser-panels.test.mjs test/browser-sharing.test.mjs test/browser-window-shell.test.mjs test/browsed-display-capture.test.mjs test/display-source-picker.test.mjs",
+        "test:desktops": "GRID_DISABLE_P2P=true node --test test/desktop-sharing-policy.test.mjs test/desktop-sharing-ipc.test.mjs test/desktop-sharing.test.mjs test/rustdesk-integration.test.mjs test/display-source-picker.test.mjs",
         "build": "vite build",
         "preview": "vite preview",
         "electron": "concurrently -k \"vite\" \"wait-on tcp:5173 && electron electron/main.js\"",
@@ -115,8 +116,7 @@
             "entitlementsInherit": "build/entitlements.mac.plist",
             "extendInfo": {
                 "NSMicrophoneUsageDescription": "Grid uses the microphone for voice chat and when you allow a website to record audio.",
-                "NSCameraUsageDescription": "Grid uses the camera when you test it in Hardware settings or allow a website to use video.",
-                "NSAudioCaptureUsageDescription": "Grid captures system audio only when you explicitly share a screen with audio."
+                "NSCameraUsageDescription": "Grid uses the camera when you test it in Hardware settings or allow a website to use video."
             }
         },
         "win": {

@@ -82,6 +82,15 @@ class FakeElement {
         this._innerHTML = '';
     }
 
+    get isConnected() {
+        let node = this;
+        while (node) {
+            if (node === this.ownerDocument?.head || node === this.ownerDocument?.body) return true;
+            node = node.parentNode;
+        }
+        return false;
+    }
+
     append(...nodes) {
         for (const node of nodes) this.appendChild(node);
     }
@@ -308,6 +317,39 @@ function installDom(t, { autoRestore = true } = {}) {
     return { document, window: fakeWindow, restore };
 }
 
+function installIntersectionObserver(t) {
+    const previous = globalThis.IntersectionObserver;
+    const instances = [];
+    class FakeIntersectionObserver {
+        constructor(callback, options = {}) {
+            this.callback = callback;
+            this.options = options;
+            this.targets = new Set();
+            this.disconnected = false;
+            instances.push(this);
+        }
+
+        observe(target) {
+            this.targets.add(target);
+        }
+
+        disconnect() {
+            this.disconnected = true;
+            this.targets.clear();
+        }
+
+        enter(target) {
+            this.callback([{ target, isIntersecting: true }]);
+        }
+    }
+    globalThis.IntersectionObserver = FakeIntersectionObserver;
+    t.after(() => {
+        if (previous === undefined) delete globalThis.IntersectionObserver;
+        else globalThis.IntersectionObserver = previous;
+    });
+    return instances;
+}
+
 // Rows stacked top to bottom, tall enough that a band can pick a subset.
 function stackRects(elements, { top = 100, height = 20, left = 10, right = 210 } = {}) {
     elements.forEach((element, index) => {
@@ -346,7 +388,8 @@ function gridRects(elements, { top = 100, height = 40, width = 60, columns = 2, 
 function createHarness(t, {
     items = [],
     localFiles = [],
-    prefabs = null
+    prefabs = null,
+    filesApi = {}
 } = {}) {
     const dom = installDom(t, { autoRestore: false });
     const notifications = [];
@@ -418,7 +461,10 @@ function createHarness(t, {
         ['core.ui', { api: uiApi, windowManager: { windows: new Set() } }],
         ['core.users', { api: { getCurrentUser: () => ({ publicKey: 'me' }) } }],
         ['core.files', {
-            api: { listLocalStorageFiles: async () => localFiles.map((file) => ({ ...file })) }
+            api: {
+                listLocalStorageFiles: async () => localFiles.map((file) => ({ ...file })),
+                ...filesApi
+            }
         }],
         ['core.entities', { api: { get: () => null } }]
     ]);
@@ -806,6 +852,95 @@ test('a right-click inside a multi-selection keeps the group for batch actions',
     assert.equal(harness.contextMenus.at(-1).entries[0].header, 'File');
 });
 
+test('stored image and video items replace their icons with local thumbnails', async (t) => {
+    const imageHash = 'a'.repeat(64);
+    const videoHash = 'b'.repeat(64);
+    const audioHash = 'c'.repeat(64);
+    const harness = createHarness(t, {
+        items: [
+            makeItem('image', 'photo.png', { hash: imageHash, mimeType: 'image/png' }),
+            makeItem('video', 'clip.mp4', { hash: videoHash, mimeType: 'video/mp4' }),
+            makeItem('audio', 'song.mp3', { hash: audioHash, mimeType: 'audio/mpeg' })
+        ],
+        filesApi: {
+            getLocalStorageStatus: async (hash) => ({
+                available: hash !== audioHash,
+                size: 100
+            }),
+            getBlobUrl: (hash, options) => {
+                assert.deepEqual(options, { preview: true });
+                return `/api/storage/blob/${hash}?preview=1`;
+            }
+        }
+    });
+
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const rendered = tiles(harness.root);
+    const imageTile = rendered.find((tile) => tile.dataset.cid === 'image');
+    const videoTile = rendered.find((tile) => tile.dataset.cid === 'video');
+    const audioTile = rendered.find((tile) => tile.dataset.cid === 'audio');
+    const imagePreview = imageTile.querySelector('.ginv-preview');
+    const videoPreview = videoTile.querySelector('.ginv-preview');
+    const audioPreview = audioTile.querySelector('.ginv-preview');
+    const image = imagePreview.querySelector('img');
+    const video = videoPreview.querySelector('video');
+
+    assert.equal(image.src, `/api/storage/blob/${imageHash}?preview=1`);
+    assert.equal(video.src, `/api/storage/blob/${videoHash}?preview=1`);
+    assert.equal(video.muted, true);
+    assert.equal(video.preload, 'metadata');
+    assert.equal(video.alt, undefined, 'only images receive alt text');
+    assert.ok(imagePreview.querySelector('.ginv-icon'),
+        'the image icon stays visible until decoding succeeds');
+    assert.ok(videoPreview.querySelector('.ginv-icon'),
+        'the video icon stays visible until a frame is available');
+
+    image.dispatch('load');
+    video.dispatch('loadeddata');
+    assert.deepEqual(imagePreview.children, [image]);
+    assert.deepEqual(videoPreview.children, [video]);
+    assert.ok(audioPreview.querySelector('.ginv-icon'),
+        'media without an intrinsic visual thumbnail keeps its type icon');
+    assert.equal(audioPreview.querySelector('img'), null);
+    assert.equal(audioPreview.querySelector('video'), null);
+});
+
+test('thumbnail work starts near the viewport and reuses cached source state', async (t) => {
+    const observers = installIntersectionObserver(t);
+    const hash = 'd'.repeat(64);
+    let statusReads = 0;
+    const harness = createHarness(t, {
+        items: [makeItem('image', 'photo.png', { hash, mimeType: 'image/png' })],
+        filesApi: {
+            getLocalStorageStatus: async () => {
+                statusReads++;
+                return { available: true, size: 100 };
+            },
+            getBlobUrl: () => `/api/storage/blob/${hash}?preview=1`
+        }
+    });
+
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    let preview = tiles(harness.root)[0].querySelector('.ginv-preview');
+    assert.equal(statusReads, 0, 'offscreen rows do not probe storage');
+    assert.equal(preview.querySelector('img'), null);
+    const firstObserver = observers.find((observer) => observer.targets.has(preview));
+    assert.equal(firstObserver.options.rootMargin, '160px');
+    firstObserver.enter(preview);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(statusReads, 1);
+    assert.ok(preview.querySelector('img'));
+
+    harness.window._renderInto(harness.root);
+    assert.equal(firstObserver.disconnected, true, 'a rebuild releases the old observer');
+    preview = tiles(harness.root)[0].querySelector('.ginv-preview');
+    const secondObserver = observers.find((observer) => observer.targets.has(preview));
+    secondObserver.enter(preview);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(statusReads, 1, 'the content-addressed availability result is cached');
+    assert.ok(preview.querySelector('img'));
+});
+
 // --- Local Files tab -----------------------------------------------------
 
 async function openLocalTab(harness) {
@@ -851,6 +986,24 @@ test('Local Files has search plus independent sort direction and list/grid contr
     assert.equal(view.getAttribute('aria-label'), 'Switch to list view');
     assert.equal(harness.manager.prefs.view, 'grid',
         'the Local Files toggle does not change the Inventory tab preference');
+});
+
+test('Local Files rows use the same image and video thumbnail path', async (t) => {
+    const image = makeLocalFile('1', 'one.png');
+    const video = makeLocalFile('2', 'two.mp4', { mimeType: 'video/mp4' });
+    const harness = createHarness(t, {
+        localFiles: [image, video],
+        filesApi: {
+            getLocalStorageStatus: async () => ({ available: true, size: 2048 }),
+            getBlobUrl: (hash) => `/api/storage/blob/${hash}?preview=1`
+        }
+    });
+    await openLocalTab(harness);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    const rows = harness.root._localList.querySelectorAll('.ginv-local-file');
+    assert.ok(rows[0].querySelector('.ginv-preview img'));
+    assert.ok(rows[1].querySelector('.ginv-preview video'));
 });
 
 test('local file rows select like a list and drag as a group', async (t) => {

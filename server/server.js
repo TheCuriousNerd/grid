@@ -3479,7 +3479,7 @@ async function startServerLocked(
         }
         return { start, end, partial: true };
     };
-    const serveBlobReference = (req, res, hash, inspection) => {
+    const serveBlobReference = (req, res, hash, inspection, { touch = true } = {}) => {
         const { reference, descriptor } = inspection;
         const range = parseReferenceRange(req.get('range'), reference.size);
         if (!range) {
@@ -3487,8 +3487,10 @@ async function startServerLocked(
             res.status(416).set('Content-Range', `bytes */${reference.size}`).end();
             return;
         }
-        try { touchReferenceMetadata(hash); } catch (error) {
-            console.warn('[Storage] Could not persist reference access metadata:', error?.code || 'error');
+        if (touch) {
+            try { touchReferenceMetadata(hash); } catch (error) {
+                console.warn('[Storage] Could not persist reference access metadata:', error?.code || 'error');
+            }
         }
         res.status(range.partial ? 206 : 200);
         res.setHeader('Content-Type', 'application/octet-stream');
@@ -3565,6 +3567,7 @@ async function startServerLocked(
     // descriptor for the private reference is streamed instead.
     app.get('/api/storage/blob/:hash', (req, res) => {
         const { hash } = req.params;
+        const preview = req.query.preview === '1';
         if (!isValidHash(hash)) return res.status(400).json({ error: 'Invalid hash' });
         if (!fs.existsSync(blobPath(hash))) {
             const inspection = openBlobReference(hash);
@@ -3575,14 +3578,16 @@ async function startServerLocked(
                     reason: inspection.reference ? inspection.reason : 'not-found'
                 });
             }
-            serveBlobReference(req, res, hash, inspection);
+            serveBlobReference(req, res, hash, inspection, { touch: !preview });
             return;
         }
 
-        try {
-            touchBlobMetadata(hash);
-        } catch (err) {
-            console.error('Blob access metadata error:', err);
+        if (!preview) {
+            try {
+                touchBlobMetadata(hash);
+            } catch (err) {
+                console.error('Blob access metadata error:', err);
+            }
         }
         res.setHeader('Content-Type', 'application/octet-stream');
         res.setHeader('Accept-Ranges', 'bytes');

@@ -39,7 +39,6 @@ import {
     surfacePartitionAttribute
 } from './browser-panel-policy.js';
 import {
-    createSharedBrowserCaptureGrantStore,
     createSharedBrowserInputGate,
     isSharedBrowserActorId,
     isSharedBrowserOpaqueId
@@ -79,51 +78,6 @@ let incognitoPartitions = null;
 // panel share the jar, as browser tabs should, but no private panel, pop-out,
 // other shared panel, or future app run can observe it.
 const sharedPartitionsByOwner = new WeakMap(); // BrowserWindow -> Map<descriptor, record>
-
-// One-shot grants bind a getDisplayMedia call to the exact Grid frame that
-// requested capture and the exact shared guest it named. They exist only long
-// enough for the following browser API call and are consumed once.
-const displayCaptureGrants = createSharedBrowserCaptureGrantStore();
-const displayCaptureSessions = new WeakSet();
-
-function frameKey(frame) {
-    const top = frame?.top || frame;
-    const processId = Number(top?.processId);
-    const routingId = Number(top?.routingId);
-    if (!Number.isInteger(processId) || !Number.isInteger(routingId)) return null;
-    return `${processId}:${routingId}`;
-}
-
-function installSharedDisplayCaptureHandler(ses) {
-    if (!ses || displayCaptureSessions.has(ses)) return;
-    displayCaptureSessions.add(ses);
-    ses.setDisplayMediaRequestHandler?.((request, callback) => {
-        const key = frameKey(request?.frame);
-        const grant = key ? displayCaptureGrants.take(key) : null;
-        const record = grant ? registry?.get(grant.surfaceId) : null;
-        const guest = record?.guest;
-        if (!record?.shared
-            || record.ownerKey !== grant?.owner
-            || !guest
-            || guest.isDestroyed?.()
-            || !guest.mainFrame) {
-            callback({});
-            return;
-        }
-        // Electron 43 accepts a WebFrameMain here, so Chromium captures the
-        // guest directly instead of copying renderer bitmaps through JS.
-        callback({
-            video: guest.mainFrame,
-            // A WebFrameMain here captures this guest's audio only. Electron's
-            // string "loopback" alternative captures SYSTEM audio (and only on
-            // Windows), so it would be both a privacy bug and broken on macOS.
-            audio: guest.mainFrame,
-            // Capturing a frame mutes its local playback by default. The owner
-            // remains a participant in the shared browser, so keep it audible.
-            enableLocalEcho: true
-        });
-    });
-}
 
 function panelSessionOptions() {
     return {
@@ -1107,7 +1061,11 @@ async function dispatchSharedGuestInput(record, input) {
     return true;
 }
 
-export function registerBrowserPanelIpc({ authorizedGridWindow, gridWindowGeneration }) {
+export function registerBrowserPanelIpc({
+    authorizedGridWindow,
+    gridWindowGeneration,
+    displayCaptureBroker
+}) {
     const resolve = (event, surfaceId) => {
         const owner = authorizedGridWindow(event);
         if (!owner) throw new Error('Browser panel request is not authorized');
@@ -1189,12 +1147,40 @@ export function registerBrowserPanelIpc({ authorizedGridWindow, gridWindowGenera
         if (!record.guest || record.guest.isDestroyed?.()) {
             return { prepared: false, attached: false };
         }
-        const key = frameKey(event.senderFrame);
-        if (!key) throw new Error('Shared browser capture frame is unavailable');
-        installSharedDisplayCaptureHandler(event.sender?.session);
-        displayCaptureGrants.set(key, {
-            surfaceId: record.surfaceId,
-            owner: record.ownerKey
+        if (typeof displayCaptureBroker?.prepare !== 'function') {
+            throw new Error('Shared browser capture broker is unavailable');
+        }
+        displayCaptureBroker.prepare({
+            session: event.sender?.session,
+            frame: event.senderFrame,
+            context: {
+                kind: 'browser',
+                surfaceId: record.surfaceId
+            },
+            resolve: () => {
+                const current = registry?.get(record.surfaceId);
+                const guest = current?.guest;
+                if (current !== record
+                    || !record.shared
+                    || !record.ownerKey
+                    || record.ownerKey.isDestroyed?.()
+                    || !guest
+                    || guest.isDestroyed?.()
+                    || !guest.mainFrame) {
+                    return null;
+                }
+                // Electron 43 accepts a WebFrameMain here, so Chromium captures
+                // the guest directly instead of copying bitmaps through JS.
+                return {
+                    video: guest.mainFrame,
+                    // A WebFrameMain captures this guest's audio only. The
+                    // "loopback" alternative captures unrelated system audio.
+                    audio: guest.mainFrame,
+                    // Capturing a frame mutes it locally by default; the owner
+                    // remains a participant in this shared browser.
+                    enableLocalEcho: true
+                };
+            }
         });
         return { prepared: true, attached: true };
     });

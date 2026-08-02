@@ -4,7 +4,49 @@ import { is3DModelType, resolveMimeType } from '../files/FileTypeSupport.js';
 // items, Prefab roots, and Local Files catalog rows all describe the same
 // underlying manifest fields and must read identically.
 
-const PREVIEW_MAX_BYTES = 16 * 1024 * 1024;
+const IMAGE_PREVIEW_MAX_BYTES = 16 * 1024 * 1024;
+const PREVIEW_SOURCE_CACHE = new WeakMap();
+
+function previewSourceCache(grid) {
+    let cache = PREVIEW_SOURCE_CACHE.get(grid);
+    if (!cache) {
+        cache = new Map();
+        PREVIEW_SOURCE_CACHE.set(grid, cache);
+    }
+    return cache;
+}
+
+// Resolve local availability once per content hash without using the blob
+// HEAD route (which intentionally records a real file access). Re-rendered
+// rows share this promise and the browser can reuse the same preview URL.
+function resolvePreviewSource(grid, { hash, mediaKind, size }) {
+    const key = `${mediaKind}:${hash}`;
+    const cache = previewSourceCache(grid);
+    if (cache.has(key)) return cache.get(key);
+
+    const files = () => grid.modules.get('core.files')?.api;
+    const pending = Promise.resolve(files()?.getLocalStorageStatus?.(hash))
+        .then((status) => {
+            if (!status?.available) return null;
+            const authoritativeSize = Number(status.size ?? size);
+            if (mediaKind === 'image'
+                && authoritativeSize > IMAGE_PREVIEW_MAX_BYTES) return null;
+            const url = files()?.getBlobUrl?.(hash, { preview: true });
+            return url ? { key, url } : null;
+        })
+        .catch(() => null);
+    cache.set(key, pending);
+    pending.then((source) => {
+        // Missing/recovered references must be allowed to try again on the
+        // next render. Positive entries are stable content-addressed URLs.
+        if (!source && cache.get(key) === pending) cache.delete(key);
+    });
+    return pending;
+}
+
+function forgetPreviewSource(grid, key) {
+    if (key) previewSourceCache(grid).delete(key);
+}
 
 export function formatFileSize(bytes) {
     const value = Number(bytes);
@@ -93,32 +135,111 @@ export function makeCopyable(grid, element, read) {
 }
 
 // Swap an icon placeholder for a real thumbnail when the bytes are held
-// locally and small enough to decode cheaply. Best effort: any failure or a
-// detached pane leaves the icon in place.
+// locally. Images retain a decode-size ceiling; video previews stream a frame
+// from the range-capable blob route instead of materializing the whole movie.
+// Best effort: any failure or a detached pane leaves the icon in place.
 export function attachFilePreview(grid, preview, {
     id = null,
     hash = null,
     name = '',
     mimeType = null,
-    size = 0
+    size = 0,
+    thumbnail = false
 } = {}) {
-    if (!hash || !resolveMimeType(mimeType, name).startsWith('image/')) return;
-    const files = () => grid.modules.get('core.files')?.api;
-    Promise.resolve(files()?.getAuthoritativeFileSize?.(id, { hash, size }))
-        .then((authoritative) => {
-            if (Number(authoritative ?? size) > PREVIEW_MAX_BYTES) return false;
-            return files()?.hasBlobFor?.(hash);
-        })
-        .then((available) => {
-            if (!available || !preview.isConnected) return;
-            const url = files()?.getBlobUrl?.(hash);
-            if (!url) return;
-            const image = document.createElement('img');
-            image.src = url;
-            image.alt = '';
-            image.style.cssText =
-                'max-width:100%;max-height:120px;border-radius:4px;object-fit:contain;';
-            preview.replaceChildren(image);
-        })
-        .catch(() => {});
+    const resolvedType = resolveMimeType(mimeType, name).toLowerCase();
+    const mediaKind = resolvedType.startsWith('image/')
+        ? 'image'
+        : resolvedType.startsWith('video/')
+            ? 'video'
+            : null;
+    if (!hash || !mediaKind) return;
+    preview._disposeFilePreview?.();
+    let cancelled = false;
+    let observer = null;
+    let media = null;
+
+    const dispose = () => {
+        cancelled = true;
+        observer?.disconnect?.();
+        observer = null;
+        if (media?.tagName === 'VIDEO') {
+            media.removeAttribute?.('src');
+            media.load?.();
+        }
+        if (preview._disposeFilePreview === dispose) delete preview._disposeFilePreview;
+    };
+    preview._disposeFilePreview = dispose;
+
+    const load = () => {
+        observer?.disconnect?.();
+        observer = null;
+        if (cancelled || !preview.isConnected) return;
+        resolvePreviewSource(grid, { id, hash, mediaKind, size }).then((source) => {
+            if (!source || cancelled || !preview.isConnected) return;
+
+            media = document.createElement(mediaKind === 'image' ? 'img' : 'video');
+            if (mediaKind === 'image') media.alt = '';
+            media.setAttribute('aria-hidden', 'true');
+            media.draggable = false;
+            media.style.cssText = thumbnail
+                ? 'position:absolute;inset:0;width:100%;height:100%;opacity:0;' +
+                    'border-radius:4px;object-fit:cover;pointer-events:none;'
+                : 'position:absolute;inset:0;margin:auto;max-width:100%;max-height:120px;' +
+                    'opacity:0;border-radius:4px;object-fit:contain;pointer-events:none;';
+
+            let revealed = false;
+            const reveal = () => {
+                if (revealed || !preview.isConnected) return;
+                revealed = true;
+                preview.replaceChildren(media);
+                media.style.position = '';
+                media.style.inset = '';
+                media.style.margin = '';
+                media.style.opacity = '1';
+            };
+            const discard = () => {
+                forgetPreviewSource(grid, source.key);
+                media.remove();
+            };
+
+            if (mediaKind === 'image') {
+                media.addEventListener('load', reveal, { once: true });
+            } else {
+                media.muted = true;
+                media.playsInline = true;
+                media.preload = 'metadata';
+                media.disablePictureInPicture = true;
+                // loadeddata provides a usable first frame. Asking for a
+                // nearby frame after metadata also avoids an all-black title
+                // frame without playing the file or producing audio.
+                media.addEventListener('loadedmetadata', () => {
+                    const duration = Number(media.duration);
+                    if (!Number.isFinite(duration) || duration <= 0) return;
+                    try {
+                        media.currentTime = Math.min(1, Math.max(0.05, duration * 0.01));
+                    } catch {}
+                }, { once: true });
+                media.addEventListener('loadeddata', reveal, { once: true });
+                media.addEventListener('seeked', reveal, { once: true });
+            }
+            media.addEventListener('error', discard, { once: true });
+
+            // Keep the icon visible while the decoder works. If it rejects
+            // the file, discard() removes only this transparent candidate.
+            preview.style.position ||= 'relative';
+            preview.style.overflow ||= 'hidden';
+            preview.appendChild(media);
+            media.src = source.url;
+        });
+    };
+
+    if (typeof globalThis.IntersectionObserver === 'function') {
+        observer = new IntersectionObserver((entries) => {
+            if (entries.some((entry) => entry.target === preview && entry.isIntersecting)) load();
+        }, { rootMargin: '160px' });
+        observer.observe(preview);
+    } else {
+        queueMicrotask(load);
+    }
+    return dispose;
 }

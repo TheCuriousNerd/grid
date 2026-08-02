@@ -186,10 +186,16 @@ The shared partition:
 - allows only web network schemes (`http`, `https`, `ws`, and `wss`);
 - rejects literal loopback names and blackholes names that resolve to loopback;
 - denies downloads;
-- denies device, media, location, notification, display-capture, and similar
-  permissions; and
+- denies device, location, notification, and similar permissions;
+- grants microphone/camera only through the local owner's site-specific prompt,
+  and display capture only through the local screen-or-window picker; and
 - grants only the small common panel set needed for page behavior, including
   contained fullscreen, pointer lock, and sanitized clipboard writes.
+
+On Linux/Wayland, Electron's PipeWire source enumeration is itself a portal
+choice. Grid currently denies a site's display-capture request there instead of
+opening two portal prompts and attempting to re-bind a source it cannot
+re-identify safely. Camera and microphone prompts are unaffected.
 
 The page itself has no Grid bridge.
 Core and installed renderer modules remain trusted application code and can use
