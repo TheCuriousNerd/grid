@@ -414,7 +414,8 @@ test('active party actions reflect permissions and operate on live state', async
     invite.onclick({ currentTarget: invite });
     const menu = h.calls.find(([name]) => name === 'menu');
     assert.ok(menu, 'Invite opens the shared context menu');
-    assert.equal(menu[3][0].label, '★ Taylor');
+    assert.equal(menu[3][0].label, 'Taylor');
+    assert.equal(menu[3][0].icon, 'grid:users');
     await menu[3][0].action();
     await Promise.resolve();
     assert.ok(h.calls.some(([name, key]) => name === 'invite' && key === 'friend-two'));

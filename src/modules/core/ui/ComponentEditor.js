@@ -27,6 +27,7 @@ import {
 import { validateCreatorGraph } from '../components/CreatorRuntimeABI.js';
 import { getEntityDisplayName } from '../console/CommandUtils.js';
 import { captureScrollOffsets, focusWithoutScrolling } from './ScrollPreservation.js';
+import { renderIconValue, setGridIcon } from './icons/GridIcon.js';
 
 const ACTION_TYPES = [
     ['wait', 'Wait'],
@@ -417,13 +418,13 @@ function formatBytes(bytes) {
 }
 
 const ASSET_KIND_ICONS = {
-    image: '🖼️',
-    video: '🎞️',
-    audio: '🎵',
-    model: '🧊',
-    script: '📜',
-    document: '📄',
-    file: '📦'
+    image: 'grid:image',
+    video: 'grid:video',
+    audio: 'grid:music',
+    model: 'grid:model',
+    script: 'grid:fileCode',
+    document: 'grid:document',
+    file: 'grid:package'
 };
 
 function assetPreviewKind(file) {
@@ -1287,7 +1288,7 @@ export class ComponentEditor {
         const expand = document.createElement('button');
         expand.className = 'ce-expand';
         expand.type = 'button';
-        expand.textContent = expanded ? '▼' : '▶';
+        setGridIcon(expand, expanded ? 'chevronDown' : 'chevronRight', { size: 15 });
         expand.setAttribute('aria-label', expanded ? 'Collapse component' : 'Expand component');
         const title = document.createElement('div');
         title.className = 'ce-card-title';
@@ -4316,7 +4317,7 @@ export class ComponentEditor {
         const kind = assetPreviewKind(file);
         const icon = document.createElement('span');
         icon.className = 'ce-asset-thumb-icon';
-        icon.textContent = ASSET_KIND_ICONS[kind] || ASSET_KIND_ICONS.file;
+        renderIconValue(icon, ASSET_KIND_ICONS[kind] || ASSET_KIND_ICONS.file, { size: 20 });
         thumb.appendChild(icon);
         if ((kind === 'image' || kind === 'video') && file?.hash
             && file.broken !== true && file.available !== false) {

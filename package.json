@@ -13,6 +13,7 @@
     "scripts": {
         "dev": "vite",
         "dev:full": "concurrently -k \"npm:server\" \"vite\"",
+        "generate:icons": "node scripts/generate-grid-icons.mjs",
         "server": "node server/server.js",
         "serve:remote": "npm run build && node scripts/serve-built.mjs",
         "mvp": "npm run electron:dev",
@@ -23,6 +24,7 @@
         "test:windows": "node --test test/window-manager.test.mjs test/party-window.test.mjs",
         "test:network": "GRID_P2P_NO_UDP=true node --test test/network-panel.test.mjs test/network-mesh-routing.test.mjs test/network-diagnostics.test.mjs test/network-identify-handshake.test.mjs test/mesh-identity-relay.test.mjs test/p2p-mesh-recovery.test.mjs test/space-network-console.test.mjs",
         "test:help": "node --test test/help-menu.test.mjs",
+        "test:icons": "node --test test/grid-icon.test.mjs",
         "test:objects": "node --test test/objects-menu.test.mjs",
         "test:files": "node --test test/file-manager.test.mjs test/missing-files-window.test.mjs",
         "test:storage": "GRID_DISABLE_P2P=true node --test test/storage-large-files.test.mjs test/storage-legacy-migration.test.mjs test/partial-download-checkpoint.test.mjs",
@@ -62,6 +64,7 @@
         "publish:win": "vite build && electron-builder --win --publish always"
     },
     "devDependencies": {
+        "@tabler/icons": "^3.46.0",
         "@types/ws": "^8.18.1",
         "concurrently": "^9.2.1",
         "electron": "^43.2.0",

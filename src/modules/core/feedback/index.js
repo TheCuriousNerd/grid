@@ -110,7 +110,7 @@ export default {
 
         track(ui.registerHelpPage?.({
             id: `${this.grid.moduleId}:manual`,
-            icon: '🐞',
+            icon: 'grid:bug',
             title: 'Send feedback',
             blurb: 'Report a bug or idea directly from Grid during the alpha.',
             section: 'System',
@@ -190,7 +190,7 @@ export default {
             },
             contextMenuItems: (widget) => [{
                 label: 'Hide feedback button',
-                icon: '✕',
+                icon: 'grid:close',
                 action: () => widget.hide()
             }],
             onDestroy: () => {

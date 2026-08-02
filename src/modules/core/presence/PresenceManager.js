@@ -853,12 +853,12 @@ export class PresenceManager {
                     { separator: true },
                     {
                         label: 'View Profile',
-                        icon: '👤',
+                        icon: 'grid:profile',
                         action: () => ui.api.showUserProfile?.(this.localPresence?.publicKey)
                     },
                     {
                         label: 'Customize Avatar',
-                        icon: '🎨',
+                        icon: 'grid:palette',
                         action: () => ui.api.showUserProfile?.(this.localPresence?.publicKey, 'avatar')
                     }
                 ]);
@@ -962,7 +962,7 @@ export class PresenceManager {
 
         result.menuItems.splice(2, 0, {
             label: 'Go To',
-            icon: '➜',
+            icon: 'grid:arrowRight',
             action: () => this.grid.modules.get('core.ui')?.api?.goToEntity?.(entity.id)
         });
 

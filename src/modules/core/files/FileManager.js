@@ -1,5 +1,6 @@
 import { getDefaultModelUpAxis, resolveMimeType } from './FileTypeSupport.js';
 import { PRESENTATION_EPOCH_FIELD } from '../entities/Entity.js';
+import { setGridIcon } from '../ui/icons/GridIcon.js';
 
 // Large enough to keep per-file chunk maps compact (a 1 TiB file is ~262k
 // chunks) while keeping each in-flight allocation bounded. The transport is
@@ -671,12 +672,16 @@ export class FileManager {
         if (!this.dropZone) {
             this.dropZone = document.createElement('div');
             this.dropZone.id = 'file-drop-zone';
-            this.dropZone.innerHTML = `
-                <div class="drop-zone-content">
-                    <div class="drop-zone-icon">📁</div>
-                    <div class="drop-zone-text">Drop files here</div>
-                </div>
-            `;
+            const content = document.createElement('div');
+            content.className = 'drop-zone-content';
+            const icon = document.createElement('div');
+            icon.className = 'drop-zone-icon';
+            setGridIcon(icon, 'folder', { size: 36 });
+            const text = document.createElement('div');
+            text.className = 'drop-zone-text';
+            text.textContent = 'Drop files here';
+            content.append(icon, text);
+            this.dropZone.appendChild(content);
             this._injectDropZoneStyles();
             document.body.appendChild(this.dropZone);
         }

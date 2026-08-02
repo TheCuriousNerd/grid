@@ -27,6 +27,7 @@ import {
 import { createModelGLTFLoader } from '../assets/ModelAssetLoader.js';
 import { hydrateMarkdownView, isMarkdownFile, renderMarkdown } from './MarkdownRenderer.js';
 import { openOutboundLink } from './OutboundLinks.js';
+import { appendIconLabel, renderIconValue } from './icons/GridIcon.js';
 import {
     attachmentPropertiesForWorldMatrix,
     getParentAttachmentComponent,
@@ -796,13 +797,13 @@ export class WorldInteractions {
         });
         return {
             label: targets.length === 1 ? 'Move to Layer' : `Move ${targets.length} to Layer`,
-            icon: '⇥',
+            icon: 'grid:arrowRight',
             submenu: [
                 ...(groups.overlays.length
-                    ? [category('Overlays', '◫', groups.overlays)]
+                    ? [category('Overlays', 'grid:layers', groups.overlays)]
                     : []),
                 ...(groups.loaded.length
-                    ? [category('Loaded Layers', '☰', groups.loaded)]
+                    ? [category('Loaded Layers', 'grid:list', groups.loaded)]
                     : [])
             ]
         };
@@ -1740,14 +1741,14 @@ export class WorldInteractions {
         const items = [
             {
                 label: 'Go To',
-                icon: '➜',
+                icon: 'grid:arrowRight',
                 action: () => this.goToPoint(point)
             },
             { separator: true },
             { header: 'Spawn Object' },
             {
                 label: 'Shapes',
-                icon: '⬛',
+                icon: 'grid:cube',
                 disabled: !canSpawn,
                 submenu: BASIC_OBJECT_LIBRARY_ITEMS.map(({ label, icon, type }) => ({
                     label,
@@ -1759,20 +1760,20 @@ export class WorldInteractions {
             { separator: true },
             {
                 label: 'New Folder',
-                icon: '📁',
+                icon: 'grid:folder',
                 disabled: !canSpawn,
                 action: () => this._spawnFolder(point, screenX, screenY)
             },
             {
                 label: 'Paste From Clipboard',
-                icon: '📋',
+                icon: 'grid:clipboard',
                 disabled: !canSpawn,
                 action: () => this._pasteFromClipboard(point)
             },
             { separator: true },
             {
                 label: 'Prefabs…',
-                icon: '📦',
+                icon: 'grid:package',
                 action: () => {
                     const inventoryApi = this.grid.modules.get('core.inventory')?.api;
                     if (inventoryApi?.openPrefabs) inventoryApi.openPrefabs();
@@ -1961,7 +1962,7 @@ export class WorldInteractions {
         if (source === 'objects-menu' || source === 'minimap') {
             items.push({
                 label: 'Go To',
-                icon: '➜',
+                icon: 'grid:arrowRight',
                 action: () => this.goToEntity(entity.id)
             });
         }
@@ -1973,7 +1974,7 @@ export class WorldInteractions {
                 interaction.properties?.label || interaction.properties?.prompt || 'Interact';
             items.push({
                 label,
-                icon: '✦',
+                icon: 'grid:sparkles',
                 action: () => this._dispatchObjectInteraction(entity.id, 'context-menu')
             });
         }
@@ -1987,14 +1988,14 @@ export class WorldInteractions {
                 const playing = entity.isMediaPlaying?.();
                 items.push({
                     label: playing ? 'Pause' : 'Play',
-                    icon: playing ? '⏸️' : '▶️',
+                    icon: playing ? 'grid:pause' : 'grid:play',
                     action: () => entity.togglePlayback?.()
                 });
             }
             if (canPreview) {
                 items.push({
                     label: 'Open',
-                    icon: is3DModelFileEntity(entity) ? '🧊' : '🖼️',
+                    icon: is3DModelFileEntity(entity) ? 'grid:model' : 'grid:image',
                     // Keep this explicit action independent of the object's
                     // configured/default double-click behavior. Open in the
                     // managed desktop viewer first; its standard cube control
@@ -2008,7 +2009,7 @@ export class WorldInteractions {
                 // without overloading the in-space Open action.
                 items.push({
                     label: isLocal ? 'Open Externally' : 'Download & Open Externally',
-                    icon: isLocal ? '🌐' : '⬇️',
+                    icon: isLocal ? 'grid:worldWeb' : 'grid:download',
                     action: () => entity.open?.()
                 });
             } else {
@@ -2017,7 +2018,7 @@ export class WorldInteractions {
                 // leaves Grid.
                 items.push({
                     label: isLocal ? 'Open Externally' : 'Download & Open Externally',
-                    icon: isLocal ? '🌐' : '⬇️',
+                    icon: isLocal ? 'grid:worldWeb' : 'grid:download',
                     action: () => entity.open?.()
                 });
             }
@@ -2026,7 +2027,7 @@ export class WorldInteractions {
         if (entity.type === 'core:directory') {
             items.push({
                 label: entity.expanded ? 'Collapse' : 'Expand',
-                icon: entity.expanded ? '📁' : '📂',
+                icon: entity.expanded ? 'grid:folder' : 'grid:folderOpen',
                 action: () => entity.toggleExpanded?.()
             });
         }
@@ -2037,12 +2038,12 @@ export class WorldInteractions {
             items.push(
                 {
                     label: entity.expanded ? 'Close It Up' : 'Look Inside',
-                    icon: entity.expanded ? '📕' : '📖',
+                    icon: entity.expanded ? 'grid:book' : 'grid:book',
                     action: () => entity.toggleExpanded?.()
                 },
                 {
                     label: 'Open in Cyberdeck',
-                    icon: '🖥️',
+                    icon: 'grid:desktop',
                     action: () => this.grid.modules.get('core.ui')?.api?.openCyberdeck?.('modules')
                 }
             );
@@ -2052,7 +2053,7 @@ export class WorldInteractions {
             if (entity.data?.artifact?.hash && entity.data?.integrity) {
                 items.push({
                     label: 'Review Module Artifact',
-                    icon: '🔎',
+                    icon: 'grid:search',
                     action: () => this.grid.modules.emit?.('module-artifact:review-requested', {
                         entityId: entity.id
                     })
@@ -2064,12 +2065,12 @@ export class WorldInteractions {
                         // Runtime-only pause — the Cyberdeck's Modules tab is
                         // the surface for persistent disables.
                         label: state === 'active' ? 'Pause Module (until restart)' : 'Resume Module',
-                        icon: state === 'active' ? '⏸️' : '▶️',
+                        icon: state === 'active' ? 'grid:pause' : 'grid:play',
                         action: () => this.grid.modules.setEnabled?.(moduleId, state !== 'active')
                     },
                     {
                         label: 'Reload Module',
-                        icon: '♻️',
+                        icon: 'grid:refresh',
                         action: () => this.grid.modules.reloadModule?.(moduleId).catch((e) =>
                             this.grid.modules.get('core.ui')?.api?.showNotification?.(
                                 `Reload failed: ${e.message}`, 4000))
@@ -2082,7 +2083,7 @@ export class WorldInteractions {
         if (this._isInventoryDroppable(entity) && inventoryApi?.captureEntities) {
             items.push({
                 label: 'Store in Inventory',
-                icon: '🎒',
+                icon: 'grid:backpack',
                 // Foreign entities can't be stored while visiting — the
                 // owner's later denial couldn't claw the copy back.
                 disabled: !canModify || !(inventoryApi.canCaptureEntity?.(entity) ?? true),
@@ -2093,7 +2094,7 @@ export class WorldInteractions {
         if (inventoryApi?.createPrefab || inventoryApi?.createObjectTemplate) {
             items.push({
                 label: 'Save as Prefab',
-                icon: '📦',
+                icon: 'grid:package',
                 disabled: !(inventoryApi.canCreatePrefab?.(entity) ??
                     inventoryApi.canCreateObjectTemplate?.(entity) ?? false),
                 action: async () => {
@@ -2139,7 +2140,7 @@ export class WorldInteractions {
                 { separator: true },
                 {
                     label: 'Inspect Prefab Overrides',
-                    icon: '⌘',
+                    icon: 'grid:tune',
                     action: () => {
                         try {
                             const status = this.grid.modules.get('core.inventory')?.api
@@ -2161,7 +2162,7 @@ export class WorldInteractions {
                 },
                 {
                     label: 'Apply Overrides to Prefab',
-                    icon: '⇧',
+                    icon: 'grid:arrowUp',
                     disabled: !canModify,
                     action: () => runPrefabAction(
                         'applyPrefabOverrides', 'Applied overrides as a new Prefab revision'
@@ -2169,7 +2170,7 @@ export class WorldInteractions {
                 },
                 {
                     label: 'Revert Prefab Overrides',
-                    icon: '↶',
+                    icon: 'grid:arrowLeft',
                     disabled: !canModify,
                     action: () => runPrefabAction(
                         'revertPrefabOverrides', 'Reverted linked Prefab overrides'
@@ -2177,7 +2178,7 @@ export class WorldInteractions {
                 },
                 {
                     label: 'Unpack Prefab',
-                    icon: '📤',
+                    icon: 'grid:upload',
                     disabled: !canModify,
                     action: () => runPrefabAction(
                         'unpackPrefabInstance', 'Unpacked Prefab into ordinary objects'
@@ -2189,45 +2190,45 @@ export class WorldInteractions {
         const editItems = [
             {
                 label: 'Move',
-                icon: '✥',
+                icon: 'grid:move',
                 disabled: !canModify,
                 action: () => this._beginMove(entity)
             },
             {
                 label: 'Rotate',
-                icon: '↻',
+                icon: 'grid:rotate',
                 disabled: !canModify,
                 action: () => this._beginRotate(entity)
             },
             ...(resizePolicy ? [{
                 label: 'Resize',
-                icon: '↔',
+                icon: 'grid:scale',
                 disabled: !canModify,
                 action: () => this._beginResize(entity, resizePolicy.componentId)
             }] : []),
             {
                 label: 'Free Transform',
-                icon: '🎛️',
+                icon: 'grid:tune',
                 disabled: !canModify,
                 action: () => this._beginFreeTransform(entity)
             },
             {
                 label: 'Transform',
-                icon: '📐',
+                icon: 'grid:ruler',
                 submenu: this._transformMenuItems(entity, canModify)
             },
             {
                 label: entity.data?.movementLocked
                     ? 'Unlock Drag Movement'
                     : 'Lock Drag Movement',
-                icon: entity.data?.movementLocked ? '🔓' : '🔒',
+                icon: entity.data?.movementLocked ? 'grid:lockOpen' : 'grid:lock',
                 disabled: !canModify,
                 action: () => this._setEntityMovementLocked(
                     entity, entity.data?.movementLocked !== true)
             },
             {
                 label: 'Clone',
-                icon: '⧉',
+                icon: 'grid:copy',
                 disabled: !canDuplicate,
                 action: () => this._clone(entity)
             }
@@ -2235,7 +2236,7 @@ export class WorldInteractions {
 
         editItems.push({
             label: 'Rename',
-            icon: '✏️',
+            icon: 'grid:rename',
             disabled: !canModify,
             // Files, folders and the few other entities with a NameTag have
             // a real authored name to rename. Primitives deliberately have no
@@ -2248,7 +2249,7 @@ export class WorldInteractions {
 
         items.push({
             label: 'Edit',
-            icon: '✏️',
+            icon: 'grid:edit',
             submenu: editItems
         });
 
@@ -2258,13 +2259,13 @@ export class WorldInteractions {
         items.push(
             {
                 label: 'Properties',
-                icon: '⚙',
+                icon: 'grid:settings',
                 action: () => this._showProperties(entity, screenX, screenY)
             },
             { separator: true },
             {
                 label: 'Delete',
-                icon: '🗑',
+                icon: 'grid:delete',
                 disabled: !canDelete,
                 action: () => this._confirmAndDeleteEntities([entity])
             }
@@ -2783,7 +2784,7 @@ export class WorldInteractions {
             { header: `${n} objects selected` },
             {
                 label: 'Clone All',
-                icon: '⧉',
+                icon: 'grid:copy',
                 disabled: !canDuplicate,
                 action: async () => {
                     const spawned = await this._duplicateEntities(targets, { x: 0.75, y: 0, z: 0.75 });
@@ -2792,12 +2793,12 @@ export class WorldInteractions {
             },
             {
                 label: 'Transform',
-                icon: '📐',
+                icon: 'grid:ruler',
                 submenu: this._transformMenuItems(entity, canModify)
             },
             {
                 label: 'Arrange',
-                icon: '⫝',
+                icon: 'grid:layers',
                 submenu: [
                     align('x'), align('y'), align('z'),
                     { separator: true },
@@ -2807,13 +2808,13 @@ export class WorldInteractions {
             ...(moveToLayer ? [moveToLayer] : []),
             {
                 label: 'Multi-Properties',
-                icon: '⚙',
+                icon: 'grid:settings',
                 action: () => this._showMultiProperties(targets, screenX, screenY)
             },
             { separator: true },
             {
                 label: `Delete ${n} Objects`,
-                icon: '🗑',
+                icon: 'grid:delete',
                 action: () => this._confirmAndDeleteEntities(targets)
             }
         ];
@@ -2824,7 +2825,7 @@ export class WorldInteractions {
         if (storable.length && invApi?.captureEntities) {
             items.splice(items.length - 2, 0, {
                 label: `Store ${storable.length} in Inventory`,
-                icon: '🎒',
+                icon: 'grid:backpack',
                 disabled: !canModify,
                 action: () => this._storeInInventory(storable)
             });
@@ -2890,18 +2891,18 @@ export class WorldInteractions {
         return [
             {
                 label: 'Copy Transform',
-                icon: '📋',
+                icon: 'grid:clipboard',
                 action: () => this._copyTransform(entity)
             },
             { separator: true },
-            { label: 'Paste All', icon: '📥', ...paste(['position', 'rotation', 'scale']) },
-            { label: 'Paste Position', icon: '✥', ...paste(['position']) },
-            { label: 'Paste Rotation', icon: '↻', ...paste(['rotation']) },
-            { label: 'Paste Scale', icon: '⤢', ...paste(['scale']) },
+            { label: 'Paste All', icon: 'grid:paste', ...paste(['position', 'rotation', 'scale']) },
+            { label: 'Paste Position', icon: 'grid:move', ...paste(['position']) },
+            { label: 'Paste Rotation', icon: 'grid:rotate', ...paste(['rotation']) },
+            { label: 'Paste Scale', icon: 'grid:scale', ...paste(['scale']) },
             { separator: true },
             {
                 label: 'Reset Transform',
-                icon: '⟲',
+                icon: 'grid:reset',
                 disabled: !canModify,
                 action: () => this._resetTransform(entity)
             }
@@ -3670,7 +3671,12 @@ export class WorldInteractions {
             visibilityButton.className = 'entity-properties-visibility-toggle';
             visibilityButton.type = 'button';
             visibilityButton.dataset.visible = String(isVisible);
-            visibilityButton.textContent = isVisible ? '👁 Hide object' : '👁 Show object';
+            appendIconLabel(
+                visibilityButton,
+                isVisible ? 'visibilityOff' : 'visibility',
+                isVisible ? 'Hide object' : 'Show object',
+                { size: 16 }
+            );
             visibilityButton.disabled = !canModify;
             visibilityButton.setAttribute(
                 'aria-label',
@@ -5041,15 +5047,19 @@ export class WorldInteractions {
         // external open — both download from the provider first when the
         // bytes are remote. Folders expand/collapse.
         if (isFile || isDirectory) {
-            const makeAction = (label, onClick) => {
+            const makeAction = (iconName, label, onClick) => {
                 const action = document.createElement('button');
                 action.style.cssText =
                     'width:100%;margin-top:8px;background:#333;color:#eee;border:1px solid #555;' +
                     'border-radius:4px;padding:5px 10px;cursor:pointer;font:inherit;';
                 const read = typeof label === 'function' ? label : () => label;
-                action.textContent = read();
+                const update = () => {
+                    const currentIcon = typeof iconName === 'function' ? iconName() : iconName;
+                    appendIconLabel(action, currentIcon, read(), { size: 16 });
+                };
+                update();
                 if (typeof label === 'function') {
-                    updaters.push(() => { action.textContent = read(); });
+                    updaters.push(update);
                 }
                 action.addEventListener('click', onClick);
                 pane.appendChild(action);
@@ -5059,22 +5069,25 @@ export class WorldInteractions {
                 const mime = (data.mimeType || '').toLowerCase();
                 if (entity.isMediaFile?.()) {
                     makeAction(
-                        () => (entity.isMediaPlaying?.() ? '⏸️ Pause' : '▶️ Play'),
+                        () => (entity.isMediaPlaying?.() ? 'pause' : 'play'),
+                        () => (entity.isMediaPlaying?.() ? 'Pause' : 'Play'),
                         () => entity.togglePlayback?.());
                 } else if (is3DModelFileEntity(entity)) {
-                    makeAction('🧊 Open in Space', () =>
+                    makeAction('model', 'Open in Space', () =>
                         this.grid.modules.emit('file:open-viewer', { entityId: entity.id }));
                 } else if (mime.startsWith('image/') || mime.startsWith('text/') ||
                     mime === 'application/json' || mime === 'application/pdf') {
-                    makeAction('🖼 Open in Space', () =>
+                    makeAction('image', 'Open in Space', () =>
                         this.grid.modules.emit('file:open-viewer', { entityId: entity.id }));
                 }
                 makeAction(
-                    () => (data.state === 'local' ? '🌐 Open External' : '⬇️ Download & Open External'),
+                    () => (data.state === 'local' ? 'externalLink' : 'download'),
+                    () => (data.state === 'local' ? 'Open External' : 'Download & Open External'),
                     () => entity.open?.());
             } else {
                 makeAction(
-                    () => (entity.expanded ? '📁 Collapse' : '📂 Expand'),
+                    () => (entity.expanded ? 'folder' : 'folderOpen'),
+                    () => (entity.expanded ? 'Collapse' : 'Expand'),
                     () => entity.toggleExpanded?.());
             }
         }
@@ -5107,7 +5120,7 @@ export class WorldInteractions {
             'margin-bottom:10px;';
 
         const icon = document.createElement('span');
-        icon.textContent = this._kindIcon(entity);
+        renderIconValue(icon, this._kindIcon(entity), { size: 28 });
         icon.style.cssText = 'font-size:40px;line-height:1;';
         preview.appendChild(icon);
         pane.appendChild(preview);
@@ -5191,27 +5204,27 @@ export class WorldInteractions {
     }
 
     _kindIcon(entity) {
-        if (entity.type === 'core:directory') return '📁';
+        if (entity.type === 'core:directory') return 'grid:folder';
         if (entity.type !== 'core:file') {
             return {
-                'core:cube': '⬛',
-                'core:sphere': '⚪',
-                'core:pyramid': '🔺',
-                'core:cylinder': '🛢️',
-                'core:plane': '⬜',
-                'core:capsule': '💊',
-                'core:torus': '🍩'
-            }[entity.type] || '🔷';
+                'core:cube': 'grid:cube',
+                'core:sphere': 'grid:sphere',
+                'core:pyramid': 'grid:cone',
+                'core:cylinder': 'grid:cylinder',
+                'core:plane': 'grid:plane',
+                'core:capsule': 'grid:capsule',
+                'core:torus': 'grid:torus'
+            }[entity.type] || 'grid:package';
         }
         const mime = (entity.data.mimeType || '').toLowerCase();
-        if (mime.startsWith('image/')) return '🖼️';
-        if (mime.startsWith('video/')) return '🎬';
-        if (mime.startsWith('audio/')) return '🎵';
-        if (mime === 'application/pdf') return '📕';
-        if (mime.includes('zip') || mime.includes('tar') || mime.includes('rar')) return '🗜️';
-        if (this._describeKind(entity).startsWith('3D model')) return '🧊';
-        if (mime.startsWith('text/') || mime === 'application/json') return '📝';
-        return '📄';
+        if (mime.startsWith('image/')) return 'grid:image';
+        if (mime.startsWith('video/')) return 'grid:video';
+        if (mime.startsWith('audio/')) return 'grid:music';
+        if (mime === 'application/pdf') return 'grid:filePdf';
+        if (mime.includes('zip') || mime.includes('tar') || mime.includes('rar')) return 'grid:fileZip';
+        if (this._describeKind(entity).startsWith('3D model')) return 'grid:model';
+        if (mime.startsWith('text/') || mime === 'application/json') return 'grid:document';
+        return 'grid:file';
     }
 
     _describeKind(entity) {

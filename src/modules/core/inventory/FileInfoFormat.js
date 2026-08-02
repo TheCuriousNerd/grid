@@ -70,16 +70,16 @@ export function formatTimestamp(value) {
 
 export function fileKindIcon(mimeType, name = '') {
     const resolved = resolveMimeType(mimeType, name);
-    if (resolved.startsWith('image/')) return '🖼️';
-    if (resolved.startsWith('video/')) return '🎬';
-    if (resolved.startsWith('audio/')) return '🎵';
-    if (resolved === 'application/pdf') return '📕';
+    if (resolved.startsWith('image/')) return 'grid:image';
+    if (resolved.startsWith('video/')) return 'grid:video';
+    if (resolved.startsWith('audio/')) return 'grid:music';
+    if (resolved === 'application/pdf') return 'grid:filePdf';
     if (resolved.includes('zip') || resolved.includes('tar') || resolved.includes('rar')) {
-        return '🗜️';
+        return 'grid:fileZip';
     }
-    if (is3DModelType(resolved, name)) return '🧊';
-    if (resolved.startsWith('text/') || resolved === 'application/json') return '📝';
-    return '📄';
+    if (is3DModelType(resolved, name)) return 'grid:model';
+    if (resolved.startsWith('text/') || resolved === 'application/json') return 'grid:document';
+    return 'grid:file';
 }
 
 export function describeFileKind(mimeType, name = '') {

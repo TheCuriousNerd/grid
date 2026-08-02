@@ -1,3 +1,5 @@
+import { isGridIconToken } from './icons/GridIcon.js';
+
 const CORE_UI_OWNER = 'core.ui';
 const ACTION_ID_RE = /^[a-z0-9](?:[a-z0-9._:-]{0,127})$/;
 
@@ -10,6 +12,13 @@ export const MAX_ACTIONS_PER_OWNER = 12;
 function cleanText(value, fallback = '', maxLength = 240) {
     const text = String(value ?? fallback).trim();
     return text.slice(0, maxLength);
+}
+
+function cleanIcon(value, fallback = 'grid:sparkles') {
+    const raw = String(value ?? fallback).trim();
+    if (isGridIconToken(raw)) return raw;
+    if (raw.startsWith('grid:')) return fallback;
+    return cleanText(raw, fallback, 12) || fallback;
 }
 
 export function isModuleActionId(value) {
@@ -40,7 +49,7 @@ function normalizeAction(action, owner) {
         id,
         label,
         description: cleanText(action.description, '', 300),
-        icon: cleanText(action.icon, '⚡', 12) || '⚡',
+        icon: cleanIcon(action.icon),
         order: Number.isFinite(order) ? order : 1000,
         primary: action.primary === true,
         run: action.run,

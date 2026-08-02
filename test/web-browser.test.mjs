@@ -1924,7 +1924,7 @@ test('a tab says when it is making noise, and can be silenced from the strip', a
     bridge.push('surface-1', { url: 'https://example.com/', title: 'Loud', audible: true });
     const mute = content.button('Mute this tab');
     assert.ok(mute, 'an audible tab shows a speaker');
-    assert.equal(mute.textContent, '🔊');
+    assert.equal(mute.children[0].getAttribute('data-icon'), 'volume');
 
     let muteKeptItsPointer = false;
     await mute.fire('pointerdown', {
@@ -1938,7 +1938,7 @@ test('a tab says when it is making noise, and can be silenced from the strip', a
     // And stays showing while muted, so it can be turned back on.
     const unmute = content.button('Unmute this tab');
     assert.ok(unmute);
-    assert.equal(unmute.textContent, '🔇');
+    assert.equal(unmute.children[0].getAttribute('data-icon'), 'volumeOff');
     assert.equal(unmute.getAttribute('aria-pressed'), 'true');
     await unmute.fire('click');
     assert.deepEqual(bridge.calls.commands.at(-1),

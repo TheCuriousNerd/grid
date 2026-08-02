@@ -959,7 +959,7 @@ test('Local Files has search plus independent sort direction and list/grid contr
 
     const { search, direction, view } = harness.root._localToolbar;
     assert.equal(search.type, 'search');
-    assert.equal(direction.textContent, '↑');
+    assert.equal(direction.children[0].dataset.icon, 'arrowUp');
     assert.equal(direction.dataset.direction, 'asc');
     assert.equal(direction.getAttribute('aria-label'), 'Sort direction: ascending');
     assert.deepEqual(
@@ -969,7 +969,7 @@ test('Local Files has search plus independent sort direction and list/grid contr
 
     direction.dispatch('click');
     assert.equal(harness.root._localState.sortDirection, 'desc');
-    assert.equal(direction.textContent, '↓');
+    assert.equal(direction.children[0].dataset.icon, 'arrowDown');
     assert.equal(direction.dataset.direction, 'desc');
     assert.equal(direction.getAttribute('aria-label'), 'Sort direction: descending');
     assert.deepEqual(

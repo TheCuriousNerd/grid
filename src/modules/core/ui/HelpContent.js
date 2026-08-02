@@ -125,7 +125,7 @@ function buildControlsPage(grid) {
 const BUILT_IN_HELP_PAGES = [
     {
         id: 'getting-started',
-        icon: '🚀',
+        icon: 'grid:rocket',
         title: 'Getting Started',
         blurb: 'What Grid is and your first five minutes in it.',
         keywords: ['intro', 'introduction', 'start', 'begin', 'new', 'basics', 'tutorial', 'welcome'],
@@ -156,7 +156,7 @@ const BUILT_IN_HELP_PAGES = [
     },
     {
         id: 'controls',
-        icon: '🎮',
+        icon: 'grid:gamepad',
         title: 'Controls & Shortcuts',
         blurb: 'Every key and mouse control, live from your current layout.',
         keywords: ['keys', 'keyboard', 'mouse', 'shortcuts', 'hotkeys', 'bindings', 'wasd'],
@@ -170,7 +170,7 @@ const BUILT_IN_HELP_PAGES = [
     },
     {
         id: 'movement',
-        icon: '🕹️',
+        icon: 'grid:gamepad',
         title: 'Movement & Camera',
         blurb: 'Walking, jumping, flying, and controlling your view.',
         keywords: ['move', 'walk', 'jump', 'gravity', 'fly', 'camera', 'look', 'sprint', 'rotate',
@@ -254,7 +254,7 @@ const BUILT_IN_HELP_PAGES = [
     },
     {
         id: 'windows',
-        icon: '🪟',
+        icon: 'grid:window',
         title: 'Windows & Menus',
         blurb: 'Move, resize, minimize, and place managed windows into the world.',
         keywords: ['window', 'panel', 'drag', 'resize', 'scroll', 'close', 'minimize', 'dock',
@@ -299,7 +299,7 @@ const BUILT_IN_HELP_PAGES = [
     },
     {
         id: 'widgets',
-        icon: '🧩',
+        icon: 'grid:puzzle',
         title: 'Widgets & Screen Layout',
         blurb: 'Arrange persistent screen-space tools without turning them into windows.',
         keywords: ['widget', 'screen', 'layout', 'dock', 'drag', 'lock', 'minimap', 'fps',
@@ -333,7 +333,7 @@ const BUILT_IN_HELP_PAGES = [
     },
     {
         id: 'cyberdeck',
-        icon: '🖥️',
+        icon: 'grid:desktop',
         title: 'Cyberdeck',
         blurb: 'Your profile, avatar, camera, settings, keybinds, live modules, and local data.',
         keywords: ['cyberdeck', 'profile', 'avatar', 'disc', 'pattern', 'signature', 'effect', 'glow',
@@ -409,7 +409,7 @@ const BUILT_IN_HELP_PAGES = [
     },
     {
         id: 'spaces',
-        icon: '🌐',
+        icon: 'grid:browser',
         title: 'Spaces & Layers',
         blurb: 'Navigate layers, save worlds, and configure space-wide components.',
         keywords: ['space', 'layer', 'plaza', 'visit', 'map', 'world', 'switch', 'home', 'save',
@@ -459,7 +459,7 @@ const BUILT_IN_HELP_PAGES = [
     },
     {
         id: 'objects',
-        icon: '📦',
+        icon: 'grid:package',
         title: 'Objects & Editing',
         blurb: 'Select, transform, duplicate, arrange, inspect, and undo world edits.',
         keywords: ['object', 'entity', 'spawn', 'cube', 'create', 'delete', 'context menu', 'select',
@@ -550,7 +550,7 @@ const BUILT_IN_HELP_PAGES = [
     },
     {
         id: 'components',
-        icon: '🧩',
+        icon: 'grid:puzzle',
         title: 'Components & Behaviors',
         blurb: 'Build appearance, media, motion, navigation, interaction, logic, and environments.',
         keywords: ['component', 'behavior', 'model component', 'model animation', 'audio source',
@@ -606,7 +606,7 @@ const BUILT_IN_HELP_PAGES = [
     },
     {
         id: 'files',
-        icon: '📁',
+        icon: 'grid:folder',
         title: 'Files & Media',
         blurb: 'Import, open, view, transfer, and customize files, media, and models.',
         keywords: ['file', 'folder', 'directory', 'drag', 'drop', 'upload', 'download', 'pdf', 'text',
@@ -678,7 +678,7 @@ const BUILT_IN_HELP_PAGES = [
     },
     {
         id: 'inventory',
-        icon: '🎒',
+        icon: 'grid:backpack',
         title: 'Inventory',
         blurb: 'Your personal file stash — carry files and folders between spaces.',
         keywords: ['inventory', 'stash', 'bag', 'backpack', 'storage', 'store', 'items', 'copy',
@@ -801,7 +801,7 @@ const BUILT_IN_HELP_PAGES = [
     },
     {
         id: 'profiles-security',
-        icon: '🔐',
+        icon: 'grid:permission',
         title: 'Profiles, Passwords & Recovery',
         blurb: 'Understand local identities, password scope, locking, and encrypted backups.',
         keywords: ['profile', 'identity', 'password', 'guest', 'full profile', 'security', 'vault',
@@ -843,7 +843,7 @@ const BUILT_IN_HELP_PAGES = [
     },
     {
         id: 'sharing-privacy',
-        icon: '🛡️',
+        icon: 'grid:shieldCheck',
         title: 'Sharing, Access & Privacy',
         blurb: 'Know who may enter or edit, and where access controls stop.',
         keywords: ['share', 'sharing', 'access', 'permission', 'privacy', 'layer', 'viewer', 'editor',
@@ -868,7 +868,7 @@ const BUILT_IN_HELP_PAGES = [
     },
     {
         id: 'network',
-        icon: '🛰️',
+        icon: 'grid:satellite',
         title: 'Network, Peers & Diagnostics',
         blurb: 'Inspect the backend connection, nearby peers, latency, and diagnostics.',
         keywords: ['network', 'websocket', 'connection', 'peer', 'discoverable', 'latency', 'jitter',
@@ -945,7 +945,7 @@ const BUILT_IN_HELP_PAGES = [
     },
     {
         id: 'social',
-        icon: '💬',
+        icon: 'grid:messages',
         title: 'Chat, Friends & Presence',
         blurb: 'Chatting, the friends list, parties, and seeing who is around.',
         keywords: ['chat', 'message', 'friend', 'friends', 'party', 'presence', 'avatar', 'network', 'people',
@@ -988,7 +988,7 @@ const BUILT_IN_HELP_PAGES = [
     },
     {
         id: 'voice',
-        icon: '🎤',
+        icon: 'grid:microphone',
         title: 'Voice Chat',
         blurb: 'Talking to people nearby with spatial audio.',
         keywords: ['voice', 'talk', 'microphone', 'mic', 'audio', 'spatial', 'speak', 'vad', 'webrtc'],
@@ -1007,7 +1007,7 @@ const BUILT_IN_HELP_PAGES = [
     },
     {
         id: 'console',
-        icon: '⌨️',
+        icon: 'grid:keyboard',
         title: 'Console',
         blurb: 'The in-app console for logs and commands.',
         keywords: ['console', 'terminal', 'command', 'log', 'debug', 'backquote', 'tilde',
@@ -1037,7 +1037,7 @@ const BUILT_IN_HELP_PAGES = [
     },
     {
         id: 'keybindings',
-        icon: '⚙️',
+        icon: 'grid:settings',
         title: 'Custom Keybindings',
         blurb: 'Rebinding any key, adding alternates, clearing keys, and resetting to defaults.',
         keywords: ['rebind', 'keybind', 'remap', 'shortcut', 'customize', 'change key', 'clear', 'unbind',
@@ -1079,7 +1079,7 @@ const BUILT_IN_HELP_PAGES = [
     },
     {
         id: 'extensions',
-        icon: '🧩',
+        icon: 'grid:puzzle',
         title: 'Modules & Extensions',
         blurb: 'Live modules, hot reload, extension APIs, and custom components.',
         keywords: ['module', 'extension', 'plugin', 'develop', 'api', 'entity', 'component', 'behavior',
@@ -1125,7 +1125,7 @@ const BUILT_IN_HELP_PAGES = [
     },
     {
         id: 'about',
-        icon: 'ℹ️',
+        icon: 'grid:info',
         title: 'About Grid',
         blurb: 'Local-first philosophy, identity, and the tech under the hood.',
         keywords: ['about', 'version', 'tech', 'stack', 'privacy', 'local', 'identity', 'crypto', 'security'],

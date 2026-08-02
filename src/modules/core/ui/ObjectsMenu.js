@@ -19,6 +19,7 @@ import {
     resolveListClickSelection
 } from './ListSelection.js';
 import { BASIC_OBJECT_LIBRARY_ITEMS } from './ObjectLibrary.js';
+import { renderIconValue, setGridIcon } from './icons/GridIcon.js';
 
 /**
  * ObjectsMenu - a hierarchy-style window (O key) for the current space.
@@ -86,24 +87,19 @@ const MEDIA_ACTIVITY_INTERVAL = 0.25;
 const ISSUE_STATUS_INTERVAL = 0.5;
 
 const TYPE_ICONS = {
-    'core:cube': '⬛',
-    'core:sphere': '⚪',
-    'core:pyramid': '🔺',
-    'core:cylinder': '🛢️',
-    'core:plane': '⬜',
-    'core:capsule': '💊',
-    'core:torus': '🍩',
-    'core:file': '📄',
-    'core:directory': '📁',
-    'core:window': '🪟',
-    'core:avatar': '👤',
-    'core:module': '🧩'
+    'core:cube': 'grid:cube',
+    'core:sphere': 'grid:sphere',
+    'core:pyramid': 'grid:cone',
+    'core:cylinder': 'grid:cylinder',
+    'core:plane': 'grid:plane',
+    'core:capsule': 'grid:capsule',
+    'core:torus': 'grid:torus',
+    'core:file': 'grid:file',
+    'core:directory': 'grid:folder',
+    'core:window': 'grid:window',
+    'core:avatar': 'grid:avatar',
+    'core:module': 'grid:puzzle'
 };
-
-const MOVEMENT_LOCK_ICONS = Object.freeze({
-    unlocked: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5" y="10" width="14" height="10" rx="2"/><path d="M8 10V7a4 4 0 0 1 7.6-1.7"/></svg>',
-    locked: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5" y="10" width="14" height="10" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/></svg>'
-});
 
 export const DEFAULT_OBJECTS_MENU_VIEW = Object.freeze({
     includeObjects: true,
@@ -1701,7 +1697,7 @@ export class ObjectsMenu {
 
             const icon = document.createElement('span');
             icon.className = 'objects-menu-library-icon';
-            icon.textContent = item.icon;
+            renderIconValue(icon, item.icon, { size: 24 });
             icon.setAttribute('aria-hidden', 'true');
 
             const copy = document.createElement('span');
@@ -1716,7 +1712,7 @@ export class ObjectsMenu {
 
             const add = document.createElement('span');
             add.className = 'objects-menu-library-add';
-            add.textContent = '+';
+            setGridIcon(add, 'plus', { size: 16 });
             add.setAttribute('aria-hidden', 'true');
             button.append(icon, copy, add);
             button.addEventListener('click', () => {
@@ -2005,7 +2001,7 @@ export class ObjectsMenu {
     _showLibrarySortMenu(button) {
         const ui = this.grid.modules.get('core.ui');
         if (!ui?.api?.showContextMenu) return;
-        const checked = (value) => value ? '✓' : '';
+        const checked = (value) => value ? 'grid:check' : null;
         const rect = button.getBoundingClientRect();
         const items = [
             { header: 'Sort Library by' },
@@ -2063,7 +2059,7 @@ export class ObjectsMenu {
             if (this._entityIssues(entity, currentById).length) issueCount++;
         }
 
-        const checked = (value) => value ? '✓' : '';
+        const checked = (value) => value ? 'grid:check' : null;
         const toggle = (key) => () => this._updatePreferences({ [key]: !this.preferences[key] });
         const rect = button.getBoundingClientRect();
         const items = [
@@ -2182,7 +2178,7 @@ export class ObjectsMenu {
                 { separator: true },
                 {
                     label: 'Reset view options',
-                    icon: '↺',
+                    icon: 'grid:reset',
                     action: () => this._updatePreferences({
                         includeObjects: DEFAULT_OBJECTS_MENU_VIEW.includeObjects,
                         includeFiles: DEFAULT_OBJECTS_MENU_VIEW.includeFiles,
@@ -2362,7 +2358,7 @@ export class ObjectsMenu {
             : this.preferences.sortBy === 'manual' ? 'manual order' : this.preferences.sortBy;
         const directionLabel = this.preferences.sortBy === 'manual'
             ? ''
-            : ` ${this.preferences.sortDirection === 'asc' ? '↑' : '↓'}`;
+            : ` ${this.preferences.sortDirection === 'asc' ? 'ascending' : 'descending'}`;
         const issueLabel = this.preferences.issuesOnly ? ' · problem items' : '';
         scope.textContent =
             `${visibleKinds.join(' + ') || 'nothing'} · ${sortLabel}${directionLabel}${issueLabel}`;
@@ -2371,7 +2367,7 @@ export class ObjectsMenu {
         if (sortDirectionButton) {
             const ascending = this.preferences.sortDirection === 'asc';
             const manual = this.preferences.sortBy === 'manual';
-            sortDirectionButton.textContent = ascending ? '↑' : '↓';
+            setGridIcon(sortDirectionButton, ascending ? 'arrowUp' : 'arrowDown', { size: 17 });
             sortDirectionButton.disabled = manual;
             sortDirectionButton.title = manual
                 ? 'Sort direction is unavailable for manual order'
@@ -2470,7 +2466,7 @@ export class ObjectsMenu {
 
         const icon = document.createElement('div');
         icon.className = 'objects-menu-empty-icon';
-        icon.textContent = spaceIsEmpty ? '◇' : '⌕';
+        setGridIcon(icon, spaceIsEmpty ? 'package' : 'search', { size: 28 });
 
         const title = document.createElement('div');
         title.className = 'objects-menu-empty-title';
@@ -2518,7 +2514,7 @@ export class ObjectsMenu {
 
         const icon = document.createElement('span');
         icon.className = 'objects-menu-row-icon';
-        icon.textContent = TYPE_ICONS[entity.type] || '📦';
+        renderIconValue(icon, TYPE_ICONS[entity.type] || 'grid:package', { size: 18 });
 
         const main = document.createElement('div');
         main.className = 'objects-menu-row-main';
@@ -2673,7 +2669,7 @@ export class ObjectsMenu {
         action.className = 'objects-menu-row-action';
         if (actionable) {
             action.type = 'button';
-            action.textContent = '⋮';
+            setGridIcon(action, 'more', { size: 17 });
             action.title = `Actions for ${getEntityLabel(entity)}`;
             action.setAttribute('aria-label', action.title);
             action.addEventListener('click', (event) => {
@@ -2890,9 +2886,7 @@ export class ObjectsMenu {
         if (button.dataset.locked !== lockedValue) {
             button.dataset.locked = lockedValue;
             button.setAttribute('aria-pressed', lockedValue);
-            button.innerHTML = locked
-                ? MOVEMENT_LOCK_ICONS.locked
-                : MOVEMENT_LOCK_ICONS.unlocked;
+            setGridIcon(button, locked ? 'lock' : 'lockOpen', { size: 16 });
         }
         if (button.getAttribute('aria-label') !== ariaLabel) {
             button.setAttribute('aria-label', ariaLabel);
@@ -3637,13 +3631,13 @@ export class ObjectsMenu {
             { header: selected ? `${selected} selected` : 'Object list' },
             {
                 label: `Select All (${selectable})`,
-                icon: '▤',
+                icon: 'grid:list',
                 disabled: !selectable,
                 action: () => this._selectAllRows(root)
             },
             {
                 label: 'Deselect All',
-                icon: '▢',
+                icon: 'grid:grid',
                 disabled: !selected,
                 action: () => this._clearRowSelection(root)
             }
@@ -3677,12 +3671,12 @@ export class ObjectsMenu {
             { separator: true },
             {
                 label: 'View Profile',
-                icon: '👤',
+                icon: 'grid:profile',
                 action: () => openProfile()
             },
             {
                 label: 'Customize Avatar',
-                icon: '🎨',
+                icon: 'grid:palette',
                 action: () => openProfile('avatar')
             }
         ], {
