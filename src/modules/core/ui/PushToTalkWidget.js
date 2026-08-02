@@ -6,6 +6,7 @@ import {
     normalizeTransmitMode,
     readSoundPreferences
 } from '../../../core/soundPreferences.js';
+import { setGridIcon } from './icons/GridIcon.js';
 
 export const PTT_WIDGET_KIND = 'core.ui:push-to-talk';
 export const PTT_WIDGET_ID = 'core.ui:push-to-talk';
@@ -406,12 +407,12 @@ export class PushToTalkWidget {
         return [
             {
                 label: pushToTalk ? 'Switch to voice activation' : 'Switch to push to talk',
-                icon: pushToTalk ? '🎙️' : '🔘',
+                icon: pushToTalk ? 'grid:microphone' : 'grid:volumeOff',
                 action: () => this._setMode(pushToTalk ? VOICE_ACTIVITY_MODE : PUSH_TO_TALK_MODE)
             },
             {
                 label: 'Hide this button',
-                icon: '✕',
+                icon: 'grid:close',
                 action: () => widget.hide()
             }
         ];
@@ -448,9 +449,14 @@ export class PushToTalkWidget {
         // The manager drags a bare widget by its body; this button is the
         // whole body, and it arbitrates press-versus-drag itself so a hold can
         // mean "talk". Being a <button> is what makes the manager stand aside.
-        button.innerHTML =
-            '<span class="grid-ptt__ring" aria-hidden="true"></span>'
-            + '<span class="grid-ptt__glyph" aria-hidden="true">🎙️</span>';
+        const ring = document.createElement('span');
+        ring.className = 'grid-ptt__ring';
+        ring.setAttribute('aria-hidden', 'true');
+        const glyph = document.createElement('span');
+        glyph.className = 'grid-ptt__glyph';
+        glyph.setAttribute('aria-hidden', 'true');
+        setGridIcon(glyph, 'microphone', { size: 22 });
+        button.append(ring, glyph);
 
         button.addEventListener('mousedown', (event) => {
             if (event.button !== 0) return;

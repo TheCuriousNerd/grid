@@ -21,6 +21,7 @@ import {
     makeCopyable
 } from './FileInfoFormat.js';
 import { normalizeSpawnDefaults } from './SpawnDefaults.js';
+import { appendIconLabel, renderIconValue } from '../ui/icons/GridIcon.js';
 
 const AXES = ['x', 'y', 'z'];
 
@@ -330,7 +331,12 @@ export class StoredItemProperties {
         visibilityButton.className = 'entity-properties-visibility-toggle';
         visibilityButton.type = 'button';
         visibilityButton.dataset.visible = String(isVisible);
-        visibilityButton.textContent = isVisible ? '👁 Hide when placed' : '👁 Show when placed';
+        appendIconLabel(
+            visibilityButton,
+            isVisible ? 'visibilityOff' : 'visibility',
+            isVisible ? 'Hide when placed' : 'Show when placed',
+            { size: 16 }
+        );
         visibilityButton.setAttribute(
             'aria-label',
             `${isVisible ? 'Hide' : 'Show'} ${descriptor.name} when placed`
@@ -665,7 +671,7 @@ export class StoredItemProperties {
             'display:flex;justify-content:center;align-items:center;min-height:48px;' +
             'margin-bottom:10px;';
         const icon = document.createElement('span');
-        icon.textContent = this._kindIcon(descriptor);
+        renderIconValue(icon, this._kindIcon(descriptor), { size: 28 });
         icon.style.cssText = 'font-size:40px;line-height:1;';
         preview.appendChild(icon);
         pane.appendChild(preview);
@@ -729,17 +735,17 @@ export class StoredItemProperties {
     }
 
     _kindIcon(descriptor) {
-        if (this.source === 'prefab' && descriptor.type !== 'core:file') return '◇';
+        if (this.source === 'prefab' && descriptor.type !== 'core:file') return 'grid:copy';
         if (descriptor.type !== 'core:file') {
             return {
-                'core:cube': '⬛',
-                'core:sphere': '⚪',
-                'core:pyramid': '🔺',
-                'core:cylinder': '🛢️',
-                'core:plane': '⬜',
-                'core:capsule': '💊',
-                'core:torus': '🍩'
-            }[descriptor.type] || '🔷';
+                'core:cube': 'grid:cube',
+                'core:sphere': 'grid:sphere',
+                'core:pyramid': 'grid:cone',
+                'core:cylinder': 'grid:cylinder',
+                'core:plane': 'grid:plane',
+                'core:capsule': 'grid:capsule',
+                'core:torus': 'grid:torus'
+            }[descriptor.type] || 'grid:package';
         }
         return fileKindIcon(descriptor.data?.mimeType, descriptor.data?.name || '');
     }

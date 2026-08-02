@@ -1,3 +1,5 @@
+import { setGridIcon } from './icons/GridIcon.js';
+
 export const MOBILE_KEYBOARD_WIDGET_KIND = 'core.ui:mobile-keyboard';
 export const MOBILE_KEYBOARD_WIDGET_ID = 'core.ui:mobile-keyboard';
 
@@ -170,7 +172,10 @@ export class MobileKeyboardWidget {
         button.className = 'grid-mobile-keyboard-button';
         button.title = 'Open the mobile keyboard';
         button.setAttribute('aria-label', 'Open mobile keyboard');
-        button.innerHTML = '<span aria-hidden="true">⌨</span>';
+        const icon = document.createElement('span');
+        icon.setAttribute('aria-hidden', 'true');
+        setGridIcon(icon, 'keyboard', { size: 22 });
+        button.appendChild(icon);
         button.addEventListener('click', (event) => {
             event.preventDefault();
             event.stopPropagation();
@@ -197,7 +202,7 @@ export class MobileKeyboardWidget {
             },
             contextMenuItems: (widget) => [{
                 label: 'Hide this button',
-                icon: '✕',
+                icon: 'grid:close',
                 action: () => widget.hide()
             }],
             onVisibilityChange: (visible) => {

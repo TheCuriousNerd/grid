@@ -7,43 +7,43 @@
 export const BASIC_OBJECT_LIBRARY_ITEMS = Object.freeze([
     Object.freeze({
         label: 'Cube',
-        icon: '⬛',
+        icon: 'grid:cube',
         type: 'core:cube',
         description: 'Six-sided box'
     }),
     Object.freeze({
         label: 'Sphere',
-        icon: '⚪',
+        icon: 'grid:sphere',
         type: 'core:sphere',
         description: 'Round solid'
     }),
     Object.freeze({
         label: 'Pyramid',
-        icon: '🔺',
+        icon: 'grid:cone',
         type: 'core:pyramid',
         description: 'Four-sided point'
     }),
     Object.freeze({
         label: 'Cylinder',
-        icon: '🛢️',
+        icon: 'grid:cylinder',
         type: 'core:cylinder',
         description: 'Round column'
     }),
     Object.freeze({
         label: 'Plane',
-        icon: '⬜',
+        icon: 'grid:plane',
         type: 'core:plane',
         description: 'Flat surface'
     }),
     Object.freeze({
         label: 'Capsule',
-        icon: '💊',
+        icon: 'grid:capsule',
         type: 'core:capsule',
         description: 'Rounded cylinder'
     }),
     Object.freeze({
         label: 'Torus',
-        icon: '🍩',
+        icon: 'grid:torus',
         type: 'core:torus',
         description: 'Ring shape'
     })

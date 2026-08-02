@@ -606,7 +606,7 @@ test('asset thumbnails preview local images and videos and fall back to kind ico
         { hash, name: 'ship.glb', mimeType: 'model/gltf-binary' });
     assert.equal(model.querySelector('.ce-asset-thumb-media'), null,
         'models keep the kind icon');
-    assert.equal(model.querySelector('.ce-asset-thumb-icon').textContent, '🧊');
+    assert.equal(model.querySelector('.ce-asset-thumb-icon').children[0].dataset.icon, 'model');
 
     const remote = editor._buildAssetThumbnail(
         { hash, name: 'far.png', mimeType: 'image/png', available: false });

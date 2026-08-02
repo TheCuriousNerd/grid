@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 
 import { getEntityLabel } from './ObjectsMenu.js';
+import { setGridIcon } from './icons/GridIcon.js';
 
 export const MINIMAP_WIDGET_KIND = 'core.ui:minimap';
 export const MINIMAP_WIDGET_ID = 'core.ui:minimap';
@@ -275,15 +276,15 @@ export class Minimap {
 
         const controls = document.createElement('div');
         controls.className = 'grid-minimap__controls';
-        for (const [label, text, action] of [
-            ['Zoom out', '−', () => this._zoomFromCenter(ZOOM_STEP_DELTA)],
-            ['Center map on you', '⌾', () => this._resetView()],
-            ['Zoom in', '+', () => this._zoomFromCenter(-ZOOM_STEP_DELTA)]
+        for (const [label, icon, action] of [
+            ['Zoom out', 'minus', () => this._zoomFromCenter(ZOOM_STEP_DELTA)],
+            ['Center map on you', 'focus', () => this._resetView()],
+            ['Zoom in', 'plus', () => this._zoomFromCenter(-ZOOM_STEP_DELTA)]
         ]) {
             const button = document.createElement('button');
             button.type = 'button';
             button.className = 'grid-minimap__control';
-            button.textContent = text;
+            setGridIcon(button, icon, { size: 16 });
             button.title = label;
             button.setAttribute('aria-label', label);
             button.addEventListener?.('pointerdown', (event) => event.stopPropagation?.());

@@ -1190,7 +1190,7 @@ test('module rows surface registered actions as a launch button and right-click 
     // them: no launch button, and the menu falls back to maintenance only.
     const paused = cyberdeck._buildModuleRow(
         { ...rowData, state: 'disabled' }, { moduleActions });
-    assert.equal(paused.children[2].children[0].textContent, '▶');
+    assert.equal(paused.children[2].children[0].children[0].dataset.icon, 'play');
     paused.dispatch('contextmenu', { clientX: 5, clientY: 6 });
     assert.equal(menu[0].header, 'ext.tool');
     assert.equal(menu[1].label, 'Rescan source');
@@ -1293,7 +1293,7 @@ test('installed external rows can rescan source and stop without uninstalling', 
     assert.ok(sourceViewer.scrollTop > 0);
 
     const stopButton = row.querySelectorAll('.cyb-btn-icon')
-        .find((button) => button.textContent === '⏹');
+        .find((button) => button.children[0]?.dataset?.icon === 'stop');
     assert.ok(stopButton, 'the row has a visible stop button');
     assert.match(stopButton.title, /fully unload this session/i);
     assert.match(stopButton.title, /keep installed/i);
@@ -2476,7 +2476,7 @@ test('Cyberdeck reorders the installed load order by drop midpoint and keyboard 
         orderIndex: 1, disabledPersistent: false
     }, { section: 'external', orderable: true, orderableIds });
     const handle = row.querySelector('.cyb-mod-handle');
-    assert.equal(handle.textContent, '⠿');
+    assert.equal(handle.children[0].dataset.icon, 'menu');
 
     handle.dispatch('keydown', { key: 'ArrowUp', preventDefault() {}, stopPropagation() {} });
     assert.deepEqual(orderCalls.at(-1), ['ext.b', 'ext.a', 'ext.c'],
@@ -2628,13 +2628,14 @@ test('Cyberdeck safe mode requires an explicit confirm before entering', async (
 
     const pane = renderModulesPane(harness);
     const safeBtn = pane.querySelector('.cyb-mod-safe');
-    assert.equal(safeBtn.textContent, '🛟 Safe mode');
+    assert.equal(safeBtn.children[0].dataset.icon, 'shieldCheck');
+    assert.equal(safeBtn.children.at(-1).textContent, 'Safe mode');
 
     safeBtn.onclick();
     assert.equal(safeModeCalls, 0, 'clicking the toolbar button only opens the confirm menu');
     assert.equal(menus.length, 1);
     assert.equal(menus[0].items.length, 1);
-    assert.equal(menus[0].items[0].icon, '⚠️');
+    assert.equal(menus[0].items[0].icon, 'grid:warning');
     assert.equal(menus[0].items[0].label,
         'Safe mode: disable all 1 external module, run core only');
 
@@ -2722,7 +2723,7 @@ test('Cyberdeck module rows open the manual pages their module registered', (t) 
     const pane = renderModulesPane(harness);
     const manualBtn = (id) => moduleRowByName(pane, id)
         .querySelectorAll('.cyb-btn-icon')
-        .find((btn) => btn.textContent === '📖') || null;
+        .find((btn) => btn.children[0]?.dataset?.icon === 'book') || null;
 
     assert.equal(manualBtn('ext.quiet'), null, 'a module with no pages gets no button');
     assert.equal(manualBtn('core.ui'), null,
@@ -2772,7 +2773,8 @@ test('Cyberdeck Walk Mode uses the live scene API and synchronizes every open co
     for (const button of buttons) {
         assert.equal(button.type, 'button');
         assert.equal(button.getAttribute('aria-pressed'), 'false');
-        assert.match(button.textContent, /Walk Mode: Off/);
+        assert.equal(button.children[0].dataset.icon, 'move');
+        assert.match(button.children.at(-1).textContent, /Walk Mode: Off/);
         assert.equal(button.disabled, false);
     }
 
@@ -2808,14 +2810,14 @@ test('Cyberdeck Walk Mode uses the live scene API and synchronizes every open co
     }, 'the click resolves a hot-swapped core.scene API');
     for (const button of buttons) {
         assert.equal(button.getAttribute('aria-pressed'), 'true');
-        assert.match(button.textContent, /Walk Mode: On/);
+        assert.match(button.children.at(-1).textContent, /Walk Mode: On/);
         assert.match(button.className, /\bactive\b/);
     }
 
     harness.grid.modules.emit('camera:walk-mode-changed', { enabled: false });
     for (const button of buttons) {
         assert.equal(button.getAttribute('aria-pressed'), 'false');
-        assert.match(button.textContent, /Walk Mode: Off/);
+        assert.match(button.children.at(-1).textContent, /Walk Mode: Off/);
         assert.doesNotMatch(button.className, /\bactive\b/);
     }
 });
@@ -3065,7 +3067,8 @@ test('avatar disc controls compose shell, glow, marker, detail, and motion at co
     assert.match(pane.querySelector('.cyb-disc-default-copy').textContent,
         /Default: Relay .* graphite shell #252936 .* secondary derived from Identity glow .* forward marker matches Identity glow/);
     const reset = pane.querySelector('.cyb-disc-reset');
-    assert.equal(reset.textContent, '↺ Reset disc signature');
+    assert.equal(reset.children[0].dataset.icon, 'reset');
+    assert.equal(reset.children.at(-1).textContent, 'Reset disc signature');
     assert.match(reset.title, /76% detail, and 34% motion/);
 
     // A reset rewrites fields nothing else touched, so the pickers must follow
@@ -5272,7 +5275,9 @@ test('Module Settings renders registered sections and says so when there are non
     }, { owner: 'ext.demo' });
 
     const pane = createModuleSettingsPane(harness.grid);
-    assert.match(pane.querySelector('.cyb-settings-heading').textContent, /Demo Options/);
+    const heading = pane.querySelector('.cyb-settings-heading');
+    assert.equal(heading.children[0].dataset.icon, 'settings');
+    assert.match(heading.children.at(-1).textContent, /Demo Options/);
     assert.equal(pane.querySelector('.demo-row').textContent, 'demo control');
     assert.equal(pane.querySelector('.cyb-settings-module-body').dataset.settingsSection,
         'ext.demo:options');
@@ -5455,8 +5460,9 @@ test('The Cyberdeck System tab lists in the strip, renders system sections, and 
     });
     harness.cyberdeck._render(root);
 
-    const labels = root.querySelectorAll('.cyb-tab').map((tab) => tab.textContent);
-    assert.ok(labels.includes('🖥️ System'), 'the private deck offers a System tab');
+    const tabs = root.querySelectorAll('.cyb-tab');
+    assert.ok(tabs.some((tab) => tab.children.at(-1)?.textContent === 'System'),
+        'the private deck offers a System tab');
     const body = root.querySelector('.cyb-settings-module-body');
     assert.equal(body.dataset.settingsSection, 'core.update:updates');
     assert.equal(body.textContent, 'update controls');
@@ -5527,6 +5533,13 @@ test('Settings sections require an owner and a usable definition', (t) => {
         { id: 'ext.demo:options', label: 'Second', render: () => {} }, { owner: 'ext.other' }),
     null, 'a second owner cannot silently take over a section id');
     assert.equal(registry.getSection('ext.demo:options').label, 'First');
+    registry.registerSection({
+        id: 'ext.demo:unknown-icon',
+        label: 'Unknown icon',
+        icon: 'grid:not-an-icon',
+        render: () => {}
+    }, { owner: 'ext.demo' });
+    assert.equal(registry.getSection('ext.demo:unknown-icon').icon, 'grid:settings');
 });
 
 function moduleActionsGrid() {
@@ -5631,6 +5644,13 @@ test('Module actions require an owner and a usable definition, and sort primary 
         { owner: 'ext.demo' });
     assert.deepEqual(registry.listActions().map((action) => action.id),
         ['ext.demo:main', 'ext.demo:early', 'ext.demo:open']);
+    registry.registerAction({
+        id: 'ext.demo:unknown-icon',
+        label: 'Unknown icon',
+        icon: 'grid:not-an-icon',
+        run: () => {}
+    }, { owner: 'ext.demo' });
+    assert.equal(registry.getAction('ext.demo:unknown-icon').icon, 'grid:sparkles');
 });
 
 test('Module actions are bounded per owner at registration and carry-over, never trimmed at render', (t) => {

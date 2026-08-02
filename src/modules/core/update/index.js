@@ -122,7 +122,7 @@ export default {
         const ui = grid.modules.get('core.ui');
         ctx.use(ui?.api?.registerHelpPage?.({
             id: `${grid.moduleId}:manual`,
-            icon: '⬆️',
+            icon: 'grid:upload',
             title: 'Updates',
             blurb: 'Keep Grid current: git commits on a source checkout, GitHub releases on a packaged build.',
             section: 'System',
@@ -160,7 +160,7 @@ export default {
             id: 'core.update:updates',
             label: 'Updates',
             description: 'Keep Grid current from git commits or GitHub releases',
-            icon: '⬆️',
+            icon: 'grid:upload',
             order: 400,
             system: true, // renders in Cyberdeck → System, not Module Settings
             render: (container) => this._renderSettings(container)

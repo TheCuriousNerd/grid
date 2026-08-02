@@ -863,7 +863,7 @@ export class FriendsWindow {
             { separator: true },
             {
                 label: 'Remove Friend',
-                icon: '➖',
+                icon: 'grid:userRemove',
                 action: () => this._removeFriend(friend, name)
             }
         );

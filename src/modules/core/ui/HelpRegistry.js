@@ -1,4 +1,5 @@
 import { HELP_PAGES } from './HelpContent.js';
+import { isGridIconToken } from './icons/GridIcon.js';
 
 const CORE_HELP_OWNER = 'core.ui';
 const HELP_PAGE_ID_RE = /^[a-z0-9](?:[a-z0-9._:-]{0,127})$/;
@@ -6,6 +7,13 @@ const HELP_PAGE_ID_RE = /^[a-z0-9](?:[a-z0-9._:-]{0,127})$/;
 function cleanText(value, fallback = '', maxLength = 240) {
     const text = String(value ?? fallback).trim();
     return text.slice(0, maxLength);
+}
+
+function cleanIcon(value, fallback = 'grid:book') {
+    const raw = String(value ?? fallback).trim();
+    if (isGridIconToken(raw)) return raw;
+    if (raw.startsWith('grid:')) return fallback;
+    return cleanText(raw, fallback, 12) || fallback;
 }
 
 function normalizeKeywords(value) {
@@ -57,7 +65,7 @@ function normalizePage(page, owner) {
     return Object.freeze({
         id,
         title,
-        icon: cleanText(page.icon, '📖', 12) || '📖',
+        icon: cleanIcon(page.icon),
         blurb: cleanText(page.blurb, '', 300),
         section: cleanText(page.section, owner === CORE_HELP_OWNER ? 'More' : 'Extensions', 80)
             || (owner === CORE_HELP_OWNER ? 'More' : 'Extensions'),

@@ -1033,7 +1033,7 @@ test('minimize creates a standalone bottom box and restore reopens the window', 
     const [restoreBtn, closeBtn] = win.minimizedEl.children;
     assert.equal(restoreBtn.textContent, 'Objects');
     assert.equal(restoreBtn.getAttribute('aria-label'), 'Restore Objects');
-    assert.equal(closeBtn.textContent, '✕');
+    assert.equal(closeBtn.children[0].dataset.icon, 'close');
     assert.equal(closeBtn.getAttribute('aria-label'), 'Close Objects');
 
     restoreBtn.dispatch('click');

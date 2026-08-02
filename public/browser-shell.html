@@ -159,6 +159,13 @@
         white-space: nowrap;
     }
     .muted { color: #8b97a6; }
+    .shell-icon {
+        display: block;
+        width: 16px;
+        height: 16px;
+        filter: invert(92%);
+        pointer-events: none;
+    }
     .zoom {
         display: flex;
         flex-direction: column;
@@ -181,21 +188,21 @@
 <div id="chrome">
     <div id="tabs"></div>
     <div id="toolbar">
-        <button class="nav" id="back" title="Back" disabled>←</button>
-        <button class="nav" id="forward" title="Forward" disabled>→</button>
-        <button class="nav" id="reload" title="Reload">↻</button>
-        <button class="nav" id="home" title="Home — right-click for options">⌂</button>
+        <button class="nav" id="back" title="Back" disabled><img class="shell-icon" src="/icons/grid/chevronLeft.svg" alt=""></button>
+        <button class="nav" id="forward" title="Forward" disabled><img class="shell-icon" src="/icons/grid/chevronRight.svg" alt=""></button>
+        <button class="nav" id="reload" title="Reload"><img class="shell-icon" src="/icons/grid/refresh.svg" alt=""></button>
+        <button class="nav" id="home" title="Home — right-click for options"><img class="shell-icon" src="/icons/grid/home.svg" alt=""></button>
         <input id="address" type="text" spellcheck="false" autocomplete="off"
                placeholder="Search or enter a web address">
-        <button class="nav" id="popin" title="Move this tab into a Grid browser panel">⇲</button>
-        <button class="nav" id="menu" title="Browser menu">⋯</button>
+        <button class="nav" id="popin" title="Move this tab into a Grid browser panel"><img class="shell-icon" src="/icons/grid/placeInSpace.svg" alt=""></button>
+        <button class="nav" id="menu" title="Browser menu"><img class="shell-icon" src="/icons/grid/menu.svg" alt=""></button>
     </div>
     <div id="find">
         <input id="find-input" type="text" spellcheck="false" placeholder="Find on page">
         <span id="find-count"></span>
-        <button class="nav" id="find-prev" title="Previous match">‹</button>
-        <button class="nav" id="find-next" title="Next match">›</button>
-        <button class="nav" id="find-close" title="Close find">×</button>
+        <button class="nav" id="find-prev" title="Previous match"><img class="shell-icon" src="/icons/grid/chevronLeft.svg" alt=""></button>
+        <button class="nav" id="find-next" title="Next match"><img class="shell-icon" src="/icons/grid/chevronRight.svg" alt=""></button>
+        <button class="nav" id="find-close" title="Close find"><img class="shell-icon" src="/icons/grid/close.svg" alt=""></button>
     </div>
     <div id="drawer"></div>
     <div id="message"></div>
@@ -204,6 +211,15 @@
 (() => {
     const bridge = window.gridBrowserShell;
     const byId = (id) => document.getElementById(id);
+    const shellIcon = (name) => {
+        const image = document.createElement('img');
+        image.className = 'shell-icon';
+        image.src = `/icons/grid/${name}.svg`;
+        image.alt = '';
+        image.setAttribute('aria-hidden', 'true');
+        return image;
+    };
+    const setShellIcon = (target, name) => target.replaceChildren(shellIcon(name));
     const chrome = byId('chrome');
     const tabsNode = byId('tabs');
     const back = byId('back');
@@ -428,7 +444,7 @@
                 const audio = document.createElement('button');
                 audio.type = 'button';
                 audio.className = 'tab-icon';
-                audio.textContent = tab.muted ? '🔇' : '🔊';
+                setShellIcon(audio, tab.muted ? 'volumeOff' : 'volume');
                 audio.title = tab.muted ? 'Unmute tab' : 'Mute tab';
                 audio.addEventListener('click', (event) => {
                     event.stopPropagation();
@@ -443,7 +459,7 @@
             const close = document.createElement('button');
             close.type = 'button';
             close.className = 'tab-close';
-            close.textContent = '×';
+            setShellIcon(close, 'close');
             close.title = 'Close tab';
             close.addEventListener('click', (event) => {
                 event.stopPropagation();
@@ -546,7 +562,7 @@
         const line = document.createElement('div');
         line.className = 'zoom-line';
         const out = document.createElement('span');
-        out.textContent = '−';
+        setShellIcon(out, 'minus');
         const slider = document.createElement('input');
         slider.type = 'range';
         slider.min = '-100';
@@ -679,7 +695,7 @@
         const tab = activeTab();
         back.disabled = !state?.canGoBack;
         forward.disabled = !state?.canGoForward;
-        reload.textContent = state?.loading ? '×' : '↻';
+        setShellIcon(reload, state?.loading ? 'close' : 'refresh');
         reload.title = state?.loading ? 'Stop' : 'Reload';
         popin.disabled = !tab?.url;
         menu.disabled = !tab;

@@ -1,4 +1,5 @@
 import { focusWithoutScrolling } from './ScrollPreservation.js';
+import { renderIconValue, setGridIcon } from './icons/GridIcon.js';
 
 /**
  * ContextMenu - A reusable context menu component
@@ -79,10 +80,15 @@ export class ContextMenu {
 
             .context-menu-item-icon {
                 width: 20px;
+                height: 20px;
                 margin-right: 10px;
-                text-align: center;
+                display: inline-flex;
+                align-items: center;
+                justify-content: center;
                 font-size: 14px;
             }
+
+            .context-menu-item-icon .grid-icon { width: 18px; height: 18px; }
 
             .context-menu-item-label {
                 flex: 1;
@@ -249,7 +255,7 @@ export class ContextMenu {
             if (item.icon) {
                 const icon = document.createElement('span');
                 icon.className = 'context-menu-item-icon';
-                icon.textContent = item.icon;
+                renderIconValue(icon, item.icon, { size: 18 });
                 menuItem.appendChild(icon);
             }
 
@@ -264,7 +270,7 @@ export class ContextMenu {
                 menuItem.setAttribute('aria-expanded', 'false');
                 const arrow = document.createElement('span');
                 arrow.className = 'context-menu-item-arrow';
-                arrow.textContent = '▶';
+                setGridIcon(arrow, 'chevronRight', { size: 14 });
                 menuItem.appendChild(arrow);
 
                 if (!item.disabled) {
@@ -370,7 +376,7 @@ export class ContextMenu {
             if (item.icon) {
                 const icon = document.createElement('span');
                 icon.className = 'context-menu-item-icon';
-                icon.textContent = item.icon;
+                renderIconValue(icon, item.icon, { size: 18 });
                 menuItem.appendChild(icon);
             }
 
@@ -384,7 +390,7 @@ export class ContextMenu {
                 menuItem.setAttribute('aria-expanded', 'false');
                 const arrow = document.createElement('span');
                 arrow.className = 'context-menu-item-arrow';
-                arrow.textContent = '▶';
+                setGridIcon(arrow, 'chevronRight', { size: 14 });
                 menuItem.appendChild(arrow);
 
                 if (!item.disabled) {

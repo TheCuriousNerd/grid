@@ -142,6 +142,11 @@ test('help page validation requires a stable id, owner, and one renderer', () =>
             }, { owner: 'ext.example' }),
             /invalid related page id/
         );
+        registry.registerPage({
+            ...page('ext.example:unknown-icon'),
+            icon: 'grid:not-an-icon'
+        }, { owner: 'ext.example' });
+        assert.equal(registry.getPage('ext.example:unknown-icon').icon, 'grid:book');
     } finally {
         registry.destroy();
     }

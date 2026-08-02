@@ -23,13 +23,15 @@
  * measure. Its exported helpers are pure and unit tested.
  */
 
+import { renderIconValue } from './icons/GridIcon.js';
+
 const TABS = Object.freeze([
-    { id: 'overview', label: 'Overview', icon: '📡' },
-    { id: 'link', label: 'Link', icon: '📈' },
-    { id: 'peers', label: 'Peers', icon: '👥' },
-    { id: 'traffic', label: 'Traffic', icon: '📦' },
-    { id: 'clock', label: 'Clock', icon: '🕒' },
-    { id: 'events', label: 'Events', icon: '🧾' }
+    { id: 'overview', label: 'Overview', icon: 'grid:network' },
+    { id: 'link', label: 'Link', icon: 'grid:activity' },
+    { id: 'peers', label: 'Peers', icon: 'grid:users' },
+    { id: 'traffic', label: 'Traffic', icon: 'grid:package' },
+    { id: 'clock', label: 'Clock', icon: 'grid:clock' },
+    { id: 'events', label: 'Events', icon: 'grid:clipboard' }
 ]);
 
 const EVENT_GROUPS = Object.freeze([
@@ -600,7 +602,9 @@ export class NetworkDiagnosticsWindow {
             node.setAttribute('role', 'tab');
             node.setAttribute('aria-selected', String(active));
             node.tabIndex = active ? 0 : -1;
-            node.appendChild(el('span', 'gn-d-tab-icon', tab.icon));
+            const icon = el('span', 'gn-d-tab-icon');
+            renderIconValue(icon, tab.icon, { size: 17 });
+            node.appendChild(icon);
             node.appendChild(el('span', null, tab.label));
             if (counts[tab.id]) node.appendChild(el('span', 'gn-d-tab-count', counts[tab.id]));
 
