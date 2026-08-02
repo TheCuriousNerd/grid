@@ -1109,6 +1109,7 @@ async function startServerLocked(
     const MAX_RECOVERY_JOBS = 8;
     const MAX_RECOVERY_TARGETS = 10_000;
     const RECOVERY_REFERENCE_BATCH_SIZE = 64;
+    const MAX_REFERENCE_REVALIDATIONS = 2;
     const GC_GRACE_MS = 60 * 60 * 1000;
     const ROLLBACK_CAPABILITY_TTL_MS = GC_GRACE_MS;
     const MAX_ROLLBACK_CAPABILITIES = 100_000;
@@ -1127,6 +1128,9 @@ async function startServerLocked(
     const referenceTokens = new Map();
     const referenceJobs = new Map();
     const recoveryJobs = new Map();
+    const referenceRevalidations = new Map();
+    const referenceRevalidationQueue = [];
+    let activeReferenceRevalidations = 0;
     // Rollback is a short-lived capability for one exact storage generation,
     // never a hash-level delete permission. A later ingest of the same hash
     // invalidates the prior generation before that adopter receives a response.
@@ -1233,13 +1237,17 @@ async function startServerLocked(
     // persisted JSON reference before either destructive blob endpoint runs.
     // If any stored JSON document is unreadable, fail closed rather than risk
     // treating its referenced bytes as orphaned.
-    const addPersistedBlobReferences = (keep) => {
-        const collect = (root) => {
+    const collectPersistedBlobReferences = () => {
+        const references = new Map();
+        const collect = (root, filename) => {
             const pending = [root];
             while (pending.length > 0) {
                 const value = pending.pop();
                 if (!value || typeof value !== 'object') continue;
-                if (isValidHash(value.hash)) keep.add(value.hash);
+                if (isValidHash(value.hash)) {
+                    if (!references.has(value.hash)) references.set(value.hash, new Set());
+                    references.get(value.hash).add(filename);
+                }
                 for (const child of Object.values(value)) {
                     if (child && typeof child === 'object') pending.push(child);
                 }
@@ -1251,7 +1259,7 @@ async function startServerLocked(
             const safeName = publicStorageName(entry.name);
             if (!safeName || path.extname(safeName).toLowerCase() !== '.json') continue;
             try {
-                collect(JSON.parse(fs.readFileSync(path.join(DATA_DIR, safeName), 'utf8')));
+                collect(JSON.parse(fs.readFileSync(path.join(DATA_DIR, safeName), 'utf8')), safeName);
             } catch (error) {
                 const failure = new Error(`Could not safely inspect stored document ${safeName}`);
                 failure.code = 'EGRIDBLOBGCUNREADABLE';
@@ -1259,6 +1267,11 @@ async function startServerLocked(
                 throw failure;
             }
         }
+        return references;
+    };
+
+    const addPersistedBlobReferences = (keep) => {
+        for (const hash of collectPersistedBlobReferences().keys()) keep.add(hash);
     };
 
     // A process can disappear after streaming hundreds of GiB but before the
@@ -1349,6 +1362,10 @@ async function startServerLocked(
         !!left && !!right && ['dev', 'ino', 'size', 'mtimeNs', 'ctimeNs']
             .every((key) => left[key] === right[key])
     );
+    const fingerprintsDifferOnlyByDevice = (left, right) => (
+        !!left && !!right && left.dev !== right.dev &&
+        ['ino', 'size', 'mtimeNs', 'ctimeNs'].every((key) => left[key] === right[key])
+    );
     const safeReferencePath = (sourcePath) => {
         if (typeof sourcePath !== 'string' || sourcePath.length < 1 || sourcePath.length > 32768 ||
             !path.isAbsolute(sourcePath)) return null;
@@ -1388,7 +1405,15 @@ async function startServerLocked(
                 origin: 'owned',
                 spaceKey: normalizeSpaceKey(value.spaceKey),
                 createdAt: Number.isFinite(value.createdAt) ? value.createdAt : Date.now(),
-                lastAccessAt: Number.isFinite(value.lastAccessAt) ? value.lastAccessAt : Date.now()
+                lastAccessAt: Number.isFinite(value.lastAccessAt) ? value.lastAccessAt : Date.now(),
+                // Startup/catalog reads must not open retained paths: doing so
+                // can summon macOS privacy prompts before the user has asked
+                // Grid to touch a file. Remember only health learned during a
+                // user-visible read or an explicit verification pass.
+                lastKnownAvailable: value.lastKnownAvailable !== false,
+                lastKnownReason: typeof value.lastKnownReason === 'string'
+                    ? value.lastKnownReason
+                    : null
             };
         }
     }
@@ -1411,7 +1436,13 @@ async function startServerLocked(
             const fingerprint = descriptorFingerprint(descriptor);
             if (!fingerprint || !fingerprintsEqual(fingerprint, reference.fingerprint)) {
                 fs.closeSync(descriptor);
-                return { reference, descriptor: null, reason: 'source-changed' };
+                return {
+                    reference,
+                    descriptor: null,
+                    reason: fingerprintsDifferOnlyByDevice(fingerprint, reference.fingerprint)
+                        ? 'source-device-changed'
+                        : 'source-changed'
+                };
             }
             return { reference, descriptor, fingerprint, reason: null };
         } catch (error) {
@@ -1440,10 +1471,22 @@ async function startServerLocked(
             referenceMetadataFlushTimes.set(hash, now);
         }
     };
-    const sanitizedReferenceEntry = (hash, reference, inspection = null) => {
-        const checked = inspection || inspectBlobReference(hash);
+    const applyKnownReferenceHealth = (reference, inspection) => {
+        if (!reference || !inspection) return false;
+        const available = inspection.reason === null;
+        const reason = available ? null : inspection.reason;
+        if (reference.lastKnownAvailable === available &&
+            reference.lastKnownReason === reason) return false;
+        reference.lastKnownAvailable = available;
+        reference.lastKnownReason = reason;
+        return true;
+    };
+    const sanitizedReferenceEntry = (hash, reference, inspection = null, { passive = false } = {}) => {
+        const checked = passive ? null : (inspection || inspectBlobReference(hash));
         const managed = fs.existsSync(blobPath(hash));
-        const available = managed || checked.reason === null;
+        const available = managed || (passive
+            ? reference.lastKnownAvailable !== false
+            : checked.reason === null);
         const broken = !managed && !available;
         return {
             hash,
@@ -1456,7 +1499,9 @@ async function startServerLocked(
             referenced: true,
             available,
             broken,
-            reason: broken ? checked.reason : null
+            reason: broken
+                ? (passive ? reference.lastKnownReason : checked.reason) || 'source-unavailable'
+                : null
         };
     };
 
@@ -1813,6 +1858,10 @@ async function startServerLocked(
         for (const job of recoveryJobs.values()) {
             if (['queued', 'scanning'].includes(job.state)) job.controller?.abort?.();
         }
+        for (const entry of referenceRevalidations.values()) entry.controller.abort();
+        for (const queued of referenceRevalidationQueue.splice(0)) {
+            queued.reject(Object.assign(new Error('cancelled'), { code: 'ABORT_ERR' }));
+        }
         recoveryJobs.clear();
         try { writeReferenceCatalog(); } catch (error) {
             console.warn('[Storage] Could not flush file reference catalog:', error?.code || 'error');
@@ -1957,7 +2006,9 @@ async function startServerLocked(
                     origin: 'owned',
                     spaceKey: normalizeSpaceKey(job.spaceKey),
                     createdAt: Number.isFinite(previous?.createdAt) ? previous.createdAt : now,
-                    lastAccessAt: now
+                    lastAccessAt: now,
+                    lastKnownAvailable: true,
+                    lastKnownReason: null
                 };
                 writeReferenceCatalog();
                 referenceMetadataFlushTimes.delete(hash);
@@ -2117,6 +2168,70 @@ async function startServerLocked(
             }
         }
     };
+    const drainReferenceRevalidationQueue = () => {
+        while (!referenceStateStopped &&
+            activeReferenceRevalidations < MAX_REFERENCE_REVALIDATIONS &&
+            referenceRevalidationQueue.length > 0) {
+            const queued = referenceRevalidationQueue.shift();
+            activeReferenceRevalidations++;
+            Promise.resolve()
+                .then(() => queued.operation(queued.entry.controller))
+                .then(queued.resolve, queued.reject)
+                .finally(() => {
+                    activeReferenceRevalidations--;
+                    drainReferenceRevalidationQueue();
+                });
+        }
+    };
+    const queueReferenceRevalidation = (hash, operation) => {
+        const existing = referenceRevalidations.get(hash);
+        if (existing) return existing.promise;
+        const entry = { controller: new AbortController(), promise: null };
+        entry.promise = new Promise((resolve, reject) => {
+            referenceRevalidationQueue.push({ entry, operation, resolve, reject });
+            drainReferenceRevalidationQueue();
+        }).finally(() => {
+            if (referenceRevalidations.get(hash) === entry) referenceRevalidations.delete(hash);
+        });
+        referenceRevalidations.set(hash, entry);
+        return entry.promise;
+    };
+    const revalidateBlobReference = (hash) => queueReferenceRevalidation(
+        hash,
+        async (controller) => {
+            if (controller.signal.aborted || referenceStateStopped) throw recoveryAbortError();
+            const reference = blobReferences[hash];
+            if (!reference || fs.existsSync(blobPath(hash))) return false;
+            const sourcePath = safeReferencePath(reference.sourcePath);
+            if (!sourcePath || sourcePath !== reference.sourcePath) return false;
+            const fingerprint = { ...reference.fingerprint };
+            const job = {
+                controller,
+                hashesBySize: new Map([[reference.size, new Set([hash])]]),
+                unknownHashes: new Set(),
+                hashedFiles: 0,
+                hashedBytes: 0,
+                updatedAt: Date.now()
+            };
+            const candidate = await hashRecoveryCandidate(job, sourcePath);
+            if (!candidate || candidate.hash !== hash || candidate.size !== reference.size ||
+                controller.signal.aborted || referenceStateStopped) return false;
+
+            // Another ingest or recovery may have replaced this record while
+            // the full-file hash was running. Only repair the exact catalog
+            // generation we inspected. A matching SHA-256 makes metadata-only
+            // ctime drift and an exact replacement at the retained path safe
+            // to adopt without weakening the descriptor checks used for reads.
+            const current = blobReferences[hash];
+            if (!current || current.sourcePath !== sourcePath ||
+                !fingerprintsEqual(current.fingerprint, fingerprint)) return false;
+            current.fingerprint = candidate.fingerprint;
+            current.lastAccessAt = Date.now();
+            writeReferenceCatalog();
+            referenceMetadataFlushTimes.delete(hash);
+            return true;
+        }
+    );
     const restoreStagedRecoveryTarget = (job, hash, staged) => {
         job.targets.set(hash, staged.target);
         if (staged.target.size === null) {
@@ -2189,7 +2304,9 @@ async function startServerLocked(
                 origin: 'owned',
                 spaceKey: normalizeSpaceKey(previous?.spaceKey),
                 createdAt: Number.isFinite(previous?.createdAt) ? previous.createdAt : now,
-                lastAccessAt: now
+                lastAccessAt: now,
+                lastKnownAvailable: true,
+                lastKnownReason: null
             };
             applied.push({ hash, previous, staged });
             if (match) match.storageKind = 'reference';
@@ -3005,7 +3122,8 @@ async function startServerLocked(
     app.get('/api/storage/blobs/stats', (req, res) => {
         try {
             const includeDetails = req.query.details === '1' || req.query.details === 'true';
-            const cacheKey = includeDetails ? 'details' : 'summary';
+            const passive = req.query.passive === '1' || req.query.passive === 'true';
+            const cacheKey = `${includeDetails ? 'details' : 'summary'}:${passive ? 'passive' : 'verify'}`;
             const cached = blobStatsCache.get(cacheKey);
             if (cached && Date.now() - cached.at < 2000) return res.json(cached.value);
             const byOrigin = {
@@ -3037,8 +3155,18 @@ async function startServerLocked(
 
             // References include only sanitized state. Absolute source paths
             // and descriptor fingerprints never cross the storage boundary.
+            let referenceHealthChanged = false;
             const references = Object.entries(blobReferences)
-                .map(([hash, reference]) => sanitizedReferenceEntry(hash, reference));
+                .map(([hash, reference]) => {
+                    if (passive) {
+                        return sanitizedReferenceEntry(hash, reference, null, { passive: true });
+                    }
+                    const inspection = inspectBlobReference(hash);
+                    referenceHealthChanged = applyKnownReferenceHealth(reference, inspection)
+                        || referenceHealthChanged;
+                    return sanitizedReferenceEntry(hash, reference, inspection);
+                });
+            if (referenceHealthChanged) writeReferenceCatalog();
             const availableReferences = references.filter((entry) =>
                 entry.available && entry.storageKind === 'reference');
             const brokenReferences = references.filter((entry) => entry.broken);
@@ -3531,6 +3659,7 @@ async function startServerLocked(
     };
 
     app.get('/api/storage/blob/:hash/status', (req, res) => {
+        res.set('Cache-Control', 'no-store');
         const { hash } = req.params;
         if (!isValidHash(hash)) return res.status(400).json({ error: 'Invalid hash' });
         if (fs.existsSync(blobPath(hash))) {
@@ -3559,21 +3688,192 @@ async function startServerLocked(
                 reason: 'not-found'
             });
         }
-        res.json(sanitizedReferenceEntry(hash, reference));
+        const passive = req.query.passive === '1' || req.query.passive === 'true';
+        if (passive) {
+            return res.json(sanitizedReferenceEntry(hash, reference, null, { passive: true }));
+        }
+        const inspection = inspectBlobReference(hash);
+        if (applyKnownReferenceHealth(reference, inspection)) writeReferenceCatalog();
+        res.json(sanitizedReferenceEntry(hash, reference, inspection));
+    });
+
+    // Explicitly revalidate one retained local source against its content
+    // address. Ordinary HEAD/status probes remain passive, while startup and
+    // recovery code can repair harmless filesystem metadata drift before it
+    // incorrectly falls back to an offline peer provider.
+    app.post('/api/storage/blob/:hash/revalidate', async (req, res) => {
+        res.set('Cache-Control', 'no-store');
+        const { hash } = req.params;
+        if (!isValidHash(hash)) return res.status(400).json({ error: 'Invalid hash' });
+        if (fs.existsSync(blobPath(hash))) {
+            const metadata = blobMetadata[hash] || {};
+            return res.json({
+                hash,
+                size: fs.statSync(blobPath(hash)).size,
+                storageKind: 'copy',
+                referenced: false,
+                available: true,
+                broken: false,
+                reason: null,
+                origin: normalizeOrigin(metadata.origin),
+                spaceKey: normalizeSpaceKey(metadata.spaceKey),
+                repaired: false
+            });
+        }
+        const before = inspectBlobReference(hash);
+        if (!before.reference) {
+            return res.json({
+                hash,
+                size: null,
+                storageKind: 'missing',
+                referenced: false,
+                available: false,
+                broken: false,
+                reason: 'not-found',
+                repaired: false
+            });
+        }
+        let repaired = false;
+        if (before.reason === 'source-changed' || before.reason === 'source-device-changed') {
+            try {
+                repaired = await revalidateBlobReference(hash);
+            } catch (error) {
+                if (error?.code !== 'ABORT_ERR') {
+                    console.warn('[Storage] Referenced blob revalidation failed:',
+                        error?.code || error?.name || 'error');
+                }
+            }
+        }
+        const reference = blobReferences[hash];
+        if (!reference) {
+            return res.json({
+                hash,
+                size: null,
+                storageKind: 'missing',
+                referenced: false,
+                available: false,
+                broken: false,
+                reason: 'not-found',
+                repaired: false
+            });
+        }
+        const inspection = inspectBlobReference(hash);
+        if (applyKnownReferenceHealth(reference, inspection)) writeReferenceCatalog();
+        return res.json({
+            ...sanitizedReferenceEntry(hash, reference, inspection),
+            repaired
+        });
+    });
+
+    // Remove only Grid's managed copy and/or private reference record. A
+    // retained source path is metadata: this endpoint never deletes the user's
+    // original file outside grid_data. Higher layers must show usage impact and
+    // obtain confirmation before calling this destructive primitive.
+    app.delete('/api/storage/blob/:hash', (req, res) => {
+        res.set('Cache-Control', 'no-store');
+        const { hash } = req.params;
+        if (!isValidHash(hash)) return res.status(400).json({ error: 'Invalid hash' });
+        const requestedProfileId = req.get('x-grid-profile-id');
+        if (requestedProfileId !== undefined &&
+            !/^[A-Za-z0-9]{1,128}$/.test(requestedProfileId)) {
+            return res.status(400).json({ error: 'Invalid profile id' });
+        }
+        let persistedReferences;
+        try {
+            persistedReferences = collectPersistedBlobReferences();
+        } catch (error) {
+            console.error('[Storage] Local blob deletion reference scan failed:', error);
+            return res.status(500).json({
+                error: 'Could not verify persisted blob references'
+            });
+        }
+        const activePrefix = requestedProfileId
+            ? `profile_${requestedProfileId}_`
+            : null;
+        const protectedDocuments = [...(persistedReferences.get(hash) || [])]
+            .filter((filename) => !activePrefix || !filename.startsWith(activePrefix));
+        if (protectedDocuments.length > 0) {
+            return res.status(409).json({
+                success: false,
+                deleted: false,
+                protectedByOtherProfiles: true,
+                protectedUsageCount: protectedDocuments.length,
+                error: 'This local file is still used by another profile on this device'
+            });
+        }
+        const filePath = blobPath(hash);
+        const hadCopy = fs.existsSync(filePath);
+        const hadReference = !!blobReferences[hash];
+        let freedBytes = 0;
+        try {
+            if (hadCopy) {
+                freedBytes = fs.statSync(filePath).size;
+                fs.unlinkSync(filePath);
+                delete blobMetadata[hash];
+                blobMetadataFlushTimes.delete(hash);
+                writeJsonAtomic(BLOB_METADATA_FILE, blobMetadata);
+            }
+            if (hadReference) {
+                delete blobReferences[hash];
+                referenceMetadataFlushTimes.delete(hash);
+                writeReferenceCatalog();
+            }
+            invalidateRollbackGeneration(hash);
+            invalidateBlobStats();
+            return res.json({
+                success: true,
+                deleted: hadCopy || hadReference,
+                deletedCopy: hadCopy,
+                deletedReference: hadReference,
+                freedBytes
+            });
+        } catch (error) {
+            console.error('[Storage] Local blob deletion failed:', error);
+            return res.status(500).json({ error: 'Could not delete Grid local file data' });
+        }
     });
 
     // GET also answers HEAD (Express dispatches HEAD to GET handlers). Managed
     // copies retain sendFile's range handling; when no copy exists, a validated
     // descriptor for the private reference is streamed instead.
-    app.get('/api/storage/blob/:hash', (req, res) => {
+    app.get('/api/storage/blob/:hash', async (req, res) => {
         const { hash } = req.params;
         const preview = req.query.preview === '1';
         if (!isValidHash(hash)) return res.status(400).json({ error: 'Invalid hash' });
         if (!fs.existsSync(blobPath(hash))) {
-            const inspection = openBlobReference(hash);
+            let inspection = openBlobReference(hash);
+            // A mount/device renumber or metadata-only ctime update can
+            // invalidate a reference even though its bytes are unchanged.
+            // A real GET already asks Grid to read this exact retained file, so
+            // re-hash just that source (never its directory) and repair the
+            // fingerprint only after SHA-256 proves the content still matches.
+            // HEAD/status probes remain side-effect free and keep reporting the
+            // reference as unavailable until a user-visible read or an explicit
+            // recovery search revalidates it.
+            if (req.method !== 'HEAD' && inspection.descriptor === null &&
+                (inspection.reason === 'source-device-changed' ||
+                    inspection.reason === 'source-changed')) {
+                try {
+                    await revalidateBlobReference(hash);
+                    inspection = openBlobReference(hash);
+                } catch (error) {
+                    if (error?.code !== 'ABORT_ERR') {
+                        console.warn('[Storage] Referenced blob revalidation failed:',
+                            error?.code || error?.name || 'error');
+                    }
+                }
+            }
+            if (inspection.reference && applyKnownReferenceHealth(inspection.reference, inspection)) {
+                try { writeReferenceCatalog(); } catch (error) {
+                    console.error('[Storage] Could not persist retained-file health:', error);
+                }
+            }
             if (inspection.descriptor === null) {
                 const status = inspection.reference ? 410 : 404;
-                return res.status(status).json({
+                // 404 and 410 are cacheable by HTTP clients. Blob availability
+                // is intentionally mutable, so a missing response must not
+                // survive recovery or a later peer transfer.
+                return res.status(status).set('Cache-Control', 'no-store').json({
                     error: inspection.reference ? 'Referenced source is unavailable' : 'Blob not found',
                     reason: inspection.reference ? inspection.reason : 'not-found'
                 });
@@ -3597,7 +3897,9 @@ async function startServerLocked(
         // hidden file and 404s the blob.
         res.sendFile(hash, { root: BLOB_DIR, acceptRanges: true }, (err) => {
             if (err && !res.headersSent) {
-                res.status(err.status || 500).json({ error: 'Blob read failed' });
+                res.set('Cache-Control', 'no-store')
+                    .status(err.status || 500)
+                    .json({ error: 'Blob read failed' });
             }
         });
     });

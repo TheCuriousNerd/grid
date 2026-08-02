@@ -1090,7 +1090,19 @@ export class ComponentRuntimeManager {
         record.destroyed = false;
 
         if (component.enabled === false) {
-            if (record.runtime) this._destroyRuntime(record);
+            const replicationIdentity = record.replicationIdentity
+                || this._replicationIdentity(record);
+            if (record.runtime || record.replicationDisposer) this._destroyRuntime(record);
+            // Disabled is authored configuration, not a transient runtime
+            // replacement. Discard its live transport checkpoint so enabling
+            // the component again starts from authored defaults (including
+            // autoplay) instead of restoring a stale stopped/paused baseline.
+            if (replicationIdentity) {
+                try { this.replication?.forgetIdentity?.(replicationIdentity); } catch {
+                    // A missing or concurrently replaced identity is already
+                    // equivalent to the desired disabled state.
+                }
+            }
             record.snapshot = snapshot;
             record.status = { state: 'disabled', message: '' };
             return;

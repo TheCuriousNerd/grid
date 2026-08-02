@@ -1900,7 +1900,14 @@ export class FileManager {
         if (!hash) return false;
         if (this.blobsByHash.has(hash)) return true;
         const storage = this.grid.modules.get('core.storage');
-        return !!(await storage?.api?.hasBlob?.(hash));
+        if (await storage?.api?.hasBlob?.(hash)) return true;
+        // Retained originals are guarded by descriptor fingerprints. macOS can
+        // change ctime for metadata-only operations, and restoring the exact
+        // bytes at the same path can legitimately change the inode. Re-hash
+        // only this already-authorized source through the bounded backend path
+        // before deciding the content must come from a peer.
+        const revalidated = await storage?.api?.revalidateBlobReference?.(hash);
+        return revalidated?.available === true;
     }
 
     async getLocalStorageStatus(hash) {
@@ -2315,7 +2322,7 @@ export class FileManager {
                         size: transfer.size,
                         chunkSize,
                         session: transfer.partialSession,
-                        origin: 'remote',
+                        origin: transfer.storageOrigin || 'remote',
                         spaceKey: transfer.spaceKey
                     },
                     null,
@@ -2637,6 +2644,9 @@ export class FileManager {
         const isBlocked = (key) => this._isBlockedTransferPeer(
             network?.api?.getPeerByPublicKey?.(key)?.id || null, key);
         const blocked = !!provider && isBlocked(provider);
+        const currentUserKey = this.grid.modules.get('core.users')?.api
+            ?.getCurrentUser?.()?.publicKey || null;
+        const locallyOwned = !!provider && provider === currentUserKey;
         // `options.providers` carries the peers a previous attempt has not tried
         // yet, so walking the list never restarts from a peer that just declined.
         const candidates = blocked
@@ -2659,23 +2669,31 @@ export class FileManager {
         const providerPeer = selected[0]?.peer || null;
         const sourceProvider = selected[0]?.key || provider;
         const sourceSpace = this._getTransferSpaceBinding();
+        const locallyOwnedLayer = sourceSpace?.type === 'personal' &&
+            sourceSpace.ownerPublicKey === currentUserKey;
         if (!sourceSpace || !network?.api?.sendSignedToPeer || !providerPeer) {
             await this._releaseDownloadReservation(hash);
             if (!startIsActive()) return { ok: false, reason: 'cancelled' };
             starting.state = 'unavailable';
-            starting.error = blocked ? 'provider-blocked' : 'provider-unreachable';
+            starting.error = blocked
+                ? 'provider-blocked'
+                : (locallyOwned ? 'owned-file-unavailable' : 'provider-unreachable');
             starting.updatedAt = Date.now();
             updateStartingVisualState('unavailable');
             // A provider that is merely offline is a wait, not a failure: park
             // the request so it resumes by itself once that identity connects.
-            if (!blocked && sourceSpace) {
+            if (!blocked && !locallyOwned && sourceSpace) {
                 this._recordProviderWait(
                     hash, starting.fileIds, provider, candidates, automatic);
             }
             if (!automatic) ui?.api?.showNotification?.(
                 blocked
                     ? 'File provider is blocked'
-                    : 'File provider is offline — Grid will retry when they reconnect', 3000);
+                    : (locallyOwned
+                        ? 'This is your file, but its local bytes are unavailable. Use Find Missing Files to restore it.'
+                        : (locallyOwnedLayer
+                            ? 'This file is in your space, but Grid has no retained local copy and the original uploader is offline. Grid will retry, or use Find Missing Files to restore it now.'
+                            : 'File provider is offline — Grid will retry when they reconnect')), 4000);
             this._emit('transfer-unavailable', {
                 ...this._snapshotTransfer(starting),
                 reason: starting.error
@@ -2708,6 +2726,7 @@ export class FileManager {
                 .filter((key) => !selectedKeys.has(key)),
             providerPeerId: providerPeer.id,
             sourceSpace,
+            storageOrigin: this._downloadStorageOrigin(sourceSpace),
             automatic,
             state: 'queued',
             error: null,
@@ -2830,7 +2849,10 @@ export class FileManager {
             lastProgressEventAt: 0,
             timer: null,
             controller: new AbortController(),
-            partialSession: partial.session || crypto.randomUUID()
+            partialSession: partial.session || crypto.randomUUID(),
+            storageOrigin: partial.origin === 'owned'
+                ? 'owned'
+                : this._downloadStorageOrigin(this._getTransferSpaceBinding())
         };
         this.transfers.set(requestId, transfer);
         this.transfersByHash.set(hash, transfer);
@@ -3147,7 +3169,7 @@ export class FileManager {
             throw new Error('completed local file is no longer available');
         } else if (!alreadyStored && storage?.api?.finalizePartial) {
             const result = await storage.api.finalizePartial(transfer.hash, {
-                origin: 'remote', spaceKey: transfer.spaceKey,
+                origin: transfer.storageOrigin || 'remote', spaceKey: transfer.spaceKey,
                 session: transfer.partialSession
             }, transfer.controller?.signal);
             stored = result === true || result?.success === true || result?.ok === true;
@@ -3167,7 +3189,7 @@ export class FileManager {
             if (actual !== transfer.hash) throw new Error('hash mismatch');
             const blob = new Blob([buffer]);
             stored = !!(await storage?.api?.saveBlob?.(transfer.hash, blob, {
-                origin: 'remote', spaceKey: transfer.spaceKey
+                origin: transfer.storageOrigin || 'remote', spaceKey: transfer.spaceKey
             }));
             if (!stored) throw new Error('failed to persist completed file');
             // Only fallback storage retains the assembled browser Blob.
@@ -4172,6 +4194,20 @@ export class FileManager {
         });
     }
 
+    // Bytes retained by the owner of a personal layer are durable layer data,
+    // even when another identity originally uploaded them. Keep the manifest's
+    // uploader/capability intact for authorization, but classify the local
+    // copy as owned so cache cleanup cannot erase content the host persists.
+    _downloadStorageOrigin(spaceBinding) {
+        const binding = this._normalizeTransferSpaceBinding(spaceBinding);
+        const currentUserKey = this.grid.modules.get('core.users')?.api
+            ?.getCurrentUser?.()?.publicKey || null;
+        return binding?.type === 'personal' && !!currentUserKey &&
+            binding.ownerPublicKey === currentUserKey
+            ? 'owned'
+            : 'remote';
+    }
+
     // Content-addressed storage means every downloader is also a seed. A peer
     // that is standing in the same space as the requester may serve a plain
     // file hash that space contains, so a room's content survives its uploader
@@ -4648,7 +4684,7 @@ export class FileManager {
         // before reading and never prefer a viewer-created memory Blob over
         // the backend's descriptor/fingerprint validation.
         if (storage?.api?.getBlobStatus) {
-            const status = await storage.api.getBlobStatus(hash);
+            const status = await storage.api.getBlobStatus(hash, { verifyReference: true });
             if (status?.referenced === true) {
                 referenceRead = true;
                 memory = null;
@@ -4681,7 +4717,7 @@ export class FileManager {
         // receives them. If a managed copy appeared concurrently, reject this
         // one range and let the next request read that stable copy instead.
         if (referenceRead) {
-            const after = await storage.api.getBlobStatus(hash);
+            const after = await storage.api.getBlobStatus(hash, { verifyReference: true });
             if (after?.referenced !== true || after?.available !== true ||
                 after?.broken === true || after?.storageKind !== 'reference') return null;
         }
@@ -5149,15 +5185,253 @@ export class FileManager {
         });
     }
 
+    _valueContainsFileHash(value, hash, seen = new Set()) {
+        if (!value || typeof value !== 'object' || seen.has(value)) return false;
+        seen.add(value);
+        if (value.hash === hash) return true;
+        for (const child of Object.values(value)) {
+            if (this._valueContainsFileHash(child, hash, seen)) return true;
+        }
+        return false;
+    }
+
+    // Return user-facing, path-free places that still depend on one content
+    // hash. This is deliberately read-only: deletion confirmation can explain
+    // the impact without loading an inactive layer or touching retained paths.
+    async inspectFileUsage(hash) {
+        if (!this._isValidHash(hash)) return [];
+        const usages = [];
+        const keys = new Set();
+        const add = (usage) => {
+            if (!usage?.label) return;
+            const key = usage.key || [usage.kind, usage.layerId, usage.objectId, usage.label].join(':');
+            if (keys.has(key)) return;
+            keys.add(key);
+            const { key: _key, ...publicUsage } = usage;
+            usages.push(publicUsage);
+        };
+        const spaces = this.grid.modules.get('core.spaces')?.manager;
+        const layerName = (layerId, snapshot = null) =>
+            spaces?.layerInfo?.get?.(Number(layerId))?.name
+            || snapshot?.layerInfo?.name
+            || (Number(layerId) === -1 ? 'Public Plaza' : `Layer ${layerId}`);
+        const addSpaceRecord = (record, layerId, snapshot, source = 'saved') => {
+            if (!this._valueContainsFileHash(record, hash)) return;
+            const objectId = record?.id || record?.data?.id || record?.objectId || null;
+            const objectName = record?.data?.name || record?.name
+                || (objectId ? `Object ${String(objectId).slice(0, 8)}` : 'Space component');
+            const spaceName = layerName(layerId, snapshot);
+            add({
+                kind: 'space',
+                layerId: Number(layerId),
+                spaceName,
+                objectId,
+                objectName,
+                source,
+                label: `${spaceName} — ${objectName}`,
+                key: `space:${layerId}:${objectId || objectName}`
+            });
+        };
+
+        for (const [rawLayerId, snapshot] of Object.entries(spaces?.persistedState?.layers || {})) {
+            const layerId = Number(rawLayerId);
+            for (const entity of snapshot?.entities || []) {
+                addSpaceRecord(entity, layerId, snapshot, 'saved');
+            }
+            for (const component of snapshot?.components || []) {
+                addSpaceRecord(component, layerId, snapshot, 'saved');
+            }
+        }
+        for (const entity of this.grid.modules.get('core.entities')?.api?.getAll?.() || []) {
+            if (!this._valueContainsFileHash(entity?.data, hash)) continue;
+            const layerId = spaces?.getEntityLayer?.(entity.id)
+                ?? spaces?.activeLayer
+                ?? 0;
+            addSpaceRecord({ id: entity.id, data: entity.data }, layerId,
+                spaces?._getPersistedLayerSnapshot?.(layerId), 'live');
+        }
+
+        const inventory = this.grid.modules.get('core.inventory')?.manager;
+        const walkInventory = (items, names = []) => {
+            for (const item of items || []) {
+                const nextNames = [...names, item?.name || 'Unnamed item'];
+                if (item?.isDirectory) {
+                    walkInventory(item.children, nextNames);
+                } else if (this._valueContainsFileHash(item, hash)) {
+                    add({
+                        kind: 'inventory',
+                        objectId: item.cid || null,
+                        objectName: item.name || 'Inventory item',
+                        label: `Inventory — ${nextNames.join(' › ')}`,
+                        key: `inventory:${item.cid || nextNames.join('/')}`
+                    });
+                }
+            }
+        };
+        walkInventory(inventory?.items || []);
+
+        const storage = this.grid.modules.get('core.storage')?.api;
+        const filenames = await storage?.listFiles?.() || [];
+        for (const filename of filenames.filter((name) =>
+            /^object_templates_[A-Za-z0-9]*\.json$/.test(name)
+            || /^world_saves_[A-Za-z0-9]*\.json$/.test(name))) {
+            const document = await storage.readFile(filename).catch(() => null);
+            if (!this._valueContainsFileHash(document, hash)) continue;
+            const kind = filename.startsWith('object_templates_') ? 'prefab' : 'world-save';
+            add({
+                kind,
+                objectId: filename,
+                objectName: kind === 'prefab' ? 'Prefab library' : 'World saves',
+                label: kind === 'prefab' ? 'Prefab library' : 'World saves',
+                key: `${kind}:${filename}`
+            });
+        }
+        return usages.sort((left, right) => left.label.localeCompare(right.label));
+    }
+
+    async inspectFileDeletion(files = []) {
+        const normalized = [];
+        const seen = new Set();
+        for (const file of files || []) {
+            const hash = typeof file === 'string' ? file : file?.hash;
+            if (!this._isValidHash(hash) || seen.has(hash)) continue;
+            seen.add(hash);
+            normalized.push({
+                hash,
+                name: typeof file?.name === 'string' && file.name.trim()
+                    ? file.name.trim()
+                    : `File ${hash.slice(0, 8)}`
+            });
+        }
+        return await Promise.all(normalized.map(async (file) => ({
+            ...file,
+            usages: await this.inspectFileUsage(file.hash)
+        })));
+    }
+
+    _inventoryRecordsForHashes(hashes) {
+        const wanted = hashes instanceof Set ? hashes : new Set(hashes || []);
+        if (!wanted.size) return [];
+        const wantedHashes = [...wanted];
+        const records = [];
+        const walk = (items, path = []) => {
+            for (const item of items || []) {
+                if (!item || typeof item !== 'object') continue;
+                if (item.isDirectory) {
+                    walk(item.children, [...path, item.cid]);
+                    continue;
+                }
+                if (!wantedHashes.some((hash) => this._valueContainsFileHash(item, hash))) continue;
+                records.push({ cid: item.cid, path: [...path], meta: item });
+            }
+        };
+        walk(this.grid.modules.get('core.inventory')?.manager?.items || []);
+        return records;
+    }
+
+    async _removeMissingInventoryReferences(hashes) {
+        const inventory = this.grid.modules.get('core.inventory')?.manager;
+        if (typeof inventory?.removeRecords !== 'function') return 0;
+        const records = this._inventoryRecordsForHashes(hashes);
+        return records.length ? await inventory.removeRecords(records) : 0;
+    }
+
+    _fileDeletionPrompt(impact, scope = 'local') {
+        const usageCount = impact.reduce((sum, file) => sum + file.usages.length, 0);
+        const names = impact.map((file) => `“${file.name}”`).join(', ');
+        const heading = scope === 'inventory'
+            ? `Remove ${names} from Inventory?`
+            : scope === 'missing'
+                ? `Remove ${names} from Grid?`
+                : `Delete Grid's local copy of ${names}?`;
+        const scopeText = scope === 'inventory'
+            ? 'Placed objects and local file data will stay where they are.'
+            : scope === 'missing'
+                ? 'Matching Inventory entries and Grid-managed local data will be removed. Space objects, Prefabs, and world saves stay in place and remain missing. This never deletes the original file outside Grid.'
+                : 'This never deletes the original file outside Grid. The usages below will become missing until the file is recovered or downloaded again.';
+        const lines = [heading, '', scopeText];
+        if (usageCount) {
+            lines.push('', `Used in ${usageCount} place${usageCount === 1 ? '' : 's'}:`);
+            const labels = impact.flatMap((file) => file.usages.map((usage) => usage.label));
+            for (const label of labels.slice(0, 12)) lines.push(`• ${label}`);
+            if (labels.length > 12) lines.push(`• …and ${labels.length - 12} more`);
+        } else {
+            lines.push('', 'No Inventory item, space object, Prefab, or world save currently refers to it.');
+        }
+        return lines.join('\n');
+    }
+
+    async confirmFileDeletion(files, { scope = 'local' } = {}) {
+        const impact = await this.inspectFileDeletion(files);
+        if (!impact.length) return { confirmed: false, impact };
+        if (typeof globalThis.confirm !== 'function') return { confirmed: false, impact };
+        return {
+            confirmed: globalThis.confirm(this._fileDeletionPrompt(impact, scope)) === true,
+            impact
+        };
+    }
+
+    async deleteLocalFiles(files, { scope = 'local', confirmed = false } = {}) {
+        const review = confirmed
+            ? { confirmed: true, impact: await this.inspectFileDeletion(files) }
+            : await this.confirmFileDeletion(files, { scope });
+        if (!review.confirmed) return { cancelled: true, deleted: 0, impact: review.impact };
+        const storage = this.grid.modules.get('core.storage')?.api;
+        if (typeof storage?.deleteBlob !== 'function') {
+            throw new Error('Local file deletion is unavailable');
+        }
+        const results = [];
+        for (const file of review.impact) {
+            const result = await storage.deleteBlob(file.hash);
+            results.push({ hash: file.hash, ...result });
+            if (result?.success) {
+                this.blobsByHash.delete(file.hash);
+                for (const tracked of this.files.values()) {
+                    if (tracked?.hash !== file.hash) continue;
+                    delete tracked.blob;
+                    delete tracked.file;
+                    delete tracked.entry;
+                    delete tracked.preparedStorage;
+                }
+                for (const entity of this.grid.modules.get('core.entities')?.api?.getAll?.() || []) {
+                    if (entity?.type === 'core:file' && entity.data?.hash === file.hash) {
+                        entity.applyMissingFileState?.('remote');
+                    }
+                }
+            }
+        }
+        const removableHashes = new Set(results
+            .filter((result) => result.success)
+            .map((result) => result.hash));
+        const removedInventoryItems = scope === 'missing'
+            ? await this._removeMissingInventoryReferences(removableHashes)
+            : 0;
+        const deleted = results.filter((result) => result.success && result.deleted).length;
+        this._emit('storage-changed', { reason: 'local-delete', hashes: review.impact.map((file) => file.hash) });
+        this._emit('local-files-deleted', {
+            deleted,
+            removedInventoryItems,
+            results,
+            impact: review.impact
+        });
+        return {
+            cancelled: false,
+            deleted,
+            removedInventoryItems,
+            results,
+            impact: review.impact
+        };
+    }
+
     // List every content hash the active profile still knows about but cannot
     // currently read. Metadata comes from live entities, inventory, persisted
     // spaces, templates, and saves; the backend catalog contributes broken
     // reference records even when their last manifest is not currently loaded.
     // Results are deliberately path-free and deduplicated by content hash.
-    async listMissingFiles() {
+    async listMissingFiles({ verifyReferences = false } = {}) {
         const storage = this.grid.modules.get('core.storage')?.api;
         const [catalog, metadataByHash] = await Promise.all([
-            storage?.getBlobStats?.({ details: true }) || null,
+            storage?.getBlobStats?.({ details: true, verifyReferences }) || null,
             this._collectLocalStorageMetadata(storage)
         ]);
         const statusByHash = new Map();
@@ -5217,7 +5491,9 @@ export class FileManager {
         // manifest.
         if (!catalog && typeof storage?.getBlobStatus === 'function') {
             await Promise.all([...metadataByHash.keys()].map(async (hash) => {
-                const status = await storage.getBlobStatus(hash);
+                const status = await storage.getBlobStatus(hash, {
+                    verifyReference: verifyReferences
+                });
                 if (status) mergeStatus({ hash, ...status }, {
                     referenceRecord: status.referenced === true
                 });
@@ -5824,7 +6100,7 @@ export class FileManager {
     // alive (spaces, inventories, and explicit world saves).
     async listLocalStorageFiles() {
         const storage = this.grid.modules.get('core.storage')?.api;
-        const catalog = await storage?.getBlobStats?.({ details: true });
+        const catalog = await storage?.getBlobStats?.({ details: true, verifyReferences: true });
         if (!catalog) return [];
 
         const metadataByHash = await this._collectLocalStorageMetadata(storage);
