@@ -70,6 +70,11 @@ class FakeNode {
 }
 
 test('core.feedback opens its hosted form through the Grid browser', async (t) => {
+    assert.equal(
+        FEEDBACK_URL,
+        'https://feedback.gridzero.dev/access?code=cyber'
+    );
+
     const previousDocument = globalThis.document;
     const head = new FakeNode('head');
     head.isConnected = true;
