@@ -247,8 +247,10 @@ unattended conversion exists, migrate it (`legacy` console command; other
 modules may register their own entries and they survive a core.legacy reload).
 `core.update` fronts the backend's loopback-only `/api/update` routes.
 `core.feedback` is a non-essential, isolated alpha surface: it registers one
-managed circular widget and one non-placeable managed window and submits only
-through the guarded `/api/feedback` server route.
+managed circular widget that opens `https://feedback.gridzero.dev/` through
+`core.browser`. The hosted form submits to its own same-origin guarded service;
+Grid's local `/api/feedback` routes remain only for compatibility with direct
+API callers and are not the launcher submission path.
 Do not reorder it casually. `browser` sits near the end of the creator/content
 group because it registers a window kind and a console command, and its
 placed-panel owner gate reads `core.users`. `desktops` follows it because Screen

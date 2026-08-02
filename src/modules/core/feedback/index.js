@@ -1,7 +1,4 @@
-import { FeedbackManager } from './FeedbackManager.js';
-import { createFeedbackPanel } from './FeedbackPanel.js';
-
-export const FEEDBACK_WINDOW_KIND = 'core.feedback:form';
+export const FEEDBACK_URL = 'https://feedback.gridzero.dev/';
 export const FEEDBACK_WIDGET_KIND = 'core.feedback:launcher';
 export const FEEDBACK_WIDGET_ID = 'core.feedback:launcher';
 
@@ -43,120 +40,6 @@ function installStyles(ctx) {
             outline-offset:3px;
         }
         .grid-feedback-launcher svg { width:23px;height:23px;pointer-events:none; }
-
-        .grid-feedback {
-            display:flex;
-            flex-direction:column;
-            gap:12px;
-            color:#e7eaf0;
-        }
-        .grid-feedback__intro {
-            margin:0;
-            color:#c6cad4;
-            line-height:1.5;
-        }
-        .grid-feedback__notice {
-            display:flex;
-            align-items:center;
-            justify-content:space-between;
-            gap:10px;
-            min-height:20px;
-            padding:9px 11px;
-            border:1px solid rgba(255,255,255,.12);
-            border-radius:7px;
-            background:rgba(255,255,255,.04);
-            color:#cbd5e1;
-        }
-        .grid-feedback__notice[data-tone="success"] {
-            color:#b8f7d4;
-            border-color:rgba(94,230,168,.34);
-            background:rgba(94,230,168,.07);
-        }
-        .grid-feedback__notice[data-tone="warning"] {
-            color:#ffdda1;
-            border-color:rgba(255,189,102,.35);
-            background:rgba(255,189,102,.07);
-        }
-        .grid-feedback__notice[data-tone="danger"] {
-            color:#ffb1b1;
-            border-color:rgba(255,102,102,.38);
-            background:rgba(255,102,102,.08);
-        }
-        .grid-feedback__notice-action {
-            flex:0 0 auto;
-            padding:4px 8px;
-            color:inherit;
-            background:transparent;
-            border:1px solid currentColor;
-            border-radius:5px;
-            cursor:pointer;
-        }
-        .grid-feedback__form { display:flex;flex-direction:column;gap:12px; }
-        .grid-feedback__field { display:flex;flex-direction:column;gap:6px; }
-        .grid-feedback__field[hidden] { display:none; }
-        .grid-feedback__label { color:#f3f4f6;font-weight:650; }
-        .grid-feedback__hint { color:#8f96a6;font-size:12px; }
-        .grid-feedback input[type="text"],
-        .grid-feedback select,
-        .grid-feedback textarea {
-            width:100%;
-            box-sizing:border-box;
-            padding:9px 10px;
-            color:#f5f7fb;
-            background:#11141c;
-            border:1px solid #3b4150;
-            border-radius:6px;
-            font:inherit;
-        }
-        .grid-feedback textarea {
-            min-height:64px;
-            resize:vertical;
-            line-height:1.45;
-        }
-        .grid-feedback input:focus,
-        .grid-feedback select:focus,
-        .grid-feedback textarea:focus {
-            outline:2px solid rgba(103,175,255,.52);
-            outline-offset:1px;
-            border-color:#67afff;
-        }
-        .grid-feedback__system {
-            display:flex;
-            align-items:flex-start;
-            gap:9px;
-            padding:10px;
-            border:1px solid rgba(255,255,255,.1);
-            border-radius:7px;
-            background:rgba(255,255,255,.025);
-            cursor:pointer;
-        }
-        .grid-feedback__system input { margin-top:2px; }
-        .grid-feedback__system small { color:#9aa1af;line-height:1.45; }
-        .grid-feedback__privacy { margin:0;color:#8f96a6;font-size:12px;line-height:1.45; }
-        .grid-feedback__actions {
-            display:flex;
-            justify-content:flex-end;
-            gap:8px;
-            padding-top:2px;
-        }
-        .grid-feedback__button {
-            padding:8px 12px;
-            color:#e5e7eb;
-            background:#252a35;
-            border:1px solid #444b5a;
-            border-radius:6px;
-            font:inherit;
-            cursor:pointer;
-        }
-        .grid-feedback__button:hover:not(:disabled) { background:#303645; }
-        .grid-feedback__button--primary {
-            color:#17130b;
-            background:#ffcf70;
-            border-color:#ffdc96;
-            font-weight:700;
-        }
-        .grid-feedback__button--primary:hover:not(:disabled) { background:#ffda91; }
-        .grid-feedback__button:disabled { opacity:.48;cursor:not-allowed; }
     `;
     document.head.appendChild(style);
     ctx.use(() => {
@@ -168,52 +51,31 @@ export default {
     async onLoad(grid, ctx) {
         this.grid = grid;
         this.ctx = ctx;
-        this.manager = new FeedbackManager(grid, ctx);
-        this._activeWindow = null;
-        this._activePanel = null;
         this._launcherDrag = null;
         this._launcherDragListeners = null;
         this._suppressLauncherClick = false;
         this._surfaceDisposers = [];
         this._surfacesActive = false;
-        this._disabledState = null;
-        this._pendingDraft = ctx.previousState?.draft || null;
         this.api.open = this.api.open.bind(this);
 
         installStyles(ctx);
         ctx.use(() => this._deactivateSurfaces());
         this._activateSurfaces();
-
-        if (ctx.previousState?.windowOpen === true) {
-            this.open();
-        }
     },
 
     onDisable() {
-        this._disabledState = this._captureState();
         this._deactivateSurfaces();
     },
 
     onEnable() {
-        const state = this._disabledState;
-        this._disabledState = null;
-        this._pendingDraft = state?.draft || null;
         this._activateSurfaces();
-        if (state?.windowOpen === true) this.open();
     },
 
-    onUnload(_grid, { reloading } = {}) {
-        const state = reloading ? this._captureState() : null;
+    onUnload() {
         this._deactivateSurfaces();
         this._launcherDrag = null;
-        this._activeWindow = null;
-        this._activePanel = null;
-        this._disabledState = null;
-        this._pendingDraft = null;
-        this.manager = null;
         this.ctx = null;
         this.grid = null;
-        if (state) return state;
     },
 
     _activateSurfaces() {
@@ -228,10 +90,6 @@ export default {
             return disposer;
         };
 
-        track(ui.registerWindowKind(
-            FEEDBACK_WINDOW_KIND,
-            () => this._buildWindowOptions()
-        ));
         track(ui.registerWidgetKind(
             FEEDBACK_WIDGET_KIND,
             () => this._buildWidgetOptions(),
@@ -260,15 +118,12 @@ export default {
             keywords: ['feedback', 'bug', 'issue', 'github', 'alpha'],
             html: `
                 <p>Use the round bug button to report a problem, suggest an
-                idea, or send general alpha feedback. The form shows exactly
-                what it will include. Optional system information contains
-                only Grid/runtime details — never your profile identity,
-                worlds, messages, or files.</p>
+                idea, or send general alpha feedback. Grid opens the hosted
+                feedback site in its built-in browser, where you can review
+                everything before submitting.</p>
                 <p>The button can be moved like the chat and microphone
                 controls, hidden from its context menu, and restored under
-                <strong>Cyberdeck → Settings → Widgets</strong>. GitHub may
-                show the repository as unavailable while it remains private
-                unless your account has access.</p>
+                <strong>Cyberdeck → Settings → Widgets</strong>.</p>
             `
         }, { owner: this.grid.moduleId }));
 
@@ -288,45 +143,6 @@ export default {
             }
         }
         this._surfaceDisposers = [];
-        this._activeWindow = null;
-        this._activePanel = null;
-    },
-
-    _captureState() {
-        if (this._disabledState && !this._surfacesActive) {
-            return {
-                windowOpen: this._disabledState.windowOpen === true,
-                draft: this._disabledState.draft || null
-            };
-        }
-        const windowOpen = this._activeWindow?.el?.isConnected === true;
-        return {
-            windowOpen,
-            draft: windowOpen
-                ? (this._activePanel?.captureState?.() || null)
-                : (this._pendingDraft || null)
-        };
-    },
-
-    _buildWindowOptions(initialState = null) {
-        const manager = this.manager;
-        const content = createFeedbackPanel(manager, initialState);
-        this._activePanel = content;
-        return {
-            title: 'Send feedback',
-            content,
-            width: 520,
-            height: 640,
-            minWidth: 400,
-            minHeight: 420,
-            resizable: true,
-            placeable: false,
-            onDispose: () => {
-                content.dispose?.();
-                if (this._activePanel === content) this._activePanel = null;
-                this._activeWindow = null;
-            }
-        };
     },
 
     _buildWidgetOptions() {
@@ -352,7 +168,7 @@ export default {
                 event.stopPropagation();
                 return;
             }
-            this.open();
+            void this.open();
         });
 
         return {
@@ -386,21 +202,19 @@ export default {
 
     open() {
         if (!this._surfacesActive) return null;
-        if (this._activeWindow?.el?.isConnected) {
-            this._activeWindow.activate();
-            return this._activeWindow;
-        }
         const ui = this.grid?.modules?.get('core.ui')?.api;
-        if (!ui) return null;
-        const draft = this._pendingDraft;
-        const options = this._buildWindowOptions(draft);
-        this._activeWindow = ui.createWindow({
-            kind: FEEDBACK_WINDOW_KIND,
-            params: {},
-            ...options
+        const browser = this.grid?.modules?.get('core.browser')?.api;
+        if (typeof browser?.open !== 'function') {
+            ui?.showNotification?.('Enable the Web Browser to open the feedback site', 5000);
+            return null;
+        }
+        return browser.open(FEEDBACK_URL, { mode: 'panel' }).catch((error) => {
+            ui?.showNotification?.(
+                `Could not open the feedback site: ${error?.message || error}`,
+                5000
+            );
+            return null;
         });
-        if (this._activeWindow) this._pendingDraft = null;
-        return this._activeWindow;
     },
 
     _beginLauncherDrag(event) {
