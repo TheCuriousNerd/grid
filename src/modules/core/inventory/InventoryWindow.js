@@ -1,4 +1,5 @@
 import { is3DModelType, resolveMimeType } from '../files/FileTypeSupport.js';
+import { describeMissingRemoval } from '../files/MissingFilesWindow.js';
 import {
     LIST_MARQUEE_CSS,
     ListMarquee,
@@ -1484,14 +1485,22 @@ export class InventoryWindow {
         try {
             const result = await api.deleteLocalFiles(files, { scope });
             if (result?.cancelled) return result;
+            const missingRemoval = scope === 'missing'
+                ? describeMissingRemoval(result)
+                : null;
             const remainingUsages = (result?.impact || [])
                 .reduce((sum, file) => sum + (file.usages?.length || 0), 0);
-            ui?.showNotification?.(
-                result?.deleted
-                    ? `Deleted ${result.deleted} local file record${result.deleted === 1 ? '' : 's'}`
-                        + (remainingUsages ? ` · ${remainingUsages} usage${remainingUsages === 1 ? '' : 's'} now need recovery` : '')
-                    : 'No Grid-managed local data remained for that file',
-                4000);
+            const failure = (Array.isArray(result?.results) ? result.results : [])
+                .find((entry) => entry?.success === false && typeof entry.error === 'string');
+            let notification = missingRemoval?.text;
+            if (!notification && result?.deleted) {
+                notification = `Deleted ${result.deleted} local file record${result.deleted === 1 ? '' : 's'}`
+                    + (remainingUsages
+                        ? ` · ${remainingUsages} usage${remainingUsages === 1 ? '' : 's'} now need recovery`
+                        : '');
+            }
+            notification ||= failure?.error || 'No Grid-managed local data remained for that file';
+            ui?.showNotification?.(notification, 4000);
             if (root?._localState) {
                 this._applyLocalSelection(root, []);
                 await this._refreshLocalFiles(root);

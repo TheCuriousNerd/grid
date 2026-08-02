@@ -27,15 +27,17 @@ function asCount(value) {
 export function describeMissingRemoval(result = {}) {
     const deleted = asCount(result.deleted);
     const removedInventoryItems = asCount(result.removedInventoryItems);
+    const failure = (Array.isArray(result.results) ? result.results : [])
+        .find((entry) => entry?.success === false && typeof entry.error === 'string');
     const usages = (Array.isArray(result.impact) ? result.impact : [])
         .flatMap((file) => Array.isArray(file?.usages) ? file.usages : []);
     const remainingUsages = usages.filter((usage) => usage?.kind !== 'inventory').length;
     if (!removedInventoryItems && !deleted) {
         return {
             error: true,
-            text: remainingUsages
+            text: failure?.error || (remainingUsages
                 ? `No local data or Inventory item was available to remove. ${remainingUsages} space, Prefab, or world-save usage still needs recovery.`
-                : 'No stale local data or Inventory item remained to remove.'
+                : 'No stale local data or Inventory item remained to remove.')
         };
     }
     const removal = removedInventoryItems && deleted
@@ -135,7 +137,7 @@ export class MissingFilesWindow {
         globalThis.document?.getElementById?.(STYLE_ID)?.remove();
     }
 
-    open() {
+    open({ verifyReferences = true } = {}) {
         const ui = this.grid.modules.get('core.ui');
         const windowManager = ui?.windowManager;
         const existing = [...(windowManager?.windows || [])].find(
@@ -143,6 +145,11 @@ export class MissingFilesWindow {
         );
         if (existing) {
             existing.activate();
+            if (verifyReferences) {
+                for (const root of this._roots) {
+                    void root._refreshMissingFileFinder?.({ verifyReferences: true });
+                }
+            }
             return existing;
         }
 
@@ -151,7 +158,7 @@ export class MissingFilesWindow {
             ui?.api?.showNotification?.('Unlock a local profile before searching for files', 3000);
             return null;
         }
-        const options = this._buildOptions({ owner });
+        const options = this._buildOptions({ owner }, {}, { verifyReferences });
         if (!options) return null;
         return ui?.api?.createWindow?.({
             ...options,
@@ -169,16 +176,16 @@ export class MissingFilesWindow {
         const missing = Array.isArray(result)
             ? result
             : (Array.isArray(result?.files) ? result.files : []);
-        return missing.length > 0 ? this.open() : null;
+        return missing.length > 0 ? this.open({ verifyReferences: false }) : null;
     }
 
     // This utility exposes private local data. A peer viewing its placed anchor
     // keeps the ordinary core:window placeholder instead of adopting the DOM.
-    _buildOptions(params = {}, context = {}) {
+    _buildOptions(params = {}, context = {}, { verifyReferences = false } = {}) {
         const owner = this.grid.modules.get('core.users')?.api?.getCurrentUser?.()?.publicKey || null;
         if (!owner || params.owner !== owner ||
             (context.adopting && context.entity?.data?.owner !== owner)) return null;
-        const content = this._buildContent();
+        const content = this._buildContent({ verifyReferences });
         return {
             title: 'Find Missing Files',
             content,
@@ -190,7 +197,7 @@ export class MissingFilesWindow {
         };
     }
 
-    _buildContent() {
+    _buildContent({ verifyReferences: verifyReferencesOnOpen = false } = {}) {
         const root = document.createElement('div');
         root.className = 'gmff-root';
         root.innerHTML = `
@@ -366,7 +373,7 @@ export class MissingFilesWindow {
             if (!busy) showMessage('Choose a folder that may contain these files. Renamed files can still be found.');
         };
 
-        const refresh = async () => {
+        const refresh = async ({ verifyReferences = false } = {}) => {
             if (disposed || busy || refreshing) return;
             const generation = ++refreshGeneration;
             refreshing = true;
@@ -379,7 +386,7 @@ export class MissingFilesWindow {
                     showMessage('The file service is still loading.');
                     return;
                 }
-                const result = await api.listMissingFiles();
+                const result = await api.listMissingFiles({ verifyReferences });
                 if (disposed || generation !== refreshGeneration) return;
                 missing = Array.isArray(result) ? result : (Array.isArray(result?.files) ? result.files : []);
                 knownSearch.hidden = !knownLocationSearchAvailable();
@@ -535,7 +542,7 @@ export class MissingFilesWindow {
             else input.click();
         });
         knownSearch.addEventListener('click', () => void runKnownLocationSearch());
-        refreshButton.addEventListener('click', () => void refresh());
+        refreshButton.addEventListener('click', () => void refresh({ verifyReferences: true }));
         cancel.addEventListener('click', () => operation?.abort());
         input.addEventListener('change', () => {
             const selected = Array.from(input.files || []);
@@ -556,8 +563,9 @@ export class MissingFilesWindow {
             clearInterval(poll);
             this._roots.delete(root);
         };
+        root._refreshMissingFileFinder = refresh;
         this._roots.add(root);
-        queueMicrotask(() => void refresh());
+        queueMicrotask(() => void refresh({ verifyReferences: verifyReferencesOnOpen }));
         return root;
     }
 

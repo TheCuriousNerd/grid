@@ -1237,13 +1237,17 @@ async function startServerLocked(
     // persisted JSON reference before either destructive blob endpoint runs.
     // If any stored JSON document is unreadable, fail closed rather than risk
     // treating its referenced bytes as orphaned.
-    const addPersistedBlobReferences = (keep) => {
-        const collect = (root) => {
+    const collectPersistedBlobReferences = () => {
+        const references = new Map();
+        const collect = (root, filename) => {
             const pending = [root];
             while (pending.length > 0) {
                 const value = pending.pop();
                 if (!value || typeof value !== 'object') continue;
-                if (isValidHash(value.hash)) keep.add(value.hash);
+                if (isValidHash(value.hash)) {
+                    if (!references.has(value.hash)) references.set(value.hash, new Set());
+                    references.get(value.hash).add(filename);
+                }
                 for (const child of Object.values(value)) {
                     if (child && typeof child === 'object') pending.push(child);
                 }
@@ -1255,7 +1259,7 @@ async function startServerLocked(
             const safeName = publicStorageName(entry.name);
             if (!safeName || path.extname(safeName).toLowerCase() !== '.json') continue;
             try {
-                collect(JSON.parse(fs.readFileSync(path.join(DATA_DIR, safeName), 'utf8')));
+                collect(JSON.parse(fs.readFileSync(path.join(DATA_DIR, safeName), 'utf8')), safeName);
             } catch (error) {
                 const failure = new Error(`Could not safely inspect stored document ${safeName}`);
                 failure.code = 'EGRIDBLOBGCUNREADABLE';
@@ -1263,6 +1267,11 @@ async function startServerLocked(
                 throw failure;
             }
         }
+        return references;
+    };
+
+    const addPersistedBlobReferences = (keep) => {
+        for (const hash of collectPersistedBlobReferences().keys()) keep.add(hash);
     };
 
     // A process can disappear after streaming hundreds of GiB but before the
@@ -3764,6 +3773,34 @@ async function startServerLocked(
         res.set('Cache-Control', 'no-store');
         const { hash } = req.params;
         if (!isValidHash(hash)) return res.status(400).json({ error: 'Invalid hash' });
+        const requestedProfileId = req.get('x-grid-profile-id');
+        if (requestedProfileId !== undefined &&
+            !/^[A-Za-z0-9]{1,128}$/.test(requestedProfileId)) {
+            return res.status(400).json({ error: 'Invalid profile id' });
+        }
+        let persistedReferences;
+        try {
+            persistedReferences = collectPersistedBlobReferences();
+        } catch (error) {
+            console.error('[Storage] Local blob deletion reference scan failed:', error);
+            return res.status(500).json({
+                error: 'Could not verify persisted blob references'
+            });
+        }
+        const activePrefix = requestedProfileId
+            ? `profile_${requestedProfileId}_`
+            : null;
+        const protectedDocuments = [...(persistedReferences.get(hash) || [])]
+            .filter((filename) => !activePrefix || !filename.startsWith(activePrefix));
+        if (protectedDocuments.length > 0) {
+            return res.status(409).json({
+                success: false,
+                deleted: false,
+                protectedByOtherProfiles: true,
+                protectedUsageCount: protectedDocuments.length,
+                error: 'This local file is still used by another profile on this device'
+            });
+        }
         const filePath = blobPath(hash);
         const hadCopy = fs.existsSync(filePath);
         const hadReference = !!blobReferences[hash];

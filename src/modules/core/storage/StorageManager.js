@@ -749,8 +749,12 @@ export class StorageManager {
             return { success: false, deleted: false, error: 'Invalid hash' };
         }
         try {
+            const headers = this.profileId
+                ? { 'X-Grid-Profile-Id': this.profileId }
+                : undefined;
             const response = await fetch(`${this.apiBase}/blob/${hash}`, {
                 method: 'DELETE',
+                ...(headers ? { headers } : {}),
                 cache: 'no-store'
             });
             const result = await response.json().catch(() => ({}));
@@ -758,6 +762,10 @@ export class StorageManager {
                 return {
                     success: false,
                     deleted: false,
+                    protectedByOtherProfiles: result.protectedByOtherProfiles === true,
+                    protectedUsageCount: Number.isSafeInteger(result.protectedUsageCount)
+                        ? result.protectedUsageCount
+                        : 0,
                     error: result.error || `Local file deletion failed (${response.status})`
                 };
             }
@@ -775,6 +783,7 @@ export class StorageManager {
         if (typeof hash !== 'string' || !/^[a-f0-9]{64}$/.test(hash)) return null;
         if (preview === true) {
             const params = new URLSearchParams();
+            params.set('gridBlob', BLOB_URL_CACHE_REVISION);
             if (typeof downloadName === 'string' && downloadName.length > 0) {
                 params.set('download', downloadName.slice(0, 255));
             }

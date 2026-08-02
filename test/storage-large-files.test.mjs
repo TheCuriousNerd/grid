@@ -389,11 +389,11 @@ test('partial chunk storage preserves the backend rejection for the transfer UI'
     const previewHash = 'f'.repeat(64);
     assert.equal(
         manager.getBlobUrl(previewHash, { preview: true }),
-        `http://localhost:312/api/storage/blob/${previewHash}?preview=1`
+        `http://localhost:312/api/storage/blob/${previewHash}?gridBlob=2&preview=1`
     );
     assert.equal(
         manager.getBlobUrl(previewHash, { downloadName: 'media file.png', preview: true }),
-        `http://localhost:312/api/storage/blob/${previewHash}?download=media+file.png&preview=1`
+        `http://localhost:312/api/storage/blob/${previewHash}?gridBlob=2&download=media+file.png&preview=1`
     );
     const result = await manager.savePartialChunk(
         'a'.repeat(64),
@@ -461,7 +461,7 @@ test('blob reads bypass stale negative browser caches and direct URLs use the re
             `http://localhost:312/api/storage/blob/${hash}?gridBlob=2&download=sky%20box.png`);
     });
 
-test('storage catalogs are passive by default and local deletion uses an exact hash route', async (t) => {
+test('storage catalogs are passive by default and profile-scope exact-hash deletion', async (t) => {
     const originalWindow = globalThis.window;
     const originalFetch = globalThis.fetch;
     t.after(() => {
@@ -481,7 +481,7 @@ test('storage catalogs are passive by default and local deletion uses an exact h
             deleted: options.method === 'DELETE'
         }), { headers: { 'Content-Type': 'application/json' } });
     };
-    const manager = new StorageManager('grid');
+    const manager = new StorageManager('grid', { profileId: 'profile-id-123' });
     const hash = 'd'.repeat(64);
 
     await manager.getBlobStats({ details: true });
@@ -492,6 +492,7 @@ test('storage catalogs are passive by default and local deletion uses an exact h
     assert.match(requests[1].url, /\/blobs\/stats\?details=1$/);
     assert.equal(requests[2].url.endsWith(`/blob/${hash}`), true);
     assert.equal(requests[2].options.method, 'DELETE');
+    assert.equal(requests[2].options.headers['X-Grid-Profile-Id'], 'profileid123');
     assert.equal(deleted.deleted, true);
 });
 
@@ -1014,11 +1015,15 @@ test('shared blob cleanup preserves every profile and fails closed on unreadable
     const orphanedOwned = await upload('orphaned owned bytes', 'owned');
     const cachedByAnotherProfile = await upload('cached by another profile', 'remote');
     const orphanedCache = await upload('orphaned remote cache', 'remote');
+    const sharedDelete = await upload('delete protected across profiles', 'owned');
+    const activeOnlyDelete = await upload('delete active profile only', 'owned');
     await Promise.all([
         ownedByAnotherProfile.hash,
         orphanedOwned.hash,
         cachedByAnotherProfile.hash,
-        orphanedCache.hash
+        orphanedCache.hash,
+        sharedDelete.hash,
+        activeOnlyDelete.hash
     ].map(ageBlob));
 
     await save('profile_owner_space_state.json', {
@@ -1031,11 +1036,37 @@ test('shared blob cleanup preserves every profile and fails closed on unreadable
                 components: [{
                     type: 'media-screen',
                     properties: { asset: { hash: cachedByAnotherProfile.hash } }
-                }]
+                }],
+                inventory: [
+                    { hash: sharedDelete.hash },
+                    { hash: activeOnlyDelete.hash }
+                ]
             }
         }
     });
-    await save('profile_guest_space_state.json', { layers: {} });
+    await save('profile_guest_space_state.json', {
+        layers: {},
+        inventory: [{ hash: sharedDelete.hash }]
+    });
+
+    const protectedDeleteResponse = await fetch(`${base}/blob/${sharedDelete.hash}`, {
+        method: 'DELETE',
+        headers: { 'X-Grid-Profile-Id': 'owner' }
+    });
+    assert.equal(protectedDeleteResponse.status, 409);
+    const protectedDelete = await protectedDeleteResponse.json();
+    assert.equal(protectedDelete.protectedByOtherProfiles, true);
+    assert.equal(protectedDelete.protectedUsageCount, 1);
+    assert.equal((await fetch(`${base}/blob/${sharedDelete.hash}`, { method: 'HEAD' })).status, 200,
+        'another profile keeps the machine-shared blob readable');
+
+    const activeOnlyDeleteResponse = await fetch(`${base}/blob/${activeOnlyDelete.hash}`, {
+        method: 'DELETE',
+        headers: { 'X-Grid-Profile-Id': 'owner' }
+    });
+    assert.equal(activeOnlyDeleteResponse.status, 200,
+        'confirmed usages from only the active profile do not block deletion');
+    assert.equal((await fetch(`${base}/blob/${activeOnlyDelete.hash}`, { method: 'HEAD' })).status, 404);
 
     const gc = await json(await fetch(`${base}/blobs/gc`, {
         method: 'POST',
