@@ -419,6 +419,82 @@ test('partial chunk storage preserves the backend rejection for the transfer UI'
     });
 });
 
+test('blob reads bypass stale negative browser caches and direct URLs use the repaired namespace',
+    async (t) => {
+        const originalWindow = globalThis.window;
+        const originalFetch = globalThis.fetch;
+        t.after(() => {
+            if (originalWindow === undefined) delete globalThis.window;
+            else globalThis.window = originalWindow;
+            globalThis.fetch = originalFetch;
+        });
+
+        globalThis.window = {
+            location: { search: '?serverPort=312' },
+            gridProfileSession: null
+        };
+        const requests = [];
+        globalThis.fetch = async (url, options = {}) => {
+            requests.push({ url, options });
+            if (String(url).includes('/status')) {
+                return new Response(JSON.stringify({ available: true }), {
+                    headers: { 'Content-Type': 'application/json' }
+                });
+            }
+            return new Response(options.method === 'HEAD' ? null : new Uint8Array([1, 2, 3]));
+        };
+
+        const manager = new StorageManager('grid');
+        const hash = 'a'.repeat(64);
+        assert.equal((await manager.loadBlob(hash)).size, 3);
+        assert.equal(await manager.hasBlob(hash), true);
+        assert.equal((await manager.getBlobStatus(hash)).available, true);
+        assert.match(String(requests[2].url), /\/status\?passive=1$/,
+            'ordinary renderer status checks do not verify retained paths');
+        assert.equal((await manager.loadBlobRange(hash, 0, 3)).size, 3);
+        assert.deepEqual(requests.map(({ options }) => options.cache), [
+            'no-store', 'no-store', 'no-store', 'no-store'
+        ]);
+        assert.equal(manager.getBlobUrl(hash),
+            `http://localhost:312/api/storage/blob/${hash}?gridBlob=2`);
+        assert.equal(manager.getBlobUrl(hash, { downloadName: 'sky box.png' }),
+            `http://localhost:312/api/storage/blob/${hash}?gridBlob=2&download=sky%20box.png`);
+    });
+
+test('storage catalogs are passive by default and local deletion uses an exact hash route', async (t) => {
+    const originalWindow = globalThis.window;
+    const originalFetch = globalThis.fetch;
+    t.after(() => {
+        if (originalWindow === undefined) delete globalThis.window;
+        else globalThis.window = originalWindow;
+        globalThis.fetch = originalFetch;
+    });
+    globalThis.window = {
+        location: { search: '?serverPort=312' },
+        gridProfileSession: null
+    };
+    const requests = [];
+    globalThis.fetch = async (url, options = {}) => {
+        requests.push({ url: String(url), options });
+        return new Response(JSON.stringify({
+            success: true,
+            deleted: options.method === 'DELETE'
+        }), { headers: { 'Content-Type': 'application/json' } });
+    };
+    const manager = new StorageManager('grid');
+    const hash = 'd'.repeat(64);
+
+    await manager.getBlobStats({ details: true });
+    await manager.getBlobStats({ details: true, verifyReferences: true });
+    const deleted = await manager.deleteBlob(hash);
+
+    assert.match(requests[0].url, /\/blobs\/stats\?details=1&passive=1$/);
+    assert.match(requests[1].url, /\/blobs\/stats\?details=1$/);
+    assert.equal(requests[2].url.endsWith(`/blob/${hash}`), true);
+    assert.equal(requests[2].options.method, 'DELETE');
+    assert.equal(deleted.deleted, true);
+});
+
 test('streaming blob store supports ranges, resumable chunks, sparse TiB metadata, and safe cleanup', async (t) => {
     const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'grid-file-storage-'));
     const blobsDir = path.join(dataDir, 'blobs');
@@ -1135,20 +1211,43 @@ test('private local-file references avoid copies, fail closed, survive restart, 
     const changed = await createReference(started, base, changedSource);
     await fs.writeFile(changedSource, Buffer.from('this is no longer the registered content'));
     const changedStatus = await json(await fetch(`${base}/blob/${changed.hash}/status`));
+    const changedStatusResponse = await fetch(`${base}/blob/${changed.hash}/status`);
+    assert.equal(changedStatusResponse.headers.get('cache-control'), 'no-store');
     assert.equal(changedStatus.storageKind, 'missing');
     assert.equal(changedStatus.referenced, true);
     assert.equal(changedStatus.available, false);
     assert.equal(changedStatus.broken, true);
     assert.equal(changedStatus.reason, 'source-changed');
-    assert.equal((await fetch(`${base}/blob/${changed.hash}`, { method: 'HEAD' })).status, 410);
+    const removedChangedReference = await json(await fetch(`${base}/blob/${changed.hash}`, {
+        method: 'DELETE'
+    }));
+    assert.equal(removedChangedReference.deletedReference, true);
+    assert.equal(removedChangedReference.deletedCopy, false);
+    assert.deepEqual(await fs.readFile(changedSource),
+        Buffer.from('this is no longer the registered content'),
+        'deleting Grid local data never deletes the original outside Grid');
+    assert.equal((await fetch(`${base}/blob/${changed.hash}/status?passive=1`)).status, 200);
+    assert.equal((await json(await fetch(`${base}/blob/${changed.hash}/status?passive=1`))).reason,
+        'not-found');
+    const changedResponse = await fetch(`${base}/blob/${changed.hash}`, { method: 'HEAD' });
+    assert.equal(changedResponse.status, 404);
+    assert.equal(changedResponse.headers.get('cache-control'), 'no-store');
 
     const deletedSource = path.join(sourceDir, 'deleted.bin');
     await fs.writeFile(deletedSource, Buffer.from('delete me after hashing'));
     const deleted = await createReference(started, base, deletedSource);
     await fs.unlink(deletedSource);
+    const passiveBeforeVerification = await json(await fetch(
+        `${base}/blob/${deleted.hash}/status?passive=1`));
+    assert.equal(passiveBeforeVerification.available, true,
+        'passive startup status trusts last-known health without opening the retained path');
     const deletedStatus = await json(await fetch(`${base}/blob/${deleted.hash}/status`));
     assert.equal(deletedStatus.reason, 'source-missing');
     assert.equal(deletedStatus.available, false);
+    const passiveAfterVerification = await json(await fetch(
+        `${base}/blob/${deleted.hash}/status?passive=1`));
+    assert.equal(passiveAfterVerification.available, false,
+        'an explicit verification persists health for later passive startup checks');
 
     // A managed copy always wins over a same-hash reference, even after the
     // external source disappears.
@@ -1367,6 +1466,156 @@ test('known-location recovery rechecks exact private source paths without enumer
     assert.deepEqual(
         Buffer.from(await (await fetch(`${base}/blob/${reference.hash}`)).arrayBuffer()),
         bytes);
+});
+
+test('a requested reference self-heals after only its filesystem device id changes', async (t) => {
+    const container = await fs.mkdtemp(path.join(os.tmpdir(), 'grid-reference-device-drift-'));
+    const dataDir = path.join(container, 'grid-data');
+    const sourceDir = path.join(container, 'sources');
+    await fs.mkdir(dataDir, { recursive: true });
+    await fs.mkdir(sourceDir, { recursive: true });
+    const bytes = Buffer.from('same content after an APFS device renumber');
+    const hash = sha256(bytes);
+    const wrongHash = 'f'.repeat(64);
+    const requestedSource = path.join(sourceDir, 'original.bin');
+    await fs.writeFile(requestedSource, bytes);
+    const source = await fs.realpath(requestedSource);
+    const stat = syncFs.statSync(source, { bigint: true });
+    const currentDevice = String(stat.dev);
+    const staleDevice = String(BigInt(currentDevice) + 1n);
+    await fs.writeFile(path.join(dataDir, 'blob_references.json'), JSON.stringify({
+        version: 1,
+        references: {
+            [hash]: {
+                sourcePath: source,
+                size: bytes.length,
+                fingerprint: {
+                    dev: staleDevice,
+                    ino: String(stat.ino),
+                    size: String(stat.size),
+                    mtimeNs: String(stat.mtimeNs),
+                    ctimeNs: String(stat.ctimeNs)
+                },
+                origin: 'owned',
+                spaceKey: 'device-drift-test',
+                createdAt: Date.now(),
+                lastAccessAt: Date.now()
+            },
+            [wrongHash]: {
+                sourcePath: source,
+                size: bytes.length,
+                fingerprint: {
+                    dev: staleDevice,
+                    ino: String(stat.ino),
+                    size: String(stat.size),
+                    mtimeNs: String(stat.mtimeNs),
+                    ctimeNs: String(stat.ctimeNs)
+                },
+                origin: 'owned',
+                spaceKey: 'device-drift-mismatch-test',
+                createdAt: Date.now(),
+                lastAccessAt: Date.now()
+            }
+        }
+    }));
+
+    const started = await startServer(32600 + (process.pid % 1000), dataDir);
+    const base = `http://127.0.0.1:${started.port}/api/storage`;
+    t.after(async () => {
+        await closeStartedServer(started);
+        await fs.rm(container, { recursive: true, force: true });
+    });
+
+    const before = await json(await fetch(`${base}/blob/${hash}/status`));
+    assert.equal(before.available, false);
+    assert.equal(before.reason, 'source-device-changed');
+
+    // A background existence probe must not read and re-hash the source.
+    assert.equal((await fetch(`${base}/blob/${hash}`, { method: 'HEAD' })).status, 410);
+    assert.equal((await json(await fetch(`${base}/blob/${hash}/status`))).available, false);
+
+    // Startup can explicitly repair the exact retained source before deciding
+    // that it needs an offline peer. The content hash, not the drifted metadata,
+    // remains authoritative.
+    const startupRepair = await json(await fetch(`${base}/blob/${hash}/revalidate`, {
+        method: 'POST'
+    }));
+    assert.equal(startupRepair.repaired, true);
+    assert.equal(startupRepair.available, true);
+
+    // Stable path metadata is only a reason to try the full hash. It never
+    // authorizes bytes whose content does not match the requested key.
+    assert.equal((await fetch(`${base}/blob/${wrongHash}`)).status, 410);
+    assert.equal((await json(await fetch(`${base}/blob/${wrongHash}/status`))).available, false);
+
+    const response = await fetch(`${base}/blob/${hash}`);
+    assert.equal(response.status, 200);
+    assert.deepEqual(Buffer.from(await response.arrayBuffer()), bytes);
+    assert.equal((await json(await fetch(`${base}/blob/${hash}/status`))).available, true);
+
+    const repaired = JSON.parse(await fs.readFile(
+        path.join(dataDir, 'blob_references.json'), 'utf8'));
+    assert.equal(repaired.references[hash].fingerprint.dev, currentDevice);
+});
+
+test('an explicit startup check repairs metadata-only ctime drift durably', async (t) => {
+    const container = await fs.mkdtemp(path.join(os.tmpdir(), 'grid-reference-ctime-drift-'));
+    const dataDir = path.join(container, 'grid-data');
+    const sourceDir = path.join(container, 'sources');
+    await fs.mkdir(dataDir, { recursive: true });
+    await fs.mkdir(sourceDir, { recursive: true });
+    const bytes = Buffer.from('same content after metadata-only ctime drift');
+    const hash = sha256(bytes);
+    const requestedSource = path.join(sourceDir, 'original.bin');
+    await fs.writeFile(requestedSource, bytes);
+    const source = await fs.realpath(requestedSource);
+    const stat = syncFs.statSync(source, { bigint: true });
+    const staleCtime = String(stat.ctimeNs + 1n);
+    await fs.writeFile(path.join(dataDir, 'blob_references.json'), JSON.stringify({
+        version: 1,
+        references: {
+            [hash]: {
+                sourcePath: source,
+                size: bytes.length,
+                fingerprint: {
+                    dev: String(stat.dev),
+                    ino: String(stat.ino),
+                    size: String(stat.size),
+                    mtimeNs: String(stat.mtimeNs),
+                    ctimeNs: staleCtime
+                },
+                origin: 'owned',
+                spaceKey: 'ctime-drift-test',
+                createdAt: Date.now(),
+                lastAccessAt: Date.now()
+            }
+        }
+    }));
+
+    const started = await startServer(32700 + (process.pid % 1000), dataDir);
+    const base = `http://127.0.0.1:${started.port}/api/storage`;
+    t.after(async () => {
+        await closeStartedServer(started);
+        await fs.rm(container, { recursive: true, force: true });
+    });
+
+    const before = await json(await fetch(`${base}/blob/${hash}/status`));
+    assert.equal(before.available, false);
+    assert.equal(before.reason, 'source-changed');
+    assert.equal((await fetch(`${base}/blob/${hash}`, { method: 'HEAD' })).status, 410);
+
+    const repairedStatus = await json(await fetch(`${base}/blob/${hash}/revalidate`, {
+        method: 'POST'
+    }));
+    assert.equal(repairedStatus.repaired, true);
+    assert.equal(repairedStatus.available, true);
+    assert.deepEqual(
+        Buffer.from(await (await fetch(`${base}/blob/${hash}`)).arrayBuffer()),
+        bytes);
+
+    const catalog = JSON.parse(await fs.readFile(
+        path.join(dataDir, 'blob_references.json'), 'utf8'));
+    assert.equal(catalog.references[hash].fingerprint.ctimeNs, String(stat.ctimeNs));
 });
 
 test('server shutdown cancels recovery before the final catalog commit', async (t) => {

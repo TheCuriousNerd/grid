@@ -45,6 +45,11 @@ export class AudioSourceComponentRuntime {
         this.destroyed = false;
         this.volumeGizmo = null;
         this.updatePriority = 110;
+        // PositionalAudio normally updates with the renderer, but component
+        // transforms, physics, and authored attachments can all settle later
+        // in the simulation frame. Consume the final object transform before
+        // rendering so a moving source does not lag or jump between positions.
+        this.needsUpdate = context?.target?.kind === 'object';
         this._gizmoPosition = new THREE.Vector3();
         this.spatialPolicyDisposer = null;
         this.spatialPolicyTask = null;
@@ -615,6 +620,11 @@ export class AudioSourceComponentRuntime {
 
     updateFrame() {
         this._syncVolumeGizmoWorldTransform();
+        if (!this.media?.spatial || this.destroyed) return;
+        const mesh = this.context.object?.mesh;
+        if (!mesh) return;
+        mesh.updateWorldMatrix?.(true, false);
+        this.media.node?.updateMatrixWorld?.(true);
     }
 
     setEditorFocused() {
@@ -1041,12 +1051,17 @@ export function createAudioSourceComponentDefinition() {
             toggle: invoke('toggle'),
             seek: invoke('seek')
         },
-        runtimeControls: [{
-            type: 'time-progress',
-            stateKey: 'playback',
-            action: 'seek',
-            label: 'Playback'
-        }],
+        runtimeControls: [
+            { type: 'button', action: 'play', label: 'Play' },
+            { type: 'button', action: 'pause', label: 'Pause' },
+            { type: 'button', action: 'stop', label: 'Stop' },
+            {
+                type: 'time-progress',
+                stateKey: 'playback',
+                action: 'seek',
+                label: 'Playback'
+            }
+        ],
         createRuntime: (context) => new AudioSourceComponentRuntime(context)
     };
 }

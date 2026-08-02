@@ -1403,6 +1403,14 @@ export class InventoryWindow {
                 label: 'Properties',
                 icon: 'grid:settings',
                 action: () => this.openLocalFileProperties(file, event.clientX, event.clientY)
+            },
+            { separator: true },
+            {
+                label: unavailable ? 'Remove Stale Local Record…' : 'Delete Local Copy…',
+                icon: '🗑',
+                action: () => void this._deleteLocalFiles([file], root, {
+                    scope: unavailable ? 'missing' : 'local'
+                })
             }
         );
         this.grid.modules.get('core.ui')?.api?.showContextMenu?.(
@@ -1450,6 +1458,13 @@ export class InventoryWindow {
                     for (const file of available) await this.manager.saveToDisk(file);
                 }
             },
+            {
+                label: `Delete ${selected.length} Local Record${selected.length === 1 ? '' : 's'}…`,
+                icon: '🗑',
+                action: () => void this._deleteLocalFiles(selected, root, {
+                    scope: selected.every((file) => file.available === false) ? 'missing' : 'local'
+                })
+            },
             { separator: true },
             {
                 label: 'Deselect All',
@@ -1457,6 +1472,35 @@ export class InventoryWindow {
                 action: () => this._applyLocalSelection(root, [])
             }
         ]);
+    }
+
+    async _deleteLocalFiles(files, root, { scope = 'local' } = {}) {
+        const api = this.grid.modules.get('core.files')?.api;
+        const ui = this.grid.modules.get('core.ui')?.api;
+        if (typeof api?.deleteLocalFiles !== 'function') {
+            ui?.showNotification?.('Local file deletion is unavailable', 3000);
+            return null;
+        }
+        try {
+            const result = await api.deleteLocalFiles(files, { scope });
+            if (result?.cancelled) return result;
+            const remainingUsages = (result?.impact || [])
+                .reduce((sum, file) => sum + (file.usages?.length || 0), 0);
+            ui?.showNotification?.(
+                result?.deleted
+                    ? `Deleted ${result.deleted} local file record${result.deleted === 1 ? '' : 's'}`
+                        + (remainingUsages ? ` · ${remainingUsages} usage${remainingUsages === 1 ? '' : 's'} now need recovery` : '')
+                    : 'No Grid-managed local data remained for that file',
+                4000);
+            if (root?._localState) {
+                this._applyLocalSelection(root, []);
+                await this._refreshLocalFiles(root);
+            }
+            return result;
+        } catch (error) {
+            ui?.showNotification?.(error?.message || 'Could not delete local file data', 4000);
+            return null;
+        }
     }
 
     _renderInto(root) {
@@ -1884,6 +1928,23 @@ export class InventoryWindow {
             .map(({ meta, path }) => ({ cid: meta.cid, path, meta }));
     }
 
+    _filesInInventoryRecords(records) {
+        const files = [];
+        const seen = new Set();
+        const walk = (item) => {
+            if (!item || typeof item !== 'object') return;
+            if (item.isDirectory) {
+                for (const child of item.children || []) walk(child);
+                return;
+            }
+            if (typeof item.hash !== 'string' || seen.has(item.hash)) return;
+            seen.add(item.hash);
+            files.push({ hash: item.hash, name: item.name || `File ${item.hash.slice(0, 8)}` });
+        };
+        for (const record of records || []) walk(record.meta);
+        return files;
+    }
+
     _showItemMenu(e, meta, root, itemPath) {
         const ui = this.grid.modules.get('core.ui');
         const state = root._invState;
@@ -1969,6 +2030,12 @@ export class InventoryWindow {
                     label: 'Confirm Delete',
                     icon: 'grid:warning',
                     action: async () => {
+                        const files = this._filesInInventoryRecords(selected);
+                        if (files.length) {
+                            const review = await this.grid.modules.get('core.files')?.api
+                                ?.confirmFileDeletion?.(files, { scope: 'inventory' });
+                            if (!review?.confirmed) return;
+                        }
                         const removed = await this.manager.removeRecords(selected);
                         ui?.api?.showNotification?.(
                             `Deleted ${removed} item${removed === 1 ? '' : 's'} from inventory`, 2500);

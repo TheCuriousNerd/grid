@@ -24,7 +24,35 @@ function asCount(value) {
     return Number.isFinite(count) && count >= 0 ? Math.floor(count) : 0;
 }
 
+export function describeMissingRemoval(result = {}) {
+    const deleted = asCount(result.deleted);
+    const removedInventoryItems = asCount(result.removedInventoryItems);
+    const usages = (Array.isArray(result.impact) ? result.impact : [])
+        .flatMap((file) => Array.isArray(file?.usages) ? file.usages : []);
+    const remainingUsages = usages.filter((usage) => usage?.kind !== 'inventory').length;
+    if (!removedInventoryItems && !deleted) {
+        return {
+            error: true,
+            text: remainingUsages
+                ? `No local data or Inventory item was available to remove. ${remainingUsages} space, Prefab, or world-save usage still needs recovery.`
+                : 'No stale local data or Inventory item remained to remove.'
+        };
+    }
+    const removal = removedInventoryItems && deleted
+        ? `Removed ${removedInventoryItems} Inventory item${removedInventoryItems === 1 ? '' : 's'} and Grid's stale local data`
+        : removedInventoryItems
+            ? `Removed ${removedInventoryItems} Inventory item${removedInventoryItems === 1 ? '' : 's'}`
+            : "Removed Grid's stale local data";
+    return {
+        error: false,
+        text: `${removal}.${remainingUsages
+            ? ` ${remainingUsages} other usage${remainingUsages === 1 ? ' still needs' : 's still need'} recovery.`
+            : ' The file no longer appears in Missing Files.'}`
+    };
+}
+
 function reasonLabel(file = {}) {
+    if (file.reason === 'source-device-changed') return 'Storage volume changed';
     if (file.reason === 'source-changed') return 'Original changed';
     if (file.reason === 'source-missing') return 'Original moved or missing';
     if (file.reason === 'source-unreadable' || file.reason === 'source-unavailable') {
@@ -134,6 +162,16 @@ export class MissingFilesWindow {
         }) || null;
     }
 
+    async openIfMissing(listMissingFiles) {
+        if (this._destroyed || typeof listMissingFiles !== 'function') return null;
+        const result = await listMissingFiles();
+        if (this._destroyed) return null;
+        const missing = Array.isArray(result)
+            ? result
+            : (Array.isArray(result?.files) ? result.files : []);
+        return missing.length > 0 ? this.open() : null;
+    }
+
     // This utility exposes private local data. A peer viewing its placed anchor
     // keeps the ordinary core:window placeholder instead of adopting the DOM.
     _buildOptions(params = {}, context = {}) {
@@ -160,7 +198,7 @@ export class MissingFilesWindow {
                 <div class="gmff-intro-icon" aria-hidden="true">⌕</div>
                 <div>
                     <strong>Reconnect files already known to Grid</strong>
-                    <p>Grid first checks each original location it still knows. For moved files, choose a folder for a recursive SHA-256 search.</p>
+                    <p>Review the missing files below, then check their original locations or choose a folder for a recursive SHA-256 search.</p>
                 </div>
             </section>
             <div class="gmff-actions">
@@ -203,7 +241,6 @@ export class MissingFilesWindow {
         let missing = [];
         let operation = null;
         let refreshGeneration = 0;
-        let autoSearchAttempted = false;
 
         const filesApi = () => this.grid.modules.get('core.files')?.api || null;
         const desktopSearchAvailable = () =>
@@ -286,7 +323,35 @@ export class MissingFilesWindow {
                     current.textContent = 'Current space';
                     badges.appendChild(current);
                 }
-                row.append(main, badges);
+                const remove = document.createElement('button');
+                remove.type = 'button';
+                remove.className = 'gmff-row-remove';
+                remove.textContent = 'Remove…';
+                remove.title = 'Remove from Grid and Inventory (never deletes the original file)';
+                remove.addEventListener('click', async () => {
+                    if (busy) return;
+                    const api = filesApi();
+                    if (typeof api?.deleteLocalFiles !== 'function') {
+                        showMessage('Local file deletion is unavailable.', true);
+                        return;
+                    }
+                    remove.disabled = true;
+                    try {
+                        const result = await api.deleteLocalFiles([file], { scope: 'missing' });
+                        if (result?.cancelled) return;
+                        const completion = describeMissingRemoval(result);
+                        await refresh();
+                        showMessage(completion.text, completion.error);
+                    } catch (error) {
+                        showMessage(error?.message || 'Could not remove the local record.', true);
+                    } finally {
+                        if (!disposed) remove.disabled = false;
+                    }
+                });
+                const side = document.createElement('div');
+                side.className = 'gmff-row-side';
+                side.append(badges, remove);
+                row.append(main, side);
                 return row;
             });
             if (ordered.length > MAX_VISIBLE_ROWS) {
@@ -319,10 +384,6 @@ export class MissingFilesWindow {
                 missing = Array.isArray(result) ? result : (Array.isArray(result?.files) ? result.files : []);
                 knownSearch.hidden = !knownLocationSearchAvailable();
                 renderRows();
-                if (!autoSearchAttempted && missing.length > 0 && knownLocationSearchAvailable()) {
-                    autoSearchAttempted = true;
-                    queueMicrotask(() => void runKnownLocationSearch());
-                }
             } catch (error) {
                 if (!disposed && generation === refreshGeneration) {
                     search.disabled = true;
@@ -385,7 +446,6 @@ export class MissingFilesWindow {
             if (disposed || busy || !missing.length) return;
             const api = filesApi();
             if (typeof api?.searchMissingFilesAtKnownLocations !== 'function') return;
-            autoSearchAttempted = true;
             operation = new AbortController();
             setBusy(true);
             progress.classList.add('indeterminate');
@@ -531,14 +591,18 @@ export class MissingFilesWindow {
             .gmff-row-main strong,.gmff-row-main span { overflow:hidden;text-overflow:ellipsis;white-space:nowrap; }
             .gmff-row-main strong { color:#f1f5f9; }
             .gmff-row-main span { color:#64748b;font-size:10px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace; }
+            .gmff-row-side { display:flex;align-items:center;justify-content:flex-end;gap:6px;flex:0 0 auto; }
             .gmff-row-badges { display:flex;flex-wrap:wrap;justify-content:flex-end;gap:4px;flex:0 0 auto; }
             .gmff-badge { color:#bfdbfe;border:1px solid rgba(96,165,250,.38);border-radius:999px;padding:2px 6px;font-size:9px;white-space:nowrap; }
             .gmff-badge.warning { color:#fcd34d;border-color:rgba(245,158,11,.42); }
+            .gmff-row-remove { color:#fecaca;background:transparent;border:1px solid rgba(248,113,113,.42);border-radius:5px;padding:3px 6px;font:inherit;font-size:10px;cursor:pointer;white-space:nowrap; }
+            .gmff-row-remove:hover:not(:disabled) { background:rgba(127,29,29,.35);border-color:#f87171; }
+            .gmff-row-remove:disabled { opacity:.45;cursor:not-allowed; }
             .gmff-more { color:#94a3b8;text-align:center;padding:8px; }
             .gmff-privacy { margin:2px 0 0;padding-top:8px;border-top:1px solid rgba(255,255,255,.08);font-size:10px; }
             @keyframes gmff-progress { 0% { transform:translateX(-110%); } 100% { transform:translateX(260%); } }
             @media (prefers-reduced-motion:reduce) { .gmff-progress.indeterminate .gmff-progress-fill { animation:none;width:100%;opacity:.65; } }
-            @container (max-width:390px) { .gmff-row { align-items:flex-start;flex-direction:column; }.gmff-row-badges { justify-content:flex-start; } }
+            @container (max-width:390px) { .gmff-row { align-items:flex-start;flex-direction:column; }.gmff-row-side { width:100%;justify-content:space-between; }.gmff-row-badges { justify-content:flex-start; } }
         `;
         document.head.appendChild(style);
     }
