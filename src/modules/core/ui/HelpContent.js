@@ -6,6 +6,13 @@
  * order, keywords, and related page ids for the manual index and search.
  */
 
+import { createGridIcon } from './icons/GridIcon.js';
+import {
+    GRID_ICON_NAMES,
+    GRID_ICON_SOURCES,
+    listGridIconGroups
+} from './icons/IconManifest.js';
+
 export function formatKeyName(keyCode) {
     const keyMap = {
         'Backquote': '`',
@@ -120,6 +127,266 @@ function buildControlsPage(grid) {
     el.appendChild(mouse);
 
     return el;
+}
+
+const ICON_SPECIMEN_SIZES = [16, 20, 24];
+const ICON_TONES = ['default', 'accent', 'info', 'success', 'warning', 'danger', 'muted'];
+
+// Names that currently resolve to the same drawing. Derived from the manifest
+// so the page cannot keep advertising a pairing that a later remap undid.
+function listSharedIconArtwork() {
+    const byArtwork = new Map();
+    for (const [name, source] of Object.entries(GRID_ICON_SOURCES)) {
+        if (!byArtwork.has(source)) byArtwork.set(source, []);
+        byArtwork.get(source).push(name);
+    }
+    return [...byArtwork.values()].filter((names) => names.length > 1);
+}
+
+function iconSpecimen(name, label, options = {}) {
+    const item = document.createElement('div');
+    item.className = 'help-icon-specimen';
+    const caption = document.createElement('span');
+    caption.textContent = label;
+    item.append(createGridIcon(name, { size: 24, ...options }), caption);
+    return item;
+}
+
+// Live icon reference: built from the catalog rather than written out, so the
+// page cannot drift as icons are added or remapped. Names are click-to-copy in
+// `grid:` token form because that is what Grid's icon slots accept.
+function buildIconsPage(grid) {
+    const el = document.createElement('div');
+    const groups = listGridIconGroups();
+    const notify = (text) =>
+        grid?.modules?.get?.('core.ui')?.api?.showNotification?.(text, 1500);
+
+    const intro = document.createElement('div');
+    intro.innerHTML = `
+        <p>Every window, menu, and widget in Grid draws from one shared set of
+        <strong>${GRID_ICON_NAMES.length} icons</strong>. Each one has a product name that says what it
+        means — <code>placeInSpace</code>, <code>permissionOwner</code> — rather than what it looks
+        like, so the artwork can be redrawn without touching the interface that uses it. Icons are
+        24 × 24 outlines with a rounded 2 px stroke, drawn in the current text color, so they take
+        on the color of whatever control holds them.</p>
+        <p>This page is the catalog. Click any icon to copy its token.</p>
+        <h3 id="icons-using">Using a name</h3>
+        <p>Anywhere Grid takes an icon string — menu entries, widgets, window kinds, module actions,
+        Cyberdeck rows, and help pages — <code>grid:&lt;name&gt;</code> renders the icon in place of
+        the text:</p>
+        <pre><code>ui.registerModuleAction({ icon: 'grid:rocket', label: 'Launch', run });</code></pre>
+        <p>In renderer code, build the token with the helper instead of writing the string, and set
+        icons on elements through the shared renderer:</p>
+        <pre><code>import { iconToken, setGridIcon } from './icons/GridIcon.js';
+
+button.icon = iconToken('placeInSpace');            // 'grid:placeInSpace'
+setGridIcon(buttonElement, 'placeInSpace', { size: 18 });</code></pre>
+        <p>A string that is not a known token is kept as plain text, which is what lets an external
+        module use its own short label — and also means a misspelled name shows up in the interface
+        as <code>grid:plcae</code>. <code>iconToken()</code> is the guard: it throws on a name that
+        does not exist, so the mistake surfaces while you are writing the code.</p>
+        <p>Icons are decorative by default and hidden from screen readers. An icon-only control
+        keeps its own accessible label; pass <code>label</code> when the icon itself carries the
+        meaning.</p>
+    `;
+    el.appendChild(intro);
+
+    const sizes = document.createElement('div');
+    sizes.className = 'help-icon-specimens';
+    for (const size of ICON_SPECIMEN_SIZES) {
+        sizes.appendChild(iconSpecimen('settings', `${size} px`, { size }));
+    }
+
+    const tones = document.createElement('div');
+    tones.className = 'help-icon-specimens';
+    for (const tone of ICON_TONES) {
+        tones.appendChild(iconSpecimen('checkCircle', tone, { size: 20, tone }));
+    }
+
+    const specimenNotes = document.createElement('div');
+    specimenNotes.innerHTML = `
+        <h3 id="icons-sizes">Sizes and tones</h3>
+        <p>Normal interface icons are 16, 20, or 24 px. Stay on those three sizes so icons keep
+        matching the text beside them.</p>
+    `;
+    specimenNotes.appendChild(sizes);
+    const tonesNote = document.createElement('p');
+    tonesNote.textContent = 'Color belongs to the control, not to the icon: an icon inherits the '
+        + 'color of the button or row it sits in. A tone overrides that for state the control '
+        + 'itself cannot express.';
+    specimenNotes.append(tonesNote, tones);
+    el.appendChild(specimenNotes);
+
+    const catalog = document.createElement('div');
+    const catalogHeading = document.createElement('h3');
+    catalogHeading.id = 'icons-catalog';
+    catalogHeading.textContent = 'The catalog';
+    catalog.appendChild(catalogHeading);
+
+    const jump = document.createElement('div');
+    jump.className = 'help-icon-jump';
+    catalog.appendChild(jump);
+
+    const toolbar = document.createElement('div');
+    toolbar.className = 'help-icon-toolbar';
+    const filter = document.createElement('input');
+    filter.type = 'search';
+    filter.className = 'help-icon-filter';
+    filter.placeholder = 'Filter by name…';
+    filter.setAttribute('aria-label', 'Filter icons by name');
+    const count = document.createElement('span');
+    count.className = 'help-icon-count';
+    count.setAttribute('aria-live', 'polite');
+    toolbar.append(filter, count);
+    catalog.appendChild(toolbar);
+
+    // One shared confirmation: a second copy cancels the first card's flash so
+    // the page never leaves a stale "copied" marker behind.
+    let copiedCard = null;
+    let copiedTimer = null;
+    const clearCopied = () => {
+        if (copiedTimer) clearTimeout(copiedTimer);
+        copiedTimer = null;
+        copiedCard?.classList.remove('copied');
+        copiedCard = null;
+    };
+    const copyToken = (name, card) => {
+        const token = `grid:${name}`;
+        const write = globalThis.navigator?.clipboard?.writeText?.(token);
+        if (!write?.then) {
+            notify(`Clipboard unavailable — the token is ${token}`);
+            return;
+        }
+        write.then(() => {
+            clearCopied();
+            copiedCard = card;
+            card.classList.add('copied');
+            copiedTimer = setTimeout(clearCopied, 1400);
+            notify(`Copied ${token}`);
+        }, () => notify(`Could not copy ${token}`));
+    };
+
+    const sections = [];
+    for (const group of groups) {
+        const section = document.createElement('section');
+        section.className = 'help-icon-group';
+
+        const title = document.createElement('h4');
+        title.id = `icons-${group.id}`;
+        title.textContent = group.title;
+
+        const blurb = document.createElement('p');
+        blurb.className = 'help-icon-group-blurb';
+        blurb.textContent = group.description;
+
+        const gallery = document.createElement('div');
+        gallery.className = 'help-icon-grid';
+
+        const cards = [];
+        for (const name of group.names) {
+            const artwork = GRID_ICON_SOURCES[name];
+            const card = document.createElement('button');
+            card.type = 'button';
+            card.className = 'help-icon-card';
+            card.title = `Copy grid:${name} — drawn from Tabler “${artwork}”`;
+            const label = document.createElement('code');
+            label.textContent = name;
+            card.append(createGridIcon(name, { size: 24 }), label);
+            card.onclick = () => copyToken(name, card);
+            gallery.appendChild(card);
+            // Matching the artwork name too means someone who knows the drawing
+            // ("trash") can still find the Grid name for it ("delete").
+            cards.push({ card, text: `${name} ${artwork}`.toLowerCase() });
+        }
+
+        const link = document.createElement('a');
+        link.href = `#icons-${group.id}`;
+        link.textContent = group.title;
+        jump.appendChild(link);
+
+        section.append(title, blurb, gallery);
+        catalog.appendChild(section);
+        sections.push({ section, link, cards });
+    }
+
+    const noMatches = document.createElement('p');
+    noMatches.className = 'help-icon-empty';
+    noMatches.hidden = true;
+    noMatches.textContent = 'No icon name matches that filter.';
+    catalog.appendChild(noMatches);
+
+    const applyFilter = () => {
+        const query = filter.value.trim().toLowerCase();
+        let visible = 0;
+        for (const { section, link, cards } of sections) {
+            let shown = 0;
+            for (const entry of cards) {
+                const matches = !query || entry.text.includes(query);
+                entry.card.hidden = !matches;
+                if (matches) shown += 1;
+            }
+            section.hidden = shown === 0;
+            link.hidden = shown === 0;
+            visible += shown;
+        }
+        noMatches.hidden = visible > 0;
+        count.textContent = query
+            ? `${visible} of ${GRID_ICON_NAMES.length} icons`
+            : `${GRID_ICON_NAMES.length} icons`;
+    };
+    filter.oninput = applyFilter;
+    filter.onkeydown = (e) => {
+        if (e.key !== 'Escape') return;
+        // Consume Escape here: clearing this filter should not also close the
+        // window or open the main menu.
+        e.preventDefault();
+        e.stopPropagation();
+        filter.value = '';
+        applyFilter();
+        filter.blur();
+    };
+    applyFilter();
+    el.appendChild(catalog);
+
+    const shared = listSharedIconArtwork();
+    if (shared.length) {
+        const note = document.createElement('p');
+        note.className = 'help-note';
+        note.appendChild(document.createTextNode('Some names share one drawing today: '));
+        shared.forEach((names, index) => {
+            if (index > 0) note.appendChild(document.createTextNode(index === shared.length - 1 ? ', and ' : ', '));
+            names.forEach((name, position) => {
+                if (position > 0) note.appendChild(document.createTextNode(' / '));
+                const code = document.createElement('code');
+                code.textContent = name;
+                note.appendChild(code);
+            });
+        });
+        note.appendChild(document.createTextNode(
+            '. Pick the name that matches what your control means rather than the one that looks '
+            + 'right — the artwork behind it can be split later without changing any caller.'
+        ));
+        el.appendChild(note);
+    }
+
+    const adding = document.createElement('div');
+    adding.innerHTML = `
+        <h3 id="icons-adding">Adding an icon</h3>
+        <ol>
+            <li>Add the semantic name to <code>src/modules/core/ui/icons/IconManifest.js</code> and
+                list it in the group it belongs to. A name left out of every group still appears
+                here, under <em>Other</em>.</li>
+            <li>Run <code>node scripts/generate-grid-icons.mjs</code> to regenerate the runtime
+                catalog and the standalone SVG files.</li>
+        </ol>
+        <p>Feature modules use these names instead of importing the underlying icon library,
+        hand-writing SVG paths, or falling back to emoji. The full contract is in
+        <code>docs/ICONS.md</code>. The artwork comes from the MIT-licensed Tabler outline set;
+        its license travels with the generated files.</p>
+    `;
+    el.appendChild(adding);
+
+    return { content: el, dispose: clearCopied };
 }
 
 const BUILT_IN_HELP_PAGES = [
@@ -1124,6 +1391,19 @@ const BUILT_IN_HELP_PAGES = [
         `
     },
     {
+        id: 'icons',
+        icon: 'grid:palette',
+        title: 'Icon Reference',
+        blurb: 'Every icon in the interface, its name, and how to use one.',
+        keywords: ['icon', 'icons', 'iconography', 'symbol', 'glyph', 'svg', 'artwork', 'catalog',
+            'gallery', 'reference', 'token', 'grid:', 'tabler', 'design', 'picture', 'image',
+            'button', 'label'],
+        searchText: 'Icon reference: the semantic icon catalog, grid: tokens, sizes 16 20 24, '
+            + 'tones accent info success warning danger muted, and how to add an icon. '
+            + GRID_ICON_NAMES.join(' '),
+        build: buildIconsPage
+    },
+    {
         id: 'about',
         icon: 'grid:info',
         title: 'About Grid',
@@ -1226,7 +1506,11 @@ const HELP_PAGE_METADATA = {
     },
     extensions: {
         section: 'Customize & Build', order: 330,
-        related: ['console', 'widgets', 'components']
+        related: ['console', 'widgets', 'components', 'icons']
+    },
+    icons: {
+        section: 'Customize & Build', order: 340,
+        related: ['extensions', 'widgets', 'windows']
     },
     about: {
         section: 'About', order: 400,

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import { HELP_PAGES } from '../src/modules/core/ui/HelpContent.js';
+import { GRID_ICON_NAMES } from '../src/modules/core/ui/icons/IconManifest.js';
 import {
     HelpMenu,
     normalizeHelpWindowState
@@ -17,12 +18,18 @@ import {
 function createHarness() {
     const listeners = new Map();
     const events = [];
+    const notifications = [];
     let currentRegistry = null;
     const grid = {
         moduleId: 'core.ui',
         modules: {
             get(id) {
-                if (id === 'core.ui') return { helpRegistry: currentRegistry };
+                if (id === 'core.ui') {
+                    return {
+                        helpRegistry: currentRegistry,
+                        api: { showNotification: (text) => notifications.push(text) }
+                    };
+                }
                 return null;
             },
             on(event, listener) {
@@ -42,6 +49,7 @@ function createHarness() {
     return {
         grid,
         events,
+        notifications,
         init(previousState = null) {
             const registry = new HelpRegistry(grid);
             currentRegistry = registry;
@@ -64,6 +72,116 @@ function page(id, title = 'Example') {
         searchText: `${title} documentation`,
         html: `<p>${title}</p>`
     };
+}
+
+// Enough DOM for a built-in page builder to run under node:test: children,
+// classes, and the attribute paths the icon renderer uses.
+function createFakeDocument() {
+    class FakeElement {
+        constructor(tagName) {
+            this.tagName = String(tagName).toUpperCase();
+            this.ownerDocument = fakeDocument;
+            this.nodeType = 1;
+            this.children = [];
+            this.attributes = new Map();
+            this.dataset = {};
+            this.style = {};
+            this.className = '';
+            this.textContent = '';
+            this.value = '';
+            this.hidden = false;
+            this.classList = {
+                add: (...names) => this._setClasses((values) => names.forEach((n) => values.add(n))),
+                remove: (...names) => this._setClasses((values) => names.forEach((n) => values.delete(n))),
+                contains: (name) => this.className.split(/\s+/).includes(name)
+            };
+        }
+
+        _setClasses(mutate) {
+            const values = new Set(this.className.split(/\s+/).filter(Boolean));
+            mutate(values);
+            this.className = [...values].join(' ');
+        }
+
+        set innerHTML(value) {
+            this.textContent = String(value).replace(/<[^>]*>/g, ' ');
+        }
+
+        get innerHTML() {
+            return this.textContent;
+        }
+
+        setAttribute(name, value) {
+            this.attributes.set(name, String(value));
+        }
+
+        getAttribute(name) {
+            return this.attributes.get(name) ?? null;
+        }
+
+        appendChild(child) {
+            this.children.push(child);
+            return child;
+        }
+
+        append(...nodes) {
+            this.children.push(...nodes);
+        }
+
+        blur() {}
+    }
+
+    const fakeDocument = {
+        head: null,
+        createElement: (tagName) => new FakeElement(tagName),
+        createElementNS: (_namespace, tagName) => new FakeElement(tagName),
+        createTextNode: (value) => ({ nodeType: 3, textContent: String(value) }),
+        getElementById: () => null
+    };
+    fakeDocument.head = fakeDocument.createElement('head');
+    return fakeDocument;
+}
+
+function collectNodes(node, matches, found = []) {
+    for (const child of node.children || []) {
+        if (matches(child)) found.push(child);
+        collectNodes(child, matches, found);
+    }
+    return found;
+}
+
+const withClass = (name) => (node) =>
+    String(node.className || '').split(/\s+/).includes(name);
+
+const cardName = (card) => card.children.find((child) => child.tagName === 'CODE')?.textContent;
+
+// Renders the live icon reference against the fake document and returns the
+// builder's view, restoring the real globals when the test ends.
+function renderIconsPage(t) {
+    const previousDocument = globalThis.document;
+    globalThis.document = createFakeDocument();
+    t.after(() => {
+        if (previousDocument === undefined) delete globalThis.document;
+        else globalThis.document = previousDocument;
+    });
+
+    const harness = createHarness();
+    const registry = harness.init();
+    const pageDef = registry.getPage('icons');
+    const controller = new AbortController();
+    const view = pageDef.build({
+        pageId: pageDef.id,
+        signal: controller.signal,
+        navigate: () => true,
+        openTab: () => true,
+        createLink: () => globalThis.document.createElement('a')
+    });
+    t.after(() => {
+        view.dispose?.();
+        controller.abort();
+    });
+
+    return { harness, registry, pageDef, view };
 }
 
 test('help page ownership rejects collisions and disposers are token-aware', () => {
@@ -672,6 +790,112 @@ test('an accidentally async builder is observed while its page fails synchronous
         if (previousDocument === undefined) delete globalThis.document;
         else globalThis.document = previousDocument;
     }
+});
+
+test('the icon reference renders one copyable card per catalog icon', (t) => {
+    const { harness, registry, pageDef, view } = renderIconsPage(t);
+
+    assert.equal(pageDef.section, 'Customize & Build');
+    assert.equal(pageDef.icon, 'grid:palette');
+
+    const cards = collectNodes(view.content, withClass('help-icon-card'));
+    const names = cards.map(cardName);
+    assert.deepEqual([...names].sort(), [...GRID_ICON_NAMES].sort());
+    assert.equal(new Set(names).size, names.length, 'no icon is listed twice');
+
+    for (const card of cards) {
+        const name = cardName(card);
+        const icon = card.children.find((child) => child.tagName === 'SVG');
+        assert.equal(card.type, 'button', `${name} is operable from the keyboard`);
+        assert.equal(icon?.dataset.icon, name, `${name} draws its own artwork`);
+        assert.equal(icon?.getAttribute('aria-hidden'), 'true', 'the name is the accessible label');
+        assert.match(card.title, new RegExp(`^Copy grid:${name} `));
+    }
+
+    const count = collectNodes(view.content, withClass('help-icon-count'))[0];
+    assert.equal(count.textContent, `${GRID_ICON_NAMES.length} icons`);
+
+    // Someone who saw an icon and wants its name should land here from search.
+    const menu = new HelpMenu(harness.grid, { windows: new Set() }, registry);
+    assert.deepEqual(menu._search('torus').map((hit) => hit.page.id), ['icons']);
+    assert.ok(menu._search('placeInSpace').some((hit) => hit.page.id === 'icons'));
+});
+
+test('filtering the icon reference narrows cards, sections, and the count', (t) => {
+    const { view } = renderIconsPage(t);
+    const filter = collectNodes(view.content, withClass('help-icon-filter'))[0];
+    const count = collectNodes(view.content, withClass('help-icon-count'))[0];
+    const empty = collectNodes(view.content, withClass('help-icon-empty'))[0];
+    const shown = () => collectNodes(view.content, withClass('help-icon-card'))
+        .filter((card) => !card.hidden)
+        .map(cardName);
+
+    filter.value = 'Window';
+    filter.oninput();
+    assert.deepEqual(shown().sort(), ['window', 'windowMaximize', 'windowRestore']);
+    assert.equal(count.textContent, `3 of ${GRID_ICON_NAMES.length} icons`);
+    assert.equal(empty.hidden, true);
+
+    // The name of the drawing finds the Grid name that stands for it.
+    filter.value = 'trash';
+    filter.oninput();
+    assert.deepEqual(shown(), ['delete']);
+
+    filter.value = 'nothing-is-called-this';
+    filter.oninput();
+    assert.deepEqual(shown(), []);
+    assert.equal(empty.hidden, false);
+    assert.ok(
+        collectNodes(view.content, withClass('help-icon-group')).every((section) => section.hidden),
+        'a section with no matches is hidden with its cards'
+    );
+
+    let consumed = 0;
+    filter.onkeydown({
+        key: 'Escape',
+        preventDefault: () => { consumed += 1; },
+        stopPropagation: () => { consumed += 1; }
+    });
+    assert.equal(consumed, 2, 'Escape clears the filter instead of reaching the world');
+    assert.equal(filter.value, '');
+    assert.equal(shown().length, GRID_ICON_NAMES.length);
+    assert.equal(empty.hidden, true);
+});
+
+test('clicking an icon copies its token and the confirmation is disposed with the page', async (t) => {
+    const written = [];
+    const previousNavigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+    Object.defineProperty(globalThis, 'navigator', {
+        configurable: true,
+        writable: true,
+        value: {
+            clipboard: {
+                writeText(text) {
+                    written.push(text);
+                    return Promise.resolve();
+                }
+            }
+        }
+    });
+    t.after(() => {
+        if (previousNavigator) Object.defineProperty(globalThis, 'navigator', previousNavigator);
+        else delete globalThis.navigator;
+    });
+
+    const { harness, view } = renderIconsPage(t);
+    const card = collectNodes(view.content, withClass('help-icon-card'))
+        .find((candidate) => cardName(candidate) === 'placeInSpace');
+
+    card.onclick();
+    await Promise.resolve();
+
+    assert.deepEqual(written, ['grid:placeInSpace'], 'the token is copied, not the bare name');
+    assert.deepEqual(harness.notifications, ['Copied grid:placeInSpace']);
+    assert.equal(card.classList.contains('copied'), true);
+
+    // The confirmation is on a timer, so a closed page must not leave one armed.
+    view.dispose();
+    assert.equal(card.classList.contains('copied'), false);
 });
 
 test('every built-in related-topic link resolves', () => {
