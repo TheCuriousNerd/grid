@@ -46,6 +46,8 @@ export default {
         this.api.loadBlobRange = this.api.loadBlobRange.bind(this);
         this.api.hasBlob = this.api.hasBlob.bind(this);
         this.api.getBlobStatus = this.api.getBlobStatus.bind(this);
+        this.api.revalidateBlobReference = this.api.revalidateBlobReference.bind(this);
+        this.api.deleteBlob = this.api.deleteBlob.bind(this);
         this.api.getBlobUrl = this.api.getBlobUrl.bind(this);
         this.api.gcBlobs = this.api.gcBlobs.bind(this);
         this.api.getBlobStats = this.api.getBlobStats.bind(this);
@@ -163,8 +165,16 @@ export default {
             return await this.manager.hasBlob(hash);
         },
 
-        async getBlobStatus(hash) {
-            return await this.manager.getBlobStatus(hash);
+        async getBlobStatus(hash, options = {}) {
+            return await this.manager.getBlobStatus(hash, options);
+        },
+
+        async revalidateBlobReference(hash) {
+            return await this.manager.revalidateBlobReference(hash);
+        },
+
+        async deleteBlob(hash) {
+            return await this.manager.deleteBlob(hash);
         },
 
         getBlobUrl(hash, options = {}) {

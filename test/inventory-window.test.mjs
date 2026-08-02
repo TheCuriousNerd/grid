@@ -1132,6 +1132,37 @@ test('a local file batch menu places and saves only the available rows', async (
     assert.equal(harness.root._localState.selection.size, 0);
 });
 
+test('missing Local Files deletion reports removed Inventory items without counting them as recovery',
+    async (t) => {
+        const file = makeLocalFile('1', 'gone.png', { available: false, referenced: true });
+        const harness = createHarness(t, {
+            localFiles: [file],
+            filesApi: {
+                async deleteLocalFiles() {
+                    return {
+                        cancelled: false,
+                        deleted: 0,
+                        removedInventoryItems: 1,
+                        results: [{ hash: file.hash, success: true, deleted: false }],
+                        impact: [{
+                            hash: file.hash,
+                            usages: [
+                                { kind: 'inventory', label: 'Inventory — gone.png' },
+                                { kind: 'space', label: 'Studio — Missing image' }
+                            ]
+                        }]
+                    };
+                }
+            }
+        });
+        await openLocalTab(harness);
+
+        await harness.window._deleteLocalFiles([file], harness.root, { scope: 'missing' });
+
+        assert.equal(harness.notifications.at(-1),
+            'Removed 1 Inventory item. 1 other usage still needs recovery.');
+    });
+
 test('Ctrl+A on the Local Files tab selects that pane, not the inventory', async (t) => {
     const harness = createHarness(t, {
         items: [makeItem('c0', 'stored.txt')],

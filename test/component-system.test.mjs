@@ -54,6 +54,7 @@ import {
     SpaceSkyboxComponentRuntime
 } from '../src/modules/core/components/builtins/SpaceSkyboxComponent.js';
 import {
+    createSharedPlaybackReplication,
     createSharedPlaybackState
 } from '../src/modules/core/components/SharedPlaybackReplication.js';
 import {
@@ -1657,6 +1658,111 @@ test('runtime reconciliation attaches, disables, re-enables, removes, and cleans
 
     harness.runtime.destroy();
     assert.equal(lifecycle.destroys, 2, 'removed runtimes are not destroyed twice');
+});
+
+test('disabling a replicated component forgets stale transport before re-enable', async () => {
+    const registry = new ComponentRegistry();
+    const restoredValues = [];
+    let hasTransportState = false;
+    let registrations = 0;
+    let disposals = 0;
+    let forgotten = 0;
+    registry.register({
+        type: 'replicated-enable-probe',
+        version: 1,
+        displayName: 'Replicated Enable Probe',
+        targets: ['object'],
+        defaultProperties: {},
+        propertySchema: {},
+        replication: createSharedPlaybackReplication({
+            commands: [],
+            validateState: () => true
+        }),
+        createRuntime() {
+            return {
+                captureReplicatedState: () => ({ status: 'stopped' }),
+                applyReplicatedState: () => true,
+                onReplicationRegistered({ restored }) {
+                    restoredValues.push(restored);
+                }
+            };
+        }
+    });
+    const owner = 'local-owner';
+    const entities = new Map();
+    const replication = {
+        registerRuntime() {
+            registrations++;
+            let active = true;
+            return () => {
+                if (!active) return false;
+                active = false;
+                disposals++;
+                return true;
+            };
+        },
+        restoreRegisteredRuntime: async () => hasTransportState,
+        forgetIdentity() {
+            forgotten++;
+            hasTransportState = false;
+            return true;
+        }
+    };
+    const spaces = { api: {
+        getActiveLayer: () => 7,
+        getEntityLayerId: () => 7,
+        getLoadedEntityIds: () => new Set(entities.keys()),
+        getContext: () => ({ type: 'personal' }),
+        getLayerContext: () => ({ type: 'personal' }),
+        getLayerInfo: () => ({ owner })
+    } };
+    const grid = { modules: {
+        get(id) {
+            if (id === 'core.entities') {
+                return { api: { get: (objectId) => entities.get(objectId) || null } };
+            }
+            if (id === 'core.spaces') return spaces;
+            if (id === 'core.users') {
+                return { api: { getCurrentUser: () => ({ publicKey: owner }) } };
+            }
+            return null;
+        },
+        emit() {}
+    } };
+    const runtime = new ComponentRuntimeManager(
+        grid,
+        registry,
+        { get: () => null },
+        { api: {} },
+        { replication }
+    );
+    const object = {
+        id: 'replicated-enable-object',
+        data: {
+            owner,
+            components: [registry.create('replicated-enable-probe', {}, {
+                id: 'replicated-enable-component', targetKind: 'object'
+            })]
+        }
+    };
+    entities.set(object.id, object);
+    runtime.attachObject(object);
+    await waitForAsyncWork();
+    assert.deepEqual(restoredValues, [false]);
+
+    hasTransportState = true;
+    object.data.components[0].enabled = false;
+    runtime.reconcileObject(object);
+    assert.equal(disposals, 1);
+    assert.equal(forgotten, 1);
+
+    object.data.components[0].enabled = true;
+    runtime.reconcileObject(object);
+    await waitForAsyncWork();
+    assert.equal(registrations, 2);
+    assert.deepEqual(restoredValues, [false, false],
+        're-enable starts from authored state instead of a disabled runtime checkpoint');
+    runtime.destroy();
 });
 
 test('an object activates components after its active-space membership is established', async () => {
@@ -4659,12 +4765,17 @@ test('Audio Source teardown stops media and releases every browser/audio resourc
 test('Audio Source exposes time-based playback state and clamps seek actions', () => {
     const definition = createAudioSourceComponentDefinition();
     assert.ok(definition.actions.seek);
-    assert.deepEqual(definition.runtimeControls, [{
-        type: 'time-progress',
-        stateKey: 'playback',
-        action: 'seek',
-        label: 'Playback'
-    }]);
+    assert.deepEqual(definition.runtimeControls, [
+        { type: 'button', action: 'play', label: 'Play' },
+        { type: 'button', action: 'pause', label: 'Pause' },
+        { type: 'button', action: 'stop', label: 'Stop' },
+        {
+            type: 'time-progress',
+            stateKey: 'playback',
+            action: 'seek',
+            label: 'Playback'
+        }
+    ]);
     const runtime = new AudioSourceComponentRuntime({});
     runtime.media = { element: {
         currentTime: 9.75,
@@ -4733,6 +4844,26 @@ test('Audio Source can show and clean up spatial distance volume helpers', async
     assert.equal(gizmo.parent, null);
     await runtime.destroy();
     assert.equal(root.children.length, 0);
+});
+
+test('Audio Source consumes the final object transform while a spatial source moves', () => {
+    const root = new THREE.Group();
+    const audioNode = new THREE.Object3D();
+    root.add(audioNode);
+    root.updateMatrixWorld(true);
+    const runtime = new AudioSourceComponentRuntime({
+        target: { kind: 'object', id: 'moving-audio-host' },
+        object: { id: 'moving-audio-host', mesh: root }
+    });
+    runtime.media = { spatial: true, node: audioNode };
+
+    assert.equal(runtime.needsUpdate, true);
+    root.position.set(8, -3, 5);
+    runtime.updateFrame();
+
+    assert.ok(audioNode.getWorldPosition(new THREE.Vector3())
+        .distanceTo(new THREE.Vector3(8, -3, 5)) < 1e-9,
+    'the audio node follows the host transform in the same component frame');
 });
 
 test('Audio Source setup failure unregisters a resolved asset reference', async () => {

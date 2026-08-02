@@ -168,6 +168,8 @@ export default {
         // Hot reload: memory-only bytes (session files, module-chip docs)
         // must survive the manager swap or their entities go dead.
         const previous = ctx?.previousState;
+        this._missingFinderAutoOpened = previous?.missingFinderAutoOpened === true;
+        this._missingFinderCheckInFlight = false;
         if (previous) {
             if (previous.files) this.manager.files = previous.files;
             if (previous.assetReferences instanceof Map) {
@@ -336,6 +338,10 @@ export default {
         this.api.listCurrentSpaceFiles = this.api.listCurrentSpaceFiles.bind(this);
         this.api.listLocalStorageFiles = this.api.listLocalStorageFiles.bind(this);
         this.api.listMissingFiles = this.api.listMissingFiles.bind(this);
+        this.api.inspectFileUsage = this.api.inspectFileUsage.bind(this);
+        this.api.inspectFileDeletion = this.api.inspectFileDeletion.bind(this);
+        this.api.confirmFileDeletion = this.api.confirmFileDeletion.bind(this);
+        this.api.deleteLocalFiles = this.api.deleteLocalFiles.bind(this);
         this.api.restoreMissingFiles = this.api.restoreMissingFiles.bind(this);
         this.api.searchMissingFilesOnDesktop = this.api.searchMissingFilesOnDesktop.bind(this);
         this.api.searchMissingFilesAtKnownLocations =
@@ -361,6 +367,30 @@ export default {
         this.api.off = this.api.off.bind(this);
     },
 
+    onSpaceEnter() {
+        if (this._missingFinderAutoOpened || this._missingFinderCheckInFlight) return;
+        const manager = this.manager;
+        const finder = this.missingFilesWindow;
+        if (!manager || !finder) return;
+        this._missingFinderCheckInFlight = true;
+        void finder.openIfMissing(() => manager.listMissingFiles({ verifyReferences: false }))
+            .then((windowHandle) => {
+                if (this.manager !== manager || this.missingFilesWindow !== finder) return;
+                if (windowHandle) this._missingFinderAutoOpened = true;
+            })
+            .catch((error) => {
+                if (this.manager === manager && this.missingFilesWindow === finder) {
+                    console.warn('[Files] Could not check whether the missing-file finder is needed:',
+                        error?.message || String(error));
+                }
+            })
+            .finally(() => {
+                if (this.manager === manager && this.missingFilesWindow === finder) {
+                    this._missingFinderCheckInFlight = false;
+                }
+            });
+    },
+
     onUnload(grid, { reloading } = {}) {
         // Capture before destroy (which leaves the maps intact).
         const state = reloading && this.manager
@@ -376,6 +406,7 @@ export default {
                     .map((queued) => ({ ...queued })),
                 providerWaits: [...this.manager._providerWaits.values()]
                     .map((wait) => ({ ...wait })),
+                missingFinderAutoOpened: this._missingFinderAutoOpened === true,
                 // `starting` records live only in transfersByHash: the request
                 // reserved its hash and is still awaiting storage or admission.
                 // They resume like any other in-flight transfer.
@@ -415,6 +446,8 @@ export default {
         this.manager?.destroy?.({ reloading });
         this.manager = null;
         this._orientationChanged = null;
+        this._missingFinderAutoOpened = false;
+        this._missingFinderCheckInFlight = false;
         this.spawnImagesAndPdfsFlat = false;
         if (state) return state;
     },
@@ -577,8 +610,24 @@ export default {
             return await this.manager.listLocalStorageFiles();
         },
 
-        async listMissingFiles() {
-            return await this.manager.listMissingFiles();
+        async listMissingFiles(options = {}) {
+            return await this.manager.listMissingFiles(options);
+        },
+
+        async inspectFileUsage(hash) {
+            return await this.manager.inspectFileUsage(hash);
+        },
+
+        async inspectFileDeletion(files) {
+            return await this.manager.inspectFileDeletion(files);
+        },
+
+        async confirmFileDeletion(files, options = {}) {
+            return await this.manager.confirmFileDeletion(files, options);
+        },
+
+        async deleteLocalFiles(files, options = {}) {
+            return await this.manager.deleteLocalFiles(files, options);
         },
 
         async restoreMissingFiles(files, options = {}) {
