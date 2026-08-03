@@ -209,7 +209,7 @@ export class ProfileGate {
         button.className = `profile-discover-switch${on ? ' on' : ''}`;
         button.setAttribute('aria-checked', on ? 'true' : 'false');
         button.setAttribute('aria-label', on
-            ? `Mobile access on${httpsPort ? ` on HTTPS port ${httpsPort}` : ''}: devices on your network or tailnet can open this Grid. Turn off to make it loopback-only.`
+            ? `Mobile access is on${httpsPort ? ` at HTTPS port ${httpsPort}` : ''}: devices on your network or tailnet can open this Grid. Turn off to make it loopback-only.`
             : 'Mobile access off: only this machine can open Grid. Turn on to allow your own devices.');
         if (this.mobilePort) {
             this.mobilePort.textContent = on && httpsPort
