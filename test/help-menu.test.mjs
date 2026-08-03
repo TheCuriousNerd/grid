@@ -181,7 +181,49 @@ function renderIconsPage(t) {
         controller.abort();
     });
 
-    return { harness, registry, pageDef, view };
+    // Help aborts before it disposes, so a test that closes the page has to do
+    // both in that order to reproduce what a reader actually triggers.
+    const close = () => {
+        controller.abort();
+        view.dispose?.();
+    };
+
+    return { harness, registry, pageDef, view, close };
+}
+
+// Replaces navigator.clipboard for one test. A deferred write stays pending
+// until the test releases it, so disposal can race the completion.
+function stubClipboard(t, { deferred = false } = {}) {
+    const written = [];
+    let release = null;
+    const previous = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+    Object.defineProperty(globalThis, 'navigator', {
+        configurable: true,
+        writable: true,
+        value: {
+            clipboard: {
+                writeText(text) {
+                    written.push(text);
+                    return deferred
+                        ? new Promise((resolve) => { release = resolve; })
+                        : Promise.resolve();
+                }
+            }
+        }
+    });
+    t.after(() => {
+        if (previous) Object.defineProperty(globalThis, 'navigator', previous);
+        else delete globalThis.navigator;
+    });
+
+    return {
+        written,
+        async settle() {
+            release?.();
+            await Promise.resolve();
+            await Promise.resolve();
+        }
+    };
 }
 
 test('help page ownership rejects collisions and disposers are token-aware', () => {
@@ -863,25 +905,7 @@ test('filtering the icon reference narrows cards, sections, and the count', (t) 
 });
 
 test('clicking an icon copies its token and the confirmation is disposed with the page', async (t) => {
-    const written = [];
-    const previousNavigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
-    Object.defineProperty(globalThis, 'navigator', {
-        configurable: true,
-        writable: true,
-        value: {
-            clipboard: {
-                writeText(text) {
-                    written.push(text);
-                    return Promise.resolve();
-                }
-            }
-        }
-    });
-    t.after(() => {
-        if (previousNavigator) Object.defineProperty(globalThis, 'navigator', previousNavigator);
-        else delete globalThis.navigator;
-    });
-
+    const clipboard = stubClipboard(t);
     const { harness, view } = renderIconsPage(t);
     const card = collectNodes(view.content, withClass('help-icon-card'))
         .find((candidate) => cardName(candidate) === 'placeInSpace');
@@ -889,13 +913,30 @@ test('clicking an icon copies its token and the confirmation is disposed with th
     card.onclick();
     await Promise.resolve();
 
-    assert.deepEqual(written, ['grid:placeInSpace'], 'the token is copied, not the bare name');
+    assert.deepEqual(clipboard.written, ['grid:placeInSpace'], 'the token is copied, not the bare name');
     assert.deepEqual(harness.notifications, ['Copied grid:placeInSpace']);
     assert.equal(card.classList.contains('copied'), true);
 
     // The confirmation is on a timer, so a closed page must not leave one armed.
     view.dispose();
     assert.equal(card.classList.contains('copied'), false);
+});
+
+test('a clipboard write that finishes after the page closes touches nothing', async (t) => {
+    const clipboard = stubClipboard(t, { deferred: true });
+    const { harness, view, close } = renderIconsPage(t);
+    const card = collectNodes(view.content, withClass('help-icon-card'))
+        .find((candidate) => cardName(candidate) === 'cube');
+
+    card.onclick();
+    assert.deepEqual(clipboard.written, ['grid:cube'], 'the write is in flight');
+
+    // Leaving the page, closing Help, or reloading core.ui all land here.
+    close();
+    await clipboard.settle();
+
+    assert.equal(card.classList.contains('copied'), false, 'a detached card is left alone');
+    assert.deepEqual(harness.notifications, [], 'no notification reaches the replacement UI');
 });
 
 test('every built-in related-topic link resolves', () => {

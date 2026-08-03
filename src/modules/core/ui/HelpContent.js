@@ -155,7 +155,7 @@ function iconSpecimen(name, label, options = {}) {
 // Live icon reference: built from the catalog rather than written out, so the
 // page cannot drift as icons are added or remapped. Names are click-to-copy in
 // `grid:` token form because that is what Grid's icon slots accept.
-function buildIconsPage(grid) {
+function buildIconsPage(grid, { signal } = {}) {
     const el = document.createElement('div');
     const groups = listGridIconGroups();
     const notify = (text) =>
@@ -257,13 +257,21 @@ setGridIcon(buttonElement, 'placeInSpace', { size: 18 });</code></pre>
             notify(`Clipboard unavailable — the token is ${token}`);
             return;
         }
+        // The write can still be pending when the reader leaves the page, closes
+        // Help, or reloads core.ui. Disposal aborts first, so a late completion
+        // must not mark a detached card, arm a timer nothing owns, or notify
+        // through the replacement UI.
         write.then(() => {
+            if (signal?.aborted) return;
             clearCopied();
             copiedCard = card;
             card.classList.add('copied');
             copiedTimer = setTimeout(clearCopied, 1400);
             notify(`Copied ${token}`);
-        }, () => notify(`Could not copy ${token}`));
+        }, () => {
+            if (signal?.aborted) return;
+            notify(`Could not copy ${token}`);
+        });
     };
 
     const sections = [];
