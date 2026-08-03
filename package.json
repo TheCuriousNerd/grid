@@ -57,11 +57,12 @@
         "preview": "vite preview",
         "electron": "concurrently -k \"vite\" \"wait-on tcp:5173 && electron electron/main.js\"",
         "electron:dev": "concurrently -k \"vite\" \"wait-on tcp:5173 && DEV_LOCAL_DATA=true electron electron/main.js\"",
-        "build:mac": "vite build && electron-builder --mac",
-        "build:mac:unsigned": "vite build && electron-builder --mac --dir -c.mac.identity=null",
+        "build:mac": "node scripts/build-mac.mjs",
+        "build:mac:local": "node scripts/build-mac.mjs --local",
+        "build:mac:unsigned": "vite build && electron-builder --mac --dir -c.mac.identity=null -c.mac.forceCodeSigning=false -c.mac.notarize=false",
         "build:win": "vite build && electron-builder --win",
         "build:all": "npm run build:mac && npm run build:win",
-        "publish:mac": "vite build && electron-builder --mac --publish always",
+        "publish:mac": "node scripts/build-mac.mjs --publish",
         "publish:win": "vite build && electron-builder --win --publish always"
     },
     "devDependencies": {
@@ -112,7 +113,9 @@
                 "zip"
             ],
             "icon": "logo.png",
+            "forceCodeSigning": true,
             "hardenedRuntime": true,
+            "notarize": true,
             "entitlements": "build/entitlements.mac.plist",
             "entitlementsInherit": "build/entitlements.mac.plist",
             "extendInfo": {

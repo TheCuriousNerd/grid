@@ -95,9 +95,17 @@ npm run dev          # Vite renderer only, http://localhost:5173
 npm run server       # Backend only, starts at port 312
 npm run serve:remote # Build + serve one proxy-ready renderer/API/WS origin
 npm run preview      # Preview dist/; start the backend for full features
-npm run build:mac    # macOS package in dist-electron/
+npm run build:mac    # Signed + notarized macOS package in dist-electron/
+npm run build:mac:local # Signed local-only macOS test package (not notarized)
 npm run build:win    # Windows installer + portable builds (x64 + 32-bit) in dist-electron/
 ```
+
+`build:mac` refuses to silently emit an unnotarized release. Supply one complete
+electron-builder notarization credential set in the environment: App Store
+Connect API key variables, Apple ID/app-specific password/team variables, or an
+`APPLE_KEYCHAIN_PROFILE` previously created with `xcrun notarytool
+store-credentials`. The build then verifies the bundle signature, Gatekeeper
+acceptance, and stapled ticket before it succeeds.
 
 The backend tries port 312 and increments if it is occupied. Browser clients can
 override the endpoint with `serverHost`, `serverPort`, and `serverProtocol=ws|wss`
