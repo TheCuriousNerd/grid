@@ -1,7 +1,163 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import WebXRModule from '../src/modules/core/webxr/index.js';
+import WebXRModule, {
+    WEBXR_WIDGET_ID,
+    WEBXR_WIDGET_KIND
+} from '../src/modules/core/webxr/index.js';
 import { XRInteractionManager } from '../src/modules/core/webxr/XRInteractionManager.js';
+
+class FakeButton {
+    constructor() {
+        this.tagName = 'BUTTON';
+        this.attributes = new Map();
+        this.listeners = new Map();
+        this.dataset = {};
+        this.className = '';
+        this.disabled = false;
+        this.title = '';
+        this.innerHTML = '';
+    }
+
+    setAttribute(name, value) {
+        this.attributes.set(name, String(value));
+    }
+
+    addEventListener(name, handler) {
+        this.listeners.set(name, handler);
+    }
+}
+
+test('the managed WebXR widget directly toggles immersion and reflects session state', (t) => {
+    const previousDocument = globalThis.document;
+    globalThis.document = {
+        createElement(tag) {
+            assert.equal(tag, 'button');
+            return new FakeButton();
+        }
+    };
+    t.after(() => { globalThis.document = previousDocument; });
+
+    let registration = null;
+    let created = null;
+    let toggleCalls = 0;
+    let hidden = 0;
+    const disposers = [];
+    const ui = {
+        registerWidgetKind(kind, builder, options) {
+            registration = { kind, builder, options };
+            return () => {};
+        },
+        createWidget(options) {
+            created = options;
+            const definition = registration.builder();
+            const widget = { ...options, hide() { hidden++; } };
+            definition.onCreate(widget);
+            widget.definition = definition;
+            return widget;
+        },
+        getWidget() { return null; }
+    };
+    const status = {
+        available: true,
+        enabled: true,
+        secureContext: true,
+        supported: true,
+        checkingSupport: false,
+        presenting: false
+    };
+    const instance = {
+        ...WebXRModule,
+        api: {
+            getStatus: () => ({ ...status }),
+            toggle: async () => { toggleCalls++; return true; }
+        },
+        _launcherKindRegistered: false,
+        _launcherWidget: null,
+        _launcherButton: null,
+        _launcherDrag: null,
+        _launcherDragListeners: null,
+        _suppressLauncherClick: false
+    };
+    const grid = {
+        moduleId: 'core.webxr',
+        modules: { get: (id) => id === 'core.ui' ? { api: ui } : null }
+    };
+    const ctx = { use: (disposer) => disposers.push(disposer) };
+
+    assert.equal(WebXRModule._registerLauncherWidget.call(instance, grid, ctx), true);
+    assert.equal(registration.kind, WEBXR_WIDGET_KIND);
+    assert.equal(registration.options.owner, 'core.webxr');
+    assert.equal(registration.options.configurable, true);
+    assert.equal(registration.options.defaultVisible, !!globalThis.navigator?.xr);
+    assert.deepEqual(created, {
+        id: WEBXR_WIDGET_ID,
+        kind: WEBXR_WIDGET_KIND,
+        params: {}
+    });
+    assert.equal(disposers.length, 1);
+
+    const { definition } = instance._launcherWidget;
+    assert.equal(definition.chrome, 'bare');
+    assert.equal(definition.width, 48);
+    assert.deepEqual(definition.cornerSlot, {
+        corner: 'bottom-right',
+        axis: 'vertical',
+        index: 3
+    });
+    assert.equal(definition.content.attributes.get('aria-label'), 'Enter WebXR');
+    assert.equal(definition.content.attributes.get('aria-pressed'), 'false');
+    definition.content.listeners.get('click')({});
+    assert.equal(toggleCalls, 1);
+
+    status.presenting = true;
+    WebXRModule._syncLauncher.call(instance);
+    assert.equal(definition.content.dataset.state, 'presenting');
+    assert.equal(definition.content.attributes.get('aria-label'), 'Exit WebXR');
+    assert.equal(definition.content.attributes.get('aria-pressed'), 'true');
+    assert.equal(definition.content.disabled, false);
+
+    status.presenting = false;
+    status.supported = false;
+    WebXRModule._syncLauncher.call(instance);
+    assert.equal(definition.content.dataset.state, 'unavailable');
+    assert.equal(
+        definition.content.attributes.get('aria-label'),
+        'Immersive WebXR is unavailable on this device'
+    );
+    assert.equal(definition.content.disabled, true);
+
+    definition.contextMenuItems(instance._launcherWidget)[0].action();
+    assert.equal(hidden, 1);
+});
+
+test('a restored WebXR widget survives a core UI reload without duplicate registration', () => {
+    let syncs = 0;
+    const restored = { id: WEBXR_WIDGET_ID };
+    const grid = {
+        modules: {
+            get(id) {
+                if (id !== 'core.ui') return null;
+                return {
+                    api: {
+                        getWidget: () => restored,
+                        registerWidgetKind() { assert.fail('restored kind must be reused'); },
+                        createWidget() { assert.fail('restored widget must be reused'); }
+                    }
+                };
+            }
+        }
+    };
+    const instance = {
+        _launcherKindRegistered: false,
+        _launcherWidget: null,
+        _syncLauncher() { syncs++; }
+    };
+
+    assert.equal(WebXRModule._registerLauncherWidget.call(instance, grid, {}), true);
+    assert.equal(instance._launcherKindRegistered, true);
+    assert.equal(instance._launcherWidget, restored);
+    assert.equal(syncs, 1);
+});
 
 test('concurrent WebXR exits share one browser end and teardown', async () => {
     let resolveEnd;

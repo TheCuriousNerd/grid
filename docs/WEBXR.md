@@ -19,12 +19,19 @@ headset browser.
 1. Open Grid on the headset over a trusted HTTPS origin. Grid's **Mobile access**
    path provides a local HTTPS listener suitable for private LAN testing.
 2. Unlock or create a profile and enter a space.
-3. Open **Cyberdeck (`C`) → Modules → `core.webxr`**.
-4. Choose **Enter / Exit XR**. The session request runs directly inside that
+3. Press the round **WebXR** screen widget. It is shown by default when the
+   browser exposes WebXR and runs the session request directly inside that
    button activation because browsers require a user gesture to enter immersive
-   XR.
-5. Leave through the headset/browser's normal exit affordance, or use the same
-   module action after the page becomes visible again.
+   XR. The button turns green while an immersive session is presenting.
+4. If the widget was hidden, restore it under **Cyberdeck → Settings → Widgets**,
+   or use **Cyberdeck → Modules → `core.webxr` → Enter / Exit XR**.
+5. Leave through the headset/browser's normal exit affordance, or press the same
+   round widget/module action after the page becomes visible again.
+
+The WebXR button uses Grid's normal widget behavior: drag it to another position,
+right-click it to hide it, and use Settings → Widgets to toggle it or return it
+to a named screen corner. Its visibility and position persist with the rest of
+the widget layout.
 
 The console also provides:
 

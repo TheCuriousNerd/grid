@@ -9,6 +9,13 @@ import {
 
 const SESSION_MODE = 'immersive-vr';
 const REFERENCE_SPACE = 'local-floor';
+export const WEBXR_WIDGET_KIND = 'core.webxr:launcher';
+export const WEBXR_WIDGET_ID = 'core.webxr:launcher';
+const LAUNCHER_SIZE = 48;
+const LAUNCHER_GAP = 10;
+const LAUNCHER_EDGE = 20;
+const LAUNCHER_SNAP_DISTANCE = 88;
+const LAUNCHER_DRAG_THRESHOLD = 5;
 const DEPENDENCY_SESSION_BOUNDARIES = new Set([
     'core.scene',
     'core.ui',
@@ -31,6 +38,79 @@ function clonePlain(value, fallback = null) {
     } catch {
         return fallback;
     }
+}
+
+function installLauncherStyles(ctx) {
+    const documentRef = globalThis.document;
+    if (!documentRef?.head?.appendChild || !documentRef?.createElement) return;
+    documentRef.getElementById?.('grid-webxr-styles')?.remove();
+    const style = documentRef.createElement('style');
+    style.id = 'grid-webxr-styles';
+    style.textContent = `
+        .grid-webxr-widget { width: ${LAUNCHER_SIZE}px; }
+        .grid-webxr-launcher {
+            position:relative;
+            display:grid;
+            place-items:center;
+            width:${LAUNCHER_SIZE}px;
+            height:${LAUNCHER_SIZE}px;
+            padding:0;
+            color:#8de8ff;
+            background:rgba(15,20,31,.94);
+            border:1px solid rgba(94,216,255,.46);
+            border-radius:50%;
+            box-shadow:0 6px 24px rgba(0,0,0,.38), 0 0 20px rgba(94,216,255,.08);
+            cursor:pointer;
+            transition:border-color 120ms ease, color 120ms ease, transform 120ms ease,
+                box-shadow 120ms ease, background 120ms ease, opacity 120ms ease;
+        }
+        .grid-webxr-launcher:hover:not(:disabled) {
+            color:#d1f7ff;
+            border-color:rgba(94,216,255,.9);
+            transform:translateY(-1px);
+            box-shadow:0 8px 28px rgba(0,0,0,.44), 0 0 22px rgba(94,216,255,.18);
+        }
+        .grid-webxr-launcher:focus-visible {
+            outline:2px solid #8de8ff;
+            outline-offset:3px;
+        }
+        .grid-webxr-launcher:disabled { cursor:not-allowed;opacity:.48; }
+        .grid-webxr-launcher[data-state="presenting"] {
+            color:#a7f3d0;
+            background:rgba(8,45,37,.95);
+            border-color:rgba(110,231,183,.86);
+            box-shadow:0 6px 24px rgba(0,0,0,.38), 0 0 24px rgba(52,211,153,.25);
+        }
+        .grid-webxr-launcher[data-state="checking"] .grid-webxr-status {
+            background:#fbbf24;
+            animation:grid-webxr-pulse 900ms ease-in-out infinite alternate;
+        }
+        .grid-webxr-launcher[data-state="presenting"] .grid-webxr-status {
+            background:#34d399;
+            box-shadow:0 0 8px rgba(52,211,153,.9);
+        }
+        .grid-webxr-launcher[data-state="unavailable"] .grid-webxr-status,
+        .grid-webxr-launcher[data-state="disabled"] .grid-webxr-status {
+            background:#94a3b8;
+        }
+        .grid-webxr-launcher svg { width:25px;height:25px;pointer-events:none; }
+        .grid-webxr-status {
+            position:absolute;
+            right:5px;
+            bottom:5px;
+            width:7px;
+            height:7px;
+            border:2px solid rgba(15,20,31,.96);
+            border-radius:50%;
+            background:#5ee6a8;
+            pointer-events:none;
+        }
+        @keyframes grid-webxr-pulse { from { opacity:.45; } to { opacity:1; } }
+    `;
+    documentRef.head.appendChild(style);
+    ctx?.use?.(() => {
+        if (style.isConnected) style.remove();
+    });
 }
 
 export default {
@@ -60,20 +140,32 @@ export default {
         this.entryCameraState = null;
         this.sessionAnnounced = false;
         this.supportRevision = 0;
+        this._launcherKindRegistered = false;
+        this._launcherWidget = null;
+        this._launcherButton = null;
+        this._launcherDrag = null;
+        this._launcherDragListeners = null;
+        this._suppressLauncherClick = false;
 
         for (const key of Object.keys(this.api)) {
             if (typeof this.api[key] === 'function') this.api[key] = this.api[key].bind(this);
         }
 
         this._moduleActionRegistered = false;
+        installLauncherStyles(ctx);
         this._attachTransformGestures();
         this._registerModuleAction(grid, ctx);
+        this._registerLauncherWidget(grid, ctx);
         this._registerConsoleCommand(grid, ctx);
         grid.modules.on('module:before-unload', ({ id } = {}) => {
             if (DEPENDENCY_SESSION_BOUNDARIES.has(id)) {
                 if (this.session) this._prepareForDependencyUnload(id);
                 if (id === 'core.ui') {
                     this._moduleActionRegistered = false;
+                    this._launcherKindRegistered = false;
+                    this._launcherWidget = null;
+                    this._launcherButton = null;
+                    this._detachLauncherDragListeners();
                     this._detachTransformGestures();
                 }
             }
@@ -87,6 +179,7 @@ export default {
             if (id === 'core.ui') {
                 this._attachTransformGestures();
                 this._registerModuleAction(this.grid, this.ctx);
+                this._registerLauncherWidget(this.grid, this.ctx);
             }
         });
         grid.modules.on('module:enabled', ({ id } = {}) => {
@@ -119,11 +212,13 @@ export default {
 
     async onDisable() {
         this.enabled = false;
+        this._syncLauncher();
         await this.api.exit();
     },
 
     onEnable() {
         this.enabled = true;
+        this._syncLauncher();
         void this.api.refreshSupport();
     },
 
@@ -131,6 +226,10 @@ export default {
         this.destroyed = true;
         await this.api.exit();
         this._releaseRuntimeResources();
+        this._detachLauncherDragListeners();
+        this._launcherDrag = null;
+        this._launcherWidget = null;
+        this._launcherButton = null;
         this._detachTransformGestures();
         this.grid = null;
         this.ctx = null;
@@ -193,6 +292,224 @@ export default {
         return true;
     },
 
+    _registerLauncherWidget(grid, ctx) {
+        const ui = grid.modules.get('core.ui')?.api;
+        if (!ui?.registerWidgetKind || !ui?.createWidget) return false;
+
+        const restored = ui.getWidget?.(WEBXR_WIDGET_ID);
+        if (restored) {
+            this._launcherKindRegistered = true;
+            this._launcherWidget = restored;
+            this._syncLauncher();
+            return true;
+        }
+
+        if (!this._launcherKindRegistered) {
+            const dispose = ui.registerWidgetKind(
+                WEBXR_WIDGET_KIND,
+                () => this._buildLauncherWidgetOptions(),
+                {
+                    owner: grid.moduleId,
+                    label: 'WebXR button',
+                    description: 'Round launcher for entering or leaving immersive WebXR.',
+                    defaultPlacement: 'bottom-right',
+                    defaultVisible: !!globalThis.navigator?.xr,
+                    configurable: true
+                }
+            );
+            if (!dispose) return false;
+            this._launcherKindRegistered = true;
+            ctx?.use?.(dispose);
+        }
+
+        this._launcherWidget = ui.createWidget({
+            id: WEBXR_WIDGET_ID,
+            kind: WEBXR_WIDGET_KIND,
+            params: {}
+        });
+        this._syncLauncher();
+        return !!this._launcherWidget;
+    },
+
+    _buildLauncherWidgetOptions() {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'grid-webxr-launcher';
+        button.innerHTML = `
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor"
+                stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"
+                aria-hidden="true">
+                <path d="M4.5 9.5c.35-1.5 1.45-2.5 3-2.5h9c1.55 0 2.65 1 3 2.5l.65 3.05A2 2 0 0 1 18.2 15h-2.05a2 2 0 0 1-1.66-.89l-.83-1.25a2 2 0 0 0-3.32 0l-.83 1.25A2 2 0 0 1 7.85 15H5.8a2 2 0 0 1-1.95-2.45Z"/>
+                <path d="M8 10.5h.01M16 10.5h.01"/>
+            </svg>
+            <span class="grid-webxr-status" aria-hidden="true"></span>
+        `;
+        button.addEventListener('mousedown', (event) => this._beginLauncherDrag(event));
+        button.addEventListener('click', (event) => {
+            if (this._suppressLauncherClick) {
+                this._suppressLauncherClick = false;
+                event.preventDefault();
+                event.stopPropagation();
+                return;
+            }
+            // Keep requestSession inside the original button activation.
+            void this.api.toggle().catch(() => {});
+        });
+        this._launcherButton = button;
+        this._syncLauncher();
+
+        return {
+            chrome: 'bare',
+            content: button,
+            width: LAUNCHER_SIZE,
+            className: 'grid-webxr-widget',
+            ariaLabel: 'Enter or exit WebXR',
+            cornerSnapping: {
+                size: LAUNCHER_SIZE,
+                gap: LAUNCHER_GAP,
+                edge: LAUNCHER_EDGE,
+                snapDistance: LAUNCHER_SNAP_DISTANCE
+            },
+            cornerSlot: {
+                corner: 'bottom-right',
+                axis: 'vertical',
+                index: 3
+            },
+            contextMenuItems: (widget) => [{
+                label: 'Hide WebXR button',
+                icon: 'grid:close',
+                action: () => widget.hide()
+            }],
+            onCreate: (widget) => {
+                this._launcherWidget = widget;
+                this._syncLauncher();
+            },
+            onDestroy: (widget) => {
+                this._detachLauncherDragListeners();
+                this._launcherDrag = null;
+                if (this._launcherWidget === widget) this._launcherWidget = null;
+                if (this._launcherButton === button) this._launcherButton = null;
+            }
+        };
+    },
+
+    _syncLauncher(status = null) {
+        const button = this._launcherButton;
+        if (!button) return false;
+        const current = status || this.api.getStatus();
+        let label = 'Enter WebXR';
+        let state = 'ready';
+        let disabled = false;
+
+        if (current.presenting) {
+            label = 'Exit WebXR';
+            state = 'presenting';
+        } else if (!current.enabled) {
+            label = 'WebXR module is paused';
+            state = 'disabled';
+            disabled = true;
+        } else if (current.checkingSupport) {
+            label = 'Checking WebXR support';
+            state = 'checking';
+            disabled = true;
+        } else if (!current.available || current.supported === false) {
+            label = current.secureContext
+                ? 'Immersive WebXR is unavailable on this device'
+                : 'WebXR requires a trusted HTTPS address';
+            state = 'unavailable';
+            disabled = true;
+        }
+
+        button.disabled = disabled;
+        button.dataset.state = state;
+        button.title = label;
+        button.setAttribute('aria-label', label);
+        button.setAttribute('aria-pressed', current.presenting ? 'true' : 'false');
+        return true;
+    },
+
+    _beginLauncherDrag(event) {
+        const widgetManager = this.grid?.modules?.get('core.ui')?.widgetManager;
+        const widget = widgetManager?.get?.(WEBXR_WIDGET_ID);
+        if (event.button !== 0 || !widget || widget.movementLocked) return;
+        event.preventDefault();
+        event.stopPropagation();
+        this._detachLauncherDragListeners();
+        this._launcherDrag = {
+            widget,
+            widgetManager,
+            startX: event.clientX,
+            startY: event.clientY,
+            moved: false,
+            offsetX: 0,
+            offsetY: 0
+        };
+        const move = (moveEvent) => this._moveLauncherDrag(moveEvent);
+        const up = () => this._finishLauncherDrag();
+        const blur = () => this._finishLauncherDrag();
+        globalThis.window?.addEventListener?.('mousemove', move);
+        globalThis.window?.addEventListener?.('mouseup', up);
+        globalThis.window?.addEventListener?.('blur', blur);
+        this._launcherDragListeners = { move, up, blur };
+    },
+
+    _moveLauncherDrag(event) {
+        const drag = this._launcherDrag;
+        if (!drag || drag.widget.movementLocked) return;
+        if (!drag.moved) {
+            const travelled = Math.hypot(
+                event.clientX - drag.startX,
+                event.clientY - drag.startY
+            );
+            if (travelled < LAUNCHER_DRAG_THRESHOLD) return;
+            drag.moved = true;
+            const rect = drag.widget.el.getBoundingClientRect();
+            drag.offsetX = drag.startX - rect.left;
+            drag.offsetY = drag.startY - rect.top;
+            drag.widget.el.classList.add('grid-widget--dragging');
+        }
+        const layerRect = drag.widgetManager.layer?.getBoundingClientRect?.()
+            || { left: 0, top: 0 };
+        drag.widgetManager.setPosition(
+            WEBXR_WIDGET_ID,
+            event.clientX - layerRect.left - drag.offsetX,
+            event.clientY - layerRect.top - drag.offsetY,
+            { persist: false, notify: false }
+        );
+    },
+
+    _finishLauncherDrag() {
+        const drag = this._launcherDrag;
+        this._launcherDrag = null;
+        this._detachLauncherDragListeners();
+        if (!drag) return;
+        drag.widget.el.classList.remove('grid-widget--dragging');
+        if (!drag.moved) return;
+        this._suppressLauncherClick = true;
+        this.ctx?.setTimeout?.(() => {
+            this._suppressLauncherClick = false;
+        }, 0);
+        if (!drag.widgetManager.snapToCorner(
+            WEBXR_WIDGET_ID,
+            { distance: LAUNCHER_SNAP_DISTANCE }
+        )) {
+            drag.widgetManager.setPosition(
+                WEBXR_WIDGET_ID,
+                drag.widget.x,
+                drag.widget.y
+            );
+        }
+    },
+
+    _detachLauncherDragListeners() {
+        const listeners = this._launcherDragListeners;
+        if (!listeners) return;
+        globalThis.window?.removeEventListener?.('mousemove', listeners.move);
+        globalThis.window?.removeEventListener?.('mouseup', listeners.up);
+        globalThis.window?.removeEventListener?.('blur', listeners.blur);
+        this._launcherDragListeners = null;
+    },
+
     _registerConsoleCommand(grid, ctx) {
         const consoleApi = grid.modules.get('core.console')?.api;
         if (!consoleApi?.registerCommand) return false;
@@ -251,6 +568,7 @@ export default {
 
     _emitStatus() {
         const status = this.api.getStatus();
+        this._syncLauncher(status);
         this.grid?.modules?.emit?.('webxr:status', status);
         return status;
     },

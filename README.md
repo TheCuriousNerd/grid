@@ -202,8 +202,10 @@ Defaults include:
 | Ctrl/Cmd+D | Duplicate selection |
 | Shift while transforming | Snap |
 
-In XR, open **Cyberdeck → Modules → `core.webxr` → Enter / Exit XR** before the
-immersive view replaces the page. Grid temporarily uses first-person navigation
+In XR, press the round **WebXR** widget, or open
+**Cyberdeck → Modules → `core.webxr` → Enter / Exit XR**, before the immersive
+view replaces the page. The widget can be hidden or restored under
+**Cyberdeck → Settings → Widgets**. Grid temporarily uses first-person navigation
 and refuses entry while an authored cinematic camera owns the view. Apple Vision
 Pro uses gaze-and-pinch for selection and grip-space movement; Quest hand select
 (or a browser-reported hand grasp) grabs directly, controller squeeze/grip moves
