@@ -5491,17 +5491,71 @@ export class FileManager {
             + this._pruneDirectoryManifests(document, hashes);
     }
 
+    async _removeManagedWorldSaveReferences(spaces, hashes) {
+        if (!spaces?.worldSavesLoaded || !Array.isArray(spaces.worldSaves)
+            || typeof spaces._queueWorldSaveMutation !== 'function'
+            || typeof spaces._persistWorldSaves !== 'function') return 0;
+        return await spaces._queueWorldSaveMutation(async () => {
+            const previous = structuredClone(spaces.worldSaves);
+            const affectedIds = spaces.worldSaves
+                .filter((save) => [...hashes].some((hash) =>
+                    this._valueContainsFileHash(save, hash)))
+                .map((save) => save.id);
+            const removed = this._pruneEntityLists(spaces.worldSaves, hashes)
+                + this._pruneDirectoryManifests(spaces.worldSaves, hashes);
+            if (!removed) return 0;
+            try {
+                await spaces._persistWorldSaves();
+            } catch (error) {
+                spaces.worldSaves = previous;
+                throw error;
+            }
+            for (const id of affectedIds) {
+                this.grid.modules.emit?.('world-save:overwritten', { id });
+            }
+            return removed;
+        });
+    }
+
+    async _removeManagedPrefabReferences(prefabs, hashes) {
+        if (!prefabs?.loaded || !Array.isArray(prefabs.templates)
+            || typeof prefabs._changed !== 'function') return 0;
+        await Promise.resolve(prefabs._saving).catch(() => {});
+        const previous = structuredClone(prefabs.templates);
+        const document = { templates: prefabs.templates };
+        const removed = this._prunePrefabDocument(document, hashes);
+        if (!removed) return 0;
+        prefabs.templates = document.templates;
+        try {
+            await prefabs._changed();
+        } catch (error) {
+            prefabs.templates = previous;
+            throw error;
+        }
+        return removed;
+    }
+
     async _removeMissingStoredReferences(hashes) {
         const storage = this.grid.modules.get('core.storage')?.api;
         if (typeof storage?.listFiles !== 'function' || typeof storage?.readFile !== 'function'
             || typeof storage?.saveFile !== 'function') return 0;
-        const filenames = (await storage.listFiles()).filter((name) =>
-            name === 'space_state.json'
-            || /^object_templates_[A-Za-z0-9]*\.json$/.test(name)
-            || /^world_saves_[A-Za-z0-9]*\.json$/.test(name));
-        let removed = 0;
         const spaces = this.grid.modules.get('core.spaces')?.manager;
         const prefabs = this.grid.modules.get('core.inventory')?.templateManager;
+        const currentWorldSaveFile = spaces?.worldSavesLoaded
+            ? spaces?._worldSavesFilename?.()
+            : null;
+        const currentPrefabFile = prefabs?.loaded ? prefabs?._storeFilename?.() : null;
+        let removed = await this._removeManagedWorldSaveReferences(spaces, hashes);
+        removed += await this._removeManagedPrefabReferences(prefabs, hashes);
+
+        // Legacy identity-scoped documents have no live manager and therefore
+        // no concurrent mutation queue. They can be cleaned directly; current
+        // managed documents above must never be rewritten from a stale read.
+        const filenames = (await storage.listFiles()).filter((name) =>
+            (/^object_templates_[A-Za-z0-9]*\.json$/.test(name)
+                || /^world_saves_[A-Za-z0-9]*\.json$/.test(name))
+            && name !== currentWorldSaveFile
+            && name !== currentPrefabFile);
         for (const filename of filenames) {
             const document = await storage.readFile(filename).catch(() => null);
             const count = this._pruneStoredFileDocument(filename, document, hashes);
@@ -5509,55 +5563,15 @@ export class FileManager {
             const result = await storage.saveFile(filename, document);
             if (result?.error) throw new Error(result.error);
             removed += count;
-
-            // Keep live managers aligned with the exact document just written,
-            // otherwise a later ordinary save could resurrect the stale hash.
-            if (filename === 'space_state.json' && spaces) {
-                spaces.persistedState = document;
-                spaces._markPersistedStateMutation?.();
-            } else if (filename === spaces?._worldSavesFilename?.()) {
-                spaces.worldSaves = Array.isArray(document.saves) ? document.saves : [];
-                spaces.worldSavesLoaded = true;
-            } else if (filename === prefabs?._storeFilename?.()) {
-                prefabs.templates = Array.isArray(document.prefabs)
-                    ? document.prefabs
-                    : (Array.isArray(document.templates) ? document.templates : []);
-            }
         }
         return removed;
     }
 
     _removeMissingLiveReferences(hashes) {
-        const entitiesApi = this.grid.modules.get('core.entities')?.api;
-        const spacesApi = this.grid.modules.get('core.spaces')?.api;
         const uiApi = this.grid.modules.get('core.ui')?.api;
-        const currentKey = this.grid.modules.get('core.users')?.api
-            ?.getCurrentUser?.()?.publicKey || null;
-        const activeIds = spacesApi?.getActiveEntityIds?.();
-        let removed = 0;
-        for (const entity of entitiesApi?.getAll?.() || []) {
-            if (activeIds instanceof Set && !activeIds.has(entity.id)) continue;
-            if (entity?.data?.owner && currentKey && entity.data.owner !== currentKey) continue;
-            if (entity?.type === 'core:file' && hashes.has(entity?.data?.hash)) {
-                const didRemove = typeof uiApi?.removeEntity === 'function'
-                    ? uiApi.removeEntity(entity.id, 'forget missing file')
-                    : entitiesApi?.remove?.(entity.id);
-                if (didRemove) removed++;
-                continue;
-            }
-            if (entity?.type !== 'core:directory') continue;
-            const sourceChildren = Array.isArray(entity.data?.children)
-                ? entity.data.children
-                : (Array.isArray(entity.children) ? entity.children : []);
-            const children = JSON.parse(JSON.stringify(sourceChildren));
-            const count = this._pruneDirectoryChildren(children, hashes);
-            if (!count) continue;
-            entity.setChildren?.(children);
-            if (!entity.setChildren && entity.data) entity.data.children = children;
-            entity._commitRoot?.();
-            removed += count;
-        }
-        return removed;
+        if (typeof uiApi?.removeFileReferences !== 'function') return 0;
+        return Number(uiApi.removeFileReferences(
+            [...hashes], 'forget missing file')) || 0;
     }
 
     async _removeMissingGridReferences(hashes) {
@@ -5640,16 +5654,25 @@ export class FileManager {
         if (scope === 'missing') {
             await this._removeMissingGridReferences(removableHashes);
         }
-        const initialGridUsageCount = review.impact.reduce((sum, file) =>
-            sum + file.usages.filter((usage) => usage?.kind !== 'inventory').length, 0);
-        const remainingUsages = scope === 'missing'
+        const successfulInitialGridUsageCount = review.impact
+            .filter((file) => removableHashes.has(file.hash))
+            .reduce((sum, file) =>
+                sum + file.usages.filter((usage) => usage?.kind !== 'inventory').length, 0);
+        const successfulRemainingUsages = scope === 'missing'
             ? (await Promise.all([...removableHashes].map((hash) =>
                 this.inspectFileUsage(hash))))
                 .flat()
                 .filter((usage) => usage?.kind !== 'inventory')
             : [];
+        const failedRemainingUsages = scope === 'missing'
+            ? review.impact
+                .filter((file) => !removableHashes.has(file.hash))
+                .flatMap((file) => file.usages)
+                .filter((usage) => usage?.kind !== 'inventory')
+            : [];
+        const remainingUsages = [...successfulRemainingUsages, ...failedRemainingUsages];
         const removedGridReferences = scope === 'missing'
-            ? Math.max(0, initialGridUsageCount - remainingUsages.length)
+            ? Math.max(0, successfulInitialGridUsageCount - successfulRemainingUsages.length)
             : 0;
         const deleted = results.filter((result) => result.success && result.deleted).length;
         this._emit('storage-changed', { reason: 'local-delete', hashes: review.impact.map((file) => file.hash) });

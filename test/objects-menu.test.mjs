@@ -7783,6 +7783,92 @@ test('generic rename and remove reuse permission, persistence, and undo history'
     assert.equal(entity, null);
 });
 
+test('missing-file removal is active-only, permission-aware, committed, and undoable', async () => {
+    const file = makeWorldActionEntity('missing-file', {
+        type: 'core:file',
+        entityData: { hash: 'a'.repeat(64) }
+    });
+    const denied = makeWorldActionEntity('denied-file', {
+        type: 'core:file',
+        entityData: { hash: 'a'.repeat(64), owner: 'denied-owner' }
+    });
+    const inactive = makeWorldActionEntity('inactive-file', {
+        type: 'core:file',
+        entityData: { hash: 'a'.repeat(64) }
+    });
+    const directory = makeWorldActionEntity('active-directory', {
+        type: 'core:directory'
+    });
+    directory.children = [{
+        cid: 'nested',
+        name: 'nested',
+        isDirectory: true,
+        children: [
+            { cid: 'missing-child', name: '.DS_Store', hash: 'a'.repeat(64), isDirectory: false },
+            { cid: 'kept-child', name: 'photo.png', hash: 'b'.repeat(64), isDirectory: false }
+        ]
+    }];
+    directory.setChildren = (children) => {
+        directory.children.splice(0, directory.children.length, ...children);
+    };
+    const entities = new Map([file, denied, inactive, directory].map((entity) => [entity.id, entity]));
+    const commits = [];
+    const permissions = [];
+    const modules = new Map([
+        ['core.entities', { api: {
+            get: (id) => entities.get(id) || null,
+            getAll: () => [...entities.values()],
+            remove: (id) => entities.delete(id),
+            async spawn(type, data) {
+                const restored = makeWorldActionEntity(data.id, {
+                    type,
+                    owner: data.owner,
+                    entityData: data,
+                    position: [data.position.x, data.position.y, data.position.z],
+                    rotation: [data.rotation.x, data.rotation.y, data.rotation.z],
+                    scale: [data.scale.x, data.scale.y, data.scale.z]
+                });
+                entities.set(restored.id, restored);
+                return restored;
+            }
+        } }],
+        ['core.spaces', { api: {
+            getActiveEntityIds: () => new Set([file.id, denied.id, directory.id]),
+            getActiveLayer: () => 3,
+            commitEntityTransform: (id) => commits.push(id)
+        } }],
+        ['core.permissions', { api: {
+            can: (action, options) => {
+                permissions.push({ action, options });
+                return options.targetOwnerId !== 'denied-owner';
+            }
+        } }],
+        ['core.ui', { api: { showNotification() {} } }]
+    ]);
+    const interactions = new WorldInteractions({
+        modules: { get: (id) => modules.get(id) || null }
+    });
+
+    assert.equal(interactions.removeFileReferences(['a'.repeat(64)], 'forget stale file'), 2);
+    assert.equal(entities.has(file.id), false);
+    assert.equal(entities.has(denied.id), true);
+    assert.equal(entities.has(inactive.id), true);
+    assert.deepEqual(directory.children[0].children.map((child) => child.cid), ['kept-child']);
+    assert.deepEqual(commits, [directory.id]);
+    assert.equal(interactions.history.undoStack.length, 2);
+    assert.ok(permissions.some(({ action, options }) =>
+        action === 'entity:delete' && options.targetOwnerId === 'denied-owner'));
+
+    await interactions.history.undo();
+    assert.deepEqual(directory.children[0].children.map((child) => child.cid), [
+        'missing-child', 'kept-child'
+    ]);
+    await interactions.history.undo();
+    assert.equal(entities.has(file.id), true);
+    assert.equal(entities.has(denied.id), true);
+    assert.equal(entities.has(inactive.id), true);
+});
+
 test('generic interaction dispatches only an existing interaction on an active entity', () => {
     const entity = makeWorldActionEntity('interactive-target');
     const activeIds = new Set([entity.id]);
@@ -7823,6 +7909,7 @@ test('core.ui exposes the generic world-action delegates', () => {
         transformEntity: (...args) => { calls.push(['transform', ...args]); return 'transformed'; },
         renameEntity: (...args) => { calls.push(['rename', ...args]); return 'renamed'; },
         removeEntity: (...args) => { calls.push(['remove', ...args]); return true; },
+        removeFileReferences: (...args) => { calls.push(['remove-files', ...args]); return 2; },
         interactEntity: (...args) => { calls.push(['interact', ...args]); return true; }
     } };
 
@@ -7836,6 +7923,9 @@ test('core.ui exposes the generic world-action delegates', () => {
     ), 'transformed');
     assert.equal(CoreUI.api.renameEntity.call(receiver, 'entity-1', 'Name', 'rename'), 'renamed');
     assert.equal(CoreUI.api.removeEntity.call(receiver, 'entity-1', 'delete'), true);
+    assert.equal(CoreUI.api.removeFileReferences.call(
+        receiver, ['a'.repeat(64)], 'forget missing file'
+    ), 2);
     assert.equal(CoreUI.api.interactEntity.call(receiver, 'entity-1', 'module'), true);
     assert.deepEqual(calls, [
         ['history', undo],
@@ -7844,6 +7934,7 @@ test('core.ui exposes the generic world-action delegates', () => {
         ['transform', 'entity-1', { position: { x: 1 } }, 'move'],
         ['rename', 'entity-1', 'Name', 'rename'],
         ['remove', 'entity-1', 'delete'],
+        ['remove-files', ['a'.repeat(64)], 'forget missing file'],
         ['interact', 'entity-1', 'module']
     ]);
 });
