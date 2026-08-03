@@ -271,7 +271,7 @@ export default {
             id: 'core.webxr:toggle',
             label: 'Enter / Exit XR',
             description: 'Start immersive WebXR on Apple Vision Pro, Quest, or another compatible headset.',
-            icon: '🥽',
+            icon: 'grid:gamepad',
             primary: true,
             order: 10,
             run: () => {

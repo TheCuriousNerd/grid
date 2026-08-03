@@ -686,6 +686,10 @@ test('streaming blob store supports ranges, resumable chunks, sparse TiB metadat
     const unsafeInline = await fetch(
         `${base}/blob/${originalHash}?contentType=text%2Fhtml`, { method: 'HEAD' });
     assert.equal(unsafeInline.headers.get('content-type'), 'application/octet-stream');
+    const oversizedContentType = encodeURIComponent(`image/png${' '.repeat(120)}`);
+    const oversizedInline = await fetch(
+        `${base}/blob/${originalHash}?contentType=${oversizedContentType}`, { method: 'HEAD' });
+    assert.equal(oversizedInline.headers.get('content-type'), 'application/octet-stream');
     const download = await fetch(`${base}/blob/${originalHash}?download=archive.iso`, {
         method: 'HEAD'
     });

@@ -170,6 +170,7 @@ export class ProfileGate {
                         : null;
                 } else {
                     this._mobileAccess = state === true;
+                    this._mobileAccessPort = null;
                 }
                 this.mobileRow.style.display = '';
                 this._paintMobileSwitch();

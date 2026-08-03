@@ -3676,8 +3676,11 @@ async function startServerLocked(
         'audio/x-wav'
     ]);
     const blobResponseContentType = (req) => {
-        if (typeof req.query.contentType !== 'string') return 'application/octet-stream';
-        const requested = req.query.contentType.trim().toLowerCase();
+        const contentType = req.query.contentType;
+        if (typeof contentType !== 'string' || contentType.length > 127) {
+            return 'application/octet-stream';
+        }
+        const requested = contentType.trim().toLowerCase();
         return browserDecodedBlobContentTypes.has(requested)
             ? requested
             : 'application/octet-stream';

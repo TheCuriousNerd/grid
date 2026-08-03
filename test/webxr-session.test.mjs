@@ -27,6 +27,47 @@ class FakeButton {
     }
 }
 
+test('the WebXR module action uses a registered Grid icon token', () => {
+    let action = null;
+    let owner = null;
+    let toggleCalls = 0;
+    let disposeCalls = 0;
+    const disposers = [];
+    const instance = {
+        ...WebXRModule,
+        api: {
+            toggle: async () => { toggleCalls++; return true; }
+        },
+        _moduleActionRegistered: false
+    };
+    const grid = {
+        moduleId: 'core.webxr',
+        modules: {
+            get: (id) => id === 'core.ui' ? {
+                api: {
+                    listModuleActions: () => [],
+                    registerModuleAction(definition, options) {
+                        action = definition;
+                        owner = options.owner;
+                        return () => { disposeCalls++; };
+                    }
+                }
+            } : null
+        }
+    };
+    const ctx = { use: (disposer) => disposers.push(disposer) };
+
+    assert.equal(WebXRModule._registerModuleAction.call(instance, grid, ctx), true);
+    assert.equal(action.icon, 'grid:gamepad');
+    assert.equal(owner, 'core.webxr');
+    assert.equal(action.run(), true);
+    assert.equal(toggleCalls, 1);
+    assert.equal(disposers.length, 1);
+    disposers[0]();
+    assert.equal(instance._moduleActionRegistered, false);
+    assert.equal(disposeCalls, 1);
+});
+
 test('the managed WebXR widget directly toggles immersion and reflects session state', (t) => {
     const previousDocument = globalThis.document;
     globalThis.document = {

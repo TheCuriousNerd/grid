@@ -2,6 +2,7 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { electronBuilderMacOutputDirectory } from './mac-build-paths.mjs';
 
 const repoDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const packageJson = JSON.parse(fs.readFileSync(path.join(repoDir, 'package.json'), 'utf8'));
@@ -54,7 +55,7 @@ run(path.join(repoDir, 'node_modules', '.bin', 'electron-builder'), builderArgs)
 const appPath = path.join(
     repoDir,
     packageJson.build?.directories?.output || 'dist-electron',
-    `mac-${process.arch}`,
+    electronBuilderMacOutputDirectory(process.arch),
     `${packageJson.build?.productName || packageJson.productName || packageJson.name}.app`
 );
 if (!fs.existsSync(appPath)) {
