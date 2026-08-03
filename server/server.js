@@ -1338,8 +1338,7 @@ async function startServerLocked(
         return relative === '' || (relative !== '..' && !relative.startsWith(`..${path.sep}`) &&
             !path.isAbsolute(relative));
     };
-    const descriptorFingerprint = (descriptor) => {
-        const stat = fs.fstatSync(descriptor, { bigint: true });
+    const fingerprintFromStat = (stat) => {
         if (!stat.isFile() || stat.size < 0n || stat.size > BigInt(Number.MAX_SAFE_INTEGER)) return null;
         return {
             dev: String(stat.dev),
@@ -1349,6 +1348,15 @@ async function startServerLocked(
             ctimeNs: String(stat.ctimeNs)
         };
     };
+    const descriptorFingerprint = (descriptor) => (
+        fingerprintFromStat(fs.fstatSync(descriptor, { bigint: true }))
+    );
+    const descriptorFingerprintAsync = (descriptor) => new Promise((resolve, reject) => {
+        fs.fstat(descriptor, { bigint: true }, (error, stat) => {
+            if (error) reject(error);
+            else resolve(fingerprintFromStat(stat));
+        });
+    });
     const normalizeFingerprint = (value) => {
         if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
         const normalized = {};
@@ -1384,6 +1392,16 @@ async function startServerLocked(
         const noFollow = Number.isInteger(fs.constants.O_NOFOLLOW) ? fs.constants.O_NOFOLLOW : 0;
         return fs.openSync(sourcePath, fs.constants.O_RDONLY | noFollow);
     };
+    const openReadOnlyNoFollowAsync = (sourcePath) => new Promise((resolve, reject) => {
+        const noFollow = Number.isInteger(fs.constants.O_NOFOLLOW) ? fs.constants.O_NOFOLLOW : 0;
+        fs.open(sourcePath, fs.constants.O_RDONLY | noFollow, (error, descriptor) => {
+            if (error) reject(error);
+            else resolve(descriptor);
+        });
+    });
+    const closeDescriptorAsync = (descriptor) => new Promise((resolve) => {
+        fs.close(descriptor, () => resolve());
+    });
 
     const rawReferenceDocument = readJson(BLOB_REFERENCES_FILE, {});
     const rawReferences = rawReferenceDocument?.version === 1 &&
@@ -1456,6 +1474,41 @@ async function startServerLocked(
         const inspection = openBlobReference(hash);
         if (inspection.descriptor !== null) {
             try { fs.closeSync(inspection.descriptor); } catch { /* already closed */ }
+            inspection.descriptor = null;
+        }
+        return inspection;
+    };
+    // Retained originals can live on sleeping disks, network mounts, or cloud
+    // providers. Runtime HTTP requests must not call openSync/fstatSync on
+    // those paths because one stalled provider would freeze every renderer and
+    // WebSocket sharing this embedded server.
+    const openBlobReferenceAsync = async (hash) => {
+        const reference = blobReferences[hash];
+        if (!reference) return { reference: null, descriptor: null, reason: 'not-found' };
+        let descriptor;
+        try {
+            descriptor = await openReadOnlyNoFollowAsync(reference.sourcePath);
+            const fingerprint = await descriptorFingerprintAsync(descriptor);
+            if (!fingerprint || !fingerprintsEqual(fingerprint, reference.fingerprint)) {
+                await closeDescriptorAsync(descriptor);
+                return {
+                    reference,
+                    descriptor: null,
+                    reason: fingerprintsDifferOnlyByDevice(fingerprint, reference.fingerprint)
+                        ? 'source-device-changed'
+                        : 'source-changed'
+                };
+            }
+            return { reference, descriptor, fingerprint, reason: null };
+        } catch (error) {
+            if (descriptor !== undefined) await closeDescriptorAsync(descriptor);
+            return { reference, descriptor: null, reason: referenceFailureReason(error) };
+        }
+    };
+    const inspectBlobReferenceAsync = async (hash) => {
+        const inspection = await openBlobReferenceAsync(hash);
+        if (inspection.descriptor !== null) {
+            await closeDescriptorAsync(inspection.descriptor);
             inspection.descriptor = null;
         }
         return inspection;
@@ -3119,7 +3172,7 @@ async function startServerLocked(
         }
     });
 
-    app.get('/api/storage/blobs/stats', (req, res) => {
+    app.get('/api/storage/blobs/stats', async (req, res) => {
         try {
             const includeDetails = req.query.details === '1' || req.query.details === 'true';
             const passive = req.query.passive === '1' || req.query.passive === 'true';
@@ -3156,16 +3209,18 @@ async function startServerLocked(
             // References include only sanitized state. Absolute source paths
             // and descriptor fingerprints never cross the storage boundary.
             let referenceHealthChanged = false;
-            const references = Object.entries(blobReferences)
-                .map(([hash, reference]) => {
-                    if (passive) {
-                        return sanitizedReferenceEntry(hash, reference, null, { passive: true });
-                    }
-                    const inspection = inspectBlobReference(hash);
-                    referenceHealthChanged = applyKnownReferenceHealth(reference, inspection)
-                        || referenceHealthChanged;
-                    return sanitizedReferenceEntry(hash, reference, inspection);
-                });
+            const references = [];
+            for (const [hash, reference] of Object.entries(blobReferences)) {
+                if (passive) {
+                    references.push(sanitizedReferenceEntry(
+                        hash, reference, null, { passive: true }));
+                    continue;
+                }
+                const inspection = await inspectBlobReferenceAsync(hash);
+                referenceHealthChanged = applyKnownReferenceHealth(reference, inspection)
+                    || referenceHealthChanged;
+                references.push(sanitizedReferenceEntry(hash, reference, inspection));
+            }
             if (referenceHealthChanged) writeReferenceCatalog();
             const availableReferences = references.filter((entry) =>
                 entry.available && entry.storageKind === 'reference');
@@ -3586,6 +3641,47 @@ async function startServerLocked(
             .slice(0, 255) || 'file';
         res.attachment(safeName);
     };
+    // These are the only response types a renderer needs the browser itself to
+    // decode. Keep active document types (HTML, SVG, XML, JavaScript, CSS) out:
+    // `contentType` is a URL hint and therefore attacker-controlled, while blob
+    // bytes share Grid's origin. Unknown or unsafe hints stay download-safe
+    // application/octet-stream and retain the global nosniff policy.
+    const browserDecodedBlobContentTypes = new Set([
+        'image/apng',
+        'image/avif',
+        'image/avif-sequence',
+        'image/bmp',
+        'image/gif',
+        'image/jpeg',
+        'image/png',
+        'image/webp',
+        'image/x-icon',
+        'video/3gpp',
+        'video/3gpp2',
+        'video/mp4',
+        'video/quicktime',
+        'video/webm',
+        'video/x-m4v',
+        'audio/3gpp',
+        'audio/3gpp2',
+        'audio/aac',
+        'audio/aiff',
+        'audio/flac',
+        'audio/mp4',
+        'audio/mpeg',
+        'audio/ogg',
+        'audio/wav',
+        'audio/x-aiff',
+        'audio/x-m4a',
+        'audio/x-wav'
+    ]);
+    const blobResponseContentType = (req) => {
+        if (typeof req.query.contentType !== 'string') return 'application/octet-stream';
+        const requested = req.query.contentType.trim().toLowerCase();
+        return browserDecodedBlobContentTypes.has(requested)
+            ? requested
+            : 'application/octet-stream';
+    };
     const parseReferenceRange = (header, size) => {
         if (!header) return { start: 0, end: Math.max(0, size - 1), partial: false };
         if (typeof header !== 'string' || header.includes(',')) return null;
@@ -3621,7 +3717,7 @@ async function startServerLocked(
             }
         }
         res.status(range.partial ? 206 : 200);
-        res.setHeader('Content-Type', 'application/octet-stream');
+        res.setHeader('Content-Type', blobResponseContentType(req));
         res.setHeader('Accept-Ranges', 'bytes');
         res.setHeader('Content-Length', reference.size === 0 ? 0 : range.end - range.start + 1);
         res.setHeader('ETag', `"${hash}"`);
@@ -3658,7 +3754,7 @@ async function startServerLocked(
         stream.pipe(res);
     };
 
-    app.get('/api/storage/blob/:hash/status', (req, res) => {
+    app.get('/api/storage/blob/:hash/status', async (req, res) => {
         res.set('Cache-Control', 'no-store');
         const { hash } = req.params;
         if (!isValidHash(hash)) return res.status(400).json({ error: 'Invalid hash' });
@@ -3692,7 +3788,7 @@ async function startServerLocked(
         if (passive) {
             return res.json(sanitizedReferenceEntry(hash, reference, null, { passive: true }));
         }
-        const inspection = inspectBlobReference(hash);
+        const inspection = await inspectBlobReferenceAsync(hash);
         if (applyKnownReferenceHealth(reference, inspection)) writeReferenceCatalog();
         res.json(sanitizedReferenceEntry(hash, reference, inspection));
     });
@@ -3720,7 +3816,7 @@ async function startServerLocked(
                 repaired: false
             });
         }
-        const before = inspectBlobReference(hash);
+        const before = await inspectBlobReferenceAsync(hash);
         if (!before.reference) {
             return res.json({
                 hash,
@@ -3757,7 +3853,7 @@ async function startServerLocked(
                 repaired: false
             });
         }
-        const inspection = inspectBlobReference(hash);
+        const inspection = await inspectBlobReferenceAsync(hash);
         if (applyKnownReferenceHealth(reference, inspection)) writeReferenceCatalog();
         return res.json({
             ...sanitizedReferenceEntry(hash, reference, inspection),
@@ -3841,7 +3937,39 @@ async function startServerLocked(
         const preview = req.query.preview === '1';
         if (!isValidHash(hash)) return res.status(400).json({ error: 'Invalid hash' });
         if (!fs.existsSync(blobPath(hash))) {
-            let inspection = openBlobReference(hash);
+            // HEAD is an existence/size probe used heavily during startup. It
+            // reports remembered health without opening a retained path; a
+            // real GET or explicit status verification remains authoritative.
+            if (req.method === 'HEAD') {
+                const reference = blobReferences[hash];
+                if (!reference) {
+                    return res.status(404).set('Cache-Control', 'no-store').end();
+                }
+                if (reference.lastKnownAvailable === false) {
+                    return res.status(410).set('Cache-Control', 'no-store').end();
+                }
+                const range = parseReferenceRange(req.get('range'), reference.size);
+                if (!range) {
+                    return res.status(416)
+                        .set('Content-Range', `bytes */${reference.size}`)
+                        .end();
+                }
+                res.status(range.partial ? 206 : 200);
+                res.setHeader('Content-Type', blobResponseContentType(req));
+                res.setHeader('Accept-Ranges', 'bytes');
+                res.setHeader('Content-Length', reference.size === 0
+                    ? 0
+                    : range.end - range.start + 1);
+                res.setHeader('ETag', `"${hash}"`);
+                if (range.partial) {
+                    res.setHeader('Content-Range',
+                        `bytes ${range.start}-${range.end}/${reference.size}`);
+                }
+                applyBlobDownloadHeader(req, res);
+                return res.end();
+            }
+
+            let inspection = await openBlobReferenceAsync(hash);
             // A mount/device renumber or metadata-only ctime update can
             // invalidate a reference even though its bytes are unchanged.
             // A real GET already asks Grid to read this exact retained file, so
@@ -3855,7 +3983,7 @@ async function startServerLocked(
                     inspection.reason === 'source-changed')) {
                 try {
                     await revalidateBlobReference(hash);
-                    inspection = openBlobReference(hash);
+                    inspection = await openBlobReferenceAsync(hash);
                 } catch (error) {
                     if (error?.code !== 'ABORT_ERR') {
                         console.warn('[Storage] Referenced blob revalidation failed:',
@@ -3889,7 +4017,7 @@ async function startServerLocked(
                 console.error('Blob access metadata error:', err);
             }
         }
-        res.setHeader('Content-Type', 'application/octet-stream');
+        res.setHeader('Content-Type', blobResponseContentType(req));
         res.setHeader('Accept-Ranges', 'bytes');
         applyBlobDownloadHeader(req, res);
         // Serve relative to BLOB_DIR: with an absolute path, sendFile treats

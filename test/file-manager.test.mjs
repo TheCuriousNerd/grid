@@ -28,6 +28,32 @@ test('space file rows preserve a separate live Details target', () => {
     assert.equal(normalized.detailsId, 'remote-directory-copy');
 });
 
+test('file blob URLs carry the resolved media type for browser decoders', () => {
+    const calls = [];
+    const manager = Object.create(FileManager.prototype);
+    manager.grid = {
+        modules: {
+            get: (id) => id === 'core.storage'
+                ? { api: { getBlobUrl: (hash, options) => {
+                    calls.push({ hash, options });
+                    return `/blob/${hash}`;
+                } } }
+                : null
+        }
+    };
+    const hash = 'f'.repeat(64);
+
+    assert.equal(manager.getBlobUrl(hash, {
+        mimeType: 'application/octet-stream',
+        name: 'photo.png',
+        preview: true
+    }), `/blob/${hash}`);
+    assert.deepEqual(calls, [{
+        hash,
+        options: { mimeType: 'image/png', name: 'photo.png', preview: true }
+    }]);
+});
+
 test('OS file drop handling ignores every GRID-internal drag type', () => {
     const event = (types) => ({ dataTransfer: { types } });
     assert.equal(isGridInternalDrag(event(['Files'])), false);
@@ -1073,8 +1099,8 @@ test('local storage catalog includes managed copies, references, and broken refe
     const storage = makeStorage();
     storage.api.getBlobStats = async ({ details, verifyReferences } = {}) => {
         assert.equal(details, true);
-        assert.equal(verifyReferences, true,
-            'opening Local Files is the explicit reference verification boundary');
+        assert.equal(verifyReferences, undefined,
+            'opening Local Files must not touch every retained external path');
         return {
             blobs: [
                 {

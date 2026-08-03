@@ -389,11 +389,19 @@ test('partial chunk storage preserves the backend rejection for the transfer UI'
     const previewHash = 'f'.repeat(64);
     assert.equal(
         manager.getBlobUrl(previewHash, { preview: true }),
-        `http://localhost:312/api/storage/blob/${previewHash}?gridBlob=2&preview=1`
+        `http://localhost:312/api/storage/blob/${previewHash}?gridBlob=3&preview=1`
     );
     assert.equal(
-        manager.getBlobUrl(previewHash, { downloadName: 'media file.png', preview: true }),
-        `http://localhost:312/api/storage/blob/${previewHash}?gridBlob=2&download=media+file.png&preview=1`
+        manager.getBlobUrl(previewHash, {
+            downloadName: 'media file.png',
+            preview: true,
+            mimeType: 'image/png; charset=binary'
+        }),
+        `http://localhost:312/api/storage/blob/${previewHash}?gridBlob=3&download=media+file.png&contentType=image%2Fpng&preview=1`
+    );
+    assert.equal(
+        manager.getBlobUrl(previewHash, { mimeType: 'text/html\r\nX-Test: injected' }),
+        `http://localhost:312/api/storage/blob/${previewHash}?gridBlob=3`
     );
     const result = await manager.savePartialChunk(
         'a'.repeat(64),
@@ -456,9 +464,9 @@ test('blob reads bypass stale negative browser caches and direct URLs use the re
             'no-store', 'no-store', 'no-store', 'no-store'
         ]);
         assert.equal(manager.getBlobUrl(hash),
-            `http://localhost:312/api/storage/blob/${hash}?gridBlob=2`);
+            `http://localhost:312/api/storage/blob/${hash}?gridBlob=3`);
         assert.equal(manager.getBlobUrl(hash, { downloadName: 'sky box.png' }),
-            `http://localhost:312/api/storage/blob/${hash}?gridBlob=2&download=sky%20box.png`);
+            `http://localhost:312/api/storage/blob/${hash}?gridBlob=3&download=sky+box.png`);
     });
 
 test('storage catalogs are passive by default and profile-scope exact-hash deletion', async (t) => {
@@ -657,10 +665,12 @@ test('streaming blob store supports ranges, resumable chunks, sparse TiB metadat
     const metadataPath = path.join(dataDir, 'blob_metadata.json');
     const accessBeforePreview = JSON.parse(await fs.readFile(metadataPath, 'utf8'))
         [originalHash].lastAccessAt;
-    const previewRead = await fetch(`${base}/blob/${originalHash}?preview=1`, {
+    const previewRead = await fetch(
+        `${base}/blob/${originalHash}?preview=1&contentType=image%2Fpng`, {
         headers: { Range: 'bytes=0-3' }
-    });
+        });
     assert.equal(previewRead.status, 206);
+    assert.equal(previewRead.headers.get('content-type'), 'image/png');
     await previewRead.arrayBuffer();
     const accessAfterPreview = JSON.parse(await fs.readFile(metadataPath, 'utf8'))
         [originalHash].lastAccessAt;
@@ -671,7 +681,11 @@ test('streaming blob store supports ranges, resumable chunks, sparse TiB metadat
         headers: { Range: 'bytes=2-8' }
     });
     assert.equal(range.status, 206);
+    assert.equal(range.headers.get('content-type'), 'application/octet-stream');
     assert.deepEqual(Buffer.from(await range.arrayBuffer()), original.subarray(2, 9));
+    const unsafeInline = await fetch(
+        `${base}/blob/${originalHash}?contentType=text%2Fhtml`, { method: 'HEAD' });
+    assert.equal(unsafeInline.headers.get('content-type'), 'application/octet-stream');
     const download = await fetch(`${base}/blob/${originalHash}?download=archive.iso`, {
         method: 'HEAD'
     });
@@ -1146,10 +1160,12 @@ test('private local-file references avoid copies, fail closed, survive restart, 
     assert.equal(head.status, 200);
     assert.equal(Number(head.headers.get('content-length')), bytes.length);
     assert.equal(head.headers.get('accept-ranges'), 'bytes');
-    const range = await fetch(`${base}/blob/${completed.hash}`, {
+    const range = await fetch(
+        `${base}/blob/${completed.hash}?contentType=video%2Fquicktime`, {
         headers: { Range: 'bytes=4-16' }
-    });
+        });
     assert.equal(range.status, 206);
+    assert.equal(range.headers.get('content-type'), 'video/quicktime');
     assert.equal(range.headers.get('content-range'), `bytes 4-16/${bytes.length}`);
     assert.deepEqual(Buffer.from(await range.arrayBuffer()), bytes.subarray(4, 17));
     const download = await fetch(`${base}/blob/${completed.hash}?download=restored.iso`, {
@@ -1272,6 +1288,13 @@ test('private local-file references avoid copies, fail closed, survive restart, 
         `${base}/blob/${deleted.hash}/status?passive=1`));
     assert.equal(passiveBeforeVerification.available, true,
         'passive startup status trusts last-known health without opening the retained path');
+    const passiveHeadBeforeVerification = await fetch(`${base}/blob/${deleted.hash}`, {
+        method: 'HEAD'
+    });
+    assert.equal(passiveHeadBeforeVerification.status, 200,
+        'startup HEAD probes must not open a retained path');
+    assert.equal(Number(passiveHeadBeforeVerification.headers.get('content-length')),
+        Buffer.byteLength('delete me after hashing'));
     const deletedStatus = await json(await fetch(`${base}/blob/${deleted.hash}/status`));
     assert.equal(deletedStatus.reason, 'source-missing');
     assert.equal(deletedStatus.available, false);

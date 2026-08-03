@@ -19,8 +19,8 @@ function previewSourceCache(grid) {
 // Resolve local availability once per content hash without using the blob
 // HEAD route (which intentionally records a real file access). Re-rendered
 // rows share this promise and the browser can reuse the same preview URL.
-function resolvePreviewSource(grid, { hash, mediaKind, size }) {
-    const key = `${mediaKind}:${hash}`;
+function resolvePreviewSource(grid, { hash, mediaKind, mimeType, size }) {
+    const key = `${mediaKind}:${mimeType}:${hash}`;
     const cache = previewSourceCache(grid);
     if (cache.has(key)) return cache.get(key);
 
@@ -31,7 +31,7 @@ function resolvePreviewSource(grid, { hash, mediaKind, size }) {
             const authoritativeSize = Number(status.size ?? size);
             if (mediaKind === 'image'
                 && authoritativeSize > IMAGE_PREVIEW_MAX_BYTES) return null;
-            const url = files()?.getBlobUrl?.(hash, { preview: true });
+            const url = files()?.getBlobUrl?.(hash, { preview: true, mimeType });
             return url ? { key, url } : null;
         })
         .catch(() => null);
@@ -174,7 +174,13 @@ export function attachFilePreview(grid, preview, {
         observer?.disconnect?.();
         observer = null;
         if (cancelled || !preview.isConnected) return;
-        resolvePreviewSource(grid, { id, hash, mediaKind, size }).then((source) => {
+        resolvePreviewSource(grid, {
+            id,
+            hash,
+            mediaKind,
+            mimeType: resolvedType,
+            size
+        }).then((source) => {
             if (!source || cancelled || !preview.isConnected) return;
 
             media = document.createElement(mediaKind === 'image' ? 'img' : 'video');
