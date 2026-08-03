@@ -18,6 +18,14 @@ slots used by menus, widgets, settings, help pages, and module actions. Shared
 renderers recognize those tokens and emit accessible SVG. Unknown strings are
 kept as text so external modules using their own short labels continue to work.
 
+## Finding a name
+
+Help → **Icon Reference** (`H`, then Customize & Build) is the in-app catalog.
+It is built from `IconManifest.js` at render time, so it always shows the live
+set: every name with its artwork, a filter that also matches the underlying
+Tabler name, click-to-copy `grid:` tokens, and the size and tone specimens.
+Icon names are indexed for Help search, so searching `torus` finds the page.
+
 ## Rules
 
 - Use the semantic names in `IconManifest.js`; do not import Tabler assets in
@@ -27,7 +35,8 @@ kept as text so external modules using their own short labels continue to work.
 - Use `currentColor`; state color belongs to the control or a `data-tone`, not
   to path data.
 - Keep normal UI icons at 16, 20, or 24 px. The default stroke is 2 px.
-- Add or remap icons in `IconManifest.js`, then run
+- Add or remap icons in `IconManifest.js`, list the name in
+  `GRID_ICON_GROUPS` so it lands in the right catalog section, then run
   `node scripts/generate-grid-icons.mjs`.
 - Avoid emoji, text glyphs, handcrafted SVG paths, and per-feature icon copies.
 

@@ -1239,6 +1239,129 @@ export class HelpMenu {
                 font-size: 11px;
                 text-decoration: none;
             }
+            /* Icon reference catalog */
+            .help-icon-jump {
+                display: flex;
+                flex-wrap: wrap;
+                gap: 6px;
+                margin: 6px 0 10px;
+            }
+            .help-icon-jump a {
+                padding: 3px 8px;
+                border: 1px solid rgba(99,102,241,0.25);
+                border-radius: 5px;
+                background: rgba(99,102,241,0.1);
+                font-size: 11px;
+                text-decoration: none;
+            }
+            .help-icon-toolbar {
+                display: flex;
+                align-items: center;
+                gap: 8px;
+                margin-bottom: 10px;
+            }
+            .help-icon-filter {
+                flex: 1;
+                min-width: 0;
+                background: rgba(255,255,255,0.06);
+                border: 1px solid rgba(255,255,255,0.2);
+                border-radius: 6px;
+                color: #fff;
+                font-family: inherit;
+                font-size: 12px;
+                padding: 5px 9px;
+            }
+            .help-icon-filter:focus {
+                outline: none;
+                border-color: rgba(99,102,241,0.6);
+            }
+            .help-icon-filter::placeholder { color: rgba(255,255,255,0.35); }
+            .help-icon-count {
+                flex-shrink: 0;
+                font-size: 11px;
+                color: rgba(255,255,255,0.4);
+            }
+            .help-icon-group { margin-bottom: 14px; }
+            .help-icon-group h4 {
+                margin: 0 0 2px;
+                font-size: 12px;
+                font-weight: 600;
+                color: rgba(255,255,255,0.75);
+            }
+            .help-icon-group-blurb {
+                margin: 0 0 8px;
+                font-size: 11px;
+                color: rgba(255,255,255,0.45);
+            }
+            /* Wide enough for the longest name (permissionViewer) to stay on
+               one line at the card's monospace size. */
+            .help-icon-grid {
+                display: grid;
+                grid-template-columns: repeat(auto-fill, minmax(116px, 1fr));
+                gap: 6px;
+            }
+            .help-icon-card {
+                display: flex;
+                flex-direction: column;
+                align-items: center;
+                justify-content: center;
+                gap: 7px;
+                min-height: 74px;
+                padding: 10px 4px;
+                border: 1px solid rgba(255,255,255,0.08);
+                border-radius: 8px;
+                background: rgba(255,255,255,0.03);
+                color: rgba(255,255,255,0.85);
+                font-family: inherit;
+                cursor: pointer;
+            }
+            .help-icon-card:hover {
+                background: rgba(99,102,241,0.12);
+                border-color: rgba(99,102,241,0.5);
+                color: #fff;
+            }
+            .help-icon-card.copied {
+                background: rgba(74,222,128,0.14);
+                border-color: rgba(74,222,128,0.5);
+            }
+            .help-icon-card code {
+                background: none;
+                padding: 0;
+                font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+                font-size: 10px;
+                line-height: 1.2;
+                color: rgba(255,255,255,0.6);
+                overflow-wrap: anywhere;
+            }
+            .help-icon-card:hover code { color: rgba(255,255,255,0.9); }
+            .help-icon-specimens {
+                display: flex;
+                flex-wrap: wrap;
+                align-items: flex-end;
+                gap: 14px;
+                margin: 8px 0;
+                padding: 10px 12px;
+                border: 1px solid rgba(255,255,255,0.08);
+                border-radius: 8px;
+                background: rgba(255,255,255,0.03);
+            }
+            .help-icon-specimen {
+                display: flex;
+                flex-direction: column;
+                align-items: center;
+                gap: 5px;
+                min-width: 46px;
+                font-size: 10px;
+                color: rgba(255,255,255,0.45);
+            }
+            .help-icon-empty {
+                padding: 14px;
+                text-align: center;
+                color: rgba(255,255,255,0.4);
+            }
+            /* Beats the display rules above, so filtering can hide a card. */
+            .help-article [hidden] { display: none; }
+
             .help-page-error {
                 padding: 10px;
                 border-left: 3px solid #ef4444;

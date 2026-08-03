@@ -143,3 +143,109 @@ export const GRID_ICON_SOURCES = Object.freeze({
 });
 
 export const GRID_ICON_NAMES = Object.freeze(Object.keys(GRID_ICON_SOURCES));
+
+/**
+ * Reading order for the icon catalog.
+ *
+ * Grouping is presentation only: it gives the Help reference stable sections
+ * instead of one long alphabetical wall, and it is the natural place to look
+ * when picking a name for a new control. Membership is never authoritative —
+ * `listGridIconGroups()` drops unknown names and collects anything left over,
+ * so a new manifest entry always appears somewhere in the catalog.
+ */
+export const GRID_ICON_GROUPS = Object.freeze([
+    {
+        id: 'navigation',
+        title: 'Navigation & direction',
+        description: 'Moving through a view, a list, or the manual.',
+        names: [
+            'arrowUp', 'arrowDown', 'arrowLeft', 'arrowRight',
+            'chevronUp', 'chevronDown', 'chevronLeft', 'chevronRight',
+            'chevronsLeft', 'chevronsRight', 'home', 'exit', 'externalLink', 'link',
+            'menu', 'more', 'list', 'grid', 'search', 'sort', 'sortAscending', 'sortDescending',
+            'focus', 'pointer', 'pin', 'expand', 'minimize'
+        ]
+    },
+    {
+        id: 'space',
+        title: 'Space & objects',
+        description: 'Primitives, transforms, and everything that lives in the world.',
+        names: [
+            'cube', 'sphere', 'cone', 'cylinder', 'capsule', 'plane', 'torus', 'model',
+            'layers', 'move', 'rotate', 'scale', 'ruler', 'placeInSpace',
+            'world', 'worldWeb', 'rocket', 'satellite', 'sparkles', 'palette'
+        ]
+    },
+    {
+        id: 'content',
+        title: 'Files & content',
+        description: 'Inventory, file kinds, media, and clipboard transfers.',
+        names: [
+            'file', 'fileCode', 'fileModel', 'filePdf', 'fileZip', 'document',
+            'folder', 'folderAdd', 'folderOpen', 'archive', 'database', 'package', 'backpack',
+            'image', 'video', 'music', 'camera', 'book',
+            'clipboard', 'clipboardCopy', 'copy', 'paste', 'download', 'upload', 'save'
+        ]
+    },
+    {
+        id: 'actions',
+        title: 'Actions & editing',
+        description: 'Verbs: things a control does when it is clicked.',
+        names: [
+            'plus', 'minus', 'check', 'checkCircle', 'close',
+            'edit', 'rename', 'delete', 'eraser', 'clean',
+            'refresh', 'reset', 'share', 'send', 'play', 'pause', 'stop',
+            'tune', 'settings', 'code', 'terminal', 'keyboard', 'gamepad'
+        ]
+    },
+    {
+        id: 'people',
+        title: 'People & access',
+        description: 'Identity, presence, and who is allowed to do what.',
+        names: [
+            'profile', 'avatar', 'users', 'userAdd', 'userRemove', 'messages',
+            'admin', 'permission', 'permissionOwner', 'permissionViewer', 'shieldCheck',
+            'key', 'lock', 'lockOpen', 'ban', 'visibility', 'visibilityOff'
+        ]
+    },
+    {
+        id: 'system',
+        title: 'System & status',
+        description: 'Windows, devices, connectivity, and how something is going.',
+        names: [
+            'window', 'windowMaximize', 'windowRestore', 'browser', 'desktop', 'puzzle',
+            'network', 'wifi', 'server', 'plug', 'disconnect',
+            'microphone', 'microphoneOff', 'volume', 'volumeOff',
+            'activity', 'clock', 'info', 'help', 'warning', 'danger', 'bug'
+        ]
+    }
+].map((group) => Object.freeze({ ...group, names: Object.freeze(group.names) })));
+
+/**
+ * The catalog as displayable sections: known names only, each listed once, with
+ * anything the groups above miss appended so the reference stays complete.
+ */
+export function listGridIconGroups(sections = GRID_ICON_GROUPS) {
+    const seen = new Set();
+    const groups = [];
+
+    for (const group of sections) {
+        const names = group.names.filter((name) => {
+            if (!Object.hasOwn(GRID_ICON_SOURCES, name) || seen.has(name)) return false;
+            seen.add(name);
+            return true;
+        });
+        if (names.length) groups.push({ ...group, names });
+    }
+
+    const ungrouped = GRID_ICON_NAMES.filter((name) => !seen.has(name));
+    if (ungrouped.length) {
+        groups.push({
+            id: 'other',
+            title: 'Other',
+            description: 'Names that have not been sorted into a section yet.',
+            names: ungrouped
+        });
+    }
+    return groups;
+}

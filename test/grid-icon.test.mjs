@@ -2,7 +2,11 @@ import assert from 'node:assert/strict';
 import { readdir, readFile } from 'node:fs/promises';
 import test from 'node:test';
 
-import { GRID_ICON_NAMES } from '../src/modules/core/ui/icons/IconManifest.js';
+import {
+    GRID_ICON_GROUPS,
+    GRID_ICON_NAMES,
+    listGridIconGroups
+} from '../src/modules/core/ui/icons/IconManifest.js';
 import { GRID_ICON_NODES } from '../src/modules/core/ui/icons/icons.generated.js';
 import {
     createGridIcon,
@@ -94,6 +98,44 @@ test('the semantic catalog and generated icon data stay complete', async () => {
     assert.match(license, /Copyright \(c\) 2020-2026 Paweł Kuna/);
     assert.match(license, /Permission is hereby granted, free of charge/);
     assert.match(license, /THE SOFTWARE IS PROVIDED "AS IS"/);
+});
+
+test('catalog groups list every icon exactly once, including unsorted new names', () => {
+    const declared = GRID_ICON_GROUPS.flatMap((group) => group.names);
+    assert.deepEqual(
+        declared.filter((name) => !GRID_ICON_NAMES.includes(name)),
+        [],
+        'a group may not reference an icon the manifest does not define'
+    );
+    assert.deepEqual(
+        declared.filter((name, index) => declared.indexOf(name) !== index),
+        [],
+        'an icon belongs to one group'
+    );
+
+    const groups = listGridIconGroups();
+    assert.deepEqual(
+        groups.flatMap((group) => group.names).sort(),
+        [...GRID_ICON_NAMES].sort(),
+        'the displayed catalog covers the whole manifest'
+    );
+    assert.deepEqual(groups.filter((group) => group.id === 'other'), []);
+    for (const group of groups) {
+        assert.ok(group.title, `group '${group.id}' needs a title`);
+        assert.ok(group.description, `group '${group.id}' needs a description`);
+    }
+
+    // An icon nobody sorted into a section still reaches the reference, so a
+    // new manifest entry can never quietly go missing from the catalog.
+    const partial = listGridIconGroups([
+        { id: 'sample', title: 'Sample', description: 'A partial section.', names: ['settings', 'nope'] }
+    ]);
+    assert.deepEqual(partial[0].names, ['settings']);
+    assert.equal(partial[1].id, 'other');
+    assert.deepEqual(
+        [...partial[0].names, ...partial[1].names].sort(),
+        [...GRID_ICON_NAMES].sort()
+    );
 });
 
 test('icon-only rendering centers known icons and clears the marker for text fallbacks', () => {
