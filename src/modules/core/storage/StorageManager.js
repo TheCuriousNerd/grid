@@ -17,7 +17,16 @@ const LEGACY_MIGRATION_EXCLUSIONS = new Set([
 // Chromium may cache a 404/410 blob response. Keep direct media URLs on a
 // revisioned namespace so builds with the no-store availability policy do not
 // inherit a stale negative response written by an older build.
-const BLOB_URL_CACHE_REVISION = '2';
+const BLOB_URL_CACHE_REVISION = '3';
+
+function normalizeBlobContentType(value) {
+    if (typeof value !== 'string') return null;
+    const normalized = value.split(';', 1)[0].trim().toLowerCase();
+    if (normalized.length === 0 || normalized.length > 127) return null;
+    return /^[a-z0-9][a-z0-9!#$&^_.+-]*\/[a-z0-9][a-z0-9!#$&^_.+-]*$/.test(normalized)
+        ? normalized
+        : null;
+}
 
 // The part of a profile id that reaches a filename. Two profiles whose ids
 // reduce to the same value would share every scoped document, so ProfileManager
@@ -779,21 +788,17 @@ export class StorageManager {
         }
     }
 
-    getBlobUrl(hash, { downloadName = null, preview = false } = {}) {
+    getBlobUrl(hash, { downloadName = null, preview = false, mimeType = null } = {}) {
         if (typeof hash !== 'string' || !/^[a-f0-9]{64}$/.test(hash)) return null;
-        if (preview === true) {
-            const params = new URLSearchParams();
-            params.set('gridBlob', BLOB_URL_CACHE_REVISION);
-            if (typeof downloadName === 'string' && downloadName.length > 0) {
-                params.set('download', downloadName.slice(0, 255));
-            }
-            params.set('preview', '1');
-            return `${this.apiBase}/blob/${hash}?${params}`;
+        const params = new URLSearchParams();
+        params.set('gridBlob', BLOB_URL_CACHE_REVISION);
+        if (typeof downloadName === 'string' && downloadName.length > 0) {
+            params.set('download', downloadName.slice(0, 255));
         }
-        const url = `${this.apiBase}/blob/${hash}?gridBlob=${BLOB_URL_CACHE_REVISION}`;
-        return typeof downloadName === 'string' && downloadName.length > 0
-            ? `${url}&download=${encodeURIComponent(downloadName.slice(0, 255))}`
-            : url;
+        const contentType = normalizeBlobContentType(mimeType);
+        if (contentType) params.set('contentType', contentType);
+        if (preview === true) params.set('preview', '1');
+        return `${this.apiBase}/blob/${hash}?${params}`;
     }
 
     // start is inclusive and end is exclusive, matching Blob.slice(). Returns

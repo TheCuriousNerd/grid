@@ -5143,7 +5143,10 @@ export class WorldInteractions {
                 const files = getFiles();
                 const img = document.createElement('img');
                 const localBlob = files?.api?.getFileBlob?.(entity.id);
-                const url = files?.api?.getBlobUrl?.(hash) ||
+                const url = files?.api?.getBlobUrl?.(hash, {
+                    mimeType: entity.data?.mimeType,
+                    name: entity.data?.name
+                }) ||
                     (localBlob ? URL.createObjectURL(localBlob) : null);
                 if (!url) return;
                 img.src = url;
@@ -5461,7 +5464,10 @@ export class WorldInteractions {
             }
 
             clearTransferListeners();
-            const directUrl = files?.api?.getBlobUrl?.(currentData.hash) || null;
+            const directUrl = files?.api?.getBlobUrl?.(currentData.hash, {
+                mimeType: currentData.mimeType,
+                name: currentData.name
+            }) || null;
             const authoritativeSize = await files?.api?.getAuthoritativeFileSize?.(entityId, currentData);
             const displaySize = authoritativeSize ?? currentData.size;
             const currentMime = (currentData.mimeType || mime).toLowerCase();

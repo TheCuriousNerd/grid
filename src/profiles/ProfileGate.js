@@ -13,6 +13,7 @@ export class ProfileGate {
         this.discoverSwitch = null;
         this.mobileRow = null;
         this.mobileSwitch = null;
+        this.mobilePort = null;
         this.switchNote = null;
         this._resolve = null;
         this._busy = false;
@@ -27,6 +28,7 @@ export class ProfileGate {
         // and the switch stays hidden while it is. One in-flight write at a
         // time; the switch paints the server's confirmed answer, not a hope.
         this._mobileAccess = null;
+        this._mobileAccessPort = null;
         this._mobileBusy = false;
     }
 
@@ -66,6 +68,7 @@ export class ProfileGate {
         this.mobileRow?.remove?.();
         this.mobileRow = null;
         this.mobileSwitch = null;
+        this.mobilePort = null;
         this._resetPanel();
         this._heading('Grid could not open profiles', 'The local profile store is unavailable, so Grid stayed offline and did not load an identity.');
         const status = this._status(error?.message || 'Unknown profile storage error', 'error');
@@ -132,6 +135,10 @@ export class ProfileGate {
         label.className = 'profile-discover-label';
         label.textContent = 'Mobile access';
 
+        const port = this.document.createElement('span');
+        port.className = 'profile-mobile-port';
+        port.style.display = 'none';
+
         const button = this.document.createElement('button');
         button.type = 'button';
         button.setAttribute('role', 'switch');
@@ -140,19 +147,31 @@ export class ProfileGate {
         button.appendChild(knob);
         button.onclick = () => this._setMobileAccess(this._mobileAccess !== true);
 
-        row.append(label, button);
+        row.append(label, port, button);
         this.mobileRow = row;
         this.mobileSwitch = button;
+        this.mobilePort = port;
         this._paintMobileSwitch();
         return row;
     }
 
     _syncMobileAccess() {
-        return Promise.resolve(this.manager?.readMobileAccess?.())
+        const read = this.manager?.readMobileAccessInfo
+            ? Promise.resolve(this.manager.readMobileAccessInfo())
+            : Promise.resolve(this.manager?.readMobileAccess?.());
+        return read
             .catch(() => null)
             .then((state) => {
                 if (state === null || state === undefined || !this.mobileRow) return;
-                this._mobileAccess = state === true;
+                if (typeof state === 'object') {
+                    this._mobileAccess = state.mobileAccess === true;
+                    this._mobileAccessPort = Number.isInteger(state.localHttps?.port)
+                        ? state.localHttps.port
+                        : null;
+                } else {
+                    this._mobileAccess = state === true;
+                    this._mobileAccessPort = null;
+                }
                 this.mobileRow.style.display = '';
                 this._paintMobileSwitch();
             });
@@ -185,11 +204,20 @@ export class ProfileGate {
         const button = this.mobileSwitch;
         if (!button) return;
         const on = this._mobileAccess === true;
+        const httpsPort = Number.isInteger(this._mobileAccessPort)
+            ? this._mobileAccessPort
+            : null;
         button.className = `profile-discover-switch${on ? ' on' : ''}`;
         button.setAttribute('aria-checked', on ? 'true' : 'false');
         button.setAttribute('aria-label', on
-            ? 'Mobile access on: devices on your network or tailnet can open this Grid. Turn off to make it loopback-only.'
+            ? `Mobile access is on${httpsPort ? ` at HTTPS port ${httpsPort}` : ''}: devices on your network or tailnet can open this Grid. Turn off to make it loopback-only.`
             : 'Mobile access off: only this machine can open Grid. Turn on to allow your own devices.');
+        if (this.mobilePort) {
+            this.mobilePort.textContent = on && httpsPort
+                ? `HTTPS ${httpsPort}`
+                : '';
+            this.mobilePort.style.display = this.mobilePort.textContent ? '' : 'none';
+        }
     }
 
     _setSwitchNote(message) {
@@ -204,6 +232,7 @@ export class ProfileGate {
         this.discoverRow?.remove?.();
         this.mobileRow = null;
         this.mobileSwitch = null;
+        this.mobilePort = null;
         this.discoverRow = null;
         this.discoverSwitch = null;
         this._resetPanel();
@@ -664,6 +693,7 @@ export class ProfileGate {
         this.discoverSwitch = null;
         this.mobileRow = null;
         this.mobileSwitch = null;
+        this.mobilePort = null;
         this.switchNote = null;
         resolve?.(session);
     }
@@ -754,6 +784,7 @@ export class ProfileGate {
             .profile-switch-note:empty { display:none; }
             .profile-discover { display:flex;align-items:center;gap:9px;padding:5px 6px 5px 12px;border:1px solid rgba(255,255,255,.1);border-radius:999px;background:rgba(22,22,28,.9); }
             .profile-discover-label { color:rgba(255,255,255,.55);font-size:12px;font-weight:600; }
+            .profile-mobile-port { padding:2px 6px;border:1px solid rgba(129,140,248,.38);border-radius:999px;background:rgba(99,102,241,.12);color:#c7d2fe;font:700 10px/1.35 ui-monospace,SFMono-Regular,Menlo,monospace;letter-spacing:.03em; }
             .profile-discover-switch { position:relative;box-sizing:border-box;width:38px;height:22px;padding:0;border:1px solid rgba(255,255,255,.18);border-radius:999px;background:rgba(0,0,0,.35);cursor:pointer;transition:background .15s,border-color .15s; }
             .profile-discover-switch:hover,.profile-discover-switch:focus-visible { border-color:rgba(129,140,248,.7);outline:none; }
             .profile-discover-switch.on { background:#6366f1;border-color:#6366f1; }

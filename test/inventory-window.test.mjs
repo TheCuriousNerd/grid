@@ -868,7 +868,10 @@ test('stored image and video items replace their icons with local thumbnails', a
                 size: 100
             }),
             getBlobUrl: (hash, options) => {
-                assert.deepEqual(options, { preview: true });
+                assert.deepEqual(options, {
+                    preview: true,
+                    mimeType: hash === imageHash ? 'image/png' : 'video/mp4'
+                });
                 return `/api/storage/blob/${hash}?preview=1`;
             }
         }

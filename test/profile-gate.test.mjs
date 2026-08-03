@@ -415,6 +415,10 @@ test('the mobile access switch appears only when the backend supports it', async
     manager.mobileAccess = false;
     manager.writes = [];
     manager.readMobileAccess = async () => manager.mobileAccess;
+    manager.readMobileAccessInfo = async () => ({
+        mobileAccess: manager.mobileAccess,
+        localHttps: { port: 314 }
+    });
     manager.setMobileAccess = async (value) => {
         manager.writes.push(value);
         manager.mobileAccess = value === true;
@@ -426,17 +430,46 @@ test('the mobile access switch appears only when the backend supports it', async
 
     assert.equal(gate.mobileRow.style.display, '');
     assert.equal(gate.mobileSwitch.getAttribute('aria-checked'), 'false');
+    assert.equal(gate.mobilePort.style.display, 'none');
 
     gate.mobileSwitch.onclick();
     await settle();
     assert.deepEqual(manager.writes, [true]);
     assert.equal(gate.mobileSwitch.getAttribute('aria-checked'), 'true');
+    assert.equal(gate.mobilePort.textContent, 'HTTPS 314');
+    assert.match(gate.mobileSwitch.getAttribute('aria-label'), /HTTPS port 314/);
     assert.ok(gate.switchNote.textContent.includes('Mobile access is on'));
 
     gate.mobileSwitch.onclick();
     await settle();
     assert.deepEqual(manager.writes, [true, false]);
     assert.equal(gate.mobileSwitch.getAttribute('aria-checked'), 'false');
+    assert.equal(gate.mobilePort.style.display, 'none');
+});
+
+test('the legacy mobile access fallback clears a previously reported HTTPS port', async () => {
+    const document = new FakeDocument();
+    const manager = makeManagerStub();
+    manager.readMobileAccessInfo = async () => ({
+        mobileAccess: true,
+        localHttps: { port: 314 }
+    });
+    manager.readMobileAccess = async () => true;
+    manager.setMobileAccess = async (value) => value === true;
+    const gate = new ProfileGate(manager, document);
+    gate.open({});
+    await settle();
+
+    assert.equal(gate.mobilePort.textContent, 'HTTPS 314');
+    assert.match(gate.mobileSwitch.getAttribute('aria-label'), /HTTPS port 314/);
+
+    manager.readMobileAccessInfo = null;
+    await gate._syncMobileAccess();
+
+    assert.equal(gate.mobileSwitch.getAttribute('aria-checked'), 'true');
+    assert.equal(gate.mobilePort.textContent, '');
+    assert.equal(gate.mobilePort.style.display, 'none');
+    assert.doesNotMatch(gate.mobileSwitch.getAttribute('aria-label'), /HTTPS port/);
 });
 
 test('a refused mobile access write reverts the switch and says why', async () => {

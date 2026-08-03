@@ -12,6 +12,10 @@ current source; planned work is kept separate under [What is next?](#what-is-nex
 - **Build spatial worlds** — spawn lit primitives, import common 3D formats,
   arrange nested objects, lock movement, edit transforms and properties, and use
   undo/redo for world changes.
+- **Enter immersive XR** — in a compatible headset browser, enter an immersive
+  session, map Vision Pro gaze-and-pinch or Quest hands/controllers to object
+  actions, and grab permitted objects through the ordinary undo/persistence/sync
+  path. Physical Vision Pro and Quest validation is tracked in the WebXR guide.
 - **Author with components** — add models, lights, text, materials, media screens,
   audio, particles, camera effects, triggers, timers, state machines, animation,
   portals, spawn points, walkable colliders, and parent attachments without
@@ -46,10 +50,12 @@ current source; planned work is kept separate under [What is next?](#what-is-nex
 | LAN discovery | UDP broadcast and server mesh |
 | Identity | ECDSA signing; Argon2id/AES-256-GCM profile vaults |
 
-WebXR and direct in-panel remote-desktop input are not implemented yet. The
+WebXR has an initial immersive interaction slice targeting Apple Vision Pro and
+Meta Quest; see [WebXR](./docs/WEBXR.md) for the hardware test matrix.
 Electron app can explicitly share an OS window or display into a placeable,
 view-only-for-peers Screen Share surface; `share rustdesk` launches an installed
-RustDesk client and lets the owner select its native session window.
+RustDesk client and lets the owner select its native session window. Direct
+in-panel remote-desktop input is not implemented yet.
 
 ## Getting started
 
@@ -89,9 +95,17 @@ npm run dev          # Vite renderer only, http://localhost:5173
 npm run server       # Backend only, starts at port 312
 npm run serve:remote # Build + serve one proxy-ready renderer/API/WS origin
 npm run preview      # Preview dist/; start the backend for full features
-npm run build:mac    # macOS package in dist-electron/
+npm run build:mac    # Signed + notarized macOS package in dist-electron/
+npm run build:mac:local # Signed local-only macOS test package (not notarized)
 npm run build:win    # Windows installer + portable builds (x64 + 32-bit) in dist-electron/
 ```
+
+`build:mac` refuses to silently emit an unnotarized release. Supply one complete
+electron-builder notarization credential set in the environment: App Store
+Connect API key variables, Apple ID/app-specific password/team variables, or an
+`APPLE_KEYCHAIN_PROFILE` previously created with `xcrun notarytool
+store-credentials`. The build then verifies the bundle signature, Gatekeeper
+acceptance, and stapled ticket before it succeeds.
 
 The backend tries port 312 and increments if it is occupied. Browser clients can
 override the endpoint with `serverHost`, `serverPort`, and `serverProtocol=ws|wss`
@@ -196,6 +210,15 @@ Defaults include:
 | Ctrl/Cmd+D | Duplicate selection |
 | Shift while transforming | Snap |
 
+In XR, press the round **WebXR** widget, or open
+**Cyberdeck → Modules → `core.webxr` → Enter / Exit XR**, before the immersive
+view replaces the page. The widget can be hidden or restored under
+**Cyberdeck → Settings → Widgets**. Grid temporarily uses first-person navigation
+and refuses entry while an authored cinematic camera owns the view. Apple Vision
+Pro uses gaze-and-pinch for selection and grip-space movement; Quest hand select
+(or a browser-reported hand grasp) grabs directly, controller squeeze/grip moves
+objects, and controller trigger selects/interacts.
+
 On coarse-pointer phones and tablets, touch controls enable automatically:
 tap the world to select, double-tap to open or activate, drag the left half for
 a movement joystick, drag the right half to look, and slide either screen edge
@@ -213,8 +236,9 @@ The core load order is:
 ```text
 storage → crypto → console → users → input
 scene → audio → assets → ui
-network → chat → permissions → entities → spaces → presence
-files → components → inventory → voice
+network → chat → permissions → entities → spaces → presence → webxr
+files → components → physics → navigation → inventory → browser → desktops → voice
+legacy → update → feedback
 ```
 
 Important runtime boundaries:
@@ -230,6 +254,9 @@ Important runtime boundaries:
 - External runtime modules are trusted JavaScript today. The large capability
   catalog in `docs/PERMISSIONS.md` is a design specification, not a module
   sandbox that is currently enforced.
+- WebXR owns the frame cadence only while an immersive session is presenting;
+  object changes still cross the same permission-aware UI action boundary as
+  desktop transforms and commit once when a grab ends.
 
 ### Repository map
 
@@ -240,10 +267,10 @@ src/
 ├── core/                      Module manager, loader, contexts, hooks, semver
 └── modules/core/
     ├── storage/ crypto/ users/ input/
-    ├── scene/ audio/ assets/ ui/
+    ├── scene/ audio/ assets/ ui/ webxr/
     ├── network/ chat/ permissions/
     ├── entities/ spaces/ presence/
-    └── files/ components/ inventory/ voice/ console/
+    └── files/ components/ physics/ navigation/ inventory/ browser/ desktops/ voice/ console/
 electron/                      Sandboxed desktop shell and preload bridge
 server/                        HTTP storage, WebSocket routing, P2P mesh
 public/                        Static assets and example external module
@@ -271,6 +298,7 @@ npm run test:storage
 npm run test:spaces
 npm run test:components
 npm run test:input
+npm run test:webxr
 npm run test:profiles
 npm run test:prefabs
 npm run test:modules
@@ -291,6 +319,7 @@ specifications and intentionally describe more than the current runtime.
 |---|---|---|
 | [Local Profiles and Data](./docs/PROFILES.md) | Current runtime | Profile vaults, guests, data boundaries, backups, migration, signed chat |
 | [Objects and Components](./docs/OBJECT_COMPONENTS.md) | Current runtime | Object/space components, editor, behaviors, Prefabs, persistence |
+| [WebXR](./docs/WEBXR.md) | Initial runtime slice | Vision Pro gaze-and-pinch, Quest hands/controllers, session lifecycle, object grabbing, current limits |
 | [VFX and Shader Architecture](./docs/VFX_AND_SHADERS.md) | Current runtime | Particle, material-shader, and camera-effect contracts and safety boundaries |
 | [Widget System](./docs/WIDGET_SYSTEM.md) | Current runtime | Managed widgets, persistence, movement locking, hot reload |
 | [Shared Browser](./docs/SHARED_BROWSER.md) | Current runtime | Owner-authoritative shared web sessions, WebRTC, input and privacy boundaries |
@@ -319,8 +348,11 @@ Current high-value gaps include:
   current runtime loader treats installed code as trusted.
 - Continue the explicit VFX/particle roadmap, including collision, events,
   sub-emitters, mesh/ribbon renderers, and GPU scalability.
-- Add WebXR, direct owner-only input for shared native windows, and production
-  TURN/audio policy for Screen Share.
+- Expand the first WebXR slice with locomotion, visible hand/controller models,
+  haptics, spatial UI, passthrough/AR capabilities, and hardware-tested comfort
+  and performance settings.
+- Add direct owner-only input for shared native windows and production TURN/audio
+  policy for Screen Share.
 
 See [MVP Task List](./docs/MVP_TASK_LIST.md) and
 [Component Power Roadmap](./docs/COMPONENT_ROADMAP.md) for the detailed backlog.

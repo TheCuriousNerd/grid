@@ -4116,6 +4116,7 @@ function settingsHarness(t, {
     voiceLoaded = true,
     touchControlsMode = 'auto',
     mobileAccess = null,
+    mobileAccessPort = null,
     mobileAccessError = null
 } = {}) {
     const previousDocument = globalThis.document;
@@ -4203,6 +4204,12 @@ function settingsHarness(t, {
     const grid = {
         profileManager: mobileAccess === null ? null : {
             readMobileAccess: async () => mobileAccess,
+            readMobileAccessInfo: async () => ({
+                mobileAccess,
+                localHttps: Number.isInteger(mobileAccessPort)
+                    ? { port: mobileAccessPort }
+                    : null
+            }),
             setMobileAccess: async (enabled) => {
                 mobileAccessCalls.push(enabled === true);
                 if (mobileAccessError) throw new Error(mobileAccessError);
@@ -4420,7 +4427,7 @@ test('Cyberdeck General exposes the persisted touch-control mode', async (t) => 
 });
 
 test('Cyberdeck General exposes the machine-wide Mobile access switch', async (t) => {
-    const harness = settingsHarness(t, { mobileAccess: false });
+    const harness = settingsHarness(t, { mobileAccess: false, mobileAccessPort: 314 });
     const pane = createGeneralPane(harness.grid, {
         notify: (message) => harness.notifications.push(message)
     });
@@ -4430,6 +4437,7 @@ test('Cyberdeck General exposes the machine-wide Mobile access switch', async (t
     assert.ok(box);
     assert.equal(box.checked, false);
     assert.equal(box.disabled, false);
+    assert.equal(pane.querySelector('.cyb-mobile-access-port').style.display, 'none');
     assert.match(
         pane.querySelector('.cyb-mobile-access-status').textContent,
         /only this machine/i
@@ -4442,6 +4450,10 @@ test('Cyberdeck General exposes the machine-wide Mobile access switch', async (t
     assert.deepEqual(harness.mobileAccessCalls, [true]);
     assert.equal(box.checked, true);
     assert.equal(box.getAttribute('aria-checked'), 'true');
+    assert.equal(
+        pane.querySelector('.cyb-mobile-access-port').textContent,
+        'HTTPS port 314'
+    );
     assert.match(
         pane.querySelector('.cyb-mobile-access-status').textContent,
         /Mobile access is on/i
