@@ -2,9 +2,11 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import {
+    describeMissingRemoval,
     describeRecoveryCompletion,
     MissingFilesWindow
 } from '../src/modules/core/files/MissingFilesWindow.js';
+import CoreFiles from '../src/modules/core/files/index.js';
 
 function gridHarness({ windows = [], owner = 'local-owner', createWindow = null } = {}) {
     const windowManager = { windows: new Set(windows) };
@@ -49,6 +51,7 @@ test('missing-file finder refuses foreign or ownerless placed windows', () => {
 
 test('missing-file finder activates its existing desktop window', () => {
     let activations = 0;
+    const refreshes = [];
     const existing = {
         kind: 'missing-file-finder',
         entityId: null,
@@ -56,9 +59,13 @@ test('missing-file finder activates its existing desktop window', () => {
     };
     const { grid } = gridHarness({ windows: [existing] });
     const finder = new MissingFilesWindow(grid);
+    finder._roots.add({
+        _refreshMissingFileFinder: (options) => refreshes.push(options)
+    });
 
     assert.equal(finder.open(), existing);
     assert.equal(activations, 1);
+    assert.deepEqual(refreshes, [{ verifyReferences: true }]);
 });
 
 test('missing-file finder serializes only its owner when opened', (t) => {
@@ -77,13 +84,83 @@ test('missing-file finder serializes only its owner when opened', (t) => {
         }
     });
     const finder = new MissingFilesWindow(grid);
-    finder._buildOptions = () => ({ title: 'Find Missing Files', content: {} });
+    let runtimeOptions = null;
+    finder._buildOptions = (_params, _context, runtime) => {
+        runtimeOptions = runtime;
+        return { title: 'Find Missing Files', content: {} };
+    };
 
     const opened = finder.open();
     assert.ok(opened);
+    assert.deepEqual(runtimeOptions, { verifyReferences: true });
     assert.equal(created.kind, 'missing-file-finder');
     assert.deepEqual(created.params, { owner: 'local-owner' });
     assert.deepEqual(Object.keys(created.params), ['owner']);
+});
+
+test('missing-file finder opens only after missing entries are detected', async (t) => {
+    const previousWindow = globalThis.window;
+    globalThis.window = { innerWidth: 1200 };
+    t.after(() => {
+        if (previousWindow === undefined) delete globalThis.window;
+        else globalThis.window = previousWindow;
+    });
+    let created = 0;
+    const { grid } = gridHarness({
+        createWindow() {
+            created++;
+            return { created };
+        }
+    });
+    const finder = new MissingFilesWindow(grid);
+    let runtimeOptions = null;
+    finder._buildOptions = (_params, _context, runtime) => {
+        runtimeOptions = runtime;
+        return { title: 'Find Missing Files', content: {} };
+    };
+
+    assert.equal(await finder.openIfMissing(async () => []), null);
+    assert.equal(created, 0);
+    assert.deepEqual(await finder.openIfMissing(async () => [{ hash: 'a'.repeat(64) }]), {
+        created: 1
+    });
+    assert.equal(created, 1);
+    assert.deepEqual(runtimeOptions, { verifyReferences: false },
+        'startup detection opens a passive view without probing retained paths');
+});
+
+test('files module checks after space entry and auto-opens the finder at most once', async () => {
+    const module = Object.create(CoreFiles);
+    let checks = 0;
+    let opens = 0;
+    const options = [];
+    module.manager = {
+        async listMissingFiles(value) {
+            checks++;
+            options.push(value);
+            return [{ hash: 'b'.repeat(64) }];
+        }
+    };
+    module.missingFilesWindow = {
+        async openIfMissing(listMissingFiles) {
+            const missing = await listMissingFiles();
+            if (!missing.length) return null;
+            opens++;
+            return { kind: 'missing-file-finder' };
+        }
+    };
+    module._missingFinderAutoOpened = false;
+    module._missingFinderCheckInFlight = false;
+
+    module.onSpaceEnter();
+    await new Promise((resolve) => setImmediate(resolve));
+    module.onSpaceEnter();
+    await new Promise((resolve) => setImmediate(resolve));
+
+    assert.equal(checks, 1);
+    assert.equal(opens, 1);
+    assert.deepEqual(options, [{ verifyReferences: false }]);
+    assert.equal(module._missingFinderAutoOpened, true);
 });
 
 test('missing-file finder distinguishes no match from a matched file that failed to store', () => {
@@ -106,5 +183,36 @@ test('missing-file finder distinguishes no match from a matched file that failed
     assert.deepEqual(describeRecoveryCompletion({ matchedCount: 0 }), {
         error: false,
         text: 'No exact matches were found in that folder.'
+    });
+});
+
+test('missing-file removal reports Inventory cleanup and remaining non-Inventory usages', () => {
+    assert.deepEqual(describeMissingRemoval({
+        deleted: 0,
+        removedInventoryItems: 1,
+        impact: [{ usages: [
+            { kind: 'inventory', label: 'Inventory — photo.png' },
+            { kind: 'space', label: 'Studio — Wall Photo' }
+        ] }]
+    }), {
+        error: false,
+        text: 'Removed 1 Inventory item. 1 other usage still needs recovery.'
+    });
+    assert.deepEqual(describeMissingRemoval({
+        deleted: 0,
+        removedInventoryItems: 0,
+        impact: [{ usages: [{ kind: 'space', label: 'Studio — Wall Photo' }] }]
+    }), {
+        error: true,
+        text: 'No local data or Inventory item was available to remove. 1 space, Prefab, or world-save usage still needs recovery.'
+    });
+    assert.deepEqual(describeMissingRemoval({
+        deleted: 0,
+        removedInventoryItems: 0,
+        results: [{ success: false, error: 'This file is still used by another profile' }],
+        impact: [{ usages: [{ kind: 'inventory' }] }]
+    }), {
+        error: true,
+        text: 'This file is still used by another profile'
     });
 });

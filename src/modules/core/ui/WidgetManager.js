@@ -1,3 +1,5 @@
+import { isGridIconToken, renderIconValue, setGridIcon } from './icons/GridIcon.js';
+
 const WIDGET_LAYOUT_KEY = 'widgetLayout:v1';
 
 export const WIDGET_PLACEMENTS = Object.freeze([
@@ -397,14 +399,14 @@ export class WidgetManager {
         collapseBtn.type = 'button';
         collapseBtn.className = 'grid-widget__chrome-button';
         collapseBtn.setAttribute('aria-label', 'Collapse widget');
-        collapseBtn.textContent = '−';
+        setGridIcon(collapseBtn, 'minus', { size: 16 });
         if (merged.collapsible !== false) header.appendChild(collapseBtn);
 
         const dismissBtn = document.createElement('button');
         dismissBtn.type = 'button';
         dismissBtn.className = 'grid-widget__chrome-button';
         dismissBtn.setAttribute('aria-label', 'Hide widget');
-        dismissBtn.textContent = '×';
+        setGridIcon(dismissBtn, 'close', { size: 16 });
         if (merged.dismissible !== false) header.appendChild(dismissBtn);
 
         const body = document.createElement('div');
@@ -578,7 +580,7 @@ export class WidgetManager {
         widget.collapsed = next;
         widget.el.classList.toggle('grid-widget--collapsed', next);
         widget.body.hidden = next || !widget._hasContent;
-        widget._collapseBtn.textContent = next ? '+' : '−';
+        setGridIcon(widget._collapseBtn, next ? 'plus' : 'minus', { size: 16 });
         widget._collapseBtn.setAttribute('aria-label', next ? 'Expand widget' : 'Collapse widget');
         widget._collapseBtn.setAttribute('aria-expanded', next ? 'false' : 'true');
         if (widget.cornerSlot) {
@@ -1035,7 +1037,7 @@ export class WidgetManager {
                 label: widget.movementLocked
                     ? 'Unlock widget movement'
                     : 'Lock widget movement',
-                icon: widget.movementLocked ? '🔓' : '🔒',
+                icon: widget.movementLocked ? 'grid:lockOpen' : 'grid:lock',
                 action: () => widget.setMovementLocked(!widget.movementLocked)
             }
         ];
@@ -1074,6 +1076,7 @@ export class WidgetManager {
         const values = Array.isArray(content) ? content : [content];
         for (const value of values) {
             if (value?.nodeType) container.appendChild(value);
+            else if (isGridIconToken(value)) renderIconValue(container, value, { size: 20 });
             else container.appendChild(document.createTextNode(String(value)));
         }
     }

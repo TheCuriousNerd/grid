@@ -2,6 +2,12 @@ import { HELP_PAGES, getHelpPage } from './HelpContent.js';
 import { isHelpPageId } from './HelpRegistry.js';
 import { openOutboundLink, safeOutboundUrl } from './OutboundLinks.js';
 import { GRID_PRODUCT_NAME } from '../../../core/appInfo.js';
+import {
+    appendIconLabel,
+    isGridIconToken,
+    renderIconValue,
+    setGridIcon
+} from './icons/GridIcon.js';
 
 const MAX_HELP_TABS = 12;
 const MAX_HELP_HISTORY = 64;
@@ -220,25 +226,25 @@ export class HelpMenu {
         const backBtn = document.createElement('button');
         backBtn.className = 'help-nav-btn';
         backBtn.title = 'Back';
-        backBtn.textContent = '◀';
+        setGridIcon(backBtn, 'chevronLeft', { size: 16 });
         backBtn.onclick = () => this._back(root);
 
         const fwdBtn = document.createElement('button');
         fwdBtn.className = 'help-nav-btn';
         fwdBtn.title = 'Forward';
-        fwdBtn.textContent = '▶';
+        setGridIcon(fwdBtn, 'chevronRight', { size: 16 });
         fwdBtn.onclick = () => this._forward(root);
 
         const homeBtn = document.createElement('button');
         homeBtn.className = 'help-home-btn';
         homeBtn.title = 'Back to the topic index';
-        homeBtn.textContent = '🏠 Home';
+        appendIconLabel(homeBtn, 'home', 'Home', { size: 16 });
         homeBtn.onclick = () => this._navigate(root, 'home');
 
         const search = document.createElement('input');
         search.className = 'help-search';
         search.type = 'text';
-        search.placeholder = '🔍 Search help…';
+        search.placeholder = 'Search help…';
         search.oninput = () => {
             root._help.query = search.value;
             this._renderPage(root);
@@ -265,7 +271,7 @@ export class HelpMenu {
         tourBtn.className = 'help-tour-btn';
         tourBtn.title = 'Reopen the welcome tour';
         tourBtn.setAttribute('aria-label', 'Reopen the welcome tour');
-        tourBtn.textContent = '✦ Tour';
+        appendIconLabel(tourBtn, 'sparkles', 'Tour', { size: 16 });
         tourBtn.onclick = () => this._openTutorial();
 
         toolbar.append(backBtn, fwdBtn, homeBtn, search, tourBtn);
@@ -417,7 +423,7 @@ export class HelpMenu {
 
         const add = document.createElement('button');
         add.className = 'help-tab-add';
-        add.textContent = '+';
+        setGridIcon(add, 'plus', { size: 16 });
         add.title = 'New tab';
         add.onclick = () => this._openTab(root, 'home');
         tabstrip.appendChild(add);
@@ -429,7 +435,8 @@ export class HelpMenu {
     _pageTitle(pageId) {
         if (pageId === 'home') return 'Home';
         const page = this._getPage(pageId);
-        return page ? `${page.icon} ${page.title}` : `Unavailable: ${pageId}`;
+        if (!page) return `Unavailable: ${pageId}`;
+        return isGridIconToken(page.icon) ? page.title : `${page.icon} ${page.title}`;
     }
 
     /**
@@ -564,7 +571,13 @@ export class HelpMenu {
 
         const heading = document.createElement('h2');
         heading.className = 'help-page-title';
-        heading.textContent = `${pageDef.icon} ${pageDef.title}`;
+        if (isGridIconToken(pageDef.icon)) {
+            renderIconValue(heading, pageDef.icon, { size: 24 });
+            heading.appendChild(document.createTextNode(pageDef.title));
+            heading.classList.add('grid-icon-label');
+        } else {
+            heading.textContent = `${pageDef.icon} ${pageDef.title}`;
+        }
         article.appendChild(heading);
 
         const meta = document.createElement('div');
@@ -693,7 +706,13 @@ export class HelpMenu {
         for (const related of relatedPages) {
             const link = document.createElement('a');
             link.href = `#help/${encodeURIComponent(related.id)}`;
-            link.textContent = `${related.icon} ${related.title}`;
+            if (isGridIconToken(related.icon)) {
+                renderIconValue(link, related.icon, { size: 16 });
+                link.appendChild(document.createTextNode(related.title));
+                link.classList.add('grid-icon-label');
+            } else {
+                link.textContent = `${related.icon} ${related.title}`;
+            }
             section.appendChild(link);
         }
         article.appendChild(section);
@@ -734,7 +753,7 @@ export class HelpMenu {
 
                 const icon = document.createElement('span');
                 icon.className = 'help-topic-icon';
-                icon.textContent = pageDef.icon;
+                renderIconValue(icon, pageDef.icon, { size: 24 });
                 const name = document.createElement('span');
                 name.className = 'help-topic-name';
                 name.textContent = pageDef.title;
@@ -826,11 +845,17 @@ export class HelpMenu {
 
             const title = document.createElement('span');
             title.className = 'help-result-title';
-            title.textContent = `${result.page.icon} ${result.page.title}`;
+            if (isGridIconToken(result.page.icon)) {
+                renderIconValue(title, result.page.icon, { size: 18 });
+                title.appendChild(document.createTextNode(result.page.title));
+                title.classList.add('grid-icon-label');
+            } else {
+                title.textContent = `${result.page.icon} ${result.page.title}`;
+            }
 
             const newTab = document.createElement('button');
             newTab.className = 'help-result-newtab';
-            newTab.textContent = '↗';
+            setGridIcon(newTab, 'externalLink', { size: 16 });
             newTab.title = 'Open in a new tab';
             newTab.onclick = (e) => {
                 e.stopPropagation();
@@ -1214,6 +1239,129 @@ export class HelpMenu {
                 font-size: 11px;
                 text-decoration: none;
             }
+            /* Icon reference catalog */
+            .help-icon-jump {
+                display: flex;
+                flex-wrap: wrap;
+                gap: 6px;
+                margin: 6px 0 10px;
+            }
+            .help-icon-jump a {
+                padding: 3px 8px;
+                border: 1px solid rgba(99,102,241,0.25);
+                border-radius: 5px;
+                background: rgba(99,102,241,0.1);
+                font-size: 11px;
+                text-decoration: none;
+            }
+            .help-icon-toolbar {
+                display: flex;
+                align-items: center;
+                gap: 8px;
+                margin-bottom: 10px;
+            }
+            .help-icon-filter {
+                flex: 1;
+                min-width: 0;
+                background: rgba(255,255,255,0.06);
+                border: 1px solid rgba(255,255,255,0.2);
+                border-radius: 6px;
+                color: #fff;
+                font-family: inherit;
+                font-size: 12px;
+                padding: 5px 9px;
+            }
+            .help-icon-filter:focus {
+                outline: none;
+                border-color: rgba(99,102,241,0.6);
+            }
+            .help-icon-filter::placeholder { color: rgba(255,255,255,0.35); }
+            .help-icon-count {
+                flex-shrink: 0;
+                font-size: 11px;
+                color: rgba(255,255,255,0.4);
+            }
+            .help-icon-group { margin-bottom: 14px; }
+            .help-icon-group h4 {
+                margin: 0 0 2px;
+                font-size: 12px;
+                font-weight: 600;
+                color: rgba(255,255,255,0.75);
+            }
+            .help-icon-group-blurb {
+                margin: 0 0 8px;
+                font-size: 11px;
+                color: rgba(255,255,255,0.45);
+            }
+            /* Wide enough for the longest name (permissionViewer) to stay on
+               one line at the card's monospace size. */
+            .help-icon-grid {
+                display: grid;
+                grid-template-columns: repeat(auto-fill, minmax(116px, 1fr));
+                gap: 6px;
+            }
+            .help-icon-card {
+                display: flex;
+                flex-direction: column;
+                align-items: center;
+                justify-content: center;
+                gap: 7px;
+                min-height: 74px;
+                padding: 10px 4px;
+                border: 1px solid rgba(255,255,255,0.08);
+                border-radius: 8px;
+                background: rgba(255,255,255,0.03);
+                color: rgba(255,255,255,0.85);
+                font-family: inherit;
+                cursor: pointer;
+            }
+            .help-icon-card:hover {
+                background: rgba(99,102,241,0.12);
+                border-color: rgba(99,102,241,0.5);
+                color: #fff;
+            }
+            .help-icon-card.copied {
+                background: rgba(74,222,128,0.14);
+                border-color: rgba(74,222,128,0.5);
+            }
+            .help-icon-card code {
+                background: none;
+                padding: 0;
+                font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+                font-size: 10px;
+                line-height: 1.2;
+                color: rgba(255,255,255,0.6);
+                overflow-wrap: anywhere;
+            }
+            .help-icon-card:hover code { color: rgba(255,255,255,0.9); }
+            .help-icon-specimens {
+                display: flex;
+                flex-wrap: wrap;
+                align-items: flex-end;
+                gap: 14px;
+                margin: 8px 0;
+                padding: 10px 12px;
+                border: 1px solid rgba(255,255,255,0.08);
+                border-radius: 8px;
+                background: rgba(255,255,255,0.03);
+            }
+            .help-icon-specimen {
+                display: flex;
+                flex-direction: column;
+                align-items: center;
+                gap: 5px;
+                min-width: 46px;
+                font-size: 10px;
+                color: rgba(255,255,255,0.45);
+            }
+            .help-icon-empty {
+                padding: 14px;
+                text-align: center;
+                color: rgba(255,255,255,0.4);
+            }
+            /* Beats the display rules above, so filtering can hide a card. */
+            .help-article [hidden] { display: none; }
+
             .help-page-error {
                 padding: 10px;
                 border-left: 3px solid #ef4444;

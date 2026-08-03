@@ -3,19 +3,20 @@ import {
     resolveListClickSelection
 } from '../ui/ListSelection.js';
 import { batchPlacementPosition } from './SpawnDefaults.js';
+import { renderIconValue, setGridIcon } from '../ui/icons/GridIcon.js';
 
 function templateIcon(type) {
     return {
-        'core:cube': '⬛',
-        'core:sphere': '⚪',
-        'core:pyramid': '🔺',
-        'core:cylinder': '🛢️',
-        'core:plane': '⬜',
-        'core:capsule': '💊',
-        'core:torus': '🍩',
-        'core:file': '📄',
-        'core:directory': '📁'
-    }[type] || '🔷';
+        'core:cube': 'grid:cube',
+        'core:sphere': 'grid:sphere',
+        'core:pyramid': 'grid:cone',
+        'core:cylinder': 'grid:cylinder',
+        'core:plane': 'grid:plane',
+        'core:capsule': 'grid:capsule',
+        'core:torus': 'grid:torus',
+        'core:file': 'grid:file',
+        'core:directory': 'grid:folder'
+    }[type] || 'grid:package';
 }
 
 export class ObjectTemplatePane {
@@ -44,7 +45,7 @@ export class ObjectTemplatePane {
         const view = document.createElement('button');
         view.type = 'button';
         view.className = 'ginv-btn';
-        view.textContent = '☰';
+        setGridIcon(view, 'list', { size: 17 });
         view.title = 'Switch to list view';
         view.setAttribute('aria-label', 'Switch to list view');
         view.addEventListener('click', () => {
@@ -204,13 +205,13 @@ export class ObjectTemplatePane {
                 { header: selected ? `${selected} selected` : 'Prefabs' },
                 {
                     label: `Select All (${listed})`,
-                    icon: '▤',
+                    icon: 'grid:list',
                     disabled: !listed,
                     action: () => this.selectAll(pane)
                 },
                 {
                     label: 'Deselect All',
-                    icon: '▢',
+                    icon: 'grid:grid',
                     disabled: !selected,
                     action: () => this.clearSelection(pane)
                 }
@@ -244,21 +245,21 @@ export class ObjectTemplatePane {
             { header: `${selected.length} Prefabs` },
             {
                 label: `Place ${selected.length} in Space`,
-                icon: '✥',
+                icon: 'grid:placeInSpace',
                 action: () => placeAll()
             },
             {
                 label: `Place ${selected.length} Linked`,
-                icon: '🔗',
+                icon: 'grid:link',
                 action: () => placeAll({ linked: true })
             },
             { separator: true },
             {
                 label: `Delete ${selected.length} Prefabs`,
-                icon: '🗑',
+                icon: 'grid:delete',
                 submenu: [{
                     label: 'Confirm Delete',
-                    icon: '⚠️',
+                    icon: 'grid:warning',
                     action: async () => {
                         let removed = 0;
                         for (const template of selected) {
@@ -286,7 +287,7 @@ export class ObjectTemplatePane {
         list.classList.toggle('ginv-rows', !gridView);
         const view = pane._templateToolbar?.view;
         if (view) {
-            view.textContent = gridView ? '☰' : '⊞';
+            setGridIcon(view, gridView ? 'list' : 'grid', { size: 17 });
             view.title = gridView ? 'Switch to list view' : 'Switch to grid view';
             view.setAttribute('aria-label', view.title);
         }
@@ -337,7 +338,7 @@ export class ObjectTemplatePane {
 
         const icon = document.createElement('div');
         icon.className = 'ginv-icon';
-        icon.textContent = templateIcon(template.type);
+        renderIconValue(icon, templateIcon(template.type), { size: 24 });
         const details = document.createElement('div');
         details.className = 'gtemplate-details';
         const name = document.createElement('div');
@@ -432,36 +433,36 @@ export class ObjectTemplatePane {
                 event.clientY,
                 [
                     { header: template.name },
-                    { label: 'Place in Space', icon: '✥', action: () => this._place(template) },
+                    { label: 'Place in Space', icon: 'grid:placeInSpace', action: () => this._place(template) },
                     {
                         label: 'Place Linked',
-                        icon: '🔗',
+                        icon: 'grid:link',
                         action: () => this._place(template, { linked: true })
                     },
                     {
                         label: 'Create Variant',
-                        icon: '◇',
+                        icon: 'grid:copy',
                         action: () => this._createVariant(template)
                     },
                     {
                         label: 'Inspect Dependencies',
-                        icon: '⌘',
+                        icon: 'grid:tune',
                         action: () => this._inspectDependencies(template)
                     },
                     {
                         label: 'Properties',
-                        icon: '⚙️',
+                        icon: 'grid:settings',
                         action: () => this.openProperties?.(
                             template,
                             event.clientX,
                             event.clientY
                         )
                     },
-                    { label: 'Rename', icon: '✏️', action: () => this._beginRename(card, template) },
+                    { label: 'Rename', icon: 'grid:rename', action: () => this._beginRename(card, template) },
                     { separator: true },
                     {
                         label: 'Delete Prefab',
-                        icon: '🗑',
+                        icon: 'grid:delete',
                         action: () => this._delete(template)
                     }
                 ],

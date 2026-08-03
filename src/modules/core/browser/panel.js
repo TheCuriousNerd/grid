@@ -41,6 +41,7 @@ import {
     normalizeWebUrl,
     resolveBrowserInput
 } from './urls.js';
+import { appendIconLabel, renderIconValue, setGridIcon } from '../ui/icons/GridIcon.js';
 
 let nextHostId = 1;
 let nextTabId = 1;
@@ -65,7 +66,7 @@ const ZOOM_SCRUB_LEVEL_SPAN = PANEL_ZOOM_STEP * 4;
 export function navButton(doc, label, title, { width = 26 } = {}) {
     const button = doc.createElement('button');
     button.type = 'button';
-    button.textContent = label;
+    renderIconValue(button, label, { size: 16 });
     button.title = title;
     button.setAttribute('aria-label', title);
     button.style.cssText = `width:${width}px;${BUTTON_CSS}`;
@@ -112,10 +113,10 @@ export function buildBrowserGuestContent(
     const bar = doc.createElement('div');
     bar.style.cssText = `display:flex;flex:none;gap:6px;padding:6px;background:${BAR_BG};`;
 
-    const back = navButton(doc, '‹', 'Back');
-    const forward = navButton(doc, '›', 'Forward');
-    const reload = navButton(doc, '⟳', 'Reload');
-    const home = navButton(doc, '⌂', 'Home — right-click for home page options');
+    const back = navButton(doc, 'grid:chevronLeft', 'Back');
+    const forward = navButton(doc, 'grid:chevronRight', 'Forward');
+    const reload = navButton(doc, 'grid:refresh', 'Reload');
+    const home = navButton(doc, 'grid:home', 'Home — right-click for home page options');
     back.disabled = true;
     forward.disabled = true;
 
@@ -133,7 +134,7 @@ export function buildBrowserGuestContent(
 
     const shareLive = navButton(
         doc,
-        sharedMode ? 'LIVE' : '◉',
+        sharedMode ? 'LIVE' : 'grid:share',
         sharedMode ? 'Live browser sharing is on' : 'Share this page live',
         { width: sharedMode ? 42 : 26 }
     );
@@ -147,7 +148,7 @@ export function buildBrowserGuestContent(
     // on the right — find, history, zoom, incognito, the desktop-browser
     // handoff and clearing data — so the toolbar row stays as narrow as the
     // panel can be dragged.
-    const menuButton = navButton(doc, '⋯', 'Browser menu');
+    const menuButton = navButton(doc, 'grid:menu', 'Browser menu');
 
     bar.append(back, forward, reload, home, address, go,
         shareLive, allowControl, menuButton);
@@ -166,9 +167,9 @@ export function buildBrowserGuestContent(
     const findCount = doc.createElement('span');
     findCount.style.cssText = 'flex:none;align-self:center;min-width:56px;text-align:right;' +
         'color:#8b97a6;font:11px system-ui,sans-serif;font-variant-numeric:tabular-nums;';
-    const findPrev = navButton(doc, '‹', 'Previous match');
-    const findNext = navButton(doc, '›', 'Next match');
-    const findClose = navButton(doc, '×', 'Close find');
+    const findPrev = navButton(doc, 'grid:chevronLeft', 'Previous match');
+    const findNext = navButton(doc, 'grid:chevronRight', 'Next match');
+    const findClose = navButton(doc, 'grid:close', 'Close find');
     findRow.append(findInput, findCount, findPrev, findNext, findClose);
 
     const status = doc.createElement('div');
@@ -186,7 +187,7 @@ export function buildBrowserGuestContent(
     // owns is no affordance at all.
     const leaveFullscreen = doc.createElement('button');
     leaveFullscreen.type = 'button';
-    leaveFullscreen.textContent = '⤢ Leave full screen (Esc)';
+    appendIconLabel(leaveFullscreen, 'minimize', 'Leave full screen (Esc)', { size: 16 });
     leaveFullscreen.title = 'Leave full screen';
     leaveFullscreen.style.cssText = 'position:absolute;top:10px;right:10px;z-index:9;display:none;' +
         'padding:6px 10px;border:1px solid rgba(255,255,255,0.25);border-radius:8px;' +
@@ -473,7 +474,7 @@ export function buildBrowserGuestContent(
 
             if (tab.incognito) {
                 const mark = doc.createElement('span');
-                mark.textContent = '🕶';
+                setGridIcon(mark, 'visibilityOff', { size: 14 });
                 mark.setAttribute('aria-hidden', 'true');
                 mark.style.cssText = 'flex:none;font-size:10px;line-height:14px;';
                 chip.appendChild(mark);
@@ -494,7 +495,7 @@ export function buildBrowserGuestContent(
             if (tab.audible || tab.muted) {
                 const sound = doc.createElement('button');
                 sound.type = 'button';
-                sound.textContent = tab.muted ? '🔇' : '🔊';
+                setGridIcon(sound, tab.muted ? 'volumeOff' : 'volume', { size: 14 });
                 sound.title = tab.muted ? 'Unmute this tab' : 'Mute this tab';
                 sound.setAttribute('aria-label', sound.title);
                 sound.setAttribute('aria-pressed', String(tab.muted));
@@ -513,7 +514,7 @@ export function buildBrowserGuestContent(
 
             const close = doc.createElement('button');
             close.type = 'button';
-            close.textContent = '×';
+            setGridIcon(close, 'close', { size: 14 });
             close.title = 'Close tab';
             close.setAttribute('aria-label', `Close ${label.textContent}`);
             close.style.cssText = 'flex:none;width:16px;height:16px;padding:0;border:none;' +
@@ -572,7 +573,7 @@ export function buildBrowserGuestContent(
         const capped = panel.tabs.length >= MAX_PANEL_TABS;
         const newTab = doc.createElement('button');
         newTab.type = 'button';
-        newTab.textContent = '+';
+        setGridIcon(newTab, 'plus', { size: 15 });
         newTab.title = capped
             ? `A panel holds up to ${MAX_PANEL_TABS} tabs`
             : 'New tab — right-click for a new incognito tab';
@@ -596,7 +597,7 @@ export function buildBrowserGuestContent(
         const tab = activeTab();
         back.disabled = !tab?.canGoBack;
         forward.disabled = !tab?.canGoForward;
-        reload.textContent = tab?.loading ? '✕' : '⟳';
+        setGridIcon(reload, tab?.loading ? 'close' : 'refresh', { size: 16 });
         reload.title = tab?.loading ? 'Stop' : 'Reload';
         reload.setAttribute('aria-label', reload.title);
         if (tab && doc.activeElement !== address) address.value = tab.url || '';
@@ -1136,7 +1137,7 @@ export function buildBrowserGuestContent(
         clear.addEventListener('click', () => { clearBrowsingHistory(); renderHistory(); });
         const close = doc.createElement('button');
         close.type = 'button';
-        close.textContent = '×';
+        setGridIcon(close, 'close', { size: 15 });
         close.title = 'Close history';
         close.style.cssText = `width:24px;padding:4px 0;${BUTTON_CSS}`;
         close.addEventListener('click', () => toggleHistory(false));
@@ -1316,7 +1317,7 @@ export function buildBrowserGuestContent(
         const scrubRow = doc.createElement('div');
         scrubRow.style.cssText = 'display:flex;align-items:center;gap:6px;color:#8b97a6;';
         const out = doc.createElement('span');
-        out.textContent = '−';
+        setGridIcon(out, 'minus', { size: 15 });
         out.setAttribute('aria-hidden', 'true');
         const slider = doc.createElement('input');
         slider.type = 'range';
@@ -1328,7 +1329,7 @@ export function buildBrowserGuestContent(
         slider.setAttribute('aria-label', 'Adjust page zoom');
         slider.style.cssText = 'flex:1;min-width:0;margin:0;accent-color:#7aa2f7;cursor:ew-resize;';
         const into = doc.createElement('span');
-        into.textContent = '+';
+        setGridIcon(into, 'plus', { size: 15 });
         into.setAttribute('aria-hidden', 'true');
         scrubRow.append(out, slider, into);
 

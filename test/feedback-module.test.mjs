@@ -2,9 +2,9 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import CoreFeedback, {
+    FEEDBACK_URL,
     FEEDBACK_WIDGET_ID,
-    FEEDBACK_WIDGET_KIND,
-    FEEDBACK_WINDOW_KIND
+    FEEDBACK_WIDGET_KIND
 } from '../src/modules/core/feedback/index.js';
 import {
     combineAbortSignals,
@@ -69,7 +69,12 @@ class FakeNode {
     }
 }
 
-test('core.feedback registers an isolated managed launcher and window kind', async (t) => {
+test('core.feedback opens its hosted form through the Grid browser', async (t) => {
+    assert.equal(
+        FEEDBACK_URL,
+        'https://feedback.gridzero.dev/access?code=cyber'
+    );
+
     const previousDocument = globalThis.document;
     const head = new FakeNode('head');
     head.isConnected = true;
@@ -97,13 +102,10 @@ test('core.feedback registers an isolated managed launcher and window kind', asy
 
     const registrations = {};
     const created = [];
+    const opened = [];
     const disposers = [];
-    const removed = { window: 0, widget: 0, help: 0 };
+    const removed = { widget: 0, help: 0 };
     const api = {
-        registerWindowKind(kind, builder) {
-            registrations.window = { kind, builder };
-            return () => { removed.window += 1; };
-        },
         registerWidgetKind(kind, builder, options) {
             registrations.widget = { kind, builder, options };
             return () => { removed.widget += 1; };
@@ -115,13 +117,26 @@ test('core.feedback registers an isolated managed launcher and window kind', asy
         createWidget(options) {
             created.push(options);
             return { ...options };
+        },
+        showNotification() {
         }
     };
     const grid = {
         moduleId: 'core.feedback',
         modules: {
             get(id) {
-                return id === 'core.ui' ? { api } : null;
+                if (id === 'core.ui') return { api };
+                if (id === 'core.browser') {
+                    return {
+                        api: {
+                            async open(url, options) {
+                                opened.push({ url, options });
+                                return { desktop: false, url };
+                            }
+                        }
+                    };
+                }
+                return null;
             }
         }
     };
@@ -137,7 +152,6 @@ test('core.feedback registers an isolated managed launcher and window kind', asy
     };
 
     await CoreFeedback.onLoad(grid, ctx);
-    assert.equal(registrations.window.kind, FEEDBACK_WINDOW_KIND);
     assert.equal(registrations.widget.kind, FEEDBACK_WIDGET_KIND);
     assert.equal(registrations.widget.options.owner, 'core.feedback');
     assert.equal(registrations.widget.options.configurable, true);
@@ -158,48 +172,30 @@ test('core.feedback registers an isolated managed launcher and window kind', asy
     assert.equal(widget.content.tagName, 'BUTTON');
     assert.equal(widget.content.attributes.get('aria-label'), 'Send feedback');
     assert.match(registrations.help.page.html, /Settings → Widgets/);
+    widget.content.listeners.get('click')({});
+    assert.deepEqual(opened, [{
+        url: FEEDBACK_URL,
+        options: { mode: 'panel' }
+    }]);
 
     CoreFeedback.onDisable();
-    assert.deepEqual(removed, { window: 1, widget: 1, help: 1 });
+    assert.deepEqual(removed, { widget: 1, help: 1 });
     assert.equal(CoreFeedback.api.open(), null);
 
     CoreFeedback.onEnable();
     assert.equal(created.length, 2);
-
-    const draft = {
-        type: 'bug',
-        title: 'Unsaved title',
-        description: 'Unsaved description',
-        steps: 'Open Grid',
-        expected: 'It works',
-        includeSystemInfo: false
-    };
-    CoreFeedback._activeWindow = { el: { isConnected: true } };
-    CoreFeedback._activePanel = { captureState: () => draft };
     const reloadState = CoreFeedback.onUnload(null, { reloading: true });
-    assert.deepEqual(reloadState, {
-        windowOpen: true,
-        draft
-    });
-    assert.deepEqual(removed, { window: 2, widget: 2, help: 2 });
+    assert.equal(reloadState, undefined);
+    assert.deepEqual(removed, { widget: 2, help: 2 });
 
-    const originalOpen = CoreFeedback.open;
-    let restoredWindowCount = 0;
-    CoreFeedback.open = function () {
-        restoredWindowCount += 1;
-        return null;
-    };
     const reloadDisposers = [];
     await CoreFeedback.onLoad(grid, {
         ...ctx,
-        previousState: reloadState,
         use(disposer) {
             if (typeof disposer === 'function') reloadDisposers.push(disposer);
         }
     });
-    assert.equal(restoredWindowCount, 1);
-    assert.deepEqual(CoreFeedback._pendingDraft, draft);
-    CoreFeedback.open = originalOpen;
+    assert.equal(opened.length, 1, 'reload does not open another browser panel');
     CoreFeedback.onUnload();
     for (const dispose of reloadDisposers.reverse()) dispose();
     for (const dispose of disposers.reverse()) dispose();

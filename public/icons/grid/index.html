@@ -1,0 +1,580 @@
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Grid Icon System</title>
+    <style>
+        :root { color-scheme: dark; font-family: Inter, ui-sans-serif, system-ui, sans-serif; }
+        * { box-sizing: border-box; }
+        body { margin: 0; background: #0a0b10; color: #f3f4f6; }
+        main { width: min(1180px, calc(100% - 40px)); margin: 0 auto; padding: 48px 0 64px; }
+        header { display: flex; align-items: end; justify-content: space-between; gap: 24px; margin-bottom: 28px; }
+        h1 { margin: 0 0 8px; font-size: clamp(26px, 4vw, 42px); letter-spacing: -0.04em; }
+        p { margin: 0; color: #959bad; font-size: 14px; }
+        input { width: min(320px, 100%); border: 1px solid #303444; border-radius: 10px; background: #12141d; color: inherit; padding: 11px 14px; outline: none; }
+        input:focus { border-color: #6968f5; box-shadow: 0 0 0 3px #6968f526; }
+        .icon-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(132px, 1fr)); gap: 10px; }
+        .icon-card { min-height: 104px; display: grid; place-items: center; align-content: center; gap: 13px; border: 1px solid #242735; border-radius: 12px; background: #11131a; }
+        .icon-card:hover { border-color: #54576c; background: #171922; }
+        .icon-card img { filter: invert(91%) sepia(9%) saturate(208%) hue-rotate(191deg) brightness(105%); }
+        code { color: #a9aec0; font: 11px/1.2 ui-monospace, SFMono-Regular, Menlo, monospace; }
+        [hidden] { display: none; }
+        @media (max-width: 620px) { header { align-items: stretch; flex-direction: column; } input { width: 100%; } }
+    </style>
+</head>
+<body>
+    <main>
+        <header>
+            <div><h1>Grid Icon System</h1><p>134 semantic, rounded monoline icons · Tabler source · MIT</p></div>
+            <input type="search" aria-label="Filter icons" placeholder="Filter semantic names…" />
+        </header>
+        <section class="icon-grid" aria-label="Grid icons">
+            <article class="icon-card" data-name="activity">
+                <img src="./activity.svg" width="28" height="28" alt="" />
+                <code>activity</code>
+            </article>
+            <article class="icon-card" data-name="admin">
+                <img src="./admin.svg" width="28" height="28" alt="" />
+                <code>admin</code>
+            </article>
+            <article class="icon-card" data-name="archive">
+                <img src="./archive.svg" width="28" height="28" alt="" />
+                <code>archive</code>
+            </article>
+            <article class="icon-card" data-name="arrowDown">
+                <img src="./arrowDown.svg" width="28" height="28" alt="" />
+                <code>arrowDown</code>
+            </article>
+            <article class="icon-card" data-name="arrowLeft">
+                <img src="./arrowLeft.svg" width="28" height="28" alt="" />
+                <code>arrowLeft</code>
+            </article>
+            <article class="icon-card" data-name="arrowRight">
+                <img src="./arrowRight.svg" width="28" height="28" alt="" />
+                <code>arrowRight</code>
+            </article>
+            <article class="icon-card" data-name="arrowUp">
+                <img src="./arrowUp.svg" width="28" height="28" alt="" />
+                <code>arrowUp</code>
+            </article>
+            <article class="icon-card" data-name="avatar">
+                <img src="./avatar.svg" width="28" height="28" alt="" />
+                <code>avatar</code>
+            </article>
+            <article class="icon-card" data-name="backpack">
+                <img src="./backpack.svg" width="28" height="28" alt="" />
+                <code>backpack</code>
+            </article>
+            <article class="icon-card" data-name="ban">
+                <img src="./ban.svg" width="28" height="28" alt="" />
+                <code>ban</code>
+            </article>
+            <article class="icon-card" data-name="book">
+                <img src="./book.svg" width="28" height="28" alt="" />
+                <code>book</code>
+            </article>
+            <article class="icon-card" data-name="browser">
+                <img src="./browser.svg" width="28" height="28" alt="" />
+                <code>browser</code>
+            </article>
+            <article class="icon-card" data-name="bug">
+                <img src="./bug.svg" width="28" height="28" alt="" />
+                <code>bug</code>
+            </article>
+            <article class="icon-card" data-name="camera">
+                <img src="./camera.svg" width="28" height="28" alt="" />
+                <code>camera</code>
+            </article>
+            <article class="icon-card" data-name="capsule">
+                <img src="./capsule.svg" width="28" height="28" alt="" />
+                <code>capsule</code>
+            </article>
+            <article class="icon-card" data-name="check">
+                <img src="./check.svg" width="28" height="28" alt="" />
+                <code>check</code>
+            </article>
+            <article class="icon-card" data-name="checkCircle">
+                <img src="./checkCircle.svg" width="28" height="28" alt="" />
+                <code>checkCircle</code>
+            </article>
+            <article class="icon-card" data-name="chevronDown">
+                <img src="./chevronDown.svg" width="28" height="28" alt="" />
+                <code>chevronDown</code>
+            </article>
+            <article class="icon-card" data-name="chevronLeft">
+                <img src="./chevronLeft.svg" width="28" height="28" alt="" />
+                <code>chevronLeft</code>
+            </article>
+            <article class="icon-card" data-name="chevronRight">
+                <img src="./chevronRight.svg" width="28" height="28" alt="" />
+                <code>chevronRight</code>
+            </article>
+            <article class="icon-card" data-name="chevronUp">
+                <img src="./chevronUp.svg" width="28" height="28" alt="" />
+                <code>chevronUp</code>
+            </article>
+            <article class="icon-card" data-name="chevronsLeft">
+                <img src="./chevronsLeft.svg" width="28" height="28" alt="" />
+                <code>chevronsLeft</code>
+            </article>
+            <article class="icon-card" data-name="chevronsRight">
+                <img src="./chevronsRight.svg" width="28" height="28" alt="" />
+                <code>chevronsRight</code>
+            </article>
+            <article class="icon-card" data-name="clean">
+                <img src="./clean.svg" width="28" height="28" alt="" />
+                <code>clean</code>
+            </article>
+            <article class="icon-card" data-name="clipboard">
+                <img src="./clipboard.svg" width="28" height="28" alt="" />
+                <code>clipboard</code>
+            </article>
+            <article class="icon-card" data-name="clipboardCopy">
+                <img src="./clipboardCopy.svg" width="28" height="28" alt="" />
+                <code>clipboardCopy</code>
+            </article>
+            <article class="icon-card" data-name="clock">
+                <img src="./clock.svg" width="28" height="28" alt="" />
+                <code>clock</code>
+            </article>
+            <article class="icon-card" data-name="close">
+                <img src="./close.svg" width="28" height="28" alt="" />
+                <code>close</code>
+            </article>
+            <article class="icon-card" data-name="code">
+                <img src="./code.svg" width="28" height="28" alt="" />
+                <code>code</code>
+            </article>
+            <article class="icon-card" data-name="cone">
+                <img src="./cone.svg" width="28" height="28" alt="" />
+                <code>cone</code>
+            </article>
+            <article class="icon-card" data-name="copy">
+                <img src="./copy.svg" width="28" height="28" alt="" />
+                <code>copy</code>
+            </article>
+            <article class="icon-card" data-name="cube">
+                <img src="./cube.svg" width="28" height="28" alt="" />
+                <code>cube</code>
+            </article>
+            <article class="icon-card" data-name="cylinder">
+                <img src="./cylinder.svg" width="28" height="28" alt="" />
+                <code>cylinder</code>
+            </article>
+            <article class="icon-card" data-name="danger">
+                <img src="./danger.svg" width="28" height="28" alt="" />
+                <code>danger</code>
+            </article>
+            <article class="icon-card" data-name="database">
+                <img src="./database.svg" width="28" height="28" alt="" />
+                <code>database</code>
+            </article>
+            <article class="icon-card" data-name="delete">
+                <img src="./delete.svg" width="28" height="28" alt="" />
+                <code>delete</code>
+            </article>
+            <article class="icon-card" data-name="desktop">
+                <img src="./desktop.svg" width="28" height="28" alt="" />
+                <code>desktop</code>
+            </article>
+            <article class="icon-card" data-name="disconnect">
+                <img src="./disconnect.svg" width="28" height="28" alt="" />
+                <code>disconnect</code>
+            </article>
+            <article class="icon-card" data-name="document">
+                <img src="./document.svg" width="28" height="28" alt="" />
+                <code>document</code>
+            </article>
+            <article class="icon-card" data-name="download">
+                <img src="./download.svg" width="28" height="28" alt="" />
+                <code>download</code>
+            </article>
+            <article class="icon-card" data-name="edit">
+                <img src="./edit.svg" width="28" height="28" alt="" />
+                <code>edit</code>
+            </article>
+            <article class="icon-card" data-name="eraser">
+                <img src="./eraser.svg" width="28" height="28" alt="" />
+                <code>eraser</code>
+            </article>
+            <article class="icon-card" data-name="exit">
+                <img src="./exit.svg" width="28" height="28" alt="" />
+                <code>exit</code>
+            </article>
+            <article class="icon-card" data-name="expand">
+                <img src="./expand.svg" width="28" height="28" alt="" />
+                <code>expand</code>
+            </article>
+            <article class="icon-card" data-name="externalLink">
+                <img src="./externalLink.svg" width="28" height="28" alt="" />
+                <code>externalLink</code>
+            </article>
+            <article class="icon-card" data-name="file">
+                <img src="./file.svg" width="28" height="28" alt="" />
+                <code>file</code>
+            </article>
+            <article class="icon-card" data-name="fileCode">
+                <img src="./fileCode.svg" width="28" height="28" alt="" />
+                <code>fileCode</code>
+            </article>
+            <article class="icon-card" data-name="fileModel">
+                <img src="./fileModel.svg" width="28" height="28" alt="" />
+                <code>fileModel</code>
+            </article>
+            <article class="icon-card" data-name="filePdf">
+                <img src="./filePdf.svg" width="28" height="28" alt="" />
+                <code>filePdf</code>
+            </article>
+            <article class="icon-card" data-name="fileZip">
+                <img src="./fileZip.svg" width="28" height="28" alt="" />
+                <code>fileZip</code>
+            </article>
+            <article class="icon-card" data-name="focus">
+                <img src="./focus.svg" width="28" height="28" alt="" />
+                <code>focus</code>
+            </article>
+            <article class="icon-card" data-name="folder">
+                <img src="./folder.svg" width="28" height="28" alt="" />
+                <code>folder</code>
+            </article>
+            <article class="icon-card" data-name="folderAdd">
+                <img src="./folderAdd.svg" width="28" height="28" alt="" />
+                <code>folderAdd</code>
+            </article>
+            <article class="icon-card" data-name="folderOpen">
+                <img src="./folderOpen.svg" width="28" height="28" alt="" />
+                <code>folderOpen</code>
+            </article>
+            <article class="icon-card" data-name="gamepad">
+                <img src="./gamepad.svg" width="28" height="28" alt="" />
+                <code>gamepad</code>
+            </article>
+            <article class="icon-card" data-name="grid">
+                <img src="./grid.svg" width="28" height="28" alt="" />
+                <code>grid</code>
+            </article>
+            <article class="icon-card" data-name="help">
+                <img src="./help.svg" width="28" height="28" alt="" />
+                <code>help</code>
+            </article>
+            <article class="icon-card" data-name="home">
+                <img src="./home.svg" width="28" height="28" alt="" />
+                <code>home</code>
+            </article>
+            <article class="icon-card" data-name="image">
+                <img src="./image.svg" width="28" height="28" alt="" />
+                <code>image</code>
+            </article>
+            <article class="icon-card" data-name="info">
+                <img src="./info.svg" width="28" height="28" alt="" />
+                <code>info</code>
+            </article>
+            <article class="icon-card" data-name="key">
+                <img src="./key.svg" width="28" height="28" alt="" />
+                <code>key</code>
+            </article>
+            <article class="icon-card" data-name="keyboard">
+                <img src="./keyboard.svg" width="28" height="28" alt="" />
+                <code>keyboard</code>
+            </article>
+            <article class="icon-card" data-name="layers">
+                <img src="./layers.svg" width="28" height="28" alt="" />
+                <code>layers</code>
+            </article>
+            <article class="icon-card" data-name="link">
+                <img src="./link.svg" width="28" height="28" alt="" />
+                <code>link</code>
+            </article>
+            <article class="icon-card" data-name="list">
+                <img src="./list.svg" width="28" height="28" alt="" />
+                <code>list</code>
+            </article>
+            <article class="icon-card" data-name="lock">
+                <img src="./lock.svg" width="28" height="28" alt="" />
+                <code>lock</code>
+            </article>
+            <article class="icon-card" data-name="lockOpen">
+                <img src="./lockOpen.svg" width="28" height="28" alt="" />
+                <code>lockOpen</code>
+            </article>
+            <article class="icon-card" data-name="menu">
+                <img src="./menu.svg" width="28" height="28" alt="" />
+                <code>menu</code>
+            </article>
+            <article class="icon-card" data-name="messages">
+                <img src="./messages.svg" width="28" height="28" alt="" />
+                <code>messages</code>
+            </article>
+            <article class="icon-card" data-name="microphone">
+                <img src="./microphone.svg" width="28" height="28" alt="" />
+                <code>microphone</code>
+            </article>
+            <article class="icon-card" data-name="microphoneOff">
+                <img src="./microphoneOff.svg" width="28" height="28" alt="" />
+                <code>microphoneOff</code>
+            </article>
+            <article class="icon-card" data-name="minimize">
+                <img src="./minimize.svg" width="28" height="28" alt="" />
+                <code>minimize</code>
+            </article>
+            <article class="icon-card" data-name="minus">
+                <img src="./minus.svg" width="28" height="28" alt="" />
+                <code>minus</code>
+            </article>
+            <article class="icon-card" data-name="model">
+                <img src="./model.svg" width="28" height="28" alt="" />
+                <code>model</code>
+            </article>
+            <article class="icon-card" data-name="more">
+                <img src="./more.svg" width="28" height="28" alt="" />
+                <code>more</code>
+            </article>
+            <article class="icon-card" data-name="move">
+                <img src="./move.svg" width="28" height="28" alt="" />
+                <code>move</code>
+            </article>
+            <article class="icon-card" data-name="music">
+                <img src="./music.svg" width="28" height="28" alt="" />
+                <code>music</code>
+            </article>
+            <article class="icon-card" data-name="network">
+                <img src="./network.svg" width="28" height="28" alt="" />
+                <code>network</code>
+            </article>
+            <article class="icon-card" data-name="palette">
+                <img src="./palette.svg" width="28" height="28" alt="" />
+                <code>palette</code>
+            </article>
+            <article class="icon-card" data-name="package">
+                <img src="./package.svg" width="28" height="28" alt="" />
+                <code>package</code>
+            </article>
+            <article class="icon-card" data-name="paste">
+                <img src="./paste.svg" width="28" height="28" alt="" />
+                <code>paste</code>
+            </article>
+            <article class="icon-card" data-name="pause">
+                <img src="./pause.svg" width="28" height="28" alt="" />
+                <code>pause</code>
+            </article>
+            <article class="icon-card" data-name="permission">
+                <img src="./permission.svg" width="28" height="28" alt="" />
+                <code>permission</code>
+            </article>
+            <article class="icon-card" data-name="permissionOwner">
+                <img src="./permissionOwner.svg" width="28" height="28" alt="" />
+                <code>permissionOwner</code>
+            </article>
+            <article class="icon-card" data-name="permissionViewer">
+                <img src="./permissionViewer.svg" width="28" height="28" alt="" />
+                <code>permissionViewer</code>
+            </article>
+            <article class="icon-card" data-name="pin">
+                <img src="./pin.svg" width="28" height="28" alt="" />
+                <code>pin</code>
+            </article>
+            <article class="icon-card" data-name="placeInSpace">
+                <img src="./placeInSpace.svg" width="28" height="28" alt="" />
+                <code>placeInSpace</code>
+            </article>
+            <article class="icon-card" data-name="plane">
+                <img src="./plane.svg" width="28" height="28" alt="" />
+                <code>plane</code>
+            </article>
+            <article class="icon-card" data-name="play">
+                <img src="./play.svg" width="28" height="28" alt="" />
+                <code>play</code>
+            </article>
+            <article class="icon-card" data-name="plug">
+                <img src="./plug.svg" width="28" height="28" alt="" />
+                <code>plug</code>
+            </article>
+            <article class="icon-card" data-name="plus">
+                <img src="./plus.svg" width="28" height="28" alt="" />
+                <code>plus</code>
+            </article>
+            <article class="icon-card" data-name="pointer">
+                <img src="./pointer.svg" width="28" height="28" alt="" />
+                <code>pointer</code>
+            </article>
+            <article class="icon-card" data-name="profile">
+                <img src="./profile.svg" width="28" height="28" alt="" />
+                <code>profile</code>
+            </article>
+            <article class="icon-card" data-name="puzzle">
+                <img src="./puzzle.svg" width="28" height="28" alt="" />
+                <code>puzzle</code>
+            </article>
+            <article class="icon-card" data-name="refresh">
+                <img src="./refresh.svg" width="28" height="28" alt="" />
+                <code>refresh</code>
+            </article>
+            <article class="icon-card" data-name="rename">
+                <img src="./rename.svg" width="28" height="28" alt="" />
+                <code>rename</code>
+            </article>
+            <article class="icon-card" data-name="reset">
+                <img src="./reset.svg" width="28" height="28" alt="" />
+                <code>reset</code>
+            </article>
+            <article class="icon-card" data-name="rocket">
+                <img src="./rocket.svg" width="28" height="28" alt="" />
+                <code>rocket</code>
+            </article>
+            <article class="icon-card" data-name="rotate">
+                <img src="./rotate.svg" width="28" height="28" alt="" />
+                <code>rotate</code>
+            </article>
+            <article class="icon-card" data-name="ruler">
+                <img src="./ruler.svg" width="28" height="28" alt="" />
+                <code>ruler</code>
+            </article>
+            <article class="icon-card" data-name="satellite">
+                <img src="./satellite.svg" width="28" height="28" alt="" />
+                <code>satellite</code>
+            </article>
+            <article class="icon-card" data-name="save">
+                <img src="./save.svg" width="28" height="28" alt="" />
+                <code>save</code>
+            </article>
+            <article class="icon-card" data-name="scale">
+                <img src="./scale.svg" width="28" height="28" alt="" />
+                <code>scale</code>
+            </article>
+            <article class="icon-card" data-name="search">
+                <img src="./search.svg" width="28" height="28" alt="" />
+                <code>search</code>
+            </article>
+            <article class="icon-card" data-name="send">
+                <img src="./send.svg" width="28" height="28" alt="" />
+                <code>send</code>
+            </article>
+            <article class="icon-card" data-name="server">
+                <img src="./server.svg" width="28" height="28" alt="" />
+                <code>server</code>
+            </article>
+            <article class="icon-card" data-name="settings">
+                <img src="./settings.svg" width="28" height="28" alt="" />
+                <code>settings</code>
+            </article>
+            <article class="icon-card" data-name="share">
+                <img src="./share.svg" width="28" height="28" alt="" />
+                <code>share</code>
+            </article>
+            <article class="icon-card" data-name="shieldCheck">
+                <img src="./shieldCheck.svg" width="28" height="28" alt="" />
+                <code>shieldCheck</code>
+            </article>
+            <article class="icon-card" data-name="sort">
+                <img src="./sort.svg" width="28" height="28" alt="" />
+                <code>sort</code>
+            </article>
+            <article class="icon-card" data-name="sortAscending">
+                <img src="./sortAscending.svg" width="28" height="28" alt="" />
+                <code>sortAscending</code>
+            </article>
+            <article class="icon-card" data-name="sortDescending">
+                <img src="./sortDescending.svg" width="28" height="28" alt="" />
+                <code>sortDescending</code>
+            </article>
+            <article class="icon-card" data-name="sparkles">
+                <img src="./sparkles.svg" width="28" height="28" alt="" />
+                <code>sparkles</code>
+            </article>
+            <article class="icon-card" data-name="sphere">
+                <img src="./sphere.svg" width="28" height="28" alt="" />
+                <code>sphere</code>
+            </article>
+            <article class="icon-card" data-name="stop">
+                <img src="./stop.svg" width="28" height="28" alt="" />
+                <code>stop</code>
+            </article>
+            <article class="icon-card" data-name="terminal">
+                <img src="./terminal.svg" width="28" height="28" alt="" />
+                <code>terminal</code>
+            </article>
+            <article class="icon-card" data-name="torus">
+                <img src="./torus.svg" width="28" height="28" alt="" />
+                <code>torus</code>
+            </article>
+            <article class="icon-card" data-name="tune">
+                <img src="./tune.svg" width="28" height="28" alt="" />
+                <code>tune</code>
+            </article>
+            <article class="icon-card" data-name="upload">
+                <img src="./upload.svg" width="28" height="28" alt="" />
+                <code>upload</code>
+            </article>
+            <article class="icon-card" data-name="userAdd">
+                <img src="./userAdd.svg" width="28" height="28" alt="" />
+                <code>userAdd</code>
+            </article>
+            <article class="icon-card" data-name="userRemove">
+                <img src="./userRemove.svg" width="28" height="28" alt="" />
+                <code>userRemove</code>
+            </article>
+            <article class="icon-card" data-name="users">
+                <img src="./users.svg" width="28" height="28" alt="" />
+                <code>users</code>
+            </article>
+            <article class="icon-card" data-name="video">
+                <img src="./video.svg" width="28" height="28" alt="" />
+                <code>video</code>
+            </article>
+            <article class="icon-card" data-name="visibility">
+                <img src="./visibility.svg" width="28" height="28" alt="" />
+                <code>visibility</code>
+            </article>
+            <article class="icon-card" data-name="visibilityOff">
+                <img src="./visibilityOff.svg" width="28" height="28" alt="" />
+                <code>visibilityOff</code>
+            </article>
+            <article class="icon-card" data-name="volume">
+                <img src="./volume.svg" width="28" height="28" alt="" />
+                <code>volume</code>
+            </article>
+            <article class="icon-card" data-name="volumeOff">
+                <img src="./volumeOff.svg" width="28" height="28" alt="" />
+                <code>volumeOff</code>
+            </article>
+            <article class="icon-card" data-name="warning">
+                <img src="./warning.svg" width="28" height="28" alt="" />
+                <code>warning</code>
+            </article>
+            <article class="icon-card" data-name="wifi">
+                <img src="./wifi.svg" width="28" height="28" alt="" />
+                <code>wifi</code>
+            </article>
+            <article class="icon-card" data-name="window">
+                <img src="./window.svg" width="28" height="28" alt="" />
+                <code>window</code>
+            </article>
+            <article class="icon-card" data-name="windowMaximize">
+                <img src="./windowMaximize.svg" width="28" height="28" alt="" />
+                <code>windowMaximize</code>
+            </article>
+            <article class="icon-card" data-name="windowRestore">
+                <img src="./windowRestore.svg" width="28" height="28" alt="" />
+                <code>windowRestore</code>
+            </article>
+            <article class="icon-card" data-name="world">
+                <img src="./world.svg" width="28" height="28" alt="" />
+                <code>world</code>
+            </article>
+            <article class="icon-card" data-name="worldWeb">
+                <img src="./worldWeb.svg" width="28" height="28" alt="" />
+                <code>worldWeb</code>
+            </article>
+        </section>
+    </main>
+    <script>
+        const input = document.querySelector('input');
+        const cards = [...document.querySelectorAll('.icon-card')];
+        input.addEventListener('input', () => {
+            const query = input.value.trim().toLowerCase();
+            for (const card of cards) card.hidden = !card.dataset.name.toLowerCase().includes(query);
+        });
+    </script>
+</body>
+</html>

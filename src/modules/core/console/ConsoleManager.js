@@ -1,6 +1,7 @@
 import { ESSENTIAL_MODULES } from '../../../core/ModuleManager.js';
 import { fetchModuleText } from '../../../core/ModuleLoader.js';
 import { scanModuleSource, summarizeScanFindings } from '../../../core/ModuleScanner.js';
+import { setGridIcon } from '../ui/icons/GridIcon.js';
 
 const CONSOLE_WINDOW_KIND = 'developer-console';
 const CONSOLE_STYLE_ID = 'developer-console-styles';
@@ -806,7 +807,7 @@ export class ConsoleManager {
         const add = document.createElement('button');
         add.className = 'dev-console-tab-add';
         add.type = 'button';
-        add.textContent = '+';
+        setGridIcon(add, 'plus', { size: 16 });
         add.title = 'New console tab';
         add.setAttribute('aria-label', 'New console tab');
         add.addEventListener('click', () => this._openTab());

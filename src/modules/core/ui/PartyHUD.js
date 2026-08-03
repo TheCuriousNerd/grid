@@ -1,3 +1,5 @@
+import { setGridIcon } from './icons/GridIcon.js';
+
 const PARTY_WINDOW_KIND = 'party';
 const LEGACY_PARTY_WIDGET_KIND = 'core.ui:party';
 const PARTY_EVENTS = [
@@ -554,7 +556,7 @@ export class PartyHUD {
         empty.className = 'party-window__empty';
         const icon = document.createElement('div');
         icon.className = 'party-window__empty-icon';
-        icon.textContent = '✦';
+        setGridIcon(icon, 'sparkles', { size: 28 });
         const title = document.createElement('div');
         title.className = 'party-window__empty-title';
         title.textContent = inviteCount ? 'Choose an invitation above' : 'Start a party';
@@ -685,7 +687,8 @@ export class PartyHUD {
         }
 
         const items = targets.map((target) => ({
-            label: `${target.isFriend ? '★ ' : ''}${target.name}`,
+            label: target.name,
+            icon: target.isFriend ? 'grid:users' : 'grid:profile',
             action: () => { void this._inviteTarget(target); }
         }));
         const rect = anchor?.getBoundingClientRect?.() || { left: 100, top: 100, height: 0 };

@@ -1033,7 +1033,7 @@ test('minimize creates a standalone bottom box and restore reopens the window', 
     const [restoreBtn, closeBtn] = win.minimizedEl.children;
     assert.equal(restoreBtn.textContent, 'Objects');
     assert.equal(restoreBtn.getAttribute('aria-label'), 'Restore Objects');
-    assert.equal(closeBtn.textContent, '✕');
+    assert.equal(closeBtn.children[0].dataset.icon, 'close');
     assert.equal(closeBtn.getAttribute('aria-label'), 'Close Objects');
 
     restoreBtn.dispatch('click');
@@ -2568,7 +2568,7 @@ test('inventory local files share the in-space and external object open flows', 
     inventory._showLocalFileMenu({ clientX: 12, clientY: 34 }, image);
     assert.deepEqual(
         menus[0].items.filter((item) => item.label).map((item) => item.label),
-        ['Open in Space', 'Open External', 'Save to Disk', 'Properties']
+        ['Open in Space', 'Open External', 'Save to Disk', 'Properties', 'Delete Local Copy…']
     );
     await menus[0].items.find((item) => item.label === 'Open External').action();
     assert.deepEqual(externallyOpened, ['reference.png']);

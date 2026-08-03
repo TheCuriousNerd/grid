@@ -247,8 +247,10 @@ unattended conversion exists, migrate it (`legacy` console command; other
 modules may register their own entries and they survive a core.legacy reload).
 `core.update` fronts the backend's loopback-only `/api/update` routes.
 `core.feedback` is a non-essential, isolated alpha surface: it registers one
-managed circular widget and one non-placeable managed window and submits only
-through the guarded `/api/feedback` server route.
+managed circular widget that opens the hosted feedback site's alpha access link
+through `core.browser`. The hosted form submits to its own same-origin guarded service;
+Grid's local `/api/feedback` routes remain only for compatibility with direct
+API callers and are not the launcher submission path.
 Do not reorder it casually. `browser` sits near the end of the creator/content
 group because it registers a window kind and a console command, and its
 placed-panel owner gate reads `core.users`. `desktops` follows it because Screen
@@ -584,6 +586,17 @@ http/https/mailto go through the shared outbound policy in
 refused. Never let page markup reach the document's own navigation: the Electron
 main window installs no window-open handler, so an unclaimed `target="_blank"`
 spawns an unmanaged BrowserWindow and an unclaimed href replaces Grid itself.
+
+Interface artwork comes from one semantic icon layer
+(`ui/icons/IconManifest.js`). Feature code names an icon by what it means
+(`iconToken('placeInSpace')`, `setGridIcon(el, 'placeInSpace')`) or passes the
+`grid:<name>` token into any icon slot; shared renderers turn the token into
+accessible SVG and leave unknown strings as text. Add or remap a name in the
+manifest, list it in `GRID_ICON_GROUPS`, then regenerate with `node
+scripts/generate-grid-icons.mjs` — never import the underlying Tabler catalog,
+hand-write path data, or reintroduce emoji in a feature module. The in-app
+catalog is Help → Icon Reference (a live page built from the manifest); the
+contract is in `docs/ICONS.md`.
 
 User settings live in the Cyberdeck, not the Escape menu. The deck's Settings
 tab (`ui/SettingsView.js`) holds three sub-tabs — General (the keybind editor

@@ -1439,15 +1439,16 @@ test('Properties top controls stay available across tabs and synchronize every c
     const primary = createInspector('Properties');
     const duplicate = createInspector('Info');
     const button = (win) => win.content.querySelector('.entity-properties-visibility-toggle');
+    const buttonLabel = (win) => button(win).children.at(-1)?.textContent;
     const movementLock = (win) =>
         win.content.querySelector('.entity-properties-movement-lock-toggle');
 
-    assert.equal(button(primary).textContent, '👁 Hide object');
+    assert.equal(buttonLabel(primary), 'Hide object');
     assert.equal(button(primary).dataset.visible, 'true');
-    assert.equal(button(duplicate).textContent, '👁 Hide object',
+    assert.equal(buttonLabel(duplicate), 'Hide object',
         'Info entry points retain the visibility control');
     duplicate.setTab('Components');
-    assert.equal(button(duplicate).textContent, '👁 Hide object',
+    assert.equal(buttonLabel(duplicate), 'Hide object',
         'the visibility control stays outside the active tab pane');
     assert.equal(movementLock(duplicate).checked, false,
         'the movement lock stays outside the active tab pane');
@@ -1464,8 +1465,8 @@ test('Properties top controls stay available across tabs and synchronize every c
     button(primary).dispatch('click');
     assert.equal(object.data.visible, false);
     assert.equal(object.mesh.visible, false);
-    assert.equal(button(primary).textContent, '👁 Show object');
-    assert.equal(button(duplicate).textContent, '👁 Show object');
+    assert.equal(buttonLabel(primary), 'Show object');
+    assert.equal(buttonLabel(duplicate), 'Show object');
     assert.deepEqual(commits, [{
         id: object.id,
         options: { propertyOverrides: undefined }
@@ -1476,8 +1477,8 @@ test('Properties top controls stay available across tabs and synchronize every c
     assert.equal(Object.prototype.hasOwnProperty.call(object.data, 'visible'), false,
         'undo restores the implicit visible default');
     assert.equal(object.mesh.visible, true);
-    assert.equal(button(primary).textContent, '👁 Hide object');
-    assert.equal(button(duplicate).textContent, '👁 Hide object');
+    assert.equal(buttonLabel(primary), 'Hide object');
+    assert.equal(buttonLabel(duplicate), 'Hide object');
     assert.deepEqual(commits.at(-1), {
         id: object.id,
         options: { propertyOverrides: { visible: true } }
@@ -1490,13 +1491,13 @@ test('Properties top controls stay available across tabs and synchronize every c
         entity: object,
         reason: 'remote-visibility'
     });
-    assert.equal(button(primary).textContent, '👁 Show object');
-    assert.equal(button(duplicate).textContent, '👁 Show object',
+    assert.equal(buttonLabel(primary), 'Show object');
+    assert.equal(buttonLabel(duplicate), 'Show object',
         'peer visibility updates refresh non-Properties tabs too');
 
     harness.modulesById.set('core.permissions', { api: { can: () => false } });
     const readOnly = createInspector('Info');
-    assert.equal(button(readOnly).textContent, '👁 Show object');
+    assert.equal(buttonLabel(readOnly), 'Show object');
     assert.equal(button(readOnly).disabled, true);
     assert.match(button(readOnly).title, /do not have permission/);
     button(readOnly).dispatch('click');
@@ -3561,7 +3562,7 @@ test('sort direction is directly toggleable from the Objects toolbar', (t) => {
     harness.document.body.appendChild(root);
     const direction = root.querySelector('.objects-menu-sort-direction-button');
 
-    assert.equal(direction.textContent, '↑');
+    assert.equal(direction.children[0].dataset.icon, 'arrowUp');
     assert.equal(direction.dataset.direction, 'asc');
     assert.equal(direction.getAttribute('aria-label'), 'Sort direction: ascending');
     assert.deepEqual(
@@ -3571,7 +3572,7 @@ test('sort direction is directly toggleable from the Objects toolbar', (t) => {
 
     direction.dispatch('click');
     assert.equal(harness.menu.preferences.sortDirection, 'desc');
-    assert.equal(direction.textContent, '↓');
+    assert.equal(direction.children[0].dataset.icon, 'arrowDown');
     assert.equal(direction.dataset.direction, 'desc');
     assert.equal(direction.getAttribute('aria-label'), 'Sort direction: descending');
     assert.deepEqual(
@@ -4733,7 +4734,8 @@ test('users view makes the local user actionable through a self-safe menu', (t) 
         'avatar-remote'
     ]);
     assert.equal(root.querySelector('.objects-menu-summary-count').textContent, '2 of 2');
-    assert.equal(root.querySelector('.objects-menu-summary-scope').textContent, 'objects + files + users + other · name ↑');
+    assert.equal(root.querySelector('.objects-menu-summary-scope').textContent,
+        'objects + files + users + other · name ascending');
     assert.equal(rows[0].querySelector('.objects-menu-row-name').textContent, 'Local User');
     assert.deepEqual(
         rows[0].querySelectorAll('.objects-menu-player-badge').map((badge) => badge.textContent),
@@ -4806,7 +4808,7 @@ test('file rows display their known size and expose file-size sorting in View', 
     assert.equal(harness.menu.preferences.sortBy, 'size');
     assert.equal(harness.storageWrites.at(-1).value.sortBy, 'size');
     assert.equal(root.querySelector('.objects-menu-summary-scope').textContent,
-        'objects + files + other · file size ↑');
+        'objects + files + other · file size ascending');
 });
 
 test('media playback state combines file elements with component runtimes', () => {

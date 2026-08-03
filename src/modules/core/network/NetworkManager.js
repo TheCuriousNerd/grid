@@ -1646,7 +1646,7 @@ export class NetworkManager {
             { separator: true },
             {
                 label: 'View Profile',
-                icon: '👤',
+                icon: 'grid:profile',
                 action: () => {
                     // Live lookup: core.ui can hot-swap under this closure.
                     const liveUi = this.grid.modules.get('core.ui')?.api;
@@ -1660,18 +1660,18 @@ export class NetworkManager {
             },
             {
                 label: 'Enter Layer',
-                icon: '🚪',
+                icon: 'grid:exit',
                 submenu: this._buildEnterLayerSubmenu(publicKey, onAction)
             },
             {
                 label: 'Permissions',
-                icon: '🔐',
+                icon: 'grid:permission',
                 submenu: this._buildPermissionsSubmenu(publicKey, peerName)
             },
             { separator: true },
             {
                 label: 'Send Message',
-                icon: '💬',
+                icon: 'grid:messages',
                 action: () => {
                     // Resolve this entry point live so the menu remains valid
                     // when core.ui hot-swaps.
@@ -1692,7 +1692,7 @@ export class NetworkManager {
             },
             {
                 label: 'Ping',
-                icon: '📡',
+                icon: 'grid:network',
                 action: () => {
                     // Find peer by publicKey if we only have that
                     let targetPeer = peer;
@@ -1709,7 +1709,7 @@ export class NetworkManager {
             },
             {
                 label: 'Mute',
-                icon: '🔇',
+                icon: 'grid:volumeOff',
                 action: () => {
                     ui?.showNotification?.(`Muted ${peerName}`, 2000);
                     onAction?.('mute');
@@ -1718,7 +1718,7 @@ export class NetworkManager {
             { separator: true },
             {
                 label: 'Block User',
-                icon: '🚫',
+                icon: 'grid:ban',
                 action: () => {
                     this.grid.modules.get('core.users')?.api?.blockUser?.(publicKey);
                     this.blockPeer(peer);
@@ -1728,7 +1728,7 @@ export class NetworkManager {
             },
             {
                 label: 'Disconnect',
-                icon: '🔌',
+                icon: 'grid:disconnect',
                 action: () => {
                     // Find peer by publicKey if we only have that
                     let targetPeer = peer;
@@ -1797,18 +1797,18 @@ export class NetworkManager {
 
             return {
                 label: `${layer.name}${layer.id === activeLayer ? ' (current)' : ''} · ${levelNames[currentLevel]}`,
-                icon: currentLevel > 0 ? '🔓' : '🔒',
+                icon: currentLevel > 0 ? 'grid:lockOpen' : 'grid:lock',
                 submenu: [
                     { header: `${peerName} · ${layer.name}` },
-                    { label: 'None (Revoke Access)', icon: currentLevel === 0 ? '✓' : '○', action: setLevel(0) },
+                    { label: 'None (Revoke Access)', icon: currentLevel === 0 ? 'grid:check' : null, action: setLevel(0) },
                     { separator: true },
-                    { label: 'Viewer (Can View Only)', icon: currentLevel === 1 ? '✓' : '○', action: setLevel(1) },
-                    { label: 'Editor (Can Spawn/Modify)', icon: currentLevel === 2 ? '✓' : '○', action: setLevel(2) },
-                    { label: 'Admin (Can Manage Space)', icon: currentLevel === 3 ? '✓' : '○', action: setLevel(3) },
+                    { label: 'Viewer (Can View Only)', icon: currentLevel === 1 ? 'grid:check' : null, action: setLevel(1) },
+                    { label: 'Editor (Can Spawn/Modify)', icon: currentLevel === 2 ? 'grid:check' : null, action: setLevel(2) },
+                    { label: 'Admin (Can Manage Space)', icon: currentLevel === 3 ? 'grid:check' : null, action: setLevel(3) },
                     { separator: true },
                     {
                         label: 'Kick From Layer Now',
-                        icon: '👢',
+                        icon: 'grid:userRemove',
                         action: () => {
                             const kicked = spaces.api.kickVisitor?.(publicKey, layer.id);
                             ui?.showNotification?.(kicked
@@ -1838,7 +1838,7 @@ export class NetworkManager {
             const layerName = layer.name || `Layer ${layer.id}`;
             return {
                 label: layerName,
-                icon: layer.id === 0 ? '🏠' : '📁',
+                icon: layer.id === 0 ? 'grid:home' : 'grid:folder',
                 action: async () => {
                     console.log(`[Network] Attempting to enter ${layerName} (layer ${layer.id}) for user ${publicKey?.slice(0, 8)}...`);
                     if (spaces?.api?.enterUserLayer) {

@@ -28,6 +28,7 @@ import {
     createWorldSavePreview,
     createWorldSavePreviewFromFile
 } from './WorldSavePreview.js';
+import { appendIconLabel, setGridIcon } from './icons/GridIcon.js';
 
 const INVENTORY_DRAG_MIME = 'application/x-grid-inventory';
 const LOCAL_FILE_DRAG_MIME = 'application/x-grid-local-file';
@@ -328,18 +329,18 @@ export class SpaceMap {
 
         if (context.type === 'plaza') {
             banner.className = 'sm-context-info plaza';
-            banner.textContent = '📍 Public Plaza';
+            appendIconLabel(banner, 'pin', 'Public Plaza', { size: 16 });
         } else if (context.type === 'visiting' && context.owner) {
             const presence = this.grid.modules.get('core.presence');
             const ownerName = presence?.api?.getPresence?.(context.owner)?.name
                 || context.owner.slice(0, 8) + '...';
             banner.className = 'sm-context-info visiting';
-            banner.textContent = `👤 Visiting ${ownerName}'s Layer ${context.targetLayer}`;
+            appendIconLabel(banner, 'profile', `Visiting ${ownerName}'s Layer ${context.targetLayer}`, { size: 16 });
         } else {
             const activeLayer = spacesModule.api.getActiveLayer();
             const layerInfo = spacesModule.api.getLayerInfo?.(activeLayer);
             banner.className = 'sm-context-info personal';
-            banner.textContent = `🏠 ${layerInfo?.name || `Layer ${activeLayer}`}`;
+            appendIconLabel(banner, 'home', layerInfo?.name || `Layer ${activeLayer}`, { size: 16 });
         }
         return banner;
     }
@@ -421,7 +422,7 @@ export class SpaceMap {
         const components = this.grid.modules.get('core.components');
         const spawnBtn = document.createElement('button');
         spawnBtn.className = 'sm-btn sm-spawn-btn';
-        spawnBtn.textContent = '📍 Go to Layer Spawn';
+        appendIconLabel(spawnBtn, 'pin', 'Go to Layer Spawn', { size: 16 });
         spawnBtn.dataset.focusKey = 'go-to-layer-spawn';
         spawnBtn.disabled = !spawnPoint || !components?.api?.invokeComponentAction;
         spawnBtn.title = spawnPoint
@@ -462,7 +463,7 @@ export class SpaceMap {
         if (!inPlaza) {
             const plazaBtn = document.createElement('button');
             plazaBtn.className = 'sm-btn sm-plaza-btn';
-            plazaBtn.textContent = '🌐 Go to Plaza';
+            appendIconLabel(plazaBtn, 'world', 'Go to Plaza', { size: 16 });
             plazaBtn.onclick = async () => {
                 await spacesModule.manager.loadPlaza();
                 this._refreshAll();
@@ -472,7 +473,7 @@ export class SpaceMap {
         if (context.type !== 'personal') {
             const homeBtn = document.createElement('button');
             homeBtn.className = 'sm-btn sm-home-btn';
-            homeBtn.textContent = '🏠 Go to My Layer';
+            appendIconLabel(homeBtn, 'home', 'Go to My Layer', { size: 16 });
             homeBtn.onclick = async () => {
                 await spacesModule.manager.loadPersonalLayer(0);
                 this._refreshAll();
@@ -740,11 +741,12 @@ export class SpaceMap {
             const grip = document.createElement('span');
             grip.className = 'sm-layer-grip';
             grip.setAttribute('aria-hidden', 'true');
-            grip.textContent = layer.active ? '●' : '⠿';
+            setGridIcon(grip, layer.active ? 'activity' : 'menu', { size: 15 });
 
             const number = document.createElement('span');
             number.className = 'sm-layer-num';
-            number.textContent = layer.source === 'plaza' ? '🌐' : String(layer.id);
+            if (layer.source === 'plaza') setGridIcon(number, 'world', { size: 16 });
+            else number.textContent = String(layer.id);
 
             const description = document.createElement('span');
             description.className = 'sm-layer-space';
@@ -834,15 +836,15 @@ export class SpaceMap {
         group.setAttribute('aria-label', `${tab === 'layers' ? 'Layer library' : 'Loaded layers'} view`);
         const current = this._getLayerView(root, tab);
         const datasetKey = tab === 'layers' ? 'layersView' : 'mapView';
-        for (const [view, glyph, title] of [
-            ['cards', '▤', 'Cards'],
-            ['compact', '☷', 'Compact list'],
-            ['grid', '▦', 'Grid']
+        for (const [view, iconName, title] of [
+            ['cards', 'layers', 'Cards'],
+            ['compact', 'list', 'Compact list'],
+            ['grid', 'grid', 'Grid']
         ]) {
             const button = document.createElement('button');
             button.className = `sm-btn sm-save-view ${current === view ? 'active' : ''}`;
             button.type = 'button';
-            button.textContent = glyph;
+            setGridIcon(button, iconName, { size: 16 });
             button.title = title;
             button.setAttribute('aria-label', `${title} view`);
             button.setAttribute('aria-pressed', current === view ? 'true' : 'false');
@@ -975,7 +977,8 @@ export class SpaceMap {
         const permissions = this.grid.modules.get('core.permissions');
         const users = this.grid.modules.get('core.users');
         const currentUser = users?.api?.getCurrentUser?.();
-        const levelNames = ['🔒 No Access', '👁️ Viewer', '✏️ Editor', '⚙️ Admin', '👑 Owner'];
+        const levelNames = ['No Access', 'Viewer', 'Editor', 'Admin', 'Owner'];
+        const levelIcons = ['lock', 'permissionViewer', 'edit', 'admin', 'permissionOwner'];
 
         // A visitor can't enumerate the owner's layers; probe the first few.
         for (let i = 0; i < 5; i++) {
@@ -988,10 +991,13 @@ export class SpaceMap {
 
             const info = document.createElement('div');
             info.className = 'sm-layer-info';
-            info.innerHTML = `
-                <span class="sm-layer-num">${i}</span>
-                <span class="sm-layer-space">${levelNames[level] || levelNames[0]}</span>
-            `;
+            const number = document.createElement('span');
+            number.className = 'sm-layer-num';
+            number.textContent = String(i);
+            const access = document.createElement('span');
+            access.className = 'sm-layer-space';
+            appendIconLabel(access, levelIcons[level] || levelIcons[0], levelNames[level] || levelNames[0], { size: 15 });
+            info.append(number, access);
 
             const actions = document.createElement('div');
             actions.className = 'sm-layer-actions';
@@ -1007,7 +1013,10 @@ export class SpaceMap {
                 };
                 actions.appendChild(visitBtn);
             } else {
-                actions.innerHTML = '<span class="sm-locked-badge">🔒 Locked</span>';
+                const locked = document.createElement('span');
+                locked.className = 'sm-locked-badge';
+                appendIconLabel(locked, 'lock', 'Locked', { size: 14 });
+                actions.appendChild(locked);
             }
 
             row.append(info, actions);
@@ -1042,7 +1051,7 @@ export class SpaceMap {
             if (layer.id !== 0) {
                 const renameBtn = document.createElement('button');
                 renameBtn.className = 'sm-btn';
-                renameBtn.textContent = '✏️';
+                setGridIcon(renameBtn, 'rename', { size: 16 });
                 renameBtn.title = 'Rename layer';
                 renameBtn.onclick = () => this._startRename(info, layer, spacesModule);
                 actions.appendChild(renameBtn);
@@ -1593,12 +1602,12 @@ export class SpaceMap {
             { header: `Preview for ${save.name}` },
             {
                 label: 'Capture Current View',
-                icon: '📷',
+                icon: 'grid:camera',
                 action: () => void this._captureAndSetWorldSavePreview(save)
             },
             {
                 label: 'Choose Image…',
-                icon: '🖼️',
+                icon: 'grid:image',
                 action: () => this._chooseWorldSavePreviewImage(save)
             }
         ];
@@ -1607,7 +1616,7 @@ export class SpaceMap {
                 { separator: true },
                 {
                     label: 'Clear Preview',
-                    icon: '🗑️',
+                    icon: 'grid:delete',
                     action: () => void this._clearWorldSavePreview(save)
                 }
             );
@@ -1778,7 +1787,7 @@ export class SpaceMap {
         directionBtn.dataset.direction = root.dataset.saveDirection || 'desc';
         const updateDirectionLabel = () => {
             const ascending = directionBtn.dataset.direction === 'asc';
-            directionBtn.textContent = ascending ? '↑' : '↓';
+            setGridIcon(directionBtn, ascending ? 'arrowUp' : 'arrowDown', { size: 16 });
             directionBtn.title = ascending ? 'Ascending' : 'Descending';
             directionBtn.setAttribute('aria-label', directionBtn.title);
         };
@@ -1799,15 +1808,15 @@ export class SpaceMap {
             root.dataset.saveDirection = directionBtn.dataset.direction === 'asc' ? 'desc' : 'asc';
             rerender();
         };
-        for (const [view, label, title] of [
-            ['cards', '▤', 'Cards'],
-            ['compact', '☷', 'Compact list'],
-            ['grid', '▦', 'Grid']
+        for (const [view, iconName, title] of [
+            ['cards', 'layers', 'Cards'],
+            ['compact', 'list', 'Compact list'],
+            ['grid', 'grid', 'Grid']
         ]) {
             const button = document.createElement('button');
             button.className = `sm-btn sm-save-view ${requestedView === view ? 'active' : ''}`;
             button.type = 'button';
-            button.textContent = label;
+            setGridIcon(button, iconName, { size: 16 });
             button.title = title;
             button.setAttribute('aria-label', `${title} view`);
             button.setAttribute('aria-pressed', requestedView === view ? 'true' : 'false');

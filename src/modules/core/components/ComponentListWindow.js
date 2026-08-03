@@ -5,6 +5,7 @@ import {
     ComponentDraftEditor
 } from '../ui/ComponentEditor.js';
 import { captureScrollOffsets } from '../ui/ScrollPreservation.js';
+import { setGridIcon } from '../ui/icons/GridIcon.js';
 
 export const COMPONENT_LIST_WINDOW_KIND = 'component-list';
 const STYLE_ID = 'component-list-window-styles';
@@ -461,7 +462,7 @@ export class ComponentListWindow {
         const expand = document.createElement('button');
         expand.type = 'button';
         expand.className = 'cl-expand';
-        expand.textContent = expanded ? '▼' : '▶';
+        setGridIcon(expand, expanded ? 'chevronDown' : 'chevronRight', { size: 15 });
         expand.setAttribute('aria-label', expanded ? 'Collapse component defaults' : 'Expand component defaults');
         const copy = document.createElement('div');
         copy.className = 'cl-card-copy';

@@ -14,6 +14,11 @@ const LEGACY_MIGRATION_EXCLUSIONS = new Set([
     'blob_references.json'
 ]);
 
+// Chromium may cache a 404/410 blob response. Keep direct media URLs on a
+// revisioned namespace so builds with the no-store availability policy do not
+// inherit a stale negative response written by an older build.
+const BLOB_URL_CACHE_REVISION = '2';
+
 // The part of a profile id that reaches a filename. Two profiles whose ids
 // reduce to the same value would share every scoped document, so ProfileManager
 // validates ids against this rather than against the id it was handed.
@@ -684,7 +689,12 @@ export class StorageManager {
 
     async loadBlob(hash) {
         try {
-            const response = await fetch(`${this.apiBase}/blob/${hash}`);
+            // Blob availability can change after recovery, a peer transfer, or
+            // a retained-source revalidation. A cached 404/410 must never hide
+            // bytes that are now present.
+            const response = await fetch(`${this.apiBase}/blob/${hash}`, {
+                cache: 'no-store'
+            });
             if (!response.ok) return null;
             return await response.blob();
         } catch (e) {
@@ -695,19 +705,25 @@ export class StorageManager {
 
     async hasBlob(hash) {
         try {
-            const response = await fetch(`${this.apiBase}/blob/${hash}`, { method: 'HEAD' });
+            const response = await fetch(`${this.apiBase}/blob/${hash}`, {
+                method: 'HEAD',
+                cache: 'no-store'
+            });
             return response.ok;
         } catch (e) {
             return false;
         }
     }
 
-    async getBlobStatus(hash) {
+    async getBlobStatus(hash, { verifyReference = false } = {}) {
         if (typeof hash !== 'string' || !/^[a-f0-9]{64}$/.test(hash)) {
             return { storageKind: 'missing', available: false, referenced: false, broken: false };
         }
         try {
-            const response = await fetch(`${this.apiBase}/blob/${hash}/status`);
+            const query = verifyReference ? '' : '?passive=1';
+            const response = await fetch(`${this.apiBase}/blob/${hash}/status${query}`, {
+                cache: 'no-store'
+            });
             if (!response.ok) return null;
             return await response.json();
         } catch {
@@ -715,16 +731,69 @@ export class StorageManager {
         }
     }
 
+    async revalidateBlobReference(hash) {
+        if (typeof hash !== 'string' || !/^[a-f0-9]{64}$/.test(hash)) return null;
+        try {
+            const response = await fetch(`${this.apiBase}/blob/${hash}/revalidate`, {
+                method: 'POST'
+            });
+            if (!response.ok) return null;
+            return await response.json();
+        } catch {
+            return null;
+        }
+    }
+
+    async deleteBlob(hash) {
+        if (typeof hash !== 'string' || !/^[a-f0-9]{64}$/.test(hash)) {
+            return { success: false, deleted: false, error: 'Invalid hash' };
+        }
+        try {
+            const headers = this.profileId
+                ? { 'X-Grid-Profile-Id': this.profileId }
+                : undefined;
+            const response = await fetch(`${this.apiBase}/blob/${hash}`, {
+                method: 'DELETE',
+                ...(headers ? { headers } : {}),
+                cache: 'no-store'
+            });
+            const result = await response.json().catch(() => ({}));
+            if (!response.ok) {
+                return {
+                    success: false,
+                    deleted: false,
+                    protectedByOtherProfiles: result.protectedByOtherProfiles === true,
+                    protectedUsageCount: Number.isSafeInteger(result.protectedUsageCount)
+                        ? result.protectedUsageCount
+                        : 0,
+                    error: result.error || `Local file deletion failed (${response.status})`
+                };
+            }
+            return result;
+        } catch (error) {
+            return {
+                success: false,
+                deleted: false,
+                error: error?.message || 'Local file deletion failed'
+            };
+        }
+    }
+
     getBlobUrl(hash, { downloadName = null, preview = false } = {}) {
         if (typeof hash !== 'string' || !/^[a-f0-9]{64}$/.test(hash)) return null;
-        const url = `${this.apiBase}/blob/${hash}`;
-        const params = new URLSearchParams();
-        if (typeof downloadName === 'string' && downloadName.length > 0) {
-            params.set('download', downloadName.slice(0, 255));
+        if (preview === true) {
+            const params = new URLSearchParams();
+            params.set('gridBlob', BLOB_URL_CACHE_REVISION);
+            if (typeof downloadName === 'string' && downloadName.length > 0) {
+                params.set('download', downloadName.slice(0, 255));
+            }
+            params.set('preview', '1');
+            return `${this.apiBase}/blob/${hash}?${params}`;
         }
-        if (preview === true) params.set('preview', '1');
-        const query = params.toString();
-        return query ? `${url}?${query}` : url;
+        const url = `${this.apiBase}/blob/${hash}?gridBlob=${BLOB_URL_CACHE_REVISION}`;
+        return typeof downloadName === 'string' && downloadName.length > 0
+            ? `${url}&download=${encodeURIComponent(downloadName.slice(0, 255))}`
+            : url;
     }
 
     // start is inclusive and end is exclusive, matching Blob.slice(). Returns
@@ -738,6 +807,7 @@ export class StorageManager {
         }
         try {
             const response = await fetch(`${this.apiBase}/blob/${hash}`, {
+                cache: 'no-store',
                 headers: { Range: `bytes=${start}-${end - 1}` }
             });
             if (!response.ok) return null;
@@ -763,9 +833,13 @@ export class StorageManager {
         }
     }
 
-    async getBlobStats({ details = false } = {}) {
+    async getBlobStats({ details = false, verifyReferences = false } = {}) {
         try {
-            const response = await fetch(`${this.apiBase}/blobs/stats${details ? '?details=1' : ''}`);
+            const query = new URLSearchParams();
+            if (details) query.set('details', '1');
+            if (!verifyReferences) query.set('passive', '1');
+            const suffix = query.size ? `?${query}` : '';
+            const response = await fetch(`${this.apiBase}/blobs/stats${suffix}`);
             if (!response.ok) return null;
             return await response.json();
         } catch (e) {

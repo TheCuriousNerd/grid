@@ -314,6 +314,7 @@ specifications and intentionally describe more than the current runtime.
 | [Widget System](./docs/WIDGET_SYSTEM.md) | Current runtime | Managed widgets, persistence, movement locking, hot reload |
 | [Shared Browser](./docs/SHARED_BROWSER.md) | Current runtime | Owner-authoritative shared web sessions, WebRTC, input and privacy boundaries |
 | [Screen Sharing and RustDesk](./docs/SCREEN_SHARING.md) | Current runtime | Placeable OS capture, view-only peer streaming, and installed RustDesk launch boundary |
+| [Icon System](./docs/ICONS.md) | Current runtime | Semantic icon names, `grid:` tokens, the in-app Icon Reference, regeneration |
 | [Module Hot Loading & Hooks](./docs/HOT_RELOAD.md) | Current runtime | Lifecycle, contexts, hooks, external modules, HMR |
 | [Console Commands](./docs/CONSOLE_COMMANDS.md) | Current runtime | Built-in commands and extension command registration |
 | [Smoke Tests](./docs/SMOKE_TESTS.md) | Current runtime | Fast server/WebSocket validation and targeted test map |

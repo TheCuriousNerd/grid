@@ -1,4 +1,5 @@
 import { is3DModelType, resolveMimeType } from '../files/FileTypeSupport.js';
+import { describeMissingRemoval } from '../files/MissingFilesWindow.js';
 import {
     LIST_MARQUEE_CSS,
     ListMarquee,
@@ -15,6 +16,7 @@ import { attachFilePreview } from './FileInfoFormat.js';
 import { LOCAL_FILE_PROPERTIES_KIND, LocalFileProperties } from './LocalFileProperties.js';
 import { PrefabPane } from './ObjectTemplatePane.js';
 import { StoredItemProperties } from './StoredItemProperties.js';
+import { appendIconLabel, renderIconValue, setGridIcon } from '../ui/icons/GridIcon.js';
 
 export const INVENTORY_MIME = 'application/x-grid-inventory';
 export const LOCAL_FILE_MIME = 'application/x-grid-local-file';
@@ -858,7 +860,7 @@ export class InventoryWindow {
         const refresh = document.createElement('button');
         refresh.type = 'button';
         refresh.className = 'ginv-btn';
-        refresh.textContent = '↻';
+        setGridIcon(refresh, 'refresh', { size: 17 });
         refresh.title = 'Refresh local files';
         refresh.setAttribute('aria-label', 'Refresh local files');
         refresh.addEventListener('click', () => void this._refreshLocalFiles(root));
@@ -1000,13 +1002,13 @@ export class InventoryWindow {
                 { header: selected ? `${selected} selected` : 'Local Files' },
                 {
                     label: `Select All (${listed})`,
-                    icon: '▤',
+                    icon: 'grid:list',
                     disabled: !listed,
                     action: () => this._selectAllLocalRows(root)
                 },
                 {
                     label: 'Deselect All',
-                    icon: '▢',
+                    icon: 'grid:grid',
                     disabled: !selected,
                     action: () => this._applyLocalSelection(root, [])
                 }
@@ -1145,14 +1147,14 @@ export class InventoryWindow {
         list.classList.toggle('ginv-rows', !gridView);
         const view = root._localToolbar?.view;
         if (view) {
-            view.textContent = gridView ? '☰' : '⊞';
+            setGridIcon(view, gridView ? 'list' : 'grid', { size: 17 });
             view.title = gridView ? 'Switch to list view' : 'Switch to grid view';
             view.setAttribute('aria-label', view.title);
         }
         const direction = root._localToolbar?.direction;
         if (direction) {
             const ascending = state.sortDirection !== 'desc';
-            direction.textContent = ascending ? '↑' : '↓';
+            setGridIcon(direction, ascending ? 'arrowUp' : 'arrowDown', { size: 17 });
             direction.title = ascending
                 ? 'Ascending — click to sort descending'
                 : 'Descending — click to sort ascending';
@@ -1253,7 +1255,7 @@ export class InventoryWindow {
         preview.className = 'ginv-preview';
         const icon = document.createElement('span');
         icon.className = 'ginv-icon';
-        icon.textContent = this._iconFor(file);
+        renderIconValue(icon, this._iconFor(file), { size: 22 });
         preview.appendChild(icon);
 
         const main = document.createElement('div');
@@ -1380,7 +1382,7 @@ export class InventoryWindow {
         if (canOpenLocalFileInSpace(file)) {
             actions.push({
                 label: 'Open in Space',
-                icon: is3DModelType(file.mimeType, file.name) ? '🧊' : '🖼',
+                icon: is3DModelType(file.mimeType, file.name) ? 'grid:model' : 'grid:image',
                 disabled: unavailable,
                 action: () => this._openLocalFileInSpace(file)
             });
@@ -1388,20 +1390,28 @@ export class InventoryWindow {
         actions.push(
             {
                 label: 'Open External',
-                icon: '🌐',
+                icon: 'grid:worldWeb',
                 disabled: unavailable,
                 action: () => this._openLocalFileExternal(file)
             },
             {
                 label: 'Save to Disk',
-                icon: '💾',
+                icon: 'grid:save',
                 disabled: unavailable,
                 action: () => this.manager.saveToDisk(file)
             },
             {
                 label: 'Properties',
-                icon: '⚙️',
+                icon: 'grid:settings',
                 action: () => this.openLocalFileProperties(file, event.clientX, event.clientY)
+            },
+            { separator: true },
+            {
+                label: unavailable ? 'Remove Stale Local Record…' : 'Delete Local Copy…',
+                icon: '🗑',
+                action: () => void this._deleteLocalFiles([file], root, {
+                    scope: unavailable ? 'missing' : 'local'
+                })
             }
         );
         this.grid.modules.get('core.ui')?.api?.showContextMenu?.(
@@ -1422,7 +1432,7 @@ export class InventoryWindow {
             },
             {
                 label: `Place ${available.length} in Space`,
-                icon: '🌍',
+                icon: 'grid:world',
                 disabled: !available.length,
                 action: async () => {
                     const spawned = await this.manager.placeLocalFilesInWorld(available);
@@ -1435,7 +1445,7 @@ export class InventoryWindow {
             },
             {
                 label: `Open ${placeable.length} in Space`,
-                icon: '🖼',
+                icon: 'grid:image',
                 disabled: !placeable.length,
                 action: () => {
                     for (const file of placeable) this._openLocalFileInSpace(file);
@@ -1443,19 +1453,63 @@ export class InventoryWindow {
             },
             {
                 label: `Save ${available.length} to Disk`,
-                icon: '💾',
+                icon: 'grid:save',
                 disabled: !available.length,
                 action: async () => {
                     for (const file of available) await this.manager.saveToDisk(file);
                 }
             },
+            {
+                label: `Delete ${selected.length} Local Record${selected.length === 1 ? '' : 's'}…`,
+                icon: '🗑',
+                action: () => void this._deleteLocalFiles(selected, root, {
+                    scope: selected.every((file) => file.available === false) ? 'missing' : 'local'
+                })
+            },
             { separator: true },
             {
                 label: 'Deselect All',
-                icon: '▢',
+                icon: 'grid:grid',
                 action: () => this._applyLocalSelection(root, [])
             }
         ]);
+    }
+
+    async _deleteLocalFiles(files, root, { scope = 'local' } = {}) {
+        const api = this.grid.modules.get('core.files')?.api;
+        const ui = this.grid.modules.get('core.ui')?.api;
+        if (typeof api?.deleteLocalFiles !== 'function') {
+            ui?.showNotification?.('Local file deletion is unavailable', 3000);
+            return null;
+        }
+        try {
+            const result = await api.deleteLocalFiles(files, { scope });
+            if (result?.cancelled) return result;
+            const missingRemoval = scope === 'missing'
+                ? describeMissingRemoval(result)
+                : null;
+            const remainingUsages = (result?.impact || [])
+                .reduce((sum, file) => sum + (file.usages?.length || 0), 0);
+            const failure = (Array.isArray(result?.results) ? result.results : [])
+                .find((entry) => entry?.success === false && typeof entry.error === 'string');
+            let notification = missingRemoval?.text;
+            if (!notification && result?.deleted) {
+                notification = `Deleted ${result.deleted} local file record${result.deleted === 1 ? '' : 's'}`
+                    + (remainingUsages
+                        ? ` · ${remainingUsages} usage${remainingUsages === 1 ? '' : 's'} now need recovery`
+                        : '');
+            }
+            notification ||= failure?.error || 'No Grid-managed local data remained for that file';
+            ui?.showNotification?.(notification, 4000);
+            if (root?._localState) {
+                this._applyLocalSelection(root, []);
+                await this._refreshLocalFiles(root);
+            }
+            return result;
+        } catch (error) {
+            ui?.showNotification?.(error?.message || 'Could not delete local file data', 4000);
+            return null;
+        }
     }
 
     _renderInto(root) {
@@ -1487,8 +1541,8 @@ export class InventoryWindow {
         const { sortSel, dirBtn, viewBtn } = root._invToolbar || {};
         const prefs = this.manager.prefs;
         if (sortSel) sortSel.value = prefs.sortBy;
-        if (dirBtn) dirBtn.textContent = prefs.sortDir === 'asc' ? '↑' : '↓';
-        if (viewBtn) viewBtn.textContent = prefs.view === 'grid' ? '☰' : '⊞';
+        if (dirBtn) setGridIcon(dirBtn, prefs.sortDir === 'asc' ? 'arrowUp' : 'arrowDown', { size: 17 });
+        if (viewBtn) setGridIcon(viewBtn, prefs.view === 'grid' ? 'list' : 'grid', { size: 17 });
 
         this._renderCrumbs(root, searching ? records.length : null);
 
@@ -1531,7 +1585,11 @@ export class InventoryWindow {
             }
             const el = document.createElement('span');
             el.className = 'ginv-crumb';
-            el.textContent = i === 0 ? '🎒 ' + crumb.name : crumb.name;
+            if (i === 0) {
+                appendIconLabel(el, 'backpack', crumb.name, { size: 16 });
+            } else {
+                el.textContent = crumb.name;
+            }
             const crumbPath = state.path.slice(0, i);
             const isLast = i === crumbs.length - 1;
             if (!isLast || matchCount !== null) {
@@ -1558,7 +1616,7 @@ export class InventoryWindow {
             const scope = document.createElement('span');
             scope.className = 'ginv-crumb';
             scope.style.color = '#ddd';
-            scope.textContent = `🔍 “${state.query.trim()}”`;
+            appendIconLabel(scope, 'search', `“${state.query.trim()}”`, { size: 15 });
             crumbsEl.append(sep, scope);
         }
 
@@ -1593,7 +1651,7 @@ export class InventoryWindow {
         preview.className = 'ginv-preview';
         const icon = document.createElement('span');
         icon.className = 'ginv-icon';
-        icon.textContent = this._iconFor(meta);
+        renderIconValue(icon, this._iconFor(meta), { size: 22 });
         preview.appendChild(icon);
 
         const name = document.createElement('span');
@@ -1694,17 +1752,17 @@ export class InventoryWindow {
     }
 
     _iconFor(meta) {
-        if (meta.isDirectory) return '📁';
-        if (meta.itemType === 'module') return '▣';
+        if (meta.isDirectory) return 'grid:folder';
+        if (meta.itemType === 'module') return 'grid:puzzle';
         const m = meta.mimeType || '';
-        if (m.startsWith('image/')) return '🖼️';
-        if (m.startsWith('video/')) return '🎬';
-        if (m.startsWith('audio/')) return '🎵';
-        if (m === 'application/pdf') return '📕';
-        if (m.startsWith('model/')) return '🧊';
-        if (/(zip|tar|gzip|rar|7z)/.test(m)) return '🗜️';
-        if (m.startsWith('text/') || /(json|xml|javascript)/.test(m)) return '📄';
-        return '📦';
+        if (m.startsWith('image/')) return 'grid:image';
+        if (m.startsWith('video/')) return 'grid:video';
+        if (m.startsWith('audio/')) return 'grid:music';
+        if (m === 'application/pdf') return 'grid:filePdf';
+        if (m.startsWith('model/')) return 'grid:model';
+        if (/(zip|tar|gzip|rar|7z)/.test(m)) return 'grid:fileZip';
+        if (m.startsWith('text/') || /(json|xml|javascript)/.test(m)) return 'grid:document';
+        return 'grid:package';
     }
 
     _disposeFilePreviews(container) {
@@ -1879,6 +1937,23 @@ export class InventoryWindow {
             .map(({ meta, path }) => ({ cid: meta.cid, path, meta }));
     }
 
+    _filesInInventoryRecords(records) {
+        const files = [];
+        const seen = new Set();
+        const walk = (item) => {
+            if (!item || typeof item !== 'object') return;
+            if (item.isDirectory) {
+                for (const child of item.children || []) walk(child);
+                return;
+            }
+            if (typeof item.hash !== 'string' || seen.has(item.hash)) return;
+            seen.add(item.hash);
+            files.push({ hash: item.hash, name: item.name || `File ${item.hash.slice(0, 8)}` });
+        };
+        for (const record of records || []) walk(record.meta);
+        return files;
+    }
+
     _showItemMenu(e, meta, root, itemPath) {
         const ui = this.grid.modules.get('core.ui');
         const state = root._invState;
@@ -1899,25 +1974,25 @@ export class InventoryWindow {
         } else if (meta.isDirectory) {
             items.push(
                 { header: 'Folder' },
-                { label: 'Open', icon: '📂', action: () => openFolder([...itemPath, meta.cid]) }
+                { label: 'Open', icon: 'grid:folderOpen', action: () => openFolder([...itemPath, meta.cid]) }
             );
         } else if (meta.itemType === 'module') {
             items.push(
                 { header: 'Module Chip' },
                 {
                     label: 'Open in Cyberdeck',
-                    icon: '🖥️',
+                    icon: 'grid:desktop',
                     action: () => this.grid.modules.get('core.ui')?.api?.openCyberdeck?.('modules')
                 }
             );
         } else {
             items.push(
                 { header: 'File' },
-                { label: 'Open', icon: '📄', action: () => this.manager.openItem(meta) },
-                { label: 'Save to Disk', icon: '💾', action: () => this.manager.saveToDisk(meta) },
+                { label: 'Open', icon: 'grid:file', action: () => this.manager.openItem(meta) },
+                { label: 'Save to Disk', icon: 'grid:save', action: () => this.manager.saveToDisk(meta) },
                 {
                     label: 'Properties',
-                    icon: '⚙️',
+                    icon: 'grid:settings',
                     action: () => this.openStoredProperties({
                         source: 'inventory',
                         cid: meta.cid,
@@ -1932,7 +2007,7 @@ export class InventoryWindow {
         if (searching && !multi) {
             items.push({
                 label: 'Show in Folder',
-                icon: '📍',
+                icon: 'grid:pin',
                 action: () => {
                     openFolder(itemPath);
                     state.selection.add(meta.cid);
@@ -1943,14 +2018,14 @@ export class InventoryWindow {
 
         items.push({
             label: multi ? `Place ${selected.length} in World` : 'Place in World',
-            icon: '🌍',
+            icon: 'grid:world',
             action: () => this.manager.placeRecords(selected)
         });
 
         if (!multi) {
             items.push({
                 label: 'Rename',
-                icon: '✏️',
+                icon: 'grid:rename',
                 action: () => this._beginRename(meta, root, itemPath)
             });
         }
@@ -1959,11 +2034,17 @@ export class InventoryWindow {
             { separator: true },
             {
                 label: multi ? `Delete ${selected.length} Items` : 'Delete',
-                icon: '🗑',
+                icon: 'grid:delete',
                 submenu: [{
                     label: 'Confirm Delete',
-                    icon: '⚠️',
+                    icon: 'grid:warning',
                     action: async () => {
+                        const files = this._filesInInventoryRecords(selected);
+                        if (files.length) {
+                            const review = await this.grid.modules.get('core.files')?.api
+                                ?.confirmFileDeletion?.(files, { scope: 'inventory' });
+                            if (!review?.confirmed) return;
+                        }
                         const removed = await this.manager.removeRecords(selected);
                         ui?.api?.showNotification?.(
                             `Deleted ${removed} item${removed === 1 ? '' : 's'} from inventory`, 2500);
@@ -1978,7 +2059,7 @@ export class InventoryWindow {
     _showBackgroundMenu(e, root) {
         const ui = this.grid.modules.get('core.ui');
         const prefs = this.manager.prefs;
-        const check = (on) => on ? '✔' : ' ';
+        const check = (on) => on ? 'grid:check' : null;
         const listed = this._listedCids(root).length;
         const selected = root._invState?.selection?.size || 0;
 
@@ -1986,21 +2067,21 @@ export class InventoryWindow {
             { header: selected ? `${selected} selected` : 'Inventory' },
             {
                 label: `Select All (${listed})`,
-                icon: '▤',
+                icon: 'grid:list',
                 disabled: !listed,
                 action: () => this._selectAllTiles(root)
             },
             {
                 label: 'Deselect All',
-                icon: '▢',
+                icon: 'grid:grid',
                 disabled: !selected,
                 action: () => this._applyTileSelection(root, [])
             },
             { separator: true },
-            { label: 'New Folder', icon: '📁', action: () => this._createFolder(root) },
+            { label: 'New Folder', icon: 'grid:folderAdd', action: () => this._createFolder(root) },
             {
                 label: 'Sort By',
-                icon: '⇅',
+                icon: 'grid:sort',
                 submenu: [
                     ...[['name', 'Name'], ['type', 'Type'], ['size', 'Size'], ['date', 'Date added']].map(
                         ([value, label]) => ({
@@ -2011,14 +2092,14 @@ export class InventoryWindow {
                     { separator: true },
                     {
                         label: prefs.sortDir === 'asc' ? 'Descending' : 'Ascending',
-                        icon: prefs.sortDir === 'asc' ? '↓' : '↑',
+                        icon: prefs.sortDir === 'asc' ? 'grid:arrowDown' : 'grid:arrowUp',
                         action: () => this.manager.setPref('sortDir', prefs.sortDir === 'asc' ? 'desc' : 'asc')
                     }
                 ]
             },
             {
                 label: prefs.view === 'grid' ? 'List View' : 'Grid View',
-                icon: prefs.view === 'grid' ? '☰' : '⊞',
+                icon: prefs.view === 'grid' ? 'grid:list' : 'grid:grid',
                 action: () => this.manager.setPref('view', prefs.view === 'grid' ? 'list' : 'grid')
             }
         ]);

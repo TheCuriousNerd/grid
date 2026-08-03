@@ -694,6 +694,72 @@ function makeStorage() {
     };
 }
 
+test('local availability revalidates a retained original before using a peer provider', async (t) => {
+    const hash = '9'.repeat(64);
+    const storage = makeStorage();
+    const calls = [];
+    storage.api.revalidateBlobReference = async (requestedHash) => {
+        calls.push(requestedHash);
+        return {
+            hash: requestedHash,
+            storageKind: 'reference',
+            referenced: true,
+            available: true,
+            repaired: true
+        };
+    };
+    const manager = new FileManager(makeGrid({
+        network: new NetworkHub().add('local-peer', 'local-key'),
+        storage,
+        userKey: 'local-key'
+    }));
+    t.after(() => manager.destroy());
+
+    assert.equal(await manager.hasBlobFor(hash), true);
+    assert.deepEqual(calls, [hash]);
+});
+
+test('a missing file owned by the current profile does not wait for itself as a provider', async (t) => {
+    const hash = 'a'.repeat(64);
+    const fileId = 'locally-owned-missing-file';
+    const notifications = [];
+    const entity = {
+        id: fileId,
+        type: 'core:file',
+        data: {
+            id: fileId,
+            name: 'missing.bin',
+            size: 7,
+            hash,
+            owner: 'local-key',
+            state: 'remote'
+        },
+        updateVisualState(state) { this.data.state = state; }
+    };
+    const network = {
+        on() {},
+        off() {},
+        getPeerByPublicKey() { return null; },
+        async sendSignedToPeer() { return false; }
+    };
+    const manager = new FileManager(makeGrid({
+        network,
+        storage: makeStorage(),
+        entity,
+        userKey: 'local-key',
+        notifications
+    }));
+    t.after(() => manager.destroy());
+
+    const unavailable = waitFor(manager, 'transfer-unavailable');
+    const result = await manager.requestTransfer(fileId, 'local-key');
+    assert.deepEqual(result, { ok: false, reason: 'owned-file-unavailable' });
+    assert.equal((await unavailable).reason, 'owned-file-unavailable');
+    assert.equal(manager._providerWaits.has(hash), false);
+    assert.equal(entity.data.state, 'unavailable');
+    assert.match(notifications.at(-1)?.message, /your file.*local bytes.*Find Missing Files/i);
+});
+
 function makeLocalStorage(initial = {}) {
     const values = new Map(Object.entries(initial));
     return {
@@ -1005,8 +1071,10 @@ test('local storage catalog includes managed copies, references, and broken refe
     const brokenHash = 'c'.repeat(64);
     const cachedHash = 'd'.repeat(64);
     const storage = makeStorage();
-    storage.api.getBlobStats = async ({ details } = {}) => {
+    storage.api.getBlobStats = async ({ details, verifyReferences } = {}) => {
         assert.equal(details, true);
+        assert.equal(verifyReferences, true,
+            'opening Local Files is the explicit reference verification boundary');
         return {
             blobs: [
                 {
@@ -1175,8 +1243,10 @@ test('missing-file catalog combines active-profile manifests and broken referenc
     const templateHash = '4'.repeat(64);
     const unknownSizeHash = '5'.repeat(64);
     const storage = makeStorage();
-    storage.api.getBlobStats = async ({ details } = {}) => {
+    storage.api.getBlobStats = async ({ details, verifyReferences } = {}) => {
         assert.equal(details, true);
+        assert.equal(verifyReferences, false,
+            'missing-file discovery must not validate retained paths without user action');
         return {
             blobs: [{
                 hash: availableHash,
@@ -1282,6 +1352,129 @@ test('missing-file catalog combines active-profile manifests and broken referenc
     assert.equal(rows.find((row) => row.hash === templateHash).name, 'template-map.png');
     assert.equal(rows.find((row) => row.hash === unknownSizeHash).size, null,
         'legacy manifests preserve an unknown size instead of becoming zero-byte targets');
+});
+
+test('local deletion names every affected space and inventory item before removing bytes', async (t) => {
+    const hash = '6'.repeat(64);
+    const storage = makeStorage();
+    const deletions = [];
+    storage.api.listFiles = async () => [];
+    storage.api.deleteBlob = async (requestedHash) => {
+        deletions.push(requestedHash);
+        return {
+            success: true,
+            deleted: true,
+            deletedCopy: true,
+            deletedReference: false,
+            freedBytes: 42
+        };
+    };
+    const liveEntity = {
+        id: 'photo-home',
+        type: 'core:file',
+        data: { name: 'Wall Photo', hash },
+        applyMissingFileState(state) { this.missingState = state; }
+    };
+    const grid = makeGrid({
+        network: new NetworkHub().add('local-peer', 'local-key'),
+        storage,
+        userKey: 'local-key',
+        entities: [liveEntity],
+        persistedLayers: {
+            0: {
+                layerInfo: { name: 'Home' },
+                entities: [{ id: 'photo-home', data: { name: 'Wall Photo', hash } }],
+                components: []
+            },
+            1: {
+                layerInfo: { name: 'Studio' },
+                entities: [{ id: 'photo-studio', data: { name: 'Skybox Photo', hash } }],
+                components: []
+            }
+        }
+    });
+    const getModule = grid.modules.get;
+    grid.modules.get = (id) => id === 'core.inventory'
+        ? { manager: { items: [{ cid: 'inventory-photo', name: 'Saved Photo', hash }] } }
+        : getModule(id);
+    const manager = new FileManager(grid);
+    t.after(() => manager.destroy());
+
+    const previousConfirm = globalThis.confirm;
+    let prompt = '';
+    let approve = false;
+    globalThis.confirm = (message) => {
+        prompt = message;
+        return approve;
+    };
+    t.after(() => {
+        if (previousConfirm === undefined) delete globalThis.confirm;
+        else globalThis.confirm = previousConfirm;
+    });
+
+    const cancelled = await manager.deleteLocalFiles([{ hash, name: 'photo.png' }]);
+    assert.equal(cancelled.cancelled, true);
+    assert.deepEqual(deletions, []);
+    assert.match(prompt, /Home — Wall Photo/);
+    assert.match(prompt, /Studio — Skybox Photo/);
+    assert.match(prompt, /Inventory — Saved Photo/);
+    assert.match(prompt, /never deletes the original file outside Grid/i);
+
+    approve = true;
+    const deleted = await manager.deleteLocalFiles([{ hash, name: 'photo.png' }]);
+    assert.equal(deleted.cancelled, false);
+    assert.equal(deleted.deleted, 1);
+    assert.deepEqual(deletions, [hash]);
+    assert.equal(liveEntity.missingState, 'remote');
+});
+
+test('missing-file deletion removes matching Inventory entries when no local record remains', async (t) => {
+    const hash = '7'.repeat(64);
+    const storage = makeStorage();
+    storage.api.listFiles = async () => [];
+    storage.api.deleteBlob = async () => ({
+        success: true,
+        deleted: false,
+        deletedCopy: false,
+        deletedReference: false,
+        freedBytes: 0
+    });
+    const inventory = {
+        items: [{
+            cid: 'folder',
+            name: 'Modules',
+            isDirectory: true,
+            children: [{ cid: 'source', name: 'source.js', hash, isDirectory: false }]
+        }],
+        async removeRecords(records) {
+            assert.deepEqual(records.map(({ cid, path }) => ({ cid, path })), [
+                { cid: 'source', path: ['folder'] }
+            ]);
+            this.items[0].children = [];
+            return records.length;
+        }
+    };
+    const grid = makeGrid({
+        network: new NetworkHub().add('local-peer', 'local-key'),
+        storage,
+        userKey: 'local-key'
+    });
+    const getModule = grid.modules.get;
+    grid.modules.get = (id) => id === 'core.inventory'
+        ? { manager: inventory }
+        : getModule(id);
+    const manager = new FileManager(grid);
+    t.after(() => manager.destroy());
+
+    const result = await manager.deleteLocalFiles([{ hash, name: 'source.js' }], {
+        scope: 'missing',
+        confirmed: true
+    });
+
+    assert.equal(result.cancelled, false);
+    assert.equal(result.deleted, 0);
+    assert.equal(result.removedInventoryItems, 1);
+    assert.deepEqual(inventory.items[0].children, []);
 });
 
 test('browser missing-file recovery size-prefilters, hashes in chunks, and restores every same-hash view', async (t) => {
@@ -5827,6 +6020,74 @@ test('a visited host serves layer content whose uploader has left', async (t) =>
     assert.deepEqual(requesterStorage.blobs.get(hash), bytes);
     assert.equal(requester.files.get(fileId)?.owner, uploaderKey,
         'standing in for a transfer never rewrites the recorded uploader');
+});
+
+test('a personal-layer owner retains a visitor upload as durable owned bytes', async (t) => {
+    const bytes = new Uint8Array(Buffer.from('visitor upload retained by the layer owner'));
+    const hash = createHash('sha256').update(bytes).digest('hex');
+    const hostKey = 'retaining-host-key';
+    const uploaderKey = 'visitor-uploader-key';
+    const fileId = 'visitor-file-in-host-layer';
+    const manifest = {
+        id: fileId,
+        name: 'visitor.bin',
+        size: bytes.byteLength,
+        hash,
+        owner: uploaderKey
+    };
+    const hub = new NetworkHub();
+    const uploader = new FileManager(makeGrid({
+        network: hub.add('visitor-uploader-peer', uploaderKey),
+        storage: makeStorage(),
+        entity: {
+            id: 'visitor-source-file',
+            type: 'core:file',
+            data: { ...manifest, id: 'visitor-source-file', state: 'local' }
+        },
+        userKey: uploaderKey,
+        context: { type: 'visiting', owner: hostKey, targetLayer: 0 },
+        colocated: [hostKey]
+    }));
+    const hostStorage = makeStorage();
+    const storedOrigins = [];
+    const savePartialChunk = hostStorage.api.savePartialChunk;
+    hostStorage.api.savePartialChunk = async (...args) => {
+        storedOrigins.push(args[3]?.origin);
+        return await savePartialChunk(...args);
+    };
+    const finalizePartial = hostStorage.api.finalizePartial;
+    hostStorage.api.finalizePartial = async (...args) => {
+        storedOrigins.push(args[1]?.origin);
+        return await finalizePartial(...args);
+    };
+    const hostEntity = {
+        id: fileId,
+        type: 'core:file',
+        data: { ...manifest, state: 'remote' },
+        updateVisualState(state) { this.data.state = state; },
+        setTransferProgress(progress) { this.progress = progress; }
+    };
+    const host = new FileManager(makeGrid({
+        network: hub.add('retaining-host-peer', hostKey),
+        storage: hostStorage,
+        entity: hostEntity,
+        userKey: hostKey
+    }));
+    t.after(() => {
+        uploader.destroy();
+        host.destroy();
+    });
+    uploader.blobsByHash.set(hash, new Blob([bytes]));
+    uploader._setupTransferHandlers();
+    host._setupTransferHandlers();
+
+    const completed = waitFor(host, 'transfer-complete');
+    assert.equal((await host.requestTransfer(fileId, uploaderKey)).ok, true);
+    assert.equal((await completed).state, 'available');
+    assert.deepEqual(hostStorage.blobs.get(hash), bytes);
+    assert.deepEqual(new Set(storedOrigins), new Set(['owned']));
+    assert.equal(host.files.get(fileId)?.owner, uploaderKey,
+        'durable custodianship does not rewrite the original uploader');
 });
 
 test('a host refuses layer content to a peer that may not visit the layer', async (t) => {
