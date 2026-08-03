@@ -463,6 +463,10 @@ export default {
             return this.worldInteractions.removeEntity(entityId, historyLabel);
         },
 
+        removeFileReferences(hashes, historyLabel = 'forget missing file') {
+            return this.worldInteractions.removeFileReferences(hashes, historyLabel);
+        },
+
         // Dispatch only an interaction already authored for an active entity;
         // this does not create a new event/action capability.
         interactEntity(entityId, source = 'module') {

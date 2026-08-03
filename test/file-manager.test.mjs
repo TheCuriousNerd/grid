@@ -1503,6 +1503,364 @@ test('missing-file deletion removes matching Inventory entries when no local rec
     assert.deepEqual(inventory.items[0].children, []);
 });
 
+test('missing-file deletion prunes saved directory children from every world save', async (t) => {
+    const hash = '8'.repeat(64);
+    const keepHash = '9'.repeat(64);
+    const storage = makeStorage();
+    const documents = new Map([
+        ['world_saves_oldowner.json', {
+            version: 1,
+            saves: [{
+                id: 'older-save',
+                name: 'Older Home',
+                snapshot: {
+                    entities: [{
+                        id: 'folder-old',
+                        type: 'core:directory',
+                        data: {
+                            name: 'dnd',
+                            children: [
+                                { cid: 'stale-old', name: '.DS_Store', hash, isDirectory: false },
+                                { cid: 'keep-old', name: 'photo.png', hash: keepHash, isDirectory: false }
+                            ]
+                        }
+                    }]
+                }
+            }]
+        }],
+        ['world_saves_localkey.json', {
+            version: 1,
+            saves: [{
+                id: 'current-save',
+                name: 'Current Home',
+                snapshot: {
+                    entities: [{
+                        id: 'folder-current',
+                        type: 'core:directory',
+                        data: {
+                            name: 'dnd',
+                            children: [{
+                                cid: 'nested',
+                                name: 'nested',
+                                isDirectory: true,
+                                children: [{
+                                    cid: 'stale-current',
+                                    name: '.DS_Store',
+                                    hash,
+                                    isDirectory: false
+                                }]
+                            }]
+                        }
+                    }]
+                }
+            }]
+        }]
+    ]);
+    const saved = [];
+    storage.api.listFiles = async () => [...documents.keys()];
+    storage.api.readFile = async (name) => structuredClone(documents.get(name));
+    storage.api.saveFile = async (name, value) => {
+        documents.set(name, structuredClone(value));
+        saved.push(name);
+        return { success: true };
+    };
+    storage.api.deleteBlob = async () => ({
+        success: true,
+        deleted: false,
+        deletedCopy: false,
+        deletedReference: false,
+        freedBytes: 0
+    });
+    const grid = makeGrid({
+        network: new NetworkHub().add('local-peer', 'local-key'),
+        storage,
+        userKey: 'local-key'
+    });
+    const manager = new FileManager(grid);
+    t.after(() => manager.destroy());
+
+    const result = await manager.deleteLocalFiles([{ hash, name: '.DS_Store' }], {
+        scope: 'missing',
+        confirmed: true
+    });
+
+    assert.equal(result.deleted, 0);
+    assert.equal(result.removedGridReferences, 2);
+    assert.deepEqual(result.remainingUsages, []);
+    assert.deepEqual(saved.sort(), [...documents.keys()].sort());
+    assert.deepEqual(result.impact[0].usages.map((usage) => usage.label), [
+        'World save — Current Home',
+        'World save — Older Home'
+    ]);
+    const olderChildren = documents.get('world_saves_oldowner.json')
+        .saves[0].snapshot.entities[0].data.children;
+    assert.deepEqual(olderChildren.map((child) => child.name), ['photo.png']);
+    const currentChildren = documents.get('world_saves_localkey.json')
+        .saves[0].snapshot.entities[0].data.children[0].children;
+    assert.deepEqual(currentChildren, []);
+});
+
+test('missing-file deletion uses live manager queues without losing concurrent saves or Prefabs',
+    async (t) => {
+        const hash = '5'.repeat(64);
+        const keepHash = '4'.repeat(64);
+        const currentSave = {
+            id: 'current-save',
+            name: 'Current Home',
+            createdAt: 1,
+            snapshot: {
+                version: 1,
+                entities: [{
+                    id: 'saved-folder',
+                    type: 'core:directory',
+                    data: {
+                        children: [{
+                            cid: 'stale-save', name: '.DS_Store', hash, isDirectory: false
+                        }]
+                    }
+                }]
+            }
+        };
+        const concurrentSave = {
+            id: 'new-save',
+            name: 'Created While Open',
+            createdAt: 2,
+            snapshot: { version: 1, entities: [] }
+        };
+        const currentPrefab = {
+            id: 'current-prefab',
+            name: 'Current Prefab',
+            type: 'core:directory',
+            data: {
+                children: [{
+                    cid: 'stale-prefab', name: '.DS_Store', hash, isDirectory: false
+                }]
+            }
+        };
+        const concurrentPrefab = {
+            id: 'new-prefab',
+            name: 'Created While Open',
+            type: 'core:file',
+            data: { hash: keepHash }
+        };
+        const documents = new Map([
+            ['world_saves_localkey.json', {
+                version: 1,
+                saves: [currentSave, { invalid: true }]
+            }],
+            ['object_templates_localkey.json', {
+                version: 1,
+                templates: [currentPrefab, { invalid: true }]
+            }]
+        ]);
+        const storage = makeStorage();
+        storage.api.listFiles = async () => [...documents.keys()];
+        storage.api.readFile = async (name) => structuredClone(documents.get(name));
+        storage.api.saveFile = async (name, value) => {
+            documents.set(name, structuredClone(value));
+            return { success: true };
+        };
+        storage.api.deleteBlob = async () => ({ success: true, deleted: false });
+        const grid = makeGrid({
+            network: new NetworkHub().add('local-peer', 'local-key'),
+            storage,
+            userKey: 'local-key'
+        });
+        const spaces = grid.modules.get('core.spaces').manager;
+        spaces.worldSavesLoaded = true;
+        spaces.worldSaves = structuredClone([currentSave, concurrentSave]);
+        spaces._worldSavesFilename = () => 'world_saves_localkey.json';
+        let worldSaveQueueCalls = 0;
+        spaces._queueWorldSaveMutation = async (work) => {
+            worldSaveQueueCalls++;
+            return await work();
+        };
+        spaces._persistWorldSaves = async () => {
+            await storage.api.saveFile('world_saves_localkey.json', {
+                version: 1,
+                saves: spaces.worldSaves
+            });
+        };
+        let prefabChangedCalls = 0;
+        const templateManager = {
+            loaded: true,
+            templates: structuredClone([currentPrefab, concurrentPrefab]),
+            _saving: Promise.resolve(),
+            _storeFilename: () => 'object_templates_localkey.json',
+            async _changed() {
+                prefabChangedCalls++;
+                await storage.api.saveFile('object_templates_localkey.json', {
+                    version: 1,
+                    templates: this.templates
+                });
+            }
+        };
+        const getModule = grid.modules.get;
+        grid.modules.get = (id) => id === 'core.inventory'
+            ? { templateManager }
+            : getModule(id);
+        const manager = new FileManager(grid);
+        t.after(() => manager.destroy());
+
+        const result = await manager.deleteLocalFiles([{ hash, name: '.DS_Store' }], {
+            scope: 'missing',
+            confirmed: true
+        });
+
+        assert.equal(result.removedGridReferences, 2);
+        assert.deepEqual(result.remainingUsages, []);
+        assert.equal(worldSaveQueueCalls, 1);
+        assert.equal(prefabChangedCalls, 1);
+        assert.deepEqual(spaces.worldSaves.map((save) => save.id), ['current-save', 'new-save']);
+        assert.deepEqual(spaces.worldSaves[0].snapshot.entities[0].data.children, []);
+        assert.deepEqual(templateManager.templates.map((prefab) => prefab.id), [
+            'current-prefab', 'new-prefab'
+        ]);
+        assert.deepEqual(templateManager.templates[0].data.children, []);
+        assert.equal(documents.get('world_saves_localkey.json').saves.some((save) =>
+            save.id === 'new-save'), true);
+        assert.equal(documents.get('object_templates_localkey.json').templates.some((prefab) =>
+            prefab.id === 'new-prefab'), true);
+        assert.equal(documents.get('world_saves_localkey.json').saves.some((save) =>
+            save.invalid), false, 'raw invalid world-save records are not adopted into live state');
+        assert.equal(documents.get('object_templates_localkey.json').templates.some((prefab) =>
+            prefab.invalid), false, 'raw invalid Prefab records are not adopted into live state');
+    });
+
+test('missing-file deletion leaves inactive spaces intact and prunes removable Prefab records',
+    async (t) => {
+        const hash = '6'.repeat(64);
+        const spaceState = {
+            layers: {
+                0: {
+                    layerInfo: { name: 'Studio' },
+                    entities: [{
+                        id: 'missing-file',
+                        type: 'core:file',
+                        data: { name: 'gone.bin', hash }
+                    }],
+                    components: [{
+                        id: 'audio-component',
+                        type: 'audio-source',
+                        properties: { asset: { name: 'gone.bin', hash } }
+                    }]
+                }
+            }
+        };
+        const prefabDocument = {
+            version: 1,
+            templates: [{
+                id: 'folder-prefab',
+                name: 'Folder Prefab',
+                type: 'core:directory',
+                data: {
+                    children: [{ cid: 'stale-legacy', name: 'gone.bin', hash, isDirectory: false }]
+                }
+            }],
+            prefabs: [{
+                version: 2,
+                id: 'folder-prefab',
+                name: 'Folder Prefab',
+                rootNodeId: 'root',
+                nodes: [{
+                    id: 'root',
+                    type: 'core:directory',
+                    parentNodeId: null,
+                    data: {
+                        children: [{ cid: 'stale-rich', name: 'gone.bin', hash, isDirectory: false }]
+                    }
+                }]
+            }]
+        };
+        const documents = new Map([
+            ['space_state.json', spaceState],
+            ['object_templates_localkey.json', prefabDocument]
+        ]);
+        const storage = makeStorage();
+        storage.api.listFiles = async () => [...documents.keys()];
+        storage.api.readFile = async (name) => structuredClone(documents.get(name));
+        storage.api.saveFile = async (name, value) => {
+            documents.set(name, structuredClone(value));
+            return { success: true };
+        };
+        storage.api.deleteBlob = async () => ({ success: true, deleted: false });
+        const grid = makeGrid({
+            network: new NetworkHub().add('local-peer', 'local-key'),
+            storage,
+            userKey: 'local-key',
+            persistedLayers: structuredClone(spaceState.layers)
+        });
+        const manager = new FileManager(grid);
+        t.after(() => manager.destroy());
+
+        const result = await manager.deleteLocalFiles([{ hash, name: 'gone.bin' }], {
+            scope: 'missing',
+            confirmed: true
+        });
+
+        assert.equal(result.removedGridReferences, 1);
+        assert.deepEqual(result.remainingUsages.map((usage) => usage.label), [
+            'Studio — gone.bin',
+            'Studio — Object audio-co'
+        ]);
+        assert.equal(documents.get('space_state.json').layers[0].entities.length, 1,
+            'inactive space state stays behind the active-world authority boundary');
+        assert.equal(documents.get('space_state.json').layers[0].components.length, 1,
+            'an asset-bearing component is retained rather than damaged');
+        const storedPrefabs = documents.get('object_templates_localkey.json');
+        assert.deepEqual(storedPrefabs.templates[0].data.children, []);
+        assert.deepEqual(storedPrefabs.prefabs[0].nodes[0].data.children, []);
+    });
+
+test('missing-file deletion reports only references removed for successful blob operations',
+    async (t) => {
+        const removedHash = 'a'.repeat(64);
+        const failedHash = 'b'.repeat(64);
+        const documents = new Map([
+            ['world_saves_oldowner.json', {
+                version: 1,
+                saves: [{
+                    id: 'mixed-save',
+                    name: 'Mixed Save',
+                    snapshot: {
+                        entities: [
+                            { id: 'gone', type: 'core:file', data: { hash: removedHash } },
+                            { id: 'failed', type: 'core:file', data: { hash: failedHash } }
+                        ]
+                    }
+                }]
+            }]
+        ]);
+        const storage = makeStorage();
+        storage.api.listFiles = async () => [...documents.keys()];
+        storage.api.readFile = async (name) => structuredClone(documents.get(name));
+        storage.api.saveFile = async (name, value) => {
+            documents.set(name, structuredClone(value));
+            return { success: true };
+        };
+        storage.api.deleteBlob = async (hash) => hash === removedHash
+            ? { success: true, deleted: false }
+            : { success: false, error: 'locked' };
+        const manager = new FileManager(makeGrid({
+            network: new NetworkHub().add('local-peer', 'local-key'),
+            storage,
+            userKey: 'local-key'
+        }));
+        t.after(() => manager.destroy());
+
+        const result = await manager.deleteLocalFiles([
+            { hash: removedHash, name: 'removed.bin' },
+            { hash: failedHash, name: 'failed.bin' }
+        ], { scope: 'missing', confirmed: true });
+
+        assert.equal(result.removedGridReferences, 1);
+        assert.deepEqual(result.remainingUsages.map((usage) => usage.label), [
+            'World save — Mixed Save'
+        ]);
+        assert.deepEqual(documents.get('world_saves_oldowner.json')
+            .saves[0].snapshot.entities.map((entity) => entity.id), ['failed']);
+    });
+
 test('browser missing-file recovery size-prefilters, hashes in chunks, and restores every same-hash view', async (t) => {
     const bytes = new Uint8Array(CHUNK_BYTES + 31);
     for (let index = 0; index < bytes.length; index++) bytes[index] = index % 251;
@@ -3645,6 +4003,68 @@ test('a dropped directory appears before its large child finishes streaming', as
     assert.equal(entity.data.transient, undefined);
     assert.equal(entity.data.children[0].name, 'inside.bin');
     assert.equal(entity.data.children[0].hash, 'd'.repeat(64));
+});
+
+test('directory ingest ignores Finder .DS_Store metadata', async (t) => {
+    const storage = makeStorage();
+    const manager = new FileManager(makeGrid({
+        network: new NetworkHub().add('local-peer', 'local-key'),
+        storage,
+        userKey: 'local-key'
+    }));
+    t.after(() => manager.destroy());
+    const storedNames = [];
+    manager._storeFileBlob = async (file) => {
+        storedNames.push(file.name);
+        return { hash: 'a'.repeat(64) };
+    };
+    manager._createShareCapability = async () => null;
+    const file = new Blob(['hello']);
+    Object.defineProperties(file, {
+        name: { value: 'note.txt' },
+        lastModified: { value: 1 }
+    });
+    let read = false;
+    const entry = {
+        createReader: () => ({
+            readEntries(callback) {
+                if (read) callback([]);
+                else {
+                    read = true;
+                    callback([
+                        {
+                            name: '.DS_Store',
+                            isDirectory: false,
+                            file: () => assert.fail('.DS_Store should not be opened')
+                        },
+                        {
+                            name: 'note.txt',
+                            isDirectory: false,
+                            file: (resolve) => resolve(file)
+                        }
+                    ]);
+                }
+            }
+        })
+    };
+    const stats = {
+        files: 0,
+        stored: 0,
+        skipped: 0,
+        referenceSkipped: 0,
+        totalBytes: 0,
+        completedBytes: 0
+    };
+
+    const children = await manager._ingestDirectoryEntry(entry, stats, {
+        owner: 'local-key',
+        rollbackCandidates: []
+    });
+
+    assert.deepEqual(storedNames, ['note.txt']);
+    assert.deepEqual(children.map((child) => child.name), ['note.txt']);
+    assert.equal(stats.files, 1);
+    assert.equal(stats.skipped, 0);
 });
 
 test('core.files reload reuses an in-flight direct storage operation and commits once', async (t) => {

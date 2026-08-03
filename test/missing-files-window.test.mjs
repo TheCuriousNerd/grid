@@ -201,6 +201,19 @@ test('missing-file removal reports Inventory cleanup and remaining non-Inventory
     assert.deepEqual(describeMissingRemoval({
         deleted: 0,
         removedInventoryItems: 0,
+        removedGridReferences: 2,
+        remainingUsages: [],
+        impact: [{ usages: [
+            { kind: 'world-save', label: 'World save — Older Home' },
+            { kind: 'world-save', label: 'World save — Current Home' }
+        ] }]
+    }), {
+        error: false,
+        text: 'Removed 2 saved references. The file no longer appears in Missing Files.'
+    });
+    assert.deepEqual(describeMissingRemoval({
+        deleted: 0,
+        removedInventoryItems: 0,
         impact: [{ usages: [{ kind: 'space', label: 'Studio — Wall Photo' }] }]
     }), {
         error: true,

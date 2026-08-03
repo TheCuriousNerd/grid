@@ -977,6 +977,77 @@ export class WorldInteractions {
         ) === true;
     }
 
+    removeFileReferences(hashes, historyLabel = 'forget missing file') {
+        const wanted = new Set((Array.isArray(hashes) ? hashes : [])
+            .filter((hash) => typeof hash === 'string' && /^[a-f0-9]{64}$/.test(hash)));
+        if (!wanted.size) return 0;
+
+        const entities = this.grid.modules.get('core.entities');
+        const spaces = this.grid.modules.get('core.spaces');
+        const active = [...this._activeEntityIds()]
+            .map((id) => entities?.api?.get?.(id))
+            .filter(Boolean);
+        const label = this._worldActionLabel(historyLabel, 'forget missing file');
+
+        const standalone = active.filter((entity) =>
+            entity.type === 'core:file'
+            && wanted.has(entity.data?.hash)
+            && this._canLocally('entity:delete', entity.data?.owner, entity.data?.mutationAccess));
+        let removed = standalone.length && this._deleteEntities(standalone, label)
+            ? standalone.length
+            : 0;
+
+        const pruneChildren = (children) => {
+            let count = 0;
+            for (let index = children.length - 1; index >= 0; index--) {
+                const child = children[index];
+                if (child?.isDirectory === true && Array.isArray(child.children)) {
+                    count += pruneChildren(child.children);
+                } else if (wanted.has(child?.hash)) {
+                    children.splice(index, 1);
+                    count++;
+                }
+            }
+            return count;
+        };
+        const before = new Map();
+        const after = new Map();
+        for (const entity of active) {
+            if (entity.type !== 'core:directory' || typeof entity.setChildren !== 'function'
+                || !this._canLocally(
+                    'entity:modify', entity.data?.owner, entity.data?.mutationAccess
+                )) continue;
+            const source = Array.isArray(entity.children)
+                ? entity.children
+                : (Array.isArray(entity.data?.children) ? entity.data.children : []);
+            const previous = JSON.parse(JSON.stringify(source));
+            const next = JSON.parse(JSON.stringify(source));
+            const count = pruneChildren(next);
+            if (!count) continue;
+            before.set(entity.id, previous);
+            after.set(entity.id, next);
+            removed += count;
+        }
+        const applyDirectories = (states) => {
+            for (const [id, children] of states) {
+                const entity = this._getActiveEntity(id);
+                if (!entity || typeof entity.setChildren !== 'function') continue;
+                entity.setChildren(JSON.parse(JSON.stringify(children)));
+                entity._commitRoot?.();
+                spaces?.api?.commitEntityTransform?.(entity.id);
+            }
+        };
+        if (after.size) {
+            applyDirectories(after);
+            this.history.push({
+                label,
+                undo: () => applyDirectories(before),
+                redo: () => applyDirectories(after)
+            });
+        }
+        return removed;
+    }
+
     interactEntity(entityId, source = 'module') {
         const entity = this._getActiveEntity(entityId);
         if (!entity || !this._getInteraction(entity.id)) return false;
