@@ -587,6 +587,17 @@ refused. Never let page markup reach the document's own navigation: the Electron
 main window installs no window-open handler, so an unclaimed `target="_blank"`
 spawns an unmanaged BrowserWindow and an unclaimed href replaces Grid itself.
 
+Interface artwork comes from one semantic icon layer
+(`ui/icons/IconManifest.js`). Feature code names an icon by what it means
+(`iconToken('placeInSpace')`, `setGridIcon(el, 'placeInSpace')`) or passes the
+`grid:<name>` token into any icon slot; shared renderers turn the token into
+accessible SVG and leave unknown strings as text. Add or remap a name in the
+manifest, list it in `GRID_ICON_GROUPS`, then regenerate with `node
+scripts/generate-grid-icons.mjs` — never import the underlying Tabler catalog,
+hand-write path data, or reintroduce emoji in a feature module. The in-app
+catalog is Help → Icon Reference (a live page built from the manifest); the
+contract is in `docs/ICONS.md`.
+
 User settings live in the Cyberdeck, not the Escape menu. The deck's Settings
 tab (`ui/SettingsView.js`) holds three sub-tabs — General (the keybind editor
 plus controls, visual effects, selection colors, placement, inventory, object
