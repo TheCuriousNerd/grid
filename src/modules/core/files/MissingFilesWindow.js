@@ -27,12 +27,16 @@ function asCount(value) {
 export function describeMissingRemoval(result = {}) {
     const deleted = asCount(result.deleted);
     const removedInventoryItems = asCount(result.removedInventoryItems);
+    const removedGridReferences = asCount(result.removedGridReferences);
     const failure = (Array.isArray(result.results) ? result.results : [])
         .find((entry) => entry?.success === false && typeof entry.error === 'string');
-    const usages = (Array.isArray(result.impact) ? result.impact : [])
-        .flatMap((file) => Array.isArray(file?.usages) ? file.usages : []);
-    const remainingUsages = usages.filter((usage) => usage?.kind !== 'inventory').length;
-    if (!removedInventoryItems && !deleted) {
+    const impactUsages = (Array.isArray(result.impact) ? result.impact : [])
+        .flatMap((file) => Array.isArray(file?.usages) ? file.usages : [])
+        .filter((usage) => usage?.kind !== 'inventory');
+    const remainingUsages = Array.isArray(result.remainingUsages)
+        ? result.remainingUsages.length
+        : impactUsages.length;
+    if (!removedInventoryItems && !removedGridReferences && !deleted) {
         return {
             error: true,
             text: failure?.error || (remainingUsages
@@ -40,11 +44,17 @@ export function describeMissingRemoval(result = {}) {
                 : 'No stale local data or Inventory item remained to remove.')
         };
     }
-    const removal = removedInventoryItems && deleted
-        ? `Removed ${removedInventoryItems} Inventory item${removedInventoryItems === 1 ? '' : 's'} and Grid's stale local data`
-        : removedInventoryItems
-            ? `Removed ${removedInventoryItems} Inventory item${removedInventoryItems === 1 ? '' : 's'}`
-            : "Removed Grid's stale local data";
+    const removals = [];
+    if (removedInventoryItems) {
+        removals.push(`${removedInventoryItems} Inventory item${removedInventoryItems === 1 ? '' : 's'}`);
+    }
+    if (removedGridReferences) {
+        removals.push(`${removedGridReferences} saved reference${removedGridReferences === 1 ? '' : 's'}`);
+    }
+    if (deleted) removals.push("Grid's stale local data");
+    const removal = removals.length === 1
+        ? `Removed ${removals[0]}`
+        : `Removed ${removals.slice(0, -1).join(', ')} and ${removals.at(-1)}`;
     return {
         error: false,
         text: `${removal}.${remainingUsages
