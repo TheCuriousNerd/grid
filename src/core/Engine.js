@@ -10,6 +10,7 @@ import CoreUsers from '../modules/core/users/index.js';
 import CoreNetwork from '../modules/core/network/index.js';
 import CorePermissions from '../modules/core/permissions/index.js';
 import CorePresence from '../modules/core/presence/index.js';
+import CoreWebXR from '../modules/core/webxr/index.js';
 import CoreFiles from '../modules/core/files/index.js';
 import CoreComponents from '../modules/core/components/index.js';
 import CorePhysics from '../modules/core/physics/index.js';
@@ -56,6 +57,7 @@ if (import.meta.hot) {
         ['core.entities', '../modules/core/entities/index.js'],
         ['core.spaces', '../modules/core/spaces/index.js'],
         ['core.presence', '../modules/core/presence/index.js'],
+        ['core.webxr', '../modules/core/webxr/index.js'],
         ['core.files', '../modules/core/files/index.js'],
         ['core.components', '../modules/core/components/index.js'],
         ['core.physics', '../modules/core/physics/index.js'],
@@ -100,6 +102,9 @@ export class Engine {
         this.profileManager = profileManager;
         this.modules = new ModuleManager(this);
         this._shuttingDown = false;
+        this._frameDriver = null;
+        this._tick = null;
+        this._applyLoopMode = null;
         this.ready = this.init();
     }
 
@@ -132,6 +137,10 @@ export class Engine {
         await this.modules.loadModule('core.entities', CoreEntities);
         const spacesModule = await this.modules.loadModule('core.spaces', CoreSpaces);
         await this.modules.loadModule('core.presence', CorePresence);
+        // WebXR consumes the live scene, UI world-action boundary, permissions,
+        // entities, and active-space state. It remains a local presentation and
+        // input module; persistent transforms still commit through core.ui.
+        await this.modules.loadModule('core.webxr', CoreWebXR);
 
         // Phase 4: Files
         await this.modules.loadModule('core.files', CoreFiles);
@@ -187,7 +196,6 @@ export class Engine {
         if (spacesModule && spacesModule.api) {
             const startupPref = await spacesModule.api.getStartupPreference();
             console.log(`Startup preference: ${startupPref}`);
-
             if (startupPref === 'plaza') {
                 console.log('Loading Plaza...');
                 await spacesModule.manager.loadPlaza();
@@ -246,11 +254,13 @@ export class Engine {
         this._rafId = null;
         this._hiddenInterval = null;
 
-        const tick = () => {
-            const now = performance.now();
+        this._tick = (timestamp = performance.now()) => {
+            if (this._shuttingDown) return;
+            const supplied = Number(timestamp);
+            const now = Number.isFinite(supplied) ? supplied : performance.now();
             // Real frame time, clamped so long stalls (throttled background
             // tabs) don't teleport interpolated things when we wake up.
-            const deltaTime = Math.min((now - this._lastTick) / 1000, 0.1);
+            const deltaTime = Math.min(Math.max(0, (now - this._lastTick) / 1000), 0.1);
             this._lastTick = now;
             this.modules.update(deltaTime);
             // Rendering is an explicit post-update seam. core.components runs
@@ -259,9 +269,18 @@ export class Engine {
             this.modules.postUpdate('core.scene', deltaTime);
         };
 
-        const rafLoop = () => {
-            this._rafId = requestAnimationFrame(rafLoop);
-            tick();
+        const rafLoop = (timestamp) => {
+            this._rafId = null;
+            if (this._shuttingDown || this._frameDriver
+                || document.visibilityState === 'hidden') return;
+            this._tick(timestamp);
+            // A module can acquire an external frame driver during this tick.
+            // Do not leave one ordinary rAF queued behind the compositor-owned
+            // loop; releaseFrameDriver will restart the correct visible mode.
+            if (!this._shuttingDown && !this._frameDriver
+                && document.visibilityState !== 'hidden') {
+                this._rafId = requestAnimationFrame(rafLoop);
+            }
         };
 
         // rAF freezes entirely in hidden tabs/windows, which would stop
@@ -286,9 +305,10 @@ export class Engine {
             this._tickWorker = new Worker(URL.createObjectURL(new Blob([workerSrc], { type: 'text/javascript' })));
             this._tickWorker.onmessage = () => {
                 // rAF owns the loop while visible; the worker only fills in
-                // when rendering frames stop.
-                if (document.visibilityState === 'hidden') {
-                    tick();
+                // when rendering frames stop. An external driver (WebXR) owns
+                // both simulation and rendering until it releases its lease.
+                if (!this._frameDriver && document.visibilityState === 'hidden') {
+                    this._tick();
                 }
             };
             this._tickWorker.postMessage('start');
@@ -298,6 +318,18 @@ export class Engine {
         }
 
         const applyLoopMode = () => {
+            if (this._shuttingDown || this._frameDriver) {
+                if (this._rafId !== null) {
+                    cancelAnimationFrame(this._rafId);
+                    this._rafId = null;
+                }
+                if (this._hiddenInterval) {
+                    clearInterval(this._hiddenInterval);
+                    this._hiddenInterval = null;
+                }
+                return;
+            }
+
             const hidden = document.visibilityState === 'hidden';
             if (hidden) {
                 if (this._rafId !== null) {
@@ -305,7 +337,7 @@ export class Engine {
                     this._rafId = null;
                 }
                 if (!workerOk && !this._hiddenInterval) {
-                    this._hiddenInterval = setInterval(tick, 100);
+                    this._hiddenInterval = setInterval(() => this._tick(), 100);
                 }
             } else {
                 if (this._hiddenInterval) {
@@ -314,25 +346,85 @@ export class Engine {
                 }
                 if (this._rafId === null) {
                     this._lastTick = performance.now();
-                    rafLoop();
+                    this._rafId = requestAnimationFrame(rafLoop);
                 }
             }
         };
 
+        this._applyLoopMode = applyLoopMode;
         this._visibilityHandler = applyLoopMode;
         document.addEventListener('visibilitychange', this._visibilityHandler);
+        applyLoopMode();
+    }
 
-        if (document.visibilityState === 'hidden') {
-            applyLoopMode();
-        } else {
-            rafLoop();
+    /**
+     * Temporarily hand Grid's complete update/render cadence to a compositor-
+     * owned frame source such as WebXR. The installer is synchronous and receives
+     * a step(timestamp, frame) callback. Its returned cleanup runs on release.
+     */
+    acquireFrameDriver(ownerToken, install) {
+        if (this._shuttingDown || !ownerToken || typeof install !== 'function'
+            || typeof this._tick !== 'function') return null;
+        if (this._frameDriver) {
+            return this._frameDriver.ownerToken === ownerToken
+                ? this._frameDriver.release
+                : null;
         }
+
+        const record = {
+            ownerToken,
+            cleanup: null,
+            release: null
+        };
+        record.release = () => this.releaseFrameDriver(ownerToken);
+        this._frameDriver = record;
+        this._applyLoopMode?.();
+
+        try {
+            const cleanup = install((timestamp, frame = null) => {
+                if (this._frameDriver !== record || this._shuttingDown) return false;
+                this._tick(timestamp, frame);
+                return true;
+            });
+            if (cleanup && typeof cleanup.then === 'function') {
+                throw new TypeError('Frame-driver installers must return cleanup synchronously');
+            }
+            record.cleanup = typeof cleanup === 'function'
+                ? cleanup
+                : typeof cleanup?.dispose === 'function'
+                    ? () => cleanup.dispose()
+                    : null;
+            return record.release;
+        } catch (error) {
+            this._frameDriver = null;
+            this._lastTick = performance.now();
+            this._applyLoopMode?.();
+            throw error;
+        }
+    }
+
+    releaseFrameDriver(ownerToken) {
+        const record = this._frameDriver;
+        if (!record || record.ownerToken !== ownerToken) return false;
+        this._frameDriver = null;
+        try {
+            record.cleanup?.();
+        } catch (error) {
+            console.warn('[Engine] External frame-driver cleanup failed:', error);
+        } finally {
+            this._lastTick = performance.now();
+            if (!this._shuttingDown) this._applyLoopMode?.();
+        }
+        return true;
     }
 
     async shutdown() {
         if (this._shuttingDown) return;
         this._shuttingDown = true;
 
+        if (this._frameDriver) {
+            this.releaseFrameDriver(this._frameDriver.ownerToken);
+        }
         if (this._rafId !== null) cancelAnimationFrame(this._rafId);
         if (this._hiddenInterval !== null) clearInterval(this._hiddenInterval);
         if (this._tickWorker) {
@@ -344,6 +436,8 @@ export class Engine {
             document.removeEventListener('visibilitychange', this._visibilityHandler);
             this._visibilityHandler = null;
         }
+        this._tick = null;
+        this._applyLoopMode = null;
 
         // Reverse load order preserves dependency teardown and gives spaces and
         // networking a chance to quiesce before the unlocked identity is dropped.

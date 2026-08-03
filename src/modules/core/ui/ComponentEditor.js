@@ -4368,7 +4368,10 @@ export class ComponentEditor {
             this._thumbObjectUrls.add(url);
             attach(url, null);
         };
-        const direct = files?.getBlobUrl?.(file.hash) || null;
+        const direct = files?.getBlobUrl?.(file.hash, {
+            mimeType: file.mimeType,
+            name: file.name
+        }) || null;
         if (direct) attach(direct, fallbackToLocalBlob);
         else fallbackToLocalBlob();
     }

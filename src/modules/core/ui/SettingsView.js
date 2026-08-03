@@ -426,13 +426,26 @@ async function appendMobileAccessSection(grid, section, { notify, use }) {
     box.disabled = true;
     row.appendChild(box);
 
+    const port = document.createElement('div');
+    port.className = 'cyb-mobile-access-port';
+    port.style.display = 'none';
+
     const status = document.createElement('div');
     status.className = 'cyb-settings-description cyb-mobile-access-status';
-    section.append(row, status);
+    section.append(port, row, status);
 
     let confirmed;
+    let httpsPort = null;
     try {
-        confirmed = await manager.readMobileAccess();
+        const info = await manager.readMobileAccessInfo?.();
+        if (info) {
+            confirmed = info.mobileAccess === true;
+            httpsPort = Number.isInteger(info.localHttps?.port)
+                ? info.localHttps.port
+                : null;
+        } else {
+            confirmed = await manager.readMobileAccess();
+        }
     } catch {
         confirmed = null;
     }
@@ -445,6 +458,10 @@ async function appendMobileAccessSection(grid, section, { notify, use }) {
         confirmed = value === true;
         box.checked = confirmed;
         box.setAttribute('aria-checked', String(confirmed));
+        port.textContent = confirmed && httpsPort
+            ? `HTTPS port ${httpsPort}`
+            : '';
+        port.style.display = port.textContent ? '' : 'none';
         status.textContent = confirmed
             ? 'Mobile access is on for this machine while Grid runs.'
             : 'Mobile access is off; only this machine can open Grid.';
@@ -457,7 +474,10 @@ async function appendMobileAccessSection(grid, section, { notify, use }) {
     // copy must repaint every mounted copy before another click can derive a
     // request from stale UI. The pane owns this listener and releases it when
     // its tab or window is replaced.
-    const syncMobileAccess = ({ enabled } = {}) => paint(enabled === true);
+    const syncMobileAccess = ({ enabled, port: nextPort } = {}) => {
+        if (Number.isInteger(nextPort)) httpsPort = nextPort;
+        paint(enabled === true);
+    };
     grid.modules.on('mobile-access:changed', syncMobileAccess);
     use(() => grid.modules.off('mobile-access:changed', syncMobileAccess));
 
@@ -467,7 +487,10 @@ async function appendMobileAccessSection(grid, section, { notify, use }) {
         status.textContent = 'Saving…';
         try {
             const saved = await manager.setMobileAccess(requested);
-            grid.modules.emit('mobile-access:changed', { enabled: saved });
+            grid.modules.emit('mobile-access:changed', {
+                enabled: saved,
+                port: httpsPort
+            });
             notify?.(`Mobile access: ${saved ? 'on' : 'off'}`);
         } catch (error) {
             paint(confirmed);
@@ -1163,6 +1186,11 @@ export function ensureSettingsStyles() {
         .cyb-settings-row-text { min-width:0;flex:1; }
         .cyb-settings-description {
             font-size:11px;line-height:1.45;color:rgba(255,255,255,0.55);margin-top:2px;
+        }
+        .cyb-mobile-access-port {
+            align-self:flex-start;padding:4px 8px;border:1px solid rgba(129,140,248,.38);
+            border-radius:999px;background:rgba(99,102,241,.1);color:#c7d2fe;
+            font:700 11px/1.35 ui-monospace,SFMono-Regular,Menlo,monospace;letter-spacing:.04em;
         }
         .cyb-settings-owner {
             font-size:10px;color:rgba(255,255,255,0.35);letter-spacing:0.03em;

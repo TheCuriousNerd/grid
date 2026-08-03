@@ -35,6 +35,7 @@ command.
 | `npm run test:spaces` | Named world saves, space persistence, and layer access policies |
 | `npm run test:components` | Component runtime, logic, visual/VFX, models |
 | `npm run test:input` | Bindings and input controller |
+| `npm run test:webxr` | WebXR input-source mapping and continuous transform gestures |
 | `npm run test:profiles` | Profile vaults, migration, signed chat |
 | `npm run test:prefabs` | Reusable Prefabs and legacy Object Template compatibility |
 
@@ -45,4 +46,5 @@ Some focused files are not currently included in a package script. Check
 scene environment, navigation, user settings, or network-console behavior.
 
 Renderer changes still need live UI verification. A passing Node suite does not
-exercise Vite/Electron rendering, drag/drop, WebGL, or multi-profile interaction.
+exercise Vite/Electron rendering, drag/drop, WebGL, WebXR device behavior, or
+multi-profile interaction.

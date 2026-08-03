@@ -430,7 +430,10 @@ export class AudioSourceComponentRuntime {
         const audio = this._audioModule();
         const spatial = this._shouldUseSpatialAudio(component);
         try {
-            url = files?.api?.getBlobUrl?.(asset.hash) || null;
+            url = files?.api?.getBlobUrl?.(asset.hash, {
+                mimeType: asset.mimeType,
+                name: asset.name
+            }) || null;
             if (!url) {
                 url = URL.createObjectURL(blob);
                 revokeUrl = true;

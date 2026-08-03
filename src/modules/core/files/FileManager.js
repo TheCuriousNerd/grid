@@ -1763,7 +1763,10 @@ export class FileManager {
         if (!available) return false;
         const size = await this.getAuthoritativeFileSize(null, meta);
         if (Number(size) >= DIRECT_LOCAL_OPEN_URL_MIN_BYTES) {
-            const directUrl = this.getBlobUrl(meta.hash);
+            const directUrl = this.getBlobUrl(meta.hash, {
+                mimeType: meta.mimeType,
+                name: meta.name
+            });
             if (!directUrl) return false;
             window.open(directUrl, '_blank');
             return true;
@@ -2011,7 +2014,13 @@ export class FileManager {
 
     getBlobUrl(hash, options = {}) {
         if (!this._isValidHash(hash)) return null;
-        return this.grid.modules.get('core.storage')?.api?.getBlobUrl?.(hash, options) || null;
+        const namedType = options.mimeType || options.name || options.downloadName
+            ? resolveMimeType(options.mimeType, options.name || options.downloadName || '')
+            : null;
+        return this.grid.modules.get('core.storage')?.api?.getBlobUrl?.(hash, {
+            ...options,
+            ...(namedType ? { mimeType: namedType } : {})
+        }) || null;
     }
 
     // Remove file from tracking
@@ -6100,7 +6109,13 @@ export class FileManager {
     // alive (spaces, inventories, and explicit world saves).
     async listLocalStorageFiles() {
         const storage = this.grid.modules.get('core.storage')?.api;
-        const catalog = await storage?.getBlobStats?.({ details: true, verifyReferences: true });
+        // Rendering a catalog must never touch every retained external path.
+        // A sleeping disk or unavailable network mount can make a synchronous
+        // filesystem probe block the backend event loop, taking WebSockets and
+        // every storage request down with it. The catalog reports persisted
+        // last-known health; explicit missing-file recovery is the verification
+        // boundary that may open retained paths.
+        const catalog = await storage?.getBlobStats?.({ details: true });
         if (!catalog) return [];
 
         const metadataByHash = await this._collectLocalStorageMetadata(storage);

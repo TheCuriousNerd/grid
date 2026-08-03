@@ -618,7 +618,10 @@ export class FileEntity extends Entity {
             const blob = files.api.getFileBlob?.(this.id) || null;
             let url = null;
             if (this.data.hash && await files.api.hasBlobFor?.(this.data.hash)) {
-                url = files.api.getBlobUrl?.(this.data.hash) || null;
+                url = files.api.getBlobUrl?.(this.data.hash, {
+                    mimeType: this.data.mimeType,
+                    name: this.data.name
+                }) || null;
             }
             if (!url && blob) {
                 url = URL.createObjectURL(blob);
@@ -1726,7 +1729,10 @@ export class FileEntity extends Entity {
                 // Stream media from the local HTTP blob store. This preserves
                 // Range requests and avoids materializing a large movie/audio
                 // file as a renderer-owned Blob after a resumed download.
-                url = files.api.getBlobUrl?.(this.data.hash) || null;
+                url = files.api.getBlobUrl?.(this.data.hash, {
+                    mimeType: this.data.mimeType,
+                    name: this.data.name
+                }) || null;
             }
             if (!url) {
                 const blob = await files?.api?.ensureBlob?.(this.id, {
