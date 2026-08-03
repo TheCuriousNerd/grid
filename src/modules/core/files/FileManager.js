@@ -70,6 +70,7 @@ const GRID_INTERNAL_DRAG_TYPES = Object.freeze([
     'application/x-grid-layer-order',
     'application/x-grid-chat-tab'
 ]);
+const IGNORED_DIRECTORY_ENTRY_NAMES = new Set(['.DS_Store']);
 
 function sharedPresentationEpochNow(grid) {
     const shared = grid.modules.get('core.components')?.api
@@ -1455,6 +1456,10 @@ export class FileManager {
             if (options.signal?.aborted) {
                 throw Object.assign(new Error('Directory ingest cancelled'), { name: 'AbortError' });
             }
+            // Finder metadata is machine-local bookkeeping, not user content.
+            // Importing it creates noisy missing-file records as soon as macOS
+            // rewrites or removes the file, so omit it at the traversal edge.
+            if (IGNORED_DIRECTORY_ENTRY_NAMES.has(entry.name)) continue;
             if (entry.isDirectory) {
                 children.push({
                     cid: crypto.randomUUID(),
@@ -5286,14 +5291,62 @@ export class FileManager {
             || /^world_saves_[A-Za-z0-9]*\.json$/.test(name))) {
             const document = await storage.readFile(filename).catch(() => null);
             if (!this._valueContainsFileHash(document, hash)) continue;
-            const kind = filename.startsWith('object_templates_') ? 'prefab' : 'world-save';
-            add({
-                kind,
-                objectId: filename,
-                objectName: kind === 'prefab' ? 'Prefab library' : 'World saves',
-                label: kind === 'prefab' ? 'Prefab library' : 'World saves',
-                key: `${kind}:${filename}`
-            });
+            if (filename.startsWith('world_saves_')) {
+                let found = false;
+                for (const save of document?.saves || []) {
+                    if (!this._valueContainsFileHash(save, hash)) continue;
+                    found = true;
+                    const name = save?.name || 'Unnamed save';
+                    add({
+                        kind: 'world-save',
+                        objectId: save?.id || filename,
+                        objectName: name,
+                        label: `World save — ${name}`,
+                        key: `world-save:${filename}:${save?.id || name}`
+                    });
+                }
+                if (!found) {
+                    add({
+                        kind: 'world-save',
+                        objectId: filename,
+                        objectName: 'World saves',
+                        label: 'World saves',
+                        key: `world-save:${filename}`
+                    });
+                }
+                continue;
+            }
+
+            const prefabs = [
+                ...(Array.isArray(document?.prefabs) ? document.prefabs : []),
+                ...(Array.isArray(document?.templates) ? document.templates : [])
+            ];
+            let found = false;
+            const seenPrefabs = new Set();
+            for (const prefab of prefabs) {
+                if (!this._valueContainsFileHash(prefab, hash)) continue;
+                const id = prefab?.id || prefab?.name || 'unnamed';
+                if (seenPrefabs.has(id)) continue;
+                seenPrefabs.add(id);
+                found = true;
+                const name = prefab?.name || 'Unnamed Prefab';
+                add({
+                    kind: 'prefab',
+                    objectId: prefab?.id || filename,
+                    objectName: name,
+                    label: `Prefab — ${name}`,
+                    key: `prefab:${filename}:${id}`
+                });
+            }
+            if (!found) {
+                add({
+                    kind: 'prefab',
+                    objectId: filename,
+                    objectName: 'Prefab library',
+                    label: 'Prefab library',
+                    key: `prefab:${filename}`
+                });
+            }
         }
         return usages.sort((left, right) => left.label.localeCompare(right.label));
     }
@@ -5345,6 +5398,175 @@ export class FileManager {
         return records.length ? await inventory.removeRecords(records) : 0;
     }
 
+    _pruneDirectoryChildren(children, hashes) {
+        if (!Array.isArray(children) || !hashes?.size) return 0;
+        let removed = 0;
+        for (let index = children.length - 1; index >= 0; index--) {
+            const child = children[index];
+            if (!child || typeof child !== 'object') continue;
+            if (child.isDirectory === true) {
+                removed += this._pruneDirectoryChildren(child.children, hashes);
+            } else if (hashes.has(child.hash)) {
+                children.splice(index, 1);
+                removed++;
+            }
+        }
+        return removed;
+    }
+
+    _pruneDirectoryManifests(value, hashes, seen = new Set()) {
+        if (!value || typeof value !== 'object' || seen.has(value)) return 0;
+        seen.add(value);
+        let removed = 0;
+        if (value.isDirectory === true && Array.isArray(value.children)) {
+            removed += this._pruneDirectoryChildren(value.children, hashes);
+        }
+        if (value.type === 'core:directory') {
+            const candidates = [value.data?.children, value.children];
+            const visited = new Set();
+            for (const children of candidates) {
+                if (!Array.isArray(children) || visited.has(children)) continue;
+                visited.add(children);
+                removed += this._pruneDirectoryChildren(children, hashes);
+            }
+        }
+        for (const child of Object.values(value)) {
+            removed += this._pruneDirectoryManifests(child, hashes, seen);
+        }
+        return removed;
+    }
+
+    _pruneEntityLists(value, hashes, seen = new Set()) {
+        if (!value || typeof value !== 'object' || seen.has(value)) return 0;
+        seen.add(value);
+        let removed = 0;
+        for (const [key, child] of Object.entries(value)) {
+            if (key === 'entities' && Array.isArray(child)) {
+                for (let index = child.length - 1; index >= 0; index--) {
+                    const entity = child[index];
+                    if (entity?.type === 'core:file' && hashes.has(entity?.data?.hash)) {
+                        child.splice(index, 1);
+                        removed++;
+                    }
+                }
+            }
+            removed += this._pruneEntityLists(child, hashes, seen);
+        }
+        return removed;
+    }
+
+    _prefabHasStandaloneFile(prefab, hashes) {
+        if (prefab?.type === 'core:file' && hashes.has(prefab?.data?.hash)) return true;
+        return Array.isArray(prefab?.nodes) && prefab.nodes.some((node) =>
+            node?.type === 'core:file' && hashes.has(node?.data?.hash));
+    }
+
+    _prunePrefabDocument(document, hashes) {
+        const prefabs = [
+            ...(Array.isArray(document?.prefabs) ? document.prefabs : []),
+            ...(Array.isArray(document?.templates) ? document.templates : [])
+        ];
+        const removedIds = new Set(prefabs
+            .filter((prefab) => this._prefabHasStandaloneFile(prefab, hashes))
+            .map((prefab) => prefab?.id)
+            .filter(Boolean));
+        let removed = 0;
+        for (const key of ['prefabs', 'templates']) {
+            if (!Array.isArray(document?.[key])) continue;
+            const before = document[key].length;
+            document[key] = document[key].filter((prefab) =>
+                !removedIds.has(prefab?.id)
+                && !this._prefabHasStandaloneFile(prefab, hashes));
+            removed += before - document[key].length;
+        }
+        return removed + this._pruneDirectoryManifests(document, hashes);
+    }
+
+    _pruneStoredFileDocument(filename, document, hashes) {
+        if (!document || typeof document !== 'object') return 0;
+        if (filename.startsWith('object_templates_')) {
+            return this._prunePrefabDocument(document, hashes);
+        }
+        return this._pruneEntityLists(document, hashes)
+            + this._pruneDirectoryManifests(document, hashes);
+    }
+
+    async _removeMissingStoredReferences(hashes) {
+        const storage = this.grid.modules.get('core.storage')?.api;
+        if (typeof storage?.listFiles !== 'function' || typeof storage?.readFile !== 'function'
+            || typeof storage?.saveFile !== 'function') return 0;
+        const filenames = (await storage.listFiles()).filter((name) =>
+            name === 'space_state.json'
+            || /^object_templates_[A-Za-z0-9]*\.json$/.test(name)
+            || /^world_saves_[A-Za-z0-9]*\.json$/.test(name));
+        let removed = 0;
+        const spaces = this.grid.modules.get('core.spaces')?.manager;
+        const prefabs = this.grid.modules.get('core.inventory')?.templateManager;
+        for (const filename of filenames) {
+            const document = await storage.readFile(filename).catch(() => null);
+            const count = this._pruneStoredFileDocument(filename, document, hashes);
+            if (!count) continue;
+            const result = await storage.saveFile(filename, document);
+            if (result?.error) throw new Error(result.error);
+            removed += count;
+
+            // Keep live managers aligned with the exact document just written,
+            // otherwise a later ordinary save could resurrect the stale hash.
+            if (filename === 'space_state.json' && spaces) {
+                spaces.persistedState = document;
+                spaces._markPersistedStateMutation?.();
+            } else if (filename === spaces?._worldSavesFilename?.()) {
+                spaces.worldSaves = Array.isArray(document.saves) ? document.saves : [];
+                spaces.worldSavesLoaded = true;
+            } else if (filename === prefabs?._storeFilename?.()) {
+                prefabs.templates = Array.isArray(document.prefabs)
+                    ? document.prefabs
+                    : (Array.isArray(document.templates) ? document.templates : []);
+            }
+        }
+        return removed;
+    }
+
+    _removeMissingLiveReferences(hashes) {
+        const entitiesApi = this.grid.modules.get('core.entities')?.api;
+        const spacesApi = this.grid.modules.get('core.spaces')?.api;
+        const uiApi = this.grid.modules.get('core.ui')?.api;
+        const currentKey = this.grid.modules.get('core.users')?.api
+            ?.getCurrentUser?.()?.publicKey || null;
+        const activeIds = spacesApi?.getActiveEntityIds?.();
+        let removed = 0;
+        for (const entity of entitiesApi?.getAll?.() || []) {
+            if (activeIds instanceof Set && !activeIds.has(entity.id)) continue;
+            if (entity?.data?.owner && currentKey && entity.data.owner !== currentKey) continue;
+            if (entity?.type === 'core:file' && hashes.has(entity?.data?.hash)) {
+                const didRemove = typeof uiApi?.removeEntity === 'function'
+                    ? uiApi.removeEntity(entity.id, 'forget missing file')
+                    : entitiesApi?.remove?.(entity.id);
+                if (didRemove) removed++;
+                continue;
+            }
+            if (entity?.type !== 'core:directory') continue;
+            const sourceChildren = Array.isArray(entity.data?.children)
+                ? entity.data.children
+                : (Array.isArray(entity.children) ? entity.children : []);
+            const children = JSON.parse(JSON.stringify(sourceChildren));
+            const count = this._pruneDirectoryChildren(children, hashes);
+            if (!count) continue;
+            entity.setChildren?.(children);
+            if (!entity.setChildren && entity.data) entity.data.children = children;
+            entity._commitRoot?.();
+            removed += count;
+        }
+        return removed;
+    }
+
+    async _removeMissingGridReferences(hashes) {
+        if (!hashes?.size) return 0;
+        const stored = await this._removeMissingStoredReferences(hashes);
+        const live = this._removeMissingLiveReferences(hashes);
+        return stored + live;
+    }
+
     _fileDeletionPrompt(impact, scope = 'local') {
         const usageCount = impact.reduce((sum, file) => sum + file.usages.length, 0);
         const names = impact.map((file) => `“${file.name}”`).join(', ');
@@ -5356,7 +5578,7 @@ export class FileManager {
         const scopeText = scope === 'inventory'
             ? 'Placed objects and local file data will stay where they are.'
             : scope === 'missing'
-                ? 'Matching Inventory entries and Grid-managed local data will be removed. Space objects, Prefabs, and world saves stay in place and remain missing. This never deletes the original file outside Grid.'
+                ? 'Matching Inventory entries, removable space objects, Prefabs, world-save records, and Grid-managed local data will be removed. Unsupported asset attachments stay in place and remain missing. This never deletes the original file outside Grid.'
                 : 'This never deletes the original file outside Grid. The usages below will become missing until the file is recovered or downloaded again.';
         const lines = [heading, '', scopeText];
         if (usageCount) {
@@ -5415,11 +5637,27 @@ export class FileManager {
         const removedInventoryItems = scope === 'missing'
             ? await this._removeMissingInventoryReferences(removableHashes)
             : 0;
+        if (scope === 'missing') {
+            await this._removeMissingGridReferences(removableHashes);
+        }
+        const initialGridUsageCount = review.impact.reduce((sum, file) =>
+            sum + file.usages.filter((usage) => usage?.kind !== 'inventory').length, 0);
+        const remainingUsages = scope === 'missing'
+            ? (await Promise.all([...removableHashes].map((hash) =>
+                this.inspectFileUsage(hash))))
+                .flat()
+                .filter((usage) => usage?.kind !== 'inventory')
+            : [];
+        const removedGridReferences = scope === 'missing'
+            ? Math.max(0, initialGridUsageCount - remainingUsages.length)
+            : 0;
         const deleted = results.filter((result) => result.success && result.deleted).length;
         this._emit('storage-changed', { reason: 'local-delete', hashes: review.impact.map((file) => file.hash) });
         this._emit('local-files-deleted', {
             deleted,
             removedInventoryItems,
+            removedGridReferences,
+            remainingUsages,
             results,
             impact: review.impact
         });
@@ -5427,6 +5665,8 @@ export class FileManager {
             cancelled: false,
             deleted,
             removedInventoryItems,
+            removedGridReferences,
+            remainingUsages,
             results,
             impact: review.impact
         };
