@@ -3,7 +3,7 @@ import { configureModelLoaders } from './ModelAssetLoader.js';
 import { planUnpackForObject, unpackModelObject } from './ModelUnpack.js';
 
 export default {
-    async onLoad(grid) {
+    async onLoad(grid, ctx) {
         this.grid = grid;
         console.log('core.assets loading...');
 
@@ -21,6 +21,8 @@ export default {
             if (id === 'core.scene') this._configureModelLoaders?.();
         });
 
+        this._registerConsoleCommands(grid, ctx);
+
         // Bind API
         this.api.load = this.api.load.bind(this);
         this.api.get = this.api.get.bind(this);
@@ -33,6 +35,54 @@ export default {
 
     onReady() {
         this._configureModelLoaders?.();
+    },
+
+    _registerConsoleCommands(grid, ctx) {
+        const consoleApi = grid.modules.get('core.console')?.api;
+        if (!consoleApi?.registerCommand) return;
+        const say = (message, color = '#cbd5e1', level = 'log') =>
+            grid.modules.get('core.console')?.api?.log?.(message, color, level);
+
+        const selectedObjectId = () =>
+            grid.modules.get('core.ui')?.api?.getSelectedObjectIds?.()?.[0] || null;
+
+        const report = (plan) => {
+            for (const warning of plan.warnings || []) say(`  ${warning}`, '#fbbf24', 'warn');
+        };
+
+        const dispose = consoleApi.registerCommand('unpack', async (args) => {
+            const objectId = args[0] || selectedObjectId();
+            if (!objectId) {
+                say('Usage: unpack [objectId] [--preview] [--depth N]', '#67d8ef', 'info');
+                say('Select an object with a model, or pass its ID.', '#67d8ef', 'info');
+                return;
+            }
+
+            const depthFlag = args.indexOf('--depth');
+            const options = depthFlag >= 0 ? { maxDepth: Number(args[depthFlag + 1]) } : {};
+
+            try {
+                if (args.includes('--preview')) {
+                    const { plan } = await planUnpackForObject(grid, objectId, options);
+                    if (plan.blocked) {
+                        say(plan.blocked, '#ff7272', 'error');
+                        return;
+                    }
+                    say(`Unpacking would create ${plan.objectCount} objects.`, '#67d8ef', 'info');
+                    report(plan);
+                    return;
+                }
+
+                const result = await unpackModelObject(grid, objectId, options);
+                say(`Unpacked into ${result.objectCount} objects.`, '#4ade80');
+                report(result);
+            } catch (error) {
+                say(error?.message || String(error), '#ff7272', 'error');
+            }
+        }, 'unpack [objectId] [--preview] [--depth N] - turn a model into editable objects', {
+            owner: grid.moduleId
+        });
+        if (dispose) ctx?.use?.(dispose);
     },
 
     onUnload() {

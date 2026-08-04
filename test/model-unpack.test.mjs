@@ -211,6 +211,47 @@ test('a model over the object limit is refused before anything is built', async 
     disposeModelAsset(model);
 });
 
+test('core.assets registers an owner-scoped unpack command and hands back its disposer', async () => {
+    const assetsModule = (await import('../src/modules/core/assets/index.js')).default;
+    const commands = new Map();
+    const disposers = [];
+    const logged = [];
+    const grid = {
+        moduleId: 'core.assets',
+        modules: {
+            get: (id) => (id === 'core.console' ? {
+                api: {
+                    registerCommand(name, callback, help, options) {
+                        commands.set(name, { callback, help, options });
+                        return () => commands.delete(name);
+                    },
+                    log: (message) => logged.push(message)
+                }
+            } : null),
+            on() {}
+        }
+    };
+
+    await assetsModule.onLoad.call(assetsModule, grid, { use: (d) => disposers.push(d) });
+    try {
+        const command = commands.get('unpack');
+        assert.ok(command, 'the unpack command is registered');
+        assert.equal(command.options.owner, 'core.assets',
+            'an owner-scoped command is purged when its module unloads');
+        assert.equal(disposers.length, 1, 'the disposer must reach ctx.use()');
+
+        // With nothing selected and no argument, it explains itself instead of
+        // throwing or acting on an arbitrary object.
+        await command.callback([]);
+        assert.ok(logged.some((message) => /Usage: unpack/.test(message)));
+
+        disposers[0]();
+        assert.equal(commands.has('unpack'), false, 'the disposer removes the command');
+    } finally {
+        assetsModule.onUnload.call(assetsModule);
+    }
+});
+
 test('a disabled model component is not unpackable', async () => {
     const model = twoPartModel();
     const { grid, object } = makeGrid(model);

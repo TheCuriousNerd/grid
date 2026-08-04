@@ -73,8 +73,14 @@ colocated cannot be a `goto user` target; use `space visit` to enter their layer
 | `entity list [query]` | List entities by name, ID, type, owner, or tag. |
 | `entity info <id\|name>` | Print an entity's type, transform, visibility, layer status, owner, and tags. |
 | `entity counts` | Count live entities by type. |
+| `unpack [objectId] [--preview] [--depth N]` | Replace an object holding a Model component with the graph of objects that model describes. Acts on the current selection when no ID is given. `--preview` reports the object count and warnings without changing anything; `--depth N` promotes only N levels and keeps the rest inside the deepest objects. See [Model Graph](./MODEL_GRAPH.md). |
 
 `entities` is an alias for the entire `entity` command family.
+
+`unpack` is the one console command that creates many objects at once. It goes
+through the same permission-aware, atomic, single-undo-entry path as Prefab
+placement, and it refuses rather than partially building when a model would
+exceed the 256-object limit.
 
 The console intentionally does not expose raw delete, move, rename, or clone
 operations. Those mutations must remain permission-checked, undoable,
