@@ -188,9 +188,7 @@ export class WidgetManager {
                     : {}),
                 ...(widget.cornerSlot ? { cornerSlot: { ...widget.cornerSlot } } : {}),
                 ...(widget.groupLeadId ? { groupLeadId: widget.groupLeadId } : {}),
-                ...(widget.groupPopoutDirection !== 'auto'
-                    ? { groupPopoutDirection: widget.groupPopoutDirection }
-                    : {}),
+                ...this._groupPopoutLayout(widget),
                 ...(widget.movementLocked ? { movementLocked: true } : {})
             }));
         // A kind may be temporarily unavailable while modules reload. Keep its
@@ -398,9 +396,11 @@ export class WidgetManager {
         const groupLeadId = normalizeGroupLeadId(hasSavedLayout
             ? saved.groupLeadId
             : merged.groupLeadId);
-        const groupPopoutDirection = normalizeGroupPopoutDirection(hasSavedLayout
-            ? saved.groupPopoutDirection
-            : merged.groupPopoutDirection);
+        const groupPopoutDirection = groupLeadId
+            ? 'auto'
+            : normalizeGroupPopoutDirection(hasSavedLayout
+                ? saved.groupPopoutDirection
+                : merged.groupPopoutDirection);
         const movementLocked = saved.movementLocked ?? !!merged.movementLocked;
 
         const el = document.createElement('section');
@@ -569,6 +569,10 @@ export class WidgetManager {
         this.setVisible(id, visible, { persist: false, notify: false });
         this._persist(handle);
         this._syncGroups();
+        const restoredGroupRoot = handle.groupLeadId ? this.get(handle.groupLeadId) : null;
+        if (restoredGroupRoot && this._groupMembers(restoredGroupRoot).length) {
+            this._persist(restoredGroupRoot);
+        }
 
         try {
             merged.onCreate?.(handle);
@@ -1002,6 +1006,7 @@ export class WidgetManager {
         }
         for (const widget of moving) {
             widget.groupLeadId = target.id;
+            widget.groupPopoutDirection = 'auto';
             widget.cornerSlot = null;
             delete widget.el.dataset.cornerSlot;
             if (Number.isFinite(target.x) && Number.isFinite(target.y)) {
@@ -1040,7 +1045,11 @@ export class WidgetManager {
             this._clearGroupPresentation(widget);
             if (arrange) this._placeUngroupedWidget(widget, lead, 1);
             if (persist) this._persist(widget);
-            if (lead) this._refreshGroupLead(lead);
+            if (lead) {
+                if (!this._groupMembers(lead).length) lead.groupPopoutDirection = 'auto';
+                this._refreshGroupLead(lead);
+                if (persist) this._persist(lead);
+            }
         } else {
             this._closeGroup(widget);
             members.forEach((member, index) => {
@@ -1049,7 +1058,9 @@ export class WidgetManager {
                 if (arrange) this._placeUngroupedWidget(member, widget, index + 1);
                 if (persist) this._persist(member);
             });
+            widget.groupPopoutDirection = 'auto';
             this._refreshGroupLead(widget);
+            if (persist) this._persist(widget);
         }
 
         if (notify) {
@@ -1090,7 +1101,9 @@ export class WidgetManager {
             });
         }
         if (state.groupLeadId) widget.groupLeadId = normalizeGroupLeadId(state.groupLeadId);
-        widget.groupPopoutDirection = normalizeGroupPopoutDirection(state.groupPopoutDirection);
+        widget.groupPopoutDirection = widget.groupLeadId
+            ? 'auto'
+            : normalizeGroupPopoutDirection(state.groupPopoutDirection);
         this.setMovementLocked(widget.id, state.movementLocked ?? false, { persist: false, notify: false });
         this.setCollapsed(widget.id, state.collapsed ?? widget.collapsed, { persist: false });
         this.setVisible(widget.id, state.visible ?? widget.visible, { persist: false });
@@ -1176,6 +1189,13 @@ export class WidgetManager {
         return [...this.widgets.values()].filter((widget) =>
             widget !== lead && widget.groupLeadId === lead.id
         );
+    }
+
+    _groupPopoutLayout(widget) {
+        const direction = normalizeGroupPopoutDirection(widget?.groupPopoutDirection);
+        return direction !== 'auto' && !widget?.groupLeadId && this._groupMembers(widget).length
+            ? { groupPopoutDirection: direction }
+            : {};
     }
 
     _groupRoot(widget) {
@@ -1887,9 +1907,7 @@ export class WidgetManager {
                 : {}),
             ...(widget.cornerSlot ? { cornerSlot: { ...widget.cornerSlot } } : {}),
             ...(widget.groupLeadId ? { groupLeadId: widget.groupLeadId } : {}),
-            ...(widget.groupPopoutDirection !== 'auto'
-                ? { groupPopoutDirection: widget.groupPopoutDirection }
-                : {}),
+            ...this._groupPopoutLayout(widget),
             ...(widget.movementLocked ? { movementLocked: true } : {})
         };
         this.grid.modules.get('core.storage')?.api?.set?.(WIDGET_LAYOUT_KEY, this.layout);
@@ -1903,7 +1921,11 @@ export class WidgetManager {
                 const lead = this.get(widget.groupLeadId);
                 widget.groupLeadId = null;
                 this._clearGroupPresentation(widget);
-                if (lead) this._refreshGroupLead(lead);
+                if (lead) {
+                    if (!this._groupMembers(lead).length) lead.groupPopoutDirection = 'auto';
+                    this._refreshGroupLead(lead);
+                    this._persist(lead);
+                }
             } else if (this._groupMembers(widget).length) {
                 this.ungroupWidget(widget.id, { persist: true, notify: false, arrange: true });
             }
