@@ -177,7 +177,7 @@ export class Minimap {
                 label: 'Minimap',
                 description: 'A north-up view of nearby objects, files, and people.',
                 defaultPlacement: 'bottom-right',
-                defaultVisible: true,
+                defaultVisible: false,
                 configurable: true
             }
         );

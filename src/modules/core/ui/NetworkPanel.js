@@ -523,7 +523,7 @@ export class NetworkPanel {
                 label: 'Network status',
                 description: 'Connection health, latency, retry, and diagnostics.',
                 defaultPlacement: 'top-center',
-                defaultVisible: true
+                defaultVisible: false
             }
         );
 
@@ -535,15 +535,15 @@ export class NetworkPanel {
         this.updateStatusWidget();
     }
 
-    // Visibility follows the 'showNetworkWidget' user setting (Cyberdeck →
-    // Settings → Widgets, default on): applied once at boot, then live on toggle.
+    // Visibility follows the legacy 'showNetworkWidget' user setting when it
+    // has an explicit value, then the shared widget layout owns future choices.
     _applyWidgetSetting() {
         const storage = this.grid.modules.get('core.storage');
         storage?.api?.getUserSettings?.().then((settings) => {
             // One-time compatibility for installs that predate WidgetManager.
             // Once a layout entry exists, the manager's per-profile state wins.
             if (!this._hadStatusWidgetLayout) {
-                this.setWidgetVisible(settings?.showNetworkWidget !== false);
+                this.setWidgetVisible(settings?.showNetworkWidget === true);
             }
         }).catch(() => {});
 
