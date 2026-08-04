@@ -115,7 +115,13 @@ Use this decision order for user-visible space content:
    see or interact with the object. Put enough bounded, serializable fallback
    metadata in the entity data for a future generic placeholder renderer, but
    do not depend on that renderer until it exists. Never embed executable code,
-   secrets, or unbounded payloads as fallback metadata.
+   secrets, or unbounded payloads as fallback metadata. More importantly, do
+   not load an owned personal layer containing custom entities while their
+   provider is disabled, uninstalled, or broken: the current restore path omits
+   unknown types and can then persist the reduced layer, permanently removing
+   those records and their fallback metadata. Re-enable or reinstall the exact
+   provider before loading that layer. The planned placeholder renderer must
+   preserve opaque missing-type records before this warning can be relaxed.
 
 For example, a module can create authored content that remains a normal Grid
 object by attaching built-in component records at spawn time:

@@ -274,9 +274,12 @@ Important runtime boundaries:
 
 Start with [`public/modules/hello-grid.js`](./public/modules/hello-grid.js) and
 the current-runtime section of the [Extension API](./docs/EXTENSION_API.md).
-External modules are trusted, single-file ES modules today; the directory/ZIP
-package and permission-sandbox designs in the longer specifications are not
-implemented runtime contracts.
+Ordinary client-only external modules are trusted, single-file ES modules today.
+The supported package exception is a self-contained server add-on with validated
+client/server entries under `public/modules/<slug>/addon.json`; see
+[Self-contained server add-ons](./docs/EXTENSION_API.md#self-contained-server-add-ons).
+Broader directory/ZIP distribution and the permission-sandbox designs in the
+longer specifications are not implemented runtime contracts.
 
 For space content that should remain useful to people who do not have the
 module installed, compose registered `core:*` entity types with built-in
