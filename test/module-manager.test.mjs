@@ -90,6 +90,21 @@ test('loadOrReloadFromCode uses the rollback-aware reload path', async () => {
         'failed source reload restores the previous live definition');
 });
 
+test('reload lifecycle events identify transient unloads', async () => {
+    const manager = new ModuleManager({ profileManager: null });
+    const events = [];
+    manager.on('module:before-unload', (payload) => events.push(['before', payload]));
+    manager.on('module:unloaded', (payload) => events.push(['after', payload]));
+    await manager.loadModule('ext.reload-events', {});
+
+    await manager.reloadModule('ext.reload-events');
+
+    assert.deepEqual(events, [
+        ['before', { id: 'ext.reload-events', reloading: true }],
+        ['after', { id: 'ext.reload-events', reloading: true }]
+    ]);
+});
+
 test('external source rejects a core target before evaluating top-level code', async () => {
     const manager = new ModuleManager({ profileManager: null });
     delete globalThis.__coreSourceMustNotRun;

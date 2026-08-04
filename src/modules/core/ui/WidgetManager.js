@@ -78,6 +78,7 @@ export class WidgetManager {
         this._groupDropTarget = null;
         this._groupCloseTimer = null;
         this._openGroupLead = null;
+        this._reloadingOwners = new Set();
         this._destroyed = false;
     }
 
@@ -94,20 +95,31 @@ export class WidgetManager {
         }
         this.pendingWidgets = [...(previousState?.widgets || [])];
 
-        // A real module unload must not leave callable builders or live DOM
-        // behind. This listener is context-owned by core.ui and is renewed on
-        // every ui reload.
-        this.grid.modules.on?.('module:unloaded', ({ id }) => {
-            this.purgeByOwner(id);
+        // Context-owned registration disposers run between these lifecycle
+        // events. Remember reloads before disposal starts so removing a lead
+        // widget cannot persistently dissolve a group that its replacement
+        // will restore a moment later.
+        this.grid.modules.on?.('module:before-unload', ({ id, reloading } = {}) => {
+            if (id && reloading) this._reloadingOwners.add(id);
+        });
+        this.grid.modules.on?.('module:unloaded', ({ id, reloading } = {}) => {
+            const preserveGroups = !!reloading || this._reloadingOwners.has(id);
+            this.purgeByOwner(id, { preserveGroups });
+            this._reloadingOwners.delete(id);
         });
 
         this._onWindowResize = () => {
             for (const widget of this.widgets.values()) {
-                if (widget.groupLeadId) continue;
+                const liveLead = widget.groupLeadId ? this.get(widget.groupLeadId) : null;
+                if (liveLead && this._isGroupable(widget) && this._isGroupable(liveLead)) continue;
                 if (widget.cornerSlot) {
                     this._positionAtCornerSlot(widget);
                 } else if (Number.isFinite(widget.x) && Number.isFinite(widget.y)) {
-                    this.setPosition(widget.id, widget.x, widget.y, { persist: true, notify: false });
+                    this.setPosition(widget.id, widget.x, widget.y, {
+                        persist: true,
+                        notify: false,
+                        detachGroup: false
+                    });
                 }
             }
             for (const widget of this.widgets.values()) {
@@ -264,11 +276,13 @@ export class WidgetManager {
         };
     }
 
-    unregisterKind(kind) {
+    unregisterKind(kind, { preserveGroups = null } = {}) {
+        const entry = this.kinds.get(kind);
+        const shouldPreserveGroups = preserveGroups ?? this._reloadingOwners.has(entry?.owner);
         let removed = this.kinds.delete(kind);
         for (const widget of [...this.widgets.values()]) {
             if (widget.kind === kind) {
-                this._destroy(widget);
+                this._destroy(widget, { preserveGroups: shouldPreserveGroups });
                 removed = true;
             }
         }
@@ -281,13 +295,13 @@ export class WidgetManager {
         return this.purgeByOwner(owner);
     }
 
-    purgeByOwner(owner) {
+    purgeByOwner(owner, { preserveGroups = false } = {}) {
         if (!owner) return;
         for (const [kind, entry] of [...this.kinds]) {
-            if (entry.owner === owner) this.unregisterKind(kind);
+            if (entry.owner === owner) this.unregisterKind(kind, { preserveGroups });
         }
         for (const widget of [...this.widgets.values()]) {
-            if (widget.owner === owner) this._destroy(widget);
+            if (widget.owner === owner) this._destroy(widget, { preserveGroups });
         }
         this.pendingWidgets = this.pendingWidgets.filter((widget) => widget.owner !== owner);
     }
@@ -1117,6 +1131,7 @@ export class WidgetManager {
         }[direction];
         const step = config.step;
         members.forEach((member, index) => {
+            member.el.inert = !lead.el.classList.contains('grid-widget--group-open');
             member.el.classList.toggle('grid-widget--group-member', true);
             member.el.dataset.widgetGroup = lead.id;
             member.el.dataset.groupDirection = direction;
@@ -1223,6 +1238,7 @@ export class WidgetManager {
         lead._groupPreviousZIndex = lead.el.style.zIndex;
         lead.el.style.zIndex = String(++this.zCounter + 1000);
         this._groupMembers(lead).forEach((member, index) => {
+            member.el.inert = false;
             member.el.classList.toggle('grid-widget--group-open', true);
             member.el.style.zIndex = String(this.zCounter + 999 - index);
         });
@@ -1245,6 +1261,7 @@ export class WidgetManager {
             delete lead._groupPreviousZIndex;
         }
         for (const member of this._groupMembers(lead)) {
+            member.el.inert = true;
             member.el.classList.toggle('grid-widget--group-open', false);
             member.el.style.zIndex = '';
         }
@@ -1252,6 +1269,7 @@ export class WidgetManager {
     }
 
     _clearGroupPresentation(widget) {
+        widget.el.inert = false;
         widget.el.classList.toggle('grid-widget--group-member', false);
         widget.el.classList.toggle('grid-widget--group-open', false);
         delete widget.el.dataset.widgetGroup;
@@ -1271,11 +1289,18 @@ export class WidgetManager {
         }
         if (Number.isFinite(lead?.x) && Number.isFinite(lead?.y)) {
             const config = this._cornerConfig(widget);
-            this.setPosition(widget.id, lead.x + config.step * offset, lead.y, {
-                persist: false,
-                notify: false,
-                detachGroup: false
-            });
+            const vector = {
+                left: [-1, 0],
+                right: [1, 0],
+                up: [0, -1],
+                down: [0, 1]
+            }[this._groupDirection(lead)];
+            this.setPosition(
+                widget.id,
+                lead.x + vector[0] * config.step * offset,
+                lead.y + vector[1] * config.step * offset,
+                { persist: false, notify: false, detachGroup: false }
+            );
         }
     }
 
@@ -1468,7 +1493,7 @@ export class WidgetManager {
         state.widget.el.classList.remove('grid-widget--dragging');
         this._dragState = null;
         if (state.widget._options.cornerSnapping) {
-            this.snapToCorner(state.widget.id, { persist: false, notify, grouping: true });
+            this.snapToCorner(state.widget.id, { persist, notify, grouping: true });
         }
         if (persist) this._persist(state.widget);
         if (notify) {
@@ -1571,10 +1596,10 @@ export class WidgetManager {
         this.grid.modules.get('core.storage')?.api?.set?.(WIDGET_LAYOUT_KEY, this.layout);
     }
 
-    _destroy(widget, { notify = true } = {}) {
+    _destroy(widget, { notify = true, preserveGroups = false } = {}) {
         if (!this.widgets.has(widget.id)) return;
         if (this._dragState?.widget === widget) this._stopDrag({ persist: false, notify: false });
-        if (!this._destroyed) {
+        if (!this._destroyed && !preserveGroups) {
             if (widget.groupLeadId) {
                 const lead = this.get(widget.groupLeadId);
                 widget.groupLeadId = null;
@@ -1585,6 +1610,7 @@ export class WidgetManager {
             }
         }
         this.widgets.delete(widget.id);
+        if (!this._destroyed && preserveGroups) this._syncGroups();
         try {
             widget._options.onDestroy?.(widget);
         } catch (error) {

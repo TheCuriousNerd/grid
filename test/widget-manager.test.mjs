@@ -28,6 +28,12 @@ class FakeClassList {
         this._write(tokens);
     }
 
+    remove(...names) {
+        const tokens = this._tokens();
+        names.forEach((name) => tokens.delete(name));
+        this._write(tokens);
+    }
+
     contains(name) {
         return this._tokens().has(name);
     }
@@ -429,6 +435,7 @@ test('dropping one circular widget onto another creates a persistent inward-open
     assert.equal(member.groupLeadId, lead.id);
     assert.equal(lead.el.classList.contains('grid-widget--group-lead'), true);
     assert.equal(member.el.classList.contains('grid-widget--group-member'), true);
+    assert.equal(member.el.inert, true, 'closed group members leave the tab order');
     assert.equal(lead.el.dataset.groupDirection, 'up', 'a bottom group opens toward the center');
     assert.equal(lead._groupPreview.children.length, 1, 'the face previews its member icon');
     assert.deepEqual(harness.storage.get(WIDGET_LAYOUT_KEY)['circle-b'].groupLeadId, 'circle-a');
@@ -444,11 +451,13 @@ test('dropping one circular widget onto another creates a persistent inward-open
 
     lead.el.listeners.get('mouseenter')[0]();
     assert.equal(lead.el.getAttribute('aria-expanded'), 'true');
+    assert.equal(member.el.inert, false, 'opening the group restores member focusability');
     assert.equal(member.el.classList.contains('grid-widget--group-open'), true);
     assert.equal(member.el.style['--widget-group-x'], '0px');
     assert.equal(member.el.style['--widget-group-y'], '-58px');
     manager._closeGroup(lead);
     assert.equal(member.el.classList.contains('grid-widget--group-open'), false);
+    assert.equal(member.el.inert, true);
 
     member.el.listeners.get('contextmenu')[0]({
         clientX: 10, clientY: 20,
@@ -476,8 +485,113 @@ test('dropping one circular widget onto another creates a persistent inward-open
 
     assert.equal(restored.ungroupWidget(freshMember.id, { arrange: false }), true);
     assert.equal(freshMember.groupLeadId, null);
+    assert.equal(freshMember.el.inert, false, 'ungrouped widgets return to the tab order');
     assert.equal(freshLead.el.classList.contains('grid-widget--group-lead'), false);
     assert.equal(harness.storage.get(WIDGET_LAYOUT_KEY)['circle-b'].groupLeadId, undefined);
+});
+
+test('regrouping a dragged lead persists every member under the new lead', (t) => {
+    const harness = createHarness(t);
+    const manager = initManager(harness);
+    manager.layer.getBoundingClientRect = () => ({ left: 0, top: 0, width: 800, height: 600 });
+    manager.registerKind('example:regroup', ({ label }) => ({
+        chrome: 'bare',
+        content: label,
+        width: 48,
+        ariaLabel: label,
+        cornerSnapping: { size: 48, gap: 10, edge: 20 }
+    }), { owner: 'ext.regroup', singleton: false });
+
+    const firstLead = manager.create({ id: 'regroup-a', kind: 'example:regroup', params: { label: 'A' } });
+    const member = manager.create({ id: 'regroup-b', kind: 'example:regroup', params: { label: 'B' } });
+    const nextLead = manager.create({ id: 'regroup-c', kind: 'example:regroup', params: { label: 'C' } });
+    firstLead.setPosition(300, 300);
+    member.setPosition(300, 300);
+    assert.equal(manager.groupWidgets(member.id, firstLead.id), true);
+    nextLead.setPosition(300, 300);
+
+    manager._dragState = { widget: firstLead, move() {}, up() {} };
+    manager._stopDrag();
+
+    assert.equal(firstLead.groupLeadId, nextLead.id);
+    assert.equal(member.groupLeadId, nextLead.id);
+    assert.equal(harness.storage.get(WIDGET_LAYOUT_KEY)[member.id].groupLeadId, nextLead.id);
+});
+
+test('ungrouping a free group near the right edge spaces members inward', (t) => {
+    const harness = createHarness(t);
+    const manager = initManager(harness);
+    manager.layer.getBoundingClientRect = () => ({ left: 0, top: 0, width: 800, height: 600 });
+    manager.registerKind('example:right-edge', ({ label }) => ({
+        chrome: 'bare', content: label, width: 48, ariaLabel: label,
+        cornerSnapping: { size: 48, gap: 10, edge: 20 }
+    }), { owner: 'ext.right-edge', singleton: false });
+
+    const lead = manager.create({ id: 'right-lead', kind: 'example:right-edge', params: { label: 'L' } });
+    const first = manager.create({ id: 'right-first', kind: 'example:right-edge', params: { label: '1' } });
+    const second = manager.create({ id: 'right-second', kind: 'example:right-edge', params: { label: '2' } });
+    lead.setPosition(732, 276);
+    manager.groupWidgets(first.id, lead.id);
+    manager.groupWidgets(second.id, lead.id);
+
+    assert.equal(manager.ungroupWidget(lead.id), true);
+    assert.deepEqual([first.x, second.x], [674, 616]);
+    assert.ok(first.x < lead.x && second.x < first.x);
+});
+
+test('a temporarily missing group lead does not prevent resize clamping', (t) => {
+    const harness = createHarness(t, {
+        orphan: {
+            visible: true, collapsed: false, placement: 'top-right', order: 0,
+            x: 900, y: 700, groupLeadId: 'reloading-lead'
+        }
+    });
+    const manager = initManager(harness);
+    manager.layer.getBoundingClientRect = () => ({ left: 0, top: 0, width: 800, height: 600 });
+    manager.registerKind('example:orphan', () => ({
+        chrome: 'bare', content: 'O', width: 48, ariaLabel: 'Orphan',
+        cornerSnapping: { size: 48, gap: 10, edge: 20 }
+    }), { owner: 'ext.orphan' });
+    const orphan = manager.create({ id: 'orphan', kind: 'example:orphan' });
+    orphan.el.getBoundingClientRect = () => ({ width: 48, height: 48 });
+
+    manager._onWindowResize();
+
+    assert.deepEqual([orphan.x, orphan.y], [752, 552]);
+    assert.equal(orphan.groupLeadId, 'reloading-lead');
+});
+
+test('a lead module reload preserves and restores cross-owner group membership', (t) => {
+    const harness = createHarness(t);
+    const manager = initManager(harness);
+    manager.layer.getBoundingClientRect = () => ({ left: 0, top: 0, width: 800, height: 600 });
+    const build = ({ label }) => ({
+        chrome: 'bare', content: label, width: 48, ariaLabel: label,
+        cornerSnapping: { size: 48, gap: 10, edge: 20 }
+    });
+    manager.registerKind('example:reload-lead', build, { owner: 'ext.lead' });
+    manager.registerKind('example:reload-member', build, { owner: 'ext.member' });
+    const lead = manager.create({ id: 'reload-lead', kind: 'example:reload-lead', params: { label: 'L' } });
+    const member = manager.create({ id: 'reload-member', kind: 'example:reload-member', params: { label: 'M' } });
+    lead.setPosition(300, 300);
+    member.setPosition(300, 300);
+    manager.groupWidgets(member.id, lead.id);
+
+    harness.grid.modules.emit('module:before-unload', { id: 'ext.lead', reloading: true });
+    manager.unregisterKind('example:reload-lead');
+    harness.grid.modules.emit('module:unloaded', { id: 'ext.lead', reloading: true });
+
+    assert.equal(member.groupLeadId, lead.id);
+    assert.equal(member.el.inert, false, 'the member is usable while its lead is absent');
+    assert.equal(harness.storage.get(WIDGET_LAYOUT_KEY)[member.id].groupLeadId, lead.id);
+
+    manager.registerKind('example:reload-lead', build, { owner: 'ext.lead' });
+    const restoredLead = manager.create({
+        id: 'reload-lead', kind: 'example:reload-lead', params: { label: 'L' }
+    });
+    assert.equal(member.groupLeadId, restoredLead.id);
+    assert.equal(restoredLead.el.classList.contains('grid-widget--group-lead'), true);
+    assert.equal(member.el.inert, true);
 });
 
 test('hot-reload capture and restore rebuilds one fresh foreign widget', (t) => {
