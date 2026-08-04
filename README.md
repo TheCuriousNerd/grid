@@ -359,6 +359,7 @@ specifications and intentionally describe more than the current runtime.
 |---|---|---|
 | [Local Profiles and Data](./docs/PROFILES.md) | Current runtime | Profile vaults, guests, data boundaries, backups, migration, signed chat |
 | [Objects and Components](./docs/OBJECT_COMPONENTS.md) | Current runtime | Object/space components, editor, behaviors, Prefabs, persistence |
+| [Model Graph](./docs/MODEL_GRAPH.md) | Partly implemented | Component-native 3D model import: node addressing, unpack planning, export |
 | [WebXR](./docs/WEBXR.md) | Initial runtime slice | Vision Pro gaze-and-pinch, Quest hands/controllers, session lifecycle, object grabbing, current limits |
 | [Flatland Mode](./docs/FLATLAND.md) | Initial runtime slice | Viewer-local orthographic navigation, grounded presence, presentation policy, and staged implementation |
 | [VFX and Shader Architecture](./docs/VFX_AND_SHADERS.md) | Current runtime | Particle, material-shader, and camera-effect contracts and safety boundaries |

@@ -1,9 +1,12 @@
 # Model Graph — component-native 3D model import
 
-Status: **design / in progress**. This document is the working plan for giving an
-imported 3D model a first-class equivalent in Grid's object and component system.
-Sections marked *Planned* are not implemented yet; sections marked *Current* describe
-behavior that exists on `main` today.
+Status: **in progress**. This document describes giving an imported 3D model a
+first-class equivalent in Grid's object and component system.
+
+Implemented so far: node addressing, the graph description, per-node asset leases, the
+`model-node` component, the unpack planner, and the `core:group` object type. Not yet
+wired: the action that runs a plan against the world, the inspector tree, and export.
+The "Phases" section at the end says which is which.
 
 ## The problem
 
@@ -52,46 +55,102 @@ Grid already has two pieces this work builds on directly:
 
 ## The missing primitive
 
-Nothing in Grid can reference *part* of a model asset. The `model` component's `asset`
+Nothing in Grid could reference *part* of a model asset. The `model` component's `asset`
 property is a whole-file manifest, and `allowMultiple` is `false`. Mapping N glTF nodes
 onto N Grid objects with today's components would mean each object re-instantiating the
 entire file.
 
-*Planned:* a **`model-node`** component — the sub-asset addressing primitive.
+The **`model-node`** component is the sub-asset addressing primitive
+(`src/modules/core/components/builtins/ModelNodeComponent.js`):
 
 ```jsonc
 {
   "type": "model-node",
   "properties": {
     "asset": { "hash": "…", "name": "chair.glb" },  // same manifest shape as `model`
-    "nodePath": "Armature[0]/Seat[2]",              // childPath() form, stable
-    "includeDescendants": false,
-    "importId": "…"                                 // groups nodes from one unpack
+    "nodePath": "Armature[0]/Seat[2]",
+    "nodeName": "Seat",                             // recorded, so a swapped asset shows up
+    "includeDescendants": false
   }
 }
 ```
 
-Its runtime acquires the same reference-counted lease as `model`, so one parse serves
-every object from that file, and clones **only** the addressed subtree rather than the
-whole model. The node's transform inside the model is baked into the Grid object's own
-transform at unpack time and the cloned node is reset to identity, so moving the Grid
-object moves that part of the model and nothing else.
+Its runtime acquires a lease from the same reference-counted template cache as `model`
+(`AssetManager.acquireModelAssetNode`), so one parse and one copy of the file's geometry
+and textures serve every object taken from it, and it clones **only** the addressed
+subtree. The node's placement inside the model is baked into the Grid object's own
+transform at unpack time and the clone is reset to identity, so dragging the object moves
+that part of the model and nothing else.
+
+Every `model-node` record stores the same asset hash. Per-node uploads are not an option:
+they would defeat content-address dedup, multiply the transfer and share-capability
+surface, and break blob GC retention, which finds live hashes by deep-walking for a field
+named `hash`.
+
+### Node addressing
+
+A node's address is a path measured from the parsed model root — one
+`Name[siblingIndex]` step per level, `''` for the root itself:
+
+```
+Armature[0]/Torso[1]/LeftArm[0]
+```
+
+The material-slot scheme in `RenderFeatureManager` could not be reused. It walks up while
+a parent exists, so for model content it measures from the live *scene* root and embeds
+Grid's own wrapper groups; its ids change when a component is recreated or a sibling is
+added. A path measured from the parsed root is a property of the file rather than of the
+scene, so every lease agrees on it, it survives save and reload, it reads back against the
+source file, and it can still resolve after re-exporting from Blender when node names are
+stable. A path that no longer matches resolves to `null` rather than to a neighbour, so a
+replaced asset surfaces as an error instead of silently wrong geometry.
+
+### Cohesion islands
+
+Some subtrees cannot be split into separate objects. `describeModelGraph` reports them as
+islands; each becomes one object holding its whole subtree. Three structural causes:
+
+- **Skinning.** A clone that leaves its bones behind points at the *template's* bones, and
+  the template is never in a scene, so the mesh would hold its bind pose forever. The
+  skinned mesh and every bone of its skeleton stay together.
+- **Animation.** Clip tracks resolve by node name within one `AnimationMixer` root, so
+  every node a clip drives stays with that clip's other targets.
+- **Mirroring.** `attachmentPropertiesForLocalMatrix` rejects negative and near-zero
+  scale, and glTF uses negative scale for mirroring routinely. A mirrored node stays
+  inside its parent rather than becoming an object that could not represent its own
+  transform.
+
+Nested islands collapse into the outermost one. A retained subtree carries the parsed
+root's clips on its own root, which is what lets the existing `model-animation` component
+drive an island without modification — it finds its mixer source by looking for the
+nearest node with a non-empty `.animations`.
 
 ## Concept mapping
 
 | Source (glTF / Three.js) | Grid equivalent | Status |
 |---|---|---|
-| Node hierarchy | Object graph joined by `parent-attachment` | exists |
-| Transform (TRS, incl. shear) | `parent-attachment` local TRS + exact `localMatrix` fallback | exists |
-| Mesh / primitive | `model-node` component | **new** |
-| Empty / armature root / collection | `core:group` transform-only object type | **new** |
-| Material | `material-surface` override + `mesh-renderer` material slots | needs extension (override layer, not an absolute material) |
-| `KHR_lights_punctual` light | `render-light` / `light` component | needs extension (intensity unit conversion) |
-| Camera (perspective / orthographic) | `camera` component | exists |
-| Animation clip | `model-animation` on the retained root | constrained — see below |
-| Skinned mesh + skeleton | one atomic `model-node` subtree | constrained — see below |
-| Morph targets | carried inside the atomic subtree | not individually editable |
-| Grid components with no glTF meaning | glTF `extras` on export | **new** |
+| Node hierarchy | object graph joined by `parent-attachment` | done |
+| Transform (TRS, incl. shear) | `parent-attachment` local TRS + exact `localMatrix` fallback | done |
+| Mesh / primitive | `model-node` component | done |
+| Empty / armature root / collection | `core:group` transform-only object type | done |
+| `KHR_lights_punctual` light | `light` component, aimed down the node's own -Z | done, clamped |
+| Camera (perspective / orthographic) | `camera` component | done, lossy for orthographic |
+| Animation clip | `model-animation` on the retained island root | done, constrained |
+| Skinned mesh + skeleton | one island, kept whole | done, constrained |
+| Morph targets | carried inside the island | not individually editable |
+| Material | `material-surface` override + `mesh-renderer` material slots | partial — see below |
+| Grid components with no glTF meaning | glTF `extras` on export | not started |
+
+**Lights** are clamped to Grid's `intensity` maximum of 100, and the plan reports every
+clamp. `GLTFLoader` writes candela and lux values that routinely exceed that, so an
+unpacked sun looks dimmer than authored until the schema's range is revisited.
+
+**Materials** are the weakest part of the mapping and are deliberately unfinished.
+`material-surface` is an *override* layer, not a material definition: it multiplies the
+authored colour rather than setting an absolute base colour, folds emissive strength into
+the emissive colour, is `allowMultiple: false`, and has no per-slot selector. It therefore
+cannot express a glTF PBR record, and a faithful round trip needs a new per-slot material
+component rather than an extension of that one.
 
 ## Default behavior
 
@@ -116,46 +175,53 @@ that reports the resulting object count before anything is spawned.
 
 These are limits of the approach, not bugs to fix later:
 
-- **Skinned meshes cannot be split.** A `SkinnedMesh` is valid only alongside its
-  skeleton, which `SkeletonUtils.clone` preserves by cloning a whole root. Any subtree
-  containing skinning is promoted as one atomic object; its bones are not individually
-  promoted.
-- **Unpacking a node removes it from the model's animation.** Clip tracks bind by node
-  name within one `AnimationMixer` root. By default, unpack refuses to promote nodes
-  targeted by an animation track, and says so.
-- **Negative scale is rejected today.** `attachmentPropertiesForLocalMatrix` refuses
-  mirrored and near-zero scale (`ParentAttachmentComponent.js:177-185`), and glTF uses
-  negative scale for mirroring routinely. Those nodes stay inside their parent's atomic
-  subtree until that restriction is revisited.
-- **Round-trip is lossy.** Grid components with no glTF meaning (behaviors, triggers,
-  physics, interaction) are written to `extras`, which other tools ignore. Material
-  fidelity is bounded by what `material-surface` can express as an override.
+- **Islands stay whole.** Skinning, animation binding, and mirrored transforms each make a
+  subtree indivisible, for the reasons above. Their interiors are not individually
+  editable as Grid objects.
+- **Round-trip is lossy.** Grid components with no glTF meaning (behaviours, triggers,
+  physics, interaction) have nowhere to go but `extras`, which other tools ignore.
+  `GLTFExporter` in Three 0.160 also refuses `ShaderMaterial` outright, re-encodes KTX2
+  textures through a live `WebGLRenderer` as PNG, and cannot write Draco or meshopt. An
+  export UI has to report unexportable materials rather than emit a quietly wrong file.
 - **The prefab format discards unknown fields.** `normalizePrefabDefinition` is a
-  whitelist; per-node model provenance has to be carried inside node `data` (which is
-  opaque JSON) rather than as a new definition field.
+  whitelist, so per-node model provenance has to ride inside node `data` (opaque JSON)
+  rather than as a new definition field.
+- **256 objects is a hard ceiling.** It is enforced in four separate places. Unpacking a
+  large scene means unpacking part of it, or limiting depth.
 
 ## Phases
 
-**Phase 1 — see the structure.** A Model Graph outliner in the component inspector: the
-parsed hierarchy as a tree with node kinds, mesh/vertex counts, material names, and clip
-list. Read-only, plus per-node visibility. Ships on its own and is the diagnostic
-surface everything later depends on.
+**Done — addressing and description.** `ModelGraph.js`: node paths, the serializable
+graph description (hierarchy, meshes, materials, lights, cameras, glTF extras, clip
+targets), and cohesion islands. `ModelAssetLoader.cloneModelAssetNode` and
+`AssetManager.acquireModelAssetNode` / `describeModelAsset`.
 
-**Phase 2 — `model-node` component.** Sub-asset addressing with subtree-only cloning and
-shared leases. Attachable by hand; not yet produced automatically.
+**Done — `model-node` component.** Sub-asset addressing with subtree-only cloning over a
+shared lease. Attachable by hand today.
 
-**Phase 3 — Unpack.** Walk the parsed graph, classify nodes (mesh / light / camera /
-empty / atomic-skinned), emit a parent-first record list, spawn through
-`spawnEntityGraphFromData` as one undo entry. Adds the `core:group` object type.
+**Done — unpack planning.** `ModelUnpackPlan.planModelUnpack` turns a graph into a prefab
+v2 definition plus the warnings to show first, or refuses with a count. Adds `core:group`.
 
-**Phase 4 — Export.** Rebuild an `Object3D` from the object graph and run
-`GLTFExporter`, writing a `.glb` blob through `core.files` with Grid component records
-in `extras`.
+**Next — running the plan.** A permission-gated action that places the planned definition
+and removes the source object as one undo entry. This is the piece that makes unpack
+reachable from the UI; the placement machinery it needs already exists in the prefab path.
+
+**Next — the model graph inspector.** The parsed hierarchy as a tree, with node kinds,
+counts, materials, clips, and which nodes are islands and why.
+
+**Next — export.** Rebuild an `Object3D` from the object graph — Grid's scene is flat and
+entity meshes carry hit proxies, gizmos, and name tags, so neither the scene nor an entity
+mesh can be handed to an exporter directly — then run a dynamically imported
+`GLTFExporter` and write the `.glb` through `core.files`.
 
 ## Verification
 
-Per `AGENTS.md`: `npm run test:components`, `npm run test:prefabs`, `npm run
-test:objects`, `npm run test:spaces`, plus `npm run build`. Every new registry
-registration is paired with its `ctx.use()` disposer and survives two consecutive
-reloads of its owner and of `core.ui`, `core.scene`, and `core.entities`. Unpack of a
-real multi-node Blender export is exercised in the running app.
+Per `AGENTS.md`: `npm run test:components`, `test:prefabs`, `test:objects`, `test:spaces`,
+`test:files`, `test:inventory`, plus `npm run build` and `npm run smoke:test`. Every new
+registry registration is paired with its `ctx.use()` disposer and survives two consecutive
+reloads of its owner and of `core.ui`, `core.scene`, and `core.entities`.
+
+Two things unit tests cannot cover here, and which must be exercised in the running app
+before this is called finished: unpacking a real multi-node Blender export, and
+`GLTFExporter`, which cannot run under `node --test` at all because it constructs a
+`FileReader` on both its GLB and JSON paths.
