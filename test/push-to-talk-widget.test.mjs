@@ -819,14 +819,24 @@ test('the button picks up core.voice when it loads after core.ui', async (t) => 
     // finds nothing at all.
     const h = harness(t, { voice: null });
     await flush();
-    assert.equal(h.button().disabled, true);
+    assert.equal(h.button().disabled, false,
+        'native disabling must not suppress the mousedown used to drag the launcher');
+    assert.equal(h.button().getAttribute('aria-disabled'), 'true');
     assert.match(h.button().title, /unavailable/);
+
+    h.handle().el._rect = { left: 500, top: 500, width: 48, height: 48 };
+    h.press({ clientX: 500, clientY: 500 });
+    h.move(400, 300);
+    h.release();
+    assert.deepEqual([h.handle().x, h.handle().y], [400, 300],
+        'the inactive launcher remains movable while voice is unavailable');
 
     const voice = fakeVoice({ enabled: true });
     h.voiceRef.api = voice;
     h.grid.modules.emit('module:loaded', { id: 'core.voice' });
 
     assert.equal(h.button().disabled, false);
+    assert.equal(h.button().getAttribute('aria-disabled'), 'false');
     assert.equal(h.button().classList.contains('grid-ptt--open'), true);
 
     // And the freshly bound handlers are live, not a second stale set.

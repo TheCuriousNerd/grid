@@ -146,6 +146,7 @@ test('the managed WebXR widget directly toggles immersion and reflects session s
         index: 3
     });
     assert.equal(definition.content.attributes.get('aria-label'), 'Enter WebXR');
+    assert.equal(definition.content.attributes.get('aria-disabled'), 'false');
     assert.equal(definition.content.attributes.get('aria-pressed'), 'false');
     definition.content.listeners.get('click')({});
     assert.equal(toggleCalls, 1);
@@ -156,6 +157,7 @@ test('the managed WebXR widget directly toggles immersion and reflects session s
     assert.equal(definition.content.attributes.get('aria-label'), 'Exit WebXR');
     assert.equal(definition.content.attributes.get('aria-pressed'), 'true');
     assert.equal(definition.content.disabled, false);
+    assert.equal(definition.content.attributes.get('aria-disabled'), 'false');
 
     status.presenting = false;
     status.supported = false;
@@ -165,7 +167,16 @@ test('the managed WebXR widget directly toggles immersion and reflects session s
         definition.content.attributes.get('aria-label'),
         'Immersive WebXR is unavailable on this device'
     );
-    assert.equal(definition.content.disabled, true);
+    assert.equal(definition.content.disabled, false,
+        'native disabled must stay off so the unavailable launcher still receives drag events');
+    assert.equal(definition.content.attributes.get('aria-disabled'), 'true');
+    let prevented = 0;
+    definition.content.listeners.get('click')({
+        preventDefault() { prevented++; },
+        stopPropagation() {}
+    });
+    assert.equal(prevented, 1);
+    assert.equal(toggleCalls, 1, 'an unavailable launcher remains non-actionable when clicked');
 
     definition.contextMenuItems(instance._launcherWidget)[0].action();
     assert.equal(hidden, 1);

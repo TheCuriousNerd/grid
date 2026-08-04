@@ -216,7 +216,12 @@ export class PushToTalkWidget {
                     : (state.muted ? 'Muted — click to unmute' : 'Click to mute');
         button.title = `${label}\nRight-click for options`;
         button.setAttribute('aria-label', label);
-        button.disabled = !state.available;
+        // Keep the native button enabled so an unavailable launcher still
+        // emits mousedown and can be moved (including when it is promoted to
+        // the face of a temporarily hidden widget group). aria-disabled
+        // exposes the inactive action without disabling the drag surface.
+        button.disabled = false;
+        button.setAttribute('aria-disabled', String(!state.available));
 
         this._ensureMeterLoop();
     }
@@ -544,9 +549,10 @@ export class PushToTalkWidget {
                 cursor: pointer;
                 transition: border-color 120ms ease, transform 120ms ease;
             }
-            .grid-ptt:hover { border-color: rgba(255, 255, 255, 0.34); transform: translateY(-1px); }
+            .grid-ptt:hover:not([aria-disabled="true"]) { border-color: rgba(255, 255, 255, 0.34); transform: translateY(-1px); }
             .grid-ptt:focus-visible { outline: 2px solid #818cf8; outline-offset: 3px; }
-            .grid-ptt:disabled { cursor: default; opacity: 0.5; }
+            .grid-ptt[aria-disabled="true"] { cursor: grab; opacity: 0.5; }
+            .grid-ptt[aria-disabled="true"]:active { cursor: grabbing; }
             .grid-widget--dragging .grid-ptt { cursor: grabbing; transform: none; }
 
             .grid-ptt__glyph { font-size: 19px; line-height: 1; pointer-events: none; }
