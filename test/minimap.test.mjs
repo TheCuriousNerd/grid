@@ -319,6 +319,7 @@ test('minimap registers one configurable widget and skips canvas work while hidd
     assert.equal(widgetManager.entry.kind, MINIMAP_WIDGET_KIND);
     assert.equal(widgetManager.entry.options.configurable, true);
     assert.equal(widgetManager.entry.options.defaultPlacement, 'bottom-right');
+    assert.equal(widgetManager.entry.options.defaultVisible, false);
     assert.equal(widgetManager.widget.id, MINIMAP_WIDGET_ID);
     assert.equal(context.calls.clearRect, 1);
     assert.deepEqual(context.calls.setTransform.at(-1), [2, 0, 0, 2, 0, 0]);
