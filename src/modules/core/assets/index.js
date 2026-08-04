@@ -24,6 +24,8 @@ export default {
         this.api.load = this.api.load.bind(this);
         this.api.get = this.api.get.bind(this);
         this.api.acquireModelAsset = this.api.acquireModelAsset.bind(this);
+        this.api.acquireModelAssetNode = this.api.acquireModelAssetNode.bind(this);
+        this.api.describeModelAsset = this.api.describeModelAsset.bind(this);
     },
 
     onReady() {
@@ -49,6 +51,18 @@ export default {
         // the model component/runtime no longer needs its cloned scene graph.
         async acquireModelAsset(assetKey, blob, meta = {}) {
             return await this.manager.acquireModelAsset(assetKey, blob, meta);
+        },
+
+        // Same lease contract, but the clone holds only the addressed node of
+        // the model. Every node of one asset shares a single parsed template.
+        async acquireModelAssetNode(assetKey, blob, meta = {}, options = {}) {
+            return await this.manager.acquireModelAssetNode(assetKey, blob, meta, options);
+        },
+
+        // Serializable description of a model's node hierarchy, meshes,
+        // materials, lights, cameras, and animation clip targets.
+        async describeModelAsset(assetKey, blob, meta = {}) {
+            return await this.manager.describeModelAsset(assetKey, blob, meta);
         }
     }
 };
