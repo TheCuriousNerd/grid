@@ -15,6 +15,7 @@ import SceneModule, {
     normalizeSceneGrid,
     normalizeSceneLighting,
     resolveWalkRuntimeState,
+    updateLiveEquirectangularBackgroundTransform,
     WALK_GRAVITY,
     WALK_JUMP_SPEED,
     WALK_MAX_PHYSICS_DELTA
@@ -433,6 +434,38 @@ test('live equirectangular backgrounds bypass the cached scene background path',
         false
     );
     assert.equal(disposeCalls, 0, 'the live surface borrows rather than disposes the texture');
+});
+
+test('live skyboxes fill orthographic views without following camera rotation', () => {
+    const surface = createLiveEquirectangularBackground();
+    const camera = new THREE.OrthographicCamera(-20, 20, 10, -10, 0.1, 1000);
+    camera.position.set(12, 250, -8);
+    camera.rotation.set(-Math.PI / 2, 0.4, 0.2);
+    camera.updateMatrixWorld(true);
+
+    assert.equal(updateLiveEquirectangularBackgroundTransform(surface, camera), true);
+    const position = new THREE.Vector3();
+    const orientation = new THREE.Quaternion();
+    const scale = new THREE.Vector3();
+    surface.matrixWorld.decompose(position, orientation, scale);
+    assert.deepEqual(position.toArray(), camera.position.toArray(),
+        'the depth surface stays around the active lens');
+    assert.deepEqual(scale.toArray(), [80, 80, 80],
+        'the unit cube expands beyond the full 40x20 orthographic viewport');
+    assert.ok(1 - Math.abs(orientation.w) < 1e-12,
+        'pan and camera rotation do not rotate the world-axis panorama');
+
+    const perspective = new THREE.PerspectiveCamera(75, 2, 0.1, 1000);
+    perspective.position.set(-3, 4, 9);
+    perspective.updateMatrixWorld(true);
+    assert.equal(updateLiveEquirectangularBackgroundTransform(surface, perspective), true);
+    surface.matrixWorld.decompose(position, orientation, scale);
+    assert.deepEqual(position.toArray(), perspective.position.toArray());
+    assert.deepEqual(scale.toArray(), [1, 1, 1],
+        'returning to a perspective camera clears the Flatland-only scale');
+
+    surface.geometry.dispose();
+    surface.material.dispose();
 });
 
 test('grid ownership composes lines, underlay, and a borrowed texture and rejects stale cleanup', () => {

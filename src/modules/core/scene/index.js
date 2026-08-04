@@ -207,6 +207,35 @@ export const MIN_SCENE_GRID_TILES = 1;
 export const MAX_SCENE_GRID_TILES = 500;
 
 /**
+ * Keep the live skybox world-axis aligned while making its camera-centered
+ * depth surface large enough for the active projection.
+ *
+ * A unit cube surrounds a perspective camera without exposing its finite
+ * geometry, but an orthographic camera projects that cube as a literal 1x1
+ * square. Scale the cube from the visible orthographic span so every parallel
+ * camera ray still intersects it. Translation remains a depth implementation
+ * detail; equirectangular sampling uses the unrotated world direction.
+ */
+export function updateLiveEquirectangularBackgroundTransform(mesh, camera) {
+    if (!mesh?.matrixWorld || !camera?.matrixWorld) return false;
+    let size = 1;
+    if (camera.isOrthographicCamera) {
+        const zoom = Number.isFinite(Number(camera.zoom)) && Number(camera.zoom) > 0
+            ? Number(camera.zoom)
+            : 1;
+        const width = Math.abs(Number(camera.right) - Number(camera.left)) / zoom;
+        const height = Math.abs(Number(camera.top) - Number(camera.bottom)) / zoom;
+        // The geometry spans -0.5..0.5. Doubling the largest visible span
+        // leaves one full viewport span on either side of the camera center,
+        // including rotated orthographic cameras and viewport edge rounding.
+        size = Math.max(1, width, height) * 2;
+    }
+    mesh.matrixWorld.makeScale(size, size, size);
+    mesh.matrixWorld.copyPosition(camera.matrixWorld);
+    return true;
+}
+
+/**
  * Create the scene-owned surface used for live equirectangular media.
  *
  * Three r160 converts an EquirectangularReflectionMapping background to a
@@ -285,9 +314,7 @@ export function createLiveEquirectangularBackground() {
     mesh.raycast = () => {};
     mesh.layers.enableAll();
     mesh.onBeforeRender = function onBeforeLiveBackgroundRender(renderer, scene, camera) {
-        // Match Three's built-in background behavior: translation follows the
-        // active camera while direction sampling remains rotation-independent.
-        this.matrixWorld.copyPosition(camera.matrixWorld);
+        updateLiveEquirectangularBackgroundTransform(this, camera);
     };
     return mesh;
 }
