@@ -391,6 +391,95 @@ test('widgets persist free positions and expose movement locking from right clic
     });
 });
 
+test('dropping one circular widget onto another creates a persistent inward-opening group', (t) => {
+    const harness = createHarness(t);
+    const manager = initManager(harness);
+    manager.layer.getBoundingClientRect = () => ({ left: 0, top: 0, width: 800, height: 600 });
+
+    const buildCircle = (label) => {
+        const button = harness.document.createElement('button');
+        button.textContent = label;
+        return {
+            chrome: 'bare',
+            content: button,
+            width: 48,
+            ariaLabel: label,
+            cornerSnapping: { size: 48, gap: 10, edge: 20 }
+        };
+    };
+    manager.registerKind('example:circle', ({ label }) => buildCircle(label), {
+        owner: 'ext.circles',
+        singleton: false
+    });
+
+    const lead = manager.create({
+        id: 'circle-a',
+        kind: 'example:circle',
+        params: { label: 'A' }
+    });
+    const member = manager.create({
+        id: 'circle-b',
+        kind: 'example:circle',
+        params: { label: 'B' }
+    });
+    lead.setPosition(376, 530);
+    member.setPosition(376, 530);
+
+    assert.equal(member.snapToCorner({ grouping: true }), true);
+    assert.equal(member.groupLeadId, lead.id);
+    assert.equal(lead.el.classList.contains('grid-widget--group-lead'), true);
+    assert.equal(member.el.classList.contains('grid-widget--group-member'), true);
+    assert.equal(lead.el.dataset.groupDirection, 'up', 'a bottom group opens toward the center');
+    assert.equal(lead._groupPreview.children.length, 1, 'the face previews its member icon');
+    assert.deepEqual(harness.storage.get(WIDGET_LAYOUT_KEY)['circle-b'].groupLeadId, 'circle-a');
+
+    lead.setPosition(20, 276);
+    assert.equal(lead.el.dataset.groupDirection, 'right');
+    lead.setPosition(732, 276);
+    assert.equal(lead.el.dataset.groupDirection, 'left');
+    lead.setPosition(376, 20);
+    assert.equal(lead.el.dataset.groupDirection, 'down');
+    lead.setPosition(376, 530);
+    assert.equal(lead.el.dataset.groupDirection, 'up');
+
+    lead.el.listeners.get('mouseenter')[0]();
+    assert.equal(lead.el.getAttribute('aria-expanded'), 'true');
+    assert.equal(member.el.classList.contains('grid-widget--group-open'), true);
+    assert.equal(member.el.style['--widget-group-x'], '0px');
+    assert.equal(member.el.style['--widget-group-y'], '-58px');
+    manager._closeGroup(lead);
+    assert.equal(member.el.classList.contains('grid-widget--group-open'), false);
+
+    member.el.listeners.get('contextmenu')[0]({
+        clientX: 10, clientY: 20,
+        preventDefault() {},
+        stopPropagation() {}
+    });
+    assert.equal(harness.contextMenus.at(-1).items[0].label, 'Remove from widget group');
+    lead.el.listeners.get('contextmenu')[0]({
+        clientX: 10, clientY: 20,
+        preventDefault() {},
+        stopPropagation() {}
+    });
+    assert.equal(harness.contextMenus.at(-1).items[0].label, 'Ungroup widgets');
+
+    const state = manager.captureState();
+    assert.equal(state.widgets.find(({ id }) => id === member.id).groupLeadId, lead.id);
+    manager.destroy();
+    const restored = initManager(harness, state);
+    restored.layer.getBoundingClientRect = () => ({ left: 0, top: 0, width: 800, height: 600 });
+    restored.restore();
+    const freshLead = restored.get(lead.id);
+    const freshMember = restored.get(member.id);
+    assert.equal(freshMember.groupLeadId, freshLead.id);
+    assert.equal(freshLead.el.classList.contains('grid-widget--group-lead'), true);
+
+    assert.equal(restored.ungroupWidget(freshMember.id, { arrange: false }), true);
+    assert.equal(freshMember.groupLeadId, null);
+    assert.equal(freshLead.el.classList.contains('grid-widget--group-lead'), false);
+    assert.equal(harness.storage.get(WIDGET_LAYOUT_KEY)['circle-b'].groupLeadId, undefined);
+});
+
 test('hot-reload capture and restore rebuilds one fresh foreign widget', (t) => {
     const harness = createHarness(t);
     let buildCount = 0;

@@ -894,7 +894,7 @@ export function createWidgetsPane(grid) {
 
     const hint = document.createElement('div');
     hint.className = 'cyb-hint';
-    hint.textContent = 'Drag a visible widget by its grip to place it freely; placement returns it to a screen corner.';
+    hint.textContent = 'Drag a visible widget by its grip to place it freely; placement returns it to a screen corner. Drop one circular button onto another to group them.';
     pane.appendChild(hint);
     return pane;
 }

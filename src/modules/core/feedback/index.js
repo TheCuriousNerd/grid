@@ -280,7 +280,7 @@ export default {
         }, 0);
         if (!drag.widgetManager.snapToCorner(
             FEEDBACK_WIDGET_ID,
-            { distance: LAUNCHER_SNAP_DISTANCE }
+            { distance: LAUNCHER_SNAP_DISTANCE, grouping: true }
         )) {
             drag.widgetManager.setPosition(
                 FEEDBACK_WIDGET_ID,

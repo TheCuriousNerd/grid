@@ -394,7 +394,7 @@ export class PushToTalkWidget {
         if (drag.moved) {
             const snapped = this.widgetManager.snapToCorner(
                 PTT_WIDGET_ID,
-                { distance: CORNER_SNAP_DISTANCE }
+                { distance: CORNER_SNAP_DISTANCE, grouping: true }
             );
             if (!snapped) {
                 this.widgetManager.setPosition(PTT_WIDGET_ID, drag.widget.x, drag.widget.y);

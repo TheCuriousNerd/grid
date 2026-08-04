@@ -94,6 +94,8 @@ toggleWidget(id)
 setWidgetPlacement(id, placement, order)
 setWidgetPosition(id, x, y)
 setWidgetMovementLocked(id, locked)
+groupWidgets(sourceId, targetId)
+ungroupWidget(id)
 ```
 
 Creating an existing `id` returns its current handle. Registered kinds are
@@ -120,6 +122,8 @@ A builder or `createWidget()` override may supply:
 - Content: `title`, `subtitle`, `status`, `icon`, `content`, `actions`.
 - Layout: `placement`, `order`, `width`, `maxWidth`, `className`.
 - Corner controls: `cornerSnapping` plus an optional initial `cornerSlot`.
+- Circular grouping: `groupable` (on by default for bare corner-snapping
+  widgets) plus an optional initial `groupLeadId`.
 - Behavior: `visible`, `collapsed`, `collapsible`, `dismissible`,
   `draggable`, `movementLocked`, `interactive`, `configurable`, `singleton`.
 - Accessibility: `role`, `ariaLabel`.
@@ -136,7 +140,7 @@ built-in emphasized variant.
 
 `createWidget()` returns a handle with stable identity and current state:
 `id`, `kind`, `params`, `owner`, `placement`, `order`, `visible`, `collapsed`,
-`x`, `y`, `cornerSlot`, `movementLocked`, and the shell nodes `el`, `header`,
+`x`, `y`, `cornerSlot`, `groupLeadId`, `movementLocked`, and the shell nodes `el`, `header`,
 and `body`.
 
 Use its methods to update the managed shell:
@@ -153,6 +157,8 @@ handle.setPlacement('bottom-left', 10);
 handle.setPosition(80, 120);
 handle.setCornerSlot({ corner: 'bottom-right', axis: 'vertical', index: 1 });
 handle.snapToCorner({ distance: 80 });
+handle.setGroup('com.example.clock:launcher');
+handle.leaveGroup();
 handle.setMovementLocked(true);
 handle.setTitle('Clock');
 handle.setSubtitle('12:30 PM');
@@ -169,7 +175,8 @@ layout. Collapse, visibility, placement, and order changes emit
 `widget:placement-changed`. Free movement and movement locking emit
 `widget:position-changed` and `widget:movement-lock-changed`. Corner docking
 emits `widget:corner-slot-changed`. Creation and removal emit
-`widget:created` and `widget:removed`.
+`widget:created` and `widget:removed`. Group membership emits
+`widget:group-changed`.
 
 ## Placements and persistence
 
@@ -204,13 +211,36 @@ launchers use this shared circular-control behavior. Their visibility and
 positions are managed in the same place as every other widget rather than by
 feature-specific screen coordinates.
 
+## Circular widget groups
+
+Bare widgets with `cornerSnapping` participate in launcher grouping by
+default. Dragging one launcher directly on top of another makes the drop target
+the group lead. The lead's original button and icon remain the primary control;
+a stacked-disc cue and a small mosaic of member icons show that more controls
+are behind it.
+
+Hovering or focusing the lead expands its live member widgets. A group along
+the left or right edge opens horizontally toward the center; a group at the
+top or bottom opens vertically toward the center. Corner-slot groups honor
+their slot axis, so a vertical bottom-corner stack opens upward and a
+horizontal right-corner stack opens left. Moving the lead moves the whole
+group. Dragging an expanded member away removes only that member. Right-click a
+member and choose **Remove from widget group**, or right-click the lead and
+choose **Ungroup widgets**, for an explicit non-drag path.
+
+Custom circular controls that arbitrate click or hold versus drag should finish
+a real drag with `handle.snapToCorner({ grouping: true })`. Ordinary
+programmatic snapping leaves grouping off, so asking for an occupied corner
+slot still finds the next open slot. Set `groupable: false` on a bare corner
+control whose interaction or shape should never join a launcher group.
+
 Right-clicking any draggable widget opens its movement menu. Movement locking
 only blocks user dragging; manager APIs may still reposition or dock a locked
 widget. Set `draggable: false` for a widget that should never expose movement
 controls.
 
 The manager stores `visible`, `collapsed`, `placement`, `order`, free `x`/`y`
-coordinates, corner slots, and movement lock state by stable instance id in
+coordinates, corner slots, group lead ids, and movement lock state by stable instance id in
 profile-namespaced local storage under `widgetLayout:v1`.
 Saved state wins over kind defaults and creation overrides. Removing an
 instance leaves this preference intact so recreating the same id restores its
