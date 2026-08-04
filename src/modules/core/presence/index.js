@@ -10,7 +10,11 @@ export default {
         // This module owns the avatar entity type; registering it here
         // (not in the Engine) means a hot reload refreshes the class.
         const entities = grid.modules.get('core.entities');
-        entities?.api?.registerType?.('core:avatar', AvatarEntity, { owner: grid.moduleId, replace: true });
+        entities?.api?.registerType?.('core:avatar', AvatarEntity, {
+            owner: grid.moduleId,
+            replace: true,
+            flatlandPresentation: 'ground'
+        });
 
         this.manager = new PresenceManager(grid);
         await this.manager.init();

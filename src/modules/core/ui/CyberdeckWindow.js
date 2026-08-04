@@ -888,7 +888,11 @@ export class CyberdeckWindow {
     // again after a core.ui hot reload — replace:true refreshes the class).
     registerEntityType() {
         this.grid.modules.get('core.entities')?.api?.registerType?.(
-            'core:module', ModuleEntity, { owner: 'core.ui', replace: true });
+            'core:module', ModuleEntity, {
+                owner: 'core.ui',
+                replace: true,
+                flatlandPresentation: 'upright'
+            });
     }
 
     destroy() {
