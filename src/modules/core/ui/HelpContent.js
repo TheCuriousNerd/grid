@@ -700,8 +700,8 @@ const BUILT_IN_HELP_PAGES = [
             <ul>
                 <li><strong>Map tab</strong> — show or hide the live minimap, see where you are, jump to the
                     Plaza or back home, switch between your layers, and load saved space definitions into a layer.</li>
-                <li><strong>Layers tab</strong> — create new layers, rename them, clear their contents, or
-                    delete ones you no longer need.</li>
+                <li><strong>Layers tab</strong> — enter a loaded layer from its number, create new layers,
+                    rename them, clear their contents, or delete ones you no longer need.</li>
                 <li><strong>Access tab</strong> — choose Private, Friends, or Public entry for each layer,
                     and add explicit Viewer, Editor, Admin, or Blocked rules. Explicit rules override the
                     layer default; <em>Use default</em> removes the override.</li>

@@ -1036,13 +1036,63 @@ export class SpaceMap {
         for (const layer of layers) {
             const row = document.createElement('div');
             row.className = `sm-layer-item ${layer.active ? 'active' : ''}`;
+            row.dataset.layerId = String(layer.id);
 
             const info = document.createElement('div');
             info.className = 'sm-layer-info';
-            info.innerHTML = `
-                <span class="sm-layer-num">${layer.id}</span>
-                <span class="sm-layer-space">${layer.name}<span class="sm-layer-sub">${layer.spaceId || 'Empty'}</span></span>
-            `;
+
+            const canEnter = layer.loaded && !layer.active;
+            const number = document.createElement(canEnter ? 'button' : 'span');
+            number.className = canEnter
+                ? 'sm-layer-num sm-layer-enter'
+                : 'sm-layer-num';
+            if (canEnter) {
+                number.type = 'button';
+                number.title = `Enter ${layer.name}`;
+                number.dataset.layerEnterId = String(layer.id);
+                number.dataset.focusKey = `enter-layer-${layer.id}`;
+                number.setAttribute('aria-label', `Enter ${layer.name}, Layer ${layer.id}`);
+
+                const numberLabel = document.createElement('span');
+                numberLabel.className = 'sm-layer-enter-number';
+                numberLabel.textContent = String(layer.id);
+                const enterIcon = document.createElement('span');
+                enterIcon.className = 'sm-layer-enter-icon';
+                enterIcon.setAttribute('aria-hidden', 'true');
+                setGridIcon(enterIcon, 'arrowRight', { size: 15 });
+                number.append(numberLabel, enterIcon);
+
+                number.onclick = async () => {
+                    number.disabled = true;
+                    try {
+                        // Resolve the current spaces module so a placed Space
+                        // Map remains usable after core.spaces hot reloads.
+                        const liveSpaces = this.grid.modules.get('core.spaces');
+                        const context = liveSpaces?.api?.getContext?.()
+                            || { type: 'personal' };
+                        const entered = context.type === 'personal'
+                            ? await liveSpaces?.api?.switchLayer?.(layer.id)
+                            : await liveSpaces?.api?.returnHome?.(layer.id);
+                        if (!entered) this._notify('Could not enter this layer');
+                    } catch (error) {
+                        console.warn('[SpaceMap] Could not enter loaded layer:', error);
+                        this._notify('Could not enter this layer');
+                    } finally {
+                        this._refreshAll();
+                    }
+                };
+            } else {
+                number.textContent = String(layer.id);
+            }
+
+            const space = document.createElement('span');
+            space.className = 'sm-layer-space';
+            space.textContent = layer.name;
+            const spaceId = document.createElement('span');
+            spaceId.className = 'sm-layer-sub';
+            spaceId.textContent = layer.spaceId || 'Empty';
+            space.appendChild(spaceId);
+            info.append(number, space);
 
             const actions = document.createElement('div');
             actions.className = 'sm-layer-actions';
@@ -2395,6 +2445,45 @@ export class SpaceMap {
                 font-weight: 600;
                 font-size: 12px;
                 flex-shrink: 0;
+            }
+            .sm-layer-enter {
+                position: relative;
+                padding: 0;
+                border: 0;
+                color: inherit;
+                font-family: inherit;
+                cursor: pointer;
+            }
+            .sm-layer-enter-number,
+            .sm-layer-enter-icon {
+                position: absolute;
+                inset: 0;
+                display: flex;
+                align-items: center;
+                justify-content: center;
+                transition: opacity 120ms ease, transform 120ms ease;
+            }
+            .sm-layer-enter-icon {
+                opacity: 0;
+                transform: translateX(-2px);
+            }
+            .sm-layer-enter:hover,
+            .sm-layer-enter:focus-visible {
+                background: rgba(99,102,241,0.35);
+                color: #e0e7ff;
+            }
+            .sm-layer-enter:hover .sm-layer-enter-number,
+            .sm-layer-enter:focus-visible .sm-layer-enter-number {
+                opacity: 0;
+            }
+            .sm-layer-enter:hover .sm-layer-enter-icon,
+            .sm-layer-enter:focus-visible .sm-layer-enter-icon {
+                opacity: 1;
+                transform: translateX(0);
+            }
+            .sm-layer-enter:focus-visible {
+                outline: 2px solid #a5b4fc;
+                outline-offset: 2px;
             }
             .sm-layer-space {
                 color: rgba(255,255,255,0.85);
