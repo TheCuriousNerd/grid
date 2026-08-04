@@ -652,6 +652,19 @@ test('inventory capture and placement round-trip video autoplay', async () => {
         }
     });
 
+    const copied = await inventory.captureEntities([source.id], [], { keep: true });
+    assert.equal(copied.captured, 1);
+    assert.equal(entities.has(source.id), true,
+        'copying into Inventory keeps the live world source');
+    assert.equal(inventory.items.length, 1);
+    await copied.undo();
+    assert.equal(inventory.items.length, 0);
+    assert.equal(entities.has(source.id), true);
+    await copied.redo();
+    assert.equal(inventory.items.length, 1);
+    assert.equal(entities.has(source.id), true);
+    await copied.undo();
+
     const capture = await inventory.captureEntities([source.id]);
     assert.equal(capture.captured, 1);
     assert.equal(entities.has(source.id), false);

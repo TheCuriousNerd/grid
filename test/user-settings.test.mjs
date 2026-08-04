@@ -67,6 +67,7 @@ test('getUserSettings upgrades missing defaults without replacing saved or unkno
     assert.equal(settings.showTargetingReticle, true);
     assert.equal(settings.showThirdPersonTargetingReticle, true);
     assert.equal(settings.walkMode, false);
+    assert.equal(settings.inventoryCopyOnDragOut, true);
     assert.equal(settings.spawnImagesAndPdfsFlat, false);
     assert.equal(settings.maximizeWindowsEdgeToEdge, false);
     assert.equal(settings.confirmSingleObjectDelete, false);
