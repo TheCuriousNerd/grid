@@ -1041,13 +1041,12 @@ export class SpaceMap {
             const info = document.createElement('div');
             info.className = 'sm-layer-info';
 
-            const number = document.createElement(layer.running && !layer.active
-                ? 'button'
-                : 'span');
-            number.className = layer.running && !layer.active
+            const canEnter = layer.loaded && !layer.active;
+            const number = document.createElement(canEnter ? 'button' : 'span');
+            number.className = canEnter
                 ? 'sm-layer-num sm-layer-enter'
                 : 'sm-layer-num';
-            if (layer.running && !layer.active) {
+            if (canEnter) {
                 number.type = 'button';
                 number.title = `Enter ${layer.name}`;
                 number.dataset.layerEnterId = String(layer.id);

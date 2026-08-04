@@ -784,8 +784,12 @@ test('Space Map separates loaded composition from layer loading controls', async
             loaded: true, running: true, retained: true, overlay: false, priority: 2
         },
         {
+            id: 3, name: 'Workbench', spaceId: 'workbench', active: false,
+            loaded: true, running: false, retained: false, overlay: false, priority: 1
+        },
+        {
             id: 4, name: 'Archive', spaceId: null, active: false,
-            loaded: false, running: false, retained: false, overlay: false, priority: 1
+            loaded: false, running: false, retained: false, overlay: false, priority: 0
         }
     ];
     const spaces = {
@@ -870,8 +874,8 @@ test('Space Map separates loaded composition from layer loading controls', async
     assert.ok(layerButtons.some(({ textContent }) => textContent === 'Load'));
     assert.equal(layerButtons.some(({ textContent }) => textContent === 'Clear'), false);
     const enterButtons = layerButtons.filter(({ dataset }) => dataset.layerEnterId);
-    assert.deepEqual(enterButtons.map(({ dataset }) => Number(dataset.layerEnterId)), [2],
-        'only an inactive loaded layer gets an Enter control');
+    assert.deepEqual(enterButtons.map(({ dataset }) => Number(dataset.layerEnterId)), [2, 3],
+        'inactive loaded layers are enterable even when their runtimes are not running');
     assert.equal(enterButtons[0].title, 'Enter Studio');
     assert.equal(enterButtons[0].getAttribute('aria-label'), 'Enter Studio, Layer 2');
     await enterButtons[0].onclick();
