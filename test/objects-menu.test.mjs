@@ -5020,7 +5020,7 @@ test('object rows expose a leading movement padlock that uses the shared commit 
         'the padlock is the first row control');
     assert.equal(firstRow.children[1].className, 'objects-menu-row-expander-spacer',
         'a disclosure slot follows the padlock for stable row alignment');
-    assert.equal(firstRow.children[2].className, 'objects-menu-row-icon',
+    assert.equal(firstRow.children[2].classList.contains('objects-menu-row-icon'), true,
         'the type icon follows the disclosure slot');
     assert.equal(firstLock.dataset.locked, 'false');
     assert.equal(firstLock.getAttribute('aria-pressed'), 'false');
