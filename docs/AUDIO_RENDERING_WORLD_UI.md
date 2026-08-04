@@ -104,7 +104,11 @@ The first-class rendering components are:
 - **Reflection / Light Probe:** throttled cube capture applied through material
   ownership; captured textures are transient and renderer-owned.
 - **Render Light:** point, spot, directional, hemisphere, and rectangular area
-  modes with shared light/shadow budgets.
+  modes with shared light/shadow budgets. The light sits exactly at its authored
+  local offset. Three.js seeds spot, directional, and hemisphere lights at
+  `(0, 1, 0)`; that default used to survive into the component, so those three
+  modes emitted one unit above the offset their inspector reported. Spaces built
+  against the old behavior will see those lights drop by one unit.
 - **Render Layer / Visibility:** distance, layer, frustum, and bounded
   physics-query occlusion; the host's own proxies are excluded.
 - **Post-process Stack:** ordered reusable pass assets with explicit inputs,
@@ -115,6 +119,66 @@ The first-class rendering components are:
   consent.
 - **VFX Graph:** versioned emitters/modules with sprite, mesh-primitive, ribbon,
   light, and decal-plane outputs plus bounded collisions and event chaining.
+
+### Authoring these components
+
+These components configure renderer state that is otherwise hard to see or to
+describe in a text field, so their inspectors carry two affordances documented
+in [`OBJECT_COMPONENTS.md`](./OBJECT_COMPONENTS.md).
+
+Render Light, Decal, Reflection / Light Probe, and Camera each expose a
+`showGizmo` toggle, and show their helper automatically while their card is
+focused. Render Light marks its emission point for every mode — an unbounded
+point light has no range shell to draw, and previously nothing on screen located
+it — then adds a range sphere, cone, direction arrow, or area rectangle for the
+chosen mode. Decal outlines the projector volume including its depth, the probe
+marks its capture point between the near and far shells, and Camera outlines its
+frustum with the drawn far plane capped so a distant clip plane stays readable.
+
+Repeated and nested settings use structured list/struct controls rather than
+JSON textareas. Material-slot selection on Mesh Renderer, Reflection / Light
+Probe, and Shader Asset is a picker fed by the slot ids the runtime publishes;
+LOD Group levels and Post-process Stack passes are add/reorder/remove lists of
+labelled fields. Serialized shapes are unchanged, so existing spaces load and
+save identically.
+
+Render layers are chosen as numbered checkboxes rather than a decimal bit mask,
+on Render Light, Mesh Renderer, Render Layer / Visibility, and Camera. Objects
+render on layer 0 by default.
+
+**Shader Asset** is authored as a form: name, stage, blend, depth, and fallback
+are ordinary controls, the vertex and fragment bodies are GLSL text areas that
+document the hook contract, and uniform declarations are an add/reorder/remove
+list. A declaration's **Default** control follows its own **Type** — a color
+picker for `color`, a checkbox for `boolean`, an asset picker for `texture` —
+and the numeric **Minimum**/**Maximum** appear only for `float` and `integer`.
+
+Instance uniform values use a dedicated control rather than a JSON object. It
+reads the declarations the runtime publishes (falling back to the authored asset
+before the first compile) and renders one correctly typed row per uniform, with
+the declared range applied and a **Use default** action per overridden value. An
+override left behind by a renamed or deleted uniform is listed as
+`name (not declared)` with a Remove action instead of being silently carried.
+
+Authored shader source runs only for a viewer who enabled the default-off
+**Custom shaders** setting. The scene's compiler has always refused blocked
+source; the component now checks the same consent before it registers the asset,
+so the inspector reports the actionable "enable Custom shaders" message and the
+asset's declared fallback applies, rather than surfacing a generic compile
+failure. Unreadable consent is treated as refused, and an asset with no authored
+GLSL is never gated.
+
+Two fields deliberately remain raw JSON because they are authored documents
+rather than settings records, and want purpose-built editors instead of generic
+schema forms: **VFX Graph**'s `asset` and **World UI**'s `document`.
+
+**Timeline** is a known gap of the same kind. `sourceAssets` and `timelineAsset`
+declare struct schemas but set `editor: 'json'`, and their descriptions call the
+JSON editor "the safe fallback when the visual sequencer is unavailable". That
+sequencer does not exist yet, so JSON is currently the only way to author a
+timeline. Dropping the hint would not help: `TIMELINE_ASSET_SCHEMA.tracks` is a
+list of untyped objects, so a generic form would produce a per-track JSON box
+with no way to see tracks against time. The fix is the sequencer, not the field.
 
 ### Post-processing and shader fallbacks
 

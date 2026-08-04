@@ -1001,14 +1001,15 @@ export function createAudioSourceComponentDefinition() {
                 type: 'number', label: 'Playback radius', min: 0.01, max: 100000, step: 1
             },
             rolloffFactor: {
-                type: 'number', label: 'Distance falloff', min: 0, max: 10, step: 0.1
+                type: 'number', label: 'Distance falloff', min: 0, max: 10, step: 0.1,
+                description: 'How quickly loudness drops past the full-volume distance. 1 is realistic; higher is more abrupt.'
             },
             bus: {
                 type: 'string', label: 'Mixer bus',
                 description: 'Routes through the active space Audio Mixer; missing buses fall back to Master.'
             },
             priority: {
-                type: 'number', label: 'Voice priority', min: -1000, max: 1000,
+                type: 'number', label: 'Voice priority', min: -1000, max: 1000, step: 1,
                 description: 'Higher-priority sources survive bounded voice allocation first.'
             },
             fadeIn: { type: 'number', label: 'Fade in seconds', min: 0, max: 60, step: 0.05 },

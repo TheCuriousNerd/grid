@@ -247,6 +247,11 @@ function fieldType(schema = {}, value) {
     if (schema.editor === 'visual-graph' || schema.control === 'visual-graph') return 'visual-graph';
     if (schema.editor === 'json' || schema.control === 'json') return 'json';
     if (schema.editor === 'runtime-enum' || schema.control === 'runtime-enum') return 'runtime-enum';
+    // Lets a plain string property that already stores an object id adopt the
+    // picker without changing its serialized shape or its component version.
+    if (schema.editor === 'objectRef' || schema.control === 'objectRef') return 'objectRef';
+    if (schema.editor === 'bitmask' || schema.control === 'bitmask') return 'bitmask';
+    if (schema.editor === 'shader-uniforms') return 'shader-uniforms';
     if (schema.editor === 'behavior-properties') return 'behavior-properties';
     if (schema.editor === 'state-machine') return 'state-machine';
     if (schema.editor === 'waypoints') return 'waypoints';
@@ -282,9 +287,18 @@ export function directionFromYawPitch(yaw = 0, pitch = 0) {
     };
 }
 
-function fieldIsVisible(schema = {}, properties = {}) {
+export function fieldIsVisible(schema = {}, properties = {}) {
     const condition = schema.visibleWhen;
     if (!condition || typeof condition !== 'object') return true;
+    // Composite conditions let a field depend on more than one property, such as
+    // a shadow setting that only applies when shadows are on *and* the chosen
+    // light type can cast them at all.
+    if (Array.isArray(condition.allOf)) {
+        return condition.allOf.every((entry) => fieldIsVisible({ visibleWhen: entry }, properties));
+    }
+    if (Array.isArray(condition.anyOf)) {
+        return condition.anyOf.some((entry) => fieldIsVisible({ visibleWhen: entry }, properties));
+    }
     const current = properties?.[condition.property];
     if (Object.prototype.hasOwnProperty.call(condition, 'equals')) {
         return current === condition.equals;
@@ -582,6 +596,13 @@ export class ComponentEditor {
             .ce-field-reset:hover { color:#c7d2fe;opacity:1; }
             .ce-field-description { grid-column:2;color:#64748b;font-size:9px;margin-top:-2px; }
             .ce-checkbox { justify-self:start;accent-color:#6366f1; }
+            .ce-bitmask { display:flex;flex-direction:column;gap:6px;min-width:0;padding:7px;border:1px solid rgba(129,140,248,.2);border-radius:7px;background:rgba(15,23,42,.55); }
+            .ce-bitmask-grid { display:grid;grid-template-columns:repeat(8,1fr);gap:3px; }
+            .ce-bitmask-bit { display:flex;flex-direction:column;align-items:center;gap:1px;cursor:pointer;padding:2px 0;border-radius:4px;font-size:8px;color:#94a3b8; }
+            .ce-bitmask-bit:hover { background:rgba(129,140,248,.12);color:#c7d2fe; }
+            .ce-bitmask-bit input { accent-color:#6366f1;margin:0; }
+            .ce-bitmask-foot { display:flex;align-items:center;gap:6px;justify-content:space-between; }
+            .ce-bitmask-value { color:#64748b;font-size:9px;font-variant-numeric:tabular-nums; }
             .ce-color { box-sizing:border-box;width:100%;height:32px;border:1px solid rgba(255,255,255,.16);border-radius:6px;background:#111827;padding:3px;cursor:pointer; }
             .ce-color:disabled { opacity:.45;cursor:not-allowed; }
             .ce-color-control { display:grid;grid-template-columns:minmax(56px,.65fr) auto minmax(70px,1fr) 50px;gap:5px;align-items:center;min-width:0; }
@@ -1688,7 +1709,12 @@ export class ComponentEditor {
                 value,
                 schema,
                 (nextValue) => this._setProperty(component, key, nextValue),
-                { root: visibleProperties, parent: visibleProperties, path: [key] }
+                {
+                    root: visibleProperties,
+                    parent: visibleProperties,
+                    path: [key],
+                    component
+                }
             );
         } else if (type === 'visual-graph') {
             field.classList.add('ce-structured-field');
@@ -1789,7 +1815,18 @@ export class ComponentEditor {
         } else if (type === 'objectRef') {
             control = this._buildObjectRefControl(value, (nextValue) => {
                 this._setProperty(component, key, nextValue);
+            }, {
+                selfValue: schema.selfValue || null,
+                selfLabel: schema.selfLabel,
+                emptyValue: schema.type === 'string' || schema.type === 'text' ? '' : null
             });
+        } else if (type === 'bitmask') {
+            control = this._buildBitmaskControl(value, schema, (nextValue) => {
+                this._setProperty(component, key, nextValue);
+            });
+        } else if (type === 'shader-uniforms') {
+            field.classList.add('ce-structured-field');
+            control = this._buildShaderUniformsControl(component, key, schema, value);
         } else if (type === 'componentRef') {
             control = this._buildComponentRefControl(value, (nextValue) => {
                 this._setProperty(component, key, nextValue);
@@ -2073,7 +2110,10 @@ export class ComponentEditor {
         const context = {
             root: rawContext.root ?? value,
             parent: rawContext.parent ?? rawContext.root ?? value,
-            path: Array.isArray(rawContext.path) ? rawContext.path : []
+            path: Array.isArray(rawContext.path) ? rawContext.path : [],
+            // Carried so nested runtime-enum fields can read the same live
+            // runtime state a top-level runtime-enum field reads.
+            component: rawContext.component ?? null
         };
         const readOnly = this.readOnly || rawContext.readOnly === true || schema.readOnly === true;
         const emit = (nextValue) => {
@@ -2091,7 +2131,8 @@ export class ComponentEditor {
             root: context.root,
             parent,
             path: [...context.path, segment],
-            readOnly: childReadOnly
+            readOnly: childReadOnly,
+            component: context.component
         });
 
         if (schema.type === 'struct') {
@@ -2359,6 +2400,31 @@ export class ComponentEditor {
         }
 
         const type = fieldType(schema, current);
+        if (type === 'runtime-enum') {
+            // Nested lists and structs can offer live runtime choices too, such
+            // as picking a model's real material slots instead of typing ids.
+            // With no runtime options this falls through to a text input below,
+            // which keeps authoring possible before the runtime reports any.
+            const options = this._runtimeEnumOptions(context.component, schema);
+            if (options.length) {
+                const control = document.createElement('select');
+                control.className = 'ce-select';
+                const currentValue = current === null || current === undefined
+                    ? ''
+                    : String(current);
+                if (!currentValue) control.appendChild(new Option('(none)', ''));
+                for (const [optionValue, optionLabel] of options) {
+                    control.appendChild(new Option(optionLabel, optionValue));
+                }
+                if (currentValue && !options.some(([value]) => value === currentValue)) {
+                    control.appendChild(new Option(`${currentValue} (not in list)`, currentValue));
+                }
+                control.value = currentValue;
+                control.disabled = readOnly;
+                control.addEventListener('change', () => emit(control.value));
+                return control;
+            }
+        }
         if (type === 'boolean') {
             const control = document.createElement('input');
             control.type = 'checkbox';
@@ -3679,23 +3745,231 @@ export class ComponentEditor {
         return `${getEntityDisplayName(entity)} · ${entity.type || 'unknown'} · ${String(entity.id).slice(0, 8)}`;
     }
 
-    _buildObjectRefControl(value, onChange) {
+    /** The control a declared shader uniform's value should be edited with. */
+    _shaderUniformValueSchema(declaration = {}) {
+        const range = {};
+        if (Number.isFinite(Number(declaration.min))) range.min = Number(declaration.min);
+        if (Number.isFinite(Number(declaration.max))) range.max = Number(declaration.max);
+        switch (declaration.type) {
+            case 'texture':
+                return { type: 'asset', assetKind: declaration.assetKind || 'image/' };
+            case 'color': return { type: 'color' };
+            case 'boolean': return { type: 'boolean' };
+            case 'integer': return { type: 'integer', step: 1, ...range };
+            case 'vector2': return { type: 'vector2', step: 0.01 };
+            case 'vector3': return { type: 'vector3', step: 0.01 };
+            case 'vector4':
+                return {
+                    type: 'list', minItems: 4, maxItems: 4, itemLabel: 'Component',
+                    items: { type: 'number', step: 0.01 }
+                };
+            default: return { type: 'number', step: 0.01, ...range };
+        }
+    }
+
+    /**
+     * A shader's uniforms are declared by its own asset, so the override field
+     * cannot have a fixed schema. This reads the declarations the runtime
+     * publishes (falling back to the authored asset before the first compile)
+     * and renders one correctly typed control each, instead of asking an author
+     * to hand-write a JSON object whose value types must match the GLSL.
+     */
+    _buildShaderUniformsControl(component, key, schema, value) {
+        const container = document.createElement('div');
+        container.className = 'ce-structured-editor ce-shader-uniforms';
+        const overrides = isPlainRecord(value) ? value : {};
+        const declared = asArray(
+            this._runtimeState(component)?.[schema.runtimeOptions || 'uniforms']
+        ).filter((entry) => entry && typeof entry.name === 'string' && entry.name);
+
+        const emit = (next) => this._setProperty(component, key, next);
+        const setUniform = (name, nextValue) => emit({ ...overrides, [name]: nextValue });
+        const clearUniform = (name) => {
+            const next = { ...overrides };
+            delete next[name];
+            emit(next);
+        };
+
+        if (!declared.length) {
+            container.appendChild(this._message(
+                'info',
+                'This asset declares no uniforms yet. Add them under Shader asset → Uniform declarations.'
+            ));
+        }
+
+        for (const declaration of declared) {
+            const row = document.createElement('label');
+            row.className = 'ce-field ce-nested-field';
+            const heading = document.createElement('span');
+            heading.className = 'ce-field-heading';
+            const label = document.createElement('span');
+            label.className = 'ce-field-label';
+            label.textContent = declaration.name;
+            heading.appendChild(label);
+
+            const overridden = Object.prototype.hasOwnProperty.call(overrides, declaration.name);
+            if (overridden) {
+                const reset = document.createElement('button');
+                reset.type = 'button';
+                reset.className = 'ce-field-reset';
+                reset.textContent = 'Use default';
+                reset.disabled = this.readOnly;
+                reset.addEventListener('click', (event) => {
+                    event.preventDefault();
+                    if (!this.readOnly) clearUniform(declaration.name);
+                });
+                heading.appendChild(reset);
+            }
+
+            const valueSchema = this._shaderUniformValueSchema(declaration);
+            const current = overridden ? overrides[declaration.name] : declaration.default;
+            row.append(heading, this._buildSchemaValueControl(
+                current,
+                valueSchema,
+                (nextValue) => setUniform(declaration.name, nextValue),
+                { component, readOnly: this.readOnly }
+            ));
+
+            const note = document.createElement('span');
+            note.className = 'ce-field-description';
+            note.textContent = overridden
+                ? `${declaration.type} · overridden on this object`
+                : `${declaration.type} · using the asset default`;
+            row.appendChild(note);
+            container.appendChild(row);
+        }
+
+        // A uniform that was renamed or removed still has a saved value. Show it
+        // so the author can see and clear it rather than silently carrying it.
+        const declaredNames = new Set(declared.map((entry) => entry.name));
+        const stale = Object.keys(overrides).filter((name) => !declaredNames.has(name));
+        for (const name of stale) {
+            const row = document.createElement('div');
+            row.className = 'ce-field ce-nested-field';
+            const label = document.createElement('span');
+            label.className = 'ce-field-label';
+            label.textContent = `${name} (not declared)`;
+            const drop = document.createElement('button');
+            drop.type = 'button';
+            drop.className = 'ce-btn danger';
+            drop.textContent = 'Remove';
+            drop.disabled = this.readOnly;
+            drop.addEventListener('click', () => {
+                if (!this.readOnly) clearUniform(name);
+            });
+            row.append(label, drop);
+            container.appendChild(row);
+        }
+        return container;
+    }
+
+    /**
+     * Three.js layers are bits 0-31 of an integer mask. Authoring that as a
+     * decimal number means computing 1 + 8 = 9 to mean "layers 0 and 3", so the
+     * control offers the bits directly and keeps the serialized value an integer.
+     */
+    _buildBitmaskControl(value, schema, onChange) {
+        const container = document.createElement('div');
+        container.className = 'ce-bitmask';
+        const bits = Math.min(32, Math.max(1, Math.round(Number(schema.bits) || 32)));
+        const minimum = Number.isFinite(Number(schema.min)) ? Number(schema.min) : 0;
+        // Bit 31 makes a signed 32-bit read negative, so compose unsigned and
+        // hand back a plain non-negative integer.
+        const toMask = (list) => list.reduce((mask, bit) => mask + 2 ** bit, 0);
+        const current = () => {
+            const numeric = Math.trunc(Number(value));
+            return Number.isFinite(numeric) && numeric >= 0 ? numeric : minimum;
+        };
+        const selected = () => {
+            const mask = current();
+            return Array.from({ length: bits }, (_, bit) => bit)
+                .filter((bit) => Math.floor(mask / 2 ** bit) % 2 === 1);
+        };
+
+        const grid = document.createElement('div');
+        grid.className = 'ce-bitmask-grid';
+        const boxes = [];
+        const active = new Set(selected());
+        const commit = () => {
+            const next = toMask(boxes
+                .map((box, bit) => (box.checked ? bit : -1))
+                .filter((bit) => bit >= 0));
+            // Refuse an empty mask when the schema forbids it rather than
+            // silently writing a value the runtime will clamp back.
+            if (next < minimum) return;
+            onChange(next);
+        };
+        for (let bit = 0; bit < bits; bit++) {
+            const cell = document.createElement('label');
+            cell.className = 'ce-bitmask-bit';
+            cell.title = `Layer ${bit}`;
+            const box = document.createElement('input');
+            box.type = 'checkbox';
+            box.checked = active.has(bit);
+            box.disabled = this.readOnly;
+            box.setAttribute('aria-label', `Layer ${bit}`);
+            box.addEventListener('change', commit);
+            const caption = document.createElement('span');
+            caption.textContent = String(bit);
+            cell.append(box, caption);
+            grid.appendChild(cell);
+            boxes.push(box);
+        }
+
+        const foot = document.createElement('div');
+        foot.className = 'ce-bitmask-foot';
+        const readout = document.createElement('span');
+        readout.className = 'ce-bitmask-value';
+        readout.textContent = `mask ${current()}`;
+        const actions = document.createElement('span');
+        actions.className = 'ce-inline-actions';
+        for (const [text, fill] of [['All', true], ['None', false]]) {
+            const button = document.createElement('button');
+            button.type = 'button';
+            button.className = 'ce-btn';
+            button.textContent = text;
+            button.disabled = this.readOnly || (!fill && minimum > 0);
+            button.addEventListener('click', () => {
+                for (const box of boxes) box.checked = fill;
+                commit();
+            });
+            actions.appendChild(button);
+        }
+        foot.append(readout, actions);
+        container.append(grid, foot);
+        return container;
+    }
+
+    /**
+     * `selfValue` keeps a component's own "this object" sentinel selectable.
+     * Without it a saved sentinel has no matching entity id and would be shown
+     * as a missing reference.
+     */
+    _buildObjectRefControl(value, onChange, {
+        selfValue = null,
+        selfLabel = 'This object',
+        emptyValue = null
+    } = {}) {
         const container = document.createElement('span');
         container.className = 'ce-ref-control';
         const control = document.createElement('select');
         control.className = 'ce-select';
         control.appendChild(new Option('(none)', ''));
+        if (selfValue) control.appendChild(new Option(selfLabel, selfValue));
         const entities = this._listSpaceEntities();
         for (const entity of entities) {
             control.appendChild(new Option(this._entityOptionLabel(entity), entity.id));
         }
         const current = typeof value === 'string' ? value : '';
-        if (current && !entities.some((entity) => entity.id === current)) {
+        if (current && current !== selfValue
+            && !entities.some((entity) => entity.id === current)) {
             control.appendChild(new Option(`${current.slice(0, 8)} (missing)`, current));
         }
         control.value = current;
         control.disabled = this.readOnly;
-        control.addEventListener('change', () => onChange(control.value || null));
+        // A string-typed field keeps committing '' for "no object" so adopting
+        // this control never rewrites how the property is stored.
+        control.addEventListener('change', () => onChange(control.value || emptyValue));
         const pick = document.createElement('button');
         pick.type = 'button';
         pick.className = 'ce-btn';
@@ -4191,31 +4465,35 @@ export class ComponentEditor {
         return container;
     }
 
+    /** Live `[value, label]` choices a runtime published through getEditorState. */
+    _runtimeEnumOptions(component, schema = {}) {
+        if (!component || !schema.runtimeOptions) return [];
+        const editorState = this._runtimeState(component);
+        const options = [];
+        const seen = new Set();
+        for (const entry of asArray(editorState?.[schema.runtimeOptions])) {
+            const optionValue = entry && typeof entry === 'object'
+                ? entry.value ?? entry.id ?? entry.name
+                : entry;
+            if (typeof optionValue !== 'string' || !optionValue || seen.has(optionValue)) continue;
+            seen.add(optionValue);
+            options.push([
+                optionValue,
+                entry && typeof entry === 'object'
+                    ? String(entry.label || entry.name || optionValue)
+                    : optionValue
+            ]);
+        }
+        return options;
+    }
+
     _buildRuntimeEnumControl(component, key, schema, value) {
         const container = document.createElement('span');
         container.className = 'ce-runtime-enum';
         const current = value === null || value === undefined ? '' : String(value);
         const hasEmptyDefault = (schema.default ?? '') === '';
 
-        const readOptions = () => {
-            const editorState = this._runtimeState(component);
-            const options = [];
-            const seen = new Set();
-            for (const entry of asArray(editorState?.[schema.runtimeOptions])) {
-                const optionValue = entry && typeof entry === 'object'
-                    ? entry.value ?? entry.id ?? entry.name
-                    : entry;
-                if (typeof optionValue !== 'string' || !optionValue || seen.has(optionValue)) continue;
-                seen.add(optionValue);
-                options.push([
-                    optionValue,
-                    entry && typeof entry === 'object'
-                        ? String(entry.label || entry.name || optionValue)
-                        : optionValue
-                ]);
-            }
-            return options;
-        };
+        const readOptions = () => this._runtimeEnumOptions(component, schema);
 
         const rebuild = (options) => {
             if (!options.length) {

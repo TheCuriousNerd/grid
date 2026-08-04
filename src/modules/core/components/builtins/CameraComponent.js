@@ -3,6 +3,12 @@ import {
     CAMERA_ACTIVATION_POLICIES,
     CAMERA_CLEAR_MODES
 } from '../../scene/CameraDirector.js';
+import {
+    createComponentGizmoController,
+    createFrustumGizmo
+} from '../ComponentGizmos.js';
+
+const CAMERA_GIZMO_COLOR = 0x22d3ee;
 
 export const CAMERA_COMPONENT_TYPE = 'camera';
 export const CAMERA_COMPONENT_VERSION = 1;
@@ -19,7 +25,8 @@ const DEFAULTS = Object.freeze({
     cullingMask: 0xffffffff,
     priority: 0,
     activationPolicy: 'manual',
-    blendSeconds: 0.35
+    blendSeconds: 0.35,
+    showGizmo: false
 });
 
 const ANIMATABLE_CAMERA_PROPERTIES = new Set([
@@ -139,6 +146,34 @@ export class CameraComponentRuntime {
             dirty: true,
             budgets: { cpuMs: 1 }
         }];
+        this._gizmoPosition = new THREE.Vector3();
+        this._gizmoQuaternion = new THREE.Quaternion();
+        this.gizmos = createComponentGizmoController(context, {
+            build: ({ componentId }) => {
+                // Draw what the camera will actually render, which is the
+                // normalized/animated projection rather than raw authored text.
+                const effective = this.presentationProperties || this.lastProperties;
+                if (!effective) return null;
+                return createFrustumGizmo({
+                    projection: effective.projection,
+                    fieldOfView: effective.fieldOfView,
+                    orthographicSize: effective.orthographicSize,
+                    aspect: this.lastAspect,
+                    near: effective.near,
+                    far: effective.far,
+                    color: CAMERA_GIZMO_COLOR,
+                    componentId
+                });
+            },
+            resolve: () => {
+                const visual = this.context.object?.mesh;
+                if (!visual?.getWorldPosition) return null;
+                visual.updateMatrixWorld?.(true);
+                visual.getWorldPosition(this._gizmoPosition);
+                visual.getWorldQuaternion(this._gizmoQuaternion);
+                return { position: this._gizmoPosition, quaternion: this._gizmoQuaternion };
+            }
+        });
     }
 
     start() {
@@ -159,6 +194,7 @@ export class CameraComponentRuntime {
             this.ownerToken,
             this._descriptor(component, this.presentationProperties)
         );
+        this.gizmos.refresh();
         this._setStatus();
     }
 
@@ -184,6 +220,7 @@ export class CameraComponentRuntime {
         this._syncProjection(this.presentationProperties);
         this._syncPose();
         this.registration?.update?.(this._descriptor(nextComponent, this.presentationProperties));
+        this.gizmos.refresh();
         this._setStatus();
     }
 
@@ -197,8 +234,11 @@ export class CameraComponentRuntime {
                 this.context.getComponent(),
                 this.presentationProperties || this.lastProperties
             ));
+            // A changed viewport aspect changes the frustum's actual shape.
+            this.gizmos.refresh();
         }
         this._syncPose();
+        this.gizmos.sync();
     }
 
     _syncProjection(properties = this.lastProperties) {
@@ -388,6 +428,7 @@ export class CameraComponentRuntime {
 
     setEditorFocused(focused) {
         if (!focused) this.endPreview();
+        this.gizmos.refresh();
     }
 
     getEditorState() {
@@ -423,6 +464,7 @@ export class CameraComponentRuntime {
     destroy() {
         if (this.destroyed) return;
         this.destroyed = true;
+        this.gizmos.destroy();
         this._endPreview();
         this.registration?.dispose?.();
         this.registration = null;
@@ -506,8 +548,9 @@ export function createCameraComponentDefinition() {
                 visibleWhen: { property: 'clearMode', equals: 'color' }
             },
             cullingMask: {
-                type: 'integer', label: 'Three.js layer mask', min: 0, max: 0xffffffff,
-                description: 'Bit mask of renderer layers visible to this camera.'
+                type: 'integer', editor: 'bitmask', label: 'Visible layers',
+                min: 0, max: 0xffffffff,
+                description: 'Renderer layers this camera can see. Objects are on layer 0 by default.'
             },
             priority: { type: 'integer', label: 'Priority', min: -10000, max: 10000 },
             activationPolicy: {
@@ -520,7 +563,11 @@ export function createCameraComponentDefinition() {
                     { value: 'automatic', label: 'Allow consented automatic activation' }
                 ]
             },
-            blendSeconds: { type: 'number', label: 'Default blend seconds', min: 0, max: 60, step: 0.05 }
+            blendSeconds: { type: 'number', label: 'Default blend seconds', min: 0, max: 60, step: 0.05 },
+            showGizmo: {
+                type: 'boolean', label: 'Show frustum',
+                description: 'Outlines what this camera can see. The drawn far plane is capped so a distant clip plane stays readable. Shown automatically while this card is open.'
+            }
         },
         runtimeControls: [
             { type: 'button', action: 'preview', label: 'Preview locally' },

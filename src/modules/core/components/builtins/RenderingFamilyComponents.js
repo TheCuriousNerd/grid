@@ -10,7 +10,17 @@ import {
     normalizePostProcessAsset,
     normalizeShaderAsset
 } from '../../scene/ShaderAssetManager.js';
+import { CAMERA_EFFECT_PRESETS } from '../../scene/PostProcessManager.js';
 import { normalizeVFXAsset, VFXRuntime } from '../VFXSystem.js';
+import {
+    createComponentGizmoController,
+    createPathGizmo,
+    createWireBoxGizmo,
+    createWireSphereGizmo
+} from '../ComponentGizmos.js';
+
+const DECAL_GIZMO_COLOR = 0xfb923c;
+const PROBE_GIZMO_COLOR = 0x818cf8;
 import {
     createSharedPlaybackReplication,
     createSharedPlaybackState,
@@ -260,7 +270,35 @@ export class DecalComponentRuntime {
         this.mesh = null;
         this.feature = null;
         this.ownerToken = Symbol('decal');
+        this.gizmos = createComponentGizmoController(context, {
+            // The projector box is the authored volume the decal is cut from.
+            // Only its front face ends up visible, so depth is otherwise
+            // impossible to judge, and a decal that projects onto nothing looks
+            // identical to one that was never configured.
+            build: ({ properties, componentId }) => {
+                const box = createWireBoxGizmo({
+                    width: finite(properties.width, 1, 0.001, 10000),
+                    height: finite(properties.height, 1, 0.001, 10000),
+                    depth: finite(properties.depth, 1, 0.001, 10000),
+                    color: DECAL_GIZMO_COLOR,
+                    componentId
+                });
+                box.position.set(
+                    finite(properties.offset?.x, 0),
+                    finite(properties.offset?.y, 0),
+                    finite(properties.offset?.z, 0.01)
+                );
+                box.rotation.set(
+                    THREE.MathUtils.degToRad(finite(properties.rotation?.x, 0)),
+                    THREE.MathUtils.degToRad(finite(properties.rotation?.y, 0)),
+                    THREE.MathUtils.degToRad(finite(properties.rotation?.z, 0))
+                );
+                return box;
+            }
+        });
     }
+
+    setEditorFocused() { this.gizmos.refresh(); }
 
     start() { this._build(); }
 
@@ -358,6 +396,7 @@ export class DecalComponentRuntime {
                 suspend: () => { if (this.mesh) this.mesh.visible = false; }
             });
         } else this.feature?.update?.({ priority: properties.priority, cost });
+        this.gizmos.refresh();
     }
 
     update() { this._build(); }
@@ -368,6 +407,7 @@ export class DecalComponentRuntime {
         };
     }
     destroy() {
+        this.gizmos.destroy();
         this.feature?.destroy?.();
         this.mesh?.removeFromParent?.();
         this.mesh?.geometry?.dispose?.();
@@ -391,7 +431,36 @@ export class ReflectionProbeComponentRuntime {
             continuous: true, updateRateHz: 2, sleepWhenHidden: true,
             cost: { cpuMs: 0.2, gpu: 6 }
         }];
+        this.gizmos = createComponentGizmoController(context, {
+            // A probe is an invisible capture point. The two shells are the near
+            // and far clip distances that decide what the cubemap will contain.
+            build: ({ properties, componentId }) => {
+                const root = new THREE.Group();
+                root.add(createPathGizmo({
+                    points: [new THREE.Vector3()],
+                    markerSize: 0.2,
+                    color: PROBE_GIZMO_COLOR,
+                    componentId
+                }));
+                root.add(createWireSphereGizmo({
+                    radius: finite(properties.near, 0.1, 0.001, 10000),
+                    color: PROBE_GIZMO_COLOR,
+                    componentId
+                }));
+                root.add(createWireSphereGizmo({
+                    // A far plane of 1,000,000 would swamp the scene; the shell
+                    // is only a reach indicator, so cap what gets drawn.
+                    radius: Math.min(finite(properties.far, 100, 0.01, 1000000), 50),
+                    color: PROBE_GIZMO_COLOR,
+                    opacity: 0.4,
+                    componentId
+                }));
+                return root;
+            }
+        });
     }
+
+    setEditorFocused() { this.gizmos.refresh(); }
 
     start() {
         const renderer = this.context.grid.modules.get('core.scene')?.renderer;
@@ -425,6 +494,7 @@ export class ReflectionProbeComponentRuntime {
                 this.presentation?.clearMaterialOwner?.(this.ownerToken);
             }
         }) || null;
+        this.gizmos.refresh();
         this.updateFrame(Infinity);
     }
 
@@ -488,9 +558,20 @@ export class ReflectionProbeComponentRuntime {
         return materials.size > 0;
     }
 
-    getEditorState() { return { feature: this.feature?.getStatus?.() || null, texture: !!this.target?.texture }; }
+    getEditorState() {
+        return {
+            feature: this.feature?.getStatus?.() || null,
+            texture: !!this.target?.texture,
+            // Feeds the material-slot picker the same stable ids the runtime
+            // selects with, so the field needs no hand-written selectors.
+            slots: indexRenderMaterialSlots(this.context.object?.mesh)
+                .filter((slot) => !slot.node.userData?.componentId)
+                .map((slot) => ({ id: slot.id, label: slot.label }))
+        };
+    }
     update() { this.destroy(); this.start(); }
     destroy() {
+        this.gizmos.destroy();
         this.feature?.destroy?.();
         this.feature = null;
         this.presentation?.clearMaterialOwner?.(this.ownerToken);
@@ -1363,6 +1444,89 @@ const RENDER_REPLICATION = Object.freeze({
     runtime: 'local-only', fields: { '*': 'authored-configuration' }
 });
 
+const GIZMO_FIELD = Object.freeze({
+    type: 'boolean',
+    label: 'Show bounds gizmo',
+    description: 'Outlines the volume this component occupies. Shown automatically while this card is open.'
+});
+
+/**
+ * Material slots are addressed by the stable `path#index` ids the runtime
+ * publishes through getEditorState, so the inspector can offer the object's
+ * real slots instead of asking an author to hand-write selector JSON. An empty
+ * list keeps the existing "apply to every slot" behavior.
+ */
+const POST_PROCESS_PASS_ITEM = Object.freeze({
+    type: 'struct',
+    fields: {
+        id: {
+            type: 'string', label: 'Pass ID',
+            description: 'Must be unique within this stack.'
+        },
+        enabled: { type: 'boolean', label: 'Enabled' },
+        effect: {
+            type: 'enum', label: 'Effect',
+            options: CAMERA_EFFECT_PRESETS.map(({ value, label }) => ({ value, label }))
+        },
+        intensity: { type: 'number', label: 'Intensity', min: 0, max: 1, step: 0.01 },
+        fragmentBody: {
+            type: 'string', label: 'Custom GLSL body', multiline: true, rows: 8,
+            description: 'Runs only for viewers who enabled the local Custom shaders setting.',
+            visibleWhen: { property: 'effect', equals: 'custom' }
+        },
+        parameters: {
+            type: 'map', label: 'Parameters',
+            description: 'Named numeric knobs the chosen effect reads.',
+            values: { type: 'number' }
+        },
+        inputs: {
+            type: 'list', label: 'Extra inputs', maxItems: 4,
+            description: 'Buffers beyond color that this pass samples.',
+            itemLabel: 'Input',
+            addLabel: '+ Add input',
+            items: {
+                type: 'enum', label: 'Buffer',
+                options: [
+                    { value: 'color', label: 'Color' },
+                    { value: 'depth', label: 'Depth' },
+                    { value: 'normal', label: 'Normal' },
+                    { value: 'motion', label: 'Motion' }
+                ]
+            }
+        },
+        resolutionScale: {
+            type: 'number', label: 'Resolution scale', min: 0.25, max: 1, step: 0.05,
+            description: 'Below 1 renders the pass smaller and upscales it.'
+        },
+        order: { type: 'number', label: 'Order', min: -1000, max: 1000, step: 1 },
+        fusionGroup: {
+            type: 'string', label: 'Fusion group',
+            description: 'Passes sharing a group may be merged into one draw.'
+        },
+        placement: {
+            type: 'enum', label: 'Placement', options: [
+                { value: 'pre-tone-map', label: 'Before tone mapping' },
+                { value: 'post-tone-map', label: 'After tone mapping' }
+            ]
+        }
+    }
+});
+
+const MATERIAL_SLOTS_FIELD = Object.freeze({
+    type: 'list',
+    label: 'Material slots',
+    description: 'Leave empty to affect every material on the object.',
+    itemLabel: 'Slot',
+    addLabel: '+ Add material slot',
+    maxItems: 64,
+    items: {
+        type: 'string',
+        editor: 'runtime-enum',
+        runtimeOptions: 'slots',
+        label: 'Slot'
+    }
+});
+
 export function createMeshRendererComponentDefinition() {
     return {
         type: 'mesh-renderer', version: 1, displayName: 'Mesh Renderer', category: 'Rendering',
@@ -1375,14 +1539,35 @@ export function createMeshRendererComponentDefinition() {
             tint: '#ffffff', overrideOpacity: false, opacity: 1, wireframe: false
         },
         propertySchema: {
-            visible: { type: 'boolean' }, castShadow: { type: 'boolean' },
-            receiveShadow: { type: 'boolean' }, frustumCulled: { type: 'boolean' },
-            layerMask: { type: 'integer', min: 1, max: 2147483647 },
-            renderOrder: { type: 'integer', min: -10000, max: 10000 },
-            priority: { type: 'number', min: -1000, max: 1000 },
-            materialSlots: { type: 'any', label: 'Material-slot selectors (JSON)' },
-            tint: { type: 'color' }, overrideOpacity: { type: 'boolean' },
-            opacity: { type: 'number', min: 0, max: 1 }, wireframe: { type: 'boolean' }
+            visible: { type: 'boolean', label: 'Visible' },
+            materialSlots: MATERIAL_SLOTS_FIELD,
+            tint: { type: 'color', label: 'Tint' },
+            overrideOpacity: { type: 'boolean', label: 'Override opacity' },
+            opacity: {
+                type: 'number', label: 'Opacity', min: 0, max: 1, step: 0.01,
+                visibleWhen: { property: 'overrideOpacity', equals: true }
+            },
+            wireframe: { type: 'boolean', label: 'Wireframe' },
+            castShadow: { type: 'boolean', label: 'Cast shadows', group: 'Shadows' },
+            receiveShadow: { type: 'boolean', label: 'Receive shadows', group: 'Shadows' },
+            frustumCulled: {
+                type: 'boolean', label: 'Frustum culled', group: 'Advanced',
+                description: 'Turn off only for geometry a shader moves outside its bounds.'
+            },
+            layerMask: {
+                type: 'integer', editor: 'bitmask', label: 'Render layers',
+                min: 1, max: 2147483647, group: 'Advanced',
+                description: 'Renderer layers this object draws on. Objects are on layer 0 by default.'
+            },
+            renderOrder: {
+                type: 'integer', label: 'Render order', min: -10000, max: 10000, step: 1,
+                group: 'Advanced',
+                description: 'Higher values draw later among transparent surfaces.'
+            },
+            priority: {
+                type: 'number', label: 'Budget priority', min: -1000, max: 1000, step: 1,
+                group: 'Advanced'
+            }
         },
         createRuntime: (context) => new MeshRendererComponentRuntime(context)
     };
@@ -1395,7 +1580,43 @@ export function createLODGroupComponentDefinition() {
         targets: ['object'], runtimeScope: 'visible',
         allowMultiple: false, replication: RENDER_REPLICATION,
         defaultProperties: { levels: [] },
-        propertySchema: { levels: { type: 'any', label: 'LOD levels (JSON)' } },
+        propertySchema: {
+            levels: {
+                type: 'list',
+                label: 'Levels',
+                description: 'Each level replaces the previous one as the camera moves away. Levels are sorted by distance at runtime, so the authoring order does not matter.',
+                itemLabel: 'Level',
+                addLabel: '+ Add level',
+                maxItems: 8,
+                items: {
+                    type: 'struct',
+                    fields: {
+                        id: {
+                            type: 'string', label: 'Name',
+                            description: 'Optional label used in this component’s status line.'
+                        },
+                        distance: {
+                            type: 'number', label: 'Switch at distance',
+                            min: 0, max: 1000000, step: 0.5
+                        },
+                        screenFraction: {
+                            type: 'number', label: 'Or at screen size',
+                            min: 0, max: 1, step: 0.01,
+                            description: 'Fraction of the viewport height. Above 0 this wins over distance.'
+                        },
+                        children: {
+                            type: 'list',
+                            label: 'Child nodes to show',
+                            description: 'Names of the child objects this level shows. Empty selects the child at this level’s index.',
+                            itemLabel: 'Node',
+                            addLabel: '+ Add child node',
+                            maxItems: 64,
+                            items: { type: 'string', label: 'Node name' }
+                        }
+                    }
+                }
+            }
+        },
         createRuntime: (context) => new LODGroupComponentRuntime(context)
     };
 }
@@ -1409,15 +1630,29 @@ export function createDecalComponentDefinition() {
         defaultProperties: {
             width: 1, height: 1, depth: 1, offset: { x: 0, y: 0, z: 0.01 },
             rotation: { x: 0, y: 0, z: 0 }, color: '#ffffff', opacity: 1,
-            doubleSided: false, priority: 0
+            doubleSided: false, priority: 0, showGizmo: false
         },
         propertySchema: {
-            width: { type: 'number', min: 0.001, max: 10000 },
-            height: { type: 'number', min: 0.001, max: 10000 },
-            depth: { type: 'number', min: 0.001, max: 10000 },
-            offset: { type: 'vector3' }, rotation: { type: 'vector3' },
-            color: { type: 'color' }, opacity: { type: 'number', min: 0, max: 1 },
-            doubleSided: { type: 'boolean' }, priority: { type: 'number' }
+            showGizmo: {
+                ...GIZMO_FIELD,
+                label: 'Show projector box',
+                description: 'Outlines the volume the decal is projected from, including its depth. Shown automatically while this card is open.'
+            },
+            width: { type: 'number', label: 'Width', min: 0.001, max: 10000, step: 0.05 },
+            height: { type: 'number', label: 'Height', min: 0.001, max: 10000, step: 0.05 },
+            depth: {
+                type: 'number', label: 'Projection depth', min: 0.001, max: 10000, step: 0.05,
+                description: 'How far the decal reaches into the surface it wraps.'
+            },
+            offset: { type: 'vector3', label: 'Local offset', step: 0.01 },
+            rotation: { type: 'vector3', label: 'Local rotation degrees', step: 1 },
+            color: { type: 'color', label: 'Tint' },
+            opacity: { type: 'number', label: 'Opacity', min: 0, max: 1, step: 0.01 },
+            doubleSided: { type: 'boolean', label: 'Double sided' },
+            priority: {
+                type: 'number', label: 'Budget priority', min: -1000, max: 1000, step: 1,
+                group: 'Advanced'
+            }
         },
         createRuntime: (context) => new DecalComponentRuntime(context)
     };
@@ -1431,17 +1666,37 @@ export function createReflectionProbeComponentDefinition() {
         allowMultiple: true, replication: RENDER_REPLICATION,
         defaultProperties: {
             resolution: 128, near: 0.1, far: 100, mode: 'interval',
-            updateRate: 0.25, intensity: 1, materialSlots: [], priority: 0
+            updateRate: 0.25, intensity: 1, materialSlots: [], priority: 0,
+            showGizmo: false
         },
         propertySchema: {
-            resolution: { type: 'integer', min: 32, max: 512 },
-            near: { type: 'number', min: 0.001, max: 10000 },
-            far: { type: 'number', min: 0.01, max: 1000000 },
-            mode: { type: 'enum', options: ['manual', 'interval'] },
-            updateRate: { type: 'number', min: 0.01, max: 10 },
-            intensity: { type: 'number', min: 0, max: 100 },
-            materialSlots: { type: 'any', label: 'Material-slot selectors (JSON)' },
-            priority: { type: 'number' }
+            showGizmo: {
+                ...GIZMO_FIELD,
+                label: 'Show capture point',
+                description: 'Marks where the probe captures from and the near and far distances it captures between. Shown automatically while this card is open.'
+            },
+            mode: {
+                type: 'enum', label: 'Capture mode', options: [
+                    { value: 'interval', label: 'Recapture on an interval' },
+                    { value: 'manual', label: 'Only when told to capture' }
+                ]
+            },
+            updateRate: {
+                type: 'number', label: 'Captures per second', min: 0.01, max: 10, step: 0.05,
+                visibleWhen: { property: 'mode', equals: 'interval' }
+            },
+            resolution: {
+                type: 'integer', label: 'Cubemap resolution', min: 32, max: 512, step: 32,
+                description: 'Rounded to the nearest power of two. Each face costs memory.'
+            },
+            near: { type: 'number', label: 'Near clipping plane', min: 0.001, max: 10000, step: 0.01 },
+            far: { type: 'number', label: 'Far clipping plane', min: 0.01, max: 1000000, step: 1 },
+            intensity: { type: 'number', label: 'Reflection intensity', min: 0, max: 100, step: 0.05 },
+            materialSlots: MATERIAL_SLOTS_FIELD,
+            priority: {
+                type: 'number', label: 'Budget priority', min: -1000, max: 1000, step: 1,
+                group: 'Advanced'
+            }
         },
         actions: { capture: { label: 'Capture probe', execute: (runtime) => runtime?.capture?.() || false } },
         createRuntime: (context) => new ReflectionProbeComponentRuntime(context)
@@ -1459,11 +1714,27 @@ export function createRenderVisibilityComponentDefinition() {
             maxDistance: 1000000, frustumCulled: true, occlusion: false
         },
         propertySchema: {
-            visible: { type: 'boolean' }, layerMask: { type: 'integer', min: 1, max: 2147483647 },
-            minDistance: { type: 'number', min: 0, max: 1000000 },
-            maxDistance: { type: 'number', min: 0, max: 1000000 },
-            frustumCulled: { type: 'boolean' },
-            occlusion: { type: 'boolean', label: 'Physics-query occlusion' }
+            visible: { type: 'boolean', label: 'Visible' },
+            minDistance: {
+                type: 'number', label: 'Hide closer than', min: 0, max: 1000000, step: 0.5,
+                description: '0 keeps the object visible however close the camera gets.'
+            },
+            maxDistance: {
+                type: 'number', label: 'Hide farther than', min: 0, max: 1000000, step: 0.5
+            },
+            occlusion: {
+                type: 'boolean', label: 'Physics-query occlusion',
+                description: 'Also hide the object when a physics query finds it blocked from view.'
+            },
+            layerMask: {
+                type: 'integer', editor: 'bitmask', label: 'Render layers',
+                min: 1, max: 2147483647, group: 'Advanced',
+                description: 'Renderer layers this object draws on. Objects are on layer 0 by default.'
+            },
+            frustumCulled: {
+                type: 'boolean', label: 'Frustum culled', group: 'Advanced',
+                description: 'Turn off only for geometry a shader moves outside its bounds.'
+            }
         },
         createRuntime: (context) => new RenderVisibilityComponentRuntime(context)
     };
@@ -1484,13 +1755,55 @@ export function createPostProcessStackComponentDefinition() {
             disabledPasses: []
         },
         propertySchema: {
-            enabled: { type: 'boolean' },
-            priority: { type: 'number', min: -1000, max: 1000 },
-            passes: { type: 'any', label: 'Inline ordered passes (JSON)' },
-            asset: { type: 'any', label: 'Reusable post-process asset (JSON)' },
-            expectedHash: { type: 'text', label: 'Expected SHA-256 (optional)' },
-            intensityScale: { type: 'number', min: 0, max: 4 },
-            disabledPasses: { type: 'any', label: 'Locally disabled pass ids (JSON)' }
+            enabled: { type: 'boolean', label: 'Enabled' },
+            passes: {
+                type: 'list',
+                label: 'Passes',
+                description: 'Run in the authored order after any reusable asset below.',
+                itemLabel: 'Pass',
+                addLabel: '+ Add pass',
+                maxItems: 8,
+                items: POST_PROCESS_PASS_ITEM
+            },
+            intensityScale: {
+                type: 'number', label: 'Overall intensity', min: 0, max: 4, step: 0.05
+            },
+            asset: {
+                type: 'optional',
+                label: 'Reusable asset',
+                group: 'Shared asset',
+                value: {
+                    type: 'struct',
+                    fields: {
+                        name: { type: 'string', label: 'Name' },
+                        compatibility: {
+                            type: 'string', label: 'Compatibility',
+                            description: 'Renderer version this asset was authored against.'
+                        },
+                        passes: {
+                            type: 'list', label: 'Passes', itemLabel: 'Pass',
+                            addLabel: '+ Add pass', maxItems: 8,
+                            items: POST_PROCESS_PASS_ITEM
+                        }
+                    }
+                }
+            },
+            expectedHash: {
+                type: 'string', label: 'Expected SHA-256', group: 'Shared asset',
+                description: 'Optional. Refuses the asset above unless it hashes to this value.'
+            },
+            disabledPasses: {
+                type: 'list', label: 'Locally disabled passes', group: 'Shared asset',
+                description: 'Pass IDs this space skips without editing the shared asset.',
+                itemLabel: 'Pass ID',
+                addLabel: '+ Disable a pass',
+                maxItems: 16,
+                items: { type: 'string', label: 'Pass ID' }
+            },
+            priority: {
+                type: 'number', label: 'Budget priority', min: -1000, max: 1000, step: 1,
+                group: 'Advanced'
+            }
         },
         validate(component) {
             if (!component?.properties?.asset) return [];
@@ -1578,9 +1891,22 @@ export function createVFXGraphComponentDefinition() {
         },
         propertySchema: {
             asset: { type: 'any', label: 'VFX asset (JSON)' },
-            pointSize: { type: 'number', min: 0.001, max: 100 },
-            blending: { type: 'enum', options: ['normal', 'additive'] },
-            collision: { type: 'boolean' }, priority: { type: 'number' },
+            pointSize: {
+                type: 'number', label: 'Point size', min: 0.001, max: 100, step: 0.01
+            },
+            blending: {
+                type: 'enum', label: 'Blending', options: [
+                    { value: 'normal', label: 'Normal alpha' },
+                    { value: 'additive', label: 'Additive glow' }
+                ]
+            },
+            collision: {
+                type: 'boolean', label: 'Collide with the world',
+                description: 'Bounded collision checks; costs CPU per particle.'
+            },
+            priority: {
+                type: 'number', label: 'Budget priority', min: -1000, max: 1000, step: 1
+            },
             syncPlayback: {
                 type: 'boolean',
                 label: 'Synchronize effect timing',
