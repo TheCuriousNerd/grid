@@ -138,19 +138,36 @@ nearest node with a non-empty `.animations`.
 | Animation clip | `model-animation` on the retained island root | done, constrained |
 | Skinned mesh + skeleton | one island, kept whole | done, constrained |
 | Morph targets | carried inside the island | not individually editable |
-| Material | `material-surface` override + `mesh-renderer` material slots | partial — see below |
+| Material | `material-surface`, per slot | done, see below |
 | Grid components with no glTF meaning | glTF `extras` on export | not started |
 
 **Lights** are clamped to Grid's `intensity` maximum of 100, and the plan reports every
 clamp. `GLTFLoader` writes candela and lux values that routinely exceed that, so an
 unpacked sun looks dimmer than authored until the schema's range is revisited.
 
-**Materials** are the weakest part of the mapping and are deliberately unfinished.
-`material-surface` is an *override* layer, not a material definition: it multiplies the
-authored colour rather than setting an absolute base colour, folds emissive strength into
-the emissive colour, is `allowMultiple: false`, and has no per-slot selector. It therefore
-cannot express a glTF PBR record, and a faithful round trip needs a new per-slot material
-component rather than an extension of that one.
+**Materials.** `material-surface` was an override layer only — it multiplied the authored
+colour, folded emissive strength into the emissive colour, and touched every material on
+the object at once. Version 3 keeps all of that as the default and adds the three things a
+glTF material record needs:
+
+- **`materialSlots`** targets individual material slots, using the same picker and the
+  same runtime option key as Mesh Renderer, Reflection Probe, and Shader Material. An
+  empty list still means every material, which is what the component always did.
+- **`overrideBaseColor`** sets an absolute colour instead of multiplying. A multiplier
+  cannot express a `baseColorFactor` over an arbitrary source.
+- **`overrideEmissive`** sets an absolute emissive colour and keeps strength in
+  `emissiveIntensity` instead of folding it into the colour, so
+  `KHR_materials_emissive_strength` survives a round trip.
+
+Metallic, roughness, normal (+scale), occlusion (+strength), the texture slots, alpha mode
+and cutoff, and double-sidedness were already expressible. The v2→v3 migration adds the
+three new properties with defaults that reproduce version 2's appearance exactly.
+
+Slot ids are now measured **relative to the object's own mesh**. They used to be measured
+from the scene root, and because Grid's scene is flat that meant every id began with the
+host object's index among its scene siblings — so a saved selector silently stopped
+matching whenever an unrelated object was added or removed. That affected Mesh Renderer,
+Reflection Probe, and Shader Material too, and is fixed for all of them.
 
 ## Default behavior
 
@@ -213,6 +230,9 @@ unpack --preview          # object count and warnings, changes nothing
 unpack                    # unpack the selected object
 unpack <objectId> --depth 1
 ```
+
+**Done — per-slot materials.** `material-surface` version 3: slot targeting, absolute base
+colour, and absolute emissive with a separate strength.
 
 **Next — a context-menu entry.** `unpack` is reachable from the console today; the
 right-click action on an object holding a Model component is not wired yet.

@@ -18,6 +18,7 @@ import {
     createWireBoxGizmo,
     createWireSphereGizmo
 } from '../ComponentGizmos.js';
+import { MATERIAL_SLOTS_FIELD } from './materialSlotField.js';
 
 const DECAL_GIZMO_COLOR = 0xfb923c;
 const PROBE_GIZMO_COLOR = 0x818cf8;
@@ -1512,20 +1513,9 @@ const POST_PROCESS_PASS_ITEM = Object.freeze({
     }
 });
 
-const MATERIAL_SLOTS_FIELD = Object.freeze({
-    type: 'list',
-    label: 'Material slots',
-    description: 'Leave empty to affect every material on the object.',
-    itemLabel: 'Slot',
-    addLabel: '+ Add material slot',
-    maxItems: 64,
-    items: {
-        type: 'string',
-        editor: 'runtime-enum',
-        runtimeOptions: 'slots',
-        label: 'Slot'
-    }
-});
+// Shared with Material / Surface so every slot-targeting component offers the
+// same control and the same runtime option key.
+
 
 export function createMeshRendererComponentDefinition() {
     return {

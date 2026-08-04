@@ -1125,6 +1125,34 @@ and double-sided rendering. Component-owned signs and particles opt out. On
 disable, replacement, model disposal, or teardown, temporary clones are
 unwrapped and disposed while exact original material pointers are restored.
 
+**Material slots** narrow which materials the component touches, using the same
+picker, the same selector shape, and the same `slots` runtime option key as Mesh
+Renderer, Reflection Probe, and Shader Material. An empty list means every
+material on the object, which is what the component did before slot targeting
+existed. A slot the component does not target keeps its authored material
+exactly, including any shader hook the source installed.
+
+Two switches make the component able to state a material rather than only adjust
+one, which is what an imported glTF material needs:
+
+- **Replace base color** uses the tint as an absolute color instead of
+  multiplying the authored one. A multiplier cannot express a
+  `baseColorFactor` over an arbitrary source material.
+- **Replace emissive** uses the emissive color as authored and keeps
+  **Emissive strength** in the material's own `emissiveIntensity` instead of
+  folding it into the color, so an authored emissive strength survives a round
+  trip. The default additive path still normalizes intensity to 1 and combines
+  both terms in rendered space.
+
+Version 3 adds those three properties. The v2 migration writes defaults that
+reproduce version 2's appearance exactly: no slot selectors, both switches off.
+
+Slot ids are measured relative to the object's own mesh. They were previously
+measured from the scene root, and because Grid's scene is flat every id began
+with the host object's index among its scene siblings — so a saved selector
+stopped matching whenever an unrelated object was added or removed anywhere
+before it. Mesh Renderer, Reflection Probe, and Shader Material share the fix.
+
 Six texture map slots layer onto the override clones: **Albedo** (sRGB),
 **Normal** (+ strength 0–5), **Roughness**, **Metalness**, **Emissive**
 (sRGB; a black emissive base is lifted to white when a map is assigned so the
