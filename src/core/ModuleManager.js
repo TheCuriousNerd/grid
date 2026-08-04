@@ -227,7 +227,8 @@ export class ModuleManager {
         }
 
         console.log(`Unloading module: ${id}`);
-        this.emit('module:before-unload', { id });
+        const reloading = options.reloading === true;
+        this.emit('module:before-unload', { id, reloading });
 
         // Stops onUpdate delivery (and rejects re-entrant unloads) for the
         // whole duration of the awaited onUnload.
@@ -245,7 +246,7 @@ export class ModuleManager {
                 // `reloading` lets a module distinguish a hot swap (keep
                 // world state, return it for restore) from a real unload
                 // (tear everything down).
-                state = await module.onUnload(scopedGrid, { reloading: options.reloading === true });
+                state = await module.onUnload(scopedGrid, { reloading });
             }
         } catch (e) {
             console.error(`[Modules] Error in ${id}.onUnload (continuing teardown):`, e);
@@ -253,7 +254,7 @@ export class ModuleManager {
 
         context.dispose();
         this._forget(id);
-        this.emit('module:unloaded', { id });
+        this.emit('module:unloaded', { id, reloading });
         return state;
     }
 

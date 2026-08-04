@@ -426,7 +426,10 @@ export default {
                 suppressClick = false;
             }, 0);
             finished.widget.setPosition(finished.x, finished.y);
-            finished.widget.snapToCorner({ distance: LAUNCHER_SNAP_DISTANCE });
+            finished.widget.snapToCorner({
+                distance: LAUNCHER_SNAP_DISTANCE,
+                grouping: true
+            });
         };
 
         const moveDrag = (event) => {

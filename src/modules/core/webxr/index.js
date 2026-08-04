@@ -491,7 +491,7 @@ export default {
         }, 0);
         if (!drag.widgetManager.snapToCorner(
             WEBXR_WIDGET_ID,
-            { distance: LAUNCHER_SNAP_DISTANCE }
+            { distance: LAUNCHER_SNAP_DISTANCE, grouping: true }
         )) {
             drag.widgetManager.setPosition(
                 WEBXR_WIDGET_ID,
