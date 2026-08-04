@@ -25,6 +25,12 @@ import {
     resolveUserTarget
 } from '../console/CommandUtils.js';
 
+export function bindUiApi(module) {
+    for (const [name, method] of Object.entries(module?.api || {})) {
+        if (typeof method === 'function') module.api[name] = method.bind(module);
+    }
+}
+
 export default {
     async onLoad(grid, ctx) {
         this.grid = grid;
@@ -111,49 +117,10 @@ export default {
         this.widgetManager.restore();
         this.welcomeTour.restore(ctx?.previousState?.welcomeTourState);
 
-        // Bind API
-        this.api.showNotification = this.api.showNotification.bind(this);
-        this.api.addElement = this.api.addElement.bind(this);
-        this.api.removeElement = this.api.removeElement.bind(this);
-        this.api.showContextMenu = this.api.showContextMenu.bind(this);
-        this.api.hideContextMenu = this.api.hideContextMenu.bind(this);
-        this.api.showUserProfile = this.api.showUserProfile.bind(this);
-        this.api.openCyberdeck = this.api.openCyberdeck.bind(this);
-        this.api.goToEntity = this.api.goToEntity.bind(this);
-        this.api.teleportTo = this.api.teleportTo.bind(this);
-        this.api.registerUndo = this.api.registerUndo.bind(this);
-        this.api.pickEntity = this.api.pickEntity.bind(this);
-        this.api.spawnEntity = this.api.spawnEntity.bind(this);
-        this.api.spawnEntityFromData = this.api.spawnEntityFromData.bind(this);
-        this.api.spawnEntityGraphFromData = this.api.spawnEntityGraphFromData.bind(this);
-        this.api.inspectActiveWorld = this.api.inspectActiveWorld.bind(this);
-        this.api.transformEntity = this.api.transformEntity.bind(this);
-        this.api.renameEntity = this.api.renameEntity.bind(this);
-        this.api.removeEntity = this.api.removeEntity.bind(this);
-        this.api.interactEntity = this.api.interactEntity.bind(this);
-        this.api.createWindow = this.api.createWindow.bind(this);
-        this.api.createWorldSurface = this.api.createWorldSurface.bind(this);
-        this.api.registerWindowKind = this.api.registerWindowKind.bind(this);
-        this.api.registerWidgetKind = this.api.registerWidgetKind.bind(this);
-        this.api.registerHelpPage = this.api.registerHelpPage.bind(this);
-        this.api.listHelpPages = this.api.listHelpPages.bind(this);
-        this.api.openHelpPage = this.api.openHelpPage.bind(this);
-        this.api.openTutorial = this.api.openTutorial.bind(this);
-        this.api.registerSettingsSection = this.api.registerSettingsSection.bind(this);
-        this.api.listSettingsSections = this.api.listSettingsSections.bind(this);
-        this.api.registerModuleAction = this.api.registerModuleAction.bind(this);
-        this.api.listModuleActions = this.api.listModuleActions.bind(this);
-        this.api.runModuleAction = this.api.runModuleAction.bind(this);
-        this.api.unregisterWidgetKind = this.api.unregisterWidgetKind.bind(this);
-        this.api.createWidget = this.api.createWidget.bind(this);
-        this.api.getWidget = this.api.getWidget.bind(this);
-        this.api.listWidgets = this.api.listWidgets.bind(this);
-        this.api.removeWidget = this.api.removeWidget.bind(this);
-        this.api.setWidgetVisible = this.api.setWidgetVisible.bind(this);
-        this.api.toggleWidget = this.api.toggleWidget.bind(this);
-        this.api.setWidgetPlacement = this.api.setWidgetPlacement.bind(this);
-        this.api.setWidgetPosition = this.api.setWidgetPosition.bind(this);
-        this.api.setWidgetMovementLocked = this.api.setWidgetMovementLocked.bind(this);
+        // Public API methods are safe to pass as callbacks and always retain
+        // the current module instance. Binding every method also keeps newly
+        // added delegates from being silently omitted here.
+        bindUiApi(this);
 
         // Listen to events
         if (grid.modules.on) {

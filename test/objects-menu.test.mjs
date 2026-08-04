@@ -35,7 +35,7 @@ import {
     isMarkdownFile,
     renderMarkdown
 } from '../src/modules/core/ui/MarkdownRenderer.js';
-import CoreUI from '../src/modules/core/ui/index.js';
+import CoreUI, { bindUiApi } from '../src/modules/core/ui/index.js';
 import CoreScene, {
     intersectEntityPickupTarget
 } from '../src/modules/core/scene/index.js';
@@ -7937,4 +7937,25 @@ test('core.ui exposes the generic world-action delegates', () => {
         ['remove-files', ['a'.repeat(64)], 'forget missing file'],
         ['interact', 'entity-1', 'module']
     ]);
+});
+
+test('core.ui binds every public API delegate to the module instance', () => {
+    const calls = [];
+    const module = {
+        worldInteractions: {
+            removeFileReferences: (...args) => {
+                calls.push(args);
+                return 2;
+            }
+        },
+        api: {
+            removeFileReferences: CoreUI.api.removeFileReferences
+        }
+    };
+
+    bindUiApi(module);
+    bindUiApi(module);
+    const removeFileReferences = module.api.removeFileReferences;
+    assert.equal(removeFileReferences(['a'.repeat(64)], 'forget missing file'), 2);
+    assert.deepEqual(calls, [[['a'.repeat(64)], 'forget missing file']]);
 });
