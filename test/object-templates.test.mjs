@@ -238,6 +238,16 @@ test('Prefab manager persists per user and instantiates through the undoable UI 
         'instantiation does not mutate the stored archetype');
 });
 
+test('Prefab placement uses the viewer-local scene placement pose', () => {
+    const manager = Object.create(ObjectTemplateManager.prototype);
+    manager.grid = { modules: { get: () => ({
+        camera: { position: { x: -40, y: 80, z: 90 } },
+        api: { getPlacementPose: () => ({ position: { x: 11, y: 1, z: -2 } }) }
+    }) } };
+
+    assert.deepEqual(manager.placementBasePosition(), { x: 11, y: 1, z: -2 });
+});
+
 test('Prefab manager loads and rewrites the legacy store without changing its shape', async () => {
     const stored = {
         version: 1,

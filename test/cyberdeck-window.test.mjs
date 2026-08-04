@@ -96,6 +96,16 @@ test('module chip drag-outs spawn three metres in front of the camera', () => {
     assert.deepEqual(cyberdeck._dropPosition(9999, -9999), cyberdeck._dropPosition(0, 0));
 });
 
+test('module chip drag-outs prefer the viewer-local scene placement pose', () => {
+    const cyberdeck = Object.create(CyberdeckWindow.prototype);
+    cyberdeck.grid = { modules: { get: () => ({
+        camera: { position: { x: -40, y: 80, z: 90 } },
+        api: { getPlacementPose: () => ({ position: { x: 11, y: 1, z: -2 } }) }
+    }) } };
+
+    assert.deepEqual(cyberdeck._dropPosition(0, 0), { x: 11, y: 1, z: -2 });
+});
+
 test('Cyberdeck rebinds a module artifact before world placement', async () => {
     const hash = 'f'.repeat(64);
     const integrity = `sha256-${hash}`;
@@ -833,8 +843,11 @@ function createHarness(t) {
 
     const listeners = new Map();
     let walkMode = false;
+    let cameraMode = 'first';
+    let viewMode = 'spatial';
     let originalToggleCalls = 0;
     let replacementToggleCalls = 0;
+    const cameraSelectionCalls = [];
     let thirdPersonOffsets = {
         position: { x: 0, y: 1.7, z: 4 },
         rotation: { x: 0, y: 0, z: 0 }
@@ -881,8 +894,21 @@ function createHarness(t) {
     };
 
     const makeSceneApi = (onToggle) => ({
-        getCameraMode: () => 'first',
-        setCameraMode() {},
+        getCameraMode: () => cameraMode,
+        setCameraMode(next) {
+            cameraMode = next;
+            viewMode = 'spatial';
+            cameraSelectionCalls.push(next);
+            grid.modules.emit('camera:mode-changed', { mode: next });
+            return next;
+        },
+        getViewMode: () => viewMode,
+        setViewMode(next) {
+            viewMode = next === 'flatland' ? 'flatland' : 'spatial';
+            cameraSelectionCalls.push(viewMode);
+            grid.modules.emit('camera:view-mode-changed', { mode: viewMode });
+            return viewMode;
+        },
         getCameraFov: () => 75,
         setCameraFov: (value) => Number(value),
         getThirdPersonOffsets: () => structuredClone(thirdPersonOffsets),
@@ -983,6 +1009,9 @@ function createHarness(t) {
         },
         getThirdPersonOffsetCalls() {
             return structuredClone(thirdPersonOffsetCalls);
+        },
+        getCameraSelectionCalls() {
+            return [...cameraSelectionCalls];
         }
     };
 }
@@ -2820,6 +2849,34 @@ test('Cyberdeck Walk Mode uses the live scene API and synchronizes every open co
         assert.match(button.children.at(-1).textContent, /Walk Mode: Off/);
         assert.doesNotMatch(button.className, /\bactive\b/);
     }
+});
+
+test('Cyberdeck exposes Flatland beside the spatial camera choices', (t) => {
+    const harness = createHarness(t);
+    const pane = harness.document.createElement('div');
+    harness.document.body.appendChild(pane);
+    harness.cyberdeck._renderAvatarPane(pane, {
+        isSelf: true,
+        key: 'local-user',
+        name: 'Local User',
+        profile: {
+            publicKey: 'local-user',
+            name: 'Local User',
+            color: '#6366f1'
+        }
+    });
+
+    const cameraChoiceRow = pane.querySelectorAll('.cyb-cam-buttons')[0];
+    const buttons = cameraChoiceRow.querySelectorAll('.cyb-cam-btn');
+    assert.equal(buttons.length, 3);
+    const labels = buttons.map((button) => button.children.at(-1)?.textContent);
+    assert.deepEqual(labels, ['First Person', 'Third Person', 'Flatland']);
+    const flatland = buttons[2];
+    assert.equal(flatland.disabled, false);
+    assert.match(pane.querySelector('.cyb-hint').textContent,
+        /Flatland is a north-up orthographic canvas/);
+    flatland.click();
+    assert.deepEqual(harness.getCameraSelectionCalls(), ['flatland']);
 });
 
 test('Cyberdeck exposes live XYZ third-person position and rotation offsets', (t) => {

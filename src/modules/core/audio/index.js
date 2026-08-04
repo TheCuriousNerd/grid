@@ -37,6 +37,14 @@ export default {
         grid.modules.on('camera:active-changed', () => {
             if (this.manager?.listenerPolicy === 'active-camera') this.manager.setup();
         });
+        // Viewer-local projection changes replace the navigation camera even
+        // while an authored camera retains render authority. Re-parent the
+        // default local-navigation listener at that exact seam.
+        grid.modules.on('camera:navigation-changed', () => {
+            if (this.manager?.listenerPolicy === 'local-navigation-camera') {
+                this.manager.setup();
+            }
+        });
 
         // Settings → Hardware → Sound. The levels are kept in memory and patched from the
         // event rather than re-read from storage, so dragging a slider is

@@ -801,7 +801,11 @@ export class CyberdeckWindow {
             if (id === 'core.presence') this._unbindPresence();
         });
 
-        for (const event of ['camera:mode-changed', 'camera:fov-changed']) {
+        for (const event of [
+            'camera:mode-changed',
+            'camera:view-mode-changed',
+            'camera:fov-changed'
+        ]) {
             this.grid.modules.on(event, () => this._refreshAll());
         }
         this.grid.modules.on(
@@ -2557,26 +2561,34 @@ export class CyberdeckWindow {
         colorRow.appendChild(pickerLine);
         form.appendChild(colorRow);
 
-        // Camera: first vs third person view of your avatar, Walk/Fly movement,
-        // plus a live FOV preview that only writes settings when the slider
-        // gesture commits.
+        // Camera: first/third-person spatial views or Flatland, Walk/Fly
+        // movement, plus a live FOV preview that only writes settings when the
+        // slider gesture commits.
         const camRow = this._fieldRow('Camera & movement');
         const sceneApi = this.grid.modules.get('core.scene')?.api;
-        const mode = sceneApi?.getCameraMode?.() || 'first';
+        const mode = sceneApi?.getViewMode?.() === 'flatland'
+            ? 'flatland'
+            : sceneApi?.getCameraMode?.() || 'first';
 
         const camButtons = document.createElement('div');
         camButtons.className = 'cyb-cam-buttons';
         for (const [value, iconName, label] of [
             ['first', 'focus', 'First Person'],
-            ['third', 'avatar', 'Third Person']
+            ['third', 'avatar', 'Third Person'],
+            ['flatland', 'layers', 'Flatland']
         ]) {
             const btn = document.createElement('button');
             btn.className = 'cyb-btn cyb-cam-btn' + (mode === value ? ' active' : '');
             appendIconLabel(btn, iconName, label, { size: 16 });
-            btn.disabled = !sceneApi?.setCameraMode;
+            btn.disabled = value === 'flatland'
+                ? !sceneApi?.setViewMode
+                : !sceneApi?.setCameraMode;
             // Live lookup: core.scene can hot-swap under this closure.
-            btn.onclick = () =>
-                this.grid.modules.get('core.scene')?.api?.setCameraMode?.(value); // camera:mode-changed re-renders
+            btn.onclick = () => {
+                const liveApi = this.grid.modules.get('core.scene')?.api;
+                if (value === 'flatland') liveApi?.setViewMode?.('flatland');
+                else liveApi?.setCameraMode?.(value);
+            }; // camera mode/view events re-render
             camButtons.appendChild(btn);
         }
         camRow.appendChild(camButtons);
@@ -2679,8 +2691,9 @@ export class CyberdeckWindow {
             'scrolling to raise or lower it. Position X and Y are measured from the avatar disc ' +
             'center in both Fly and Walk Mode; their reset value is 0. ' +
             'Walk Mode adds gravity: press your Jump/Fly Up key once to jump, or double-press ' +
-            'it to switch between Walk and Fly (Space by default). FOV changes how wide the ' +
-            'world appears in both camera modes.';
+            'it to switch between Walk and Fly (Space by default). Flatland is a north-up ' +
+            'orthographic canvas; scroll over the world to zoom it. FOV changes only the ' +
+            'spatial first- and third-person views.';
         camRow.appendChild(camHint);
         form.appendChild(camRow);
 
@@ -4604,6 +4617,8 @@ export class CyberdeckWindow {
     // user, matching files and inventory objects.
     _dropPosition(_clientX, _clientY) {
         const scene = this.grid.modules.get('core.scene');
+        const placement = scene?.api?.getPlacementPose?.({ distance: 3, minY: 0.6 });
+        if (placement?.position) return { ...placement.position };
         if (scene?.camera) {
             const dir = scene.camera.getWorldDirection(
                 scene.camera.position.clone().set(0, 0, 0));

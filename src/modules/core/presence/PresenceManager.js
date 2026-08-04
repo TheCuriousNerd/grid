@@ -24,7 +24,7 @@ export class PresenceManager {
         this.localPresence = null;
         this.remotePresences = new Map(); // publicKey -> presence data
         this.avatarEntities = new Map(); // publicKey -> entity instance
-        this.selfAvatar = null; // own avatar entity, shown in third person
+        this.selfAvatar = null; // own avatar entity, shown in third person or Flatland
 
         this.broadcastRate = 10; // Hz
         this._lastBroadcastAt = 0;
@@ -82,15 +82,19 @@ export class PresenceManager {
         this._profileUpdatedHandler = (profile) => this._onProfileUpdated(profile);
         users?.api?.on?.('profile-updated', this._profileUpdatedHandler);
 
-        // Third person shows your own avatar disc at the player pose.
+        // Third person and Flatland show your own avatar disc at the player pose.
         // Module-bus registration: auto-removed when core.presence unloads.
         this.grid.modules.on('camera:mode-changed', ({ mode }) => {
-            if (mode === 'third') this._ensureSelfAvatar();
+            if (mode === 'third' || this._shouldShowSelfAvatar()) this._ensureSelfAvatar();
             else this._removeSelfAvatar();
         });
-        // The scene may already be in third person (hot reload, persisted
+        this.grid.modules.on('camera:view-mode-changed', () => {
+            if (this._shouldShowSelfAvatar()) this._ensureSelfAvatar();
+            else this._removeSelfAvatar();
+        });
+        // The scene may already need a self avatar (hot reload, persisted
         // setting restored before this module loaded).
-        if (this.grid.modules.get('core.scene')?.api?.getCameraMode?.() === 'third') {
+        if (this._shouldShowSelfAvatar()) {
             this._ensureSelfAvatar();
         }
 
@@ -119,7 +123,13 @@ export class PresenceManager {
         });
     }
 
-    // --- Third-person self avatar ---
+    // --- Viewer-local self avatar ---
+
+    _shouldShowSelfAvatar() {
+        const sceneApi = this.grid.modules.get('core.scene')?.api;
+        return sceneApi?.getViewMode?.() === 'flatland'
+            || sceneApi?.getCameraMode?.() === 'third';
+    }
 
     async _ensureSelfAvatar() {
         if (this.selfAvatar || this._spawningSelfAvatar) return;
@@ -163,7 +173,7 @@ export class PresenceManager {
         // while the spawn was in flight.
         if (this.selfAvatar &&
             (this._destroyed ||
-             this.grid.modules.get('core.scene')?.api?.getCameraMode?.() !== 'third')) {
+             !this._shouldShowSelfAvatar())) {
             this._removeSelfAvatar();
         }
     }
@@ -455,7 +465,7 @@ export class PresenceManager {
         if (!scene?.camera) return;
 
         // Peers should see you where your avatar is: the camera in first
-        // person, the third-person avatar spot otherwise.
+        // person, the viewer-local avatar anchor otherwise.
         const pose = scene.api?.getPlayerPose?.();
         if (pose) {
             this.localPresence.position = pose.position;
@@ -473,7 +483,9 @@ export class PresenceManager {
         }
 
         // Update gaze from camera direction
-        this.localPresence.gaze.pitch = scene.camera.rotation.x;
+        this.localPresence.gaze.pitch = scene.api?.getViewMode?.() === 'flatland'
+            ? 0
+            : scene.camera.rotation.x;
     }
 
     // Lean {id, name} list of our personal layers, broadcast with presence.
@@ -907,7 +919,10 @@ export class PresenceManager {
         const y = -((clientY - rect.top) / rect.height) * 2 + 1;
 
         const raycaster = new THREE.Raycaster();
-        raycaster.setFromCamera({ x, y }, scene.camera);
+        const camera = scene.api?.getInteractionCamera?.()
+            || scene.renderCamera
+            || scene.camera;
+        raycaster.setFromCamera({ x, y }, camera);
 
         // Collect all avatar meshes (hidden avatars are in another layer)
         const avatarMeshes = [];

@@ -504,6 +504,49 @@ export class CameraDirector {
         return this.navigationCamera;
     }
 
+    setNavigationCamera(camera, { reason = 'navigation-camera-changed' } = {}) {
+        if (this.destroyed) return false;
+        if (!camera?.isCamera) {
+            throw new TypeError('Navigation camera must be a Three.js camera');
+        }
+        if (camera === this.navigationCamera) return true;
+
+        const previous = this.navigationCamera;
+        this.navigationCamera = camera;
+
+        // A release transition targets the navigation camera that was active
+        // when it began. A local view-mode change during that transition must
+        // update the endpoint rather than briefly landing on the stale rig.
+        if (this.transition?.toId === null) {
+            this.transition.targetCamera = camera;
+            this.transition.targetDescriptor = {
+                ...this.transition.targetDescriptor,
+                camera
+            };
+            this.transition.blendCamera = makeBlendCamera(
+                this.transition.sourceCamera,
+                camera
+            );
+        }
+
+        // Authored cameras keep presentation authority. Only the ordinary
+        // navigation state swaps immediately; authored release will read the
+        // new fallback through this.navigationCamera.
+        if (this.activeId === null && !this.transition) {
+            this.activeCamera = camera;
+            this.activeReason = 'navigation';
+            this.activeClear = normalizedClear({ mode: 'space' });
+            this.activationRevision++;
+            this.selectionRevision++;
+            this._notifyCamera(reason);
+        } else if (this.activeCamera === previous && this.activeId === null) {
+            this.activeCamera = camera;
+            this._notifyCamera(reason);
+        }
+        this._notifyState(reason);
+        return true;
+    }
+
     isNavigationActive() {
         return this.activeId === null && !this.transition;
     }

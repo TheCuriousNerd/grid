@@ -199,6 +199,11 @@ Occupied slots are skipped. Dragging away clears the slot; dropping back
 within the snap distance selects the nearest open slot. Corner slots are
 recomputed on viewport resize.
 
+Grid's Chat, push-to-talk, Flatland, mobile-keyboard, WebXR, and Feedback
+launchers use this shared circular-control behavior. Their visibility and
+positions are managed in the same place as every other widget rather than by
+feature-specific screen coordinates.
+
 Right-clicking any draggable widget opens its movement menu. Movement locking
 only blocks user dragging; manager APIs may still reposition or dock a locked
 widget. Set `draggable: false` for a widget that should never expose movement

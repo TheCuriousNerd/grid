@@ -6,15 +6,23 @@ import SceneModule, {
     createSceneGridGeometry,
     createSceneGridFloorMaterials,
     createSceneGridLineMaterial,
+    createFlatlandBackgroundSurface,
     createLiveEquirectangularBackground,
     DEFAULT_SCENE_BACKGROUND_COLOR,
     DEFAULT_SCENE_GRID,
     DEFAULT_SCENE_LIGHTING,
+    FLATLAND_SKYBOX_DEPTH,
+    FLATLAND_SKYBOX_IMAGE_HEIGHT,
+    FLATLAND_SKYBOX_SIZE,
+    flatlandBackgroundTextureAspect,
     getFirstPersonCameraHeight,
     normalizeSceneColor,
     normalizeSceneGrid,
     normalizeSceneLighting,
     resolveWalkRuntimeState,
+    syncSceneBackgroundPresentation,
+    updateFlatlandBackgroundSurface,
+    updateLiveEquirectangularBackgroundTransform,
     WALK_GRAVITY,
     WALK_JUMP_SPEED,
     WALK_MAX_PHYSICS_DELTA
@@ -52,6 +60,7 @@ function createHarness() {
     gridFloorBackground.visible = false;
     gridFloorTexture.visible = false;
     const liveEquirectangularBackground = createLiveEquirectangularBackground();
+    const flatlandBackgroundSurface = createFlatlandBackgroundSurface();
     const renderer = {
         clearColor: new THREE.Color(DEFAULT_SCENE_BACKGROUND_COLOR),
         clearAlpha: 1,
@@ -72,10 +81,15 @@ function createHarness() {
         gridFloorBackground,
         gridFloorTexture,
         liveEquirectangularBackground,
+        flatlandBackgroundSurface,
+        viewMode: 'spatial',
         _gridLineGeometryKey: `${DEFAULT_SCENE_GRID.size}:${DEFAULT_SCENE_GRID.tileCount}:${DEFAULT_SCENE_GRID.circular}`,
         _gridFloorGeometryKey: `${DEFAULT_SCENE_GRID.size}:false`,
         _lightingOwner: null,
         _backgroundOwner: null,
+        _backgroundTexture: null,
+        _backgroundLive: false,
+        _backgroundColor: { rgb: DEFAULT_SCENE_BACKGROUND_COLOR, alpha: 1 },
         _gridOwner: null
     };
 }
@@ -407,6 +421,7 @@ test('live equirectangular backgrounds bypass the cached scene background path',
     assert.equal(scene.scene.background, null,
         'the VideoTexture must not enter Three r160\'s cached cubemap converter');
     assert.equal(scene.liveEquirectangularBackground.visible, true);
+    assert.equal(scene.flatlandBackgroundSurface.visible, false);
     assert.equal(
         scene.liveEquirectangularBackground.material.uniforms.tEquirect.value,
         texture
@@ -425,14 +440,170 @@ test('live equirectangular backgrounds bypass the cached scene background path',
     assert.equal(colorHex(scene.renderer.getClearColor(new THREE.Color())), '#123456');
     assert.ok(Math.abs(scene.renderer.getClearAlpha() - 128 / 255) < 1e-9);
 
+    scene.viewMode = 'flatland';
+    assert.equal(syncSceneBackgroundPresentation(scene), true);
+    assert.equal(scene.liveEquirectangularBackground.visible, false,
+        'Flatland does not direction-sample live media from a cube');
+    assert.equal(
+        scene.liveEquirectangularBackground.material.uniforms.tEquirect.value,
+        null
+    );
+    assert.equal(scene.flatlandBackgroundSurface.visible, true);
+    assert.equal(scene.flatlandBackgroundSurface.material.map, texture,
+        'live media uses the same direct pixel backdrop as a still image');
+
     assert.equal(SceneModule.api.resetBackground.call(scene, owner), true);
     assert.equal(scene.liveEquirectangularBackground.visible, false);
+    assert.equal(scene.flatlandBackgroundSurface.visible, false);
+    assert.equal(scene.flatlandBackgroundSurface.material.map, null);
     assert.equal(scene.liveEquirectangularBackground.material.uniforms.tEquirect.value, null);
     assert.equal(
         scene.liveEquirectangularBackground.material.uniforms.decodeVideoTexture.value,
         false
     );
     assert.equal(disposeCalls, 0, 'the live surface borrows rather than disposes the texture');
+});
+
+test('live spatial skyboxes fill orthographic views while following the lens', () => {
+    const surface = createLiveEquirectangularBackground();
+    const camera = new THREE.OrthographicCamera(-20, 20, 10, -10, 0.1, 1000);
+    camera.position.set(12, 250, -8);
+    camera.rotation.set(-Math.PI / 2, 0.4, 0.2);
+    camera.updateMatrixWorld(true);
+
+    assert.equal(updateLiveEquirectangularBackgroundTransform(surface, camera), true);
+    const position = new THREE.Vector3();
+    const orientation = new THREE.Quaternion();
+    const scale = new THREE.Vector3();
+    surface.matrixWorld.decompose(position, orientation, scale);
+    assert.deepEqual(position.toArray(), camera.position.toArray(),
+        'the spatial orthographic helper remains lens-centered');
+    assert.deepEqual(scale.toArray(), [80, 80, 80],
+        'the helper fills its parallel frustum');
+    assert.ok(1 - Math.abs(orientation.w) < 1e-12,
+        'camera rotation does not rotate the world-axis panorama');
+
+    const perspective = new THREE.PerspectiveCamera(75, 2, 0.1, 1000);
+    perspective.position.set(-3, 4, 9);
+    perspective.updateMatrixWorld(true);
+    assert.equal(updateLiveEquirectangularBackgroundTransform(surface, perspective), true);
+    surface.matrixWorld.decompose(position, orientation, scale);
+    assert.deepEqual(position.toArray(), perspective.position.toArray());
+    assert.deepEqual(scale.toArray(), [1, 1, 1],
+        'returning to a perspective camera clears the Flatland-only scale');
+
+    surface.geometry.dispose();
+    surface.material.dispose();
+});
+
+test('Flatland backdrop maps source pixels onto a world-origin plane', () => {
+    const surface = createFlatlandBackgroundSurface();
+    const texture = new THREE.Texture({ width: 1774, height: 887 });
+
+    assert.equal(flatlandBackgroundTextureAspect(texture), 2);
+    assert.equal(updateFlatlandBackgroundSurface(surface, texture), true);
+    assert.deepEqual(surface.position.toArray(), [0, FLATLAND_SKYBOX_DEPTH, 0]);
+    assert.deepEqual(surface.scale.toArray(), [
+        FLATLAND_SKYBOX_SIZE * 2,
+        FLATLAND_SKYBOX_SIZE,
+        1
+    ]);
+    assert.ok(Math.abs(surface.rotation.x + Math.PI / 2) < 1e-12);
+    const uv = surface.geometry.getAttribute('uv');
+    const uRadius = (FLATLAND_SKYBOX_SIZE * 2)
+        / (FLATLAND_SKYBOX_IMAGE_HEIGHT * 2) / 2;
+    const vRadius = FLATLAND_SKYBOX_SIZE
+        / FLATLAND_SKYBOX_IMAGE_HEIGHT / 2;
+    assert.deepEqual(Array.from(uv.array), [
+        0.5 - uRadius, 0.5 + vRadius,
+        0.5 + uRadius, 0.5 + vRadius,
+        0.5 - uRadius, 0.5 - vRadius,
+        0.5 + uRadius, 0.5 - vRadius
+    ]);
+    assert.equal(surface.material.side, THREE.FrontSide);
+    assert.equal(surface.material.depthWrite, false);
+    assert.equal(surface.material.map, null);
+
+    surface.geometry.dispose();
+    surface.material.dispose();
+});
+
+test('still skyboxes use the world-origin plane only while Flatland is active', () => {
+    const scene = createHarness();
+    const owner = Symbol('static background runtime');
+    const texture = new THREE.Texture({ width: 1774, height: 887 });
+
+    scene.viewMode = 'flatland';
+    assert.equal(SceneModule.api.applyBackground.call(scene, owner, {
+        color: '#123456',
+        texture,
+        environment: true
+    }), true);
+    assert.equal(scene.scene.background, null);
+    assert.equal(scene.scene.environment, texture);
+    assert.equal(scene.liveEquirectangularBackground.visible, false);
+    assert.equal(scene.flatlandBackgroundSurface.visible, true);
+    assert.equal(scene.flatlandBackgroundSurface.material.map, texture);
+    assert.deepEqual(scene.flatlandBackgroundSurface.position.toArray(), [
+        0,
+        FLATLAND_SKYBOX_DEPTH,
+        0
+    ]);
+
+    scene.viewMode = 'spatial';
+    assert.equal(syncSceneBackgroundPresentation(scene), true);
+    assert.equal(scene.scene.background, texture,
+        'spatial mode restores Three\'s static background path');
+    assert.equal(scene.liveEquirectangularBackground.visible, false);
+    assert.equal(scene.flatlandBackgroundSurface.visible, false);
+    assert.equal(scene.flatlandBackgroundSurface.material.map, null);
+
+    scene.viewMode = 'flatland';
+    assert.equal(syncSceneBackgroundPresentation(scene), true);
+    assert.equal(scene.scene.background, null);
+    assert.equal(scene.liveEquirectangularBackground.visible, false);
+    assert.equal(scene.flatlandBackgroundSurface.visible, true);
+    assert.equal(
+        scene.flatlandBackgroundSurface.material.map,
+        texture,
+        'returning to Flatland reuses the borrowed texture without reloading it'
+    );
+
+    scene.liveEquirectangularBackground.geometry.dispose();
+    scene.liveEquirectangularBackground.material.dispose();
+    scene.flatlandBackgroundSurface.geometry.dispose();
+    scene.flatlandBackgroundSurface.material.dispose();
+});
+
+test('authored cameras suspend the Flatland backdrop until navigation resumes', () => {
+    const scene = createHarness();
+    const owner = Symbol('authored-camera-background');
+    const texture = new THREE.Texture({ width: 2048, height: 1024 });
+    const flatlandCamera = new THREE.OrthographicCamera(-10, 10, 10, -10);
+    const authoredCamera = new THREE.PerspectiveCamera();
+    let navigationActive = false;
+    scene.viewMode = 'flatland';
+    scene.flatlandCamera = flatlandCamera;
+    scene.navigationCamera = flatlandCamera;
+    scene.renderCamera = authoredCamera;
+    scene.cameraDirector = { isNavigationActive: () => navigationActive };
+
+    assert.equal(SceneModule.api.applyBackground.call(scene, owner, { texture }), true);
+    assert.equal(scene.scene.background, texture);
+    assert.equal(scene.flatlandBackgroundSurface.visible, false,
+        'the authored perspective camera retains the ordinary skybox');
+
+    navigationActive = true;
+    scene.renderCamera = flatlandCamera;
+    assert.equal(syncSceneBackgroundPresentation(scene), true);
+    assert.equal(scene.scene.background, null);
+    assert.equal(scene.flatlandBackgroundSurface.visible, true,
+        'the origin plane returns with the Flatland navigation camera');
+
+    scene.liveEquirectangularBackground.geometry.dispose();
+    scene.liveEquirectangularBackground.material.dispose();
+    scene.flatlandBackgroundSurface.geometry.dispose();
+    scene.flatlandBackgroundSurface.material.dispose();
 });
 
 test('grid ownership composes lines, underlay, and a borrowed texture and rejects stale cleanup', () => {
@@ -566,9 +737,12 @@ test('scene teardown disposes owned environment surfaces but not borrowed textur
     const textureMaterial = scene.gridFloorTexture.material;
     const liveGeometry = scene.liveEquirectangularBackground.geometry;
     const liveMaterial = scene.liveEquirectangularBackground.material;
+    const flatlandGeometry = scene.flatlandBackgroundSurface.geometry;
+    const flatlandMaterial = scene.flatlandBackgroundSurface.material;
     const borrowedTexture = new THREE.Texture();
     textureMaterial.map = borrowedTexture;
     liveMaterial.uniforms.tEquirect.value = borrowedTexture;
+    flatlandMaterial.map = borrowedTexture;
     scene.liveEquirectangularBackground.visible = true;
     const disposed = [];
     gridHelper.geometry.addEventListener('dispose', () => disposed.push('grid-geometry'));
@@ -578,6 +752,12 @@ test('scene teardown disposes owned environment surfaces but not borrowed textur
     textureMaterial.addEventListener('dispose', () => disposed.push('texture-material'));
     liveGeometry.addEventListener('dispose', () => disposed.push('live-background-geometry'));
     liveMaterial.addEventListener('dispose', () => disposed.push('live-background-material'));
+    flatlandGeometry.addEventListener('dispose', () => {
+        disposed.push('flatland-background-geometry');
+    });
+    flatlandMaterial.addEventListener('dispose', () => {
+        disposed.push('flatland-background-material');
+    });
     let textureDisposals = 0;
     borrowedTexture.dispose = () => { textureDisposals++; };
     let rendererDisposals = 0;
@@ -602,6 +782,8 @@ test('scene teardown disposes owned environment surfaces but not borrowed textur
 
     assert.deepEqual(disposed.sort(), [
         'background-material',
+        'flatland-background-geometry',
+        'flatland-background-material',
         'floor-geometry',
         'grid-geometry',
         'grid-material',
@@ -610,6 +792,7 @@ test('scene teardown disposes owned environment surfaces but not borrowed textur
         'texture-material'
     ]);
     assert.equal(textureMaterial.map, null);
+    assert.equal(flatlandMaterial.map, null);
     assert.equal(textureDisposals, 0);
     assert.equal(rendererDisposals, 1);
     assert.equal(scene.gridHelper, null);
@@ -617,6 +800,7 @@ test('scene teardown disposes owned environment surfaces but not borrowed textur
     assert.equal(scene.gridFloorTexture, null);
     assert.equal(liveMaterial.uniforms.tEquirect.value, null);
     assert.equal(scene.liveEquirectangularBackground, null);
+    assert.equal(scene.flatlandBackgroundSurface, null);
     assert.equal(reloadState.walkMode, true);
     assert.equal(reloadState.walkVerticalVelocity, WALK_JUMP_SPEED);
     assert.equal(reloadState.camera.position.y, WALK_CAMERA_HEIGHT);

@@ -1239,6 +1239,19 @@ test('inventory drag-outs spawn three metres in front of the camera', () => {
     assert.deepEqual(manager.dropPosition(9999, -9999), manager.dropPosition(0, 0));
 });
 
+test('inventory drag-outs prefer the viewer-local scene placement pose', () => {
+    const manager = new InventoryManager({
+        modules: { get: () => ({
+            camera: { position: { x: -40, y: 80, z: 90 } },
+            api: { getPlacementPose: () => ({
+                position: { x: 11, y: 1, z: -2 }
+            }) }
+        }) }
+    });
+
+    assert.deepEqual(manager.dropPosition(0, 0), { x: 11, y: 1, z: -2 });
+});
+
 test('hot reload refreshes the complete GIF preview lifecycle surface', () => {
     const stale = () => {};
     const entity = {

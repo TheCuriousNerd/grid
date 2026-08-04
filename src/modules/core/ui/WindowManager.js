@@ -3272,7 +3272,7 @@ export class WindowManager {
 
         const scene = this.grid.modules.get('core.scene');
         const entities = this.grid.modules.get('core.entities');
-        if (!scene?.camera || !entities?.api?.spawn) return;
+        if ((!scene?.camera && !scene?.api?.getPlacementPose) || !entities?.api?.spawn) return;
 
         const rect = win.el.getBoundingClientRect();
 
@@ -3280,19 +3280,45 @@ export class WindowManager {
         // Objects hierarchy) need more than the old fixed 3.5 m distance or
         // their title bar starts outside the viewport and the window appears
         // stuck immediately after placement.
-        const camera = scene.camera;
-        const dir = new THREE.Vector3();
-        camera.getWorldDirection(dir);
-        const distance = placedWindowDistance(rect, camera);
-        const pos = camera.position.clone().addScaledVector(dir, distance);
-        this._cascadePlacedWindowPosition(pos, rect, camera);
+        const interactionCamera = scene.api?.getInteractionCamera?.()
+            || scene.renderCamera
+            || scene.navigationCamera
+            || scene.camera;
+        const sizingCamera = scene.api?.getViewMode?.() === 'flatland'
+            ? scene.camera || interactionCamera
+            : interactionCamera || scene.camera;
+        const distance = placedWindowDistance(rect, sizingCamera);
+        const placement = scene.api?.getPlacementPose?.({ distance, minY: 0.5 });
+        let pos;
+        let rotationY;
+        if (placement?.position) {
+            pos = new THREE.Vector3(
+                placement.position.x,
+                placement.position.y,
+                placement.position.z
+            );
+            rotationY = Number(placement.rotation?.y) || 0;
+            if (placement.source !== 'flatland-player' && interactionCamera) {
+                this._cascadePlacedWindowPosition(pos, rect, interactionCamera);
+            }
+        } else {
+            const camera = scene.camera;
+            const dir = new THREE.Vector3();
+            camera.getWorldDirection(dir);
+            pos = camera.position.clone().addScaledVector(dir, distance);
+            rotationY = Math.atan2(
+                camera.position.x - pos.x,
+                camera.position.z - pos.z
+            );
+            this._cascadePlacedWindowPosition(pos, rect, camera);
+        }
 
         this._placing = true;
         let entity;
         try {
             entity = await entities.api.spawn('core:window', {
                 position: { x: pos.x, y: Math.max(pos.y, 0.5), z: pos.z },
-                rotation: { x: 0, y: Math.atan2(camera.position.x - pos.x, camera.position.z - pos.z), z: 0 },
+                rotation: { x: 0, y: rotationY, z: 0 },
                 // A private anchor is still a shared spatial object, so use a
                 // generic title in its serialized data. The owner keeps the
                 // real title solely in the live DOM view.

@@ -443,6 +443,13 @@ export class WorldInteractions {
                 this._endFreeTransform({ cancelActive: true });
             }
         });
+        this.grid.modules.on('camera:view-mode-changed', () => {
+            // TransformControls retains the camera object it was constructed
+            // with. End an active handle session when Flatland swaps between
+            // perspective and orthographic navigation so the next gesture is
+            // rebuilt against the visible camera.
+            if (this.freeTransform) this._endFreeTransform({ cancelActive: true });
+        });
         this.grid.modules.on('file:autoplay-state-changed', ({ entityId }) => {
             if (entityId) this._refreshPropertiesWindows(entityId);
         });
@@ -1858,6 +1865,8 @@ export class WorldInteractions {
 
     _clipboardHotkeyPosition() {
         const scene = this.grid.modules.get('core.scene');
+        const placement = scene?.api?.getPlacementPose?.({ distance: 3, minY: 0.5 });
+        if (placement?.position) return { ...placement.position };
         const camera = interactionCamera(scene);
         if (!camera?.position || typeof camera.getWorldDirection !== 'function') {
             return { x: 0, y: 1, z: -3 };
@@ -2443,17 +2452,18 @@ export class WorldInteractions {
     goToPoint(point) {
         const scene = this.grid.modules.get('core.scene');
         const cameraPosition = scene?.camera?.position;
+        const isFlatland = scene?.api?.getViewMode?.() === 'flatland';
         const isThirdPerson = scene?.api?.getCameraMode?.() === 'third';
-        const thirdPersonPosition = isThirdPerson
+        const playerPosition = isFlatland || isThirdPerson
             ? scene.api.getPlayerPose?.()?.position
             : null;
-        const thirdPersonWalkHeight = isThirdPerson
+        const playerCameraHeight = !isFlatland && isThirdPerson
             && (scene.api.getWalkMode?.() ?? scene.walkMode) === true
             ? getFirstPersonCameraHeight(true)
             : 0;
         const x = Number(point?.x);
-        const y = thirdPersonPosition
-            ? Number(thirdPersonPosition.y) + thirdPersonWalkHeight
+        const y = playerPosition
+            ? Number(playerPosition.y) + playerCameraHeight
             : Number(cameraPosition?.y);
         const z = Number(point?.z);
         if (![x, y, z].every(Number.isFinite)) return false;
