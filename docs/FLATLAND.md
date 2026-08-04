@@ -80,10 +80,15 @@ ordinary perspective navigation camera.
   maximum values.
 - Resize recomputes the frustum without changing the world scale at the center.
 - Space backgrounds remain world-axis oriented. Still, animated, and video
-  skyboxes render on a large box centered at world `(0, 0, 0)` in Flatland,
-  so the background stays fixed to the canvas instead of following the user.
-  The box covers the full authorable grid extent and remains inside the
-  Flatland camera's dedicated far plane.
+  skyboxes render as a horizontal backdrop centered at world X/Z `(0, 0)` in
+  Flatland, so the background stays fixed to the canvas instead of following
+  the user. The backdrop preserves the source texture's aspect ratio, covers
+  the full authorable grid extent, and sits behind world objects and grid
+  layers. Its complete image footprint is centered at world origin and sized
+  to the maximum Flatland view; clamped edge pixels continue beyond that
+  footprint without exposing a finite rectangle. Direct texture mapping keeps
+  an equirectangular image legible from overhead instead of collapsing it
+  toward a panorama pole or stretching one texel across the whole canvas.
 
 Perspective-to-orthographic transitions use a projection cut. The camera
 director already treats a mixed-projection blend as a cut; Flatland preserves
