@@ -2268,6 +2268,40 @@ test('Resize rechecks capability and permission and cancels an active drag when 
     assert.deepEqual(ended, [{ cancelActive: true }]);
 });
 
+test('Flatland transform controls expose only planar movement, rotation, and scale axes', () => {
+    const interactions = Object.create(WorldInteractions.prototype);
+    const controls = {
+        mode: 'translate',
+        space: null,
+        showX: true,
+        showY: true,
+        showZ: true,
+        setSpace(value) {
+            this.space = value;
+        }
+    };
+
+    interactions._configureFreeTransformControls(controls, { flatland: true });
+    assert.deepEqual(
+        { space: controls.space, x: controls.showX, y: controls.showY, z: controls.showZ },
+        { space: 'world', x: true, y: false, z: true }
+    );
+
+    controls.mode = 'rotate';
+    interactions._configureFreeTransformControls(controls, { flatland: true });
+    assert.deepEqual(
+        { space: controls.space, x: controls.showX, y: controls.showY, z: controls.showZ },
+        { space: 'world', x: false, y: true, z: false }
+    );
+
+    controls.mode = 'scale';
+    interactions._configureFreeTransformControls(controls, { flatland: true });
+    assert.deepEqual(
+        { space: controls.space, x: controls.showX, y: controls.showY, z: controls.showZ },
+        { space: 'local', x: true, y: true, z: false }
+    );
+});
+
 test('Edit submenu preserves per-action permission disabled states', (t) => {
     const object = makeEntity('read-only-cube', 'core:cube', { name: 'Read-only Cube' });
     object.nameTag = {};

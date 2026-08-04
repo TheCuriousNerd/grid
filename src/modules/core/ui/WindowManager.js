@@ -300,6 +300,7 @@ export class WindowManager {
         this.placedWindowPointWorldPosition = new THREE.Vector3();
         this.placedWindowPointViewPosition = new THREE.Vector3();
         this.placedWindowPointProjectedPosition = new THREE.Vector3();
+        this.placedWindowPresentationMatrix = new THREE.Matrix4();
         this.placedWindowOcclusionElapsed = PLACED_WINDOW_OCCLUSION_INTERVAL_SECONDS;
         this.placedWindowOcclusionDirty = true;
         this.placedWindowOcclusionScene = null;
@@ -779,9 +780,7 @@ export class WindowManager {
             anyPlaced = true;
             const entity = entities?.api?.get?.(win.entityId);
             if (!entity) continue;
-            win.cssObj.position.copy(entity.position);
-            win.cssObj.rotation.copy(entity.rotation);
-            win.cssObj.scale.setScalar(WINDOW_WORLD_SCALE * entity.scale.x);
+            this._syncPlacedWindowTransform(win.cssObj, entity, scene);
             this._syncPlacedWindowVisibility(win, entity, visibleEntityIds);
             this._syncPlacedWindowPunch(win, entity, scene, camera);
         }
@@ -807,6 +806,26 @@ export class WindowManager {
         if (this.cssRenderer) {
             this.cssRenderer.render(this.cssScene, camera);
         }
+    }
+
+    _syncPlacedWindowTransform(object, entity, scene = null) {
+        if (!object || !entity) return false;
+        object.matrixAutoUpdate = true;
+        object.position.copy(entity.position);
+        object.rotation.copy(entity.rotation);
+        object.scale.setScalar(WINDOW_WORLD_SCALE * entity.scale.x);
+        object.updateMatrix?.();
+        const presented = scene?.api?.getFlatlandPresentationMatrix?.(
+            entity,
+            object.matrix,
+            this.placedWindowPresentationMatrix
+        );
+        if (presented) {
+            object.matrix.copy(presented);
+            object.matrixAutoUpdate = false;
+        }
+        object.matrixWorldNeedsUpdate = true;
+        return true;
     }
 
     // Placed windows composite behind the WebGL canvas and rely on the
@@ -858,9 +877,7 @@ export class WindowManager {
         }
         // A core.scene reload replaces the scene graph; re-adopt the mesh.
         if (mesh.parent !== sceneRoot) sceneRoot.add(mesh);
-        mesh.position.copy(entity.position);
-        mesh.rotation.copy(entity.rotation);
-        mesh.scale.setScalar(WINDOW_WORLD_SCALE * entity.scale.x);
+        this._syncPlacedWindowTransform(mesh, entity, scene);
         const cssVisibleToCamera = !camera?.layers || !win.cssObj?.layers
             || win.cssObj.layers.test(camera.layers);
         if (!cssVisibleToCamera) this._clearActiveFallbackTarget({ win });
@@ -3328,7 +3345,7 @@ export class WindowManager {
                 kind: win.privatePlacement ? PRIVATE_WINDOW_ANCHOR_KIND : win.kind,
                 ...(win.privatePlacement ? {} : { params: win.params }),
                 private: win.privatePlacement === true
-            });
+            }, { placement: true });
         } finally {
             this._placing = false;
         }
@@ -3415,9 +3432,11 @@ export class WindowManager {
         win.cssObj = new CSS3DObject(win.el);
         this.placedWindowOcclusionDirty = true;
         win.placedWindowBaseVisible = true;
-        win.cssObj.position.copy(entity.position);
-        win.cssObj.rotation.copy(entity.rotation);
-        win.cssObj.scale.setScalar(WINDOW_WORLD_SCALE * entity.scale.x);
+        this._syncPlacedWindowTransform(
+            win.cssObj,
+            entity,
+            this.grid.modules.get('core.scene')
+        );
         this._placedWindowScene().add(win.cssObj);
         this._syncPlacedWindowVisibility(
             win,
