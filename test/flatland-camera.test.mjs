@@ -120,6 +120,7 @@ function createHarness({
         }
     };
     scene.cameraDirector = {
+        isNavigationActive: () => true,
         isNavigationSuspended: () => false,
         setNavigationCamera(next) {
             scene.renderCamera = next;
@@ -135,7 +136,8 @@ function createHarness({
         setViewMode: SceneModule.api.setViewMode.bind(scene),
         getFlatlandViewHeight: SceneModule.api.getFlatlandViewHeight.bind(scene),
         setFlatlandViewHeight: SceneModule.api.setFlatlandViewHeight.bind(scene),
-        getPlayerPose: SceneModule.api.getPlayerPose.bind(scene)
+        getPlayerPose: SceneModule.api.getPlayerPose.bind(scene),
+        getPlacementPose: SceneModule.api.getPlacementPose.bind(scene)
     };
     return { scene, input, storageWrites, emitted };
 }
@@ -227,6 +229,34 @@ test('Flatland enters from first person, pans north-up, zooms, and exits at the 
         { event: 'camera:view-mode-changed', payload: { mode: 'flatland' } },
         { event: 'camera:view-mode-changed', payload: { mode: 'spatial' } }
     ]);
+    assert.deepEqual(
+        emitted.filter(({ event }) => event === 'camera:navigation-changed')
+            .map(({ payload }) => payload.reason),
+        ['flatland-enter', 'flatland-exit']
+    );
+});
+
+test('positionless placement follows the grounded Flatland player pose', (t) => {
+    const previousWindow = globalThis.window;
+    globalThis.window = { innerWidth: 800, innerHeight: 800 };
+    t.after(() => {
+        if (previousWindow === undefined) delete globalThis.window;
+        else globalThis.window = previousWindow;
+    });
+
+    const { scene } = createHarness();
+    scene.api.setViewMode('flatland', { persist: false });
+    scene.flatlandPlayerPosition.set(8, 1, -2);
+    scene.flatlandPlayerYaw = -Math.PI / 2;
+    scene.camera.position.set(-40, 80, 90);
+
+    assert.deepEqual(scene.api.getPlacementPose({ distance: 3, minY: 0.5 }), {
+        source: 'flatland-player',
+        origin: { x: 8, y: 1, z: -2 },
+        direction: { x: 1, y: 0, z: 0 },
+        position: { x: 11, y: 1, z: -2 },
+        rotation: { x: 0, y: -Math.PI / 2, z: 0 }
+    });
 });
 
 test('Flatland live state survives the core.scene reload boundary', (t) => {

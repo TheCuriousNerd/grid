@@ -937,6 +937,69 @@ test('placing a tall window keeps its title bar framed in the camera view', asyn
     );
 });
 
+test('Flatland window placement follows the player anchor instead of the stale camera', async (t) => {
+    const { grid, manager } = createHarness(t);
+    const win = manager.create({ title: 'Inventory' });
+    win.el.getBoundingClientRect = () => ({ width: 340, height: 400 });
+    const staleCamera = new THREE.PerspectiveCamera(75, 16 / 9);
+    staleCamera.position.set(-40, 80, 90);
+    staleCamera.lookAt(0, 0, 0);
+    staleCamera.updateMatrixWorld(true);
+    const flatlandCamera = new THREE.OrthographicCamera(-20, 20, 10, -10);
+    flatlandCamera.position.set(8, 251, -2);
+    flatlandCamera.lookAt(8, 1, -2);
+    flatlandCamera.updateMatrixWorld(true);
+    let placementOptions = null;
+    let spawnedData = null;
+    const anchor = {
+        id: 'flatland-window-anchor',
+        data: {},
+        mesh: { visible: true },
+        position: new THREE.Vector3(),
+        rotation: new THREE.Euler(),
+        scale: new THREE.Vector3(1, 1, 1)
+    };
+    grid.modules.get = (id) => {
+        if (id === 'core.scene') return {
+            camera: staleCamera,
+            flatlandCamera,
+            navigationCamera: flatlandCamera,
+            renderCamera: flatlandCamera,
+            api: {
+                getViewMode: () => 'flatland',
+                getInteractionCamera: () => flatlandCamera,
+                getPlacementPose: (options) => {
+                    placementOptions = options;
+                    return {
+                        source: 'flatland-player',
+                        position: { x: 11, y: 1, z: -2 },
+                        rotation: { x: 0, y: -Math.PI / 2, z: 0 }
+                    };
+                }
+            }
+        };
+        if (id === 'core.entities') return { api: {
+            spawn: async (_type, data) => {
+                spawnedData = data;
+                anchor.position.set(data.position.x, data.position.y, data.position.z);
+                return anchor;
+            }
+        } };
+        if (id === 'core.spaces') return { api: { getActiveEntityIds: () => null } };
+        return null;
+    };
+    manager._ensureCss3d = () => {
+        manager.cssScene ||= { add() {}, remove() {} };
+    };
+
+    await win.toggle3D();
+
+    assert.ok(placementOptions.distance > 0);
+    assert.equal(placementOptions.minY, 0.5);
+    assert.deepEqual(spawnedData.position, { x: 11, y: 1, z: -2 });
+    assert.deepEqual(spawnedData.rotation, { x: 0, y: -Math.PI / 2, z: 0 });
+});
+
 test('managed world surfaces follow Three.js anchors and clean up idempotently', (t) => {
     const { document, manager } = createHarness(t);
     // CSS3DRenderer itself needs a full browser DOM. The surface contract is

@@ -1865,6 +1865,8 @@ export class WorldInteractions {
 
     _clipboardHotkeyPosition() {
         const scene = this.grid.modules.get('core.scene');
+        const placement = scene?.api?.getPlacementPose?.({ distance: 3, minY: 0.5 });
+        if (placement?.position) return { ...placement.position };
         const camera = interactionCamera(scene);
         if (!camera?.position || typeof camera.getWorldDirection !== 'function') {
             return { x: 0, y: 1, z: -3 };

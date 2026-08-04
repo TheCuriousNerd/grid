@@ -13,6 +13,21 @@ import {
 // the threshold ModuleManager applies to a module's onUpdate.
 const MAX_CONSECUTIVE_ENTITY_UPDATE_ERRORS = 5;
 
+function placementFacingCamera(scene) {
+    const placement = scene?.api?.getPlacementPose?.({ distance: 0, minY: -10000 });
+    if (!placement?.origin || !placement?.direction) return scene?.camera || null;
+    return {
+        position: placement.origin,
+        getWorldDirection(target = new THREE.Vector3()) {
+            return target.set(
+                placement.direction.x,
+                placement.direction.y,
+                placement.direction.z
+            );
+        }
+    };
+}
+
 /**
  * Default upright rotation for a newly-authored object, with its local +Z
  * front aimed toward the user. Persisted, replicated, and deliberately
@@ -162,7 +177,13 @@ export default {
                 position = { x: coordinates[0], y: coordinates[1], z: coordinates[2] };
             } else {
                 const scene = grid.modules.get('core.scene');
-                if (scene?.camera) {
+                const placement = scene?.api?.getPlacementPose?.({
+                    distance: 5,
+                    minY: 0.5
+                });
+                if (placement?.position) {
+                    position = { ...placement.position };
+                } else if (scene?.camera) {
                     const dir = scene.camera.getWorldDirection(new THREE.Vector3());
                     position = {
                         x: scene.camera.position.x + dir.x * 5,
@@ -337,7 +358,7 @@ export default {
         // Shared by type-owning modules that need to adapt the default pose
         // (for example, the local preference that lays image/PDF panels flat).
         getSpawnFacingRotation(position, options = {}) {
-            const camera = this.grid.modules.get('core.scene')?.camera;
+            const camera = placementFacingCamera(this.grid.modules.get('core.scene'));
             return getSpawnFacingRotation(camera, position, options);
         },
 
@@ -391,7 +412,7 @@ export default {
             // serialize a rotation, so restoring them remains deterministic
             // and does not depend on the receiving user's camera.
             if (data.rotation === undefined) {
-                const camera = this.grid.modules.get('core.scene')?.camera;
+                const camera = placementFacingCamera(this.grid.modules.get('core.scene'));
                 data.rotation = getSpawnFacingRotation(camera, data.position);
             }
 

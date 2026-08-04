@@ -96,6 +96,16 @@ test('module chip drag-outs spawn three metres in front of the camera', () => {
     assert.deepEqual(cyberdeck._dropPosition(9999, -9999), cyberdeck._dropPosition(0, 0));
 });
 
+test('module chip drag-outs prefer the viewer-local scene placement pose', () => {
+    const cyberdeck = Object.create(CyberdeckWindow.prototype);
+    cyberdeck.grid = { modules: { get: () => ({
+        camera: { position: { x: -40, y: 80, z: 90 } },
+        api: { getPlacementPose: () => ({ position: { x: 11, y: 1, z: -2 } }) }
+    }) } };
+
+    assert.deepEqual(cyberdeck._dropPosition(0, 0), { x: 11, y: 1, z: -2 });
+});
+
 test('Cyberdeck rebinds a module artifact before world placement', async () => {
     const hash = 'f'.repeat(64);
     const integrity = `sha256-${hash}`;

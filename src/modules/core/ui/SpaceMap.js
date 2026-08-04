@@ -1416,7 +1416,10 @@ export class SpaceMap {
     }
 
     _positionInFront() {
-        const camera = this.grid.modules.get('core.scene')?.camera;
+        const scene = this.grid.modules.get('core.scene');
+        const placement = scene?.api?.getPlacementPose?.({ distance: 3, minY: 0.5 });
+        if (placement?.position) return { ...placement.position };
+        const camera = scene?.camera;
         if (!camera?.position?.clone || !camera?.getWorldDirection) {
             return { x: 0, y: 1, z: -3 };
         }

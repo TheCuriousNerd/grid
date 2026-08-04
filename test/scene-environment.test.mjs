@@ -575,6 +575,37 @@ test('still skyboxes use the world-origin plane only while Flatland is active', 
     scene.flatlandBackgroundSurface.material.dispose();
 });
 
+test('authored cameras suspend the Flatland backdrop until navigation resumes', () => {
+    const scene = createHarness();
+    const owner = Symbol('authored-camera-background');
+    const texture = new THREE.Texture({ width: 2048, height: 1024 });
+    const flatlandCamera = new THREE.OrthographicCamera(-10, 10, 10, -10);
+    const authoredCamera = new THREE.PerspectiveCamera();
+    let navigationActive = false;
+    scene.viewMode = 'flatland';
+    scene.flatlandCamera = flatlandCamera;
+    scene.navigationCamera = flatlandCamera;
+    scene.renderCamera = authoredCamera;
+    scene.cameraDirector = { isNavigationActive: () => navigationActive };
+
+    assert.equal(SceneModule.api.applyBackground.call(scene, owner, { texture }), true);
+    assert.equal(scene.scene.background, texture);
+    assert.equal(scene.flatlandBackgroundSurface.visible, false,
+        'the authored perspective camera retains the ordinary skybox');
+
+    navigationActive = true;
+    scene.renderCamera = flatlandCamera;
+    assert.equal(syncSceneBackgroundPresentation(scene), true);
+    assert.equal(scene.scene.background, null);
+    assert.equal(scene.flatlandBackgroundSurface.visible, true,
+        'the origin plane returns with the Flatland navigation camera');
+
+    scene.liveEquirectangularBackground.geometry.dispose();
+    scene.liveEquirectangularBackground.material.dispose();
+    scene.flatlandBackgroundSurface.geometry.dispose();
+    scene.flatlandBackgroundSurface.material.dispose();
+});
+
 test('grid ownership composes lines, underlay, and a borrowed texture and rejects stale cleanup', () => {
     const scene = createHarness();
     const oldOwner = Symbol('old grid runtime');

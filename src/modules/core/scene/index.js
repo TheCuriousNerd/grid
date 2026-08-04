@@ -115,6 +115,72 @@ export function flatlandYawFromMotion(x, z, fallback = 0) {
     return Object.is(yaw, -0) ? 0 : yaw;
 }
 
+/**
+ * Resolve the viewer-local origin and facing used by positionless placement.
+ * Flatland's navigation camera is overhead, so its world ray is not a useful
+ * spawn direction; use the grounded player pose instead. Other modes retain
+ * the active interaction-camera behavior.
+ */
+export function resolveScenePlacementPose(sceneModule, {
+    distance = 3,
+    minY = 0.5
+} = {}) {
+    if (!sceneModule) return null;
+    const safeDistance = THREE.MathUtils.clamp(
+        Number.isFinite(Number(distance)) ? Number(distance) : 3,
+        0,
+        1000
+    );
+    const safeMinY = Number.isFinite(Number(minY)) ? Number(minY) : 0.5;
+    const flatland = sceneModule.api?.getViewMode?.() === 'flatland'
+        || sceneModule.viewMode === 'flatland';
+    const origin = new THREE.Vector3();
+    const direction = new THREE.Vector3();
+    let source = 'interaction-camera';
+
+    if (flatland) {
+        const pose = sceneModule.api?.getPlayerPose?.();
+        if (!pose?.position) return null;
+        origin.set(
+            Number(pose.position.x) || 0,
+            Number(pose.position.y) || 0,
+            Number(pose.position.z) || 0
+        );
+        const yaw = Number(pose.rotation?.y) || 0;
+        direction.set(-Math.sin(yaw), 0, -Math.cos(yaw));
+        source = 'flatland-player';
+    } else {
+        const camera = sceneModule.api?.getInteractionCamera?.()
+            || sceneModule.renderCamera
+            || sceneModule.navigationCamera
+            || sceneModule.camera;
+        if (!camera?.position || typeof camera.getWorldDirection !== 'function') return null;
+        camera.updateMatrixWorld?.(true);
+        if (typeof camera.getWorldPosition === 'function') camera.getWorldPosition(origin);
+        else origin.copy(camera.position);
+        camera.getWorldDirection(direction);
+    }
+
+    if (direction.lengthSq() <= 1e-12) direction.set(0, 0, -1);
+    else direction.normalize();
+    if (Math.abs(direction.x) < 1e-12) direction.x = 0;
+    if (Math.abs(direction.y) < 1e-12) direction.y = 0;
+    if (Math.abs(direction.z) < 1e-12) direction.z = 0;
+    const position = origin.clone().addScaledVector(direction, safeDistance);
+    position.y = Math.max(position.y, safeMinY);
+    return {
+        source,
+        origin: { x: origin.x, y: origin.y, z: origin.z },
+        direction: { x: direction.x, y: direction.y, z: direction.z },
+        position: { x: position.x, y: position.y, z: position.z },
+        rotation: {
+            x: 0,
+            y: Math.atan2(origin.x - position.x, origin.z - position.z),
+            z: 0
+        }
+    };
+}
+
 export function getFirstPersonCameraHeight(_walkMode = false) {
     // Camera-mode handoffs share the avatar disc center in both locomotion
     // modes. Walk Mode's taller capsule is a collision boundary, not an
@@ -305,6 +371,15 @@ export function createFlatlandBackgroundSurface() {
     return mesh;
 }
 
+export function isFlatlandBackgroundPresentationActive(sceneModule) {
+    if (sceneModule?.viewMode !== 'flatland') return false;
+    const director = sceneModule.cameraDirector;
+    if (director?.isNavigationActive?.() === false) return false;
+    if (sceneModule.renderCamera && sceneModule.flatlandCamera
+        && sceneModule.renderCamera !== sceneModule.flatlandCamera) return false;
+    return true;
+}
+
 /**
  * Present the currently borrowed background texture for the active view mode.
  *
@@ -323,7 +398,8 @@ export function syncSceneBackgroundPresentation(sceneModule) {
         DEFAULT_SCENE_BACKGROUND_COLOR,
         DEFAULT_SCENE_BACKGROUND_COLOR
     );
-    const flatlandTexture = !!texture && sceneModule.viewMode === 'flatland';
+    const flatlandTexture = !!texture
+        && isFlatlandBackgroundPresentationActive(sceneModule);
     const liveTexture = !!texture
         && sceneModule._backgroundLive === true
         && !flatlandTexture;
@@ -1288,6 +1364,7 @@ export default {
             onCameraChange: (camera, state) => {
                 this.renderCamera = camera || this.navigationCamera;
                 this.postProcessManager?.setCamera?.(this.renderCamera);
+                syncSceneBackgroundPresentation(this);
                 this.grid.modules.emit('camera:active-changed', {
                     ...state,
                     camera: this.renderCamera
@@ -1898,6 +1975,10 @@ export default {
 
         getInteractionCamera() {
             return this.renderCamera || this.navigationCamera || this.camera || null;
+        },
+
+        getPlacementPose(options = {}) {
+            return resolveScenePlacementPose(this, options);
         },
 
         getCameraDirector() {
@@ -2635,13 +2716,25 @@ export default {
 
     _setNavigationCamera(camera, reason = 'navigation-camera-changed') {
         if (!camera?.isCamera) return false;
+        const previous = this.navigationCamera;
+        if (camera === previous) return true;
         this.navigationCamera = camera;
+        let changed = true;
         if (this.cameraDirector?.setNavigationCamera) {
-            return this.cameraDirector.setNavigationCamera(camera, { reason });
+            changed = this.cameraDirector.setNavigationCamera(camera, { reason });
+        } else {
+            this.renderCamera = camera;
+            this.postProcessManager?.setCamera?.(camera);
+            syncSceneBackgroundPresentation(this);
         }
-        this.renderCamera = camera;
-        this.postProcessManager?.setCamera?.(camera);
-        return true;
+        if (changed !== false) {
+            this.grid?.modules?.emit?.('camera:navigation-changed', {
+                camera,
+                previous,
+                reason
+            });
+        }
+        return changed !== false;
     },
 
     _groundFlatlandPlayer() {

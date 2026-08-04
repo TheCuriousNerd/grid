@@ -4617,6 +4617,8 @@ export class CyberdeckWindow {
     // user, matching files and inventory objects.
     _dropPosition(_clientX, _clientY) {
         const scene = this.grid.modules.get('core.scene');
+        const placement = scene?.api?.getPlacementPose?.({ distance: 3, minY: 0.6 });
+        if (placement?.position) return { ...placement.position };
         if (scene?.camera) {
             const dir = scene.camera.getWorldDirection(
                 scene.camera.position.clone().set(0, 0, 0));
