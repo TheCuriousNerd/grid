@@ -6222,12 +6222,18 @@ test('batch duplication remaps copied attachments to the copied parent', async (
     });
 
     const interactions = new WorldInteractions(harness.grid, harness.windowManager);
+    const copiedSources = [];
     const copies = await interactions._duplicateEntities(
         [child, parent],
-        { x: 1, y: 0, z: 1 }
+        { x: 1, y: 0, z: 1 },
+        { onCopy: (sourceId, copy) => copiedSources.push([sourceId, copy.id]) }
     );
 
     assert.deepEqual(copies.map((copy) => copy.id), ['child-copy', 'parent-copy']);
+    assert.deepEqual(copiedSources, [
+        ['child-original', 'child-copy'],
+        ['parent-original', 'parent-copy']
+    ], 'Alt-drag can trace carried copies back to their stationary sources');
     const copiedAttachment = copies[0].data.components[0];
     assert.equal(copiedAttachment.properties.parentObjectId, 'parent-copy');
     assert.equal(copies[0].data.components[1].properties.targetObjectId, 'parent-copy',

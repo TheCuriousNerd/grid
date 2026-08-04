@@ -704,6 +704,92 @@ test('a drag box adds to the selection it started from and a bare click clears i
 
 // --- Inventory tab -------------------------------------------------------
 
+test('world drags copy into Inventory by default and restore the source pose', async () => {
+    const source = { id: 'world-file', type: 'core:file', data: {} };
+    const captures = [];
+    const preserved = [];
+    const manager = {
+        copyOnDragOut: true,
+        isVisiting: () => false,
+        canCaptureEntity: () => true,
+        async captureEntities(ids, path, options) {
+            captures.push({ ids, path, options });
+            return { undo() {}, redo() {} };
+        }
+    };
+    const grid = { modules: { get: (id) => id === 'core.entities'
+        ? { api: { get: (entityId) => entityId === source.id ? source : null } }
+        : null } };
+    const inventory = new InventoryWindow(grid, manager);
+    let response;
+    let prevented = false;
+    const event = {
+        detail: {
+            entityIds: [source.id],
+            altKey: false,
+            duplicated: false,
+            preserveEntities: (ids) => preserved.push(...ids),
+            respondWith: (promise) => { response = promise; }
+        },
+        preventDefault: () => { prevented = true; }
+    };
+
+    inventory._onEntityDrop(event, { _invState: { path: ['folder'] } });
+    await response;
+
+    assert.equal(prevented, true);
+    assert.deepEqual(preserved, [source.id]);
+    assert.deepEqual(captures, [{
+        ids: [source.id],
+        path: ['folder'],
+        options: { keep: true }
+    }]);
+});
+
+test('Alt inverts the default and moves the original into Inventory', async () => {
+    const original = { id: 'original-file', type: 'core:file', data: {} };
+    const carriedCopy = { id: 'carried-copy', type: 'core:file', data: {} };
+    const entities = new Map([[original.id, original], [carriedCopy.id, carriedCopy]]);
+    const captures = [];
+    const preserved = [];
+    const manager = {
+        copyOnDragOut: true,
+        isVisiting: () => false,
+        canCaptureEntity: () => true,
+        async captureEntities(ids, path, options) {
+            captures.push({ ids, path, options });
+            return { undo() {}, redo() {} };
+        }
+    };
+    const grid = { modules: { get: (id) => id === 'core.entities'
+        ? { api: { get: (entityId) => entities.get(entityId) } }
+        : null } };
+    const inventory = new InventoryWindow(grid, manager);
+    let response;
+    const event = {
+        detail: {
+            entityIds: [carriedCopy.id],
+            altKey: true,
+            duplicated: true,
+            sourceEntityIdByDraggedId: new Map([[carriedCopy.id, original.id]]),
+            preserveEntities: (ids) => preserved.push(...ids),
+            respondWith: (promise) => { response = promise; }
+        },
+        preventDefault() {}
+    };
+
+    inventory._onEntityDrop(event, { _invState: { path: [] } });
+    await response;
+
+    assert.deepEqual(preserved, [carriedCopy.id],
+        'the temporary Alt-drag copy is discarded by the world drag handler');
+    assert.deepEqual(captures, [{
+        ids: [original.id],
+        path: [],
+        options: { keep: false }
+    }]);
+});
+
 test('inventory tiles support click, Ctrl, and Shift range selection', (t) => {
     const harness = createHarness(t, {
         items: ['a', 'b', 'c', 'd'].map((name, i) => makeItem(`c${i}`, name))
