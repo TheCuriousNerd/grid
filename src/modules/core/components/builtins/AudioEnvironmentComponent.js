@@ -169,14 +169,114 @@ export function createAudioMixerComponentDefinition() {
         },
         propertySchema: {
             buses: {
-                type: 'any',
-                label: 'Mixer buses (JSON)',
-                description: 'Bus records may declare parent, gain, mute/solo, filters, sends, priority, and a per-bus voice limit.'
+                type: 'list',
+                label: 'Mixer buses',
+                description: 'Every bus except master feeds its parent. Ids are referenced by sends and snapshots.',
+                itemLabel: 'Bus',
+                addLabel: '+ Add bus',
+                maxItems: 32,
+                items: {
+                    type: 'struct',
+                    fields: {
+                        id: { type: 'string', label: 'Bus ID' },
+                        label: { type: 'string', label: 'Display name' },
+                        parent: {
+                            type: 'string', label: 'Parent bus',
+                            description: 'Blank on master; anything else defaults to master.'
+                        },
+                        gain: { type: 'number', label: 'Gain', min: 0, max: 4, step: 0.01 },
+                        mute: { type: 'boolean', label: 'Mute' },
+                        solo: { type: 'boolean', label: 'Solo' },
+                        priority: {
+                            type: 'number', label: 'Priority', min: -1000, max: 1000, step: 1,
+                            group: 'Limits'
+                        },
+                        voiceLimit: {
+                            type: 'integer', label: 'Voice limit', min: 0, max: 256, step: 1,
+                            group: 'Limits'
+                        },
+                        filterConfig: {
+                            type: 'struct',
+                            label: 'Filter',
+                            group: 'Filter',
+                            fields: {
+                                type: {
+                                    type: 'enum', label: 'Filter type', options: [
+                                        { value: 'none', label: 'None' },
+                                        { value: 'lowpass', label: 'Low pass' },
+                                        { value: 'highpass', label: 'High pass' },
+                                        { value: 'bandpass', label: 'Band pass' }
+                                    ]
+                                },
+                                frequency: {
+                                    type: 'number', label: 'Frequency (Hz)',
+                                    min: 20, max: 24000, step: 10,
+                                    visibleWhen: {
+                                        anyOf: [
+                                            { property: 'type', equals: 'lowpass' },
+                                            { property: 'type', equals: 'highpass' },
+                                            { property: 'type', equals: 'bandpass' }
+                                        ]
+                                    }
+                                },
+                                q: {
+                                    type: 'number', label: 'Resonance (Q)',
+                                    min: 0.0001, max: 1000, step: 0.1,
+                                    visibleWhen: {
+                                        anyOf: [
+                                            { property: 'type', equals: 'lowpass' },
+                                            { property: 'type', equals: 'highpass' },
+                                            { property: 'type', equals: 'bandpass' }
+                                        ]
+                                    }
+                                }
+                            }
+                        },
+                        sends: {
+                            type: 'list', label: 'Sends', group: 'Sends',
+                            itemLabel: 'Send', addLabel: '+ Add send', maxItems: 8,
+                            items: {
+                                type: 'struct',
+                                fields: {
+                                    bus: { type: 'string', label: 'To bus ID' },
+                                    gain: { type: 'number', label: 'Send gain', min: 0, max: 4, step: 0.01 },
+                                    preFader: { type: 'boolean', label: 'Pre-fader' }
+                                }
+                            }
+                        }
+                    }
+                }
             },
             snapshots: {
-                type: 'any',
-                label: 'Snapshots (JSON)',
-                description: 'Named bounded bus-gain/filter states for smooth transitions.'
+                type: 'list',
+                label: 'Snapshots',
+                description: 'Named bus states the mixer can fade between.',
+                itemLabel: 'Snapshot',
+                addLabel: '+ Add snapshot',
+                maxItems: 32,
+                items: {
+                    type: 'struct',
+                    fields: {
+                        id: { type: 'string', label: 'Snapshot name' },
+                        buses: {
+                            type: 'map',
+                            label: 'Bus states',
+                            description: 'Keyed by bus ID.',
+                            values: {
+                                type: 'struct',
+                                fields: {
+                                    gain: { type: 'number', label: 'Gain', min: 0, max: 4, step: 0.01 },
+                                    mute: { type: 'boolean', label: 'Mute' },
+                                    filterFrequency: {
+                                        type: 'optional',
+                                        label: 'Filter frequency (Hz)',
+                                        value: { type: 'number', min: 20, max: 24000, step: 10 }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             },
             activeSnapshot: { type: 'string', label: 'Active snapshot' },
             transition: { type: 'number', label: 'Snapshot fade seconds', min: 0, max: 60, step: 0.05 },
@@ -222,7 +322,12 @@ export function createAudioZoneComponentDefinition() {
             preset: 'none'
         },
         propertySchema: {
-            shape: { type: 'enum', options: ['sphere', 'box'], label: 'Zone shape' },
+            shape: {
+                type: 'enum', label: 'Zone shape', options: [
+                    { value: 'sphere', label: 'Sphere' },
+                    { value: 'box', label: 'Box' }
+                ]
+            },
             radius: {
                 type: 'number', label: 'Radius', min: 0.01, max: 10000, step: 0.1,
                 visibleWhen: { property: 'shape', equals: 'sphere' }
@@ -231,13 +336,19 @@ export function createAudioZoneComponentDefinition() {
                 type: 'vector3', label: 'Box size', min: 0.01, max: 10000,
                 visibleWhen: { property: 'shape', equals: 'box' }
             },
-            priority: { type: 'number', label: 'Priority', min: -1000, max: 1000 },
+            priority: { type: 'number', label: 'Priority', min: -1000, max: 1000, step: 1 },
             gain: { type: 'number', label: 'Environmental gain', min: 0, max: 1, step: 0.01 },
             lowpass: { type: 'number', label: 'Low-pass cutoff', min: 20, max: 24000, step: 10 },
             reverb: { type: 'number', label: 'Reverb send', min: 0, max: 1, step: 0.01 },
             preset: {
                 type: 'enum', label: 'Environment preset',
-                options: ['none', 'room', 'hall', 'cave', 'outdoors']
+                options: [
+                    { value: 'none', label: 'None' },
+                    { value: 'room', label: 'Room' },
+                    { value: 'hall', label: 'Hall' },
+                    { value: 'cave', label: 'Cave' },
+                    { value: 'outdoors', label: 'Outdoors' }
+                ]
             }
         },
         createRuntime: (context) => new AudioZoneComponentRuntime(context)

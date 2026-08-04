@@ -6,7 +6,12 @@ import {
     getEntityPresentationSpin,
     releaseParentAttachmentPose
 } from '../../entities/Entity.js';
+import {
+    createComponentGizmoController,
+    createPathGizmo
+} from '../ComponentGizmos.js';
 
+const LINK_GIZMO_COLOR = 0xf472b6;
 const MAX_OFFSET = 1000000;
 const MAX_SCALE = 10000;
 const runtimeFrameStates = new WeakMap();
@@ -428,15 +433,61 @@ export class ParentAttachmentComponentRuntime {
         this.updatePriority = 50;
         this.needsUpdate = true;
         this.destroyed = false;
+        this._linkFrom = new THREE.Vector3();
+        this._linkTo = new THREE.Vector3();
+        this.gizmos = createComponentGizmoController(context, {
+            // Both ends are world positions from different branches of the
+            // hierarchy, so the link hangs off the shared scene root.
+            host: () => context.grid.modules.get('core.scene')?.scene || null,
+            build: ({ componentId }) => this._resolveLinkEnds()
+                ? createPathGizmo({
+                    points: [this._linkFrom.clone(), this._linkTo.clone()],
+                    markerSize: 0,
+                    color: LINK_GIZMO_COLOR,
+                    componentId
+                })
+                : null
+        });
+    }
+
+    /** Returns false when either end is missing, so no link is drawn. */
+    _resolveLinkEnds() {
+        const parentId = String(
+            this.context.getComponent()?.properties?.parentObjectId || ''
+        ).trim();
+        const parentMesh = parentId
+            ? this.context.grid.modules.get('core.entities')?.api?.get?.(parentId)?.mesh
+            : null;
+        if (!parentMesh || !this.object?.mesh) return false;
+        this.object.mesh.getWorldPosition(this._linkFrom);
+        parentMesh.getWorldPosition(this._linkTo);
+        return true;
+    }
+
+    _syncLink() {
+        const gizmo = this.gizmos.current;
+        const positions = gizmo?.geometry?.attributes?.position;
+        if (!positions || !this._resolveLinkEnds()) return;
+        // Rewriting the two endpoints in place keeps a per-frame helper from
+        // allocating a geometry and a material on every single frame.
+        positions.setXYZ(0, this._linkFrom.x, this._linkFrom.y, this._linkFrom.z);
+        positions.setXYZ(1, this._linkTo.x, this._linkTo.y, this._linkTo.z);
+        positions.needsUpdate = true;
+    }
+
+    setEditorFocused() {
+        this.gizmos.refresh();
     }
 
     start() {
         if (!this.object?.mesh) throw new Error('Parent Attachment requires an object visual root');
         this.updateFrame();
+        this.gizmos.refresh();
     }
 
     update() {
         this.updateFrame();
+        this.gizmos.refresh();
     }
 
     updateFrame(_deltaTime, frame = null) {
@@ -465,12 +516,14 @@ export class ParentAttachmentComponentRuntime {
         }
         applyWorldMatrixToMesh(this.object.mesh, result.matrix);
         this.object.nameTag?.update?.(this.object);
+        this._syncLink();
         this.context.setStatus('ready', '');
     }
 
     destroy() {
         if (this.destroyed) return;
         this.destroyed = true;
+        this.gizmos.destroy();
         // Hand the pose back immediately rather than making the entity wait
         // out the claim window.
         releaseParentAttachmentPose(this.object);
@@ -498,14 +551,21 @@ export function createParentAttachmentComponentDefinition() {
             localRotationZ: 0,
             localScaleX: 1,
             localScaleY: 1,
-            localScaleZ: 1
+            localScaleZ: 1,
+            showGizmo: false
         },
         propertySchema: {
             parentObjectId: {
+                // Stays a string so the serialized shape and component version
+                // are unchanged; the hint only swaps the control for a picker.
                 type: 'string',
-                label: 'Parent object ID',
-                placeholder: 'Object UUID',
+                editor: 'objectRef',
+                label: 'Parent object',
                 description: 'The parent must exist in the same active layer.'
+            },
+            showGizmo: {
+                type: 'boolean', label: 'Show link to parent',
+                description: 'Draws a line to the object this one follows. Shown automatically while this card is open.'
             },
             localX: { type: 'number', label: 'Local position X', min: -MAX_OFFSET, max: MAX_OFFSET, step: 0.1 },
             localY: { type: 'number', label: 'Local position Y', min: -MAX_OFFSET, max: MAX_OFFSET, step: 0.1 },

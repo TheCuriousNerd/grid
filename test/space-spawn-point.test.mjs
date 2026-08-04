@@ -153,7 +153,8 @@ test('multi-property component edits validate first and commit atomically', asyn
         component.id,
         { x: 3, y: 4, z: 5, yaw: 90 }
     ), true);
-    assert.deepEqual(component.properties, { x: 3, y: 4, z: 5, yaw: 90 });
+    assert.deepEqual(component.properties,
+        { x: 3, y: 4, z: 5, yaw: 90, showGizmo: false });
     assert.equal(reconciles, 1);
     assert.equal(commits, 1);
 
@@ -166,7 +167,8 @@ test('multi-property component edits validate first and commit atomically', asyn
         ),
         /must be a finite number/
     );
-    assert.deepEqual(component.properties, { x: 3, y: 4, z: 5, yaw: 90 },
+    assert.deepEqual(component.properties,
+        { x: 3, y: 4, z: 5, yaw: 90, showGizmo: false },
         'a rejected batch leaves every property untouched');
     assert.equal(reconciles, 1);
     assert.equal(commits, 1);

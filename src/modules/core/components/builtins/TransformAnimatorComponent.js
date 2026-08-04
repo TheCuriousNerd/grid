@@ -4,6 +4,10 @@ import {
     setEntityPersistenceTransform
 } from '../../entities/Entity.js';
 import {
+    createComponentGizmoController,
+    createPathGizmo
+} from '../ComponentGizmos.js';
+import {
     createSharedPlaybackReplication,
     createSharedPlaybackState,
     mayRunSharedPlaybackSideEffects,
@@ -17,6 +21,7 @@ import {
 } from '../SharedPlaybackReplication.js';
 import { validateComponentActions } from './TriggerComponent.js';
 
+const PATH_GIZMO_COLOR = 0xa78bfa;
 const EASING = {
     linear: (t) => t,
     'ease-in': (t) => t * t,
@@ -152,6 +157,31 @@ export class TransformAnimatorComponentRuntime {
         this.replicationInitialized = false;
         this.hasReplicatedState = false;
         this.sharedClockTracker = {};
+        this.gizmos = createComponentGizmoController(context, {
+            // Waypoints resolve against the authored base, which lives in the
+            // object's parent frame; hanging the path off the mesh itself would
+            // apply the object transform to the path a second time.
+            host: () => context.object?.mesh?.parent || null,
+            build: ({ componentId }) => this._buildPathGizmo(componentId)
+        });
+    }
+
+    _buildPathGizmo(componentId) {
+        if (!this.segments.length) return null;
+        const points = [
+            new THREE.Vector3().copy(this.segments[0].from.position),
+            ...this.segments.map((segment) => new THREE.Vector3().copy(segment.to.position))
+        ];
+        return createPathGizmo({
+            points,
+            markerSize: 0.12,
+            color: PATH_GIZMO_COLOR,
+            componentId
+        });
+    }
+
+    setEditorFocused() {
+        this.gizmos.refresh();
     }
 
     start() {
@@ -352,6 +382,9 @@ export class TransformAnimatorComponentRuntime {
         });
         this.totalDuration = this.segments.reduce((total, segment) => total + segment.duration, 0) || 1;
         this.target = cloneTransform(this.segments.at(-1)?.to || this.base);
+        // Every path rebuild re-derives the helper, so the drawn route can never
+        // disagree with the route the runtime will actually animate.
+        this.gizmos.refresh();
     }
 
     _applyTransform(transform) {
@@ -662,6 +695,7 @@ export class TransformAnimatorComponentRuntime {
     destroy() {
         if (this.destroyed) return;
         this.destroyed = true;
+        this.gizmos.destroy();
         this.playing = false;
         this.completionGeneration++;
         this.completionController?.abort();
@@ -715,9 +749,14 @@ export function createTransformAnimatorComponentDefinition() {
             autoplay: false,
             syncPlayback: true,
             waypoints: [],
-            onComplete: []
+            onComplete: [],
+            showGizmo: false
         },
         propertySchema: {
+            showGizmo: {
+                type: 'boolean', label: 'Show motion path',
+                description: 'Draws the route through the base transform and every waypoint. Shown automatically while this card is open.'
+            },
             transformMode: {
                 type: 'enum', label: 'Target values', options: [
                     { value: 'relative', label: 'Relative to base transform' },

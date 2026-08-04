@@ -1,7 +1,30 @@
 import * as THREE from 'three';
 import { RectAreaLightUniformsLib } from 'three/addons/lights/RectAreaLightUniformsLib.js';
+import {
+    createComponentGizmoController,
+    createDirectionGizmo,
+    createPathGizmo,
+    createPoseMarkerGizmo,
+    createWireRectGizmo,
+    createWireSphereGizmo
+} from '../ComponentGizmos.js';
 
 const LIGHT_TYPES = new Set(['point', 'spot', 'directional', 'hemisphere', 'rect-area']);
+const GIZMO_UP = new THREE.Vector3(0, 1, 0);
+const GIZMO_COLOR = 0xfacc15;
+// Every light draws this cross at its emission point. Without it a light with
+// no finite range or cone has nothing on screen to locate it by, which is the
+// whole reason the range shell and cone below are not enough on their own.
+const ORIGIN_MARKER_SIZE = 0.18;
+// Only these Three.js lights allocate a shadow map, so the shadow settings are
+// meaningless on a hemisphere or area light even if an older record enabled them.
+const SHADOW_CAPABLE_TYPES = ['point', 'spot', 'directional'];
+const SHADOW_SETTING_VISIBILITY = Object.freeze({
+    allOf: [
+        { property: 'castShadow', equals: true },
+        { property: 'type', oneOf: SHADOW_CAPABLE_TYPES }
+    ]
+});
 const REPLICATION = Object.freeze({
     runtime: 'local-only',
     fields: { '*': 'authored-configuration' }
@@ -48,7 +71,23 @@ export class RenderLightComponentRuntime {
         this.light = null;
         this.target = null;
         this.feature = null;
+        // The helper is drawn in world space against a cached inverse of the
+        // host transform, so it has to be re-derived while the object moves.
+        this.needsUpdate = true;
+        this.updatePriority = 110;
         this.ownerToken = Symbol('render-light');
+        this._gizmoPosition = new THREE.Vector3();
+        this._gizmoTarget = new THREE.Vector3();
+        this._gizmoDirection = new THREE.Vector3();
+        this._gizmoQuaternion = new THREE.Quaternion();
+        this.gizmos = createComponentGizmoController(context, {
+            build: (info) => this._buildGizmo(info),
+            resolve: () => this._resolveGizmoPlacement()
+        });
+    }
+
+    get gizmo() {
+        return this.gizmos.current;
     }
 
     start() {
@@ -95,6 +134,11 @@ export class RenderLightComponentRuntime {
                 finite(properties.decay, 2, 0, 10)
             );
         }
+        // Three.js seeds SpotLight, DirectionalLight, and HemisphereLight at
+        // (0, 1, 0). Leaving that in place puts every aimed light one unit above
+        // its authored offset, so the inspector's Local offset would not be
+        // where the light actually emits from. The group owns placement.
+        this.light.position.set(0, 0, 0);
         this.group = new THREE.Group();
         this.group.name = `grid-render-light:${this.context.component.id}`;
         this.group.position.set(
@@ -167,6 +211,7 @@ export class RenderLightComponentRuntime {
             apply: () => { if (this.light) this.light.visible = true; },
             suspend: () => { if (this.light) this.light.visible = false; }
         }) || null;
+        this._updateGizmo();
         const status = this.feature?.getStatus?.();
         this.context.setStatus(
             status?.active === false ? 'sleeping' : 'ready',
@@ -178,6 +223,95 @@ export class RenderLightComponentRuntime {
         this._build();
     }
 
+    _updateGizmo() {
+        this.gizmos.refresh();
+    }
+
+    _buildGizmo({ properties, componentId }) {
+        if (!this.light) return null;
+        const type = LIGHT_TYPES.has(properties.type) ? properties.type : 'point';
+        const range = finite(properties.range, 0, 0, 1_000_000);
+        const root = new THREE.Group();
+        root.add(createPathGizmo({
+            points: [new THREE.Vector3()],
+            markerSize: ORIGIN_MARKER_SIZE,
+            color: GIZMO_COLOR,
+            componentId
+        }));
+
+        if (type === 'point') {
+            // range 0 is Three.js' unlimited falloff. Drawing a shell there
+            // would claim a cutoff the runtime does not have, so the origin
+            // cross alone locates an unbounded point light.
+            if (range > 0) {
+                root.add(createWireSphereGizmo({
+                    radius: range, color: GIZMO_COLOR, componentId
+                }));
+            }
+        } else if (type === 'spot') {
+            root.add(createDirectionGizmo({
+                // Built along one stable axis; the world sync below aims it.
+                direction: GIZMO_UP,
+                length: range > 0 ? range : 3,
+                angle: THREE.MathUtils.degToRad(finite(properties.angle, 45, 0.1, 179)),
+                unbounded: range <= 0,
+                color: GIZMO_COLOR,
+                componentId
+            }));
+        } else if (type === 'directional') {
+            root.add(createDirectionGizmo({
+                direction: GIZMO_UP, length: 3, color: GIZMO_COLOR, componentId
+            }));
+        } else if (type === 'rect-area') {
+            root.add(createWireRectGizmo({
+                width: finite(properties.width, 1, 0.001, 10000),
+                height: finite(properties.height, 1, 0.001, 10000),
+                normalLength: 0.75,
+                // Three.js area lights emit along their local -Z.
+                normalDirection: new THREE.Vector3(0, 0, -1),
+                color: GIZMO_COLOR,
+                componentId
+            }));
+        } else if (type === 'hemisphere') {
+            // A hemisphere light has no position-based falloff; the ring marks
+            // the sky/ground split plane and the post marks which way is up.
+            root.add(createPoseMarkerGizmo({
+                radius: 0.9, height: 0.9, color: GIZMO_COLOR, componentId
+            }));
+        }
+
+        return root;
+    }
+
+    _resolveGizmoPlacement() {
+        if (!this.light) return null;
+        this.light.updateWorldMatrix?.(true, false);
+        this.light.getWorldPosition(this._gizmoPosition);
+        this._gizmoQuaternion.identity();
+        if (this.light.isRectAreaLight) {
+            this.light.getWorldQuaternion(this._gizmoQuaternion);
+        } else if (this.target) {
+            this.target.updateWorldMatrix?.(true, false);
+            this.target.getWorldPosition(this._gizmoTarget);
+            this._gizmoDirection.subVectors(this._gizmoTarget, this._gizmoPosition);
+            if (this._gizmoDirection.lengthSq() < 1e-12) {
+                this._gizmoDirection.set(0, -1, 0);
+            } else {
+                this._gizmoDirection.normalize();
+            }
+            this._gizmoQuaternion.setFromUnitVectors(GIZMO_UP, this._gizmoDirection);
+        }
+        return { position: this._gizmoPosition, quaternion: this._gizmoQuaternion };
+    }
+
+    updateFrame() {
+        this.gizmos.sync();
+    }
+
+    setEditorFocused() {
+        this.gizmos.refresh();
+    }
+
     getEditorState() {
         return {
             type: this.light?.type || null,
@@ -187,6 +321,7 @@ export class RenderLightComponentRuntime {
     }
 
     _disposeResources() {
+        this.gizmos.destroy();
         this.feature?.destroy?.();
         this.feature = null;
         this.group?.removeFromParent?.();
@@ -235,31 +370,126 @@ export function createRenderLightComponentDefinition() {
             shadowNormalBias: 0.02,
             shadowNear: 0.1,
             shadowFar: 100,
-            priority: 0
+            priority: 0,
+            showGizmo: false
         },
         propertySchema: {
-            type: { type: 'enum', options: [...LIGHT_TYPES] },
-            enabled: { type: 'boolean' },
-            color: { type: 'color' },
-            groundColor: { type: 'color' },
-            intensity: { type: 'number', min: 0, max: 100000 },
-            range: { type: 'number', min: 0, max: 1000000 },
-            decay: { type: 'number', min: 0, max: 10 },
-            angle: { type: 'number', min: 0.1, max: 179 },
-            penumbra: { type: 'number', min: 0, max: 1 },
-            width: { type: 'number', min: 0.001, max: 10000 },
-            height: { type: 'number', min: 0.001, max: 10000 },
-            offset: { type: 'vector3' },
-            rotation: { type: 'vector3' },
-            target: { type: 'vector3' },
-            layerMask: { type: 'integer', min: 1, max: 2147483647 },
-            castShadow: { type: 'boolean' },
-            shadowMapSize: { type: 'integer', min: 128, max: 4096 },
-            shadowBias: { type: 'number', min: -0.1, max: 0.1 },
-            shadowNormalBias: { type: 'number', min: 0, max: 10 },
-            shadowNear: { type: 'number', min: 0.001, max: 10000 },
-            shadowFar: { type: 'number', min: 0.01, max: 1000000 },
-            priority: { type: 'number', min: -1000, max: 1000 }
+            type: {
+                type: 'enum', label: 'Light type',
+                options: [
+                    { value: 'point', label: 'Point' },
+                    { value: 'spot', label: 'Spot' },
+                    { value: 'directional', label: 'Directional' },
+                    { value: 'hemisphere', label: 'Hemisphere' },
+                    { value: 'rect-area', label: 'Rectangular area' }
+                ]
+            },
+            showGizmo: {
+                type: 'boolean', label: 'Show light gizmo',
+                description: 'Marks the emission point and draws range, cone, or area bounds. Shown automatically while this card is open.'
+            },
+            color: {
+                type: 'color', label: 'Color',
+                description: 'Sky color for a hemisphere light.'
+            },
+            groundColor: {
+                type: 'color', label: 'Ground color',
+                visibleWhen: { property: 'type', equals: 'hemisphere' }
+            },
+            intensity: { type: 'number', label: 'Intensity', min: 0, max: 100000, step: 0.1 },
+            range: {
+                type: 'number', label: 'Range', min: 0, max: 1000000, step: 0.25,
+                group: 'Shape & falloff',
+                description: 'Maximum reach; 0 means no cutoff.',
+                visibleWhen: { property: 'type', oneOf: ['point', 'spot'] }
+            },
+            decay: {
+                type: 'number', label: 'Distance decay', min: 0, max: 10, step: 0.1,
+                group: 'Shape & falloff',
+                description: 'How quickly brightness drops with distance. 2 is physically correct.',
+                visibleWhen: { property: 'type', oneOf: ['point', 'spot'] }
+            },
+            angle: {
+                type: 'number', label: 'Cone angle degrees', min: 0.1, max: 179, step: 1,
+                group: 'Shape & falloff',
+                visibleWhen: { property: 'type', equals: 'spot' }
+            },
+            penumbra: {
+                type: 'number', label: 'Soft edge', min: 0, max: 1, step: 0.05,
+                group: 'Shape & falloff',
+                description: 'Softness of the cone edge. 0 is a hard edge, 1 fades across the whole cone.',
+                visibleWhen: { property: 'type', equals: 'spot' }
+            },
+            width: {
+                type: 'number', label: 'Width', min: 0.001, max: 10000, step: 0.1,
+                group: 'Shape & falloff',
+                visibleWhen: { property: 'type', equals: 'rect-area' }
+            },
+            height: {
+                type: 'number', label: 'Height', min: 0.001, max: 10000, step: 0.1,
+                group: 'Shape & falloff',
+                visibleWhen: { property: 'type', equals: 'rect-area' }
+            },
+            castShadow: {
+                type: 'boolean', label: 'Cast shadows', group: 'Shadows',
+                description: 'Real-time shadow maps cost GPU time; enable them on the few lights that matter.',
+                visibleWhen: { property: 'type', oneOf: SHADOW_CAPABLE_TYPES }
+            },
+            shadowMapSize: {
+                type: 'integer', label: 'Shadow map size', min: 128, max: 4096, step: 128,
+                group: 'Shadows',
+                description: 'Rounded to the nearest power of two.',
+                visibleWhen: SHADOW_SETTING_VISIBILITY
+            },
+            shadowBias: {
+                type: 'number', label: 'Shadow bias', min: -0.1, max: 0.1, step: 0.0001,
+                group: 'Shadows',
+                description: 'Small negative values reduce shadow acne; too much detaches shadows.',
+                visibleWhen: SHADOW_SETTING_VISIBILITY
+            },
+            shadowNormalBias: {
+                type: 'number', label: 'Shadow normal bias', min: 0, max: 10, step: 0.01,
+                group: 'Shadows',
+                description: 'Pushes the shadow test along the surface normal. Raise it to close gaps on curved geometry.',
+                visibleWhen: SHADOW_SETTING_VISIBILITY
+            },
+            shadowNear: {
+                type: 'number', label: 'Shadow near plane', min: 0.001, max: 10000, step: 0.01,
+                group: 'Shadows',
+                visibleWhen: SHADOW_SETTING_VISIBILITY
+            },
+            shadowFar: {
+                type: 'number', label: 'Shadow far plane', min: 0.01, max: 1000000, step: 1,
+                group: 'Shadows',
+                visibleWhen: SHADOW_SETTING_VISIBILITY
+            },
+            offset: {
+                type: 'vector3', label: 'Local offset', group: 'Placement', step: 0.1,
+                description: 'Moves the light away from the object origin without moving the object.'
+            },
+            rotation: {
+                type: 'vector3', label: 'Local rotation degrees', group: 'Placement', step: 1,
+                visibleWhen: { property: 'type', oneOf: ['spot', 'directional', 'rect-area'] }
+            },
+            target: {
+                type: 'vector3', label: 'Aim at offset', group: 'Placement', step: 0.1,
+                description: 'Point the light looks at, relative to its own offset.',
+                visibleWhen: { property: 'type', oneOf: ['spot', 'directional'] }
+            },
+            enabled: {
+                type: 'boolean', label: 'Contribute to the scene', group: 'Advanced',
+                description: 'Turns the light off while keeping it registered against the render budget.'
+            },
+            layerMask: {
+                type: 'integer', editor: 'bitmask', label: 'Affects layers',
+                min: 1, max: 2147483647, group: 'Advanced',
+                description: 'Renderer layers this light illuminates. Objects are on layer 0 by default.'
+            },
+            priority: {
+                type: 'number', label: 'Budget priority', min: -1000, max: 1000, step: 1,
+                group: 'Advanced',
+                description: 'Higher priority lights keep their budget when the scene is over its limit.'
+            }
         },
         createRuntime: (context) => new RenderLightComponentRuntime(context)
     };
