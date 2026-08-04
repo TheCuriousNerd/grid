@@ -1202,6 +1202,43 @@ export class NetworkManager {
         return true;
     }
 
+    async connectDirectPeer(address) {
+        const endpoint = this.connectionEndpoint || this._resolveServerEndpoint();
+        const url = new URL(endpoint.url);
+        url.protocol = endpoint.protocol === 'wss' ? 'https:' : 'http:';
+        url.pathname = '/api/network/connections';
+        url.search = '';
+        url.hash = '';
+
+        let response;
+        let payload = null;
+        try {
+            response = await fetch(url, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ address })
+            });
+            payload = await response.json().catch(() => null);
+        } catch (error) {
+            this._logDiagnostic('direct-connect-failed', {
+                message: error?.message || 'Could not reach the local Grid server'
+            });
+            throw new Error('Could not reach the local Grid server');
+        }
+
+        if (!response.ok || payload?.connected !== true) {
+            const message = payload?.error || 'Could not connect to that Grid peer';
+            this._logDiagnostic('direct-connect-failed', { message, address });
+            throw new Error(message);
+        }
+
+        this._logDiagnostic('direct-connect', {
+            message: `Connected directly to ${payload.target || address}`,
+            peerId: payload.peerId || null
+        });
+        return payload;
+    }
+
     _startLatencySampling() {
         this._stopLatencySampling();
         this._sendLatencyPing();
