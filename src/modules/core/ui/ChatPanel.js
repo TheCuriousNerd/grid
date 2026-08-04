@@ -306,7 +306,7 @@ export class ChatPanel {
         }, 0);
         if (!this.widgetManager.snapToCorner(
             CHAT_TOGGLE_WIDGET_ID,
-            { distance: TOGGLE_SNAP_DISTANCE }
+            { distance: TOGGLE_SNAP_DISTANCE, grouping: true }
         )) {
             this.widgetManager.setPosition(
                 CHAT_TOGGLE_WIDGET_ID,

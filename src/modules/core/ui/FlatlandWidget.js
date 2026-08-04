@@ -222,7 +222,7 @@ export class FlatlandWidget {
         if (!persist) return;
         if (!this.widgetManager.snapToCorner(
             FLATLAND_WIDGET_ID,
-            { distance: CORNER_SNAP_DISTANCE }
+            { distance: CORNER_SNAP_DISTANCE, grouping: true }
         )) {
             this.widgetManager.setPosition(
                 FLATLAND_WIDGET_ID,

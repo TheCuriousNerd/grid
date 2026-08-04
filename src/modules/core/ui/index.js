@@ -564,6 +564,14 @@ const CoreUI = {
 
         setWidgetMovementLocked(id, locked) {
             return this.widgetManager.setMovementLocked(id, locked);
+        },
+
+        groupWidgets(sourceId, targetId) {
+            return this.widgetManager.groupWidgets(sourceId, targetId);
+        },
+
+        ungroupWidget(id) {
+            return this.widgetManager.ungroupWidget(id);
         }
     }
 };

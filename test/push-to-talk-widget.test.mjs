@@ -585,6 +585,13 @@ test('dragging the Flatland circle moves it without toggling the camera', (t) =>
     flatland.init();
     t.after(() => flatland.destroy());
 
+    const snapToCorner = h.manager.snapToCorner.bind(h.manager);
+    let snapOptions = null;
+    h.manager.snapToCorner = (id, options) => {
+        snapOptions = options;
+        return snapToCorner(id, options);
+    };
+
     const handle = h.manager.get(FLATLAND_WIDGET_ID);
     handle.el._rect = { left: handle.x, top: handle.y, width: 48, height: 48 };
     flatland.button.dispatch('mousedown', { clientX: handle.x, clientY: handle.y });
@@ -597,6 +604,8 @@ test('dragging the Flatland circle moves it without toggling the camera', (t) =>
     assert.deepEqual(handle.cornerSlot,
         { corner: 'top-left', axis: 'vertical', index: 0 });
     assert.deepEqual([handle.x, handle.y], [20, 20]);
+    assert.equal(snapOptions?.grouping, true,
+        'a real Flatland drag can join another circular launcher group');
 });
 
 test('holding the circle talks and releasing stops, in push-to-talk', async (t) => {
