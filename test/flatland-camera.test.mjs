@@ -2,15 +2,24 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import * as THREE from 'three';
 
+import {
+    FLATLAND_CAMERA_FACING_BASIS,
+    FlatlandPresentationManager,
+    FlatlandTransformAdapter,
+    normalizeFlatlandPresentationPolicy
+} from '../src/core/FlatlandPresentation.js';
 import { PresenceManager } from '../src/modules/core/presence/PresenceManager.js';
 import SceneModule, {
     DEFAULT_FLATLAND_VIEW_HEIGHT,
     FLATLAND_CAMERA_ALTITUDE,
     MAX_FLATLAND_VIEW_HEIGHT,
     MIN_FLATLAND_VIEW_HEIGHT,
+    flatlandPlacementScaleMultiplier,
     flatlandYawFromMotion,
     getFirstPersonCameraHeight,
     normalizeFlatlandViewHeight,
+    prepareFlatlandPlacementData,
+    prepareFlatlandPlacementGraph,
     updateFlatlandCameraProjection
 } from '../src/modules/core/scene/index.js';
 
@@ -25,6 +34,17 @@ const FLATLAND_METHODS = [
     'handleInput',
     'onCanvasWheel'
 ];
+
+function assertMatrixClose(actual, expected, message = 'matrices should match') {
+    assert.equal(actual?.isMatrix4, true);
+    assert.equal(expected?.isMatrix4, true);
+    for (let index = 0; index < 16; index++) {
+        assert.ok(
+            Math.abs(actual.elements[index] - expected.elements[index]) <= 1e-10,
+            `${message} (element ${index})`
+        );
+    }
+}
 
 function createInput(keys = {}) {
     let mouseReads = 0;
@@ -136,6 +156,9 @@ function createHarness({
         setViewMode: SceneModule.api.setViewMode.bind(scene),
         getFlatlandViewHeight: SceneModule.api.getFlatlandViewHeight.bind(scene),
         setFlatlandViewHeight: SceneModule.api.setFlatlandViewHeight.bind(scene),
+        getPlacementScaleMultiplier: SceneModule.api.getPlacementScaleMultiplier.bind(scene),
+        preparePlacementData: SceneModule.api.preparePlacementData.bind(scene),
+        preparePlacementGraph: SceneModule.api.preparePlacementGraph.bind(scene),
         getPlayerPose: SceneModule.api.getPlayerPose.bind(scene),
         getPlacementPose: SceneModule.api.getPlacementPose.bind(scene)
     };
@@ -156,6 +179,204 @@ test('Flatland projection helpers keep a bounded orthographic canvas', () => {
         [camera.left, camera.right, camera.top, camera.bottom],
         [-20, 20, 10, -10]
     );
+});
+
+test('Flatland placement scale tracks orthographic zoom without mutating source data', () => {
+    assert.equal(flatlandPlacementScaleMultiplier(MIN_FLATLAND_VIEW_HEIGHT), 1);
+    assert.equal(flatlandPlacementScaleMultiplier(DEFAULT_FLATLAND_VIEW_HEIGHT), 2);
+    assert.equal(flatlandPlacementScaleMultiplier(40), 4);
+    assert.equal(flatlandPlacementScaleMultiplier(MAX_FLATLAND_VIEW_HEIGHT), 16);
+
+    const data = { position: { x: 2, y: 1, z: 3 }, name: 'Panel' };
+    const scaled = prepareFlatlandPlacementData(data, 4);
+    assert.deepEqual(scaled.scale, { x: 4, y: 4, z: 4 });
+    assert.equal(data.scale, undefined);
+
+    const records = [
+        { type: 'core:cube', data: {
+            id: 'root',
+            position: { x: 10, y: 1, z: 5 },
+            scale: { x: 1, y: 2, z: 3 }
+        } },
+        { type: 'core:cube', data: {
+            id: 'child',
+            position: { x: 11, y: 2, z: 7 },
+            scale: { x: 0.5, y: 0.5, z: 0.5 }
+        } }
+    ];
+    const scaledGraph = prepareFlatlandPlacementGraph(records, 2);
+    assert.deepEqual(scaledGraph[0].data.position, { x: 10, y: 1, z: 5 });
+    assert.deepEqual(scaledGraph[0].data.scale, { x: 2, y: 4, z: 6 });
+    assert.deepEqual(scaledGraph[1].data.position, { x: 12, y: 3, z: 9 });
+    assert.deepEqual(scaledGraph[1].data.scale, { x: 1, y: 1, z: 1 });
+    assert.deepEqual(records[1].data.position, { x: 11, y: 2, z: 7 });
+});
+
+test('Flatland presentation billboards eligible objects without changing shared transforms', () => {
+    let active = true;
+    const displayed = {
+        id: 'image',
+        type: 'core:file',
+        position: new THREE.Vector3(3, 2, -4),
+        rotation: new THREE.Euler(0, Math.PI / 5, 0),
+        scale: new THREE.Vector3(2, 1.5, 0.75),
+        mesh: new THREE.Mesh(
+            new THREE.PlaneGeometry(2, 1),
+            new THREE.MeshBasicMaterial({ side: THREE.DoubleSide })
+        )
+    };
+    displayed.mesh.position.copy(displayed.position);
+    displayed.mesh.rotation.copy(displayed.rotation);
+    displayed.mesh.scale.copy(displayed.scale);
+    displayed.mesh.updateMatrix();
+    displayed.mesh.updateMatrixWorld(true);
+
+    const ground = {
+        id: 'floor',
+        type: 'core:plane',
+        mesh: new THREE.Mesh(new THREE.PlaneGeometry(10, 10))
+    };
+    ground.mesh.updateMatrix();
+    const baseMatrix = displayed.mesh.matrix.clone();
+    const expectedDisplayMatrix = new THREE.Matrix4().compose(
+        displayed.position,
+        new THREE.Quaternion()
+            .setFromAxisAngle(new THREE.Vector3(0, 1, 0), displayed.rotation.y)
+            .multiply(new THREE.Quaternion().setFromRotationMatrix(
+                FLATLAND_CAMERA_FACING_BASIS
+            )),
+        displayed.scale
+    );
+    const authored = {
+        position: displayed.position.clone(),
+        rotation: displayed.rotation.clone(),
+        scale: displayed.scale.clone()
+    };
+    const manager = new FlatlandPresentationManager({
+        getEntities: () => [displayed, ground],
+        getPolicy: (entity) => entity === ground ? 'ground' : 'camera-facing',
+        isActive: () => active
+    });
+
+    assert.equal(manager.applyAll(), 1);
+    assertMatrixClose(displayed.mesh.matrix, expectedDisplayMatrix);
+    assert.equal(displayed.mesh.matrixAutoUpdate, false);
+    assert.deepEqual(displayed.position.toArray(), authored.position.toArray());
+    assert.deepEqual(displayed.rotation.toArray(), authored.rotation.toArray());
+    assert.deepEqual(displayed.scale.toArray(), authored.scale.toArray());
+    assert.deepEqual(ground.mesh.matrix.elements, new THREE.Matrix4().elements,
+        'ground policy retains its canonical orientation');
+
+    const camera = new THREE.OrthographicCamera(-10, 10, 10, -10, 0.1, 100);
+    camera.up.set(0, 0, -1);
+    camera.position.set(3, 20, -4);
+    camera.lookAt(3, 2, -4);
+    camera.updateMatrixWorld(true);
+    const raycaster = new THREE.Raycaster();
+    raycaster.setFromCamera(new THREE.Vector2(0, 0), camera);
+    assert.equal(raycaster.intersectObject(displayed.mesh, false).length, 1,
+        'raycasting consumes the same presented matrix as rendering');
+
+    assert.equal(manager.restoreAll(), 1);
+    assert.deepEqual(displayed.mesh.matrix.elements, baseMatrix.elements);
+    assert.equal(displayed.mesh.matrixAutoUpdate, true);
+    assert.equal(raycaster.intersectObject(displayed.mesh, false).length, 0,
+        'the ordinary vertical plane returns when presentation is removed');
+
+    const alreadyFlatQuaternion = new THREE.Quaternion()
+        .setFromAxisAngle(new THREE.Vector3(0, 1, 0), displayed.rotation.y)
+        .multiply(new THREE.Quaternion().setFromRotationMatrix(
+            FLATLAND_CAMERA_FACING_BASIS
+        ));
+    displayed.mesh.quaternion.copy(alreadyFlatQuaternion);
+    displayed.mesh.updateMatrix();
+    const alreadyFlatMatrix = displayed.mesh.matrix.clone();
+    assert.equal(manager.applyAll(), 1);
+    assertMatrixClose(
+        displayed.mesh.matrix,
+        alreadyFlatMatrix,
+        'an image already authored flat must not receive a second tilt'
+    );
+    manager.restoreAll();
+    assertMatrixClose(displayed.mesh.matrix, alreadyFlatMatrix);
+
+    active = false;
+    assert.equal(manager.applyAll(), 0);
+    assertMatrixClose(displayed.mesh.matrix, alreadyFlatMatrix,
+        'inactive presentation leaves the current canonical transform untouched');
+    displayed.mesh.geometry.dispose();
+    displayed.mesh.material.dispose();
+    ground.mesh.geometry.dispose();
+    ground.mesh.material.dispose();
+});
+
+test('Flatland presentation policies are bounded and editor suspension restores the object', () => {
+    assert.equal(normalizeFlatlandPresentationPolicy('camera-facing'), 'camera-facing');
+    assert.equal(normalizeFlatlandPresentationPolicy('untrusted-value'), 'upright');
+
+    const entity = {
+        type: 'example:panel',
+        mesh: new THREE.Object3D()
+    };
+    entity.mesh.position.set(1, 2, 3);
+    entity.mesh.updateMatrix();
+    const base = entity.mesh.matrix.clone();
+    const manager = new FlatlandPresentationManager({
+        getEntities: () => [entity],
+        getPolicy: () => 'upright',
+        isActive: () => true
+    });
+
+    manager.applyAll();
+    assert.notDeepEqual(entity.mesh.matrix.elements, base.elements);
+    assert.equal(manager.suspend(entity), true);
+    assert.deepEqual(entity.mesh.matrix.elements, base.elements,
+        'starting an editor gesture removes the transient basis');
+    assert.equal(manager.applyAll(), 0, 'suspended entities stay canonical during editing');
+    assert.equal(manager.resume(entity), true);
+    assert.notDeepEqual(entity.mesh.matrix.elements, base.elements,
+        'finishing the gesture resumes viewer-local presentation');
+    manager.destroy();
+    assert.deepEqual(entity.mesh.matrix.elements, base.elements);
+});
+
+test('Flatland transform proxy maps canvas edits back to canonical state', () => {
+    const entity = {
+        position: new THREE.Vector3(2, 1, -3),
+        rotation: new THREE.Euler(0, Math.PI / 6, 0),
+        scale: new THREE.Vector3(2, 3, 0.5)
+    };
+    const canonicalQuaternion = new THREE.Quaternion().setFromEuler(entity.rotation);
+    const presentationMatrix = new THREE.Matrix4().compose(
+        entity.position,
+        canonicalQuaternion.clone().multiply(
+            new THREE.Quaternion().setFromRotationMatrix(FLATLAND_CAMERA_FACING_BASIS)
+        ),
+        entity.scale
+    );
+    const adapter = new FlatlandTransformAdapter(entity, presentationMatrix);
+
+    adapter.proxy.position.set(5, -2, 7);
+    adapter.proxy.scale.x *= 2;
+    adapter.proxy.scale.y *= 0.5;
+    const planarTurn = new THREE.Quaternion().setFromAxisAngle(
+        new THREE.Vector3(0, 1, 0),
+        Math.PI / 4
+    );
+    adapter.proxy.quaternion.premultiply(planarTurn);
+    adapter.apply({ minY: 0 });
+
+    assert.deepEqual(entity.position.toArray(), [5, 0, 7]);
+    assertMatrixClose(
+        new THREE.Matrix4().makeScale(entity.scale.x, entity.scale.y, entity.scale.z),
+        new THREE.Matrix4().makeScale(4, 1.5, 0.5)
+    );
+    const expectedQuaternion = planarTurn.clone().multiply(canonicalQuaternion);
+    assert.ok(1 - Math.abs(
+        new THREE.Quaternion().setFromEuler(entity.rotation).dot(expectedQuaternion)
+    ) < 1e-12);
+    assert.ok(Math.abs(adapter.proxy.position.y) < 1e-12,
+        'the planar proxy follows the grounded canonical position');
 });
 
 test('Flatland enters from first person, pans north-up, zooms, and exits at the anchor', (t) => {
@@ -215,7 +436,15 @@ test('Flatland enters from first person, pans north-up, zooms, and exits at the 
     assert.equal(prevented, 1);
 
     const movedAnchor = scene.flatlandPlayerPosition.clone();
+    let restoredPresentations = 0;
+    scene.flatlandPresentationManager = {
+        restoreAll() {
+            restoredPresentations++;
+        }
+    };
     assert.equal(scene.api.setViewMode('spatial'), 'spatial');
+    assert.equal(restoredPresentations, 1,
+        'exiting Flatland removes viewer-local object matrices immediately');
     assert.equal(scene.navigationCamera, scene.camera);
     assert.deepEqual(scene.camera.position.toArray(), [
         movedAnchor.x,
@@ -248,7 +477,14 @@ test('positionless placement follows the grounded Flatland player pose', (t) => 
     scene.api.setViewMode('flatland', { persist: false });
     scene.flatlandPlayerPosition.set(8, 1, -2);
     scene.flatlandPlayerYaw = -Math.PI / 2;
+    scene.flatlandViewHeight = 40;
     scene.camera.position.set(-40, 80, 90);
+
+    assert.equal(scene.api.getPlacementScaleMultiplier(), 4);
+    assert.deepEqual(
+        scene.api.preparePlacementData({ position: { x: 11, y: 1, z: -2 } }).scale,
+        { x: 4, y: 4, z: 4 }
+    );
 
     assert.deepEqual(scene.api.getPlacementPose({ distance: 3, minY: 0.5 }), {
         source: 'flatland-player',

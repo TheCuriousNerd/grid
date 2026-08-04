@@ -9,6 +9,10 @@ import {
     isEntityNavigable,
     resolveEntityTarget
 } from '../console/CommandUtils.js';
+import {
+    DEFAULT_FLATLAND_PRESENTATION_POLICY,
+    normalizeFlatlandPresentationPolicy
+} from '../../../core/FlatlandPresentation.js';
 
 // An entity whose update throws this many frames in a row is parked, matching
 // the threshold ModuleManager applies to a module's onUpdate.
@@ -92,17 +96,33 @@ export default {
         }
 
         // This module's own defaults; replace refreshes classes on reload.
-        this.api.registerType('core:cube', CubeEntity, { owner: grid.moduleId, replace: true });
-        this.api.registerType('core:sphere', PrimitiveEntity, { owner: grid.moduleId, replace: true });
-        this.api.registerType('core:pyramid', PrimitiveEntity, { owner: grid.moduleId, replace: true });
-        this.api.registerType('core:cylinder', PrimitiveEntity, { owner: grid.moduleId, replace: true });
-        this.api.registerType('core:plane', PrimitiveEntity, { owner: grid.moduleId, replace: true });
-        this.api.registerType('core:capsule', PrimitiveEntity, { owner: grid.moduleId, replace: true });
-        this.api.registerType('core:torus', PrimitiveEntity, { owner: grid.moduleId, replace: true });
-        this.api.registerType('core:window', WindowEntity, { owner: grid.moduleId, replace: true });
+        const upright = { owner: grid.moduleId, replace: true, flatlandPresentation: 'upright' };
+        this.api.registerType('core:cube', CubeEntity, upright);
+        this.api.registerType('core:sphere', PrimitiveEntity, upright);
+        this.api.registerType('core:pyramid', PrimitiveEntity, upright);
+        this.api.registerType('core:cylinder', PrimitiveEntity, upright);
+        this.api.registerType('core:plane', PrimitiveEntity, {
+            owner: grid.moduleId,
+            replace: true,
+            flatlandPresentation: 'ground'
+        });
+        this.api.registerType('core:capsule', PrimitiveEntity, upright);
+        this.api.registerType('core:torus', PrimitiveEntity, upright);
+        this.api.registerType('core:window', WindowEntity, {
+            owner: grid.moduleId,
+            replace: true,
+            flatlandPresentation: 'camera-facing'
+        });
         // Transform-only object: what a glTF empty, armature root, or Blender
-        // collection becomes when a model is unpacked into objects.
-        this.api.registerType('core:group', GroupEntity, { owner: grid.moduleId, replace: true });
+        // collection becomes when a model is unpacked into objects. Its
+        // presentation is canonical rather than upright: a structural node's
+        // authored transform is what holds the model's hierarchy together, so
+        // reorienting it for Flatland would take the model apart.
+        this.api.registerType('core:group', GroupEntity, {
+            owner: grid.moduleId,
+            replace: true,
+            flatlandPresentation: 'canonical'
+        });
 
         // Route scene hover events to entity hooks (name tags expand to
         // show the full name while hovered).
@@ -321,7 +341,11 @@ export default {
         // between modules must never silently hijack a type.
         // Returns an unregister function (null if refused), so callers
         // can hand it to ctx.use() for automatic cleanup.
-        registerType(typeId, classRef, { owner = null, replace = false } = {}) {
+        registerType(typeId, classRef, {
+            owner = null,
+            replace = false,
+            flatlandPresentation = undefined
+        } = {}) {
             const existing = this.types.get(typeId);
             if (existing && !replace && existing.owner !== owner) {
                 console.warn(
@@ -330,7 +354,15 @@ export default {
                 );
                 return null;
             }
-            this.types.set(typeId, { classRef, owner });
+            const presentationPolicy = normalizeFlatlandPresentationPolicy(
+                flatlandPresentation,
+                existing?.flatlandPresentation || DEFAULT_FLATLAND_PRESENTATION_POLICY
+            );
+            this.types.set(typeId, {
+                classRef,
+                owner,
+                flatlandPresentation: presentationPolicy
+            });
             console.log(`Registered entity type: ${typeId}${owner ? ` (${owner})` : ''}`);
             return () => this.api.unregisterType(typeId);
         },
@@ -352,6 +384,15 @@ export default {
 
         getTypes() {
             return [...this.types.keys()];
+        },
+
+        getFlatlandPresentationPolicy(entityOrType) {
+            const typeId = typeof entityOrType === 'string'
+                ? entityOrType
+                : entityOrType?.type;
+            return normalizeFlatlandPresentationPolicy(
+                this.types.get(typeId)?.flatlandPresentation
+            );
         },
 
         // Base class for externally loaded modules, which can't import it.
@@ -393,6 +434,10 @@ export default {
             if (!typeEntry) {
                 console.error(`Entity type '${type}' was unregistered during spawn`);
                 return null;
+            }
+            if (options.placement === true) {
+                data = this.grid.modules.get('core.scene')?.api
+                    ?.preparePlacementData?.(data) || data;
             }
             const EntityClass = typeEntry.classRef;
             const id = data.id || crypto.randomUUID();

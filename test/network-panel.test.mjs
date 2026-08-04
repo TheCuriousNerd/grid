@@ -88,6 +88,14 @@ class FakeElement {
         this.listeners.get(type).push(listener);
     }
 
+    click() {
+        this.onclick?.({ currentTarget: this });
+    }
+
+    focus() {
+        this.ownerDocument.activeElement = this;
+    }
+
     getBoundingClientRect() {
         return { left: 18, top: 24, right: 82, bottom: 52, width: 64, height: 28 };
     }
@@ -127,6 +135,7 @@ class FakeDocument {
     constructor() {
         this.head = new FakeElement('head', this);
         this.body = new FakeElement('body', this);
+        this.activeElement = null;
     }
 
     createElement(tagName) {
@@ -198,6 +207,10 @@ function createHarness(t, overrides = {}) {
         retryConnection() {
             calls.push(['retry']);
         },
+        async connectDirectPeer(address) {
+            calls.push(['connect-direct', address]);
+            return { connected: true, target: address.includes(':') ? address : `${address}:312` };
+        },
         setDiscoverable: async (value) => {
             net.discoverable = value;
             calls.push(['discoverable', value]);
@@ -230,6 +243,12 @@ test('network window uses one scrollable roster and a responsive managed-window 
         { width: 400, height: 520, minWidth: 300, minHeight: 360, resizable: true }
     );
     assert.equal(root.className, 'gn-net-root');
+    assert.deepEqual(
+        root.querySelectorAll('.gn-tab').map((tab) => tab.textContent),
+        ['Status', 'Connections']
+    );
+    assert.equal(root.querySelector('.gn-status-panel').hidden, false);
+    assert.equal(root.querySelector('.gn-connections-panel').hidden, true);
     assert.equal(root.querySelectorAll('.gn-roster-scroll').length, 1);
     assert.ok(root.querySelector('.gn-nearby-section'));
     assert.ok(root.querySelector('.gn-recent-section'));
@@ -249,6 +268,86 @@ test('network window uses one scrollable roster and a responsive managed-window 
 
     for (const button of buttons) button.onclick();
     assert.deepEqual(calls, [['retry'], ['diagnostics'], ['friends'], ['party']]);
+});
+
+test('Connections tab establishes a direct peer connection by IP address', async (t) => {
+    const { calls, panel } = createHarness(t);
+    const root = panel._buildNetworkOptions().content;
+    const [statusTab, connectionsTab] = root.querySelectorAll('.gn-tab');
+    const statusPanel = root.querySelector('.gn-status-panel');
+    const connectionsPanel = root.querySelector('.gn-connections-panel');
+
+    connectionsTab.onclick();
+    assert.equal(statusTab.getAttribute('aria-selected'), 'false');
+    assert.equal(connectionsTab.getAttribute('aria-selected'), 'true');
+    assert.equal(statusPanel.hidden, true);
+    assert.equal(connectionsPanel.hidden, false);
+
+    const input = connectionsPanel.querySelector('.gn-direct-address');
+    const form = connectionsPanel.querySelector('.gn-direct-form');
+    input.value = '100.64.0.8:4312';
+    await form.onsubmit({ preventDefault() {} });
+
+    assert.deepEqual(calls, [['connect-direct', '100.64.0.8:4312']]);
+    assert.equal(
+        connectionsPanel.querySelector('.gn-direct-result').textContent,
+        'Connected to 100.64.0.8:4312.'
+    );
+
+    statusTab.onclick();
+    assert.equal(statusPanel.hidden, false);
+    assert.equal(connectionsPanel.hidden, true);
+});
+
+test('network tabs support standard arrow, Home, and End keyboard navigation', (t) => {
+    const { document, panel } = createHarness(t);
+    const root = panel._buildNetworkOptions().content;
+    const [statusTab, connectionsTab] = root.querySelectorAll('.gn-tab');
+    let prevented = 0;
+    const press = (tab, key) => tab.onkeydown({
+        key,
+        preventDefault() {
+            prevented += 1;
+        }
+    });
+
+    press(statusTab, 'ArrowRight');
+    assert.equal(connectionsTab.getAttribute('aria-selected'), 'true');
+    assert.equal(document.activeElement, connectionsTab);
+
+    press(connectionsTab, 'ArrowRight');
+    assert.equal(statusTab.getAttribute('aria-selected'), 'true');
+    assert.equal(document.activeElement, statusTab);
+
+    press(statusTab, 'End');
+    assert.equal(connectionsTab.getAttribute('aria-selected'), 'true');
+    press(connectionsTab, 'Home');
+    assert.equal(statusTab.getAttribute('aria-selected'), 'true');
+    assert.equal(prevented, 4);
+
+    press(statusTab, 'Tab');
+    assert.equal(prevented, 4);
+});
+
+test('Connections tab reports direct connection errors without leaving controls disabled', async (t) => {
+    const { panel } = createHarness(t, {
+        async connectDirectPeer() {
+            throw new Error('Use a private LAN or Tailscale IP address');
+        }
+    });
+    const root = panel._buildNetworkOptions().content;
+    const input = root.querySelector('.gn-direct-address');
+    const form = root.querySelector('.gn-direct-form');
+    const button = root.querySelector('.gn-direct-connect');
+    input.value = '8.8.8.8';
+
+    await form.onsubmit({ preventDefault() {} });
+
+    assert.equal(root.querySelector('.gn-direct-result').textContent,
+        'Use a private LAN or Tailscale IP address');
+    assert.equal(input.disabled, false);
+    assert.equal(button.disabled, false);
+    assert.equal(button.textContent, 'Connect');
 });
 
 test('nearby and recent rosters update in place without losing the shared scroll position', (t) => {
@@ -341,6 +440,7 @@ test('network styles keep the roster flexible and footer actions adaptive', (t) 
 
     const css = document.getElementById('grid-network-styles').textContent;
     assert.match(css, /\.gn-net-root\s*\{[^}]*height:\s*100%/s);
+    assert.match(css, /\.gn-status-panel\s*\{[^}]*flex:\s*1 1 auto/s);
     assert.match(css, /\.gn-roster-scroll\s*\{[^}]*flex:\s*1 1 auto[^}]*overflow-y:\s*auto/s);
     assert.match(css, /\.gn-footer-row\s*\{[^}]*repeat\(2,\s*minmax\(0,\s*1fr\)\)/s);
     assert.match(css, /@container\s*\(min-width:\s*540px\)[\s\S]*repeat\(4,\s*minmax\(0,\s*1fr\)\)/);

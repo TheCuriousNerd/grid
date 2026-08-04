@@ -1351,7 +1351,7 @@ export class ObjectTemplateManager {
             this._notifyExternalTargets(template, entity);
             return entity;
         }
-        const entity = await entities.spawn(template.type, data);
+        const entity = await entities.spawn(template.type, data, { placement: true });
         if (entity) this.grid.modules.get('core.spaces')?.api?.commitEntityTransform?.(entity.id);
         this._notifyExternalTargets(template, entity);
         return entity;
