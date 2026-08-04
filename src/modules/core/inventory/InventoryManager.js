@@ -394,11 +394,12 @@ export class InventoryManager {
     }
 
     // Whether `entity` may be captured into this user's inventory right now.
+    // Copy capture requires duplicate authority; move capture requires modify.
     // While visiting another user's layer, permission checks are optimistic
     // (the owner validates the remove later) and a denial only resyncs the
     // world — it cannot claw back stored metadata. So in a visited layer,
     // only entities the visitor owns can be stashed.
-    canCaptureEntity(entity) {
+    canCaptureEntity(entity, { keep = false } = {}) {
         const supported = entity?.type === 'core:file'
             || entity?.type === 'core:directory'
             || (entity?.type === 'core:module' && !!entity.data?.moduleId);
@@ -410,7 +411,10 @@ export class InventoryManager {
         if (entity.data?.generated) return false;
         if (!this._isVisiting()) {
             return this._canLocally(
-                'entity:modify', entity.data?.owner, entity.data?.mutationAccess);
+                keep ? 'entity:duplicate' : 'entity:modify',
+                entity.data?.owner,
+                entity.data?.mutationAccess
+            );
         }
         const myKey = this.grid.modules.get('core.users')?.api?.getCurrentUser?.()?.publicKey;
         return !!myKey && entity.data?.owner === myKey;
@@ -514,9 +518,7 @@ export class InventoryManager {
         for (const id of entityIds) {
             const entity = entities.api.get(id);
             if (!entity) continue;
-            if (!this.canCaptureEntity(entity)) continue;
-            if (!this._canLocally(
-                'entity:modify', entity.data?.owner, entity.data?.mutationAccess)) continue;
+            if (!this.canCaptureEntity(entity, { keep })) continue;
 
             // A folder moved while expanded folds up first so its
             // transient child entities don't linger in the world.
@@ -525,6 +527,7 @@ export class InventoryManager {
             }
 
             const meta = this.metaFromEntity(entity);
+            if (keep) meta.cid = crypto.randomUUID();
             const op = { meta, kept: keep };
 
             if (keep) {
@@ -557,8 +560,11 @@ export class InventoryManager {
         }
 
         await this.addItems(ops.map((op) => op.meta), targetPath);
+        const destination = keep ? 'to Inventory' : 'in inventory';
         ui?.api?.showNotification?.(
-            `${keep ? 'Copied' : 'Stored'} ${ops.length} item${ops.length === 1 ? '' : 's'} in inventory`, 2500);
+            `${keep ? 'Copied' : 'Stored'} ${ops.length} item${ops.length === 1 ? '' : 's'} ${destination}`,
+            2500
+        );
 
         const spaces = this.grid.modules.get('core.spaces');
         const undo = async () => {

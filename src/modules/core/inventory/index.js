@@ -164,9 +164,10 @@ export default {
         },
 
         // Whether an entity may be stored right now (false for foreign
-        // entities while visiting another user's layer).
-        canCaptureEntity(entity) {
-            return this.manager?.canCaptureEntity(entity) ?? false;
+        // entities while visiting another user's layer). opts.keep selects
+        // copy/duplicate authority instead of move/modify authority.
+        canCaptureEntity(entity, opts = {}) {
+            return this.manager?.canCaptureEntity(entity, opts) ?? false;
         },
 
         async createPrefab(entityId, name = null) {

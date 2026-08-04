@@ -790,6 +790,73 @@ test('Alt inverts the default and moves the original into Inventory', async () =
     }]);
 });
 
+test('an Alt-move with no live original leaves the world drop unconsumed', () => {
+    const carriedCopy = { id: 'orphaned-copy', type: 'core:file', data: {} };
+    const manager = {
+        copyOnDragOut: true,
+        isVisiting: () => false,
+        canCaptureEntity: () => true,
+        captureEntities: () => assert.fail('an unmapped carrier must not be captured')
+    };
+    const grid = { modules: { get: (id) => id === 'core.entities'
+        ? { api: { get: (entityId) => entityId === carriedCopy.id ? carriedCopy : null } }
+        : null } };
+    const inventory = new InventoryWindow(grid, manager);
+    let prevented = false;
+
+    inventory._onEntityDrop({
+        detail: {
+            entityIds: [carriedCopy.id],
+            altKey: true,
+            duplicated: true,
+            sourceEntityIdByDraggedId: new Map()
+        },
+        preventDefault: () => { prevented = true; }
+    }, { _invState: { path: [] } });
+
+    assert.equal(prevented, false,
+        'WorldInteractions remains free to finish the ordinary world drop');
+});
+
+test('Alt-copy records copy undo semantics and discards its temporary carrier', async () => {
+    const carriedCopy = { id: 'copy-carrier', type: 'core:file', data: {} };
+    const captures = [];
+    const preserved = [];
+    const manager = {
+        copyOnDragOut: false,
+        isVisiting: () => false,
+        canCaptureEntity: () => true,
+        async captureEntities(ids, path, options) {
+            captures.push({ ids, path, options });
+            return { undo() {}, redo() {} };
+        }
+    };
+    const grid = { modules: { get: (id) => id === 'core.entities'
+        ? { api: { get: (entityId) => entityId === carriedCopy.id ? carriedCopy : null } }
+        : null } };
+    const inventory = new InventoryWindow(grid, manager);
+    let response;
+
+    inventory._onEntityDrop({
+        detail: {
+            entityIds: [carriedCopy.id],
+            altKey: true,
+            duplicated: true,
+            preserveEntities: (ids) => preserved.push(...ids),
+            respondWith: (promise) => { response = promise; }
+        },
+        preventDefault() {}
+    }, { _invState: { path: [] } });
+    await response;
+
+    assert.deepEqual(preserved, [carriedCopy.id]);
+    assert.deepEqual(captures, [{
+        ids: [carriedCopy.id],
+        path: [],
+        options: { keep: true }
+    }], 'undo removes only the copied Inventory record');
+});
+
 test('inventory tiles support click, Ctrl, and Shift range selection', (t) => {
     const harness = createHarness(t, {
         items: ['a', 'b', 'c', 'd'].map((name, i) => makeItem(`c${i}`, name))
