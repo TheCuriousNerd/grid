@@ -1,0 +1,76 @@
+import * as THREE from 'three';
+import { Entity } from '../Entity.js';
+
+// A pick target small enough not to obscure the model it belongs to, but large
+// enough to click. Only one geometry and one material exist for every group in
+// the world, so an unpacked model with two hundred empties costs two GPU
+// resources rather than four hundred.
+const PICK_SIZE = 0.2;
+let sharedPickGeometry = null;
+let sharedPickMaterial = null;
+
+function pickGeometry() {
+    if (!sharedPickGeometry) {
+        sharedPickGeometry = new THREE.BoxGeometry(PICK_SIZE, PICK_SIZE, PICK_SIZE);
+    }
+    return sharedPickGeometry;
+}
+
+function pickMaterial() {
+    if (!sharedPickMaterial) {
+        sharedPickMaterial = new THREE.MeshBasicMaterial({ visible: false });
+    }
+    return sharedPickMaterial;
+}
+
+/**
+ * GroupEntity - a transform-only object (core:group).
+ *
+ * A glTF empty, armature root, or Blender collection carries a transform and
+ * children but no geometry of its own. Reusing a primitive for those would
+ * allocate a geometry and a material per node, which an unpacked model
+ * multiplies by every empty it contains.
+ *
+ * Grid's picking traverses for meshes carrying `userData.entityId`, so a group
+ * made only of a Group would be invisible to selection and could be reached
+ * only from a list. It therefore carries one small invisible pick proxy built
+ * from shared resources, and `data.pickable: false` turns that off for a group
+ * that should stay out of the way entirely.
+ */
+export class GroupEntity extends Entity {
+    async onCreate() {
+        this.mesh = new THREE.Group();
+        this.mesh.position.copy(this.position);
+        this.mesh.rotation.copy(this.rotation);
+        this.mesh.scale.copy(this.scale);
+
+        if (this.data.pickable !== false) {
+            this.pickProxy = new THREE.Mesh(pickGeometry(), pickMaterial());
+            this.pickProxy.userData.entityId = this.id;
+            this.mesh.add(this.pickProxy);
+        }
+    }
+
+    setPickable(pickable) {
+        const next = pickable !== false;
+        this.data.pickable = next;
+        if (next && !this.pickProxy) {
+            this.pickProxy = new THREE.Mesh(pickGeometry(), pickMaterial());
+            this.pickProxy.userData.entityId = this.id;
+            this.mesh?.add(this.pickProxy);
+            return;
+        }
+        if (!next && this.pickProxy) {
+            this.pickProxy.removeFromParent();
+            this.pickProxy = null;
+        }
+    }
+
+    onDestroy() {
+        // The geometry and material are shared by every group in the world, so
+        // this entity owns neither and disposes neither.
+        this.pickProxy?.removeFromParent();
+        this.pickProxy = null;
+        super.onDestroy?.();
+    }
+}
