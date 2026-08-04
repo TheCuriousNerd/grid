@@ -9,6 +9,7 @@ import { WidgetManager } from './WidgetManager.js';
 import { Minimap } from './Minimap.js';
 import { FPSCounter } from './FPSCounter.js';
 import { PushToTalkWidget } from './PushToTalkWidget.js';
+import { FlatlandWidget } from './FlatlandWidget.js';
 import { MobileKeyboardWidget } from './MobileKeyboardWidget.js';
 import { ObjectsMenu } from './ObjectsMenu.js';
 import { HelpMenu } from './HelpMenu.js';
@@ -70,6 +71,9 @@ export default {
 
         this.pushToTalkWidget = new PushToTalkWidget(grid, this.widgetManager, ctx);
         this.pushToTalkWidget.init();
+
+        this.flatlandWidget = new FlatlandWidget(grid, this.widgetManager);
+        this.flatlandWidget.init();
 
         this.mobileKeyboardWidget = new MobileKeyboardWidget(grid, this.widgetManager);
         this.mobileKeyboardWidget.init();
@@ -330,7 +334,8 @@ export default {
             this.moduleActionsRegistry,
             this.settingsRegistry, this.helpRegistry, this.objectsMenu,
             this.worldInteractions, this.chatPanel, this.contextMenu,
-            this.spaceMap, this.mobileKeyboardWidget, this.pushToTalkWidget,
+            this.spaceMap, this.mobileKeyboardWidget, this.flatlandWidget,
+            this.pushToTalkWidget,
             this.fpsCounter, this.minimap,
             this.widgetManager, this.windowManager,
             this.mainMenu, this.manager,
@@ -346,7 +351,8 @@ export default {
         this.helpRegistry = this.objectsMenu = null;
         this.settingsRegistry = this.moduleActionsRegistry = null;
         this.worldInteractions = this.chatPanel = this.contextMenu = null;
-        this.spaceMap = this.mobileKeyboardWidget = this.pushToTalkWidget = null;
+        this.spaceMap = this.mobileKeyboardWidget = this.flatlandWidget = null;
+        this.pushToTalkWidget = null;
         this.fpsCounter = null;
         this.minimap = this.widgetManager = this.windowManager = null;
         this.mainMenu = this.manager = null;
