@@ -8,7 +8,7 @@ import { PLYLoader } from 'three/examples/jsm/loaders/PLYLoader.js';
 import { STLLoader } from 'three/examples/jsm/loaders/STLLoader.js';
 import { MeshoptDecoder } from 'three/examples/jsm/libs/meshopt_decoder.module.js';
 import { clone as cloneSkeleton } from 'three/examples/jsm/utils/SkeletonUtils.js';
-import { findModelNodeByIndex, stampModelNodeIndices } from './ModelGraph.js';
+import { resolveModelNodePath } from './ModelGraph.js';
 
 const MODEL_FORMATS = new Set(['glb', 'gltf', 'obj', 'stl', 'ply', 'fbx']);
 const MATERIAL_SURFACE_ORIGINAL = Symbol.for('grid.materialSurface.original');
@@ -168,18 +168,8 @@ export function createModelGeometryMesh(geometry) {
 /**
  * Parse a model Blob into a standalone Object3D. Resource ownership transfers
  * to the caller, which must eventually call disposeModelAsset().
- *
- * Every parsed root is stamped with stable per-node indices before it can be
- * cloned, so each lease of an asset hash describes the same structure and a
- * saved per-node reference still resolves after a reload.
  */
 export async function parseModelAsset(blob, meta = {}) {
-    const root = await parseModelRoot(blob, meta);
-    stampModelNodeIndices(root);
-    return root;
-}
-
-async function parseModelRoot(blob, meta = {}) {
     if (!blob || typeof blob.arrayBuffer !== 'function') {
         throw new TypeError('A model Blob is required');
     }
@@ -285,30 +275,43 @@ function isolateClonedMaterials(clone) {
  * into a broken skin. Callers use the model graph's atomic roots to pick a
  * node that can be extracted.
  */
-export function cloneModelAssetNode(root, nodeIndex, { includeDescendants = true } = {}) {
+export function cloneModelAssetNode(root, nodePath, { includeDescendants = true } = {}) {
     if (!root?.isObject3D) throw new TypeError('A parsed Three.js model is required');
-    const node = findModelNodeByIndex(root, nodeIndex);
-    if (!node) throw new Error(`This model has no node ${nodeIndex}`);
+    const node = resolveModelNodePath(root, nodePath);
+    if (!node) throw new Error(`This model has no node '${nodePath}'`);
+
+    // The skeleton check has to run for both shapes. A shallow clone of a
+    // skinned mesh keeps pointing at the template's bones, and the template is
+    // never added to a scene, so the mesh would hold its bind pose forever —
+    // a silent visual bug rather than an error.
+    const inside = new Set();
+    if (includeDescendants) node.traverse((descendant) => inside.add(descendant));
+    else inside.add(node);
+    for (const descendant of inside) {
+        if (!descendant.isSkinnedMesh) continue;
+        const bones = descendant.skeleton?.bones || [];
+        if (!bones.every((bone) => inside.has(bone))) {
+            throw new Error(
+                `'${node.name || nodePath}' cannot be separated from the rest of this model `
+                + 'because its skeleton extends outside it'
+            );
+        }
+    }
 
     if (!includeDescendants) {
         // Geometry stays shared with the template; only the material is private.
         return isolateClonedMaterials(node.clone(false));
     }
 
-    const inside = new Set();
-    node.traverse((descendant) => inside.add(descendant));
-    for (const descendant of inside) {
-        if (!descendant.isSkinnedMesh) continue;
-        const bones = descendant.skeleton?.bones || [];
-        if (!bones.every((bone) => inside.has(bone))) {
-            throw new Error(
-                `'${node.name || `Node ${nodeIndex}`}' cannot be separated from the rest of `
-                + 'this model because its skeleton extends outside it'
-            );
-        }
+    const clone = isolateClonedMaterials(cloneSkeleton(node));
+    // Animation clips live on the parsed root. A subtree kept whole because it
+    // is skinned or animated needs them on its own root, because the existing
+    // Model Animation component finds its mixer source by looking for the
+    // nearest node carrying a non-empty `.animations` array.
+    if (Array.isArray(root.animations) && root.animations.length) {
+        clone.animations = root.animations.slice();
     }
-
-    return isolateClonedMaterials(cloneSkeleton(node));
+    return clone;
 }
 
 /**

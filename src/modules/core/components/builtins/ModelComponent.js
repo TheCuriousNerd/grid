@@ -7,28 +7,17 @@ import {
 import { getModelOrientationCorrection } from '../../files/FileTypeSupport.js';
 import {
     captureBaseVisualMaterials,
-    setBaseVisualReplacement,
-    unwrapMaterialSurfaceOriginal
+    setBaseVisualReplacement
 } from './baseVisualReplacement.js';
-
-function materialsOf(object) {
-    const materials = [];
-    object?.traverse?.((child) => {
-        if (!child.isMesh || !child.material) return;
-        materials.push(...(Array.isArray(child.material) ? child.material : [child.material])
-            .map(unwrapMaterialSurfaceOriginal));
-    });
-    return [...new Set(materials.filter(Boolean))];
-}
-
-function finiteNumber(value, fallback, min = -Infinity, max = Infinity) {
-    const numeric = value === null || (typeof value === 'string' && value.trim() === '')
-        ? NaN
-        : Number(value);
-    return Number.isFinite(numeric)
-        ? THREE.MathUtils.clamp(numeric, min, max)
-        : fallback;
-}
+import {
+    applyMaterialSettings,
+    applyShadowSettings,
+    captureMaterialStates,
+    createModelHitProxy,
+    finiteNumber,
+    restoreMaterialStates,
+    tagModelMeshes
+} from './modelPresentation.js';
 
 export class ModelComponentRuntime {
     constructor(context) {
@@ -102,14 +91,7 @@ export class ModelComponentRuntime {
             );
         }
 
-        this.modelMaterialStates = materialsOf(model).map((material) => ({
-            material,
-            opacity: material.opacity,
-            transparent: material.transparent,
-            depthWrite: material.depthWrite,
-            side: material.side,
-            wireframe: material.wireframe
-        }));
+        this.modelMaterialStates = captureMaterialStates(model);
 
         const root = new THREE.Group();
         root.name = `grid-model-component:${component.id}`;
@@ -155,26 +137,13 @@ export class ModelComponentRuntime {
             bounds.setFromObject(modelGroup);
         }
 
-        model.traverse((child) => {
-            if (child.isMesh) {
-                child.userData.entityId = this.object.id;
-                child.userData.componentId = component.id;
-            }
-        });
+        tagModelMeshes(model, { entityId: this.object.id, componentId: component.id });
 
-        if (!bounds.isEmpty()) {
-            bounds.getSize(size);
-            const safeSize = size.clone();
-            safeSize.x = Math.max(safeSize.x, 0.02);
-            safeSize.y = Math.max(safeSize.y, 0.02);
-            safeSize.z = Math.max(safeSize.z, 0.02);
-            const hitProxy = new THREE.Mesh(
-                new THREE.BoxGeometry(safeSize.x, safeSize.y, safeSize.z),
-                new THREE.MeshBasicMaterial({ visible: false })
-            );
-            hitProxy.position.copy(bounds.getCenter(new THREE.Vector3()));
-            hitProxy.userData.entityId = this.object.id;
-            hitProxy.userData.componentId = component.id;
+        const hitProxy = createModelHitProxy(bounds, {
+            entityId: this.object.id,
+            componentId: component.id
+        });
+        if (hitProxy) {
             root.add(hitProxy);
             this.hitProxy = hitProxy;
         }
@@ -210,36 +179,11 @@ export class ModelComponentRuntime {
     }
 
     _applyMaterialSettings(component = this.context.getComponent()) {
-        const properties = component?.properties || {};
-        const opacity = finiteNumber(properties.opacity, 1, 0, 1);
-        const wireframe = properties.wireframe === true;
-        const doubleSided = properties.doubleSided === true;
-        for (const state of this.modelMaterialStates) {
-            const { material } = state;
-            const nextOpacity = state.opacity * opacity;
-            material.opacity = nextOpacity;
-            material.transparent = state.transparent || nextOpacity < 1;
-            material.depthWrite = opacity < 1 ? false : state.depthWrite;
-            material.side = doubleSided ? THREE.DoubleSide : state.side;
-            if (state.wireframe !== undefined) {
-                material.wireframe = wireframe ? true : state.wireframe;
-            }
-            material.needsUpdate = true;
-        }
+        applyMaterialSettings(this.modelMaterialStates, component?.properties);
     }
 
     _applyShadowSettings(component = this.context.getComponent()) {
-        if (!this.modelGroup) return;
-        const properties = component?.properties || {};
-        const castShadow = properties.castShadow !== false;
-        const receiveShadow = properties.receiveShadow !== false;
-        // The imported meshes belong to this runtime's leased clone, so the
-        // flags need no restoration; disposal releases the whole clone.
-        this.modelGroup.traverse((child) => {
-            if (!child.isMesh) return;
-            child.castShadow = castShadow;
-            child.receiveShadow = receiveShadow;
-        });
+        applyShadowSettings(this.modelGroup, component?.properties);
     }
 
     _applyVisibility(component = this.context.getComponent()) {
@@ -297,15 +241,7 @@ export class ModelComponentRuntime {
         this.hitProxy = null;
         setBaseVisualReplacement(this.hiddenMaterials, false);
         this.hiddenMaterials.length = 0;
-        for (const state of this.modelMaterialStates.splice(0)) {
-            const { material } = state;
-            material.opacity = state.opacity;
-            material.transparent = state.transparent;
-            material.depthWrite = state.depthWrite;
-            material.side = state.side;
-            if (state.wireframe !== undefined) material.wireframe = state.wireframe;
-            material.needsUpdate = true;
-        }
+        restoreMaterialStates(this.modelMaterialStates.splice(0));
         this.lease?.release?.();
         this.lease = null;
         if (this.referenceId) {

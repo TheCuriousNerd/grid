@@ -29,6 +29,7 @@ import {
 import { RuntimeAuthorityPolicy } from './ComponentReplicationContract.js';
 import { ComponentAuthorityProviderRegistry } from './ComponentAuthorityProviderRegistry.js';
 import { createModelComponentDefinition } from './builtins/ModelComponent.js';
+import { createModelNodeComponentDefinition } from './builtins/ModelNodeComponent.js';
 import { createAudioSourceComponentDefinition } from './builtins/AudioSourceComponent.js';
 import { createInteractionComponentDefinition } from './builtins/InteractionComponent.js';
 import { createTriggerComponentDefinition } from './builtins/TriggerComponent.js';
@@ -89,6 +90,7 @@ import { consumeTrustedComponentEditorAction } from '../ui/ComponentEditor.js';
 
 const BUILTIN_DEFINITIONS = [
     createModelComponentDefinition,
+    createModelNodeComponentDefinition,
     createAudioSourceComponentDefinition,
     createInteractionComponentDefinition,
     createTriggerComponentDefinition,

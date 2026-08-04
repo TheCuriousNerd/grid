@@ -153,12 +153,12 @@ export class AssetManager {
      * geometry and textures.
      */
     async acquireModelAssetNode(assetKey, blob, meta = {}, options = {}) {
-        const { nodeIndex, includeDescendants = true } = options;
-        if (!Number.isInteger(nodeIndex) || nodeIndex < 0) {
-            throw new TypeError('A model node index is required');
+        const { nodePath, includeDescendants = true } = options;
+        if (typeof nodePath !== 'string') {
+            throw new TypeError('A model node path is required');
         }
         return this._leaseModelAsset(assetKey, blob, meta, (source) =>
-            cloneModelAssetNode(source, nodeIndex, { includeDescendants }));
+            cloneModelAssetNode(source, nodePath, { includeDescendants }));
     }
 
     /**
