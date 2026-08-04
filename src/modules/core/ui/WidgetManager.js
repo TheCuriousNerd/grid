@@ -1405,9 +1405,19 @@ export class WidgetManager {
         ));
         if (!firstBlocker) return { fits: true, displacements: [] };
 
-        // Reveal space like an opening toolbar: the first blocking launcher
-        // and every launcher beyond it move together, preserving their order.
-        const distance = count * config.step;
+        // Reveal space like an opening toolbar: move the first blocking
+        // launcher completely beyond the fan's far edge, then carry every
+        // launcher beyond it by the same distance to preserve their order.
+        // Using only the fan length is insufficient when a free-positioned
+        // launcher partially overlaps the first slot.
+        const farthest = expansionBounds.at(-1);
+        const distance = direction === 'left'
+            ? firstBlocker.bounds.right - (farthest.left - config.gap)
+            : direction === 'right'
+                ? (farthest.right + config.gap) - firstBlocker.bounds.left
+                : direction === 'up'
+                    ? firstBlocker.bounds.bottom - (farthest.top - config.gap)
+                    : (farthest.bottom + config.gap) - firstBlocker.bounds.top;
         const displacements = sameLane.filter(({ progress }) => progress >= firstBlocker.progress)
             .map(({ widget, bounds }) => {
                 const x = vector[0] * distance;
@@ -1438,11 +1448,11 @@ export class WidgetManager {
     }
 
     _openGroupFor(widget) {
-        clearTimeout(this._groupCloseTimer);
-        this._groupCloseTimer = null;
         const presentation = this._groupPresentation(widget);
         const { root, lead, members } = presentation;
         if (!root || !lead || !members.length) return;
+        clearTimeout(this._groupCloseTimer);
+        this._groupCloseTimer = null;
         if (this._openGroupLead === root
             && lead.el.classList.contains('grid-widget--group-open')) return;
         if (this._openGroupLead && this._openGroupLead !== root) {
@@ -1465,7 +1475,10 @@ export class WidgetManager {
     _scheduleGroupClose(widget) {
         clearTimeout(this._groupCloseTimer);
         const root = this._groupRoot(widget);
-        this._groupCloseTimer = setTimeout(() => this._closeGroup(root), GROUP_CLOSE_DELAY);
+        const closeRoot = this._groupDisplacedWidgets.has(widget) && this._openGroupLead
+            ? this._openGroupLead
+            : root;
+        this._groupCloseTimer = setTimeout(() => this._closeGroup(closeRoot), GROUP_CLOSE_DELAY);
     }
 
     _closeGroup(widget) {

@@ -539,7 +539,7 @@ test('dropping one circular widget onto another creates a persistent inward-open
     assert.equal(harness.storage.get(WIDGET_LAYOUT_KEY)['circle-b'].groupLeadId, undefined);
 });
 
-test('opening a group shifts blocking launchers outward and restores them on close', (t) => {
+test('opening a group fully shifts blockers and displaced hover still closes the fan', async (t) => {
     const harness = createHarness(t);
     const manager = initManager(harness);
     manager.layer.getBoundingClientRect = () => ({ left: 0, top: 0, width: 800, height: 600 });
@@ -560,7 +560,7 @@ test('opening a group shifts blocking launchers outward and restores them on clo
     const farBlocker = make('shift-blocker-far');
     const opposite = make('shift-opposite');
     lead.setPosition(376, 276);
-    nearBlocker.setPosition(318, 276);
+    nearBlocker.setPosition(330, 276);
     farBlocker.setPosition(260, 276);
     opposite.setPosition(434, 276);
     manager.groupWidgets(firstMember.id, lead.id);
@@ -573,14 +573,23 @@ test('opening a group shifts blocking launchers outward and restores them on clo
     assert.equal(nearBlocker.el.classList.contains('grid-widget--group-displaced'), true);
     assert.equal(farBlocker.el.classList.contains('grid-widget--group-displaced'), true,
         'the rest of the occupied lane shifts with its first blocker');
-    assert.equal(nearBlocker.el.style['--widget-group-shift-x'], '-116px');
-    assert.equal(farBlocker.el.style['--widget-group-shift-x'], '-116px');
+    assert.equal(nearBlocker.el.style['--widget-group-shift-x'], '-128px',
+        'a partial overlap clears the farthest member plus the configured gap');
+    assert.equal(farBlocker.el.style['--widget-group-shift-x'], '-128px');
     assert.equal(opposite.el.classList.contains('grid-widget--group-displaced'), false,
         'an icon on the other side remains in place');
-    assert.deepEqual([nearBlocker.x, farBlocker.x], [318, 260],
+    assert.deepEqual([nearBlocker.x, farBlocker.x], [330, 260],
         'temporary collision relief does not rewrite saved widget positions');
 
-    manager._closeGroup(lead);
+    lead.el.listeners.get('mouseleave')[0]();
+    const leadCloseTimer = manager._groupCloseTimer;
+    nearBlocker.el.listeners.get('mouseenter')[0]();
+    assert.equal(manager._groupCloseTimer, leadCloseTimer,
+        'entering a displaced standalone launcher does not cancel the group close');
+    nearBlocker.el.listeners.get('mouseleave')[0]();
+    await new Promise((resolve) => setTimeout(resolve, 180));
+
+    assert.equal(firstMember.el.classList.contains('grid-widget--group-open'), false);
     assert.equal(nearBlocker.el.classList.contains('grid-widget--group-displaced'), false);
     assert.equal(farBlocker.el.classList.contains('grid-widget--group-displaced'), false);
     assert.equal(nearBlocker.el.style['--widget-group-shift-x'], '');
