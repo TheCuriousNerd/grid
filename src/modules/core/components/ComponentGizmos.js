@@ -18,6 +18,15 @@ function gizmoMaterial(color, opacity = DEFAULT_GIZMO_OPACITY) {
     });
 }
 
+/**
+ * Grid yaw is the camera's Y Euler in radians, so a yaw of 0 faces -Z. Helpers
+ * that draw an arrival or facing direction share this one conversion.
+ */
+export function forwardFromYawDegrees(yaw = 0) {
+    const radians = THREE.MathUtils.degToRad(Number(yaw) || 0);
+    return new THREE.Vector3(-Math.sin(radians), 0, -Math.cos(radians));
+}
+
 export function tagComponentGizmo(root, componentId) {
     root?.traverse?.((node) => {
         node.userData.componentGizmo = true;
@@ -120,6 +129,294 @@ export function createWireSphereGizmo({
     );
 }
 
+/**
+ * Shared editor-helper lifecycle. A component gives it a builder and, when the
+ * helper must stay in world units under a scaled or sheared host, a placement
+ * resolver; the controller owns visibility, attachment, disposal, and re-sync.
+ *
+ * Visibility is deliberately two-sourced: an authored `showGizmo` property for
+ * a helper the author wants pinned on, and editor focus so opening a component
+ * card shows what that component occupies without editing the object at all.
+ */
+export function createComponentGizmoController(context, {
+    property = 'showGizmo',
+    build,
+    resolve = null,
+    // Space-target components have no object mesh and pass the scene root, whose
+    // frame is already world space, so they usually need no placement resolver.
+    host = () => context?.object?.mesh || null
+} = {}) {
+    let gizmo = null;
+
+    const clear = () => {
+        disposeComponentGizmo(gizmo);
+        gizmo = null;
+    };
+
+    const sync = () => {
+        const parent = host();
+        if (!gizmo || !parent || typeof resolve !== 'function') return;
+        const placement = resolve();
+        if (!placement) return;
+        syncComponentGizmoWorldTransform(gizmo, parent, placement);
+    };
+
+    const refresh = () => {
+        clear();
+        const parent = host();
+        const component = context?.getComponent?.() || null;
+        const properties = component?.properties || {};
+        if (!parent?.add) return null;
+        if (properties[property] !== true && context?.isEditorFocused?.() !== true) return null;
+        let built = null;
+        try {
+            built = build?.({ properties, component, componentId: component?.id || null });
+        } catch {
+            // A helper is never worth failing a component runtime over.
+            built = null;
+        }
+        if (!built) return null;
+        gizmo = tagComponentGizmo(built, component?.id || null);
+        parent.add(gizmo);
+        sync();
+        return gizmo;
+    };
+
+    return {
+        refresh,
+        sync,
+        destroy: clear,
+        get current() { return gizmo; }
+    };
+}
+
+function linesGizmo(positions, color, opacity, componentId) {
+    const geometry = new THREE.BufferGeometry();
+    geometry.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+    return tagComponentGizmo(
+        new THREE.LineSegments(geometry, gizmoMaterial(color, opacity)),
+        componentId
+    );
+}
+
+function pushSegment(positions, from, to) {
+    positions.push(from.x, from.y, from.z, to.x, to.y, to.z);
+}
+
+/**
+ * Build an arrow whose geometry is safe to dispose. Three.js shares ArrowHelper
+ * geometry globally, so every helper clones it before a component owns it.
+ */
+function ownedArrow(direction, origin, length, color, opacity) {
+    const arrow = new THREE.ArrowHelper(
+        direction,
+        origin,
+        length,
+        color,
+        Math.min(length * 0.24, 0.35),
+        Math.min(length * 0.12, 0.18)
+    );
+    arrow.line.geometry = arrow.line.geometry.clone();
+    arrow.cone.geometry = arrow.cone.geometry.clone();
+    for (const material of [arrow.line?.material, arrow.cone?.material]) {
+        if (!material) continue;
+        material.transparent = opacity < 1;
+        material.opacity = opacity;
+        material.depthTest = false;
+        material.depthWrite = false;
+        material.toneMapped = false;
+    }
+    return arrow;
+}
+
+/**
+ * A rectangle on the local XY plane, matching how Three.js orients RectAreaLight
+ * and how Grid authors flat surfaces. The optional normal arrow shows which face
+ * is the emitting or front side; callers pass the axis because Three.js area
+ * lights emit along -Z while ordinary authored surfaces face +Z.
+ */
+export function createWireRectGizmo({
+    width = 1,
+    height = 1,
+    normalLength = 0,
+    normalDirection = new THREE.Vector3(0, 0, 1),
+    color = 0x22d3ee,
+    opacity = DEFAULT_GIZMO_OPACITY,
+    componentId = null
+} = {}) {
+    const halfWidth = Math.max(0.0005, width / 2);
+    const halfHeight = Math.max(0.0005, height / 2);
+    const corners = [
+        new THREE.Vector3(-halfWidth, -halfHeight, 0),
+        new THREE.Vector3(halfWidth, -halfHeight, 0),
+        new THREE.Vector3(halfWidth, halfHeight, 0),
+        new THREE.Vector3(-halfWidth, halfHeight, 0)
+    ];
+    const positions = [];
+    for (let index = 0; index < corners.length; index++) {
+        pushSegment(positions, corners[index], corners[(index + 1) % corners.length]);
+    }
+    const root = new THREE.Group();
+    root.add(linesGizmo(positions, color, opacity, componentId));
+    const arrowLength = Number(normalLength) || 0;
+    const axis = normalDirection?.isVector3 && normalDirection.lengthSq() > 1e-8
+        ? normalDirection.clone().normalize()
+        : new THREE.Vector3(0, 0, 1);
+    if (arrowLength > 0) {
+        root.add(ownedArrow(axis, new THREE.Vector3(), arrowLength, color, opacity));
+    }
+    return tagComponentGizmo(root, componentId);
+}
+
+/**
+ * A polyline through authored points with a small cross at each one. Used for
+ * animation paths and for the link between an attached object and its parent.
+ */
+export function createPathGizmo({
+    points = [],
+    closed = false,
+    markerSize = 0.08,
+    color = 0x22d3ee,
+    opacity = DEFAULT_GIZMO_OPACITY,
+    componentId = null
+} = {}) {
+    const usable = points.filter((point) => point?.isVector3);
+    const positions = [];
+    for (let index = 0; index + 1 < usable.length; index++) {
+        pushSegment(positions, usable[index], usable[index + 1]);
+    }
+    if (closed && usable.length > 2) {
+        pushSegment(positions, usable[usable.length - 1], usable[0]);
+    }
+    const marker = Math.max(0, Number(markerSize) || 0);
+    if (marker > 0) {
+        for (const point of usable) {
+            for (const axis of [
+                new THREE.Vector3(marker, 0, 0),
+                new THREE.Vector3(0, marker, 0),
+                new THREE.Vector3(0, 0, marker)
+            ]) {
+                pushSegment(
+                    positions,
+                    point.clone().sub(axis),
+                    point.clone().add(axis)
+                );
+            }
+        }
+    }
+    // An empty attribute still produces a valid, drawable, disposable object,
+    // so a path with fewer than two points does not need a separate code path.
+    return linesGizmo(positions, color, opacity, componentId);
+}
+
+/**
+ * A spawn/arrival marker: a ground ring the user lands on, a standing-height
+ * post so the scale reads at a glance, and an arrow for the facing direction.
+ */
+export function createPoseMarkerGizmo({
+    radius = 0.5,
+    height = 1.7,
+    forward = null,
+    color = 0x4ade80,
+    opacity = DEFAULT_GIZMO_OPACITY,
+    componentId = null
+} = {}) {
+    const safeRadius = Math.max(0.02, Number(radius) || 0.5);
+    const safeHeight = Math.max(0, Number(height) || 0);
+    const positions = [];
+    const segments = 32;
+    for (let index = 0; index < segments; index++) {
+        const first = index / segments * Math.PI * 2;
+        const second = (index + 1) / segments * Math.PI * 2;
+        pushSegment(
+            positions,
+            new THREE.Vector3(Math.cos(first) * safeRadius, 0, Math.sin(first) * safeRadius),
+            new THREE.Vector3(Math.cos(second) * safeRadius, 0, Math.sin(second) * safeRadius)
+        );
+    }
+    if (safeHeight > 0) {
+        pushSegment(positions, new THREE.Vector3(), new THREE.Vector3(0, safeHeight, 0));
+    }
+    const root = new THREE.Group();
+    root.add(linesGizmo(positions, color, opacity, componentId));
+    const facing = forward?.isVector3 ? forward.clone() : null;
+    if (facing && facing.lengthSq() > 1e-8) {
+        root.add(ownedArrow(
+            facing.normalize(),
+            new THREE.Vector3(0, Math.min(safeHeight, 0.05), 0),
+            Math.max(0.3, safeRadius * 2),
+            color,
+            opacity
+        ));
+    }
+    return tagComponentGizmo(root, componentId);
+}
+
+/**
+ * A camera frustum drawn down -Z in Three.js camera convention. `maxDistance`
+ * bounds the drawn far plane: authored far planes reach 1,000,000 units, and a
+ * helper at that scale is unreadable and swamps the rest of the scene.
+ */
+export function createFrustumGizmo({
+    projection = 'perspective',
+    fieldOfView = 60,
+    aspect = 16 / 9,
+    near = 0.1,
+    far = 100,
+    orthographicSize = 5,
+    maxDistance = 25,
+    color = 0x22d3ee,
+    opacity = DEFAULT_GIZMO_OPACITY,
+    componentId = null
+} = {}) {
+    const safeNear = Math.max(0.001, Number(near) || 0.001);
+    const drawnFar = Math.max(
+        safeNear + 0.01,
+        Math.min(Math.max(safeNear, Number(far) || 1), Math.max(safeNear + 0.01, maxDistance))
+    );
+    const safeAspect = Math.max(0.01, Number(aspect) || 1);
+    const extentAt = (distance) => {
+        if (projection === 'orthographic') {
+            const halfHeight = Math.max(0.001, (Number(orthographicSize) || 1) / 2);
+            return { halfWidth: halfHeight * safeAspect, halfHeight };
+        }
+        const halfHeight = Math.tan(
+            THREE.MathUtils.degToRad(
+                THREE.MathUtils.clamp(Number(fieldOfView) || 60, 1, 179)
+            ) / 2
+        ) * distance;
+        return { halfWidth: halfHeight * safeAspect, halfHeight };
+    };
+    const cornersAt = (distance) => {
+        const { halfWidth, halfHeight } = extentAt(distance);
+        return [
+            new THREE.Vector3(-halfWidth, -halfHeight, -distance),
+            new THREE.Vector3(halfWidth, -halfHeight, -distance),
+            new THREE.Vector3(halfWidth, halfHeight, -distance),
+            new THREE.Vector3(-halfWidth, halfHeight, -distance)
+        ];
+    };
+
+    const nearCorners = cornersAt(safeNear);
+    const farCorners = cornersAt(drawnFar);
+    const positions = [];
+    for (let index = 0; index < 4; index++) {
+        pushSegment(positions, nearCorners[index], nearCorners[(index + 1) % 4]);
+        pushSegment(positions, farCorners[index], farCorners[(index + 1) % 4]);
+        pushSegment(positions, nearCorners[index], farCorners[index]);
+    }
+    // A peak above the near plane marks which way is up through the lens.
+    const { halfWidth, halfHeight } = extentAt(safeNear);
+    const peak = new THREE.Vector3(0, halfHeight * 1.5, -safeNear);
+    pushSegment(positions, new THREE.Vector3(-halfWidth, halfHeight, -safeNear), peak);
+    pushSegment(positions, new THREE.Vector3(halfWidth, halfHeight, -safeNear), peak);
+
+    const gizmo = linesGizmo(positions, color, opacity, componentId);
+    gizmo.userData.componentGizmoShape = 'frustum';
+    gizmo.userData.componentGizmoClamped = drawnFar < (Number(far) || 0);
+    return gizmo;
+}
+
 export function createDirectionGizmo({
     direction = new THREE.Vector3(0, 1, 0),
     length = 2,
@@ -143,27 +440,13 @@ export function createDirectionGizmo({
     // A 180-degree spread has no preferred axis. Omitting the arrow keeps a
     // spherical emitter from looking directionally biased.
     if (!spherical) {
-        const arrow = new THREE.ArrowHelper(
+        root.add(ownedArrow(
             normalizedDirection,
             new THREE.Vector3(),
             safeLength,
             color,
-            Math.min(safeLength * 0.24, 0.35),
-            Math.min(safeLength * 0.12, 0.18)
-        );
-        // Three.js shares ArrowHelper geometry globally. Clone it so disposing
-        // one component helper cannot invalidate arrows owned by another.
-        arrow.line.geometry = arrow.line.geometry.clone();
-        arrow.cone.geometry = arrow.cone.geometry.clone();
-        for (const material of [arrow.line?.material, arrow.cone?.material]) {
-            if (!material) continue;
-            material.transparent = opacity < 1;
-            material.opacity = opacity;
-            material.depthTest = false;
-            material.depthWrite = false;
-            material.toneMapped = false;
-        }
-        root.add(arrow);
+            opacity
+        ));
     }
 
     if (radians !== null) {

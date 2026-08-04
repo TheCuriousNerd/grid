@@ -1,7 +1,13 @@
 import * as THREE from 'three';
 import { teleportSceneCamera } from './PortalSpawnComponent.js';
+import {
+    createComponentGizmoController,
+    createPoseMarkerGizmo,
+    forwardFromYawDegrees
+} from '../ComponentGizmos.js';
 
 const MAX_COORDINATE = 1000000;
+const SPAWN_GIZMO_COLOR = 0x4ade80;
 
 function finiteNumber(value, fallback = 0, min = -MAX_COORDINATE, max = MAX_COORDINATE) {
     const numeric = Number(value);
@@ -59,17 +65,40 @@ export class SpaceSpawnPointComponentRuntime {
     constructor(context) {
         this.context = context;
         this.destroyed = false;
+        this.gizmos = createComponentGizmoController(context, {
+            // A space component has no object mesh; the scene root already is
+            // the world frame these coordinates are authored in.
+            host: () => context.grid.modules.get('core.scene')?.scene || null,
+            build: ({ properties, componentId }) => {
+                const { position, yaw } = spawnPointDestination(properties);
+                const marker = createPoseMarkerGizmo({
+                    radius: 0.6,
+                    forward: forwardFromYawDegrees(yaw),
+                    color: SPAWN_GIZMO_COLOR,
+                    componentId
+                });
+                marker.position.set(position.x, position.y, position.z);
+                return marker;
+            }
+        });
     }
 
     start() {
         if (this.context.target?.kind !== 'space') {
             throw new Error('Spawn Point requires a space host');
         }
+        this.gizmos.refresh();
     }
 
     update() {
         // Editing the coordinates must not move someone who is already in the
-        // space. The new point is applied only on the next space-enter event.
+        // space. The new point is applied only on the next space-enter event,
+        // but the helper follows the authored value straight away.
+        this.gizmos.refresh();
+    }
+
+    setEditorFocused() {
+        this.gizmos.refresh();
     }
 
     handleEvent(eventName) {
@@ -101,6 +130,7 @@ export class SpaceSpawnPointComponentRuntime {
 
     destroy() {
         this.destroyed = true;
+        this.gizmos.destroy();
     }
 }
 
@@ -117,13 +147,18 @@ export function createSpaceSpawnPointComponentDefinition() {
             x: 0,
             y: 5,
             z: 10,
-            yaw: 0
+            yaw: 0,
+            showGizmo: false
         },
         propertySchema: {
             x: { type: 'number', label: 'Position X', min: -MAX_COORDINATE, max: MAX_COORDINATE, step: 0.1 },
             y: { type: 'number', label: 'Position Y', min: -MAX_COORDINATE, max: MAX_COORDINATE, step: 0.1 },
             z: { type: 'number', label: 'Position Z', min: -MAX_COORDINATE, max: MAX_COORDINATE, step: 0.1 },
-            yaw: { type: 'number', label: 'Facing yaw degrees', min: -36000, max: 36000, step: 1 }
+            yaw: { type: 'number', label: 'Facing yaw degrees', min: -36000, max: 36000, step: 1 },
+            showGizmo: {
+                type: 'boolean', label: 'Show spawn marker',
+                description: 'Draws the landing ring and facing direction in the space. Shown automatically while this card is open.'
+            }
         },
         actions: {
             'set-current-location': {

@@ -356,6 +356,110 @@ runtime exposes no options so authoring is never blocked. Components opt in by
 returning the option array from their `getEditorState()`, e.g. Model Animation
 exposes `{ clips, activeClip, playing }`.
 
+The hint also works inside `list`, `struct`, and `map` values, so a repeated
+field can pick from live runtime state. Mesh Renderer, Reflection / Light Probe,
+and Shader Asset use a list of `runtime-enum` strings backed by `slots` for
+material-slot selection, replacing hand-written selector JSON. A nested control
+renders once rather than re-polling; it rebuilds with the rest of the card.
+
+### Editor hint: `objectRef`
+
+A property that already stores an object id as a plain string can adopt the
+reference picker without changing its serialized shape or its component version:
+
+```js
+parentObjectId: { type: 'string', editor: 'objectRef', label: 'Parent object' }
+```
+
+The control lists the active space's entities by display name, type, and
+shortened id, and adds a **Pick** button that resolves the id by clicking the
+object in the world. A string-typed field keeps committing `''` for "no object"
+while a true `objectRef` field commits `null`, so adopting the hint never
+rewrites saved data. Parent / Attachment and Portal / Spawn Point use it.
+
+A component whose own sentinel means "this object" declares it so the value
+stays a named choice instead of appearing as a missing reference:
+
+```js
+targetObjectId: { type: 'string', editor: 'objectRef', selfValue: 'self', selfLabel: 'This object' }
+```
+
+### Editor hint: `bitmask`
+
+Three.js render layers are bits 0-31 of an integer. Authoring that as a decimal
+means computing `1 + 8 = 9` to mean "layers 0 and 3", so an integer property can
+declare `editor: 'bitmask'` to offer the bits directly:
+
+```js
+layerMask: { type: 'integer', editor: 'bitmask', min: 1, max: 2147483647 }
+```
+
+The control renders numbered checkboxes with an **All** / **None** pair and a
+readout of the composed value; the stored property stays an integer. It composes
+unsigned, so bit 31 round-trips as a positive number rather than a negative
+signed read, and it refuses a mask below the schema's `min` instead of writing a
+value the runtime would clamp back — `None` is disabled when a layer is
+required. `bits` narrows the count below 32. Render Light, Mesh Renderer, Render
+Layer / Visibility, and Camera use it.
+
+### Conditional field visibility
+
+A field may declare `visibleWhen` so the inspector only offers settings that do
+something. The leaf form matches one sibling property:
+
+```js
+angle: { type: 'number', visibleWhen: { property: 'type', equals: 'spot' } }
+range: { type: 'number', visibleWhen: { property: 'type', oneOf: ['point', 'spot'] } }
+```
+
+`allOf` and `anyOf` take arrays of those conditions when a field depends on more
+than one property. Render Light uses this so shadow settings appear only when
+shadows are enabled *and* the chosen light type can allocate a shadow map at
+all — a record that enabled shadows as a spot light and was later switched to a
+hemisphere light keeps `castShadow: true`, but the settings no longer apply:
+
+```js
+visibleWhen: {
+    allOf: [
+        { property: 'castShadow', equals: true },
+        { property: 'type', oneOf: ['point', 'spot', 'directional'] }
+    ]
+}
+```
+
+Visibility is presentation only. A hidden field keeps its serialized value, and
+validation, migration, and cloning ignore `visibleWhen` entirely.
+
+### Editor gizmos
+
+Components that occupy space the renderer does not otherwise draw — a light's
+emission point, a projection volume, an arrival point, a motion path — expose a
+`showGizmo` boolean and build their helper through
+`src/modules/core/components/ComponentGizmos.js`. Shared builders cover wire
+boxes, wire spheres, wire rectangles, direction arrows and cones, polyline
+paths, pose markers, and camera frustums.
+
+`createComponentGizmoController(context, { build, resolve, host, property })`
+owns the lifecycle. A helper is shown when its `showGizmo` property is true
+**or** while its card is focused in the inspector, so opening a component
+reveals what it occupies without editing the object. `build` returns the
+Object3D; the optional `resolve` returns the world `{ position, quaternion }`
+for helpers that must stay in world units under a scaled or sheared host;
+`host` defaults to the object's mesh and is overridden by space components and
+by helpers authored in world coordinates. A builder that throws yields no
+helper rather than failing the component runtime.
+
+Every helper is tagged by `tagComponentGizmo`: raycasting is disabled, bounding
+boxes are emptied so selection boxes, Go To framing, and name tags stay on
+authored geometry, and `renderOrder` puts it above the scene. Helpers that
+follow a moving host re-derive their placement from `updateFrame`, which
+requires the runtime to set `needsUpdate = true`.
+
+Current users: Light, Render Light, Trigger Volume, Collider / Walkable
+Surface, Audio Source, Particle / Effects, Decal, Reflection / Light Probe,
+Camera, Portal / Spawn Point, Space Spawn Point, Transform Animator, and
+Parent / Attachment.
+
 ### Runtime lifecycle
 
 For each enabled, valid attachment, `createRuntime(context)` may return an
