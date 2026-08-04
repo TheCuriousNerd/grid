@@ -5,6 +5,7 @@ import { EventEmitter } from 'events';
 import os from 'os';
 import fs from 'fs';
 import path from 'path';
+import { isIP } from 'net';
 
 const BROADCAST_PORT = 31200;
 const BROADCAST_INTERVAL = 2000;
@@ -31,6 +32,11 @@ const MAX_MESH_PAYLOAD_BYTES = 8 * 1024 * 1024;
 // re-announcements (e.g. peer-joined after a reconnect) still get through.
 const CONTENT_DEDUP_TTL = 3000;
 const DIRECT_CONNECT_TIMEOUT_MS = 5000;
+
+export function formatPeerWebSocketUrl(address, port) {
+    const host = isIP(address) === 6 ? `[${address}]` : address;
+    return `ws://${host}:${port}`;
+}
 
 export class P2PManager extends EventEmitter {
     constructor(machineId, serverPort, dataDir) {
@@ -443,7 +449,7 @@ export class P2PManager extends EventEmitter {
             };
         }
 
-        const wsUrl = `ws://${address}:${port}`;
+        const wsUrl = formatPeerWebSocketUrl(address, port);
         console.log(`[P2P] Initiating connection to peer: ${wsUrl}`);
 
         const ws = new WebSocket(wsUrl, {
