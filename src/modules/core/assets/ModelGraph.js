@@ -408,9 +408,22 @@ export function describeModelGraph(root, { clips = root?.animations, maxNodes = 
         descriptor.islandRoot = island === descriptor.path;
     }
 
+    // The Model component normalizes an attached model by fitting its longest
+    // dimension and re-centering it. Unpack has to reproduce exactly that on
+    // the root object or the model changes size and origin the moment it is
+    // opened up, so the bounds it derives from travel with the description.
+    const box = new THREE.Box3().setFromObject(root);
+    const size = box.isEmpty() ? new THREE.Vector3() : box.getSize(new THREE.Vector3());
+    const center = box.isEmpty() ? new THREE.Vector3() : box.getCenter(new THREE.Vector3());
+
     return {
         version: MODEL_GRAPH_VERSION,
         truncated,
+        bounds: {
+            empty: box.isEmpty(),
+            size: { x: roundFloat(size.x), y: roundFloat(size.y), z: roundFloat(size.z) },
+            center: { x: roundFloat(center.x), y: roundFloat(center.y), z: roundFloat(center.z) }
+        },
         nodeCount: nodes.length,
         meshCount,
         vertexCount,

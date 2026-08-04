@@ -1,5 +1,6 @@
 import { AssetManager } from './AssetManager.js';
 import { configureModelLoaders } from './ModelAssetLoader.js';
+import { planUnpackForObject, unpackModelObject } from './ModelUnpack.js';
 
 export default {
     async onLoad(grid) {
@@ -26,6 +27,8 @@ export default {
         this.api.acquireModelAsset = this.api.acquireModelAsset.bind(this);
         this.api.acquireModelAssetNode = this.api.acquireModelAssetNode.bind(this);
         this.api.describeModelAsset = this.api.describeModelAsset.bind(this);
+        this.api.planModelUnpack = this.api.planModelUnpack.bind(this);
+        this.api.unpackModelObject = this.api.unpackModelObject.bind(this);
     },
 
     onReady() {
@@ -63,6 +66,19 @@ export default {
         // materials, lights, cameras, and animation clip targets.
         async describeModelAsset(assetKey, blob, meta = {}) {
             return await this.manager.describeModelAsset(assetKey, blob, meta);
+        },
+
+        // What unpacking an object's model would create, without changing
+        // anything: the object count and the warnings to show first.
+        async planModelUnpack(objectId, options = {}) {
+            const { plan, graph } = await planUnpackForObject(this.grid, objectId, options);
+            return { ...plan, graph };
+        },
+
+        // Replace an object carrying a model component with the graph of
+        // objects that model describes, as one undo entry.
+        async unpackModelObject(objectId, options = {}) {
+            return await unpackModelObject(this.grid, objectId, options);
         }
     }
 };
