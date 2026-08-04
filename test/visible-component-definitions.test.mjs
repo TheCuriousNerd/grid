@@ -16,6 +16,7 @@ import { createMaterialSurfaceComponentDefinition } from '../src/modules/core/co
 import { createMediaScreenComponentDefinition } from '../src/modules/core/components/builtins/MediaScreenComponent.js';
 import { createModelAnimationComponentDefinition } from '../src/modules/core/components/builtins/ModelAnimationComponent.js';
 import { createModelComponentDefinition } from '../src/modules/core/components/builtins/ModelComponent.js';
+import { createModelNodeComponentDefinition } from '../src/modules/core/components/builtins/ModelNodeComponent.js';
 import { createParentAttachmentComponentDefinition } from '../src/modules/core/components/builtins/ParentAttachmentComponent.js';
 import { createParticleEffectsComponentDefinition } from '../src/modules/core/components/builtins/ParticleEffectsComponent.js';
 import { createPortalSpawnComponentDefinition } from '../src/modules/core/components/builtins/PortalSpawnComponent.js';
@@ -60,6 +61,7 @@ const DEFINITION_FACTORIES = [
     createMediaScreenComponentDefinition,
     createModelAnimationComponentDefinition,
     createModelComponentDefinition,
+    createModelNodeComponentDefinition,
     createParentAttachmentComponentDefinition,
     createParticleEffectsComponentDefinition,
     createPortalSpawnComponentDefinition,
@@ -99,6 +101,7 @@ const VISIBLE_COMPONENT_TYPES = [
     'mesh-renderer',
     'model',
     'model-animation',
+    'model-node',
     'parent-attachment',
     'particle-effects',
     'reflection-probe',

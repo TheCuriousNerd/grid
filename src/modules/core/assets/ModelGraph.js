@@ -17,43 +17,59 @@ import * as THREE from 'three';
 
 export const MODEL_GRAPH_VERSION = 1;
 
-// Node identity has to survive cloning, hot reload, and a save/restore cycle,
-// and it has to mean the same thing for every lease of one asset hash. A path
-// built from names and sibling indices (the material-slot scheme in
-// RenderFeatureManager) does not: it is measured from the live scene root, so
-// it changes when the component wrapper groups change or siblings are added.
-// Instead the parsed template is stamped once, in deterministic pre-order, and
-// Object3D.copy() deep-clones userData so every lease inherits the same index.
-export const MODEL_NODE_INDEX_KEY = 'gridModelNodeIndex';
+// Longest node path a component may store. Deep Blender hierarchies are well
+// inside this; the bound exists so a persisted property cannot grow unbounded.
+export const MODEL_NODE_PATH_MAX_LENGTH = 512;
 
 const MAX_GRAPH_NODES = 20000;
 
 /**
- * Assign stable indices to every node of a parsed template, in place.
- * Called once per parse, before any lease is cloned.
+ * A node's durable address inside a model: one `name[siblingIndex]` segment
+ * per level below the root, joined by '/'. The root itself is ''.
+ *
+ * The material-slot scheme in RenderFeatureManager cannot serve this. It walks
+ * up while a parent exists, so for model content it measures from the live
+ * scene root and embeds Grid's own wrapper groups; its ids change when a
+ * component is recreated or a sibling is added. A path measured from the parsed
+ * root is a property of the file instead of the scene, so every lease of one
+ * asset hash agrees on it, it survives save and reload, and it stays readable
+ * enough to match against the source file after re-exporting from Blender.
  */
-export function stampModelNodeIndices(root) {
-    if (!root?.isObject3D) return 0;
-    let index = 0;
-    root.traverse((node) => {
-        if (!node.userData || typeof node.userData !== 'object') node.userData = {};
-        node.userData[MODEL_NODE_INDEX_KEY] = index;
-        index += 1;
-    });
-    return index;
+export function modelNodePath(node, root) {
+    if (!node?.isObject3D || !root?.isObject3D) return null;
+    if (node === root) return '';
+    const segments = [];
+    for (let current = node; current && current !== root; current = current.parent) {
+        const parent = current.parent;
+        if (!parent) return null; // node is not inside root
+        const index = parent.children.indexOf(current);
+        const name = String(current.name || current.type || 'node').replaceAll('/', '_');
+        segments.push(`${name}[${index}]`);
+    }
+    return segments.reverse().join('/');
 }
 
 /**
- * Resolve a stamped node inside a parsed root or one of its clones.
+ * Resolve a path produced by modelNodePath against a parsed root or any clone
+ * of one. Returns null rather than guessing when the path does not match, so a
+ * replaced asset surfaces as an error instead of the wrong geometry.
  */
-export function findModelNodeByIndex(root, index) {
-    if (!root?.isObject3D || !Number.isInteger(index) || index < 0) return null;
-    let found = null;
-    root.traverse((node) => {
-        if (found) return;
-        if (node.userData?.[MODEL_NODE_INDEX_KEY] === index) found = node;
-    });
-    return found;
+export function resolveModelNodePath(root, path) {
+    if (!root?.isObject3D || typeof path !== 'string') return null;
+    if (path === '') return root;
+
+    let current = root;
+    for (const segment of path.split('/')) {
+        const match = /^(.*)\[(\d+)\]$/.exec(segment);
+        if (!match) return null;
+        const [, name, rawIndex] = match;
+        const child = current.children?.[Number(rawIndex)];
+        if (!child) return null;
+        const childName = String(child.name || child.type || 'node').replaceAll('/', '_');
+        if (childName !== name) return null;
+        current = child;
+    }
+    return current;
 }
 
 function nodeKind(node) {
@@ -65,7 +81,7 @@ function nodeKind(node) {
     if (node.isBone) return 'bone';
     if (node.isLight) return 'light';
     if (node.isCamera) return 'camera';
-    return 'group';
+    return 'empty';
 }
 
 function materialsOf(node) {
@@ -88,7 +104,7 @@ function roundFloat(value) {
 }
 
 function describeTransform(node) {
-    const transform = {
+    return {
         position: {
             x: roundFloat(node.position.x),
             y: roundFloat(node.position.y),
@@ -104,13 +120,12 @@ function describeTransform(node) {
             x: roundFloat(node.scale.x),
             y: roundFloat(node.scale.y),
             z: roundFloat(node.scale.z)
-        }
+        },
+        // glTF uses negative scale for mirroring and Grid's attachment
+        // properties reject it, so record the fact here rather than making
+        // every consumer rediscover it from the numbers.
+        mirrored: node.scale.x * node.scale.y * node.scale.z < 0
     };
-    // glTF uses negative scale for mirroring and Grid's attachment properties
-    // reject it, so record the fact here rather than making every consumer
-    // rediscover it from the numbers.
-    transform.mirrored = node.scale.x * node.scale.y * node.scale.z < 0;
-    return transform;
 }
 
 function describeLight(light) {
@@ -161,10 +176,7 @@ function sourceExtras(node) {
     const userData = node.userData;
     if (!userData || typeof userData !== 'object') return null;
     const entries = Object.entries(userData).filter(([key]) =>
-        key !== MODEL_NODE_INDEX_KEY
-        && key !== 'entityId'
-        && key !== 'componentId'
-        && key !== 'gridTextureFlipY');
+        key !== 'entityId' && key !== 'componentId' && key !== 'gridTextureFlipY');
     if (!entries.length) return null;
     try {
         return JSON.parse(JSON.stringify(Object.fromEntries(entries)));
@@ -175,11 +187,11 @@ function sourceExtras(node) {
 
 /**
  * Map animation clips onto the nodes their tracks drive. PropertyBinding
- * resolves a track by node NAME, which is why renaming a decomposed node
- * silently breaks its animation.
+ * resolves a track by node NAME, which is why an animated node cannot be moved
+ * out of its mixer's subtree and why renaming one silently breaks its clip.
  */
 function indexClipTargets(clips, nodesByName) {
-    const animatedIndices = new Set();
+    const animated = new Set();
     const described = [];
     for (const clip of Array.isArray(clips) ? clips : []) {
         if (!clip?.tracks) continue;
@@ -198,9 +210,9 @@ function indexClipTargets(clips, nodesByName) {
                 unresolved += 1;
                 continue;
             }
-            for (const index of matches) {
-                targets.add(index);
-                animatedIndices.add(index);
+            for (const path of matches) {
+                targets.add(path);
+                animated.add(path);
             }
         }
         described.push({
@@ -208,71 +220,104 @@ function indexClipTargets(clips, nodesByName) {
             duration: roundFloat(clip.duration),
             trackCount: clip.tracks.length,
             unresolvedTracks: unresolved,
-            targets: [...targets].sort((a, b) => a - b)
+            targets: [...targets].sort()
         });
     }
-    return { clips: described, animatedIndices };
+    return { clips: described, animated };
+}
+
+function lowestCommonAncestor(nodes, root) {
+    const chains = nodes.map((node) => {
+        const chain = [];
+        for (let current = node; current; current = current.parent) {
+            chain.unshift(current);
+            if (current === root) break;
+        }
+        return chain;
+    });
+    if (!chains.length) return root;
+    let common = null;
+    for (let depth = 0; ; depth += 1) {
+        const candidate = chains[0][depth];
+        if (!candidate) break;
+        if (!chains.every((chain) => chain[depth] === candidate)) break;
+        common = candidate;
+    }
+    return common || root;
 }
 
 /**
- * A SkinnedMesh is only valid alongside the skeleton it is bound to, and
- * SkeletonUtils.clone preserves that by cloning a whole root. Any subtree that
- * holds both a skinned mesh and its bones therefore cannot be split into
- * separate Grid objects: mark the lowest ancestor covering each skin so
- * consumers can treat it as one indivisible unit.
+ * Subtrees that cannot be split into separate Grid objects.
+ *
+ * Three kinds of cohesion, all structural rather than stylistic:
+ *
+ * - **Skinning.** A SkinnedMesh deforms against the bones it was bound to. A
+ *   clone that leaves its bones behind references the template's bones, and the
+ *   template is never in a scene, so the mesh would hold its template pose
+ *   forever. The mesh and every bone of its skeleton stay together.
+ * - **Animation.** Clip tracks resolve by node name within one mixer root, so
+ *   every node a clip drives stays with the rest of that clip's targets.
+ * - **Mirroring.** Grid's attachment properties reject negative and near-zero
+ *   scale, so a mirrored node is kept inside its parent rather than promoted to
+ *   an object that could not represent its own transform.
+ *
+ * Each island is reported by the path of its root; everything under that root
+ * belongs to it.
  */
-function markSkinAtomicRoots(root, nodeByIndex, indexOf) {
-    const atomicRoots = new Set();
+function computeCohesionIslands(root, nodes, nodeByPath, clipsByPath) {
+    const islandRoots = new Set();
+
     root.traverse((node) => {
         if (!node.isSkinnedMesh) return;
         const members = [node, ...(node.skeleton?.bones || [])].filter(Boolean);
-        const ancestorChains = members.map((member) => {
-            const chain = [];
-            for (let current = member; current; current = current.parent) {
-                chain.unshift(current);
-                if (current === root) break;
-            }
-            return chain;
-        });
-        if (!ancestorChains.length) return;
-        let common = null;
-        for (let depth = 0; ; depth += 1) {
-            const candidate = ancestorChains[0][depth];
-            if (!candidate) break;
-            if (!ancestorChains.every((chain) => chain[depth] === candidate)) break;
-            common = candidate;
-        }
-        // A skeleton whose bones live outside the parsed root (or a mesh with no
-        // shared ancestor) can only be kept whole by treating the root itself
-        // as indivisible.
-        const anchor = common || root;
-        const index = indexOf(anchor);
-        if (index !== null) atomicRoots.add(index);
+        const anchor = lowestCommonAncestor(members, root);
+        const path = modelNodePath(anchor, root);
+        if (path !== null) islandRoots.add(path);
     });
 
-    const atomicIndices = new Set();
-    for (const rootIndex of atomicRoots) {
-        const node = nodeByIndex.get(rootIndex);
+    for (const clip of clipsByPath) {
+        if (clip.targets.length < 1) continue;
+        const targets = clip.targets.map((path) => nodeByPath.get(path)).filter(Boolean);
+        if (!targets.length) continue;
+        const anchor = lowestCommonAncestor(targets, root);
+        const path = modelNodePath(anchor, root);
+        if (path !== null) islandRoots.add(path);
+    }
+
+    for (const descriptor of nodes) {
+        if (!descriptor.transform.mirrored) continue;
+        const node = nodeByPath.get(descriptor.path);
+        const anchor = node?.parent && node.parent !== root ? node.parent : node;
+        const path = modelNodePath(anchor, root);
+        if (path !== null) islandRoots.add(path);
+    }
+
+    // An island nested inside another island is redundant: the outer one
+    // already keeps it whole.
+    const reduced = [...islandRoots].filter((path) => ![...islandRoots].some((other) =>
+        other !== path && (other === '' || path.startsWith(`${other}/`))));
+
+    const memberOf = new Map();
+    for (const islandPath of reduced) {
+        const node = nodeByPath.get(islandPath);
         node?.traverse?.((descendant) => {
-            const index = indexOf(descendant);
-            if (index !== null) atomicIndices.add(index);
+            const path = modelNodePath(descendant, root);
+            if (path !== null && !memberOf.has(path)) memberOf.set(path, islandPath);
         });
     }
-    return { atomicRoots, atomicIndices };
+    return { islandRoots: reduced.sort(), memberOf };
 }
 
 /**
  * Produce a serializable description of a parsed model's structure.
  *
- * `root` is a parsed template or a lease clone; both carry the same stamped
- * node indices. Clips default to the ones `parseModelAsset` preserves on the
- * root.
+ * `root` is a parsed template or a lease clone; both address nodes the same
+ * way. Clips default to the ones `parseModelAsset` preserves on the root.
  */
 export function describeModelGraph(root, { clips = root?.animations, maxNodes = MAX_GRAPH_NODES } = {}) {
     if (!root?.isObject3D) throw new TypeError('A parsed Three.js model root is required');
 
-    const nodeByIndex = new Map();
-    const indexByNode = new Map();
+    const nodeByPath = new Map();
     const nodesByName = new Map();
     const ordered = [];
     let truncated = false;
@@ -282,19 +327,16 @@ export function describeModelGraph(root, { clips = root?.animations, maxNodes = 
             truncated = true;
             return;
         }
-        const stamped = node.userData?.[MODEL_NODE_INDEX_KEY];
-        const index = Number.isInteger(stamped) ? stamped : ordered.length;
-        ordered.push(node);
-        nodeByIndex.set(index, node);
-        indexByNode.set(node, index);
+        const path = modelNodePath(node, root);
+        if (path === null) return;
+        ordered.push({ node, path });
+        nodeByPath.set(path, node);
         const name = node.name || '';
         if (!nodesByName.has(name)) nodesByName.set(name, []);
-        nodesByName.get(name).push(index);
+        nodesByName.get(name).push(path);
     });
 
-    const indexOf = (node) => (indexByNode.has(node) ? indexByNode.get(node) : null);
-    const { clips: describedClips, animatedIndices } = indexClipTargets(clips, nodesByName);
-    const { atomicRoots, atomicIndices } = markSkinAtomicRoots(root, nodeByIndex, indexOf);
+    const { clips: describedClips, animated } = indexClipTargets(clips, nodesByName);
 
     const materials = [];
     const materialIndexBySource = new Map();
@@ -321,22 +363,20 @@ export function describeModelGraph(root, { clips = root?.animations, maxNodes = 
     let vertexCount = 0;
     let triangleCount = 0;
 
-    const nodes = ordered.map((node) => {
-        const index = indexOf(node);
-        const kind = nodeKind(node);
+    const nodes = ordered.map(({ node, path }) => {
+        const parent = node.parent && nodeByPath.has(modelNodePath(node.parent, root))
+            ? modelNodePath(node.parent, root)
+            : null;
         const descriptor = {
-            index,
-            parent: node.parent && indexByNode.has(node.parent) ? indexOf(node.parent) : null,
+            path,
+            parent: path === '' ? null : parent,
             name: String(node.name || ''),
-            kind,
+            kind: nodeKind(node),
             visible: node.visible !== false,
             transform: describeTransform(node),
-            animated: animatedIndices.has(index),
-            atomic: atomicIndices.has(index),
-            atomicRoot: atomicRoots.has(index)
+            animated: animated.has(path)
         };
 
-        const nodeMaterials = materialsOf(node);
         if (node.isMesh || node.isPoints || node.isLine) {
             meshCount += 1;
             const vertices = node.geometry?.attributes?.position?.count || 0;
@@ -346,21 +386,27 @@ export function describeModelGraph(root, { clips = root?.animations, maxNodes = 
             descriptor.mesh = {
                 vertexCount: vertices,
                 triangleCount: triangles,
-                materials: nodeMaterials.map(registerMaterial).filter((value) => value !== null),
+                materials: materialsOf(node).map(registerMaterial).filter((value) => value !== null),
                 morphTargetCount: Object.keys(node.morphTargetDictionary || {}).length,
                 instanceCount: node.isInstancedMesh ? node.count : 0
             };
         }
         if (node.isLight) descriptor.light = describeLight(node);
         if (node.isCamera) descriptor.camera = describeCamera(node);
-        if (node.isSkinnedMesh) {
-            descriptor.skin = { boneCount: node.skeleton?.bones?.length || 0 };
-        }
+        if (node.isSkinnedMesh) descriptor.skin = { boneCount: node.skeleton?.bones?.length || 0 };
 
         const extras = sourceExtras(node);
         if (extras) descriptor.extras = extras;
         return descriptor;
     });
+
+    const { islandRoots, memberOf } = computeCohesionIslands(
+        root, nodes, nodeByPath, describedClips);
+    for (const descriptor of nodes) {
+        const island = memberOf.get(descriptor.path) ?? null;
+        descriptor.island = island;
+        descriptor.islandRoot = island === descriptor.path;
+    }
 
     return {
         version: MODEL_GRAPH_VERSION,
@@ -371,31 +417,24 @@ export function describeModelGraph(root, { clips = root?.animations, maxNodes = 
         triangleCount,
         materials,
         clips: describedClips,
+        islandRoots,
         nodes
     };
 }
 
 /**
- * The indices of a node and everything under it, in the same order
+ * The paths of a node and everything under it, in the same order
  * describeModelGraph reports them.
  */
-export function collectSubtreeIndices(graph, index) {
-    const childrenByParent = new Map();
-    for (const node of graph?.nodes || []) {
-        if (node.parent === null) continue;
-        if (!childrenByParent.has(node.parent)) childrenByParent.set(node.parent, []);
-        childrenByParent.get(node.parent).push(node.index);
-    }
-    const collected = [];
-    const stack = [index];
-    const seen = new Set();
-    while (stack.length) {
-        const current = stack.pop();
-        if (seen.has(current)) continue;
-        seen.add(current);
-        collected.push(current);
-        const children = childrenByParent.get(current) || [];
-        for (let i = children.length - 1; i >= 0; i -= 1) stack.push(children[i]);
+export function collectSubtreePaths(graph, path) {
+    const nodes = graph?.nodes || [];
+    const start = nodes.findIndex((node) => node.path === path);
+    if (start < 0) return [];
+    const collected = [path];
+    const prefix = path === '' ? '' : `${path}/`;
+    for (const node of nodes) {
+        if (node.path === path) continue;
+        if (path === '' || node.path.startsWith(prefix)) collected.push(node.path);
     }
     return collected;
 }
