@@ -7,6 +7,7 @@ import {
     ShaderAssetManager,
     compileShaderAssetPlan,
     hashPostProcessAsset,
+    hashShaderAsset,
     normalizePostProcessAsset,
     normalizeShaderAsset
 } from '../src/modules/core/scene/ShaderAssetManager.js';
@@ -31,6 +32,18 @@ function shaderAsset(overrides = {}) {
     };
 }
 
+/**
+ * Authored GLSL only compiles for a user who enabled Custom shaders, so every
+ * runtime harness has to say which way that local consent is set.
+ */
+function moduleFor(id, sceneModule, { allowCustomShaders = true } = {}) {
+    if (id === 'core.scene') return sceneModule;
+    if (id === 'core.storage') {
+        return { api: { getUserSettings: async () => ({ allowCustomShaders }) } };
+    }
+    return null;
+}
+
 test('shader assets normalize bounded source, uniform defaults, selectors, and compatibility', () => {
     const asset = normalizeShaderAsset(shaderAsset({
         materialSlots: ['Mesh[0]#0', { path: 'Mesh[0]', materialIndex: 0 }]
@@ -44,6 +57,31 @@ test('shader assets normalize bounded source, uniform defaults, selectors, and c
     assert.throws(() => compileShaderAssetPlan(shaderAsset({
         compatibility: 'future-renderer'
     })), /Unsupported shader compatibility/);
+});
+
+test('normalizing an already-normalized shader asset changes nothing', async () => {
+    // The component normalizes before registering and compileShaderAssetPlan
+    // normalizes again, so a non-idempotent pass silently rewrote the asset.
+    const authored = shaderAsset({
+        uniforms: [
+            { name: 'uFree', type: 'float' },
+            { name: 'uBound', type: 'float', min: 0, max: 2 },
+            { name: 'uTint', type: 'color', default: '#ff8800' }
+        ]
+    });
+    const once = normalizeShaderAsset(authored);
+    const twice = normalizeShaderAsset(once);
+    assert.deepEqual(twice, once, 'normalization must be idempotent');
+
+    const free = once.uniforms.find((uniform) => uniform.name === 'uFree');
+    assert.equal(free.min, null, 'an undeclared bound stays undeclared');
+    assert.equal(normalizeShaderAsset(once).uniforms[0].min, null,
+        'Number(null) is a finite 0, which used to clamp an unranged uniform');
+    const bound = once.uniforms.find((uniform) => uniform.name === 'uBound');
+    assert.deepEqual([bound.min, bound.max], [0, 2], 'a declared bound survives');
+
+    // A drifting hash would break every expectedHash pin on the second pass.
+    assert.equal(await hashShaderAsset(authored), await hashShaderAsset(once));
 });
 
 test('shader-material runtime consumes a content-addressed plan and restores inherited hooks exactly', async () => {
@@ -78,7 +116,7 @@ test('shader-material runtime consumes a content-addressed plan and restores inh
         component,
         object: { id: 'object-1', mesh: root },
         getComponent: () => component,
-        grid: { modules: { get: (id) => id === 'core.scene' ? sceneModule : null } },
+        grid: { modules: { get: (id) => moduleFor(id, sceneModule) } },
         setStatus: (...args) => statuses.push(args),
         releaseAsset() {}
     };
@@ -144,7 +182,7 @@ test('shader-material layers compose and survive out-of-order owner teardown', a
             component,
             object: { id: 'object-1', mesh: root },
             getComponent: () => component,
-            grid: { modules: { get: (id) => id === 'core.scene' ? sceneModule : null } },
+            grid: { modules: { get: (id) => moduleFor(id, sceneModule) } },
             setStatus() {},
             releaseAsset() {}
         });
@@ -285,4 +323,150 @@ test('post-process component instantiates reusable assets through the shared ren
     runtime.destroy();
     assert.ok(resets >= 1);
     assert.deepEqual(assets.getDiagnostics(), []);
+});
+
+function consentHarness({ allowCustomShaders, asset = shaderAsset() } = {}) {
+    const manager = new ShaderAssetManager({
+        compiler: async (value) => compileShaderAssetPlan(value)
+    });
+    const sceneModule = {
+        api: {
+            registerShaderAsset: (...args) => manager.register(...args),
+            getShaderDiagnostics: () => manager.getDiagnostics()
+        }
+    };
+    const inherited = () => {};
+    const material = new THREE.MeshStandardMaterial();
+    material.onBeforeCompile = inherited;
+    const mesh = new THREE.Mesh(new THREE.BoxGeometry(), material);
+    mesh.name = 'Mesh';
+    const root = new THREE.Object3D();
+    root.add(mesh);
+    const component = { id: 'shader-1', type: 'shader-material', properties: { asset, uniforms: {} } };
+    const statuses = [];
+    const runtime = new ShaderAssetComponentRuntime({
+        component,
+        object: { id: 'object-1', mesh: root },
+        getComponent: () => component,
+        grid: { modules: { get: (id) => moduleFor(id, sceneModule, { allowCustomShaders }) } },
+        setStatus: (...args) => statuses.push(args),
+        releaseAsset() {}
+    });
+    const cleanup = async () => {
+        await runtime.destroy();
+        mesh.geometry.dispose();
+        material.dispose();
+        manager.destroy();
+    };
+    return { runtime, material, inherited, statuses, component, cleanup };
+}
+
+test('authored shader source does not run without local Custom shaders consent', async () => {
+    const blocked = consentHarness({ allowCustomShaders: false });
+    await blocked.runtime.start();
+    assert.equal(blocked.material.onBeforeCompile, blocked.inherited,
+        'a viewer who has not opted in keeps their original material untouched');
+    assert.equal(blocked.statuses.at(-1)[0], 'warning');
+    assert.match(blocked.statuses.at(-1)[1], /Enable Custom shaders/);
+    assert.equal(blocked.runtime.getEditorState().customBlocked, true);
+    // The authored source is preserved, so consent needs no edit to the world.
+    assert.match(blocked.component.properties.asset.fragmentBody, /outgoingLight/);
+    await blocked.cleanup();
+
+    const allowed = consentHarness({ allowCustomShaders: true });
+    await allowed.runtime.start();
+    assert.notEqual(allowed.material.onBeforeCompile, allowed.inherited,
+        'the same asset compiles once the local setting is on');
+    assert.equal(allowed.runtime.getEditorState().customBlocked, false);
+    assert.equal(allowed.statuses.at(-1)[0], 'ready');
+    await allowed.cleanup();
+});
+
+test('a blocked shader honours the asset’s declared fallback', async () => {
+    const harness = consentHarness({
+        allowCustomShaders: false,
+        asset: shaderAsset({ fallback: 'hidden' })
+    });
+    await harness.runtime.start();
+    assert.equal(harness.material.visible === false || harness.material.opacity === 0, true,
+        'a hidden fallback still hides the surface when consent is missing');
+    await harness.cleanup();
+});
+
+test('consent is unreadable-safe and only gates assets that carry source', async () => {
+    // A storage module that throws must fail closed rather than compile.
+    const manager = new ShaderAssetManager({
+        compiler: async (value) => compileShaderAssetPlan(value)
+    });
+    const sceneModule = {
+        api: {
+            registerShaderAsset: (...args) => manager.register(...args),
+            getShaderDiagnostics: () => manager.getDiagnostics()
+        }
+    };
+    const material = new THREE.MeshStandardMaterial();
+    const mesh = new THREE.Mesh(new THREE.BoxGeometry(), material);
+    mesh.name = 'Mesh';
+    const root = new THREE.Object3D();
+    root.add(mesh);
+    const component = {
+        id: 'shader-2', type: 'shader-material',
+        properties: { asset: shaderAsset(), uniforms: {} }
+    };
+    const runtime = new ShaderAssetComponentRuntime({
+        component,
+        object: { id: 'object-1', mesh: root },
+        getComponent: () => component,
+        grid: {
+            modules: {
+                get: (id) => id === 'core.scene' ? sceneModule : (id === 'core.storage'
+                    ? { api: { getUserSettings: async () => { throw new Error('nope'); } } }
+                    : null)
+            }
+        },
+        setStatus() {},
+        releaseAsset() {}
+    });
+    await runtime.start();
+    assert.equal(runtime.allowCustomShaders, false, 'unreadable consent is treated as refused');
+    assert.equal(runtime.getEditorState().customBlocked, true);
+    await runtime.destroy();
+
+    // An asset with no authored GLSL has nothing to consent to.
+    const empty = consentHarness({
+        allowCustomShaders: false,
+        asset: shaderAsset({ vertexBody: '', fragmentBody: '' })
+    });
+    await empty.runtime.start();
+    assert.equal(empty.runtime.getEditorState().customBlocked, false,
+        'a sourceless asset is not gated');
+    await empty.cleanup();
+
+    mesh.geometry.dispose();
+    material.dispose();
+    manager.destroy();
+});
+
+test('the shader asset and its uniforms are authored as forms, not JSON', () => {
+    const { propertySchema } = createShaderAssetComponentDefinition();
+    assert.equal(propertySchema.asset.type, 'struct');
+    assert.equal(propertySchema.uniforms.editor, 'shader-uniforms');
+    for (const [key, schema] of Object.entries(propertySchema)) {
+        assert.notEqual(schema.type, 'any', `${key} still renders as a JSON textarea`);
+        assert.ok(schema.label, `${key} has no label`);
+    }
+
+    const declarations = propertySchema.asset.fields.uniforms;
+    assert.equal(declarations.type, 'list');
+    assert.equal(declarations.maxItems, 32, 'matches SHADER_ASSET_LIMITS.maxUniforms');
+    const fields = declarations.items.fields;
+    assert.deepEqual(
+        fields.type.options.map((option) => option.value),
+        ['float', 'integer', 'boolean', 'vector2', 'vector3', 'vector4', 'color', 'texture']
+    );
+    // The default control follows the sibling type rather than being free JSON.
+    assert.equal(fields.default.type, 'conditional');
+    assert.deepEqual(fields.default.when, { property: 'type', equals: 'texture' });
+    assert.equal(fields.default.then.type, 'asset');
+    assert.equal(fields.min.visibleWhen.oneOf.includes('float'), true);
 });

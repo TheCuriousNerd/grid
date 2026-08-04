@@ -75,6 +75,18 @@ async function sha256(value) {
     return [...new Uint8Array(result)].map((part) => part.toString(16).padStart(2, '0')).join('');
 }
 
+/**
+ * An absent uniform bound stays absent. Number(null) is 0 and passes an
+ * isFinite check, so normalizing an already-normalized asset would otherwise
+ * turn "no minimum" into "minimum 0" — clamping an unranged uniform and, worse,
+ * changing the asset hash on the second pass so expectedHash stops matching.
+ */
+function optionalBound(value) {
+    if (value === null || value === undefined || value === '') return null;
+    const number = Number(value);
+    return Number.isFinite(number) ? number : null;
+}
+
 function validateBody(source, label, limits) {
     const text = String(source || '');
     if (utf8Bytes(text) > limits.maxSourceBytes) {
@@ -172,8 +184,8 @@ export function normalizeShaderAsset(raw = {}, options = {}) {
                 name: String(uniform?.name || '').trim().slice(0, 64),
                 type: UNIFORM_TYPES.has(uniform?.type) ? uniform.type : 'float',
                 default: null,
-                min: Number.isFinite(Number(uniform?.min)) ? Number(uniform.min) : null,
-                max: Number.isFinite(Number(uniform?.max)) ? Number(uniform.max) : null,
+                min: optionalBound(uniform?.min),
+                max: optionalBound(uniform?.max),
                 assetKind: String(uniform?.assetKind || 'image/').slice(0, 128)
             };
             normalized.default = normalizeUniformDefault({
