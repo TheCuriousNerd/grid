@@ -279,6 +279,37 @@ test('AudioManager reset clears authored mixer state without losing accessibilit
     manager.mixer.destroy();
 });
 
+test('AudioManager rebinds its listener after a navigation-camera swap', () => {
+    const listener = { parent: null };
+    const camera = (id) => ({
+        id,
+        add(child) {
+            child.parent?.remove?.(child);
+            child.parent = this;
+        },
+        remove(child) {
+            if (child.parent === this) child.parent = null;
+        }
+    });
+    const spatial = camera('spatial');
+    const flatland = camera('flatland');
+    let navigation = spatial;
+    const manager = Object.assign(Object.create(AudioManager.prototype), {
+        grid: { modules: { get: () => ({
+            api: { getNavigationCamera: () => navigation }
+        }) } },
+        listener,
+        listenerPolicy: 'local-navigation-camera',
+        isSpatialAudioEnabled: () => true
+    });
+
+    manager.setup();
+    assert.equal(listener.parent, spatial);
+    navigation = flatland;
+    manager.setup();
+    assert.equal(listener.parent, flatland);
+});
+
 test('AudioMixer wires reverb sends and applies dynamic-range compression', () => {
     const context = createAudioContext();
     const mixer = new AudioMixer({ context, destination: context.destination });

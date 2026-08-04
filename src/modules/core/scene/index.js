@@ -23,6 +23,15 @@ import {
 export const DEFAULT_CAMERA_FOV = 75;
 export const MIN_CAMERA_FOV = 30;
 export const MAX_CAMERA_FOV = 120;
+export const DEFAULT_FLATLAND_VIEW_HEIGHT = 20;
+export const MIN_FLATLAND_VIEW_HEIGHT = 2;
+export const MAX_FLATLAND_VIEW_HEIGHT = 250;
+export const FLATLAND_CAMERA_ALTITUDE = 250;
+export const FLATLAND_CAMERA_FAR = 25000;
+export const FLATLAND_SKYBOX_SIZE = 20000;
+export const FLATLAND_SKYBOX_DEPTH = -1000;
+export const FLATLAND_SKYBOX_IMAGE_HEIGHT = MAX_FLATLAND_VIEW_HEIGHT;
+export const FLATLAND_WHEEL_ZOOM_RATE = 0.0015;
 export const DEFAULT_WALK_EYE_HEIGHT = 1.7;
 export const WALK_DOUBLE_TAP_MS = 300;
 export const WALK_JUMP_SPEED = 5.5;
@@ -61,6 +70,116 @@ const THIRD_PERSON_AIM_ROTATION_AXES = Object.freeze(['x', 'y', 'z']);
 // pole rolls the view over and inverts every later look input, so first person
 // and the third-person orbit share one limit.
 export const MAX_LOOK_PITCH = THREE.MathUtils.degToRad(89.5);
+
+export function normalizeFlatlandViewHeight(
+    value,
+    fallback = DEFAULT_FLATLAND_VIEW_HEIGHT
+) {
+    const missing = value === null || value === undefined
+        || (typeof value === 'string' && value.trim() === '');
+    const numeric = missing ? NaN : Number(value);
+    const safeFallback = Number.isFinite(Number(fallback))
+        ? Number(fallback)
+        : DEFAULT_FLATLAND_VIEW_HEIGHT;
+    return THREE.MathUtils.clamp(
+        Number.isFinite(numeric) ? numeric : safeFallback,
+        MIN_FLATLAND_VIEW_HEIGHT,
+        MAX_FLATLAND_VIEW_HEIGHT
+    );
+}
+
+export function updateFlatlandCameraProjection(camera, viewHeight, aspect = 1) {
+    if (!camera?.isOrthographicCamera) return false;
+    const height = normalizeFlatlandViewHeight(viewHeight);
+    const safeAspect = Number.isFinite(Number(aspect)) && Number(aspect) > 0
+        ? Number(aspect)
+        : 1;
+    const halfHeight = height / 2;
+    const halfWidth = halfHeight * safeAspect;
+    camera.left = -halfWidth;
+    camera.right = halfWidth;
+    camera.top = halfHeight;
+    camera.bottom = -halfHeight;
+    camera.updateProjectionMatrix();
+    return true;
+}
+
+export function flatlandYawFromMotion(x, z, fallback = 0) {
+    const motionX = Number(x);
+    const motionZ = Number(z);
+    if (!Number.isFinite(motionX) || !Number.isFinite(motionZ)
+        || Math.hypot(motionX, motionZ) <= 1e-9) return Number(fallback) || 0;
+    // Grid's neutral forward is world -Z. Match the yaw a spatial avatar would
+    // use to face the same planar motion direction.
+    const yaw = Math.atan2(-motionX, -motionZ);
+    return Object.is(yaw, -0) ? 0 : yaw;
+}
+
+/**
+ * Resolve the viewer-local origin and facing used by positionless placement.
+ * Flatland's navigation camera is overhead, so its world ray is not a useful
+ * spawn direction; use the grounded player pose instead. Other modes retain
+ * the active interaction-camera behavior.
+ */
+export function resolveScenePlacementPose(sceneModule, {
+    distance = 3,
+    minY = 0.5
+} = {}) {
+    if (!sceneModule) return null;
+    const safeDistance = THREE.MathUtils.clamp(
+        Number.isFinite(Number(distance)) ? Number(distance) : 3,
+        0,
+        1000
+    );
+    const safeMinY = Number.isFinite(Number(minY)) ? Number(minY) : 0.5;
+    const flatland = sceneModule.api?.getViewMode?.() === 'flatland'
+        || sceneModule.viewMode === 'flatland';
+    const origin = new THREE.Vector3();
+    const direction = new THREE.Vector3();
+    let source = 'interaction-camera';
+
+    if (flatland) {
+        const pose = sceneModule.api?.getPlayerPose?.();
+        if (!pose?.position) return null;
+        origin.set(
+            Number(pose.position.x) || 0,
+            Number(pose.position.y) || 0,
+            Number(pose.position.z) || 0
+        );
+        const yaw = Number(pose.rotation?.y) || 0;
+        direction.set(-Math.sin(yaw), 0, -Math.cos(yaw));
+        source = 'flatland-player';
+    } else {
+        const camera = sceneModule.api?.getInteractionCamera?.()
+            || sceneModule.renderCamera
+            || sceneModule.navigationCamera
+            || sceneModule.camera;
+        if (!camera?.position || typeof camera.getWorldDirection !== 'function') return null;
+        camera.updateMatrixWorld?.(true);
+        if (typeof camera.getWorldPosition === 'function') camera.getWorldPosition(origin);
+        else origin.copy(camera.position);
+        camera.getWorldDirection(direction);
+    }
+
+    if (direction.lengthSq() <= 1e-12) direction.set(0, 0, -1);
+    else direction.normalize();
+    if (Math.abs(direction.x) < 1e-12) direction.x = 0;
+    if (Math.abs(direction.y) < 1e-12) direction.y = 0;
+    if (Math.abs(direction.z) < 1e-12) direction.z = 0;
+    const position = origin.clone().addScaledVector(direction, safeDistance);
+    position.y = Math.max(position.y, safeMinY);
+    return {
+        source,
+        origin: { x: origin.x, y: origin.y, z: origin.z },
+        direction: { x: direction.x, y: direction.y, z: direction.z },
+        position: { x: position.x, y: position.y, z: position.z },
+        rotation: {
+            x: 0,
+            y: Math.atan2(origin.x - position.x, origin.z - position.z),
+            z: 0
+        }
+    };
+}
 
 export function getFirstPersonCameraHeight(_walkMode = false) {
     // Camera-mode handoffs share the avatar disc center in both locomotion
@@ -158,7 +277,163 @@ export const MIN_SCENE_GRID_TILES = 1;
 export const MAX_SCENE_GRID_TILES = 500;
 
 /**
- * Create the scene-owned surface used for live equirectangular media.
+ * Keep the live spatial skybox world-axis aligned while making its finite
+ * helper geometry large enough for the active projection.
+ *
+ * Perspective cameras use a camera-centered unit cube. A spatial authored
+ * orthographic camera expands that same lens-centered cube to its frustum.
+ * Flatland uses a separate, world-origin planar backdrop below.
+ */
+export function updateLiveEquirectangularBackgroundTransform(mesh, camera) {
+    if (!mesh?.matrixWorld || !camera?.matrixWorld) return false;
+    let size = 1;
+    if (camera.isOrthographicCamera) {
+        const zoom = Number.isFinite(Number(camera.zoom)) && Number(camera.zoom) > 0
+            ? Number(camera.zoom)
+            : 1;
+        const width = Math.abs(Number(camera.right) - Number(camera.left)) / zoom;
+        const height = Math.abs(Number(camera.top) - Number(camera.bottom)) / zoom;
+        size = Math.max(1, width, height) * 2;
+    }
+    mesh.matrixWorld.makeScale(size, size, size);
+    mesh.matrixWorld.copyPosition(camera.matrixWorld);
+    return true;
+}
+
+export function flatlandBackgroundTextureAspect(texture) {
+    const image = texture?.image || texture?.source?.data || null;
+    const width = Number(
+        image?.videoWidth || image?.naturalWidth || image?.width
+    );
+    const height = Number(
+        image?.videoHeight || image?.naturalHeight || image?.height
+    );
+    if (!(width > 0) || !(height > 0)) return 2;
+    return THREE.MathUtils.clamp(width / height, 0.25, 4);
+}
+
+/**
+ * Lay an equirectangular texture flat beneath the world canvas.
+ *
+ * Directional equirectangular sampling collapses toward a pole when viewed
+ * straight down. Flatland instead displays the source pixels directly on a
+ * horizontal plane centered at world X/Z (0, 0), preserving the source aspect
+ * ratio and covering at least the full authorable grid extent on both axes.
+ */
+export function updateFlatlandBackgroundSurface(mesh, texture) {
+    if (!mesh?.scale || !mesh?.position || !mesh?.rotation) return false;
+    const aspect = flatlandBackgroundTextureAspect(texture);
+    const width = FLATLAND_SKYBOX_SIZE * Math.max(1, aspect);
+    const depth = FLATLAND_SKYBOX_SIZE * Math.max(1, 1 / aspect);
+    mesh.position.set(0, FLATLAND_SKYBOX_DEPTH, 0);
+    mesh.rotation.set(-Math.PI / 2, 0, 0);
+    mesh.scale.set(width, depth, 1);
+    const uv = mesh.geometry?.getAttribute?.('uv');
+    if (uv?.count === 4) {
+        // Keep the panorama recognizable at ordinary canvas scales instead of
+        // stretching one copy across the full 20,000-unit helper. The source
+        // fills the largest supported Flatland view around world origin; UVs
+        // beyond that footprint clamp to its edge pixels, so the backdrop can
+        // still cover the full authorable world without exposing a rectangle.
+        const imageDepth = FLATLAND_SKYBOX_IMAGE_HEIGHT;
+        const imageWidth = imageDepth * aspect;
+        const uRadius = width / imageWidth / 2;
+        const vRadius = depth / imageDepth / 2;
+        uv.setXY(0, 0.5 - uRadius, 0.5 + vRadius);
+        uv.setXY(1, 0.5 + uRadius, 0.5 + vRadius);
+        uv.setXY(2, 0.5 - uRadius, 0.5 - vRadius);
+        uv.setXY(3, 0.5 + uRadius, 0.5 - vRadius);
+        uv.needsUpdate = true;
+    }
+    mesh.updateMatrixWorld?.(true);
+    return true;
+}
+
+export function createFlatlandBackgroundSurface() {
+    const material = new THREE.MeshBasicMaterial({
+        name: 'GridFlatlandBackgroundMaterial',
+        map: null,
+        side: THREE.FrontSide,
+        depthTest: true,
+        depthWrite: false,
+        fog: false,
+        blending: THREE.NoBlending,
+        toneMapped: true
+    });
+    const mesh = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), material);
+    mesh.name = 'grid-flatland-background';
+    mesh.visible = false;
+    mesh.frustumCulled = false;
+    mesh.renderOrder = -1_000_000;
+    mesh.raycast = () => {};
+    mesh.layers.enableAll();
+    updateFlatlandBackgroundSurface(mesh, null);
+    return mesh;
+}
+
+export function isFlatlandBackgroundPresentationActive(sceneModule) {
+    if (sceneModule?.viewMode !== 'flatland') return false;
+    const director = sceneModule.cameraDirector;
+    if (director?.isNavigationActive?.() === false) return false;
+    if (sceneModule.renderCamera && sceneModule.flatlandCamera
+        && sceneModule.renderCamera !== sceneModule.flatlandCamera) return false;
+    return true;
+}
+
+/**
+ * Present the currently borrowed background texture for the active view mode.
+ *
+ * Three's scene.background is ideal for still skyboxes in perspective, while
+ * animated media must use the direct-sampling cube. Flatland routes every
+ * equirectangular texture through a world-origin plane so the source remains
+ * legible from directly overhead instead of collapsing toward a panorama pole.
+ */
+export function syncSceneBackgroundPresentation(sceneModule) {
+    const scene = sceneModule?.scene;
+    if (!scene) return false;
+    const texture = sceneModule._backgroundTexture?.isTexture
+        ? sceneModule._backgroundTexture
+        : null;
+    const color = sceneModule._backgroundColor || splitSerializedColor(
+        DEFAULT_SCENE_BACKGROUND_COLOR,
+        DEFAULT_SCENE_BACKGROUND_COLOR
+    );
+    const flatlandTexture = !!texture
+        && isFlatlandBackgroundPresentationActive(sceneModule);
+    const liveTexture = !!texture
+        && sceneModule._backgroundLive === true
+        && !flatlandTexture;
+    const liveSurface = sceneModule.liveEquirectangularBackground;
+    const uniforms = liveSurface?.material?.uniforms;
+    const flatlandSurface = sceneModule.flatlandBackgroundSurface;
+    if (liveTexture && !uniforms?.tEquirect) return false;
+    if (flatlandTexture && !flatlandSurface?.material) return false;
+    if (uniforms?.tEquirect) {
+        uniforms.tEquirect.value = liveTexture ? texture : null;
+        uniforms.decodeVideoTexture.value = liveTexture
+            && texture.isVideoTexture === true;
+        liveSurface.visible = liveTexture;
+    }
+    if (flatlandSurface?.material) {
+        const nextMap = flatlandTexture ? texture : null;
+        if (flatlandSurface.material.map !== nextMap) {
+            flatlandSurface.material.map = nextMap;
+            flatlandSurface.material.needsUpdate = true;
+        }
+        flatlandSurface.visible = flatlandTexture;
+        if (flatlandTexture) {
+            updateFlatlandBackgroundSurface(flatlandSurface, texture);
+        }
+    }
+    if (flatlandTexture || liveTexture) scene.background = null;
+    else if (texture) scene.background = texture;
+    else if (color.alpha < 1) scene.background = null;
+    else scene.background = new THREE.Color(color.rgb);
+    return true;
+}
+
+/**
+ * Create the scene-owned direct-sampling equirectangular surface.
  *
  * Three r160 converts an EquirectangularReflectionMapping background to a
  * cubemap once and caches that conversion. That is ideal for still images but
@@ -236,9 +511,7 @@ export function createLiveEquirectangularBackground() {
     mesh.raycast = () => {};
     mesh.layers.enableAll();
     mesh.onBeforeRender = function onBeforeLiveBackgroundRender(renderer, scene, camera) {
-        // Match Three's built-in background behavior: translation follows the
-        // active camera while direction sampling remains rotation-independent.
-        this.matrixWorld.copyPosition(camera.matrixWorld);
+        updateLiveEquirectangularBackgroundTransform(this, camera);
     };
     return mesh;
 }
@@ -1003,6 +1276,15 @@ export default {
             0.1,
             1000
         );
+        this.flatlandCamera = new THREE.OrthographicCamera(
+            -DEFAULT_FLATLAND_VIEW_HEIGHT / 2,
+            DEFAULT_FLATLAND_VIEW_HEIGHT / 2,
+            DEFAULT_FLATLAND_VIEW_HEIGHT / 2,
+            -DEFAULT_FLATLAND_VIEW_HEIGHT / 2,
+            0.1,
+            FLATLAND_CAMERA_FAR
+        );
+        this.flatlandCamera.up.set(0, 0, -1);
         this.navigationCamera = this.camera;
         this.renderCamera = this.camera;
         this.renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
@@ -1082,6 +1364,7 @@ export default {
             onCameraChange: (camera, state) => {
                 this.renderCamera = camera || this.navigationCamera;
                 this.postProcessManager?.setCamera?.(this.renderCamera);
+                syncSceneBackgroundPresentation(this);
                 this.grid.modules.emit('camera:active-changed', {
                     ...state,
                     camera: this.renderCamera
@@ -1096,6 +1379,12 @@ export default {
         // ownership through its own hot-reload state.
         this._lightingOwner = null;
         this._backgroundOwner = null;
+        this._backgroundTexture = null;
+        this._backgroundLive = false;
+        this._backgroundColor = splitSerializedColor(
+            DEFAULT_SCENE_BACKGROUND_COLOR,
+            DEFAULT_SCENE_BACKGROUND_COLOR
+        );
         this._gridOwner = null;
         this.walkColliders = ctx?.previousState?.walkColliders instanceof Map
             ? new Map(ctx.previousState.walkColliders)
@@ -1122,6 +1411,8 @@ export default {
         this.renderer.setClearColor(DEFAULT_SCENE_BACKGROUND_COLOR, 1);
         this.liveEquirectangularBackground = createLiveEquirectangularBackground();
         this.scene.add(this.liveEquirectangularBackground);
+        this.flatlandBackgroundSurface = createFlatlandBackgroundSurface();
+        this.scene.add(this.flatlandBackgroundSurface);
 
         // Lighting: hemisphere fill (sky/ground tint) plus a directional sun
         // light so lit materials (MeshStandard/Phong on entities and imported
@@ -1342,6 +1633,43 @@ export default {
             }
         }
 
+        // Flatland is a local view axis, not a third value in cameraMode. The
+        // spatial rig stays intact underneath it so leaving can restore the
+        // exact first/third-person choice and orientation at the moved anchor.
+        const requestedViewMode = previousState?.viewMode
+            || initialUserSettings?.viewMode;
+        this.viewMode = requestedViewMode === 'flatland' ? 'flatland' : 'spatial';
+        this.flatlandViewHeight = normalizeFlatlandViewHeight(
+            previousState?.flatlandViewHeight
+                ?? initialUserSettings?.flatlandViewHeight
+        );
+        const retainedFlatlandPosition = previousState?.flatlandPlayerPosition;
+        const spatialPosition = this.cameraMode === 'third' && this.thirdPersonPlayerPosition
+            ? this.thirdPersonPlayerPosition
+            : this.camera.position.clone().add(
+                new THREE.Vector3(0, -getFirstPersonCameraHeight(this.walkMode), 0)
+            );
+        this.flatlandPlayerPosition = retainedFlatlandPosition
+            ? new THREE.Vector3().copy(retainedFlatlandPosition)
+            : new THREE.Vector3().copy(spatialPosition);
+        const spatialQuaternion = this.cameraMode === 'third'
+            ? this.thirdPersonPlayerQuaternion
+            : this.camera.quaternion;
+        const spatialYaw = spatialQuaternion
+            ? new THREE.Euler().setFromQuaternion(spatialQuaternion, 'YXZ').y
+            : 0;
+        this.flatlandPlayerYaw = Number.isFinite(previousState?.flatlandPlayerYaw)
+            ? previousState.flatlandPlayerYaw
+            : spatialYaw;
+        this._flatlandViewPersistTimer = null;
+        this._flatlandForward = new THREE.Vector3(0, 0, -1);
+        this._flatlandRight = new THREE.Vector3(1, 0, 0);
+        if (this.viewMode === 'flatland') {
+            this._groundFlatlandPlayer();
+            this._syncFlatlandCamera();
+            this._setNavigationCamera(this.flatlandCamera, 'flatland-restored');
+        }
+
         // Walk/jump uses the rebindable vertical-up action owned by core.input.
         // The foreign listener is explicitly removed/rebound across dependency
         // reloads so scene HMR never stacks gesture handlers.
@@ -1402,6 +1730,10 @@ export default {
             if (key === 'walkMode') this.api.setWalkMode(value === true, { persist: false });
             if (key === 'cameraFov') this.api.setCameraFov(value, { persist: false });
             if (key === 'cameraMode') this.api.setCameraMode(value, { persist: false });
+            if (key === 'viewMode') this.api.setViewMode(value, { persist: false });
+            if (key === 'flatlandViewHeight') {
+                this.api.setFlatlandViewHeight(value, { persist: false });
+            }
             if (key === 'thirdPersonPositionOffset') {
                 this.api.setThirdPersonPositionOffset(value, { persist: false });
             }
@@ -1473,6 +1805,12 @@ export default {
         this._walkUpHandler = null;
         this._walkSuppressedHandler = null;
         this._resetWalkTapGesture?.();
+        if (this._flatlandViewPersistTimer) {
+            const ctx = this.grid?.ctx;
+            if (ctx?.clearTimer) ctx.clearTimer(this._flatlandViewPersistTimer);
+            else clearTimeout(this._flatlandViewPersistTimer);
+            this._flatlandViewPersistTimer = null;
+        }
 
         // Flush hover state so entities (name tags) don't stay stuck in
         // their hovered look — no more hover events will ever fire from
@@ -1496,6 +1834,7 @@ export default {
         this.gridFloorBackground?.removeFromParent?.();
         this.gridFloorTexture?.removeFromParent?.();
         this.liveEquirectangularBackground?.removeFromParent?.();
+        this.flatlandBackgroundSurface?.removeFromParent?.();
         if (this.liveEquirectangularBackground?.material?.uniforms?.tEquirect) {
             // The active space runtime owns this borrowed texture.
             this.liveEquirectangularBackground.material.uniforms.tEquirect.value = null;
@@ -1503,6 +1842,12 @@ export default {
         }
         this.liveEquirectangularBackground?.geometry?.dispose?.();
         this.liveEquirectangularBackground?.material?.dispose?.();
+        if (this.flatlandBackgroundSurface?.material) {
+            // The active space runtime owns this borrowed texture.
+            this.flatlandBackgroundSurface.material.map = null;
+            this.flatlandBackgroundSurface.material.dispose?.();
+        }
+        this.flatlandBackgroundSurface?.geometry?.dispose?.();
         this.gridFloorGeometry?.dispose?.();
         this.gridFloorBackground?.material?.dispose?.();
         if (this.gridFloorTexture?.material) {
@@ -1515,6 +1860,7 @@ export default {
         this.gridFloorBackground = null;
         this.gridFloorTexture = null;
         this.liveEquirectangularBackground = null;
+        this.flatlandBackgroundSurface = null;
         this.shadowCatcher?.removeFromParent?.();
         this.shadowCatcher?.geometry?.dispose?.();
         this.shadowCatcher?.material?.dispose?.();
@@ -1526,6 +1872,7 @@ export default {
         this.cameraDirector = null;
         this.renderCamera = null;
         this.navigationCamera = null;
+        this.flatlandCamera = null;
         this.renderFeatureManager?.destroy?.();
         this.renderFeatureManager = null;
         this.shaderAssetManager?.destroy?.();
@@ -1546,6 +1893,9 @@ export default {
         this.directionalLight = null;
         this._lightingOwner = null;
         this._backgroundOwner = null;
+        this._backgroundTexture = null;
+        this._backgroundLive = false;
+        this._backgroundColor = null;
         this._gridOwner = null;
         this.walkColliders?.clear?.();
         this.walkColliders = null;
@@ -1561,6 +1911,10 @@ export default {
                     fov: this.camera.fov,
                 },
                 cameraMode: this.cameraMode,
+                viewMode: this.viewMode,
+                flatlandViewHeight: this.flatlandViewHeight,
+                flatlandPlayerPosition: this.flatlandPlayerPosition?.clone?.() || null,
+                flatlandPlayerYaw: this.flatlandPlayerYaw,
                 thirdPersonPositionOffset: { ...this.thirdPersonPositionOffset },
                 thirdPersonRotationOffset: { ...this.thirdPersonRotationOffset },
                 thirdPersonPlayerPosition: this.thirdPersonPlayerPosition?.clone?.() || null,
@@ -1621,6 +1975,10 @@ export default {
 
         getInteractionCamera() {
             return this.renderCamera || this.navigationCamera || this.camera || null;
+        },
+
+        getPlacementPose(options = {}) {
+            return resolveScenePlacementPose(this, options);
         },
 
         getCameraDirector() {
@@ -1712,11 +2070,65 @@ export default {
             return this.cameraMode;
         },
 
+        getViewMode() {
+            return this.viewMode === 'flatland' ? 'flatland' : 'spatial';
+        },
+
+        setViewMode(mode, { persist = true } = {}) {
+            const next = mode === 'flatland' ? 'flatland' : 'spatial';
+            if (next === this.viewMode) return next;
+            const changed = next === 'flatland'
+                ? this._enterFlatland()
+                : this._exitFlatland();
+            if (!changed) return this.api.getViewMode();
+            this._updateTargetingReticleVisibility();
+            if (persist) {
+                this.grid.modules.get('core.storage')?.api?.setUserSetting?.(
+                    'viewMode',
+                    next
+                );
+            }
+            this.grid.modules.emit('camera:view-mode-changed', { mode: next });
+            return next;
+        },
+
+        toggleFlatlandMode() {
+            return this.api.setViewMode(
+                this.viewMode === 'flatland' ? 'spatial' : 'flatland'
+            );
+        },
+
+        getFlatlandViewHeight() {
+            return normalizeFlatlandViewHeight(this.flatlandViewHeight);
+        },
+
+        setFlatlandViewHeight(value, { persist = true } = {}) {
+            const next = normalizeFlatlandViewHeight(value, this.flatlandViewHeight);
+            const changed = next !== this.flatlandViewHeight;
+            this.flatlandViewHeight = next;
+            if (changed) this._syncFlatlandCamera();
+            if (persist) {
+                this.grid.modules.get('core.storage')?.api?.setUserSetting?.(
+                    'flatlandViewHeight',
+                    next
+                );
+            }
+            if (changed) {
+                this.grid.modules.emit('camera:flatland-view-height-changed', {
+                    viewHeight: next
+                });
+            }
+            return next;
+        },
+
         // Switch between first and third person. Persisted, and announced
         // on the bus so core.presence can show/hide the self avatar and UI
         // buttons can update.
         setCameraMode(mode, { persist = true } = {}) {
             if (mode !== 'first' && mode !== 'third') return this.cameraMode;
+            if (this.viewMode === 'flatland') {
+                this.api.setViewMode('spatial', { persist });
+            }
             if (mode === this.cameraMode) return mode;
             this._cameraModeTransition = null;
             if (mode === 'third') {
@@ -1866,6 +2278,25 @@ export default {
         },
 
         resetMovement() {
+            if (this.viewMode === 'flatland' && this.flatlandPlayerPosition) {
+                // Legacy navigation/spawn APIs write scene.camera directly and
+                // then call resetMovement(). Adopt that X/Z destination into
+                // the Flatland player anchor while keeping its Y grounded.
+                if (this.camera?.position) {
+                    this.flatlandPlayerPosition.copy(this.camera.position);
+                    const orientation = new THREE.Euler().setFromQuaternion(
+                        this.camera.quaternion,
+                        'YXZ'
+                    );
+                    this.flatlandPlayerYaw = orientation.y;
+                    this._groundFlatlandPlayer();
+                }
+                this.velocity?.set?.(0, 0, 0);
+                this.walkVerticalVelocity = 0;
+                this._resetWalkTapGesture();
+                this._syncFlatlandCamera();
+                return true;
+            }
             // Navigation and spawn-point APIs historically update the public
             // camera first and then call resetMovement(). Capture that direct
             // write before syncing the third-person rig back around its anchor.
@@ -2182,28 +2613,16 @@ export default {
                 normalizeSceneColor(color, DEFAULT_SCENE_BACKGROUND_COLOR),
                 DEFAULT_SCENE_BACKGROUND_COLOR
             );
-            const liveSurface = this.liveEquirectangularBackground;
             const liveTexture = !!texture && value?.live === true;
-            if (liveTexture && !liveSurface?.material?.uniforms?.tEquirect) return false;
-            if (liveSurface?.material?.uniforms?.tEquirect) {
-                liveSurface.material.uniforms.tEquirect.value = liveTexture ? texture : null;
-                liveSurface.material.uniforms.decodeVideoTexture.value =
-                    liveTexture && texture.isVideoTexture === true;
-                liveSurface.visible = liveTexture;
-            }
+            this._backgroundTexture = texture;
+            this._backgroundLive = liveTexture;
+            this._backgroundColor = backgroundColor;
             // A Three.js Color background is always opaque. Transparent solid
             // backgrounds therefore use the renderer's alpha-enabled clear
-            // color, while texture and opaque-color paths keep the ordinary
-            // scene background behavior.
-            if (liveTexture) {
-                this.scene.background = null;
-            } else if (texture) {
-                this.scene.background = texture;
-            } else if (backgroundColor.alpha < 1) {
-                this.scene.background = null;
-            } else {
-                this.scene.background = new THREE.Color(backgroundColor.rgb);
-            }
+            // color. Texture presentation is selected by view mode: stills
+            // keep Three's cached path in spatial mode, while all Flatland
+            // textures use the world-origin direct-mapped plane.
+            if (!syncSceneBackgroundPresentation(this)) return false;
             // Live textures never enter scene.environment: PMREM would freeze
             // a video/GIF on its first prefiltered frame, exactly like the
             // cached background cubemap conversion.
@@ -2218,14 +2637,15 @@ export default {
         resetBackground(ownerToken) {
             if (ownerToken === null || ownerToken === undefined
                 || this._backgroundOwner !== ownerToken || !this.scene) return false;
-            this.scene.background = new THREE.Color(DEFAULT_SCENE_BACKGROUND_COLOR);
+            this._backgroundTexture = null;
+            this._backgroundLive = false;
+            this._backgroundColor = splitSerializedColor(
+                DEFAULT_SCENE_BACKGROUND_COLOR,
+                DEFAULT_SCENE_BACKGROUND_COLOR
+            );
+            syncSceneBackgroundPresentation(this);
             this.scene.environment = null;
             this.renderer?.setClearColor?.(DEFAULT_SCENE_BACKGROUND_COLOR, 1);
-            if (this.liveEquirectangularBackground?.material?.uniforms?.tEquirect) {
-                this.liveEquirectangularBackground.material.uniforms.tEquirect.value = null;
-                this.liveEquirectangularBackground.material.uniforms.decodeVideoTexture.value = false;
-                this.liveEquirectangularBackground.visible = false;
-            }
             this._backgroundOwner = null;
             return true;
         },
@@ -2258,6 +2678,13 @@ export default {
         // root; first person converts its camera height back to that root.
         getPlayerPose() {
             if (!this.camera) return null;
+            if (this.viewMode === 'flatland' && this.flatlandPlayerPosition) {
+                const position = this.flatlandPlayerPosition;
+                return {
+                    position: { x: position.x, y: position.y, z: position.z },
+                    rotation: { x: 0, y: Number(this.flatlandPlayerYaw) || 0, z: 0 }
+                };
+            }
             if (this.cameraMode === 'third' && this.thirdPersonPlayerPosition) {
                 const orientation = new THREE.Euler().setFromQuaternion(
                     this.thirdPersonPlayerQuaternion || this.camera.quaternion,
@@ -2287,6 +2714,157 @@ export default {
         }
     },
 
+    _setNavigationCamera(camera, reason = 'navigation-camera-changed') {
+        if (!camera?.isCamera) return false;
+        const previous = this.navigationCamera;
+        if (camera === previous) return true;
+        this.navigationCamera = camera;
+        let changed = true;
+        if (this.cameraDirector?.setNavigationCamera) {
+            changed = this.cameraDirector.setNavigationCamera(camera, { reason });
+        } else {
+            this.renderCamera = camera;
+            this.postProcessManager?.setCamera?.(camera);
+            syncSceneBackgroundPresentation(this);
+        }
+        if (changed !== false) {
+            this.grid?.modules?.emit?.('camera:navigation-changed', {
+                camera,
+                previous,
+                reason
+            });
+        }
+        return changed !== false;
+    },
+
+    _groundFlatlandPlayer() {
+        const position = this.flatlandPlayerPosition;
+        if (!position) return false;
+        position.y = computeWalkGroundY(
+            this.walkColliders?.values?.() || [],
+            position.x,
+            position.z,
+            position.y + WALK_STEP_HEIGHT
+        );
+        return true;
+    },
+
+    _syncFlatlandCamera() {
+        const camera = this.flatlandCamera;
+        const position = this.flatlandPlayerPosition;
+        if (!camera || !position) return false;
+        const width = Number(globalThis.window?.innerWidth) || 1;
+        const height = Number(globalThis.window?.innerHeight) || 1;
+        updateFlatlandCameraProjection(camera, this.flatlandViewHeight, width / height);
+        camera.up.set(0, 0, -1);
+        camera.position.set(
+            position.x,
+            position.y + FLATLAND_CAMERA_ALTITUDE,
+            position.z
+        );
+        camera.lookAt(position.x, position.y, position.z);
+        camera.updateMatrixWorld?.(true);
+        return true;
+    },
+
+    _enterFlatland() {
+        if (this.viewMode === 'flatland' || !this.flatlandCamera || !this.camera) return false;
+        this._reconcileExternalThirdPersonCameraChange?.();
+        const pose = this.api.getPlayerPose?.();
+        if (pose?.position) this.flatlandPlayerPosition.copy(pose.position);
+        if (Number.isFinite(pose?.rotation?.y)) this.flatlandPlayerYaw = pose.rotation.y;
+        this._groundFlatlandPlayer();
+        this.viewMode = 'flatland';
+        syncSceneBackgroundPresentation(this);
+        this.velocity?.set?.(0, 0, 0);
+        this.freeLookDelta.x = 0;
+        this.freeLookDelta.y = 0;
+        this._freeLookRequested = false;
+        if (globalThis.document?.pointerLockElement) {
+            globalThis.document.exitPointerLock?.();
+        }
+        this._syncFlatlandCamera();
+        this._setNavigationCamera(this.flatlandCamera, 'flatland-enter');
+        return true;
+    },
+
+    _exitFlatland() {
+        if (this.viewMode !== 'flatland' || !this.flatlandPlayerPosition || !this.camera) {
+            return false;
+        }
+        const position = this.flatlandPlayerPosition;
+        if (this.cameraMode === 'third' && this.thirdPersonPlayerPosition) {
+            this.thirdPersonPlayerPosition.copy(position);
+        } else {
+            this.camera.position.copy(position);
+            this.camera.position.y += getFirstPersonCameraHeight(this.walkMode);
+            this.camera.updateMatrixWorld?.(true);
+        }
+        this.viewMode = 'spatial';
+        syncSceneBackgroundPresentation(this);
+        this._setNavigationCamera(this.camera, 'flatland-exit');
+        if (this.cameraMode === 'third') this._syncThirdPersonCamera?.();
+        this.velocity?.set?.(0, 0, 0);
+        return true;
+    },
+
+    _scheduleFlatlandViewHeightPersist() {
+        const ctx = this.grid?.ctx;
+        if (this._flatlandViewPersistTimer) {
+            if (ctx?.clearTimer) ctx.clearTimer(this._flatlandViewPersistTimer);
+            else clearTimeout(this._flatlandViewPersistTimer);
+        }
+        const persist = () => {
+            this._flatlandViewPersistTimer = null;
+            this.grid.modules.get('core.storage')?.api?.setUserSetting?.(
+                'flatlandViewHeight',
+                normalizeFlatlandViewHeight(this.flatlandViewHeight)
+            );
+        };
+        this._flatlandViewPersistTimer = ctx?.setTimeout
+            ? ctx.setTimeout(persist, 160)
+            : setTimeout(persist, 160);
+    },
+
+    _handleFlatlandInput(input, deltaTime) {
+        if (!input || !this.flatlandPlayerPosition) return false;
+        const keys = input.getKeys?.() || {};
+        const movement = composeMovementInput({
+            moveAxis: input.getMoveAxis?.() || null,
+            keyboardAxis: input.getKeyboardMoveAxis?.() || null,
+            keys,
+            allowVertical: false
+        });
+        const forward = this._flatlandForward || new THREE.Vector3(0, 0, -1);
+        const right = this._flatlandRight || new THREE.Vector3(1, 0, 0);
+        const wish = new THREE.Vector3()
+            .addScaledVector(forward, movement.y)
+            .addScaledVector(right, movement.x);
+        if (wish.lengthSq() > 1e-12) {
+            this.flatlandPlayerYaw = flatlandYawFromMotion(
+                wish.x,
+                wish.z,
+                this.flatlandPlayerYaw
+            );
+        }
+        const targetSpeed = this.moveSpeed
+            * (keys.sprint ? this.sprintMultiplier : 1);
+        wish.multiplyScalar(targetSpeed);
+        const smoothing = 1 - Math.exp(-10 * deltaTime);
+        this.velocity.lerp(wish, smoothing);
+        this.velocity.y = 0;
+        if (wish.lengthSq() === 0 && this.velocity.lengthSq() < 0.0004) {
+            this.velocity.set(0, 0, 0);
+        }
+        this.flatlandPlayerPosition.addScaledVector(this.velocity, deltaTime);
+        this._groundFlatlandPlayer();
+        input.getMouseDelta?.();
+        this.freeLookDelta.x = 0;
+        this.freeLookDelta.y = 0;
+        this._syncFlatlandCamera();
+        return true;
+    },
+
     _thirdPersonOffsetQuaternion() {
         const offset = this.thirdPersonRotationOffset
             || DEFAULT_THIRD_PERSON_ROTATION_OFFSET;
@@ -2304,6 +2882,10 @@ export default {
 
     _updateTargetingReticleVisibility() {
         if (!this.crosshair) return false;
+        if (this.viewMode === 'flatland') {
+            this.crosshair.style.display = 'none';
+            return false;
+        }
         const position = this.thirdPersonPositionOffset
             || DEFAULT_THIRD_PERSON_POSITION_OFFSET;
         const rotation = this.thirdPersonRotationOffset
@@ -2679,6 +3261,16 @@ export default {
                 ? Math.max(1, globalThis.window?.innerHeight || 800)
                 : 1;
         const delta = THREE.MathUtils.clamp(rawDelta * modeScale, -240, 240);
+        if (this.viewMode === 'flatland') {
+            const viewHeight = normalizeFlatlandViewHeight(
+                this.flatlandViewHeight * Math.exp(delta * FLATLAND_WHEEL_ZOOM_RATE),
+                this.flatlandViewHeight
+            );
+            event.preventDefault?.();
+            this.api.setFlatlandViewHeight(viewHeight, { persist: false });
+            this._scheduleFlatlandViewHeightPersist();
+            return true;
+        }
         const next = { ...this.thirdPersonPositionOffset };
         if (event.ctrlKey) {
             if (this.cameraMode !== 'third') return false;
@@ -2730,6 +3322,11 @@ export default {
         if (!this.camera || !this.renderer) return;
         this.camera.aspect = window.innerWidth / window.innerHeight;
         this.camera.updateProjectionMatrix();
+        updateFlatlandCameraProjection(
+            this.flatlandCamera,
+            this.flatlandViewHeight,
+            window.innerWidth / window.innerHeight
+        );
         this.renderer.setSize(window.innerWidth, window.innerHeight);
         this.postProcessManager?.setSize?.(
             window.innerWidth,
@@ -3084,8 +3681,18 @@ export default {
             return;
         }
         if (!input) {
+            if (this.viewMode === 'flatland') {
+                this.velocity?.set?.(0, 0, 0);
+                this._syncFlatlandCamera?.();
+                return;
+            }
             this._updateWalkVertical(deltaTime);
             if (this.cameraMode === 'third') this._syncThirdPersonCamera?.();
+            return;
+        }
+
+        if (this.viewMode === 'flatland') {
+            this._handleFlatlandInput(input, deltaTime);
             return;
         }
 
@@ -3234,6 +3841,10 @@ export default {
     },
 
     _onWalkUpAction(event) {
+        if (this.viewMode === 'flatland') {
+            this._resetWalkTapGesture();
+            return 'ignored';
+        }
         if (event?.defaultPrevented || event?.isComposing
             || event?.repeat || event?.ctrlKey || event?.metaKey || event?.altKey
             || keyboardEventTargetsInteractiveUI(event)) {
@@ -3481,6 +4092,10 @@ export default {
             return;
         }
 
+        // Flatland keeps the pointer available for canvas selection and
+        // marquee gestures; empty-space double-click must not enter mouse look.
+        if (this.viewMode === 'flatland') return;
+
         // Double-click on empty space toggles free look (if enabled). On an
         // active touch layer the same gesture swaps between driving and
         // interact mode instead: pointer lock is meaningless without a hover
@@ -3525,6 +4140,7 @@ export default {
         rd.travel += Math.hypot(event.movementX || 0, event.movementY || 0);
         if (rd.travel > 5) {
             rd.moved = true;
+            if (this.viewMode === 'flatland') return;
             // Lock the pointer for the rest of the drag so the camera can
             // turn indefinitely without the cursor hitting the screen edge.
             // Pointer lock can be denied; camera look still works unlocked.

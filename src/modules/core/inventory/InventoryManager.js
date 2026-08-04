@@ -810,6 +810,8 @@ export class InventoryManager {
     // A spot a few meters in front of the camera, for menu-driven placement.
     _positionInFront() {
         const scene = this.grid.modules.get('core.scene');
+        const placement = scene?.api?.getPlacementPose?.({ distance: 3, minY: 0.5 });
+        if (placement?.position) return { ...placement.position };
         if (!scene?.camera) return { x: 0, y: 1, z: -3 };
         const dir = new THREE.Vector3();
         scene.camera.getWorldDirection(dir);

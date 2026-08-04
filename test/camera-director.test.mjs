@@ -93,6 +93,34 @@ test('camera director blends compatible projections and cuts safely between proj
     assert.equal(director.getState().blending, false);
 });
 
+test('camera director swaps the navigation projection without stealing authored authority', () => {
+    const perspective = camera(0);
+    const director = new CameraDirector({ navigationCamera: perspective });
+    const orthographic = new THREE.OrthographicCamera(-5, 5, 5, -5, 0.1, 1000);
+    orthographic.updateMatrixWorld(true);
+
+    assert.equal(director.setNavigationCamera(orthographic), true);
+    assert.equal(director.getNavigationCamera(), orthographic);
+    assert.equal(director.getActiveCamera(), orthographic);
+
+    const authored = camera(10);
+    director.register(Symbol('authored'), {
+        id: 'authored', camera: authored, activationPolicy: 'manual'
+    });
+    assert.equal(director.requestActivation('authored', {
+        reason: 'manual', explicit: true
+    }), true);
+    assert.equal(director.setNavigationCamera(perspective), true);
+    assert.equal(director.getActiveCamera(), authored,
+        'the viewer-local navigation change remains behind the authored camera');
+
+    assert.equal(director.release({ blendSeconds: 1 }), true);
+    director.setNavigationCamera(orthographic);
+    director.update(1);
+    assert.equal(director.getActiveCamera(), orthographic,
+        'an in-flight release lands on the latest navigation projection');
+});
+
 test('camera raycasts inherit the active authored camera layer mask', () => {
     const authored = camera(0);
     authored.layers.mask = 0b1010;

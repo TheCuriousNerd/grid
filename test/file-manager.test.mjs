@@ -139,6 +139,21 @@ test('OS file drops spawn three metres in front of the camera', async () => {
     );
 });
 
+test('OS file drops prefer the viewer-local scene placement pose', async () => {
+    const calls = [];
+    const manager = Object.create(FileManager.prototype);
+    manager.grid = { modules: { get: () => ({
+        camera: { position: { x: -40, y: 80, z: 90 } },
+        api: { getPlacementPose(options) {
+            calls.push(options);
+            return { position: { x: 11, y: 1, z: -2 } };
+        } }
+    }) } };
+
+    assert.deepEqual(await manager._getDropPosition(500, 300), { x: 11, y: 1, z: -2 });
+    assert.deepEqual(calls, [{ distance: 3, minY: 0.5 }]);
+});
+
 test('core.files spawn API normalizes invalid options before forwarding', async () => {
     const calls = [];
     const file = { name: 'clipboard.gif' };

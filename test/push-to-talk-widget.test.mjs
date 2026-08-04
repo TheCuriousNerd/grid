@@ -10,6 +10,10 @@ import {
     PTT_WIDGET_ID,
     PushToTalkWidget
 } from '../src/modules/core/ui/PushToTalkWidget.js';
+import {
+    FLATLAND_WIDGET_ID,
+    FlatlandWidget
+} from '../src/modules/core/ui/FlatlandWidget.js';
 
 const WIDGET_LAYOUT_KEY = 'widgetLayout:v1';
 const flush = () => new Promise((resolve) => setImmediate(resolve));
@@ -251,10 +255,23 @@ function fakeVoice({ enabled = false } = {}) {
     return api;
 }
 
+function fakeScene({ mode = 'spatial' } = {}) {
+    const state = { mode };
+    return {
+        state,
+        getViewMode: () => state.mode,
+        toggleFlatlandMode: () => {
+            state.mode = state.mode === 'flatland' ? 'spatial' : 'flatland';
+            return state.mode;
+        }
+    };
+}
+
 function harness(t, {
     layout = {},
     settings = {},
     voice = fakeVoice(),
+    scene = fakeScene(),
     bindings = []
 } = {}) {
     const previousDocument = globalThis.document;
@@ -274,6 +291,7 @@ function harness(t, {
 
     // A box, so a test can swap in a late-arriving core.voice.
     const voiceRef = { api: voice };
+    const sceneRef = { api: scene };
     const store = new Map([[WIDGET_LAYOUT_KEY, structuredClone(layout)]]);
     const stored = { ...settings };
     const writes = [];
@@ -301,6 +319,7 @@ function harness(t, {
                     } };
                 }
                 if (id === 'core.voice') return voiceRef.api ? { api: voiceRef.api } : null;
+                if (id === 'core.scene') return sceneRef.api ? { api: sceneRef.api } : null;
                 if (id === 'core.input') {
                     return { api: { getBindings: () => bindings.map((b) => ({ ...b })) } };
                 }
@@ -346,7 +365,8 @@ function harness(t, {
     });
 
     return {
-        grid, document, manager, widget, voice, voiceRef, writes, notifications, contextMenus,
+        grid, document, manager, widget, voice, voiceRef, sceneRef, writes, notifications,
+        contextMenus,
         frames, store, windowListeners,
         handle: () => manager.get(PTT_WIDGET_ID),
         button: () => widget.button,
@@ -517,6 +537,66 @@ test('the chat bubble is a draggable corner widget and a drag does not open chat
     h.release();
     panel.toggleButton.dispatch('click');
     assert.equal(opened, 1, 'a press without movement still opens chat');
+});
+
+test('the Flatland circle toggles and reflects the live scene view mode', (t) => {
+    const h = harness(t);
+    const flatland = new FlatlandWidget(h.grid, h.manager);
+    flatland.init();
+    t.after(() => flatland.destroy());
+
+    const handle = h.manager.get(FLATLAND_WIDGET_ID);
+    const button = flatland.button;
+    assert.ok(handle, 'the stable managed widget is created');
+    assert.equal(handle.el.classList.contains('grid-widget--bare'), true);
+    assert.deepEqual(handle.cornerSlot,
+        { corner: 'bottom-right', axis: 'vertical', index: 2 });
+    assert.equal(handle.configurable, true, 'Settings → Widgets can restore it');
+    assert.equal(button.getAttribute('aria-pressed'), 'false');
+    assert.match(button.getAttribute('aria-label'), /Enter Flatland/);
+
+    button.dispatch('mousedown', { clientX: handle.x, clientY: handle.y });
+    h.release();
+    button.dispatch('click');
+    assert.equal(h.sceneRef.api.getViewMode(), 'flatland');
+    assert.equal(button.getAttribute('aria-pressed'), 'true');
+    assert.equal(button.classList.contains('grid-flatland-toggle--active'), true);
+    assert.match(button.getAttribute('aria-label'), /Exit Flatland/);
+
+    h.sceneRef.api.state.mode = 'spatial';
+    h.grid.modules.emit('camera:view-mode-changed', { mode: 'spatial' });
+    assert.equal(button.getAttribute('aria-pressed'), 'false',
+        'another Flatland control updates the widget in place');
+
+    h.sceneRef.api = null;
+    h.grid.modules.emit('module:unloaded', { id: 'core.scene' });
+    assert.equal(button.disabled, true);
+    assert.match(button.getAttribute('aria-label'), /unavailable/);
+
+    h.sceneRef.api = fakeScene({ mode: 'flatland' });
+    h.grid.modules.emit('module:loaded', { id: 'core.scene' });
+    assert.equal(button.disabled, false);
+    assert.equal(button.getAttribute('aria-pressed'), 'true');
+});
+
+test('dragging the Flatland circle moves it without toggling the camera', (t) => {
+    const h = harness(t);
+    const flatland = new FlatlandWidget(h.grid, h.manager);
+    flatland.init();
+    t.after(() => flatland.destroy());
+
+    const handle = h.manager.get(FLATLAND_WIDGET_ID);
+    handle.el._rect = { left: handle.x, top: handle.y, width: 48, height: 48 };
+    flatland.button.dispatch('mousedown', { clientX: handle.x, clientY: handle.y });
+    h.move(22, 18);
+    h.release();
+    flatland.button.dispatch('click');
+
+    assert.equal(h.sceneRef.api.getViewMode(), 'spatial',
+        'the synthesized click after dragging is consumed');
+    assert.deepEqual(handle.cornerSlot,
+        { corner: 'top-left', axis: 'vertical', index: 0 });
+    assert.deepEqual([handle.x, handle.y], [20, 20]);
 });
 
 test('holding the circle talks and releasing stops, in push-to-talk', async (t) => {

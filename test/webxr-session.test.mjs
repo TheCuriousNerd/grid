@@ -329,10 +329,12 @@ test('pausing a runtime dependency begins synchronous WebXR teardown', async () 
 });
 
 test('camera and movement modes are temporary and restored after XR', () => {
+    let viewMode = 'flatland';
     let mode = 'third';
     let walkMode = true;
     let resetCalls = 0;
     const modeChanges = [];
+    const viewChanges = [];
     const walkChanges = [];
     const position = {
         x: 4, y: 5, z: 6,
@@ -365,6 +367,8 @@ test('camera and movement modes are temporary and restored after XR', () => {
         renderCamera: camera,
         api: {
             getCameraDirector: () => ({ isNavigationSuspended: () => false }),
+            getViewMode: () => viewMode,
+            setViewMode(next) { viewChanges.push(next); viewMode = next; return next; },
             getCameraMode: () => mode,
             setCameraMode(next) { modeChanges.push(next); mode = next; return next; },
             getWalkMode: () => walkMode,
@@ -378,15 +382,19 @@ test('camera and movement modes are temporary and restored after XR', () => {
     };
 
     const state = WebXRModule._captureEntryCamera.call(instance, scene);
+    assert.equal(state.previousViewMode, 'flatland');
     assert.equal(state.previousCameraMode, 'third');
     assert.equal(state.previousWalkMode, true);
     assert.equal(mode, 'first');
+    assert.equal(viewMode, 'spatial');
     assert.equal(walkMode, false);
     instance.entryCameraState = state;
     assert.equal(WebXRModule._restoreEntryCamera.call(instance), true);
     assert.equal(mode, 'third');
+    assert.equal(viewMode, 'flatland');
     assert.equal(walkMode, true);
     assert.deepEqual(modeChanges, ['first', 'third']);
+    assert.deepEqual(viewChanges, ['spatial', 'flatland']);
     assert.deepEqual(walkChanges, [false, true]);
     assert.equal(resetCalls, 1);
 });

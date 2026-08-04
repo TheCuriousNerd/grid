@@ -254,6 +254,12 @@ test('entity commands expose metadata, list matches, and route strict spawn synt
             return { id: 'spawned-1' };
         }
     } });
+    harness.modules.set('core.scene', { api: {
+        getPlacementPose: (options) => {
+            assert.deepEqual(options, { distance: 5, minY: 0.5 });
+            return { position: { x: 11, y: 1, z: -2 } };
+        }
+    } });
 
     entitiesModule._registerConsoleCommands(harness.grid, harness.ctx);
     assert.deepEqual(harness.commands.get('entity').options.aliases, ['entities']);
@@ -266,6 +272,11 @@ test('entity commands expose metadata, list matches, and route strict spawn synt
     assert.equal(spawnCalls.length, 0);
     await harness.commands.get('spawn').callback(['cube', '1', '2', '3']);
     assert.deepEqual(spawnCalls, [{ type: 'core:cube', position: { x: 1, y: 2, z: 3 } }]);
+    await harness.commands.get('spawn').callback(['cube']);
+    assert.deepEqual(spawnCalls.at(-1), {
+        type: 'core:cube',
+        position: { x: 11, y: 1, z: -2 }
+    });
 });
 
 test('public spawn action checks permissions and records undo only after success', async () => {

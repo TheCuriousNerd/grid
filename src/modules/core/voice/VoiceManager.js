@@ -857,24 +857,34 @@ export class VoiceManager {
         if (!this.listener) return;
 
         const scene = this.grid.modules.get('core.scene');
-        if (!scene?.camera) return;
-
-        const camera = scene.camera;
+        if (!scene) return;
+        const flatland = scene.api?.getViewMode?.() === 'flatland';
+        const pose = flatland ? scene.api?.getPlayerPose?.() : null;
+        const camera = scene.api?.getNavigationCamera?.() || scene.camera;
+        if (!pose?.position && !camera?.position) return;
+        const position = pose?.position || camera.position;
 
         // Update listener position
         if (this.listener.positionX) {
-            this.listener.positionX.setValueAtTime(camera.position.x, this.audioContext.currentTime);
-            this.listener.positionY.setValueAtTime(camera.position.y, this.audioContext.currentTime);
-            this.listener.positionZ.setValueAtTime(camera.position.z, this.audioContext.currentTime);
+            this.listener.positionX.setValueAtTime(position.x, this.audioContext.currentTime);
+            this.listener.positionY.setValueAtTime(position.y, this.audioContext.currentTime);
+            this.listener.positionZ.setValueAtTime(position.z, this.audioContext.currentTime);
         } else {
-            // Fallback for older browsers
-            this.listener.setPosition(camera.position.x, camera.position.y, camera.position.z);
+            this.listener.setPosition(position.x, position.y, position.z);
         }
 
         // Update listener orientation
-        if (!window.THREE?.Vector3) return;
-        const forward = new window.THREE.Vector3();
-        camera.getWorldDirection(forward);
+        let forward;
+        if (pose?.rotation) {
+            const yaw = Number(pose.rotation.y) || 0;
+            forward = { x: -Math.sin(yaw), y: 0, z: -Math.cos(yaw) };
+        } else if (typeof camera?.getWorldDirection === 'function'
+            && camera.position?.clone) {
+            forward = camera.position.clone().set(0, 0, 0);
+            camera.getWorldDirection(forward);
+        } else {
+            forward = { x: 0, y: 0, z: -1 };
+        }
 
         if (this.listener.forwardX) {
             this.listener.forwardX.setValueAtTime(forward.x, this.audioContext.currentTime);

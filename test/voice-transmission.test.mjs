@@ -34,7 +34,17 @@ class FakeNode {
 
 class FakeAudioContext {
     constructor() {
-        this.listener = {};
+        this.listener = {
+            positionX: new FakeParam(),
+            positionY: new FakeParam(),
+            positionZ: new FakeParam(),
+            forwardX: new FakeParam(),
+            forwardY: new FakeParam(),
+            forwardZ: new FakeParam(-1),
+            upX: new FakeParam(),
+            upY: new FakeParam(1),
+            upZ: new FakeParam()
+        };
         this.destination = new FakeNode();
         this.state = 'running';
         this.currentTime = 0;
@@ -141,6 +151,37 @@ function voiceHarness(t, { streams = null, network = null } = {}) {
     };
     return { grid, requested };
 }
+
+test('voice listener follows the grounded Flatland player pose', async (t) => {
+    const harness = voiceHarness(t);
+    const fallbackGet = harness.grid.modules.get;
+    const scene = {
+        camera: { position: { x: -40, y: 80, z: 90 } },
+        api: {
+            getViewMode: () => 'flatland',
+            getPlayerPose: () => ({
+                position: { x: 8, y: 1, z: -2 },
+                rotation: { x: 0, y: Math.PI / 2, z: 0 }
+            }),
+            getNavigationCamera: () => ({ position: { x: 8, y: 251, z: -2 } })
+        }
+    };
+    harness.grid.modules.get = (id) => id === 'core.scene' ? scene : fallbackGet(id);
+    const voice = new VoiceManager(harness.grid);
+    await voice.init();
+
+    voice._updateListenerPosition();
+
+    assert.deepEqual([
+        voice.listener.positionX.value,
+        voice.listener.positionY.value,
+        voice.listener.positionZ.value
+    ], [8, 1, -2]);
+    assert.ok(Math.abs(voice.listener.forwardX.value + 1) < 1e-12);
+    assert.equal(voice.listener.forwardY.value, 0);
+    assert.ok(Math.abs(voice.listener.forwardZ.value) < 1e-12);
+    voice.destroy();
+});
 
 test('push to talk keeps the microphone closed until the key is held', async (t) => {
     const harness = voiceHarness(t);
