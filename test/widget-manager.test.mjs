@@ -445,34 +445,36 @@ test('dropping one circular widget onto another creates a persistent inward-open
     assert.deepEqual(harness.storage.get(WIDGET_LAYOUT_KEY)['circle-b'].groupLeadId, 'circle-a');
 
     lead.setCornerSlot({ corner: 'bottom-right', axis: 'horizontal', index: 1 });
-    assert.equal(lead.el.dataset.groupDirection, 'up', 'a bottom-corner group opens upward');
+    assert.equal(lead.el.dataset.groupDirection, 'up', 'a horizontal bottom row opens vertically');
     lead.setCornerSlot({ corner: 'top-left', axis: 'horizontal', index: 1 });
-    assert.equal(lead.el.dataset.groupDirection, 'down', 'a top-corner group opens downward');
+    assert.equal(lead.el.dataset.groupDirection, 'down', 'a horizontal top row opens vertically');
     lead.setCornerSlot({ corner: 'bottom-right', axis: 'vertical', index: 1 });
-    assert.equal(lead.el.dataset.groupDirection, 'up', 'the vertical default does not depend on slot axis');
+    assert.equal(lead.el.dataset.groupDirection, 'left',
+        'a non-base right-edge vertical stack opens sideways by default');
+    lead.setCornerSlot({ corner: 'bottom-right', axis: 'vertical', index: 0 });
+    assert.equal(lead.el.dataset.groupDirection, 'up',
+        'the true bottom-right corner preserves its inward vertical fan');
+    lead.setCornerSlot({ corner: 'bottom-right', axis: 'vertical', index: 1 });
 
     const blocker = manager.create({
         id: 'circle-c',
         kind: 'example:circle',
         params: { label: 'C' }
     });
-    blocker.setCornerSlot({ corner: 'bottom-right', axis: 'vertical', index: 2 }, {
-        avoidOccupied: false
-    });
+    blocker.setPosition(674, 474);
     manager._layoutGroup(lead);
     assert.equal(lead.el.dataset.groupDirection, 'left',
-        'an occupied slot above a right corner makes the group open leftward');
+        'an occupied left slot can move aside instead of changing the automatic direction');
 
     lead.setCornerSlot({ corner: 'top-left', axis: 'vertical', index: 1 });
-    blocker.setCornerSlot({ corner: 'top-left', axis: 'vertical', index: 2 }, {
-        avoidOccupied: false
-    });
+    blocker.setPosition(78, 78);
     manager._layoutGroup(lead);
     assert.equal(lead.el.dataset.groupDirection, 'right',
-        'an occupied slot below a left corner makes the group open rightward');
+        'an occupied right slot can move aside instead of changing the automatic direction');
     blocker.setVisible(false);
     manager._layoutGroup(lead);
-    assert.equal(lead.el.dataset.groupDirection, 'down', 'hidden widgets do not occupy expansion slots');
+    assert.equal(lead.el.dataset.groupDirection, 'right',
+        'hidden widgets do not disturb the sideways stack default');
 
     lead.setPosition(20, 276);
     assert.equal(lead.el.dataset.groupDirection, 'right');
@@ -499,15 +501,27 @@ test('dropping one circular widget onto another creates a persistent inward-open
         stopPropagation() {}
     });
     assert.equal(harness.contextMenus.at(-1).items[0].label, 'Remove from widget group');
+    assert.equal(harness.contextMenus.at(-1).items[1].label, 'Preferred pop-out');
     lead.el.listeners.get('contextmenu')[0]({
         clientX: 10, clientY: 20,
         preventDefault() {},
         stopPropagation() {}
     });
     assert.equal(harness.contextMenus.at(-1).items[0].label, 'Ungroup widgets');
+    const popoutMenu = harness.contextMenus.at(-1).items[1];
+    assert.deepEqual(popoutMenu.submenu.map(({ label }) => label),
+        ['Auto', 'Left', 'Right', 'Up', 'Down']);
+    assert.equal(popoutMenu.submenu[0].checked, true);
+    popoutMenu.submenu.find(({ label }) => label === 'Right').action();
+    assert.equal(lead.groupPopoutDirection, 'right');
+    assert.equal(lead.el.dataset.groupDirection, 'right');
+    assert.equal(harness.storage.get(WIDGET_LAYOUT_KEY)[lead.id].groupPopoutDirection, 'right');
 
     const state = manager.captureState();
-    assert.equal(state.widgets.find(({ id }) => id === member.id).groupLeadId, lead.id);
+    const memberState = state.widgets.find(({ id }) => id === member.id);
+    assert.equal(memberState.groupLeadId, lead.id);
+    assert.equal(memberState.groupPopoutDirection, undefined,
+        'captured members do not duplicate their group root preference');
     manager.destroy();
     const restored = initManager(harness, state);
     restored.layer.getBoundingClientRect = () => ({ left: 0, top: 0, width: 800, height: 600 });
@@ -515,13 +529,79 @@ test('dropping one circular widget onto another creates a persistent inward-open
     const freshLead = restored.get(lead.id);
     const freshMember = restored.get(member.id);
     assert.equal(freshMember.groupLeadId, freshLead.id);
+    assert.equal(freshLead.groupPopoutDirection, 'right');
+    assert.equal(harness.storage.get(WIDGET_LAYOUT_KEY)[freshLead.id].groupPopoutDirection, 'right',
+        'restoring the member re-persists the live group root preference');
     assert.equal(freshLead.el.classList.contains('grid-widget--group-lead'), true);
+    assert.equal(freshLead.setGroupPopoutDirection('auto'), true);
+    assert.equal(harness.storage.get(WIDGET_LAYOUT_KEY)[freshLead.id].groupPopoutDirection, undefined,
+        'choosing Auto clears the explicit preference from persisted layout');
+    assert.equal(freshLead.setGroupPopoutDirection('right'), true);
 
     assert.equal(restored.ungroupWidget(freshMember.id, { arrange: false }), true);
     assert.equal(freshMember.groupLeadId, null);
     assert.equal(freshMember.el.inert, false, 'ungrouped widgets return to the tab order');
     assert.equal(freshLead.el.classList.contains('grid-widget--group-lead'), false);
+    assert.equal(freshLead.groupPopoutDirection, 'auto',
+        'dissolving the group clears its obsolete root preference');
+    assert.equal(harness.storage.get(WIDGET_LAYOUT_KEY)[freshLead.id].groupPopoutDirection, undefined);
     assert.equal(harness.storage.get(WIDGET_LAYOUT_KEY)['circle-b'].groupLeadId, undefined);
+});
+
+test('opening a group fully shifts blockers and displaced hover still closes the fan', async (t) => {
+    const harness = createHarness(t);
+    const manager = initManager(harness);
+    manager.layer.getBoundingClientRect = () => ({ left: 0, top: 0, width: 800, height: 600 });
+    manager.registerKind('example:shifting-circle', ({ label }) => ({
+        chrome: 'bare', content: label, width: 48, ariaLabel: label,
+        cornerSnapping: { size: 48, gap: 10, edge: 20 }
+    }), { owner: 'ext.shifting-circles', singleton: false });
+
+    const make = (id) => manager.create({
+        id,
+        kind: 'example:shifting-circle',
+        params: { label: id }
+    });
+    const lead = make('shift-lead');
+    const firstMember = make('shift-member-1');
+    const secondMember = make('shift-member-2');
+    const nearBlocker = make('shift-blocker-near');
+    const farBlocker = make('shift-blocker-far');
+    const opposite = make('shift-opposite');
+    lead.setPosition(376, 276);
+    nearBlocker.setPosition(330, 276);
+    farBlocker.setPosition(260, 276);
+    opposite.setPosition(434, 276);
+    manager.groupWidgets(firstMember.id, lead.id);
+    manager.groupWidgets(secondMember.id, lead.id);
+    lead.setGroupPopoutDirection('left');
+
+    lead.el.listeners.get('mouseenter')[0]();
+
+    assert.equal(lead.el.dataset.groupDirection, 'left');
+    assert.equal(nearBlocker.el.classList.contains('grid-widget--group-displaced'), true);
+    assert.equal(farBlocker.el.classList.contains('grid-widget--group-displaced'), true,
+        'the rest of the occupied lane shifts with its first blocker');
+    assert.equal(nearBlocker.el.style['--widget-group-shift-x'], '-128px',
+        'a partial overlap clears the farthest member plus the configured gap');
+    assert.equal(farBlocker.el.style['--widget-group-shift-x'], '-128px');
+    assert.equal(opposite.el.classList.contains('grid-widget--group-displaced'), false,
+        'an icon on the other side remains in place');
+    assert.deepEqual([nearBlocker.x, farBlocker.x], [330, 260],
+        'temporary collision relief does not rewrite saved widget positions');
+
+    lead.el.listeners.get('mouseleave')[0]();
+    const leadCloseTimer = manager._groupCloseTimer;
+    nearBlocker.el.listeners.get('mouseenter')[0]();
+    assert.equal(manager._groupCloseTimer, leadCloseTimer,
+        'entering a displaced standalone launcher does not cancel the group close');
+    nearBlocker.el.listeners.get('mouseleave')[0]();
+    await new Promise((resolve) => setTimeout(resolve, 180));
+
+    assert.equal(firstMember.el.classList.contains('grid-widget--group-open'), false);
+    assert.equal(nearBlocker.el.classList.contains('grid-widget--group-displaced'), false);
+    assert.equal(farBlocker.el.classList.contains('grid-widget--group-displaced'), false);
+    assert.equal(nearBlocker.el.style['--widget-group-shift-x'], '');
 });
 
 test('regrouping a dragged lead persists every member under the new lead', (t) => {
@@ -542,13 +622,17 @@ test('regrouping a dragged lead persists every member under the new lead', (t) =
     firstLead.setPosition(300, 300);
     member.setPosition(300, 300);
     assert.equal(manager.groupWidgets(member.id, firstLead.id), true);
+    assert.equal(firstLead.setGroupPopoutDirection('left'), true);
     nextLead.setPosition(300, 300);
 
     manager._dragState = { widget: firstLead, move() {}, up() {} };
     manager._stopDrag();
 
     assert.equal(firstLead.groupLeadId, nextLead.id);
+    assert.equal(firstLead.groupPopoutDirection, 'auto',
+        'a former group root drops its preference when it becomes a member');
     assert.equal(member.groupLeadId, nextLead.id);
+    assert.equal(harness.storage.get(WIDGET_LAYOUT_KEY)[firstLead.id].groupPopoutDirection, undefined);
     assert.equal(harness.storage.get(WIDGET_LAYOUT_KEY)[member.id].groupLeadId, nextLead.id);
 });
 
