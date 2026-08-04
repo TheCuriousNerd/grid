@@ -518,7 +518,10 @@ test('dropping one circular widget onto another creates a persistent inward-open
     assert.equal(harness.storage.get(WIDGET_LAYOUT_KEY)[lead.id].groupPopoutDirection, 'right');
 
     const state = manager.captureState();
-    assert.equal(state.widgets.find(({ id }) => id === member.id).groupLeadId, lead.id);
+    const memberState = state.widgets.find(({ id }) => id === member.id);
+    assert.equal(memberState.groupLeadId, lead.id);
+    assert.equal(memberState.groupPopoutDirection, undefined,
+        'captured members do not duplicate their group root preference');
     manager.destroy();
     const restored = initManager(harness, state);
     restored.layer.getBoundingClientRect = () => ({ left: 0, top: 0, width: 800, height: 600 });
@@ -527,15 +530,21 @@ test('dropping one circular widget onto another creates a persistent inward-open
     const freshMember = restored.get(member.id);
     assert.equal(freshMember.groupLeadId, freshLead.id);
     assert.equal(freshLead.groupPopoutDirection, 'right');
+    assert.equal(harness.storage.get(WIDGET_LAYOUT_KEY)[freshLead.id].groupPopoutDirection, 'right',
+        'restoring the member re-persists the live group root preference');
     assert.equal(freshLead.el.classList.contains('grid-widget--group-lead'), true);
     assert.equal(freshLead.setGroupPopoutDirection('auto'), true);
     assert.equal(harness.storage.get(WIDGET_LAYOUT_KEY)[freshLead.id].groupPopoutDirection, undefined,
         'choosing Auto clears the explicit preference from persisted layout');
+    assert.equal(freshLead.setGroupPopoutDirection('right'), true);
 
     assert.equal(restored.ungroupWidget(freshMember.id, { arrange: false }), true);
     assert.equal(freshMember.groupLeadId, null);
     assert.equal(freshMember.el.inert, false, 'ungrouped widgets return to the tab order');
     assert.equal(freshLead.el.classList.contains('grid-widget--group-lead'), false);
+    assert.equal(freshLead.groupPopoutDirection, 'auto',
+        'dissolving the group clears its obsolete root preference');
+    assert.equal(harness.storage.get(WIDGET_LAYOUT_KEY)[freshLead.id].groupPopoutDirection, undefined);
     assert.equal(harness.storage.get(WIDGET_LAYOUT_KEY)['circle-b'].groupLeadId, undefined);
 });
 
@@ -613,13 +622,17 @@ test('regrouping a dragged lead persists every member under the new lead', (t) =
     firstLead.setPosition(300, 300);
     member.setPosition(300, 300);
     assert.equal(manager.groupWidgets(member.id, firstLead.id), true);
+    assert.equal(firstLead.setGroupPopoutDirection('left'), true);
     nextLead.setPosition(300, 300);
 
     manager._dragState = { widget: firstLead, move() {}, up() {} };
     manager._stopDrag();
 
     assert.equal(firstLead.groupLeadId, nextLead.id);
+    assert.equal(firstLead.groupPopoutDirection, 'auto',
+        'a former group root drops its preference when it becomes a member');
     assert.equal(member.groupLeadId, nextLead.id);
+    assert.equal(harness.storage.get(WIDGET_LAYOUT_KEY)[firstLead.id].groupPopoutDirection, undefined);
     assert.equal(harness.storage.get(WIDGET_LAYOUT_KEY)[member.id].groupLeadId, nextLead.id);
 });
 
