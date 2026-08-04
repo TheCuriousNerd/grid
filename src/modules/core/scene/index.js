@@ -27,6 +27,8 @@ export const DEFAULT_FLATLAND_VIEW_HEIGHT = 20;
 export const MIN_FLATLAND_VIEW_HEIGHT = 2;
 export const MAX_FLATLAND_VIEW_HEIGHT = 250;
 export const FLATLAND_CAMERA_ALTITUDE = 250;
+export const FLATLAND_CAMERA_FAR = 25000;
+export const FLATLAND_SKYBOX_SIZE = 20000;
 export const FLATLAND_WHEEL_ZOOM_RATE = 0.0015;
 export const DEFAULT_WALK_EYE_HEIGHT = 1.7;
 export const WALK_DOUBLE_TAP_MS = 300;
@@ -207,17 +209,28 @@ export const MIN_SCENE_GRID_TILES = 1;
 export const MAX_SCENE_GRID_TILES = 500;
 
 /**
- * Keep the live skybox world-axis aligned while making its camera-centered
- * depth surface large enough for the active projection.
+ * Keep the equirectangular skybox world-axis aligned while choosing the
+ * correct spatial anchor for the active projection.
  *
- * A unit cube surrounds a perspective camera without exposing its finite
- * geometry, but an orthographic camera projects that cube as a literal 1x1
- * square. Scale the cube from the visible orthographic span so every parallel
- * camera ray still intersects it. Translation remains a depth implementation
- * detail; equirectangular sampling uses the unrotated world direction.
+ * Spatial cameras retain the ordinary camera-centered unit cube. Flatland is
+ * a world canvas, so its large cube is centered on world (0, 0, 0) instead of
+ * following the user. Its extent covers the maximum authorable scene grid and
+ * its back face remains inside Flatland's dedicated far plane.
  */
-export function updateLiveEquirectangularBackgroundTransform(mesh, camera) {
+export function updateLiveEquirectangularBackgroundTransform(
+    mesh,
+    camera,
+    { worldOriginAnchored = false } = {}
+) {
     if (!mesh?.matrixWorld || !camera?.matrixWorld) return false;
+    if (worldOriginAnchored) {
+        mesh.matrixWorld.makeScale(
+            FLATLAND_SKYBOX_SIZE,
+            FLATLAND_SKYBOX_SIZE,
+            FLATLAND_SKYBOX_SIZE
+        );
+        return true;
+    }
     let size = 1;
     if (camera.isOrthographicCamera) {
         const zoom = Number.isFinite(Number(camera.zoom)) && Number(camera.zoom) > 0
@@ -225,9 +238,6 @@ export function updateLiveEquirectangularBackgroundTransform(mesh, camera) {
             : 1;
         const width = Math.abs(Number(camera.right) - Number(camera.left)) / zoom;
         const height = Math.abs(Number(camera.top) - Number(camera.bottom)) / zoom;
-        // The geometry spans -0.5..0.5. Doubling the largest visible span
-        // leaves one full viewport span on either side of the camera center,
-        // including rotated orthographic cameras and viewport edge rounding.
         size = Math.max(1, width, height) * 2;
     }
     mesh.matrixWorld.makeScale(size, size, size);
@@ -236,7 +246,45 @@ export function updateLiveEquirectangularBackgroundTransform(mesh, camera) {
 }
 
 /**
- * Create the scene-owned surface used for live equirectangular media.
+ * Present the currently borrowed background texture for the active view mode.
+ *
+ * Three's scene.background is ideal for still skyboxes in perspective, while
+ * animated media must use the direct-sampling surface. Flatland routes every
+ * equirectangular texture through that surface so translation is relative to
+ * world origin rather than implicitly relative to the camera.
+ */
+export function syncSceneBackgroundPresentation(sceneModule) {
+    const scene = sceneModule?.scene;
+    if (!scene) return false;
+    const texture = sceneModule._backgroundTexture?.isTexture
+        ? sceneModule._backgroundTexture
+        : null;
+    const color = sceneModule._backgroundColor || splitSerializedColor(
+        DEFAULT_SCENE_BACKGROUND_COLOR,
+        DEFAULT_SCENE_BACKGROUND_COLOR
+    );
+    const flatlandTexture = !!texture && sceneModule.viewMode === 'flatland';
+    const surfaceTexture = !!texture
+        && (sceneModule._backgroundLive === true || flatlandTexture);
+    const surface = sceneModule.liveEquirectangularBackground;
+    const uniforms = surface?.material?.uniforms;
+    if (surfaceTexture && !uniforms?.tEquirect) return false;
+    if (uniforms?.tEquirect) {
+        uniforms.tEquirect.value = surfaceTexture ? texture : null;
+        uniforms.decodeVideoTexture.value = surfaceTexture
+            && texture.isVideoTexture === true;
+        surface.visible = surfaceTexture;
+        surface.userData.worldOriginAnchored = flatlandTexture;
+    }
+    if (surfaceTexture) scene.background = null;
+    else if (texture) scene.background = texture;
+    else if (color.alpha < 1) scene.background = null;
+    else scene.background = new THREE.Color(color.rgb);
+    return true;
+}
+
+/**
+ * Create the scene-owned direct-sampling equirectangular surface.
  *
  * Three r160 converts an EquirectangularReflectionMapping background to a
  * cubemap once and caches that conversion. That is ideal for still images but
@@ -314,7 +362,9 @@ export function createLiveEquirectangularBackground() {
     mesh.raycast = () => {};
     mesh.layers.enableAll();
     mesh.onBeforeRender = function onBeforeLiveBackgroundRender(renderer, scene, camera) {
-        updateLiveEquirectangularBackgroundTransform(this, camera);
+        updateLiveEquirectangularBackgroundTransform(this, camera, {
+            worldOriginAnchored: this.userData.worldOriginAnchored === true
+        });
     };
     return mesh;
 }
@@ -1085,7 +1135,7 @@ export default {
             DEFAULT_FLATLAND_VIEW_HEIGHT / 2,
             -DEFAULT_FLATLAND_VIEW_HEIGHT / 2,
             0.1,
-            1000
+            FLATLAND_CAMERA_FAR
         );
         this.flatlandCamera.up.set(0, 0, -1);
         this.navigationCamera = this.camera;
@@ -1181,6 +1231,12 @@ export default {
         // ownership through its own hot-reload state.
         this._lightingOwner = null;
         this._backgroundOwner = null;
+        this._backgroundTexture = null;
+        this._backgroundLive = false;
+        this._backgroundColor = splitSerializedColor(
+            DEFAULT_SCENE_BACKGROUND_COLOR,
+            DEFAULT_SCENE_BACKGROUND_COLOR
+        );
         this._gridOwner = null;
         this.walkColliders = ctx?.previousState?.walkColliders instanceof Map
             ? new Map(ctx.previousState.walkColliders)
@@ -1679,6 +1735,9 @@ export default {
         this.directionalLight = null;
         this._lightingOwner = null;
         this._backgroundOwner = null;
+        this._backgroundTexture = null;
+        this._backgroundLive = false;
+        this._backgroundColor = null;
         this._gridOwner = null;
         this.walkColliders?.clear?.();
         this.walkColliders = null;
@@ -2392,28 +2451,16 @@ export default {
                 normalizeSceneColor(color, DEFAULT_SCENE_BACKGROUND_COLOR),
                 DEFAULT_SCENE_BACKGROUND_COLOR
             );
-            const liveSurface = this.liveEquirectangularBackground;
             const liveTexture = !!texture && value?.live === true;
-            if (liveTexture && !liveSurface?.material?.uniforms?.tEquirect) return false;
-            if (liveSurface?.material?.uniforms?.tEquirect) {
-                liveSurface.material.uniforms.tEquirect.value = liveTexture ? texture : null;
-                liveSurface.material.uniforms.decodeVideoTexture.value =
-                    liveTexture && texture.isVideoTexture === true;
-                liveSurface.visible = liveTexture;
-            }
+            this._backgroundTexture = texture;
+            this._backgroundLive = liveTexture;
+            this._backgroundColor = backgroundColor;
             // A Three.js Color background is always opaque. Transparent solid
             // backgrounds therefore use the renderer's alpha-enabled clear
-            // color, while texture and opaque-color paths keep the ordinary
-            // scene background behavior.
-            if (liveTexture) {
-                this.scene.background = null;
-            } else if (texture) {
-                this.scene.background = texture;
-            } else if (backgroundColor.alpha < 1) {
-                this.scene.background = null;
-            } else {
-                this.scene.background = new THREE.Color(backgroundColor.rgb);
-            }
+            // color. Texture presentation is selected by view mode: stills
+            // keep Three's cached path in spatial mode, while all Flatland
+            // textures use the world-origin direct-sampling surface.
+            if (!syncSceneBackgroundPresentation(this)) return false;
             // Live textures never enter scene.environment: PMREM would freeze
             // a video/GIF on its first prefiltered frame, exactly like the
             // cached background cubemap conversion.
@@ -2428,14 +2475,15 @@ export default {
         resetBackground(ownerToken) {
             if (ownerToken === null || ownerToken === undefined
                 || this._backgroundOwner !== ownerToken || !this.scene) return false;
-            this.scene.background = new THREE.Color(DEFAULT_SCENE_BACKGROUND_COLOR);
+            this._backgroundTexture = null;
+            this._backgroundLive = false;
+            this._backgroundColor = splitSerializedColor(
+                DEFAULT_SCENE_BACKGROUND_COLOR,
+                DEFAULT_SCENE_BACKGROUND_COLOR
+            );
+            syncSceneBackgroundPresentation(this);
             this.scene.environment = null;
             this.renderer?.setClearColor?.(DEFAULT_SCENE_BACKGROUND_COLOR, 1);
-            if (this.liveEquirectangularBackground?.material?.uniforms?.tEquirect) {
-                this.liveEquirectangularBackground.material.uniforms.tEquirect.value = null;
-                this.liveEquirectangularBackground.material.uniforms.decodeVideoTexture.value = false;
-                this.liveEquirectangularBackground.visible = false;
-            }
             this._backgroundOwner = null;
             return true;
         },
@@ -2553,6 +2601,7 @@ export default {
         if (Number.isFinite(pose?.rotation?.y)) this.flatlandPlayerYaw = pose.rotation.y;
         this._groundFlatlandPlayer();
         this.viewMode = 'flatland';
+        syncSceneBackgroundPresentation(this);
         this.velocity?.set?.(0, 0, 0);
         this.freeLookDelta.x = 0;
         this.freeLookDelta.y = 0;
@@ -2578,6 +2627,7 @@ export default {
             this.camera.updateMatrixWorld?.(true);
         }
         this.viewMode = 'spatial';
+        syncSceneBackgroundPresentation(this);
         this._setNavigationCamera(this.camera, 'flatland-exit');
         if (this.cameraMode === 'third') this._syncThirdPersonCamera?.();
         this.velocity?.set?.(0, 0, 0);

@@ -79,9 +79,11 @@ ordinary perspective navigation camera.
 - Wheel input changes view height exponentially within bounded minimum and
   maximum values.
 - Resize recomputes the frustum without changing the world scale at the center.
-- Space backgrounds remain world-axis oriented. Animated and video skyboxes
-  expand their camera-centered depth surface to the orthographic frustum so
-  their finite helper geometry is never visible as a square around the user.
+- Space backgrounds remain world-axis oriented. Still, animated, and video
+  skyboxes render on a large box centered at world `(0, 0, 0)` in Flatland,
+  so the background stays fixed to the canvas instead of following the user.
+  The box covers the full authorable grid extent and remains inside the
+  Flatland camera's dedicated far plane.
 
 Perspective-to-orthographic transitions use a projection cut. The camera
 director already treats a mixed-projection blend as a cut; Flatland preserves
@@ -243,8 +245,8 @@ The initial slice is complete when:
   preferred locomotion.
 - An authored camera or WebXR session cannot leave the render and interaction
   cameras disagreeing.
-- Still, animated, and video skyboxes fill the Flatland viewport without their
-  orientation drifting as the user pans.
+- Still, animated, and video skyboxes fill the Flatland viewport, stay centered
+  at world origin, and do not drift with the user as the camera pans.
 - Reloading `core.scene`, `core.input`, `core.ui`, `core.presence`, and
   `core.physics` does not duplicate controls, avatars, or input handlers.
 - Current first/third-person, Walk/Fly, camera FOV, presence, and placed-window
