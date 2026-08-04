@@ -35,7 +35,7 @@ import {
     isMarkdownFile,
     renderMarkdown
 } from '../src/modules/core/ui/MarkdownRenderer.js';
-import CoreUI from '../src/modules/core/ui/index.js';
+import CoreUI, { bindUiApi } from '../src/modules/core/ui/index.js';
 import CoreScene, {
     intersectEntityPickupTarget
 } from '../src/modules/core/scene/index.js';
@@ -7937,4 +7937,29 @@ test('core.ui exposes the generic world-action delegates', () => {
         ['remove-files', ['a'.repeat(64)], 'forget missing file'],
         ['interact', 'entity-1', 'module']
     ]);
+});
+
+test('core.ui binds static API delegates without replacing runtime-installed delegates', () => {
+    const calls = [];
+    const openChat = () => 'chat';
+    const module = {
+        worldInteractions: {
+            removeFileReferences: (...args) => {
+                calls.push(args);
+                return 2;
+            }
+        },
+        api: {
+            removeFileReferences: CoreUI.api.removeFileReferences,
+            openChat
+        }
+    };
+
+    bindUiApi(module);
+    bindUiApi(module);
+    assert.equal(module.api.openChat, openChat,
+        'dynamic delegates retain the identity their owner uses for cleanup');
+    const removeFileReferences = module.api.removeFileReferences;
+    assert.equal(removeFileReferences(['a'.repeat(64)], 'forget missing file'), 2);
+    assert.deepEqual(calls, [[['a'.repeat(64)], 'forget missing file']]);
 });
