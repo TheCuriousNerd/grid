@@ -1,4 +1,8 @@
-import { getDefaultModelUpAxis, resolveMimeType } from './FileTypeSupport.js';
+import {
+    describeSourceModelType,
+    getDefaultModelUpAxis,
+    resolveMimeType
+} from './FileTypeSupport.js';
 import { PRESENTATION_EPOCH_FIELD } from '../entities/Entity.js';
 import { setGridIcon } from '../ui/icons/GridIcon.js';
 
@@ -934,6 +938,15 @@ export class FileManager {
         // Keep the entity creation promise with the private File record. A
         // frame-boundary reload can then adopt the pending spawn without the
         // old manager deleting state now shared with its replacement.
+        // A modelling application's own project file still becomes an ordinary
+        // file object — it is the user's file and they may well want it in the
+        // space — but say once, at the moment it lands, that it is not a model
+        // Grid can open and what to export instead.
+        const sourceModel = describeSourceModelType(fileData.mimeType, file.name);
+        if (sourceModel) {
+            this.grid.modules.get('core.ui')?.api?.showNotification?.(sourceModel.message, 9000);
+        }
+
         try {
             const modelUpAxis = getDefaultModelUpAxis(fileData.mimeType, file.name);
             const spawnPromise = Promise.resolve(entities.api.spawn('core:file', {

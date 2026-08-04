@@ -33,6 +33,30 @@ The goal is that a model imported from Blender is something you can open up, edi
 inside Grid using ordinary objects and components, and — in principle — export back to
 glTF.
 
+## Getting a model out of Blender
+
+Grid opens interchange formats — `glb`, `gltf`, `obj`, `stl`, `ply`, `fbx` — not
+authoring project files. A `.blend` is serialized Blender internal state whose layout
+tracks Blender's own data structures and changes between releases; opening one would mean
+reimplementing a large part of Blender. Grid recognises project files, keeps them as
+ordinary file objects, and names the export to run instead.
+
+Export **glTF 2.0** (`File → Export → glTF 2.0`), and prefer **`.glb`**: Grid stores one
+content-addressed blob per asset, so a `.gltf` with separate `.bin` and texture files
+arrives without its sidecars.
+
+Two things worth knowing about that export:
+
+- **+Y up** is Blender's default and is correct — leave it on. It is why glTF needs no
+  orientation correction while OBJ, STL, and PLY do.
+- Blender converts light power to candela and lux, which routinely exceeds Grid's
+  `intensity` maximum of 100. Unpack clamps and reports every light it clamped, so an
+  unpacked scene can be dimmer than authored.
+
+Custom properties on Blender objects become glTF `extras`, which the model graph reports
+per node. Node names come through, which is what lets a node path still resolve after you
+edit the model and export it again.
+
 ## Current behavior
 
 | Path | Result |

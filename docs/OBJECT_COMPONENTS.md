@@ -571,6 +571,18 @@ changes can keep parsed models and media alive.
 The `model` component attaches to an object and resolves a content-addressed
 model through `core.files` and the shared `core.assets` model loader. GLB/GLTF
 is preferred; OBJ, STL, PLY, and FBX use the formats already supported by GRID.
+
+A modelling application's own project file — `.blend`, `.ma`/`.mb`, `.max`,
+`.c4d`, `.skp` — is **not** one of those and never will be: these are
+serialized internal state whose layout tracks the application's own data
+structures and changes between releases, so opening one would mean
+reimplementing a large part of that application. GRID recognises them
+(`isSourceModelType` / `describeSourceModelType` in `files/FileTypeSupport.js`),
+still accepts them as ordinary file objects, and names the export to run
+instead — once when the file is dropped, and again if one is dropped onto a
+model asset slot or reaches the model parser. Prefer `.glb` over `.gltf` on
+export: GRID stores one content-addressed blob per asset, so a `.gltf` would
+arrive without its `.bin` and texture sidecars.
 Models load lazily, are cloned from a reference-counted cache, retain skeleton
 support, and are tagged for the existing selection/raycast path. The component
 can show or hide the imported model, choose Auto/Y-up/Z-up source orientation,
