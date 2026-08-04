@@ -593,6 +593,9 @@ test('inventory capture and placement round-trip video autoplay', async () => {
     const entities = new Map();
     const spawned = [];
     const commits = [];
+    const permissionChecks = [];
+    const notifications = [];
+    let allowDuplicate = false;
     const source = {
         id: 'autoplay-source',
         type: 'core:file',
@@ -606,6 +609,7 @@ test('inventory capture and placement round-trip video autoplay', async () => {
             volume: 0.4,
             showBezel: true,
             movementLocked: true,
+            childId: 'stable-world-child',
             owner: 'owner'
         },
         position: new THREE.Vector3(1, 2, 3),
@@ -633,7 +637,10 @@ test('inventory capture and placement round-trip video autoplay', async () => {
                 hasBlobFor: async () => true
             }
         }],
-        ['core.permissions', { api: { can: () => true } }],
+        ['core.permissions', { api: { can: (action) => {
+            permissionChecks.push(action);
+            return action !== 'entity:duplicate' || allowDuplicate;
+        } } }],
         ['core.spaces', {
             api: {
                 getActiveLayer: () => 0,
@@ -643,7 +650,7 @@ test('inventory capture and placement round-trip video autoplay', async () => {
         }],
         ['core.storage', { api: { saveFile: async () => true } }],
         ['core.users', { api: { getCurrentUser: () => ({ publicKey: 'owner' }) } }],
-        ['core.ui', { api: { showNotification: () => {} } }]
+        ['core.ui', { api: { showNotification: (message) => notifications.push(message) } }]
     ]);
     const inventory = new InventoryManager({
         modules: {
@@ -652,8 +659,40 @@ test('inventory capture and placement round-trip video autoplay', async () => {
         }
     });
 
+    const deniedCopy = await inventory.captureEntities([source.id], [], { keep: true });
+    assert.equal(deniedCopy, null);
+    assert.equal(entities.has(source.id), true);
+    assert.equal(inventory.items.length, 0);
+
+    allowDuplicate = true;
+    const copied = await inventory.captureEntities([source.id], [], { keep: true });
+    assert.equal(copied.captured, 1);
+    assert.equal(entities.has(source.id), true,
+        'copying into Inventory keeps the live world source');
+    assert.equal(inventory.items.length, 1);
+    assert.notEqual(inventory.items[0].cid, source.data.childId,
+        'a copied record gets an independent Inventory identity');
+    assert.deepEqual(permissionChecks, ['entity:duplicate', 'entity:duplicate']);
+    assert.equal(notifications.at(-1), 'Copied 1 item to Inventory');
+    await copied.undo();
+    assert.equal(inventory.items.length, 0);
+    assert.equal(entities.has(source.id), true);
+    await copied.redo();
+    assert.equal(inventory.items.length, 1);
+    assert.equal(entities.has(source.id), true);
+    const copiedAgain = await inventory.captureEntities([source.id], [], { keep: true });
+    assert.equal(inventory.items.length, 2);
+    assert.equal(new Set(inventory.items.map((item) => item.cid)).size, 2,
+        'repeated copies remain independently addressable');
+    await copiedAgain.undo();
+    assert.equal(inventory.items.length, 1,
+        'undoing the second copy leaves the first record intact');
+    await copied.undo();
+
     const capture = await inventory.captureEntities([source.id]);
     assert.equal(capture.captured, 1);
+    assert.deepEqual(permissionChecks,
+        ['entity:duplicate', 'entity:duplicate', 'entity:duplicate', 'entity:modify']);
     assert.equal(entities.has(source.id), false);
     assert.equal(inventory.items[0].autoplay, true);
     assert.equal(inventory.items[0].movementLocked, true);

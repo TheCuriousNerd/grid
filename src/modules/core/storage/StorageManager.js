@@ -1025,7 +1025,7 @@ export class StorageManager {
             allowSpaceCameraEffects: true,
             allowAuthoredCameras: false,
             allowCustomShaders: false,
-            inventoryCopyOnDragOut: false,
+            inventoryCopyOnDragOut: true,
             spawnImagesAndPdfsFlat: false,
             maximizeWindowsEdgeToEdge: false,
             confirmSingleObjectDelete: false,
