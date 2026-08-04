@@ -1017,6 +1017,8 @@ export class StorageManager {
             showThirdPersonTargetingReticle: true,
             cameraFov: 75,
             cameraMode: 'first',
+            viewMode: 'spatial',
+            flatlandViewHeight: 20,
             thirdPersonPositionOffset: { x: 0, y: 0, z: 4 },
             thirdPersonRotationOffset: { x: 0, y: 0, z: 0 },
             walkMode: false,

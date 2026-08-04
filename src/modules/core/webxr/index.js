@@ -577,8 +577,12 @@ export default {
         if (sceneModule?.api?.getCameraDirector?.()?.isNavigationSuspended?.()) {
             throw new Error('Exit the active authored camera before entering WebXR');
         }
+        const previousViewMode = sceneModule?.api?.getViewMode?.() || 'spatial';
         const previousCameraMode = sceneModule?.api?.getCameraMode?.() || 'first';
         const previousWalkMode = sceneModule?.api?.getWalkMode?.() === true;
+        if (previousViewMode === 'flatland') {
+            sceneModule?.api?.setViewMode?.('spatial', { persist: false });
+        }
         if (previousCameraMode !== 'first') {
             sceneModule?.api?.setCameraMode?.('first', { persist: false });
         }
@@ -599,6 +603,9 @@ export default {
             if (previousCameraMode !== 'first') {
                 sceneModule?.api?.setCameraMode?.(previousCameraMode, { persist: false });
             }
+            if (previousViewMode === 'flatland') {
+                sceneModule?.api?.setViewMode?.('flatland', { persist: false });
+            }
             return null;
         }
         try {
@@ -616,6 +623,7 @@ export default {
                 position: camera.position.clone(),
                 quaternion: camera.quaternion.clone(),
                 scale: camera.scale.clone(),
+                previousViewMode,
                 previousCameraMode,
                 previousWalkMode,
                 desiredWorldPosition: position,
@@ -630,6 +638,9 @@ export default {
             }
             if (previousCameraMode !== 'first') {
                 sceneModule?.api?.setCameraMode?.(previousCameraMode, { persist: false });
+            }
+            if (previousViewMode === 'flatland') {
+                sceneModule?.api?.setViewMode?.('flatland', { persist: false });
             }
             throw error;
         }
@@ -652,6 +663,9 @@ export default {
             scene.api?.resetMovement?.();
             if (state.previousCameraMode === 'third') {
                 scene.api?.setCameraMode?.('third', { persist: false });
+            }
+            if (state.previousViewMode === 'flatland') {
+                scene.api?.setViewMode?.('flatland', { persist: false });
             }
         }
         return true;

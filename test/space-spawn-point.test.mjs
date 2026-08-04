@@ -49,6 +49,18 @@ test('space spawn point captures the current camera pose in serializable degrees
         }
     });
     assert.deepEqual(thirdPersonCaptured, { x: 2, y: 1, z: 4, yaw: -45 });
+    const flatlandCaptured = captureSceneCameraSpawnPoint({
+        camera,
+        api: {
+            getViewMode: () => 'flatland',
+            getCameraMode: () => 'first',
+            getPlayerPose: () => ({
+                position: { x: -3, y: 2, z: 9 },
+                rotation: { y: THREE.MathUtils.degToRad(20) }
+            })
+        }
+    });
+    assert.deepEqual(flatlandCaptured, { x: -3, y: 2, z: 9, yaw: 20 });
     assert.equal(captureSceneCameraSpawnPoint({}), null);
 });
 

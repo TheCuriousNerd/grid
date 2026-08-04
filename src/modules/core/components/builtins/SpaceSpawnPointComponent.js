@@ -24,9 +24,11 @@ export function captureSceneCameraSpawnPoint(scene) {
     if (!camera?.position || !camera?.quaternion) return null;
     // Spawn points are restored by writing directly to scene.camera. In first
     // person that means the saved position must remain at eye height, even
-    // though getPlayerPose() returns a grounded body root in Walk Mode. Only
-    // third person needs to replace the offset camera with its player anchor.
-    const playerPose = scene?.api?.getCameraMode?.() === 'third'
+    // though getPlayerPose() returns a grounded body root in Walk Mode. Third
+    // person and Flatland replace an offset/overhead camera with their player
+    // anchor.
+    const playerPose = (scene?.api?.getViewMode?.() === 'flatland'
+        || scene?.api?.getCameraMode?.() === 'third')
         ? scene.api.getPlayerPose?.()
         : null;
     const posePosition = playerPose?.position;

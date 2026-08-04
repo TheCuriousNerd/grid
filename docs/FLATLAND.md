@@ -7,10 +7,9 @@ third-person user occupy the same layer, see the same entity positions, and
 continue to collaborate through the existing persistence, permissions, undo,
 and replication paths.
 
-This document is the design contract for the initial implementation. Sections
-that describe later presentation-policy and editing work are explicitly marked
-as follow-ups; they must not be treated as implemented APIs until the runtime
-and tests land.
+This document records the contract for the implemented initial runtime slice.
+Sections that describe later presentation-policy and editing work are
+explicitly marked as follow-ups and must not be treated as implemented APIs.
 
 ## Product contract
 
@@ -81,10 +80,10 @@ ordinary perspective navigation camera.
   maximum values.
 - Resize recomputes the frustum without changing the world scale at the center.
 
-Perspective-to-orthographic transitions use a short pose transition followed by
-a projection cut. The camera director already treats a mixed-projection blend
-as a cut; Flatland should preserve that typed-camera behavior rather than
-constructing an invalid hybrid projection.
+Perspective-to-orthographic transitions use a projection cut. The camera
+director already treats a mixed-projection blend as a cut; Flatland preserves
+that typed-camera behavior rather than constructing an invalid hybrid
+projection.
 
 An authored camera temporarily suspends the Flatland lens and object
 presentation. Releasing the authored camera resumes Flatland at the retained
