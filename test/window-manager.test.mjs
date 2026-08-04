@@ -1128,6 +1128,8 @@ test('managed windows expose an accessible desktop privacy toggle beside the 3D 
     const win = manager.create({ title: 'Panel' });
 
     assert.equal(win.privatePlacement, false);
+    assert.equal(win.privateBadge.style.display || '', '',
+        'the badge renderer leaves [hidden] in control of its visibility');
     const toggleIndex = win.header.children.indexOf(win.toggle3dBtn);
     assert.equal(win.header.children[toggleIndex + 1], win.privacyBtn,
         'the privacy toggle is immediately beside the 3D cube');

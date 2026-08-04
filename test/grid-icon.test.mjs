@@ -9,6 +9,7 @@ import {
 } from '../src/modules/core/ui/icons/IconManifest.js';
 import { GRID_ICON_NODES } from '../src/modules/core/ui/icons/icons.generated.js';
 import {
+    appendIconLabel,
     createGridIcon,
     gridIconName,
     hasGridIcon,
@@ -60,6 +61,10 @@ class FakeElement {
     replaceChildren(...children) {
         this.children = [...children];
         this.textContent = '';
+    }
+
+    append(...children) {
+        this.children.push(...children);
     }
 }
 
@@ -149,6 +154,28 @@ test('icon-only rendering centers known icons and clears the marker for text fal
     renderIconValue(button, 'grid:not-an-icon');
     assert.equal(button.classList.contains('has-grid-icon'), false);
     assert.equal(button.textContent, 'grid:not-an-icon');
+});
+
+test('icon layout helpers preserve the hidden state of controls and labels', () => {
+    const document = createFakeDocument();
+    const button = document.createElement('button');
+    button.hidden = true;
+    renderIconValue(button, 'grid:settings');
+
+    const label = document.createElement('span');
+    label.className = 'status-chip';
+    label.hidden = true;
+    appendIconLabel(label, 'lock', 'Private');
+
+    assert.equal(button.classList.contains('has-grid-icon'), true);
+    assert.equal(label.classList.contains('status-chip'), true);
+    assert.equal(label.classList.contains('grid-icon-label'), true);
+    assert.equal(label.style.display, undefined,
+        'the helper must not override [hidden] with an inline display value');
+
+    const styles = document.head.children[0].textContent;
+    assert.match(styles, /\.grid-icon-label\[hidden\]/);
+    assert.match(styles, /button\.has-grid-icon\[hidden\]/);
 });
 
 test('semantic tokens reject unknown names and round-trip known names', () => {

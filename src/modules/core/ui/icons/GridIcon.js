@@ -41,6 +41,7 @@ export function ensureGridIconStyles(targetDocument = globalThis.document) {
         .grid-icon { vertical-align: middle; }
         .grid-icon-label { display: inline-flex; align-items: center; gap: 0.5em; }
         button.has-grid-icon { display: inline-flex; align-items: center; justify-content: center; }
+        .grid-icon-label[hidden], button.has-grid-icon[hidden] { display: none; }
     `;
     targetDocument.head.appendChild(style);
 }
@@ -171,16 +172,17 @@ export function appendIconLabel(target, name, label, options = {}) {
     if (!target) return target;
     clearTarget(target);
     setTargetHasGridIcon(target, false);
+    if (target.classList?.add) target.classList.add('grid-icon-label');
+    else {
+        const classes = new Set(String(target.className || '').split(/\s+/).filter(Boolean));
+        classes.add('grid-icon-label');
+        target.className = [...classes].join(' ');
+    }
     const resolvedName = gridIconName(name) || name;
     const targetDocument = target.ownerDocument || globalThis.document;
     target.append(
         createGridIcon(resolvedName, { document: targetDocument, ...options }),
         createText(targetDocument, label ?? '')
     );
-    if (target.style) {
-        target.style.display = 'inline-flex';
-        target.style.alignItems = 'center';
-        target.style.gap = '0.5em';
-    }
     return target;
 }
