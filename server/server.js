@@ -311,6 +311,85 @@ export function isPrivateNetworkAddress(address = '') {
     return false;
 }
 
+export function parseDirectPeerAddress(value, defaultPort = 312) {
+    const raw = typeof value === 'string' ? value.trim() : '';
+    if (!raw || raw.length > 160) {
+        throw new Error('Enter a peer IP address');
+    }
+
+    let address = raw;
+    let port = defaultPort;
+    const bracketed = raw.match(/^\[([^\]]+)](?::(\d+))?$/);
+    if (bracketed) {
+        address = bracketed[1];
+        if (bracketed[2]) port = Number(bracketed[2]);
+    } else if (isIP(raw) === 0) {
+        const ipv4WithPort = raw.match(/^([^:]+):(\d+)$/);
+        if (!ipv4WithPort || isIP(ipv4WithPort[1]) !== 4) {
+            throw new Error('Enter a valid IPv4 or IPv6 address');
+        }
+        address = ipv4WithPort[1];
+        port = Number(ipv4WithPort[2]);
+    }
+
+    if (isIP(address) === 0) {
+        throw new Error('Enter a valid IPv4 or IPv6 address');
+    }
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+        throw new Error('Enter a valid peer port');
+    }
+    if (!isLoopbackAddress(address) && !isPrivateNetworkAddress(address)) {
+        throw new Error('Use a private LAN or Tailscale IP address');
+    }
+
+    const host = isIP(address) === 6 ? `[${address}]` : address;
+    return { address, port, target: `${host}:${port}` };
+}
+
+function directPeerIdentityRequestAllowed(req) {
+    const address = req?.socket?.remoteAddress;
+    if (!isLoopbackAddress(address) && !isPrivateNetworkAddress(address)) return false;
+    if (req.get?.('origin')) return false;
+    const forwarded = ['forwarded', 'x-forwarded-for', 'x-forwarded-host', 'x-forwarded-proto']
+        .some((name) => req?.headers?.[name] !== undefined);
+    if (forwarded) return false;
+    try {
+        parseDirectPeerAddress(req.get?.('host'));
+        return true;
+    } catch {
+        return false;
+    }
+}
+
+async function readDirectPeerIdentity({ address, port }) {
+    const host = isIP(address) === 6 ? `[${address}]` : address;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 3000);
+    timer.unref?.();
+    try {
+        const response = await fetch(`http://${host}:${port}/api/network/identity`, {
+            headers: { Accept: 'application/json' },
+            signal: controller.signal
+        });
+        const text = await response.text();
+        if (!response.ok) throw new Error('The address did not identify itself as a Grid peer');
+        if (text.length > 4096) throw new Error('The peer identity response was too large');
+        const identity = JSON.parse(text);
+        if (typeof identity?.machineId !== 'string'
+            || identity.machineId.length < 1
+            || identity.machineId.length > 128
+            || !/^[A-Za-z0-9._:-]+$/.test(identity.machineId)
+            || !Number.isInteger(identity.port)
+            || identity.port < 1
+            || identity.port > 65535) {
+            throw new Error('The address returned an invalid Grid peer identity');
+        }
+        return identity;
+    } finally {
+        clearTimeout(timer);
+    }
+}
+
 // Host headers Mobile access accepts, chosen so DNS rebinding stays dead
 // without an operator-managed allowlist:
 //   * A private-network literal IP involves no DNS at all, so there is
@@ -744,6 +823,25 @@ async function startServerLocked(
     });
     app.use(bodyParser.json({ limit: '50mb' }));
 
+    // Direct peer discovery is server-to-server only. It exposes only the
+    // opaque machine id and listening port needed to establish a mesh socket;
+    // browser Origins, forwarded requests, and public source/Host addresses
+    // are refused. The variables are filled before the server begins accepting
+    // requests, while declaring the route here keeps packaged static middleware
+    // from swallowing the private-network probe.
+    let machineId = null;
+    let p2pManager = null;
+    app.get('/api/network/identity', (req, res) => {
+        if (!directPeerIdentityRequestAllowed(req)) {
+            return res.status(403).json({ error: 'Grid peer identity is private-network only' });
+        }
+        if (!machineId || !p2pManager) {
+            return res.status(503).json({ error: 'Grid peer networking is still starting' });
+        }
+        res.set('Cache-Control', 'no-store');
+        return res.json({ machineId, port: p2pManager.serverPort });
+    });
+
     // Serve the built app (packaged Electron passes dist/). Loading over
     // http instead of file:// keeps the whole web platform available —
     // real Workers, fetch of wasm/font assets (pdf.js image decoding),
@@ -795,6 +893,47 @@ async function startServerLocked(
             isBuiltInLoopbackHostHeader(req.get('host'));
         return !!(localBrowser || localTool);
     };
+
+    app.post('/api/network/connections', async (req, res) => {
+        if (!isHostMachineWriteRequest(req)) {
+            return res.status(403).json({
+                error: 'Direct peer connections can only be started from this machine'
+            });
+        }
+
+        let requested;
+        try {
+            requested = parseDirectPeerAddress(req.body?.address);
+        } catch (error) {
+            return res.status(400).json({ error: error.message });
+        }
+        if (!p2pManager) {
+            return res.status(503).json({ error: 'Grid peer networking is still starting' });
+        }
+
+        try {
+            const identity = await readDirectPeerIdentity(requested);
+            const connected = await p2pManager.connectDirect(
+                requested.address,
+                identity.port,
+                identity.machineId
+            );
+            const host = isIP(requested.address) === 6
+                ? `[${requested.address}]`
+                : requested.address;
+            return res.json({
+                connected: true,
+                target: `${host}:${identity.port}`,
+                peerId: connected.peerId
+            });
+        } catch (error) {
+            const message = error?.name === 'AbortError'
+                ? 'Timed out while contacting that Grid peer'
+                : (error?.message || 'Could not connect to that Grid peer');
+            console.warn(`[P2P] Direct connection to ${requested.target} failed: ${message}`);
+            return res.status(502).json({ error: message });
+        }
+    });
 
     // Alpha feedback. The renderer never receives a GitHub or relay
     // credential over HTTP: this local route either forwards to a configured
@@ -4056,7 +4195,6 @@ async function startServerLocked(
     const clients = new Map();
 
     // Machine ID Persistence
-    let machineId;
     const MACHINE_ID_FILE = path.join(DATA_DIR, '.machine_id');
     try {
         if (fs.existsSync(MACHINE_ID_FILE)) {
@@ -4070,7 +4208,6 @@ async function startServerLocked(
     }
     console.log(`Machine ID: ${machineId}`);
 
-    let p2pManager;
     let shuttingDown = false;
     const stopP2P = () => {
         shuttingDown = true;
