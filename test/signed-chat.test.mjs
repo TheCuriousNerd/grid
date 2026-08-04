@@ -198,7 +198,7 @@ test('chat message authors expose standard user context menus', () => {
         ['View Profile', 'Customize Avatar']);
 });
 
-test('chat toggle is hidden only while the chat window is on the desktop', () => {
+test('chat toggle uses temporary widget visibility while the chat window is on the desktop', () => {
     const windows = new Set();
     const panel = new ChatPanel({
         modules: {
@@ -210,22 +210,28 @@ test('chat toggle is hidden only while the chat window is on the desktop', () =>
         hidden: false,
         querySelector: () => badge
     };
+    const temporaryVisibility = [];
+    panel._toggleWidget = {
+        setTemporarilyVisible(visible) { temporaryVisibility.push(visible); }
+    };
     const chatWindow = { kind: 'chat', entityId: null };
 
     panel._syncToggle();
     assert.equal(panel.toggleButton.hidden, false);
+    assert.deepEqual(temporaryVisibility, [true]);
 
     windows.add(chatWindow);
     panel._syncToggle();
-    assert.equal(panel.toggleButton.hidden, true);
+    assert.equal(panel.toggleButton.hidden, false, 'the manager controls the grouped launcher shell');
+    assert.deepEqual(temporaryVisibility, [true, false]);
 
     chatWindow.entityId = 'chat-anchor';
     panel._syncToggle();
-    assert.equal(panel.toggleButton.hidden, false);
+    assert.deepEqual(temporaryVisibility, [true, false, true]);
 
     windows.delete(chatWindow);
     panel._syncToggle();
-    assert.equal(panel.toggleButton.hidden, false);
+    assert.deepEqual(temporaryVisibility, [true, false, true, true]);
 });
 
 test('chat launcher retracts a placed chat window back to the desktop', async () => {
