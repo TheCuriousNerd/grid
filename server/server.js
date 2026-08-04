@@ -369,6 +369,7 @@ async function readDirectPeerIdentity({ address, port }) {
     try {
         const response = await fetch(`http://${host}:${port}/api/network/identity`, {
             headers: { Accept: 'application/json' },
+            redirect: 'error',
             signal: controller.signal
         });
         const text = await response.text();

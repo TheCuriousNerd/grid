@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -154,7 +155,11 @@ test('local Network API establishes a direct mesh connection by IP address', asy
     process.env.GRID_P2P_NO_UDP = 'true';
     let serverA = null;
     let serverB = null;
+    let redirectServer = null;
     t.after(async () => {
+        if (redirectServer) {
+            await new Promise((resolve) => redirectServer.close(resolve));
+        }
         await Promise.allSettled([closeServer(serverA), closeServer(serverB)]);
         await fs.rm(root, { recursive: true, force: true });
         if (previousNoUdp === undefined) delete process.env.GRID_P2P_NO_UDP;
@@ -181,6 +186,27 @@ test('local Network API establishes a direct mesh connection by IP address', asy
         () => p2pA.peers.size === 1 && p2pB.peers.size === 1,
         'direct connection did not form a mesh link'
     );
+
+    redirectServer = http.createServer((_request, redirectResponse) => {
+        redirectResponse.writeHead(302, {
+            Location: `http://127.0.0.1:${serverB.port}/api/network/identity`
+        });
+        redirectResponse.end();
+    });
+    await new Promise((resolve, reject) => {
+        redirectServer.once('error', reject);
+        redirectServer.listen(0, '127.0.0.1', resolve);
+    });
+    const redirectPort = redirectServer.address().port;
+    const redirectedProbe = await fetch(
+        `http://127.0.0.1:${serverA.port}/api/network/connections`,
+        {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ address: `127.0.0.1:${redirectPort}` })
+        }
+    );
+    assert.equal(redirectedProbe.status, 502, 'peer identity redirects must not be followed');
 
     const browserProbe = await fetch(
         `http://127.0.0.1:${serverB.port}/api/network/identity`,

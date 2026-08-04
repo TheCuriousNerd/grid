@@ -1199,7 +1199,8 @@ const BUILT_IN_HELP_PAGES = [
             (<strong>312</strong> by default). Everything else — the peer roster, chat, presence, file transfer —
             rides those server-to-server links.</p>
             <p>If broadcast discovery cannot cross a subnet, open <strong>Connections</strong> and enter the
-            other machine's private IP. Add <code>:port</code> when that Grid server is not listening on 312.
+            other machine's private IP. Add <code>:port</code> when that Grid server is not listening on 312;
+            wrap an IPv6 address in brackets when specifying its port, such as <code>[fd7a::8]:312</code>.
             Grid verifies that the address is another private-network Grid server before joining it to the mesh,
             and keeps retrying that direct link for the rest of the session.</p>
             <p>Both steps need to arrive, so a peer that never appears is usually a firewall dropping
