@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 
-import { P2PManager } from '../server/p2p.js';
+import { formatPeerWebSocketUrl, P2PManager } from '../server/p2p.js';
 import { startServer } from '../server/server.js';
 
 // UDP discovery dials a server on the beacon that first introduces it; every
@@ -22,6 +22,17 @@ async function waitFor(predicate, message, timeoutMs = 20_000) {
     }
     throw new Error(message);
 }
+
+test('mesh WebSocket URLs bracket IPv6 peer addresses', () => {
+    assert.equal(
+        formatPeerWebSocketUrl('fd7a:115c:a1e0::8', 312),
+        'ws://[fd7a:115c:a1e0::8]:312'
+    );
+    assert.equal(
+        formatPeerWebSocketUrl('192.168.1.42', 4312),
+        'ws://192.168.1.42:4312'
+    );
+});
 
 test('a dropped mesh link is rebuilt while the peer keeps broadcasting', async (t) => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), 'grid-mesh-recovery-'));

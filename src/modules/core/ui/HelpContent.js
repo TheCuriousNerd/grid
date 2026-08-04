@@ -1152,14 +1152,17 @@ const BUILT_IN_HELP_PAGES = [
             'traffic', 'bandwidth', 'clock', 'sync', 'probe', 'blocked', 'events', 'log', 'export',
             'firewall', 'windows', 'macos', 'administrator', 'admin', 'elevated', 'lan', 'local network',
             'discovery', 'broadcast', 'port', '31200', '312', 'netsh', 'defender', 'not showing up',
-            'cannot see', 'no peers', 'unreachable'],
+            'cannot see', 'no peers', 'unreachable', 'direct connection', 'ip address', 'tailscale'],
         html: `
             <p>After profile unlock, Grid connects to its configured backend for shared world state, chat,
             presence, file transfer coordination, and signaling. Press <kbd>N</kbd> to inspect connection health,
             nearby peers, and recent connections.</p>
             <h3>Network panel</h3>
             <ul>
-                <li>Review connection state, latency, jitter, packet loss, and reconnect status.</li>
+                <li><strong>Status</strong> shows connection state, latency, jitter, packet loss, peers, and
+                    reconnect status.</li>
+                <li><strong>Connections</strong> can link directly to a Grid server at a LAN or Tailscale IP
+                    address when broadcast discovery cannot reach it.</li>
                 <li>Ping a peer, enter one of their available layers, or retry a failed connection.</li>
                 <li>Open <strong>Diagnostics</strong> for the full picture.</li>
             </ul>
@@ -1195,6 +1198,11 @@ const BUILT_IN_HELP_PAGES = [
             broadcast on port <strong>31200</strong>, then link to each other over TCP on the Grid server port
             (<strong>312</strong> by default). Everything else — the peer roster, chat, presence, file transfer —
             rides those server-to-server links.</p>
+            <p>If broadcast discovery cannot cross a subnet, open <strong>Connections</strong> and enter the
+            other machine's private IP. Add <code>:port</code> when that Grid server is not listening on 312;
+            wrap an IPv6 address in brackets when specifying its port, such as <code>[fd7a::8]:312</code>.
+            Grid verifies that the address is another private-network Grid server before joining it to the mesh,
+            and keeps retrying that direct link for the rest of the session.</p>
             <p>Both steps need to arrive, so a peer that never appears is usually a firewall dropping
             <em>incoming</em> connections on one machine. The symptom is one-sided or total: you may see them
             while they cannot see you, or neither of you appears to the other. Grid retries and, if the machine

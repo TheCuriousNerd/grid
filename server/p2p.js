@@ -5,6 +5,7 @@ import { EventEmitter } from 'events';
 import os from 'os';
 import fs from 'fs';
 import path from 'path';
+import { isIP } from 'net';
 
 const BROADCAST_PORT = 31200;
 const BROADCAST_INTERVAL = 2000;
@@ -30,6 +31,12 @@ const MAX_MESH_PAYLOAD_BYTES = 8 * 1024 * 1024;
 // window are dropped instead. Kept short so legitimate identical
 // re-announcements (e.g. peer-joined after a reconnect) still get through.
 const CONTENT_DEDUP_TTL = 3000;
+const DIRECT_CONNECT_TIMEOUT_MS = 5000;
+
+export function formatPeerWebSocketUrl(address, port) {
+    const host = isIP(address) === 6 ? `[${address}]` : address;
+    return `ws://${host}:${port}`;
+}
 
 export class P2PManager extends EventEmitter {
     constructor(machineId, serverPort, dataDir) {
@@ -249,7 +256,7 @@ export class P2PManager extends EventEmitter {
         this.pruneInterval = setInterval(() => {
             const now = Date.now();
             for (const [key, record] of this.knownServers) {
-                if (now - record.lastSeen > 10000) { // 10s timeout
+                if (!record.direct && now - record.lastSeen > 10000) { // 10s timeout
                     console.log(`[P2P] Lost server: ${key}`);
                     this.knownServers.delete(key);
                     // We might also want to close the WS connection if it's still open,
@@ -294,13 +301,16 @@ export class P2PManager extends EventEmitter {
         // never ends — so after a grace period, dial anyway.
         const weDial = `${machineId}:${serverPort}` > `${this.machineId}:${this.serverPort}`;
         if (!record.downSince) record.downSince = Date.now();
-        const force = !weDial && Date.now() - record.downSince >= FALLBACK_DIAL_AFTER_MS;
+        const force = record.direct === true ||
+            (!weDial && Date.now() - record.downSince >= FALLBACK_DIAL_AFTER_MS);
 
         if (!record.redialing && (weDial || force)) {
             record.redialing = true;
-            console.log(force
-                ? `[P2P] ${peerId} has not dialed us; connecting from this side instead`
-                : `[P2P] Mesh link to ${peerId} is down, retrying`);
+            console.log(record.direct
+                ? `[P2P] Direct mesh link to ${peerId} is down, retrying`
+                : (force
+                    ? `[P2P] ${peerId} has not dialed us; connecting from this side instead`
+                    : `[P2P] Mesh link to ${peerId} is down, retrying`));
         }
         this._connectToPeer(record.address, serverPort, machineId, { force });
     }
@@ -353,6 +363,63 @@ export class P2PManager extends EventEmitter {
         return true;
     }
 
+    async connectDirect(address, port, remoteMachineId, {
+        timeoutMs = DIRECT_CONNECT_TIMEOUT_MS
+    } = {}) {
+        if (remoteMachineId === this.machineId && port === this.serverPort) {
+            throw new Error('That address belongs to this Grid server');
+        }
+
+        const attempt = this._connectToPeer(address, port, remoteMachineId, { force: true });
+        const ws = attempt?.ws;
+        if (!ws) throw new Error('Could not start the peer connection');
+        if (ws.readyState === WebSocket.OPEN) {
+            this._rememberDirectServer(address, port, remoteMachineId);
+            return { peerId: attempt.peerId, connected: true };
+        }
+
+        return await new Promise((resolve, reject) => {
+            let settled = false;
+            const finish = (error = null) => {
+                if (settled) return;
+                settled = true;
+                clearTimeout(timer);
+                ws.off('open', onOpen);
+                ws.off('error', onError);
+                ws.off('close', onClose);
+                if (error) reject(error);
+                else {
+                    this._rememberDirectServer(address, port, remoteMachineId);
+                    resolve({ peerId: attempt.peerId, connected: true });
+                }
+            };
+            const onOpen = () => finish();
+            const onError = () => finish(new Error('The peer refused the connection'));
+            const onClose = () => finish(new Error('The peer closed the connection'));
+            const timer = setTimeout(() => {
+                if (this.peers.get(attempt.peerId)?.ws === ws) {
+                    try { ws.terminate(); } catch {
+                        try { ws.close(); } catch { /* already closed */ }
+                    }
+                }
+                finish(new Error('The peer connection timed out'));
+            }, Math.max(250, Number(timeoutMs) || DIRECT_CONNECT_TIMEOUT_MS));
+            timer.unref?.();
+            ws.once('open', onOpen);
+            ws.once('error', onError);
+            ws.once('close', onClose);
+        });
+    }
+
+    _rememberDirectServer(address, port, machineId) {
+        this.knownServers.set(`${address}:${port}`, {
+            lastSeen: Date.now(),
+            info: { machineId, serverPort: port },
+            address,
+            direct: true
+        });
+    }
+
     _connectToPeer(address, port, remoteMachineId, { force = false } = {}) {
         // Deterministic Connection Strategy:
         // Only connect if remoteMachineId > localId OR (remoteMachineId == localId && remotePort > localPort)
@@ -368,17 +435,21 @@ export class P2PManager extends EventEmitter {
         // a dial in the other direction would connect fine.
         if (!force && remoteIdComposed <= localIdComposed) {
             // Let the other side initiate the connection
-            return;
+            return { status: 'deferred', peerId: remoteIdComposed, ws: null };
         }
 
         // Already have a live or pending link to this peer — don't stack
         // duplicate sockets (they duplicate every relayed message).
         const existing = this.peers.get(remoteIdComposed);
         if (existing && (existing.ws.readyState === WebSocket.OPEN || existing.ws.readyState === WebSocket.CONNECTING)) {
-            return;
+            return {
+                status: existing.ws.readyState === WebSocket.OPEN ? 'connected' : 'connecting',
+                peerId: remoteIdComposed,
+                ws: existing.ws
+            };
         }
 
-        const wsUrl = `ws://${address}:${port}`;
+        const wsUrl = formatPeerWebSocketUrl(address, port);
         console.log(`[P2P] Initiating connection to peer: ${wsUrl}`);
 
         const ws = new WebSocket(wsUrl, {
@@ -391,6 +462,7 @@ export class P2PManager extends EventEmitter {
         });
 
         this._handlePeerSocket(ws, address, port, remoteMachineId);
+        return { status: 'connecting', peerId: remoteIdComposed, ws };
     }
 
     // Handle incoming or outgoing peer socket

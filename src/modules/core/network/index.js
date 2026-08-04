@@ -524,6 +524,10 @@ export default {
             return this.manager.retryConnection() === true;
         },
 
+        async connectDirectPeer(address) {
+            return await this.manager.connectDirectPeer(address);
+        },
+
         getConnectionHealth() {
             return this.manager.connectionHealth;
         },

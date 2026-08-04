@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { webcrypto } from 'node:crypto';
 import { WebSocket } from 'ws';
 
-import { startServer } from '../server/server.js';
+import { parseDirectPeerAddress, startServer } from '../server/server.js';
 
 const WAIT_TIMEOUT_MS = 8_000;
 
@@ -119,6 +120,100 @@ async function closeServer(started) {
     await new Promise((resolve) => started.wss.close(resolve));
     await new Promise((resolve) => started.server.close(resolve));
 }
+
+test('direct peer addresses accept private IPs with an optional port', () => {
+    assert.deepEqual(parseDirectPeerAddress('192.168.1.42'), {
+        address: '192.168.1.42',
+        port: 312,
+        target: '192.168.1.42:312'
+    });
+    assert.deepEqual(parseDirectPeerAddress('100.64.0.8:4312'), {
+        address: '100.64.0.8',
+        port: 4312,
+        target: '100.64.0.8:4312'
+    });
+    assert.deepEqual(parseDirectPeerAddress('[fd7a:115c:a1e0::8]:312'), {
+        address: 'fd7a:115c:a1e0::8',
+        port: 312,
+        target: '[fd7a:115c:a1e0::8]:312'
+    });
+    assert.throws(() => parseDirectPeerAddress('grid-peer.local'), /valid IPv4 or IPv6/);
+    assert.throws(() => parseDirectPeerAddress('8.8.8.8'), /private LAN or Tailscale/);
+    assert.throws(() => parseDirectPeerAddress('192.168.1.42:70000'), /valid peer port/);
+});
+
+test('local Network API establishes a direct mesh connection by IP address', async (t) => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'grid-direct-mesh-'));
+    const dataA = path.join(root, 'server-a');
+    const dataB = path.join(root, 'server-b');
+    await fs.mkdir(dataA);
+    await fs.mkdir(dataB);
+    await fs.writeFile(path.join(dataA, '.machine_id'), 'direct-a');
+    await fs.writeFile(path.join(dataB, '.machine_id'), 'direct-b');
+
+    const previousNoUdp = process.env.GRID_P2P_NO_UDP;
+    process.env.GRID_P2P_NO_UDP = 'true';
+    let serverA = null;
+    let serverB = null;
+    let redirectServer = null;
+    t.after(async () => {
+        if (redirectServer) {
+            await new Promise((resolve) => redirectServer.close(resolve));
+        }
+        await Promise.allSettled([closeServer(serverA), closeServer(serverB)]);
+        await fs.rm(root, { recursive: true, force: true });
+        if (previousNoUdp === undefined) delete process.env.GRID_P2P_NO_UDP;
+        else process.env.GRID_P2P_NO_UDP = previousNoUdp;
+    });
+
+    const preferredPort = 32_000 + (process.pid % 8_000);
+    serverA = await startServer(preferredPort, dataA);
+    serverB = await startServer(serverA.port + 1, dataB);
+    const p2pA = await waitFor(() => serverA.getP2P(), 'server A P2P manager did not start');
+    const p2pB = await waitFor(() => serverB.getP2P(), 'server B P2P manager did not start');
+
+    const response = await fetch(`http://127.0.0.1:${serverA.port}/api/network/connections`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ address: `127.0.0.1:${serverB.port}` })
+    });
+    const payload = await response.json();
+    assert.equal(response.status, 200);
+    assert.equal(payload.connected, true);
+    assert.equal(payload.target, `127.0.0.1:${serverB.port}`);
+    assert.equal(payload.peerId, `direct-b:${serverB.port}`);
+    await waitFor(
+        () => p2pA.peers.size === 1 && p2pB.peers.size === 1,
+        'direct connection did not form a mesh link'
+    );
+
+    redirectServer = http.createServer((_request, redirectResponse) => {
+        redirectResponse.writeHead(302, {
+            Location: `http://127.0.0.1:${serverB.port}/api/network/identity`
+        });
+        redirectResponse.end();
+    });
+    await new Promise((resolve, reject) => {
+        redirectServer.once('error', reject);
+        redirectServer.listen(0, '127.0.0.1', resolve);
+    });
+    const redirectPort = redirectServer.address().port;
+    const redirectedProbe = await fetch(
+        `http://127.0.0.1:${serverA.port}/api/network/connections`,
+        {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ address: `127.0.0.1:${redirectPort}` })
+        }
+    );
+    assert.equal(redirectedProbe.status, 502, 'peer identity redirects must not be followed');
+
+    const browserProbe = await fetch(
+        `http://127.0.0.1:${serverB.port}/api/network/identity`,
+        { headers: { Origin: 'https://example.com' } }
+    );
+    assert.equal(browserProbe.status, 403, 'a browser origin cannot probe peer identity');
+});
 
 test('LAN mesh routes pings and stale-id layer messages by stable public key', async (t) => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), 'grid-mesh-routing-'));
