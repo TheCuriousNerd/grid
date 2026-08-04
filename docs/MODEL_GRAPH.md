@@ -202,9 +202,20 @@ shared lease. Attachable by hand today.
 **Done — unpack planning.** `ModelUnpackPlan.planModelUnpack` turns a graph into a prefab
 v2 definition plus the warnings to show first, or refuses with a count. Adds `core:group`.
 
-**Next — running the plan.** A permission-gated action that places the planned definition
-and removes the source object as one undo entry. This is the piece that makes unpack
-reachable from the UI; the placement machinery it needs already exists in the prefab path.
+**Done — running the plan.** `core.ui.api.replaceEntityWithGraph` swaps one object for a
+whole graph as a single undo entry, restoring the original if the spawn fails.
+`core.inventory.api.buildPrefabRecords` builds placeable records for a definition made on
+the fly. `core.assets.api.unpackModelObject` orchestrates the three steps, and the
+`unpack` console command drives it:
+
+```text
+unpack --preview          # object count and warnings, changes nothing
+unpack                    # unpack the selected object
+unpack <objectId> --depth 1
+```
+
+**Next — a context-menu entry.** `unpack` is reachable from the console today; the
+right-click action on an object holding a Model component is not wired yet.
 
 **Next — the model graph inspector.** The parsed hierarchy as a tree, with node kinds,
 counts, materials, clips, and which nodes are islands and why.

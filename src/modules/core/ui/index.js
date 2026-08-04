@@ -423,6 +423,13 @@ const CoreUI = {
                 sourceEntityId, records, historyLabel);
         },
 
+        // The IDs of the objects the user currently has selected, in selection
+        // order. IDs only: the live entities and their selection helpers stay
+        // inside WorldInteractions.
+        getSelectedObjectIds() {
+            return [...(this.worldInteractions?.selection?.keys?.() || [])];
+        },
+
         // A sanitized snapshot of persistent entities in the active world.
         // No arbitrary entity data, window params, file manifests, or inactive
         // layer records cross this generic module-facing boundary.
