@@ -1298,6 +1298,27 @@ export class ObjectTemplateManager {
         return into;
     }
 
+    /**
+     * Build placeable entity records from a definition that is not in the
+     * library, without spawning anything.
+     *
+     * A model unpack produces a definition on the fly and needs it placed as a
+     * replacement for an existing object rather than as a new placement, so it
+     * needs the records rather than the spawn. Everything the ordinary
+     * placement path does still happens here: installed-type and local-blob
+     * preflight, fresh world/component/action IDs, reference remapping,
+     * parent-first world-matrix composition, and asset manifests rebound to the
+     * destination space.
+     */
+    async buildRecords(definition, position = null, options = {}) {
+        const normalized = normalizePrefabDefinition(definition);
+        if (!normalized) throw new Error('That object graph is not a valid Prefab definition');
+        return await this._instantiateDefinition(normalized, position, {
+            ...options,
+            returnRecords: true
+        });
+    }
+
     async instantiate(id, position = null, options = {}) {
         let template = this.get(id);
         if (!template) throw new Error('That Prefab is no longer available');

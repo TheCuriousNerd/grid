@@ -415,6 +415,14 @@ const CoreUI = {
             return this.worldInteractions.spawnEntityGraphFromData(records, historyLabel);
         },
 
+        // Swap one object for a whole graph as a single undo entry, restoring
+        // the original if the graph cannot be placed. Unpacking a model into
+        // objects is the first caller.
+        replaceEntityWithGraph(sourceEntityId, records, historyLabel = 'unpack') {
+            return this.worldInteractions.replaceEntityWithGraph(
+                sourceEntityId, records, historyLabel);
+        },
+
         // A sanitized snapshot of persistent entities in the active world.
         // No arbitrary entity data, window params, file manifests, or inactive
         // layer records cross this generic module-facing boundary.
