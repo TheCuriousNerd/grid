@@ -772,26 +772,40 @@ test('Space Map separates loaded composition from layer loading controls', async
     const overlays = [];
     const reordered = [];
     const runtimeChanges = [];
+    const layerEntries = [];
+    let contextType = 'personal';
     const layers = [
         {
             id: 0, name: 'Home', spaceId: 'home', active: true,
-            running: true, retained: false, overlay: false, priority: 3
+            loaded: true, running: true, retained: false, overlay: false, priority: 3
         },
         {
             id: 2, name: 'Studio', spaceId: 'studio', active: false,
-            running: true, retained: true, overlay: false, priority: 2
+            loaded: true, running: true, retained: true, overlay: false, priority: 2
+        },
+        {
+            id: 3, name: 'Workbench', spaceId: 'workbench', active: false,
+            loaded: true, running: false, retained: false, overlay: false, priority: 1
         },
         {
             id: 4, name: 'Archive', spaceId: null, active: false,
-            running: false, retained: false, overlay: false, priority: 1
+            loaded: false, running: false, retained: false, overlay: false, priority: 0
         }
     ];
     const spaces = {
         api: {
             getActiveLayer: () => 0,
-            getContext: () => ({ type: 'personal' }),
+            getContext: () => ({ type: contextType }),
             getSpaceComponents: () => [],
             listLayers: () => layers,
+            async switchLayer(layerId) {
+                layerEntries.push({ context: contextType, layerId });
+                return true;
+            },
+            async returnHome(layerId) {
+                layerEntries.push({ context: contextType, layerId });
+                return true;
+            },
             async setLayerOverlay(layerId, enabled) {
                 overlays.push({ layerId, enabled });
                 return true;
@@ -859,6 +873,26 @@ test('Space Map separates loaded composition from layer loading controls', async
     assert.ok(layerButtons.some(({ textContent }) => textContent === 'Unload'));
     assert.ok(layerButtons.some(({ textContent }) => textContent === 'Load'));
     assert.equal(layerButtons.some(({ textContent }) => textContent === 'Clear'), false);
+    const enterButtons = layerButtons.filter(({ dataset }) => dataset.layerEnterId);
+    assert.deepEqual(enterButtons.map(({ dataset }) => Number(dataset.layerEnterId)), [2, 3],
+        'inactive loaded layers are enterable even when their runtimes are not running');
+    assert.equal(enterButtons[0].title, 'Enter Studio');
+    assert.equal(enterButtons[0].getAttribute('aria-label'), 'Enter Studio, Layer 2');
+    await enterButtons[0].onclick();
+    assert.deepEqual(layerEntries, [{ context: 'personal', layerId: 2 }]);
+
+    contextType = 'plaza';
+    const plazaLayerRoot = document.createElement('div');
+    spaceMap._renderLayersTab(plazaLayerRoot, spaces);
+    const plazaEnter = findAllByTag(plazaLayerRoot, 'button')
+        .find(({ dataset }) => dataset.layerEnterId === '2');
+    await plazaEnter.onclick();
+    assert.deepEqual(layerEntries, [
+        { context: 'personal', layerId: 2 },
+        { context: 'plaza', layerId: 2 }
+    ], 'entering a loaded layer from Plaza returns to that personal layer');
+    contextType = 'personal';
+
     await keepLoadedButton.onclick();
     assert.deepEqual(runtimeChanges, [{ layerId: 0, loaded: true }]);
     await layerButtons.find(({ textContent }) => textContent === 'Unload').onclick();
@@ -883,6 +917,11 @@ test('Space Map separates loaded composition from layer loading controls', async
         .map(({ title }) => title)
         .filter((title) => ['Cards', 'Compact list', 'Grid'].includes(title));
     assert.deepEqual(viewTitles, ['Cards', 'Compact list', 'Grid']);
+
+    spaceMap._injectStyles();
+    const styles = document.getElementById('space-map-styles')?.textContent || '';
+    assert.match(styles, /\.sm-layer-enter:hover \.sm-layer-enter-number[^}]*opacity: 0/s);
+    assert.match(styles, /\.sm-layer-enter:hover \.sm-layer-enter-icon[^}]*opacity: 1/s);
 });
 
 test('Space Map Map tab separates local layers from accessible network layers', async (t) => {
