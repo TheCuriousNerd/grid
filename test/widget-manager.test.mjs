@@ -268,6 +268,10 @@ test('kind ownership rejects collisions and disposers are token-aware', (t) => {
 test('widget handles show, collapse, and move while persisting layout', (t) => {
     const harness = createHarness(t);
     const manager = initManager(harness);
+    assert.equal(manager.layer.parentNode, harness.document.body,
+        'screen-space widgets use a body-level layer above desktop windows');
+    assert.match(harness.document.getElementById('grid-widget-styles').textContent,
+        /position:\s*fixed;[\s\S]*z-index:\s*9999;/);
 
     manager.registerKind(
         'example:controls',
@@ -437,8 +441,38 @@ test('dropping one circular widget onto another creates a persistent inward-open
     assert.equal(member.el.classList.contains('grid-widget--group-member'), true);
     assert.equal(member.el.inert, true, 'closed group members leave the tab order');
     assert.equal(lead.el.dataset.groupDirection, 'up', 'a bottom group opens toward the center');
-    assert.equal(lead._groupPreview.children.length, 1, 'the face previews its member icon');
+    assert.equal(lead._groupPreview, undefined, 'the group face has no corner icon mosaic');
     assert.deepEqual(harness.storage.get(WIDGET_LAYOUT_KEY)['circle-b'].groupLeadId, 'circle-a');
+
+    lead.setCornerSlot({ corner: 'bottom-right', axis: 'horizontal', index: 1 });
+    assert.equal(lead.el.dataset.groupDirection, 'up', 'a bottom-corner group opens upward');
+    lead.setCornerSlot({ corner: 'top-left', axis: 'horizontal', index: 1 });
+    assert.equal(lead.el.dataset.groupDirection, 'down', 'a top-corner group opens downward');
+    lead.setCornerSlot({ corner: 'bottom-right', axis: 'vertical', index: 1 });
+    assert.equal(lead.el.dataset.groupDirection, 'up', 'the vertical default does not depend on slot axis');
+
+    const blocker = manager.create({
+        id: 'circle-c',
+        kind: 'example:circle',
+        params: { label: 'C' }
+    });
+    blocker.setCornerSlot({ corner: 'bottom-right', axis: 'vertical', index: 2 }, {
+        avoidOccupied: false
+    });
+    manager._layoutGroup(lead);
+    assert.equal(lead.el.dataset.groupDirection, 'left',
+        'an occupied slot above a right corner makes the group open leftward');
+
+    lead.setCornerSlot({ corner: 'top-left', axis: 'vertical', index: 1 });
+    blocker.setCornerSlot({ corner: 'top-left', axis: 'vertical', index: 2 }, {
+        avoidOccupied: false
+    });
+    manager._layoutGroup(lead);
+    assert.equal(lead.el.dataset.groupDirection, 'right',
+        'an occupied slot below a left corner makes the group open rightward');
+    blocker.setVisible(false);
+    manager._layoutGroup(lead);
+    assert.equal(lead.el.dataset.groupDirection, 'down', 'hidden widgets do not occupy expansion slots');
 
     lead.setPosition(20, 276);
     assert.equal(lead.el.dataset.groupDirection, 'right');
@@ -516,6 +550,85 @@ test('regrouping a dragged lead persists every member under the new lead', (t) =
     assert.equal(firstLead.groupLeadId, nextLead.id);
     assert.equal(member.groupLeadId, nextLead.id);
     assert.equal(harness.storage.get(WIDGET_LAYOUT_KEY)[member.id].groupLeadId, nextLead.id);
+});
+
+test('a temporarily hidden group lead promotes the next available member without rewriting the group', (t) => {
+    const harness = createHarness(t);
+    const manager = initManager(harness);
+    manager.layer.getBoundingClientRect = () => ({ left: 0, top: 0, width: 800, height: 600 });
+    manager.registerKind('example:temporary-group', ({ label }) => {
+        const button = harness.document.createElement('button');
+        button.textContent = label;
+        return {
+            chrome: 'bare',
+            content: button,
+            width: 48,
+            ariaLabel: label,
+            cornerSnapping: { size: 48, gap: 10, edge: 20 }
+        };
+    }, {
+        owner: 'ext.temporary-group',
+        singleton: false
+    });
+
+    const lead = manager.create({
+        id: 'temporary-lead',
+        kind: 'example:temporary-group',
+        params: { label: 'Lead' }
+    });
+    const first = manager.create({
+        id: 'temporary-first',
+        kind: 'example:temporary-group',
+        params: { label: 'First' }
+    });
+    const second = manager.create({
+        id: 'temporary-second',
+        kind: 'example:temporary-group',
+        params: { label: 'Second' }
+    });
+    lead.setPosition(376, 530);
+    first.setPosition(376, 530);
+    second.setPosition(376, 530);
+    assert.equal(manager.groupWidgets(first.id, lead.id), true);
+    assert.equal(manager.groupWidgets(second.id, lead.id), true);
+
+    lead.setTemporarilyVisible(false);
+    assert.equal(lead.visible, true, 'temporary absence does not change saved visibility');
+    assert.equal(lead.temporarilyHidden, true);
+    assert.equal(lead.el.hidden, true);
+    assert.equal(first.el.hidden, false);
+    assert.equal(first.el.classList.contains('grid-widget--group-lead'), true);
+    assert.equal(first.el.classList.contains('grid-widget--group-member'), false);
+    assert.equal(second.el.classList.contains('grid-widget--group-member'), true);
+    assert.equal(first.groupLeadId, lead.id);
+    assert.equal(second.groupLeadId, lead.id);
+    assert.equal(harness.storage.get(WIDGET_LAYOUT_KEY)[lead.id].visible, true);
+    assert.equal(harness.storage.get(WIDGET_LAYOUT_KEY)[first.id].groupLeadId, lead.id);
+    assert.equal(harness.storage.get(WIDGET_LAYOUT_KEY)[second.id].groupLeadId, lead.id);
+
+    first.el.listeners.get('mouseenter')[0]();
+    assert.equal(first.el.classList.contains('grid-widget--group-open'), true);
+    assert.equal(second.el.classList.contains('grid-widget--group-open'), true,
+        'remaining members still expand from the promoted face');
+    manager._closeGroup(lead);
+
+    second.setTemporarilyVisible(false);
+    assert.equal(first.el.classList.contains('grid-widget--group-lead'), false);
+    assert.equal(first.el.classList.contains('grid-widget--group-member'), false);
+    assert.equal(first.el.inert, false, 'the sole available member behaves as a standalone widget');
+
+    first.setPosition(220, 240);
+    assert.equal(lead.x, 220, 'dragging the promoted face moves the logical group lead');
+    assert.equal(first.x, 220);
+    assert.equal(second.x, 220);
+    assert.equal(first.groupLeadId, lead.id, 'moving the promoted face preserves membership');
+
+    second.setTemporarilyVisible(true);
+    lead.setTemporarilyVisible(true);
+    assert.equal(lead.el.hidden, false);
+    assert.equal(lead.el.classList.contains('grid-widget--group-lead'), true);
+    assert.equal(first.el.classList.contains('grid-widget--group-member'), true);
+    assert.equal(second.el.classList.contains('grid-widget--group-member'), true);
 });
 
 test('ungrouping a free group near the right edge spaces members inward', (t) => {

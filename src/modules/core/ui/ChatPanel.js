@@ -380,7 +380,7 @@ export class ChatPanel {
             // useful by retracting that singleton surface back to the desktop
             // instead of focusing a composer that may be off-camera.
             const restoring = existing.toggle3D();
-            if (this.toggleButton) this.toggleButton.hidden = true;
+            this._setToggleTemporarilyVisible(false);
             void Promise.resolve(restoring).finally(() => {
                 const desktop = this._findWindow();
                 if (desktop && !desktop.entityId) {
@@ -1194,12 +1194,20 @@ export class ChatPanel {
     _syncToggle() {
         if (!this.toggleButton) return;
         const chatWindow = this._findWindow();
-        this.toggleButton.hidden = Boolean(chatWindow && !chatWindow.entityId);
+        this._setToggleTemporarilyVisible(!chatWindow || !!chatWindow.entityId);
         const count = [...this.unread.values()].reduce((sum, value) => sum + value, 0);
         const badge = this.toggleButton.querySelector('.chat-unread');
         if (!badge) return;
         badge.hidden = count === 0;
         badge.textContent = count > 99 ? '99+' : String(count);
+    }
+
+    _setToggleTemporarilyVisible(visible) {
+        if (this._toggleWidget?.setTemporarilyVisible) {
+            this._toggleWidget.setTemporarilyVisible(visible);
+        } else if (this.toggleButton) {
+            this.toggleButton.hidden = !visible;
+        }
     }
 
     _injectStyles() {

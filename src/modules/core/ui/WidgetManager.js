@@ -20,7 +20,6 @@ const CORNER_NAMES = Object.freeze([
 ]);
 const VALID_CORNERS = new Set(CORNER_NAMES);
 const VALID_CORNER_AXES = new Set(['horizontal', 'vertical']);
-const GROUP_PREVIEW_LIMIT = 4;
 const GROUP_CLOSE_DELAY = 140;
 
 function definedMerge(...sources) {
@@ -480,10 +479,12 @@ export class WidgetManager {
             groupLeadId,
             movementLocked,
             visible,
+            temporarilyHidden: false,
             collapsed,
             show: () => this.setVisible(id, true),
             hide: () => this.setVisible(id, false),
             toggle: () => this.toggle(id),
+            setTemporarilyVisible: (next) => this.setTemporarilyVisible(id, next),
             expand: () => this.setCollapsed(id, false),
             collapse: () => this.setCollapsed(id, true),
             setVisible: (next) => this.setVisible(id, next),
@@ -608,13 +609,36 @@ export class WidgetManager {
         const widget = this.get(id);
         if (!widget) return false;
         const next = visible !== false;
+        const groupRoot = this._groupRoot(widget);
+        const grouped = !!widget.groupLeadId || this._groupMembers(groupRoot).length > 0;
+        if (grouped) this._closeGroup(groupRoot);
         widget.visible = next;
-        widget.el.hidden = !next;
-        widget.el.setAttribute('aria-hidden', next ? 'false' : 'true');
+        this._applyWidgetVisibility(widget);
+        if (grouped) this._refreshGroupLead(groupRoot);
         if (persist) this._persist(widget);
         if (notify) {
             widget._options.onVisibilityChange?.(next, widget);
             this.grid.modules.emit?.('widget:visibility-changed', { id, visible: next });
+        }
+        return true;
+    }
+
+    setTemporarilyVisible(id, visible, { notify = true } = {}) {
+        const widget = this.get(id);
+        if (!widget) return false;
+        const next = visible !== false;
+        if (widget.temporarilyHidden === !next) return true;
+        const groupRoot = this._groupRoot(widget);
+        const grouped = !!widget.groupLeadId || this._groupMembers(groupRoot).length > 0;
+        if (grouped) this._closeGroup(groupRoot);
+        widget.temporarilyHidden = !next;
+        this._applyWidgetVisibility(widget);
+        if (grouped) this._refreshGroupLead(groupRoot);
+        if (notify) {
+            this.grid.modules.emit?.('widget:temporary-visibility-changed', {
+                id,
+                visible: next
+            });
         }
         return true;
     }
@@ -681,6 +705,16 @@ export class WidgetManager {
     } = {}) {
         const widget = this.get(id);
         if (!widget || !Number.isFinite(x) || !Number.isFinite(y)) return false;
+        const movementRoot = this._groupMovementRoot(widget);
+        if (detachGroup && movementRoot !== widget) {
+            return this.setPosition(movementRoot.id, x, y, {
+                persist,
+                notify,
+                detachCorner,
+                detachGroup: false,
+                propagateGroup
+            });
+        }
         if (detachGroup && widget.groupLeadId) {
             this.ungroupWidget(id, { persist, notify, arrange: false });
         }
@@ -693,6 +727,16 @@ export class WidgetManager {
         }
         this._mount(widget);
         const groupMembers = propagateGroup ? this._groupMembers(widget) : [];
+        for (const member of groupMembers) {
+            if (member.x === widget.x && member.y === widget.y) continue;
+            this.setPosition(member.id, widget.x, widget.y, {
+                persist: false,
+                notify: false,
+                detachCorner: true,
+                detachGroup: false,
+                propagateGroup: false
+            });
+        }
         if (groupMembers.length) this._layoutGroup(widget);
         if (widget.el.classList.contains('grid-widget--dragging')) {
             this._updateGroupDropTarget(widget);
@@ -712,15 +756,20 @@ export class WidgetManager {
     }
 
     setCornerSlot(id, slot, { persist = true, notify = true, avoidOccupied = true } = {}) {
-        const widget = this.get(id);
+        let widget = this.get(id);
+        const movementRoot = this._groupMovementRoot(widget);
+        if (movementRoot && movementRoot !== widget) widget = movementRoot;
+        const resolvedId = widget?.id;
         let next = normalizeCornerSlot(slot);
         if (!widget || !next || !widget._options.cornerSnapping) return false;
-        if (widget.groupLeadId) this.ungroupWidget(id, { persist: false, notify, arrange: false });
+        if (widget.groupLeadId) {
+            this.ungroupWidget(resolvedId, { persist: false, notify, arrange: false });
+        }
         if (avoidOccupied) next = this._nextOpenCornerSlot(widget, next);
         const position = this._cornerSlotPosition(widget, next);
         if (!position) return false;
         widget.cornerSlot = next;
-        this.setPosition(id, position.x, position.y, {
+        this.setPosition(resolvedId, position.x, position.y, {
             persist: false,
             notify: false,
             detachCorner: false
@@ -732,7 +781,7 @@ export class WidgetManager {
         }
         if (notify) {
             this.grid.modules.emit?.('widget:corner-slot-changed', {
-                id,
+                id: resolvedId,
                 cornerSlot: { ...next },
                 x: widget.x,
                 y: widget.y
@@ -747,7 +796,9 @@ export class WidgetManager {
         notify = true,
         grouping = false
     } = {}) {
-        const widget = this.get(id);
+        let widget = this.get(id);
+        const movementRoot = this._groupMovementRoot(widget);
+        if (movementRoot && movementRoot !== widget) widget = movementRoot;
         if (!widget || !widget._options.cornerSnapping
             || !Number.isFinite(widget.x) || !Number.isFinite(widget.y)) return false;
 
@@ -786,7 +837,11 @@ export class WidgetManager {
         candidates.sort((a, b) => a.distance - b.distance);
         const nearest = candidates[0];
         if (!nearest || nearest.distance > threshold) return false;
-        return this.setCornerSlot(id, nearest.slot, { avoidOccupied: false, persist, notify });
+        return this.setCornerSlot(widget.id, nearest.slot, {
+            avoidOccupied: false,
+            persist,
+            notify
+        });
     }
 
     setMovementLocked(id, locked, { persist = true, notify = true } = {}) {
@@ -1083,6 +1138,44 @@ export class WidgetManager {
         );
     }
 
+    _groupRoot(widget) {
+        if (!widget) return null;
+        return widget.groupLeadId ? (this.get(widget.groupLeadId) || widget) : widget;
+    }
+
+    _isWidgetPresented(widget) {
+        return !!widget && widget.visible && !widget.temporarilyHidden;
+    }
+
+    _groupPresentation(root) {
+        const logicalRoot = this._groupRoot(root);
+        if (!logicalRoot) return { root: null, lead: null, members: [], items: [] };
+        const items = [
+            logicalRoot,
+            ...this._groupMembers(logicalRoot).filter((widget) => this._isGroupable(widget))
+        ];
+        const presented = items.filter((widget) => this._isWidgetPresented(widget));
+        return {
+            root: logicalRoot,
+            lead: presented[0] || null,
+            members: presented.slice(1),
+            items
+        };
+    }
+
+    _groupMovementRoot(widget) {
+        const root = this._groupRoot(widget);
+        if (!root || root === widget) return widget;
+        return this._groupPresentation(root).lead === widget ? root : widget;
+    }
+
+    _applyWidgetVisibility(widget) {
+        if (!widget) return;
+        const visible = this._isWidgetPresented(widget);
+        widget.el.hidden = !visible;
+        widget.el.setAttribute('aria-hidden', visible ? 'false' : 'true');
+    }
+
     _syncGroups() {
         for (const widget of this.widgets.values()) {
             if (!widget.groupLeadId) continue;
@@ -1091,38 +1184,37 @@ export class WidgetManager {
                 this._clearGroupPresentation(widget);
                 continue;
             }
-            widget.el.classList.toggle('grid-widget--group-member', true);
-            widget.el.dataset.widgetGroup = lead.id;
         }
-        for (const widget of this.widgets.values()) this._refreshGroupLead(widget);
+        for (const widget of this.widgets.values()) {
+            if (!widget.groupLeadId && this._groupMembers(widget).length) {
+                this._refreshGroupLead(widget);
+            }
+        }
     }
 
-    _refreshGroupLead(lead) {
-        const members = this._groupMembers(lead).filter((member) => this._isGroupable(member));
-        const isLead = members.length > 0;
-        lead.el.classList.toggle('grid-widget--group-lead', isLead);
-        if (!isLead) {
-            delete lead.el.dataset.groupDirection;
-            lead.el.removeAttribute?.('aria-haspopup');
-            lead.el.removeAttribute?.('aria-expanded');
-            lead._groupPeek?.remove();
-            lead._groupPreview?.remove();
-            lead._groupPeek = null;
-            lead._groupPreview = null;
-            return;
+    _refreshGroupLead(widget) {
+        const presentation = this._groupPresentation(widget);
+        const { root, lead, members, items } = presentation;
+        if (!root) return;
+        for (const item of items) {
+            this._clearGroupPresentation(item);
+            this._applyWidgetVisibility(item);
         }
+        if (!lead || !members.length) return;
+        lead.el.classList.toggle('grid-widget--group-lead', true);
         lead.el.setAttribute('aria-haspopup', 'true');
         lead.el.setAttribute('aria-expanded', 'false');
-        this._layoutGroup(lead);
-        this._renderGroupDecorations(lead, members);
+        this._layoutGroup(root);
+        this._renderGroupDecoration(lead);
     }
 
-    _layoutGroup(lead) {
-        const members = this._groupMembers(lead);
-        if (!members.length) return;
-        const direction = this._groupDirection(lead);
+    _layoutGroup(widget) {
+        const presentation = this._groupPresentation(widget);
+        const { root, lead, members } = presentation;
+        if (!root || !lead || !members.length) return;
+        const direction = this._groupDirection(root);
         lead.el.dataset.groupDirection = direction;
-        const config = this._cornerConfig(lead);
+        const config = this._cornerConfig(root);
         const vector = {
             left: [-1, 0],
             right: [1, 0],
@@ -1133,7 +1225,7 @@ export class WidgetManager {
         members.forEach((member, index) => {
             member.el.inert = !lead.el.classList.contains('grid-widget--group-open');
             member.el.classList.toggle('grid-widget--group-member', true);
-            member.el.dataset.widgetGroup = lead.id;
+            member.el.dataset.widgetGroup = root.id;
             member.el.dataset.groupDirection = direction;
             member.el.style.setProperty?.('--widget-group-x', `${vector[0] * step * (index + 1)}px`);
             member.el.style.setProperty?.('--widget-group-y', `${vector[1] * step * (index + 1)}px`);
@@ -1141,9 +1233,9 @@ export class WidgetManager {
             // the state inspectable there while setProperty serves browsers.
             member.el.style['--widget-group-x'] = `${vector[0] * step * (index + 1)}px`;
             member.el.style['--widget-group-y'] = `${vector[1] * step * (index + 1)}px`;
-            if (Number.isFinite(lead.x) && Number.isFinite(lead.y)
-                && (member.x !== lead.x || member.y !== lead.y)) {
-                this.setPosition(member.id, lead.x, lead.y, {
+            if (Number.isFinite(root.x) && Number.isFinite(root.y)
+                && (member.x !== root.x || member.y !== root.y)) {
+                this.setPosition(member.id, root.x, root.y, {
                     persist: false,
                     notify: false,
                     detachCorner: true,
@@ -1156,10 +1248,9 @@ export class WidgetManager {
 
     _groupDirection(lead) {
         const corner = lead.cornerSlot?.corner;
-        if (corner && lead.cornerSlot.axis === 'vertical') {
-            return corner.startsWith('bottom') ? 'up' : 'down';
-        }
-        if (corner && lead.cornerSlot.axis === 'horizontal') {
+        if (corner) {
+            const vertical = corner.startsWith('bottom') ? 'up' : 'down';
+            if (this._groupDirectionHasSpace(lead, vertical)) return vertical;
             return corner.endsWith('right') ? 'left' : 'right';
         }
         const { width, height } = this._layerSize();
@@ -1175,7 +1266,58 @@ export class WidgetManager {
         return nearest[0];
     }
 
-    _renderGroupDecorations(lead, members) {
+    _groupDirectionHasSpace(lead, direction) {
+        if (!Number.isFinite(lead?.x) || !Number.isFinite(lead?.y)) return true;
+        const presentation = this._groupPresentation(lead);
+        const groupItems = presentation.items;
+        const count = Math.max(1, presentation.members.length);
+        const config = this._cornerConfig(lead);
+        const vector = {
+            left: [-1, 0],
+            right: [1, 0],
+            up: [0, -1],
+            down: [0, 1]
+        }[direction];
+        const { width, height } = this._layerSize();
+        const occupied = [...this.widgets.values()].filter((widget) =>
+            widget !== lead
+            && !groupItems.includes(widget)
+            && this._isWidgetPresented(widget)
+            && this._isGroupable(widget)
+            && Number.isFinite(widget.x)
+            && Number.isFinite(widget.y)
+            && (!widget.groupLeadId
+                || !this.get(widget.groupLeadId)
+                || this._groupPresentation(widget).lead === widget)
+        );
+
+        for (let index = 1; index <= count; index += 1) {
+            const left = lead.x + vector[0] * config.step * index;
+            const top = lead.y + vector[1] * config.step * index;
+            const candidate = {
+                left,
+                top,
+                right: left + config.size,
+                bottom: top + config.size
+            };
+            if (candidate.left < 0 || candidate.top < 0
+                || candidate.right > width || candidate.bottom > height) return false;
+            for (const widget of occupied) {
+                const otherConfig = this._cornerConfig(widget);
+                const other = {
+                    left: widget.x,
+                    top: widget.y,
+                    right: widget.x + otherConfig.size,
+                    bottom: widget.y + otherConfig.size
+                };
+                if (candidate.left < other.right && candidate.right > other.left
+                    && candidate.top < other.bottom && candidate.bottom > other.top) return false;
+            }
+        }
+        return true;
+    }
+
+    _renderGroupDecoration(lead) {
         if (!lead._groupPeek) {
             const peek = document.createElement('span');
             peek.className = 'grid-widget__group-peek';
@@ -1183,61 +1325,26 @@ export class WidgetManager {
             lead.el.appendChild(peek);
             lead._groupPeek = peek;
         }
-        if (!lead._groupPreview) {
-            const preview = document.createElement('span');
-            preview.className = 'grid-widget__group-preview';
-            preview.setAttribute('aria-hidden', 'true');
-            lead.el.appendChild(preview);
-            lead._groupPreview = preview;
-        }
-        lead._groupPreview.replaceChildren();
-        for (const member of members.slice(0, GROUP_PREVIEW_LIMIT)) {
-            const cell = document.createElement('span');
-            cell.className = 'grid-widget__group-preview-cell';
-            const source = member.body?.children?.[0] || null;
-            const snapshot = source?.cloneNode?.(true) || null;
-            if (snapshot) {
-                this._sanitizePreviewClone(snapshot);
-                cell.appendChild(snapshot);
-            } else {
-                cell.textContent = (member.label || '?').slice(0, 1).toUpperCase();
-            }
-            lead._groupPreview.appendChild(cell);
-        }
-        if (members.length > GROUP_PREVIEW_LIMIT) {
-            lead._groupPreview.dataset.overflow = `+${members.length - GROUP_PREVIEW_LIMIT}`;
-        } else {
-            delete lead._groupPreview.dataset.overflow;
-        }
-    }
-
-    _sanitizePreviewClone(node) {
-        node.removeAttribute?.('id');
-        node.removeAttribute?.('name');
-        node.removeAttribute?.('title');
-        node.setAttribute?.('aria-hidden', 'true');
-        node.setAttribute?.('tabindex', '-1');
-        node.inert = true;
-        for (const child of node.children || []) this._sanitizePreviewClone(child);
     }
 
     _openGroupFor(widget) {
         clearTimeout(this._groupCloseTimer);
         this._groupCloseTimer = null;
-        const lead = widget.groupLeadId ? this.get(widget.groupLeadId) : widget;
-        if (!lead || !this._groupMembers(lead).length) return;
-        if (this._openGroupLead === lead
+        const presentation = this._groupPresentation(widget);
+        const { root, lead, members } = presentation;
+        if (!root || !lead || !members.length) return;
+        if (this._openGroupLead === root
             && lead.el.classList.contains('grid-widget--group-open')) return;
-        if (this._openGroupLead && this._openGroupLead !== lead) {
+        if (this._openGroupLead && this._openGroupLead !== root) {
             this._closeGroup(this._openGroupLead);
         }
-        this._layoutGroup(lead);
-        this._openGroupLead = lead;
+        this._layoutGroup(root);
+        this._openGroupLead = root;
         lead.el.classList.toggle('grid-widget--group-open', true);
         lead.el.setAttribute('aria-expanded', 'true');
         lead._groupPreviousZIndex = lead.el.style.zIndex;
         lead.el.style.zIndex = String(++this.zCounter + 1000);
-        this._groupMembers(lead).forEach((member, index) => {
+        members.forEach((member, index) => {
             member.el.inert = false;
             member.el.classList.toggle('grid-widget--group-open', true);
             member.el.style.zIndex = String(this.zCounter + 999 - index);
@@ -1246,32 +1353,40 @@ export class WidgetManager {
 
     _scheduleGroupClose(widget) {
         clearTimeout(this._groupCloseTimer);
-        const lead = widget.groupLeadId ? this.get(widget.groupLeadId) : widget;
-        this._groupCloseTimer = setTimeout(() => this._closeGroup(lead), GROUP_CLOSE_DELAY);
+        const root = this._groupRoot(widget);
+        this._groupCloseTimer = setTimeout(() => this._closeGroup(root), GROUP_CLOSE_DELAY);
     }
 
-    _closeGroup(lead) {
-        if (!lead) return;
+    _closeGroup(widget) {
+        const presentation = this._groupPresentation(widget);
+        const { root, lead, members, items } = presentation;
+        if (!root) return;
         clearTimeout(this._groupCloseTimer);
         this._groupCloseTimer = null;
-        lead.el.classList.toggle('grid-widget--group-open', false);
-        if (this._groupMembers(lead).length) lead.el.setAttribute('aria-expanded', 'false');
-        if (lead._groupPreviousZIndex !== undefined) {
-            lead.el.style.zIndex = lead._groupPreviousZIndex;
-            delete lead._groupPreviousZIndex;
+        for (const item of items) {
+            item.el.classList.toggle('grid-widget--group-open', false);
+            if (item._groupPreviousZIndex !== undefined) {
+                item.el.style.zIndex = item._groupPreviousZIndex;
+                delete item._groupPreviousZIndex;
+            } else {
+                item.el.style.zIndex = '';
+            }
         }
-        for (const member of this._groupMembers(lead)) {
-            member.el.inert = true;
-            member.el.classList.toggle('grid-widget--group-open', false);
-            member.el.style.zIndex = '';
-        }
-        if (this._openGroupLead === lead) this._openGroupLead = null;
+        if (lead && members.length) lead.el.setAttribute('aria-expanded', 'false');
+        for (const member of members) member.el.inert = true;
+        if (lead) lead.el.inert = false;
+        if (this._openGroupLead === root) this._openGroupLead = null;
     }
 
     _clearGroupPresentation(widget) {
         widget.el.inert = false;
+        widget.el.classList.toggle('grid-widget--group-lead', false);
         widget.el.classList.toggle('grid-widget--group-member', false);
         widget.el.classList.toggle('grid-widget--group-open', false);
+        widget.el.removeAttribute?.('aria-haspopup');
+        widget.el.removeAttribute?.('aria-expanded');
+        widget._groupPeek?.remove();
+        widget._groupPeek = null;
         delete widget.el.dataset.widgetGroup;
         delete widget.el.dataset.groupDirection;
         widget.el.style['--widget-group-x'] = '';
@@ -1507,6 +1622,9 @@ export class WidgetManager {
 
     _showMovementMenu(widget, x, y) {
         const ui = this.grid.modules.get('core.ui');
+        const groupRoot = this._groupRoot(widget);
+        const presentation = this._groupPresentation(groupRoot);
+        const actsAsGroupLead = presentation.lead === widget && presentation.members.length > 0;
         // A widget's own entries come first and are separated from the
         // manager's: a bare widget has no chrome to hide itself from, so this
         // menu is the only place its own commands can live.
@@ -1519,17 +1637,17 @@ export class WidgetManager {
         const items = [
             ...own,
             ...(own.length ? [{ separator: true }] : []),
-            ...(widget.groupLeadId ? [{
+            ...(widget.groupLeadId && !actsAsGroupLead ? [{
                 label: 'Remove from widget group',
                 icon: 'grid:layers',
                 action: () => this.ungroupWidget(widget.id)
             }] : []),
-            ...(!widget.groupLeadId && this._groupMembers(widget).length ? [{
+            ...(actsAsGroupLead ? [{
                 label: 'Ungroup widgets',
                 icon: 'grid:layers',
-                action: () => this.ungroupWidget(widget.id)
+                action: () => this.ungroupWidget(groupRoot.id)
             }] : []),
-            ...((widget.groupLeadId || this._groupMembers(widget).length)
+            ...((widget.groupLeadId || presentation.members.length)
                 ? [{ separator: true }]
                 : []),
             {
@@ -1632,7 +1750,10 @@ export class WidgetManager {
             this.layer.appendChild(region);
             this.regions.set(placement, region);
         }
-        this.uiManager.root.appendChild(this.layer);
+        // Desktop windows live directly under body with z-indices in the
+        // 9000 range. Keep launchers in their own sibling stacking context so
+        // an opened window cannot cover the control that remains for a group.
+        document.body.appendChild(this.layer);
     }
 
     _injectStyles() {
@@ -1643,7 +1764,7 @@ export class WidgetManager {
             #grid-widget-layer {
                 --widget-gap: 12px;
                 --widget-edge: 20px;
-                position: absolute;
+                position: fixed;
                 inset: 0;
                 display: grid;
                 grid-template-columns: repeat(3, minmax(0, 1fr));
@@ -1652,7 +1773,7 @@ export class WidgetManager {
                 padding: var(--widget-edge);
                 box-sizing: border-box;
                 pointer-events: none;
-                z-index: 1100;
+                z-index: 9999;
             }
 
             .grid-widget-region {
@@ -1710,8 +1831,8 @@ export class WidgetManager {
             }
 
             /* Circular launcher groups keep the target widget as their face.
-               A small stacked disc and member-icon mosaic communicate that
-               more controls are behind it without replacing its primary icon. */
+               A small stacked disc communicates that more controls are behind
+               it without covering the primary icon. */
             .grid-widget--group-lead {
                 isolation: isolate;
                 overflow: visible;
@@ -1735,64 +1856,6 @@ export class WidgetManager {
             .grid-widget--group-lead[data-group-direction="right"] .grid-widget__group-peek { transform: translateX(7px); }
             .grid-widget--group-lead[data-group-direction="up"] .grid-widget__group-peek { transform: translateY(-7px); }
             .grid-widget--group-lead[data-group-direction="down"] .grid-widget__group-peek { transform: translateY(7px); }
-            .grid-widget__group-preview {
-                position: absolute;
-                right: -4px;
-                bottom: -4px;
-                z-index: 3;
-                display: grid;
-                grid-template-columns: repeat(2, 8px);
-                grid-auto-rows: 8px;
-                gap: 1px;
-                min-width: 17px;
-                min-height: 17px;
-                padding: 2px;
-                box-sizing: content-box;
-                overflow: hidden;
-                color: #fff;
-                background: rgba(9, 11, 18, 0.96);
-                border: 1px solid rgba(255, 255, 255, 0.32);
-                border-radius: 7px;
-                box-shadow: 0 3px 9px rgba(0, 0, 0, 0.42);
-                pointer-events: none;
-            }
-            .grid-widget__group-preview-cell {
-                display: grid;
-                place-items: center;
-                width: 8px;
-                height: 8px;
-                overflow: hidden;
-                color: rgba(255, 255, 255, 0.9);
-                background: rgba(129, 140, 248, 0.68);
-                border-radius: 2px;
-                font: 700 5px/1 system-ui, sans-serif;
-            }
-            .grid-widget__group-preview-cell > * {
-                width: 8px !important;
-                height: 8px !important;
-                min-width: 0 !important;
-                min-height: 0 !important;
-                margin: 0 !important;
-                padding: 0 !important;
-                border: 0 !important;
-                border-radius: 2px !important;
-                box-shadow: none !important;
-                transform: none !important;
-                pointer-events: none !important;
-            }
-            .grid-widget__group-preview[data-overflow]::after {
-                content: attr(data-overflow);
-                position: absolute;
-                right: 0;
-                bottom: 0;
-                display: grid;
-                place-items: center;
-                width: 10px;
-                height: 10px;
-                border-radius: 4px;
-                background: #6366f1;
-                font: 700 6px/1 system-ui, sans-serif;
-            }
             .grid-widget--group-member {
                 opacity: 0;
                 pointer-events: none;

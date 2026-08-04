@@ -64,7 +64,7 @@ function installLauncherStyles(ctx) {
             transition:border-color 120ms ease, color 120ms ease, transform 120ms ease,
                 box-shadow 120ms ease, background 120ms ease, opacity 120ms ease;
         }
-        .grid-webxr-launcher:hover:not(:disabled) {
+        .grid-webxr-launcher:hover:not([aria-disabled="true"]) {
             color:#d1f7ff;
             border-color:rgba(94,216,255,.9);
             transform:translateY(-1px);
@@ -74,7 +74,8 @@ function installLauncherStyles(ctx) {
             outline:2px solid #8de8ff;
             outline-offset:3px;
         }
-        .grid-webxr-launcher:disabled { cursor:not-allowed;opacity:.48; }
+        .grid-webxr-launcher[aria-disabled="true"] { cursor:grab;opacity:.48; }
+        .grid-webxr-launcher[aria-disabled="true"]:active { cursor:grabbing; }
         .grid-webxr-launcher[data-state="presenting"] {
             color:#a7f3d0;
             background:rgba(8,45,37,.95);
@@ -352,6 +353,11 @@ export default {
                 event.stopPropagation();
                 return;
             }
+            if (button.dataset.actionDisabled === 'true') {
+                event.preventDefault();
+                event.stopPropagation();
+                return;
+            }
             // Keep requestSession inside the original button activation.
             void this.api.toggle().catch(() => {});
         });
@@ -420,10 +426,12 @@ export default {
             disabled = true;
         }
 
-        button.disabled = disabled;
+        button.disabled = false;
         button.dataset.state = state;
+        button.dataset.actionDisabled = disabled ? 'true' : 'false';
         button.title = label;
         button.setAttribute('aria-label', label);
+        button.setAttribute('aria-disabled', disabled ? 'true' : 'false');
         button.setAttribute('aria-pressed', current.presenting ? 'true' : 'false');
         return true;
     },
