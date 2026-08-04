@@ -88,6 +88,14 @@ class FakeElement {
         this.listeners.get(type).push(listener);
     }
 
+    click() {
+        this.onclick?.({ currentTarget: this });
+    }
+
+    focus() {
+        this.ownerDocument.activeElement = this;
+    }
+
     getBoundingClientRect() {
         return { left: 18, top: 24, right: 82, bottom: 52, width: 64, height: 28 };
     }
@@ -127,6 +135,7 @@ class FakeDocument {
     constructor() {
         this.head = new FakeElement('head', this);
         this.body = new FakeElement('body', this);
+        this.activeElement = null;
     }
 
     createElement(tagName) {
@@ -288,6 +297,36 @@ test('Connections tab establishes a direct peer connection by IP address', async
     statusTab.onclick();
     assert.equal(statusPanel.hidden, false);
     assert.equal(connectionsPanel.hidden, true);
+});
+
+test('network tabs support standard arrow, Home, and End keyboard navigation', (t) => {
+    const { document, panel } = createHarness(t);
+    const root = panel._buildNetworkOptions().content;
+    const [statusTab, connectionsTab] = root.querySelectorAll('.gn-tab');
+    let prevented = 0;
+    const press = (tab, key) => tab.onkeydown({
+        key,
+        preventDefault() {
+            prevented += 1;
+        }
+    });
+
+    press(statusTab, 'ArrowRight');
+    assert.equal(connectionsTab.getAttribute('aria-selected'), 'true');
+    assert.equal(document.activeElement, connectionsTab);
+
+    press(connectionsTab, 'ArrowRight');
+    assert.equal(statusTab.getAttribute('aria-selected'), 'true');
+    assert.equal(document.activeElement, statusTab);
+
+    press(statusTab, 'End');
+    assert.equal(connectionsTab.getAttribute('aria-selected'), 'true');
+    press(connectionsTab, 'Home');
+    assert.equal(statusTab.getAttribute('aria-selected'), 'true');
+    assert.equal(prevented, 4);
+
+    press(statusTab, 'Tab');
+    assert.equal(prevented, 4);
 });
 
 test('Connections tab reports direct connection errors without leaving controls disabled', async (t) => {

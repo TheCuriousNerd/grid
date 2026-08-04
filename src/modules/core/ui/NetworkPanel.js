@@ -269,6 +269,20 @@ export class NetworkPanel {
             selectTab('connections');
             connectionsPanel.querySelector('.gn-direct-address')?.focus?.();
         };
+        const tabButtons = [statusTab, connectionsTab];
+        for (const tab of tabButtons) {
+            tab.onkeydown = (event) => {
+                if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+                event.preventDefault();
+                const index = tabButtons.indexOf(tab);
+                const next = event.key === 'Home' ? 0
+                    : event.key === 'End' ? tabButtons.length - 1
+                    : (index + (event.key === 'ArrowRight' ? 1 : -1) + tabButtons.length)
+                        % tabButtons.length;
+                tabButtons[next]?.click();
+                tabButtons[next]?.focus();
+            };
+        }
 
         return {
             title: 'Network',
@@ -323,7 +337,7 @@ export class NetworkPanel {
         const help = document.createElement('div');
         help.id = `gn-direct-help-${instance}`;
         help.className = 'gn-direct-help';
-        help.textContent = 'Use a LAN or Tailscale IP. Add :port if the peer is not using port 312.';
+        help.textContent = 'Use a LAN or Tailscale IP. Add :port if needed; for IPv6, use [address]:port.';
         const result = document.createElement('div');
         result.className = 'gn-direct-result';
         result.setAttribute('role', 'status');
