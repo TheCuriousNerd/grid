@@ -8,6 +8,7 @@ import { PLYLoader } from 'three/examples/jsm/loaders/PLYLoader.js';
 import { STLLoader } from 'three/examples/jsm/loaders/STLLoader.js';
 import { MeshoptDecoder } from 'three/examples/jsm/libs/meshopt_decoder.module.js';
 import { clone as cloneSkeleton } from 'three/examples/jsm/utils/SkeletonUtils.js';
+import { findModelNodeByIndex, stampModelNodeIndices } from './ModelGraph.js';
 
 const MODEL_FORMATS = new Set(['glb', 'gltf', 'obj', 'stl', 'ply', 'fbx']);
 const MATERIAL_SURFACE_ORIGINAL = Symbol.for('grid.materialSurface.original');
@@ -167,8 +168,18 @@ export function createModelGeometryMesh(geometry) {
 /**
  * Parse a model Blob into a standalone Object3D. Resource ownership transfers
  * to the caller, which must eventually call disposeModelAsset().
+ *
+ * Every parsed root is stamped with stable per-node indices before it can be
+ * cloned, so each lease of an asset hash describes the same structure and a
+ * saved per-node reference still resolves after a reload.
  */
 export async function parseModelAsset(blob, meta = {}) {
+    const root = await parseModelRoot(blob, meta);
+    stampModelNodeIndices(root);
+    return root;
+}
+
+async function parseModelRoot(blob, meta = {}) {
     if (!blob || typeof blob.arrayBuffer !== 'function') {
         throw new TypeError('A model Blob is required');
     }
@@ -236,11 +247,18 @@ export function markGltfMaterialConvention(root) {
  */
 export function cloneModelAsset(model) {
     if (!model?.isObject3D) throw new TypeError('A parsed Three.js model is required');
-    const clone = cloneSkeleton(model);
     // SkeletonUtils intentionally shares geometry, materials, and textures.
     // Geometry/textures are safe cache wins, but materials are mutable editor
     // state (for example the existing object color control). Give each lease
     // its own materials while preserving sharing inside that one model.
+    return isolateClonedMaterials(cloneSkeleton(model));
+}
+
+/**
+ * Give one cloned subtree its own materials while preserving material sharing
+ * inside that subtree, matching cloneModelAsset's per-lease isolation policy.
+ */
+function isolateClonedMaterials(clone) {
     const materialClones = new Map();
     clone.traverse?.((object) => {
         const materials = Array.isArray(object.material)
@@ -254,6 +272,43 @@ export function cloneModelAsset(model) {
         object.material = Array.isArray(object.material) ? local : local[0];
     });
     return clone;
+}
+
+/**
+ * Clone one addressed node out of a parsed template instead of the whole
+ * model. This is what makes per-node Grid objects affordable: a hundred
+ * objects taken from one file share a single parsed template and a single set
+ * of geometry and textures, and each pays only for its own subtree.
+ *
+ * A skinned mesh is only valid alongside the skeleton it is bound to, so a
+ * subtree whose bones live outside it is refused rather than silently cloned
+ * into a broken skin. Callers use the model graph's atomic roots to pick a
+ * node that can be extracted.
+ */
+export function cloneModelAssetNode(root, nodeIndex, { includeDescendants = true } = {}) {
+    if (!root?.isObject3D) throw new TypeError('A parsed Three.js model is required');
+    const node = findModelNodeByIndex(root, nodeIndex);
+    if (!node) throw new Error(`This model has no node ${nodeIndex}`);
+
+    if (!includeDescendants) {
+        // Geometry stays shared with the template; only the material is private.
+        return isolateClonedMaterials(node.clone(false));
+    }
+
+    const inside = new Set();
+    node.traverse((descendant) => inside.add(descendant));
+    for (const descendant of inside) {
+        if (!descendant.isSkinnedMesh) continue;
+        const bones = descendant.skeleton?.bones || [];
+        if (!bones.every((bone) => inside.has(bone))) {
+            throw new Error(
+                `'${node.name || `Node ${nodeIndex}`}' cannot be separated from the rest of `
+                + 'this model because its skeleton extends outside it'
+            );
+        }
+    }
+
+    return isolateClonedMaterials(cloneSkeleton(node));
 }
 
 /**

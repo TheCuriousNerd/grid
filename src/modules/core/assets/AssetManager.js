@@ -1,12 +1,14 @@
 import * as THREE from 'three';
 import {
     cloneModelAsset,
+    cloneModelAssetNode,
     createModelGLTFLoader,
     disposeModelAsset,
     disposeModelAssetInstance,
     markGltfMaterialConvention,
     parseModelAsset
 } from './ModelAssetLoader.js';
+import { describeModelGraph } from './ModelGraph.js';
 
 export class AssetManager {
     constructor(grid) {
@@ -141,33 +143,81 @@ export class AssetManager {
      * resources until the final lease is released.
      */
     async acquireModelAsset(assetKey, blob, meta = {}) {
+        return this._leaseModelAsset(assetKey, blob, meta, (source) => cloneModelAsset(source));
+    }
+
+    /**
+     * Acquire one addressed node of a model instead of the whole thing. Every
+     * node taken from the same file shares one parsed template, so a model
+     * unpacked into many objects is parsed once and keeps one copy of its
+     * geometry and textures.
+     */
+    async acquireModelAssetNode(assetKey, blob, meta = {}, options = {}) {
+        const { nodeIndex, includeDescendants = true } = options;
+        if (!Number.isInteger(nodeIndex) || nodeIndex < 0) {
+            throw new TypeError('A model node index is required');
+        }
+        return this._leaseModelAsset(assetKey, blob, meta, (source) =>
+            cloneModelAssetNode(source, nodeIndex, { includeDescendants }));
+    }
+
+    /**
+     * Describe a model's structure without holding a lease on it. The
+     * descriptor is plain JSON derived from the shared template, so it stays
+     * valid after the template is disposed.
+     */
+    async describeModelAsset(assetKey, blob, meta = {}) {
         if (this.destroyed) throw new Error('AssetManager has been destroyed');
         const key = String(assetKey || '').trim();
         if (!key) throw new TypeError('A stable model asset key is required');
 
-        let entry = this.modelAssets.get(key);
-        if (!entry) {
-            entry = {
-                key,
-                refs: 0,
-                source: null,
-                disposed: false,
-                retired: false,
-                promise: null
-            };
-            entry.promise = parseModelAsset(blob, meta).then((source) => {
-                entry.source = source;
-                if ((entry.retired || this.destroyed) && entry.refs === 0) {
-                    this._disposeModelEntrySource(entry);
-                }
-                return source;
-            }).catch((error) => {
-                if (this.modelAssets.get(key) === entry) this.modelAssets.delete(key);
-                throw error;
-            });
-            this.modelAssets.set(key, entry);
+        const entry = this._ensureModelEntry(key, blob, meta);
+        entry.refs++;
+        try {
+            const source = await entry.promise;
+            if (this.destroyed || entry.retired || entry.disposed) {
+                throw new Error(`Model asset '${key}' was released while loading`);
+            }
+            if (!entry.graph) entry.graph = describeModelGraph(source);
+            return entry.graph;
+        } finally {
+            this._releaseModelEntry(key, entry);
         }
+    }
 
+    _ensureModelEntry(key, blob, meta) {
+        let entry = this.modelAssets.get(key);
+        if (entry) return entry;
+
+        entry = {
+            key,
+            refs: 0,
+            source: null,
+            graph: null,
+            disposed: false,
+            retired: false,
+            promise: null
+        };
+        entry.promise = parseModelAsset(blob, meta).then((source) => {
+            entry.source = source;
+            if ((entry.retired || this.destroyed) && entry.refs === 0) {
+                this._disposeModelEntrySource(entry);
+            }
+            return source;
+        }).catch((error) => {
+            if (this.modelAssets.get(key) === entry) this.modelAssets.delete(key);
+            throw error;
+        });
+        this.modelAssets.set(key, entry);
+        return entry;
+    }
+
+    async _leaseModelAsset(assetKey, blob, meta, createInstance) {
+        if (this.destroyed) throw new Error('AssetManager has been destroyed');
+        const key = String(assetKey || '').trim();
+        if (!key) throw new TypeError('A stable model asset key is required');
+
+        const entry = this._ensureModelEntry(key, blob, meta);
         entry.refs++;
         let model;
         try {
@@ -175,7 +225,7 @@ export class AssetManager {
             if (this.destroyed || entry.retired || entry.disposed) {
                 throw new Error(`Model asset '${key}' was released while loading`);
             }
-            model = cloneModelAsset(source);
+            model = createInstance(source);
         } catch (error) {
             this._releaseModelEntry(key, entry);
             throw error;
