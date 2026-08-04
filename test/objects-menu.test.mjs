@@ -7939,8 +7939,9 @@ test('core.ui exposes the generic world-action delegates', () => {
     ]);
 });
 
-test('core.ui binds every public API delegate to the module instance', () => {
+test('core.ui binds static API delegates without replacing runtime-installed delegates', () => {
     const calls = [];
+    const openChat = () => 'chat';
     const module = {
         worldInteractions: {
             removeFileReferences: (...args) => {
@@ -7949,12 +7950,15 @@ test('core.ui binds every public API delegate to the module instance', () => {
             }
         },
         api: {
-            removeFileReferences: CoreUI.api.removeFileReferences
+            removeFileReferences: CoreUI.api.removeFileReferences,
+            openChat
         }
     };
 
     bindUiApi(module);
     bindUiApi(module);
+    assert.equal(module.api.openChat, openChat,
+        'dynamic delegates retain the identity their owner uses for cleanup');
     const removeFileReferences = module.api.removeFileReferences;
     assert.equal(removeFileReferences(['a'.repeat(64)], 'forget missing file'), 2);
     assert.deepEqual(calls, [[['a'.repeat(64)], 'forget missing file']]);

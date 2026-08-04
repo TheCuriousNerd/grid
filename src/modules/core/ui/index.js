@@ -26,12 +26,13 @@ import {
 } from '../console/CommandUtils.js';
 
 export function bindUiApi(module) {
-    for (const [name, method] of Object.entries(module?.api || {})) {
+    for (const name of CORE_UI_API_METHODS) {
+        const method = module?.api?.[name];
         if (typeof method === 'function') module.api[name] = method.bind(module);
     }
 }
 
-export default {
+const CoreUI = {
     async onLoad(grid, ctx) {
         this.grid = grid;
         console.log('core.ui loading...');
@@ -117,9 +118,9 @@ export default {
         this.widgetManager.restore();
         this.welcomeTour.restore(ctx?.previousState?.welcomeTourState);
 
-        // Public API methods are safe to pass as callbacks and always retain
-        // the current module instance. Binding every method also keeps newly
-        // added delegates from being silently omitted here.
+        // Static API methods are safe to pass as callbacks and always retain
+        // the current module instance. Runtime-installed delegates such as
+        // ChatPanel.openChat keep their owning component's function identity.
         bindUiApi(this);
 
         // Listen to events
@@ -560,6 +561,10 @@ export default {
         }
     }
 };
+
+const CORE_UI_API_METHODS = Object.freeze(Object.keys(CoreUI.api));
+
+export default CoreUI;
 
 function cleanCoordinate(value) {
     if (typeof value === 'string' && !value.trim()) return null;
