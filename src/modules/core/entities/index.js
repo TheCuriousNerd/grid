@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { Entity } from './Entity.js';
 import { CubeEntity } from './default/CubeEntity.js';
+import { GroupEntity } from './default/GroupEntity.js';
 import { PrimitiveEntity } from './default/PrimitiveEntity.js';
 import { WindowEntity } from './default/WindowEntity.js';
 import {
@@ -99,6 +100,9 @@ export default {
         this.api.registerType('core:capsule', PrimitiveEntity, { owner: grid.moduleId, replace: true });
         this.api.registerType('core:torus', PrimitiveEntity, { owner: grid.moduleId, replace: true });
         this.api.registerType('core:window', WindowEntity, { owner: grid.moduleId, replace: true });
+        // Transform-only object: what a glTF empty, armature root, or Blender
+        // collection becomes when a model is unpacked into objects.
+        this.api.registerType('core:group', GroupEntity, { owner: grid.moduleId, replace: true });
 
         // Route scene hover events to entity hooks (name tags expand to
         // show the full name while hovered).
