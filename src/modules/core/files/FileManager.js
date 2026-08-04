@@ -930,7 +930,7 @@ export class FileManager {
                 preparing: true,
                 transient: true,
                 [PRESENTATION_EPOCH_FIELD]: presentationEpoch
-            }));
+            }, { placement: true }));
             fileData.spawnPromise = spawnPromise;
             const entity = await spawnPromise;
 
@@ -1229,7 +1229,7 @@ export class FileManager {
                 preparing: true,
                 transient: true,
                 [PRESENTATION_EPOCH_FIELD]: presentationEpoch
-            }));
+            }, { placement: true }));
             this.pendingDirectorySpawns.set(dirId, pending);
             const entity = await pending.spawnPromise;
 

@@ -143,8 +143,16 @@ export default {
         // This module owns the file entity types; registering them here
         // (not in the Engine) means a hot reload refreshes the classes.
         const entities = grid.modules.get('core.entities');
-        entities?.api?.registerType?.('core:file', FileEntity, { owner: grid.moduleId, replace: true });
-        entities?.api?.registerType?.('core:directory', DirectoryEntity, { owner: grid.moduleId, replace: true });
+        entities?.api?.registerType?.('core:file', FileEntity, {
+            owner: grid.moduleId,
+            replace: true,
+            flatlandPresentation: 'camera-facing'
+        });
+        entities?.api?.registerType?.('core:directory', DirectoryEntity, {
+            owner: grid.moduleId,
+            replace: true,
+            flatlandPresentation: 'upright'
+        });
 
         const userSettings = await grid.modules.get('core.storage')?.api?.getUserSettings?.() || {};
         this.spawnImagesAndPdfsFlat = userSettings.spawnImagesAndPdfsFlat === true;

@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { serializeColor, splitSerializedColor } from '../../../core/color.js';
+import { FlatlandTransformAdapter } from '../../../core/FlatlandPresentation.js';
 import { TransformControls } from 'three/examples/jsm/controls/TransformControls.js';
 import { FBXLoader } from 'three/examples/jsm/loaders/FBXLoader.js';
 import { OBJLoader } from 'three/examples/jsm/loaders/OBJLoader.js';
@@ -449,6 +450,13 @@ export class WorldInteractions {
             // perspective and orthographic navigation so the next gesture is
             // rebuilt against the visible camera.
             if (this.freeTransform) this._endFreeTransform({ cancelActive: true });
+        });
+        this.grid.modules.on('scene:before-render', () => {
+            // Flatland presentation is applied at this final seam. Refresh
+            // world-space helpers afterward so outlines and their raycasts
+            // describe the same viewer-local pose as the rendered object.
+            for (const { helper } of this.selection.values()) helper?.update?.();
+            this._dropTarget?.helper?.update?.();
         });
         this.grid.modules.on('file:autoplay-state-changed', ({ entityId }) => {
             if (entityId) this._refreshPropertiesWindows(entityId);
@@ -2559,7 +2567,7 @@ export class WorldInteractions {
         const entities = this.grid.modules.get('core.entities');
         if (!entities?.api?.spawn) return null;
 
-        const entity = await entities.api.spawn(type, data);
+        const entity = await entities.api.spawn(type, data, { placement: true });
 
         if (!entity) {
             this.grid.modules.get('core.ui')?.api?.showNotification?.(`Could not spawn ${type}`, 2500);
@@ -2595,6 +2603,8 @@ export class WorldInteractions {
             ids.add(id);
         }
 
+        const scene = this.grid.modules.get('core.scene');
+        records = scene?.api?.preparePlacementGraph?.(records) || records;
         const spawned = [];
         try {
             for (const record of records) {
@@ -3080,6 +3090,40 @@ export class WorldInteractions {
     }
 
     // --- Free transform: drag gizmos for move / rotate / per-axis scale ---
+    _configureFreeTransformControls(controls, {
+        flatland = false,
+        resizeOnly = false
+    } = {}) {
+        if (!controls) return;
+        if (!flatland) {
+            if (resizeOnly) {
+                controls.setSpace('local');
+                controls.showZ = false;
+            }
+            return;
+        }
+
+        // Flatland exposes only axes that have an unambiguous canvas meaning.
+        // Translation uses world X/Z, rotation uses world Y, and scale uses
+        // the presented object's local width/height axes.
+        if (controls.mode === 'translate') {
+            controls.setSpace('world');
+            controls.showX = true;
+            controls.showY = false;
+            controls.showZ = true;
+        } else if (controls.mode === 'rotate') {
+            controls.setSpace('world');
+            controls.showX = false;
+            controls.showY = true;
+            controls.showZ = false;
+        } else {
+            controls.setSpace('local');
+            controls.showX = true;
+            controls.showY = true;
+            controls.showZ = false;
+        }
+    }
+
     _beginFreeTransform(entity, { resizeOnly = false, resizePolicy = null } = {}) {
         this._endFreeTransform();
 
@@ -3092,40 +3136,68 @@ export class WorldInteractions {
         // for the duration of the gizmo session and let each handle release
         // fold it back into the component-local fields.
         this._beginTransformEdit([entity]);
+        entity._suspendAmbientMotion = true;
+
+        let flatlandAdapter = null;
+        if (scene.api?.isFlatlandPresentationActive?.() === true) {
+            // _beginTransformEdit may have materialized an attachment's world
+            // pose. Rebase the presentation immediately so neither that case
+            // nor an ambient visual offset creates a one-frame orientation
+            // flash while the proxy is being installed.
+            this._syncPreviewMesh(entity, this._plainTransform(entity));
+            scene.api?.refreshFlatlandPresentation?.(entity);
+            const canonicalMatrix = this._matrixFromTransform(this._plainTransform(entity));
+            const presentationMatrix = scene.api?.getFlatlandPresentationMatrix?.(
+                entity,
+                canonicalMatrix,
+                new THREE.Matrix4()
+            );
+            if (presentationMatrix) {
+                flatlandAdapter = new FlatlandTransformAdapter(entity, presentationMatrix);
+                scene.scene.add(flatlandAdapter.proxy);
+            }
+        }
+        const transformObject = flatlandAdapter?.proxy || entity.mesh;
 
         const controls = new TransformControls(activeCamera, scene.renderer.domElement);
         controls.setMode('scale');
-        if (resizeOnly) {
-            controls.setSpace('local');
-            controls.showZ = false;
-        }
-        controls.attach(entity.mesh);
+        this._configureFreeTransformControls(controls, {
+            flatland: !!flatlandAdapter,
+            resizeOnly
+        });
+        controls.attach(transformObject);
         scene.scene.add(controls);
 
-        // The gizmo drives the mesh directly; mirror every change back into
-        // the entity so the per-frame entity→mesh sync agrees with it.
+        // Spatial mode drives the mesh directly. Flatland drives a presented
+        // proxy and maps its canvas-aligned deltas back to canonical state.
         controls.addEventListener('objectChange', () => {
             if (resizeOnly) {
-                const start = this._gizmoResizeStart || entity.mesh.scale;
+                const start = this._gizmoResizeStart || transformObject.scale;
                 const constrained = constrainPlanarResizeScale(
-                    entity.mesh.scale,
+                    transformObject.scale,
                     start,
                     resizePolicy,
                     controls.axis || ''
                 );
-                entity.mesh.scale.set(constrained.x, constrained.y, constrained.z);
+                transformObject.scale.set(constrained.x, constrained.y, constrained.z);
             }
-            if (entity.mesh.position.y < 0) entity.mesh.position.y = 0;
-            entity.position.copy(entity.mesh.position);
-            entity.rotation.copy(entity.mesh.rotation);
-            entity.scale.copy(entity.mesh.scale);
+            if (flatlandAdapter) {
+                flatlandAdapter.apply({ minY: 0 });
+                this._syncPreviewMesh(entity, this._plainTransform(entity));
+                scene.api?.refreshFlatlandPresentation?.(entity);
+            } else {
+                if (entity.mesh.position.y < 0) entity.mesh.position.y = 0;
+                entity.position.copy(entity.mesh.position);
+                entity.rotation.copy(entity.mesh.rotation);
+                entity.scale.copy(entity.mesh.scale);
+            }
         });
         // Persist + notify peers when a handle is released; bracket each
         // handle drag with an undo entry.
         controls.addEventListener('dragging-changed', (e) => {
             if (e.value) {
                 this._gizmoUndoBefore = this._snapshotTransforms([entity]);
-                this._gizmoResizeStart = resizeOnly ? entity.mesh.scale.clone() : null;
+                this._gizmoResizeStart = resizeOnly ? transformObject.scale.clone() : null;
             } else {
                 if (this._gizmoUndoBefore) {
                     this._pushTransformUndo(resizeOnly ? 'resize' : 'transform', this._gizmoUndoBefore, {
@@ -3140,14 +3212,23 @@ export class WorldInteractions {
         // Bobbing and ambient spin are visual offsets. Pause both while the
         // gizmo owns the mesh so its write-back cannot absorb them into the
         // real transform.
-        entity._suspendAmbientMotion = true;
-        if (entity.mesh) entity.mesh.position.copy(entity.position);
+        if (!flatlandAdapter && entity.mesh) entity.mesh.position.copy(entity.position);
         this.freeTransform = {
             entity,
             controls,
+            transformObject,
+            flatlandAdapter,
             resizeOnly,
             resizePolicy,
-            hud: this._buildGizmoHud(controls, { resizeOnly, resizePolicy })
+            hud: this._buildGizmoHud(controls, {
+                resizeOnly,
+                resizePolicy,
+                flatland: !!flatlandAdapter,
+                onModeChange: () => this._configureFreeTransformControls(controls, {
+                    flatland: !!flatlandAdapter,
+                    resizeOnly
+                })
+            })
         };
 
         window.addEventListener('keydown', this._onFreeTransformKeyDown, true);
@@ -3168,6 +3249,10 @@ export class WorldInteractions {
         const mode = { 1: 'translate', 2: 'rotate', 3: 'scale' }[event.key];
         if (mode && !this.freeTransform.resizeOnly) {
             this.freeTransform.controls.setMode(mode);
+            this._configureFreeTransformControls(this.freeTransform.controls, {
+                flatland: !!this.freeTransform.flatlandAdapter,
+                resizeOnly: false
+            });
             this.freeTransform.hud?.sync();
             event.stopPropagation();
             return;
@@ -3192,7 +3277,12 @@ export class WorldInteractions {
 
     // Floating toolbar shown while the gizmo is active: mode buttons, a
     // world/local space toggle, and Done. Doubles as the mode indicator.
-    _buildGizmoHud(controls, { resizeOnly = false, resizePolicy = null } = {}) {
+    _buildGizmoHud(controls, {
+        resizeOnly = false,
+        resizePolicy = null,
+        flatland = false,
+        onModeChange = null
+    } = {}) {
         const hud = document.createElement('div');
         hud.style.cssText =
             'position:fixed;left:50%;bottom:24px;transform:translateX(-50%);display:flex;gap:6px;' +
@@ -3221,11 +3311,12 @@ export class WorldInteractions {
         ]).map(([label, mode, title]) =>
             [mode, makeButton(label, title, () => {
                 controls.setMode(mode);
+                onModeChange?.(mode);
                 sync();
             })]);
 
         let spaceBtn = null;
-        if (!resizeOnly) {
+        if (!resizeOnly && !flatland) {
             const divider = document.createElement('span');
             divider.style.cssText = 'width:1px;height:16px;background:rgba(255,255,255,0.15);';
             hud.appendChild(divider);
@@ -3238,8 +3329,8 @@ export class WorldInteractions {
 
         const hint = document.createElement('span');
         hint.textContent = resizeOnly
-            ? `${resizePolicy?.resizeMode === 'free' ? 'Free X/Y' : 'Proportional'} · ⇧ snap`
-            : '⇧ snap';
+            ? `${resizePolicy?.resizeMode === 'free' ? 'Free X/Y' : 'Proportional'}${flatland ? ' · Flatland' : ''} · ⇧ snap`
+            : flatland ? 'Flatland axes · ⇧ snap' : '⇧ snap';
         hint.title = 'Hold Shift while dragging to snap';
         hint.style.cssText = 'color:#777;padding:0 4px;';
         hud.appendChild(hint);
@@ -3268,7 +3359,13 @@ export class WorldInteractions {
 
     _endFreeTransform({ cancelActive = false } = {}) {
         if (!this.freeTransform) return;
-        const { entity, controls, hud, resizeOnly } = this.freeTransform;
+        const {
+            entity,
+            controls,
+            hud,
+            resizeOnly,
+            flatlandAdapter
+        } = this.freeTransform;
         this.freeTransform = null;
 
         if (this._gizmoUndoBefore) {
@@ -3289,6 +3386,12 @@ export class WorldInteractions {
         controls.detach();
         controls.removeFromParent();
         controls.dispose();
+        flatlandAdapter?.proxy?.removeFromParent?.();
+        const scene = this.grid.modules.get('core.scene');
+        if (flatlandAdapter) {
+            this._syncPreviewMesh(entity, this._visibleTransform(entity));
+            scene?.api?.refreshFlatlandPresentation?.(entity);
+        }
         window.removeEventListener('keydown', this._onFreeTransformKeyDown, true);
         window.removeEventListener('keyup', this._onFreeTransformKeyUp, true);
     }

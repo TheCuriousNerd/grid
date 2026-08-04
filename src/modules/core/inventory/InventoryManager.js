@@ -725,7 +725,7 @@ export class InventoryManager {
                 ...(meta.visible === false ? { visible: false } : {}),
                 ...(meta.movementLocked === true ? { movementLocked: true } : {})
             };
-            const entity = await entities.api.spawn('core:module', data);
+            const entity = await entities.api.spawn('core:module', data, { placement: true });
             if (entity) spaces?.api?.commitEntityTransform?.(entity.id);
             return entity;
         }
@@ -773,7 +773,7 @@ export class InventoryManager {
                     : {}),
                 owner: prepared.owner || myKey,
                 expanded: false
-            });
+            }, { placement: true });
         } else {
             // If we hold the bytes, we are the provider now; otherwise keep
             // the original owner so peer transfer still has a source.
@@ -816,7 +816,7 @@ export class InventoryManager {
                 owner: prepared.owner || (holdsBytes ? myKey : (meta.owner || myKey)),
                 shareCapability: prepared.shareCapability || null,
                 ...(components ? { components } : {})
-            });
+            }, { placement: true });
         }
 
         if (entity) spaces?.api?.commitEntityTransform?.(entity.id);

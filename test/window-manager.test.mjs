@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import * as THREE from 'three';
 
+import { FLATLAND_CAMERA_FACING_BASIS } from '../src/core/FlatlandPresentation.js';
 import { ConsoleManager } from '../src/modules/core/console/ConsoleManager.js';
 import {
     InventoryWindow,
@@ -3220,6 +3221,45 @@ test('placed DOM surfaces synchronize at the final scene render seam', (t) => {
     assert.deepEqual(surface.cssObj.matrix.elements, anchor.matrixWorld.elements);
     assert.deepEqual(surface.punchMesh.matrix.elements, anchor.matrixWorld.elements,
         'the DOM and punch adopt component-mutated transforms in the same rendered frame');
+});
+
+test('Flatland gives placed-window DOM and punch meshes the same viewer-local matrix', (t) => {
+    const { grid, manager } = createHarness(t);
+    const parts = createPunchHarnessScene();
+    parts.entity.position.set(2, 3, -4);
+    parts.entity.rotation.set(0, Math.PI / 6, 0);
+    parts.entity.scale.setScalar(1.5);
+    let flatland = true;
+    installPunchHarness(grid, manager, parts, {
+        api: {
+            getRenderCamera: () => parts.camera,
+            usesPlacedDomRenderSeam: () => true,
+            getFlatlandPresentationMatrix: (_entity, base, target) => flatland
+                ? target.copy(base).multiply(FLATLAND_CAMERA_FACING_BASIS)
+                : null
+        }
+    });
+    const win = manager.create({ title: 'Flatland panel' });
+    manager._attachTo3D(win, parts.entity);
+    manager._syncWorldDomFrame(parts.camera, 1 / 60);
+
+    const canonical = new THREE.Matrix4().compose(
+        parts.entity.position,
+        new THREE.Quaternion().setFromEuler(parts.entity.rotation),
+        new THREE.Vector3().setScalar(WINDOW_WORLD_SCALE * parts.entity.scale.x)
+    );
+    const presented = canonical.clone().multiply(FLATLAND_CAMERA_FACING_BASIS);
+    assert.deepEqual(win.cssObj.matrix.elements, presented.elements);
+    assert.deepEqual(win.punchMesh.matrix.elements, presented.elements);
+    assert.equal(win.cssObj.matrixAutoUpdate, false);
+    assert.equal(win.punchMesh.matrixAutoUpdate, false);
+
+    flatland = false;
+    manager._syncWorldDomFrame(parts.camera, 1 / 60);
+    assert.deepEqual(win.cssObj.matrix.elements, canonical.elements);
+    assert.deepEqual(win.punchMesh.matrix.elements, canonical.elements);
+    assert.equal(win.cssObj.matrixAutoUpdate, true);
+    assert.equal(win.punchMesh.matrixAutoUpdate, true);
 });
 
 test('selective camera masks never render a punch without its paired DOM', (t) => {
