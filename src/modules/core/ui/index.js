@@ -570,6 +570,10 @@ const CoreUI = {
             return this.widgetManager.groupWidgets(sourceId, targetId);
         },
 
+        setWidgetGroupPopoutDirection(id, direction) {
+            return this.widgetManager.setGroupPopoutDirection(id, direction);
+        },
+
         ungroupWidget(id) {
             return this.widgetManager.ungroupWidget(id);
         }

@@ -20,6 +20,8 @@ const CORNER_NAMES = Object.freeze([
 ]);
 const VALID_CORNERS = new Set(CORNER_NAMES);
 const VALID_CORNER_AXES = new Set(['horizontal', 'vertical']);
+const GROUP_POPOUT_DIRECTIONS = Object.freeze(['auto', 'left', 'right', 'up', 'down']);
+const VALID_GROUP_POPOUT_DIRECTIONS = new Set(GROUP_POPOUT_DIRECTIONS);
 const GROUP_CLOSE_DELAY = 140;
 
 function definedMerge(...sources) {
@@ -53,6 +55,10 @@ function normalizeGroupLeadId(value) {
     return typeof value === 'string' && value.trim() ? value.trim() : null;
 }
 
+function normalizeGroupPopoutDirection(value) {
+    return VALID_GROUP_POPOUT_DIRECTIONS.has(value) ? value : 'auto';
+}
+
 /**
  * WidgetManager - consistent, reloadable screen-space widgets.
  *
@@ -77,6 +83,7 @@ export class WidgetManager {
         this._groupDropTarget = null;
         this._groupCloseTimer = null;
         this._openGroupLead = null;
+        this._groupDisplacedWidgets = new Set();
         this._reloadingOwners = new Set();
         this._destroyed = false;
     }
@@ -181,6 +188,9 @@ export class WidgetManager {
                     : {}),
                 ...(widget.cornerSlot ? { cornerSlot: { ...widget.cornerSlot } } : {}),
                 ...(widget.groupLeadId ? { groupLeadId: widget.groupLeadId } : {}),
+                ...(widget.groupPopoutDirection !== 'auto'
+                    ? { groupPopoutDirection: widget.groupPopoutDirection }
+                    : {}),
                 ...(widget.movementLocked ? { movementLocked: true } : {})
             }));
         // A kind may be temporarily unavailable while modules reload. Keep its
@@ -197,6 +207,7 @@ export class WidgetManager {
     destroy() {
         this._destroyed = true;
         this._clearGroupDropTarget();
+        this._clearGroupDisplacements();
         clearTimeout(this._groupCloseTimer);
         this._groupCloseTimer = null;
         this._stopDrag({ persist: false, notify: false });
@@ -387,6 +398,9 @@ export class WidgetManager {
         const groupLeadId = normalizeGroupLeadId(hasSavedLayout
             ? saved.groupLeadId
             : merged.groupLeadId);
+        const groupPopoutDirection = normalizeGroupPopoutDirection(hasSavedLayout
+            ? saved.groupPopoutDirection
+            : merged.groupPopoutDirection);
         const movementLocked = saved.movementLocked ?? !!merged.movementLocked;
 
         const el = document.createElement('section');
@@ -477,6 +491,7 @@ export class WidgetManager {
             y,
             cornerSlot,
             groupLeadId,
+            groupPopoutDirection,
             movementLocked,
             visible,
             temporarilyHidden: false,
@@ -494,6 +509,7 @@ export class WidgetManager {
             setCornerSlot: (next) => this.setCornerSlot(id, next),
             setGroup: (leadId) => this.groupWidgets(id, leadId),
             leaveGroup: () => this.ungroupWidget(id),
+            setGroupPopoutDirection: (next) => this.setGroupPopoutDirection(id, next),
             snapToCorner: (options) => this.snapToCorner(id, options),
             setMovementLocked: (next) => this.setMovementLocked(id, next),
             setTitle: (next) => this.setTitle(id, next),
@@ -593,6 +609,7 @@ export class WidgetManager {
                 cornerSlot: widget.cornerSlot ? { ...widget.cornerSlot } : null,
                 groupLeadId: widget.groupLeadId,
                 groupSize: lead ? this._groupMembers(lead).length + 1 : 1,
+                groupPopoutDirection: lead?.groupPopoutDirection || 'auto',
                 movementLocked: widget.movementLocked
             };
         });
@@ -863,6 +880,25 @@ export class WidgetManager {
         return true;
     }
 
+    setGroupPopoutDirection(id, direction, { persist = true, notify = true } = {}) {
+        const widget = this.get(id);
+        const root = this._groupRoot(widget);
+        if (!root || !this._groupMembers(root).length) return false;
+        const next = normalizeGroupPopoutDirection(direction);
+        if (this._openGroupLead === root) this._closeGroup(root);
+        root.groupPopoutDirection = next;
+        this._layoutGroup(root);
+        if (persist) this._persist(root);
+        if (notify) {
+            this.grid.modules.emit?.('widget:group-popout-direction-changed', {
+                id: root.id,
+                direction: next,
+                resolvedDirection: this._groupDirection(root)
+            });
+        }
+        return true;
+    }
+
     setTitle(id, title) {
         const widget = this.get(id);
         if (!widget) return false;
@@ -934,6 +970,9 @@ export class WidgetManager {
         if ('groupLeadId' in patch) {
             if (patch.groupLeadId) this.groupWidgets(id, patch.groupLeadId);
             else this.ungroupWidget(id);
+        }
+        if ('groupPopoutDirection' in patch) {
+            this.setGroupPopoutDirection(id, patch.groupPopoutDirection);
         }
         return true;
     }
@@ -1051,6 +1090,7 @@ export class WidgetManager {
             });
         }
         if (state.groupLeadId) widget.groupLeadId = normalizeGroupLeadId(state.groupLeadId);
+        widget.groupPopoutDirection = normalizeGroupPopoutDirection(state.groupPopoutDirection);
         this.setMovementLocked(widget.id, state.movementLocked ?? false, { persist: false, notify: false });
         this.setCollapsed(widget.id, state.collapsed ?? widget.collapsed, { persist: false });
         this.setVisible(widget.id, state.visible ?? widget.visible, { persist: false });
@@ -1244,30 +1284,59 @@ export class WidgetManager {
                 });
             }
         });
+        if (this._openGroupLead === root
+            && lead.el.classList.contains('grid-widget--group-open')) {
+            this._applyGroupDisplacements(root, direction);
+        }
     }
 
     _groupDirection(lead) {
-        const corner = lead.cornerSlot?.corner;
-        if (corner) {
-            const vertical = corner.startsWith('bottom') ? 'up' : 'down';
-            if (this._groupDirectionHasSpace(lead, vertical)) return vertical;
-            return corner.endsWith('right') ? 'left' : 'right';
+        const root = this._groupRoot(lead);
+        if (!root) return 'down';
+        const preferred = normalizeGroupPopoutDirection(root.groupPopoutDirection);
+        const automatic = this._automaticGroupDirections(root);
+        const candidates = preferred === 'auto'
+            ? automatic
+            : [preferred, ...automatic.filter((direction) => direction !== preferred)];
+        for (const direction of candidates) {
+            if (this._groupExpansionPlan(root, direction).fits) return direction;
+        }
+        return candidates[0] || 'down';
+    }
+
+    _automaticGroupDirections(lead) {
+        const cornerSlot = lead.cornerSlot;
+        if (cornerSlot) {
+            const vertical = cornerSlot.corner.startsWith('bottom') ? 'up' : 'down';
+            const horizontal = cornerSlot.corner.endsWith('right') ? 'left' : 'right';
+            const oppositeVertical = vertical === 'up' ? 'down' : 'up';
+            const oppositeHorizontal = horizontal === 'left' ? 'right' : 'left';
+            // The actual corner keeps the established inward vertical fan.
+            // Once a launcher sits in a row/column, opening perpendicular to
+            // that stack avoids sweeping back across its neighboring slots.
+            if (cornerSlot.index === 0) {
+                return [vertical, horizontal, oppositeHorizontal, oppositeVertical];
+            }
+            return cornerSlot.axis === 'vertical'
+                ? [horizontal, vertical, oppositeVertical, oppositeHorizontal]
+                : [vertical, horizontal, oppositeHorizontal, oppositeVertical];
         }
         const { width, height } = this._layerSize();
         const config = this._cornerConfig(lead);
         const centerX = (Number.isFinite(lead.x) ? lead.x : 0) + config.size / 2;
         const centerY = (Number.isFinite(lead.y) ? lead.y : 0) + config.size / 2;
-        const nearest = [
+        return [
             ['right', centerX],
             ['left', Math.max(0, width - centerX)],
             ['down', centerY],
             ['up', Math.max(0, height - centerY)]
-        ].sort((a, b) => a[1] - b[1])[0];
-        return nearest[0];
+        ].sort((a, b) => a[1] - b[1]).map(([direction]) => direction);
     }
 
-    _groupDirectionHasSpace(lead, direction) {
-        if (!Number.isFinite(lead?.x) || !Number.isFinite(lead?.y)) return true;
+    _groupExpansionPlan(lead, direction) {
+        if (!Number.isFinite(lead?.x) || !Number.isFinite(lead?.y)) {
+            return { fits: true, displacements: [] };
+        }
         const presentation = this._groupPresentation(lead);
         const groupItems = presentation.items;
         const count = Math.max(1, presentation.members.length);
@@ -1278,6 +1347,7 @@ export class WidgetManager {
             up: [0, -1],
             down: [0, 1]
         }[direction];
+        if (!vector) return { fits: false, displacements: [] };
         const { width, height } = this._layerSize();
         const occupied = [...this.widgets.values()].filter((widget) =>
             widget !== lead
@@ -1290,7 +1360,7 @@ export class WidgetManager {
                 || !this.get(widget.groupLeadId)
                 || this._groupPresentation(widget).lead === widget)
         );
-
+        const expansionBounds = [];
         for (let index = 1; index <= count; index += 1) {
             const left = lead.x + vector[0] * config.step * index;
             const top = lead.y + vector[1] * config.step * index;
@@ -1301,20 +1371,60 @@ export class WidgetManager {
                 bottom: top + config.size
             };
             if (candidate.left < 0 || candidate.top < 0
-                || candidate.right > width || candidate.bottom > height) return false;
-            for (const widget of occupied) {
-                const otherConfig = this._cornerConfig(widget);
-                const other = {
-                    left: widget.x,
-                    top: widget.y,
-                    right: widget.x + otherConfig.size,
-                    bottom: widget.y + otherConfig.size
-                };
-                if (candidate.left < other.right && candidate.right > other.left
-                    && candidate.top < other.bottom && candidate.bottom > other.top) return false;
+                || candidate.right > width || candidate.bottom > height) {
+                return { fits: false, displacements: [] };
             }
+            expansionBounds.push(candidate);
         }
-        return true;
+
+        const leadCenter = {
+            x: lead.x + config.size / 2,
+            y: lead.y + config.size / 2
+        };
+        const sameLane = occupied.map((widget) => {
+            const otherConfig = this._cornerConfig(widget);
+            const bounds = {
+                left: widget.x,
+                top: widget.y,
+                right: widget.x + otherConfig.size,
+                bottom: widget.y + otherConfig.size
+            };
+            const crossesLane = vector[0]
+                ? bounds.top < lead.y + config.size && bounds.bottom > lead.y
+                : bounds.left < lead.x + config.size && bounds.right > lead.x;
+            const progress = vector[0]
+                ? ((widget.x + otherConfig.size / 2) - leadCenter.x) * vector[0]
+                : ((widget.y + otherConfig.size / 2) - leadCenter.y) * vector[1];
+            return { widget, bounds, progress, crossesLane };
+        }).filter(({ progress, crossesLane }) => crossesLane && progress > 0)
+            .sort((a, b) => a.progress - b.progress);
+
+        const firstBlocker = sameLane.find(({ bounds }) => expansionBounds.some((candidate) =>
+            candidate.left < bounds.right && candidate.right > bounds.left
+            && candidate.top < bounds.bottom && candidate.bottom > bounds.top
+        ));
+        if (!firstBlocker) return { fits: true, displacements: [] };
+
+        // Reveal space like an opening toolbar: the first blocking launcher
+        // and every launcher beyond it move together, preserving their order.
+        const distance = count * config.step;
+        const displacements = sameLane.filter(({ progress }) => progress >= firstBlocker.progress)
+            .map(({ widget, bounds }) => {
+                const x = vector[0] * distance;
+                const y = vector[1] * distance;
+                const shifted = {
+                    left: bounds.left + x,
+                    top: bounds.top + y,
+                    right: bounds.right + x,
+                    bottom: bounds.bottom + y
+                };
+                return { widget, x, y, shifted };
+            });
+        if (displacements.some(({ shifted }) => shifted.left < 0 || shifted.top < 0
+            || shifted.right > width || shifted.bottom > height)) {
+            return { fits: false, displacements: [] };
+        }
+        return { fits: true, displacements };
     }
 
     _renderGroupDecoration(lead) {
@@ -1339,6 +1449,7 @@ export class WidgetManager {
             this._closeGroup(this._openGroupLead);
         }
         this._layoutGroup(root);
+        this._applyGroupDisplacements(root, lead.el.dataset.groupDirection);
         this._openGroupLead = root;
         lead.el.classList.toggle('grid-widget--group-open', true);
         lead.el.setAttribute('aria-expanded', 'true');
@@ -1363,6 +1474,9 @@ export class WidgetManager {
         if (!root) return;
         clearTimeout(this._groupCloseTimer);
         this._groupCloseTimer = null;
+        if (this._openGroupLead === root || !this._openGroupLead) {
+            this._clearGroupDisplacements();
+        }
         for (const item of items) {
             item.el.classList.toggle('grid-widget--group-open', false);
             if (item._groupPreviousZIndex !== undefined) {
@@ -1378,11 +1492,35 @@ export class WidgetManager {
         if (this._openGroupLead === root) this._openGroupLead = null;
     }
 
+    _applyGroupDisplacements(root, direction) {
+        this._clearGroupDisplacements();
+        const plan = this._groupExpansionPlan(root, direction);
+        if (!plan.fits) return;
+        for (const { widget, x, y } of plan.displacements) {
+            widget.el.classList.toggle('grid-widget--group-displaced', true);
+            widget.el.style.setProperty?.('--widget-group-shift-x', `${x}px`);
+            widget.el.style.setProperty?.('--widget-group-shift-y', `${y}px`);
+            widget.el.style['--widget-group-shift-x'] = `${x}px`;
+            widget.el.style['--widget-group-shift-y'] = `${y}px`;
+            this._groupDisplacedWidgets.add(widget);
+        }
+    }
+
+    _clearGroupDisplacements() {
+        for (const widget of this._groupDisplacedWidgets) {
+            widget.el.classList.toggle('grid-widget--group-displaced', false);
+            widget.el.style['--widget-group-shift-x'] = '';
+            widget.el.style['--widget-group-shift-y'] = '';
+        }
+        this._groupDisplacedWidgets.clear();
+    }
+
     _clearGroupPresentation(widget) {
         widget.el.inert = false;
         widget.el.classList.toggle('grid-widget--group-lead', false);
         widget.el.classList.toggle('grid-widget--group-member', false);
         widget.el.classList.toggle('grid-widget--group-open', false);
+        widget.el.classList.toggle('grid-widget--group-displaced', false);
         widget.el.removeAttribute?.('aria-haspopup');
         widget.el.removeAttribute?.('aria-expanded');
         widget._groupPeek?.remove();
@@ -1391,6 +1529,8 @@ export class WidgetManager {
         delete widget.el.dataset.groupDirection;
         widget.el.style['--widget-group-x'] = '';
         widget.el.style['--widget-group-y'] = '';
+        widget.el.style['--widget-group-shift-x'] = '';
+        widget.el.style['--widget-group-shift-y'] = '';
         widget.el.style.zIndex = '';
     }
 
@@ -1634,6 +1774,22 @@ export class WidgetManager {
         } catch (error) {
             console.error(`[Widgets] Context menu failed for '${widget.id}':`, error);
         }
+        const grouped = !!widget.groupLeadId || presentation.members.length > 0;
+        const currentDirection = normalizeGroupPopoutDirection(groupRoot?.groupPopoutDirection);
+        const directionLabels = {
+            auto: 'Auto',
+            left: 'Left',
+            right: 'Right',
+            up: 'Up',
+            down: 'Down'
+        };
+        const directionIcons = {
+            auto: 'grid:sparkles',
+            left: 'grid:arrowLeft',
+            right: 'grid:arrowRight',
+            up: 'grid:arrowUp',
+            down: 'grid:arrowDown'
+        };
         const items = [
             ...own,
             ...(own.length ? [{ separator: true }] : []),
@@ -1647,8 +1803,17 @@ export class WidgetManager {
                 icon: 'grid:layers',
                 action: () => this.ungroupWidget(groupRoot.id)
             }] : []),
-            ...((widget.groupLeadId || presentation.members.length)
-                ? [{ separator: true }]
+            ...(grouped ? [{
+                label: 'Preferred pop-out',
+                icon: 'grid:move',
+                submenu: GROUP_POPOUT_DIRECTIONS.map((direction) => ({
+                    label: directionLabels[direction],
+                    icon: direction === currentDirection ? 'grid:check' : directionIcons[direction],
+                    checked: direction === currentDirection,
+                    role: 'menuitemradio',
+                    action: () => this.setGroupPopoutDirection(groupRoot.id, direction)
+                }))
+            }, { separator: true }]
                 : []),
             {
                 label: widget.movementLocked
@@ -1709,6 +1874,9 @@ export class WidgetManager {
                 : {}),
             ...(widget.cornerSlot ? { cornerSlot: { ...widget.cornerSlot } } : {}),
             ...(widget.groupLeadId ? { groupLeadId: widget.groupLeadId } : {}),
+            ...(widget.groupPopoutDirection !== 'auto'
+                ? { groupPopoutDirection: widget.groupPopoutDirection }
+                : {}),
             ...(widget.movementLocked ? { movementLocked: true } : {})
         };
         this.grid.modules.get('core.storage')?.api?.set?.(WIDGET_LAYOUT_KEY, this.layout);
@@ -1867,6 +2035,14 @@ export class WidgetManager {
                 pointer-events: auto;
                 transform: translate3d(var(--widget-group-x, 0), var(--widget-group-y, 0), 0) scale(1);
             }
+            .grid-widget--group-displaced {
+                transform: translate3d(
+                    var(--widget-group-shift-x, 0),
+                    var(--widget-group-shift-y, 0),
+                    0
+                );
+                transition: transform 170ms cubic-bezier(.2,.8,.2,1);
+            }
             .grid-widget--group-drop-target > .grid-widget__body { position: relative; }
             .grid-widget--group-drop-target > .grid-widget__body::after {
                 content: '';
@@ -1878,7 +2054,8 @@ export class WidgetManager {
                 pointer-events: none;
             }
             @media (prefers-reduced-motion: reduce) {
-                .grid-widget--group-member { transition: none; }
+                .grid-widget--group-member,
+                .grid-widget--group-displaced { transition: none; }
             }
 
             .grid-widget__header {
