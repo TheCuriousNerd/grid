@@ -130,11 +130,12 @@ export default {
             return this.api.openPrefabs();
         },
 
-        // Move supported world entities into the inventory. Returns
+        // Store supported world entities in the inventory. opts.keep copies
+        // instead of removing the live source. Returns
         // { captured, undo, redo } or null (undo/redo for the caller's
         // history stack).
-        async captureEntities(entityIds, path = []) {
-            return await this.manager?.captureEntities(entityIds, path);
+        async captureEntities(entityIds, path = [], opts = {}) {
+            return await this.manager?.captureEntities(entityIds, path, opts);
         },
 
         async addFile(file, path = []) {
@@ -163,9 +164,10 @@ export default {
         },
 
         // Whether an entity may be stored right now (false for foreign
-        // entities while visiting another user's layer).
-        canCaptureEntity(entity) {
-            return this.manager?.canCaptureEntity(entity) ?? false;
+        // entities while visiting another user's layer). opts.keep selects
+        // copy/duplicate authority instead of move/modify authority.
+        canCaptureEntity(entity, opts = {}) {
+            return this.manager?.canCaptureEntity(entity, opts) ?? false;
         },
 
         async createPrefab(entityId, name = null) {

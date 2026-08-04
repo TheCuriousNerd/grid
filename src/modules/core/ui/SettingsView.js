@@ -378,8 +378,8 @@ async function fillGeneralPane(grid, pane, { notify, use }) {
     toggleRow(
         inventory,
         'inventoryCopyOnDragOut',
-        'Copy items on drag out',
-        'Dragging an item into the world places a copy and keeps it stored; hold Alt to move it out. When off, dragging moves the item and Alt places a copy.'
+        'Copy items in and out',
+        'Dragging an item into or out of Inventory makes a copy by default; hold Alt to move it instead. When off, dragging moves the item and Alt makes a copy.'
     );
 
     const deletion = makeSection('Object Deletion');

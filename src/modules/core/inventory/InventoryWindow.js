@@ -86,8 +86,8 @@ export function canOpenLocalFileInSpace(file) {
  *   rename, delete, Show in Folder) works straight from the results.
  * - Breadcrumbs for navigating into folders (drop items on a crumb to move
  *   them up); double-click a folder to enter it.
- * - Items drag OUT via HTML5 drag & drop: release over the 3D canvas to
- *   place them in the world (hold Alt to place a copy and keep the item).
+ * - Items crossing the Inventory boundary copy by default. Hold Alt to move
+ *   instead; the Settings toggle can reverse those gestures.
  *   Dropping on a folder tile or crumb moves items within the inventory.
  * - World entities drag IN via the normal entity drag: WorldInteractions
  *   dispatches 'grid:entity-drop' on the list element (marked with
@@ -1891,17 +1891,18 @@ export class InventoryWindow {
     }
 
     // A world entity was released over this window (custom entity drag,
-    // relayed by WorldInteractions). Consume supported capturable entities;
-    // anything refused falls through to a normal world drop.
+    // relayed by WorldInteractions). The same setting and Alt inversion used
+    // for drag-out decides whether the live world source is kept.
     _onEntityDrop(e, root) {
         const state = root._invState;
         const entities = this.grid.modules.get('core.entities');
+        const keep = this._keepOnDrop(e.detail || {});
         const droppable = (e.detail?.entityIds || []).filter((id) => {
             const type = entities?.api?.get?.(id)?.type;
             return type === 'core:file' || type === 'core:directory' || type === 'core:module';
         });
         const accepted = droppable.filter((id) =>
-            this.manager.canCaptureEntity(entities?.api?.get?.(id)));
+            this.manager.canCaptureEntity(entities?.api?.get?.(id), { keep }));
         if (!accepted.length) {
             if (droppable.length && this.manager.isVisiting()) {
                 this.grid.modules.get('core.ui')?.api?.showNotification?.(
@@ -1910,13 +1911,35 @@ export class InventoryWindow {
             return; // leave the drop to the world
         }
 
-        e.preventDefault(); // consumed: WorldInteractions skips world placement
         const path = [...state.path];
+        const duplicated = e.detail?.duplicated === true;
+        let captureIds = accepted;
+
+        if (duplicated && !keep) {
+            // Alt-drag started with temporary copies. Moving into Inventory
+            // must consume the stationary originals and discard the carried
+            // ghosts, otherwise the gesture would still behave like a copy.
+            const sources = e.detail?.sourceEntityIdByDraggedId;
+            captureIds = accepted
+                .map((id) => sources?.get?.(id))
+                .filter((id) => id && entities?.api?.get?.(id));
+            e.detail.preserveEntities?.(accepted);
+        } else if (keep) {
+            // Copy the metadata, then return the carried source to its
+            // pre-drag pose. WorldInteractions discards preserved temporary
+            // Alt-drag copies rather than restoring them.
+            e.detail.preserveEntities?.(accepted);
+        }
+        if (!captureIds.length) return;
+
+        e.preventDefault(); // consumed: WorldInteractions skips world placement
         e.detail.respondWith?.(
-            this.manager.captureEntities(accepted, path).then((result) => {
+            this.manager.captureEntities(captureIds, path, {
+                keep
+            }).then((result) => {
                 if (result?.undo) {
                     e.detail.registerUndo?.({
-                        label: 'store in inventory',
+                        label: keep ? 'copy to inventory' : 'store in inventory',
                         undo: result.undo,
                         redo: result.redo
                     });

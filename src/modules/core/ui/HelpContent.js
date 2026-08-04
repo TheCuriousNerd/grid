@@ -983,21 +983,22 @@ const BUILT_IN_HELP_PAGES = [
             <h3>Putting things in</h3>
             <ul>
                 <li><strong>Drag a file or folder</strong> from the world onto the inventory window — the
-                    window lights up, and releasing stores the item and removes it from the space.</li>
+                    window lights up, and releasing stores a copy while keeping the world object in place.</li>
+                <li>Hold <kbd>ALT</kbd> while dropping to <strong>move</strong> the world object into
+                    Inventory instead.</li>
                 <li>Or <strong>right-click</strong> a file or folder and choose
-                    <strong>Store in Inventory</strong> (works on multi-selections too).</li>
+                    <strong>Store in Inventory</strong> to move it (works on multi-selections too).</li>
                 <li>Folders keep their entire contents, and <kbd>Ctrl</kbd>/<kbd>Cmd</kbd>+<kbd>Z</kbd>
                     undoes a store.</li>
             </ul>
             <h3>Taking things out</h3>
             <ul>
                 <li><strong>Drag a tile out</strong> of the window and drop it anywhere in the 3D space —
-                    the item appears in front of you and leaves the inventory.</li>
-                <li>Hold <kbd>ALT</kbd> while dropping to place a <strong>copy</strong> and keep the item
-                    stored — handy for reusable copies.</li>
-                <li>Prefer copying as the default? Turn on <strong>“Copy items on drag out”</strong> in
-                    <kbd>C</kbd> → Settings → General → Inventory — then a normal drag places a copy and <kbd>ALT</kbd>-drag
-                    moves the item out.</li>
+                    a copy appears in front of you and the item stays stored.</li>
+                <li>Hold <kbd>ALT</kbd> while dropping to <strong>move</strong> the stored item out instead.</li>
+                <li><strong>“Copy items in and out”</strong> is on by default in
+                    <kbd>C</kbd> → Settings → General → Inventory. Turn it off to make a normal drag
+                    move in both directions and <kbd>ALT</kbd>-drag copy.</li>
                 <li><strong>Place in World</strong> in the right-click menu always moves the item out.</li>
                 <li><strong>Properties</strong> in a stored file's right-click menu sets optional spawn
                     position, rotation, scale, file behavior, Access, and Components. Blank transform axes

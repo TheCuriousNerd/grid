@@ -1636,7 +1636,7 @@ export class WorldInteractions {
         return data;
     }
 
-    async _duplicateEntities(targets, offset) {
+    async _duplicateEntities(targets, offset, { onCopy = null } = {}) {
         const entities = this.grid.modules.get('core.entities');
         const spaces = this.grid.modules.get('core.spaces');
         const components = this.grid.modules.get('core.components');
@@ -1778,6 +1778,7 @@ export class WorldInteractions {
             }
             spaces?.api?.commitEntityTransform?.(copy.id);
         }
+        for (const { sourceId, copy } of records) onCopy?.(sourceId, copy);
         return records.map(({ copy }) => copy);
     }
 
@@ -6418,9 +6419,18 @@ export class WorldInteractions {
         // carries freshly spawned duplicates. A plain Alt+click (drag never
         // activates) removes them again on release.
         let duplicated = false;
+        const duplicateSourceByCopyId = new Map();
         if (alt && this._canLocally('entity:spawn')) {
             const grabbedIndex = group.indexOf(entity);
-            const copies = await this._duplicateEntities(group, { x: 0, y: 0, z: 0 });
+            const copies = await this._duplicateEntities(
+                group,
+                { x: 0, y: 0, z: 0 },
+                {
+                    onCopy: (sourceId, copy) => {
+                        duplicateSourceByCopyId.set(copy.id, sourceId);
+                    }
+                }
+            );
             if (copies.length) {
                 this._clearSelection();
                 group = copies;
@@ -6452,6 +6462,7 @@ export class WorldInteractions {
             entity,
             members: group.map(member => ({
                 entity: member,
+                sourceEntityId: duplicateSourceByCopyId.get(member.id) || member.id,
                 offset: member.position.clone().sub(grabPoint),
                 original: member.position.clone(),
                 originalRotation: member.rotation.clone()
@@ -6718,8 +6729,9 @@ export class WorldInteractions {
     // --- DOM drop targets (windows that accept carried entities) ---
     // Elements marked data-grid-entity-drop (e.g. the inventory window's
     // list) receive a cancelable 'grid:entity-drop' CustomEvent when a
-    // dragged entity is released over them. detail: { entityIds,
-    // registerUndo(entry), respondWith(promise), preserveEntities(ids) }.
+    // dragged entity is released over them. detail includes entityIds,
+    // Alt/duplication state, the original id behind each temporary Alt copy,
+    // registerUndo(entry), respondWith(promise), and preserveEntities(ids).
     // preserveEntities supports copy-style targets (such as importing a save
     // file) by returning surviving source entities to their pre-drag poses.
     // Consuming the event
@@ -6735,6 +6747,12 @@ export class WorldInteractions {
         const preserveIds = new Set();
         const detail = {
             entityIds: members.map((m) => m.entity.id),
+            sourceEntityIdByDraggedId: new Map(members.map((m) => [
+                m.entity.id,
+                m.sourceEntityId || m.entity.id
+            ])),
+            duplicated,
+            altKey: event.altKey === true,
             registerUndo: (entry) => this.history.push(entry),
             respondWith: (promise) => { detail._response = promise; },
             preserveEntities: (ids = detail.entityIds) => {
