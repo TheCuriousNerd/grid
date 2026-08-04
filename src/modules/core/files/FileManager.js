@@ -789,6 +789,7 @@ export class FileManager {
         // The protected handles are now retained; asynchronous world-space
         // positioning and entity creation are safe from drag-store expiry.
         const dropPosition = await this._getDropPosition(e.clientX, e.clientY);
+        const placementScaleMultiplier = this._getPlacementScaleMultiplier();
 
         // Spawn file entities
         for (const {
@@ -797,7 +798,11 @@ export class FileManager {
             referencePath = null,
             referenceCaptureKey = null
         } of files) {
-            await this.spawnFileEntity(file, this._offsetPosition(dropPosition, itemIndex), {
+            await this.spawnFileEntity(file, this._offsetPosition(
+                dropPosition,
+                itemIndex,
+                placementScaleMultiplier
+            ), {
                 referenceEligible: true,
                 referencePath,
                 referenceCaptureKey
@@ -807,7 +812,9 @@ export class FileManager {
         // Spawn directory entities
         for (const { entry, itemIndex } of directories) {
             await this.spawnDirectoryEntity(
-                entry, this._offsetPosition(dropPosition, itemIndex));
+                entry,
+                this._offsetPosition(dropPosition, itemIndex, placementScaleMultiplier)
+            );
         }
 
         this._emit('files-dropped', { fileCount: files.length, directoryCount: directories.length });
@@ -827,14 +834,27 @@ export class FileManager {
         return { x: position.x, y: Math.max(position.y, 0.5), z: position.z };
     }
 
-    _offsetPosition(basePosition, index) {
-        // Arrange files in a grid pattern
+    _getPlacementScaleMultiplier() {
+        const scene = this.grid.modules.get('core.scene');
+        const multiplier = Number(scene?.api?.getPlacementScaleMultiplier?.());
+        return Number.isFinite(multiplier) && multiplier > 0 ? multiplier : 1;
+    }
+
+    _offsetPosition(basePosition, index, placementScaleMultiplier = 1) {
+        // Arrange files in a grid pattern. Flatland placement scales the
+        // visuals, so scale this batch's anchor spacing by the same snapshot
+        // to keep async multi-item drops from clumping or changing mid-drop.
+        const multiplier = Number.isFinite(placementScaleMultiplier)
+            && placementScaleMultiplier > 0
+            ? placementScaleMultiplier
+            : 1;
+        const spacing = 1.2 * multiplier;
         const col = index % 4;
         const row = Math.floor(index / 4);
         return {
-            x: basePosition.x + col * 1.2,
+            x: basePosition.x + col * spacing,
             y: basePosition.y,
-            z: basePosition.z + row * 1.2
+            z: basePosition.z + row * spacing
         };
     }
 
