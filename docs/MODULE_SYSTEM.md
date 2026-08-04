@@ -41,7 +41,10 @@ Still specification/roadmap material:
 - optional dependency resolution, capability negotiation, conflicts, and API
   compatibility mapping
 - automatic replacement/remapping of a core module
-- multiplayer module mismatch UX and placeholder distribution flows
+- multiplayer module mismatch UX and a generic placeholder renderer for custom
+  entity types whose provider is unavailable; authors should follow the
+  current [compatibility-first module guidance](./EXTENSION_API.md#compatibility-first-module-authoring)
+  in the meantime
 - permission-enforced or sandboxed third-party modules
 - the proposed `grid:testing` framework and debug facade
 

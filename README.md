@@ -41,7 +41,7 @@ current source; planned work is kept separate under [What is next?](#what-is-nex
 
 | Area | Technology |
 |---|---|
-| Runtime | Node.js 22+, native ES modules |
+| Runtime | Node.js 22.13+, native ES modules |
 | 3D | Three.js 0.160 |
 | Desktop | Electron 43 (Chromium 150, Node 24) |
 | Build | Vite 5 |
@@ -95,10 +95,22 @@ npm run dev          # Vite renderer only, http://localhost:5173
 npm run server       # Backend only, starts at port 312
 npm run serve:remote # Build + serve one proxy-ready renderer/API/WS origin
 npm run preview      # Preview dist/; start the backend for full features
+npm run build:mac:unsigned # Unpacked, unsigned macOS app for local development
 npm run build:mac    # Signed + notarized macOS package in dist-electron/
 npm run build:mac:local # Signed local-only macOS test package (not notarized)
 npm run build:win    # Windows installer + portable builds (x64 + 32-bit) in dist-electron/
 ```
+
+For routine local macOS packaging, use `npm run build:mac:unsigned`. It creates
+an unpacked `.app` under the architecture-specific `dist-electron/mac*`
+directory without requiring signing or notarization credentials. It is a local
+development artifact, not a distributable release or updater asset, and macOS
+may warn about or block it when it has been downloaded or moved between
+machines.
+
+Use `npm run build:mac:local` only when testing signing, entitlements, or other
+behavior that needs a suitable local signing identity. It verifies the bundle's
+signature but deliberately skips notarization.
 
 `build:mac` refuses to silently emit an unnotarized release. Supply one complete
 electron-builder notarization credential set in the environment: App Store
@@ -258,6 +270,25 @@ Important runtime boundaries:
   object changes still cross the same permission-aware UI action boundary as
   desktop transforms and commit once when a grab ends.
 
+## External module authoring
+
+Start with [`public/modules/hello-grid.js`](./public/modules/hello-grid.js) and
+the current-runtime section of the [Extension API](./docs/EXTENSION_API.md).
+External modules are trusted, single-file ES modules today; the directory/ZIP
+package and permission-sandbox designs in the longer specifications are not
+implemented runtime contracts.
+
+For space content that should remain useful to people who do not have the
+module installed, compose registered `core:*` entity types with built-in
+components and create them through `core.ui`'s permission-aware active-world
+actions. A missing optional component can then degrade to the recognizable base
+object while its serialized record is preserved. A custom entity type currently
+cannot be instantiated at all on a client that lacks its provider, so reserve
+custom types for cases that cannot be represented through core objects,
+components, assets, Prefabs, and behaviors. See
+[Compatibility-first module authoring](./docs/EXTENSION_API.md#compatibility-first-module-authoring)
+for the decision order, examples, and multiplayer checklist.
+
 ### Repository map
 
 ```text
@@ -282,7 +313,7 @@ docs/                          Runtime references, specs, and roadmaps
 ## Development and verification
 
 There is no single all-tests script. Use the checks that match the changed
-surface:
+surface; run `npm run` to see the complete current list. Common groups include:
 
 ```bash
 npm run build
@@ -297,6 +328,10 @@ npm run test:files
 npm run test:storage
 npm run test:spaces
 npm run test:components
+npm run test:replication
+npm run test:rendering
+npm run test:physics
+npm run test:navigation
 npm run test:input
 npm run test:webxr
 npm run test:profiles
@@ -304,6 +339,8 @@ npm run test:prefabs
 npm run test:modules
 npm run test:addons
 npm run test:inventory
+npm run test:browser
+npm run test:desktops
 ```
 
 Renderer/module changes should also be exercised in the app. For module work,
@@ -328,7 +365,7 @@ specifications and intentionally describe more than the current runtime.
 | [Module Hot Loading & Hooks](./docs/HOT_RELOAD.md) | Current runtime | Lifecycle, contexts, hooks, external modules, HMR |
 | [Console Commands](./docs/CONSOLE_COMMANDS.md) | Current runtime | Built-in commands and extension command registration |
 | [Smoke Tests](./docs/SMOKE_TESTS.md) | Current runtime | Fast server/WebSocket validation and targeted test map |
-| [Extension API](./docs/EXTENSION_API.md) | Mixed | Current runtime module surface first; historical planned API afterward |
+| [Extension API](./docs/EXTENSION_API.md) | Mixed | Current runtime module surface and compatibility-first authoring first; historical planned API afterward |
 | [Module System](./docs/MODULE_SYSTEM.md) | Mixed specification | Implemented runtime status plus the broader architecture design |
 | [Permissions](./docs/PERMISSIONS.md) | Mixed specification | Current layer/object mutation model plus planned module capability catalog |
 | [MVP Task List](./docs/MVP_TASK_LIST.md) | Status/history | MVP completion record, post-MVP work, remaining hardening |
@@ -362,7 +399,9 @@ See [MVP Task List](./docs/MVP_TASK_LIST.md) and
 Contributions are welcome. Please open an issue before a large architectural
 change. Preserve module hot-reload cleanup, owner-authoritative mutations,
 managed window/widget ownership, HTTP-served Electron, and content-addressed file
-boundaries when extending the system.
+boundaries when extending the system. For external modules, prefer core entity
+types and built-in components so persisted space content has a useful fallback
+when the module is absent.
 
 ## License
 
