@@ -1896,12 +1896,13 @@ export class InventoryWindow {
     _onEntityDrop(e, root) {
         const state = root._invState;
         const entities = this.grid.modules.get('core.entities');
+        const keep = this._keepOnDrop(e.detail || {});
         const droppable = (e.detail?.entityIds || []).filter((id) => {
             const type = entities?.api?.get?.(id)?.type;
             return type === 'core:file' || type === 'core:directory' || type === 'core:module';
         });
         const accepted = droppable.filter((id) =>
-            this.manager.canCaptureEntity(entities?.api?.get?.(id)));
+            this.manager.canCaptureEntity(entities?.api?.get?.(id), { keep }));
         if (!accepted.length) {
             if (droppable.length && this.manager.isVisiting()) {
                 this.grid.modules.get('core.ui')?.api?.showNotification?.(
@@ -1910,9 +1911,7 @@ export class InventoryWindow {
             return; // leave the drop to the world
         }
 
-        e.preventDefault(); // consumed: WorldInteractions skips world placement
         const path = [...state.path];
-        const keep = this._keepOnDrop(e.detail || {});
         const duplicated = e.detail?.duplicated === true;
         let captureIds = accepted;
 
@@ -1925,16 +1924,18 @@ export class InventoryWindow {
                 .map((id) => sources?.get?.(id))
                 .filter((id) => id && entities?.api?.get?.(id));
             e.detail.preserveEntities?.(accepted);
-        } else if (keep && !duplicated) {
+        } else if (keep) {
             // Copy the metadata, then return the carried source to its
-            // pre-drag pose instead of committing its transform at the pane.
+            // pre-drag pose. WorldInteractions discards preserved temporary
+            // Alt-drag copies rather than restoring them.
             e.detail.preserveEntities?.(accepted);
         }
         if (!captureIds.length) return;
 
+        e.preventDefault(); // consumed: WorldInteractions skips world placement
         e.detail.respondWith?.(
             this.manager.captureEntities(captureIds, path, {
-                keep: keep && !duplicated
+                keep
             }).then((result) => {
                 if (result?.undo) {
                     e.detail.registerUndo?.({
