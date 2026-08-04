@@ -9,6 +9,7 @@ import { STLLoader } from 'three/examples/jsm/loaders/STLLoader.js';
 import { MeshoptDecoder } from 'three/examples/jsm/libs/meshopt_decoder.module.js';
 import { clone as cloneSkeleton } from 'three/examples/jsm/utils/SkeletonUtils.js';
 import { resolveModelNodePath } from './ModelGraph.js';
+import { describeSourceModelType } from '../files/FileTypeSupport.js';
 
 const MODEL_FORMATS = new Set(['glb', 'gltf', 'obj', 'stl', 'ply', 'fbx']);
 const MATERIAL_SURFACE_ORIGINAL = Symbol.for('grid.materialSurface.original');
@@ -174,9 +175,13 @@ export async function parseModelAsset(blob, meta = {}) {
         throw new TypeError('A model Blob is required');
     }
 
+    const name = meta.name || meta.filename || blob.name || '';
     const format = resolveModelAssetFormat(blob, meta);
     if (!format) {
-        throw new Error(`Unsupported model format: ${meta.name || meta.filename || blob.name || 'unknown'}`);
+        // A modelling application's own project file is a different failure
+        // from an unrecognized one, and the user can act on it.
+        const source = describeSourceModelType(meta.mimeType || blob.type, name);
+        throw new Error(source?.message || `Unsupported model format: ${name || 'unknown'}`);
     }
 
     if (format === 'obj') {

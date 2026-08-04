@@ -26,6 +26,7 @@ import {
 } from '../components/ComponentSchema.js';
 import { validateCreatorGraph } from '../components/CreatorRuntimeABI.js';
 import { getEntityDisplayName } from '../console/CommandUtils.js';
+import { describeSourceModelType } from '../files/FileTypeSupport.js';
 import { captureScrollOffsets, focusWithoutScrolling } from './ScrollPreservation.js';
 import { renderIconValue, setGridIcon } from './icons/GridIcon.js';
 
@@ -4800,7 +4801,13 @@ export class ComponentEditor {
                 file = resolved?.meta || null;
             }
             if (!file?.hash || !this._assetMatchesKind(file, schema.assetKind)) {
-                throw new Error(`Drop a compatible ${schema.assetKind || 'file'} asset here.`);
+                // A modelling application's project file is the likeliest wrong
+                // drop on a model slot, and the user can act on that.
+                const source = file?.name
+                    ? describeSourceModelType(file.mimeType, file.name)
+                    : null;
+                throw new Error(
+                    source?.message || `Drop a compatible ${schema.assetKind || 'file'} asset here.`);
             }
             this._setProperty(component, key, this._assetManifest(file));
         } catch (error) {
