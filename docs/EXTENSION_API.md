@@ -78,6 +78,99 @@ a configurable circular launcher widget, a stable managed window, module-owned
 settings and scoped storage, two Help pages, Cyberdeck actions, a Console
 command, permission-aware world edits, and hot-reload-safe cleanup.
 
+### Compatibility-first module authoring
+
+Treat the serialized space as a shared format, not as private module state. A
+participant may visit it with your module installed, disabled, outdated, or
+missing. The most compatible module leaves a recognizable, permission-aware
+world on every one of those paths.
+
+Use this decision order for user-visible space content:
+
+1. **Compose core objects and built-in components first.** Start with a stable
+   `core:*` entity type, then add appearance, media, physics, interaction,
+   animation, behavior, or VFX through the built-in component records described
+   in [Objects and Components](./OBJECT_COMPONENTS.md). These records use the
+   ordinary save, Prefab, asset, replication, and editor paths. On a compatible
+   Grid installation, they require no external module to render or operate.
+2. **Create and change content through `core.ui` active-world actions.** Use
+   `spawnEntityFromData`, `spawnEntityGraphFromData`, `transformEntity`,
+   `renameEntity`, `removeEntity`, and `interactEntity`. They keep the active
+   layer's permission, owner-authority, undo, persistence, and synchronization
+   boundaries intact. Do not use the raw entity registry for ordinary
+   user-visible edits.
+3. **Keep module-only state outside the shared object shape.** Preferences,
+   caches, and private indexes belong in scoped `grid.storage`. Large media
+   belongs in Grid's content-addressed file/asset system. Raw Three.js nodes are
+   appropriate for transient local presentation only; they are not durable,
+   synchronized, or interactable Grid objects.
+4. **Add an external component definition only for a capability core cannot
+   express.** Keep a meaningful core base entity and stable fallback appearance.
+   A client missing that definition still keeps the component record and can
+   show the base object, but it does not run the missing component's rendering,
+   behavior, or actions. Never present that degraded object as fully
+   interactive.
+5. **Register a custom entity type only as a last resort.** Today a client
+   without the type's provider cannot instantiate that entity, so it will not
+   see or interact with the object. Put enough bounded, serializable fallback
+   metadata in the entity data for a future generic placeholder renderer, but
+   do not depend on that renderer until it exists. Never embed executable code,
+   secrets, or unbounded payloads as fallback metadata. More importantly, do
+   not load an owned personal layer containing custom entities while their
+   provider is disabled, uninstalled, or broken: the current restore path omits
+   unknown types and can then persist the reduced layer, permanently removing
+   those records and their fallback metadata. Re-enable or reinstall the exact
+   provider before loading that layer. The planned placeholder renderer must
+   preserve opaque missing-type records before this warning can be relaxed.
+
+For example, a module can create authored content that remains a normal Grid
+object by attaching built-in component records at spawn time:
+
+```javascript
+const ui = grid.modules.get('core.ui')?.api;
+
+await ui.spawnEntityFromData('core:cube', {
+  name: 'Information marker',
+  color: '#33ccff',
+  position: { x: 0, y: 1, z: -3 },
+  components: [{
+    id: crypto.randomUUID(),
+    type: 'billboard',
+    version: 1,
+    enabled: true,
+    properties: { sourceOrientation: 'upright', yawOffset: 0 }
+  }]
+}, 'create information marker');
+```
+
+The cube supplies a durable recognizable visual and selection target; Billboard
+is a built-in capability. More involved content should combine built-in model,
+media, material, text, interaction, trigger, behavior, animation, physics, and
+rendering components instead of hiding equivalent work inside a custom entity.
+
+Compatibility also includes runtime behavior:
+
+- Make installation/load unsurprising. Register actions, commands, settings,
+  Help, and managed UI in `onLoad`; require an explicit user action before
+  spawning content, taking camera/input focus, or starting an experience unless
+  background operation is the module's stated purpose.
+- Namespace every id, declare only real required dependencies, resolve module
+  APIs live, and pair registrations with `ctx.use()` or another tracked cleanup
+  path. Do not replace core key bindings or global behavior just to add a module
+  shortcut.
+- Keep persistent records JSON-cloneable, version component data, and migrate
+  old shapes. Preserve unknown fields rather than rewriting records owned by a
+  missing or newer provider.
+- Test with the module enabled, disabled, unloaded, reloaded twice, and absent
+  while restoring or visiting its authored space. Reload `core.components`,
+  `core.entities`, `core.ui`, and every declared dependency. Verify that core
+  content remains visible, permissions still apply, and no stale UI, listener,
+  input capture, or transient scene node survives teardown.
+
+This guidance is about graceful compatibility, not a security boundary.
+External modules still execute as trusted renderer JavaScript, and a manifest's
+planned permission strings do not sandbox them.
+
 ### Self-contained server add-ons
 
 An optional external module may keep a server half, client half, tests, and
