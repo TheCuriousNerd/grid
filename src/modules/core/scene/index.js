@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import { composeMovementInput } from '../../../core/movementInput.js';
 import { AVATAR_DISC_CENTER_HEIGHT } from '../../../core/avatarDisc.js';
 import { splitSerializedColor } from '../../../core/color.js';
+import { FlatlandPresentationManager } from '../../../core/FlatlandPresentation.js';
 import { keyboardEventTargetsInteractiveUI } from '../input/InputController.js';
 import { PLACED_WINDOW_PUNCH_LAYER } from '../ui/WindowManager.js';
 import {
@@ -26,6 +27,8 @@ export const MAX_CAMERA_FOV = 120;
 export const DEFAULT_FLATLAND_VIEW_HEIGHT = 20;
 export const MIN_FLATLAND_VIEW_HEIGHT = 2;
 export const MAX_FLATLAND_VIEW_HEIGHT = 250;
+export const FLATLAND_PLACEMENT_SCREEN_FRACTION = 0.1;
+export const MAX_FLATLAND_PLACEMENT_SCALE = 16;
 export const FLATLAND_CAMERA_ALTITUDE = 250;
 export const FLATLAND_CAMERA_FAR = 25000;
 export const FLATLAND_SKYBOX_SIZE = 20000;
@@ -102,6 +105,62 @@ export function updateFlatlandCameraProjection(camera, viewHeight, aspect = 1) {
     camera.bottom = -halfHeight;
     camera.updateProjectionMatrix();
     return true;
+}
+
+export function flatlandPlacementScaleMultiplier(viewHeight) {
+    return THREE.MathUtils.clamp(
+        normalizeFlatlandViewHeight(viewHeight) * FLATLAND_PLACEMENT_SCREEN_FRACTION,
+        1,
+        MAX_FLATLAND_PLACEMENT_SCALE
+    );
+}
+
+function scaledPlacementVector(value, multiplier) {
+    return {
+        x: (Number.isFinite(Number(value?.x)) ? Number(value.x) : 1) * multiplier,
+        y: (Number.isFinite(Number(value?.y)) ? Number(value.y) : 1) * multiplier,
+        z: (Number.isFinite(Number(value?.z)) ? Number(value.z) : 1) * multiplier
+    };
+}
+
+export function prepareFlatlandPlacementData(data, multiplier) {
+    const factor = Number(multiplier);
+    if (!data || typeof data !== 'object'
+        || !Number.isFinite(factor) || factor <= 0 || factor === 1) {
+        return data;
+    }
+    return {
+        ...data,
+        scale: scaledPlacementVector(data.scale, factor)
+    };
+}
+
+export function prepareFlatlandPlacementGraph(records, multiplier) {
+    const factor = Number(multiplier);
+    if (!Array.isArray(records) || !records.length
+        || !Number.isFinite(factor) || factor <= 0 || factor === 1) return records;
+    const anchor = records[0]?.data?.position;
+    if (![anchor?.x, anchor?.y, anchor?.z].every((value) => Number.isFinite(Number(value)))) {
+        return records;
+    }
+    return records.map((record) => {
+        const data = record?.data;
+        const position = data?.position;
+        if (!data || ![position?.x, position?.y, position?.z]
+            .every((value) => Number.isFinite(Number(value)))) return record;
+        return {
+            ...record,
+            data: {
+                ...data,
+                position: {
+                    x: Number(anchor.x) + (Number(position.x) - Number(anchor.x)) * factor,
+                    y: Number(anchor.y) + (Number(position.y) - Number(anchor.y)) * factor,
+                    z: Number(anchor.z) + (Number(position.z) - Number(anchor.z)) * factor
+                },
+                scale: scaledPlacementVector(data.scale, factor)
+            }
+        };
+    });
 }
 
 export function flatlandYawFromMotion(x, z, fallback = 0) {
@@ -378,6 +437,13 @@ export function isFlatlandBackgroundPresentationActive(sceneModule) {
     if (sceneModule.renderCamera && sceneModule.flatlandCamera
         && sceneModule.renderCamera !== sceneModule.flatlandCamera) return false;
     return true;
+}
+
+export function isFlatlandObjectPresentationActive(sceneModule) {
+    if (sceneModule?.viewMode !== 'flatland') return false;
+    if (!sceneModule?.flatlandCamera) return false;
+    return (sceneModule.renderCamera || sceneModule.navigationCamera)
+        === sceneModule.flatlandCamera;
 }
 
 /**
@@ -1363,6 +1429,9 @@ export default {
             automaticConsent: initialUserSettings?.allowAuthoredCameras === true,
             onCameraChange: (camera, state) => {
                 this.renderCamera = camera || this.navigationCamera;
+                if (!isFlatlandObjectPresentationActive(this)) {
+                    this.flatlandPresentationManager?.restoreAll?.();
+                }
                 this.postProcessManager?.setCamera?.(this.renderCamera);
                 syncSceneBackgroundPresentation(this);
                 this.grid.modules.emit('camera:active-changed', {
@@ -1664,6 +1733,12 @@ export default {
         this._flatlandViewPersistTimer = null;
         this._flatlandForward = new THREE.Vector3(0, 0, -1);
         this._flatlandRight = new THREE.Vector3(1, 0, 0);
+        this.flatlandPresentationManager = new FlatlandPresentationManager({
+            getEntities: () => this.grid.modules.get('core.entities')?.api?.getAll?.() || [],
+            getPolicy: (entity) => this.grid.modules.get('core.entities')?.api
+                ?.getFlatlandPresentationPolicy?.(entity),
+            isActive: () => isFlatlandObjectPresentationActive(this)
+        });
         if (this.viewMode === 'flatland') {
             this._groundFlatlandPlayer();
             this._syncFlatlandCamera();
@@ -1805,6 +1880,8 @@ export default {
         this._walkUpHandler = null;
         this._walkSuppressedHandler = null;
         this._resetWalkTapGesture?.();
+        this.flatlandPresentationManager?.destroy?.();
+        this.flatlandPresentationManager = null;
         if (this._flatlandViewPersistTimer) {
             const ctx = this.grid?.ctx;
             if (ctx?.clearTimer) ctx.clearTimer(this._flatlandViewPersistTimer);
@@ -1975,6 +2052,50 @@ export default {
 
         getInteractionCamera() {
             return this.renderCamera || this.navigationCamera || this.camera || null;
+        },
+
+        isFlatlandPresentationActive() {
+            return isFlatlandObjectPresentationActive(this);
+        },
+
+        getFlatlandPresentationMatrix(entity, baseMatrix, target = new THREE.Matrix4()) {
+            return this.flatlandPresentationManager?.compose?.(
+                entity,
+                baseMatrix,
+                target
+            ) || null;
+        },
+
+        suspendFlatlandPresentation(entity) {
+            return this.flatlandPresentationManager?.suspend?.(entity) === true;
+        },
+
+        resumeFlatlandPresentation(entity, options = {}) {
+            return this.flatlandPresentationManager?.resume?.(entity, options) === true;
+        },
+
+        refreshFlatlandPresentation(entity) {
+            return this.flatlandPresentationManager?.refreshEntity?.(entity) === true;
+        },
+
+        getPlacementScaleMultiplier() {
+            return isFlatlandObjectPresentationActive(this)
+                ? flatlandPlacementScaleMultiplier(this.flatlandViewHeight)
+                : 1;
+        },
+
+        preparePlacementData(data) {
+            return prepareFlatlandPlacementData(
+                data,
+                this.api.getPlacementScaleMultiplier()
+            );
+        },
+
+        preparePlacementGraph(records) {
+            return prepareFlatlandPlacementGraph(
+                records,
+                this.api.getPlacementScaleMultiplier()
+            );
         },
 
         getPlacementPose(options = {}) {
@@ -2371,6 +2492,7 @@ export default {
             const render = (frame = null) => {
                 const camera = this.renderCamera || this.navigationCamera || this.camera;
                 if (!this.renderer || !this.scene || !camera) return;
+                this.flatlandPresentationManager?.applyAll?.();
                 // Placed-window punch meshes clear canvas pixels to alpha 0
                 // and belong only in the frame the user composites with the
                 // DOM underlay. Only the main render camera enables their
@@ -2386,6 +2508,7 @@ export default {
                     camera,
                     deltaTime: renderDelta
                 });
+                this.updateHover?.();
                 this.postProcessManager?.setCamera?.(camera);
                 const clear = this.cameraDirector?.getClearSettings?.() || { mode: 'space' };
                 const previousBackground = this.scene.background;
@@ -2425,6 +2548,7 @@ export default {
         captureCameraFrame({ width = 640, height = 360 } = {}) {
             const camera = this.renderCamera || this.navigationCamera || this.camera;
             if (!this.renderer || !this.scene || !camera) return null;
+            this.flatlandPresentationManager?.applyAll?.();
             const outputWidth = Math.round(THREE.MathUtils.clamp(Number(width) || 640, 1, 1920));
             const outputHeight = Math.round(THREE.MathUtils.clamp(Number(height) || 360, 1, 1080));
 
@@ -2792,6 +2916,7 @@ export default {
         if (this.viewMode !== 'flatland' || !this.flatlandPlayerPosition || !this.camera) {
             return false;
         }
+        this.flatlandPresentationManager?.restoreAll?.();
         const position = this.flatlandPlayerPosition;
         if (this.cameraMode === 'third' && this.thirdPersonPlayerPosition) {
             this.thirdPersonPlayerPosition.copy(position);
@@ -3336,10 +3461,13 @@ export default {
     },
 
     onUpdate(deltaTime) {
+        // Flatland's billboard matrices live only between the final render
+        // seam and this next simulation tick. Restore canonical/component
+        // matrices before any module can read or advance shared world state.
+        this.flatlandPresentationManager?.restoreAll?.();
         this.cameraDirector?.update?.(deltaTime);
         this._updateCameraModeTransition?.(deltaTime);
         this.handleInput(deltaTime);
-        this.updateHover();
     },
 
     onPostUpdate(deltaTime) {

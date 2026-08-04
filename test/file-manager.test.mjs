@@ -154,6 +154,49 @@ test('OS file drops prefer the viewer-local scene placement pose', async () => {
     assert.deepEqual(calls, [{ distance: 3, minY: 0.5 }]);
 });
 
+test('Flatland batch drops scale grid offsets with the placement multiplier', async () => {
+    const spawned = [];
+    let multiplierReads = 0;
+    const manager = Object.assign(Object.create(FileManager.prototype), {
+        grid: {
+            modules: {
+                get: (id) => id === 'core.scene' ? {
+                    api: {
+                        getPlacementPose: () => ({ position: { x: 10, y: 2, z: 3 } }),
+                        getPlacementScaleMultiplier: () => {
+                            multiplierReads++;
+                            return 4;
+                        }
+                    }
+                } : null
+            }
+        },
+        spawnFileEntity: async (file, position) => {
+            spawned.push({ name: file.name, position });
+            return {};
+        },
+        _emit() {}
+    });
+    const makeItem = (name) => ({
+        kind: 'file',
+        webkitGetAsEntry: () => null,
+        getAsFile: () => ({ name })
+    });
+
+    await manager._handleDrop({
+        clientX: 500,
+        clientY: 300,
+        timeStamp: 42,
+        dataTransfer: { items: [makeItem('one.png'), makeItem('two.png')] }
+    });
+
+    assert.equal(multiplierReads, 1, 'one spacing multiplier is retained for the batch');
+    assert.deepEqual(spawned, [
+        { name: 'one.png', position: { x: 10, y: 2, z: 3 } },
+        { name: 'two.png', position: { x: 14.8, y: 2, z: 3 } }
+    ]);
+});
+
 test('core.files spawn API normalizes invalid options before forwarding', async () => {
     const calls = [];
     const file = { name: 'clipboard.gif' };

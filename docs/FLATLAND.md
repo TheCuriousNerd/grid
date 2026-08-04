@@ -139,17 +139,15 @@ small UI indicator later, but it is not needed to locate or render the avatar.
 
 ## Viewer-local object presentation
 
-This is a follow-up to the initial camera/presence slice. Until it lands,
-objects retain their canonical orientation under the orthographic camera.
+Flatland uses one camera-scoped presentation resolver shared by WebGL
+rendering, raycasting, selection bounds, CSS3D placed windows, punch meshes,
+world DOM surfaces, and local camera capture. The resolver applies after every
+ordinary module has updated and remains active between rendered frames, so
+hover, clicks, outlines, and DOM input consume the same pose the user sees. It
+restores the exact live component/authored root matrix before the next
+simulation tick.
 
-The complete Flatland experience needs one camera-scoped presentation resolver
-shared by WebGL rendering, raycasting, selection bounds, transform controls,
-CSS3D placed windows, punch meshes, and local camera capture. A visual transform
-that is applied only during rendering is insufficient: users would see an
-object in one place while hover, clicks, outlines, and DOM input remain in
-another.
-
-The planned policies are:
+Entity-type registrations accept one of four bounded policies:
 
 | Policy | Intended content | Flatland behavior |
 |---|---|---|
@@ -158,41 +156,53 @@ The planned policies are:
 | `camera-facing` | Images, video, documents, placed windows | Face the Flatland camera while preserving planar rotation |
 | `canonical` | Terrain, environment geometry, particles, lights, explicit opt-outs | Retain canonical orientation |
 
-The display transform order is:
+The display transform is derived from:
 
 ```text
 shared position
-  -> authored/component/ambient rotation
-  -> Flatland presentation basis
+  -> authored/component/ambient orientation
+  -> camera-facing correction around the entity anchor
   -> visible content
 ```
 
-Applying authored rotation before the Flatland basis makes an ordinary Y-axis
-rotation read as a canvas rotation while X/Z motion can continue to tumble in
-depth. A bounds-derived offset moves the presentation slightly toward the
-camera so tilted content does not intersect the floor. That offset affects
-neither the entity anchor nor depth-aware world services.
+The resolver projects the live authored/component up direction into the
+north-up canvas and turns local +Z toward the overhead camera. An ordinary
+upright object's Y-axis rotation therefore reads as a canvas rotation, while
+content already authored flat retains its projected up direction instead of
+receiving a second 90-degree tilt. It changes only the root's temporary matrix:
+entity position, rotation, scale, component state, persistence, Prefabs,
+physics, and replication remain canonical.
 
 Presentation policy belongs to entity registration/runtime metadata, not
-ordinary entity data, unless a future creator-facing feature deliberately
-authors it. External entity types need a bounded opt-in/opt-out API before the
-runtime can claim universal flattening.
+ordinary entity data. Built-in files and placed windows use `camera-facing`,
+most primitives and module/directory objects use `upright`, while floor planes
+and avatar discs use `ground`. External entity types default to `upright` and
+may explicitly register `ground` or `canonical` when flattening would be
+incorrect.
 
 ## Editing contract
 
-The initial camera/presence slice keeps the existing editing tools. The full
-Flatland editing pass should adapt them as follows:
+The presentation slice keeps ordinary movement and rotation edits on canonical
+entity state. Selection helpers refresh after the presentation basis is
+applied. TransformControls attaches to a viewer-local proxy in Flatland, so the
+object remains billboarded for the entire gesture while proxy changes are
+converted back to its canonical transform. Move exposes world X/Z, rotate
+exposes world Y, and resize/scale exposes the presented local width and height;
+the camera-facing correction itself is never absorbed into a saved rotation.
 
-- Move and drag operate on X/Z at the entity's canonical Y.
-- The primary rotation handle edits canonical Y rotation.
-- Planar resize maps screen width/height onto the entity's presentation axes
-  without serializing the Flatland tilt.
+New placements use the current orthographic view height to target roughly ten
+percent of the canvas height. The multiplier starts at 1x when closely zoomed,
+is 2x at the default view, grows with zoom-out, and is capped at 16x. This is an
+authored placement scale and therefore persists and synchronizes normally.
+Restore, replication, undo, and duplication do not reapply it. Multi-object
+Prefab placement scales both object sizes and offsets around the root so the
+layout remains proportional.
+
+A later Flatland-specific editing pass may further adapt the tools as follows:
+
 - Marquee selection uses presentation bounds, not only canonical root points.
-- Selection helpers and TransformControls consume the same presentation matrix
-  as rendering and raycasting.
-- Beginning an editor gesture suspends transient presentation safely; ending it
-  commits only the canonical entity transform through `core.ui`'s existing
-  permission-aware active-world actions.
+- Direct carry-drag could use a ground-plane cursor mapping instead of its
+  spatial fixed-distance ray.
 
 ## Runtime ownership and lifecycle
 
@@ -211,8 +221,8 @@ The Flatland rig is owned by `core.scene`. It must:
 `core.presence` treats Flatland like third person for self-avatar visibility but
 continues to broadcast only the public player pose. `core.ui` adds Flatland to
 Camera & movement and refreshes it from `camera:view-mode-changed`. Placed DOM
-windows must remain canonical until the shared presentation resolver lands;
-they must not receive a WebGL-only approximation.
+windows and their depth-tested punch meshes use the same presentation matrix as
+their WebGL anchor.
 
 ## Initial implementation slice
 
@@ -230,10 +240,10 @@ The first runtime slice is intentionally bounded:
 8. Cover transition, zoom, resize, movement, pose, persistence, hot reload, and
    presence visibility with focused tests.
 
-Viewer-local object reorientation and Flatland-specific transform controls land
-as the next slice because they require one coherent rendering-and-interaction
-boundary. Shipping a render-only tilt would create misleading selection and DOM
-behavior.
+The viewer-local presentation slice additionally billboards registered object
+types, synchronizes selection and DOM surfaces to that pose, restores canonical
+matrices before simulation and authored-camera rendering, and immediately
+removes the basis when Flatland exits.
 
 ## Acceptance criteria
 
@@ -256,3 +266,10 @@ The initial slice is complete when:
   `core.physics` does not duplicate controls, avatars, or input handlers.
 - Current first/third-person, Walk/Fly, camera FOV, presence, and placed-window
   behavior remains covered and unchanged outside Flatland.
+- Images, video, documents, models, primitives, and placed windows face the
+  Flatland camera according to their registered policy, while floors and
+  avatars retain their intended ground presentation.
+- The viewer-local basis never changes serialized or replicated transforms and
+  is removed immediately when Flatland exits or an authored camera takes over.
+- WebGL raycasts, selection outlines, placed CSS3D windows, punch meshes, and
+  world DOM input remain aligned with the Flatland presentation.

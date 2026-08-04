@@ -37,6 +37,7 @@ export class NetworkPanel {
         this.net = networkManager;
         this.grid = networkManager.grid;
         this.diagnostics = new NetworkDiagnosticsWindow(this);
+        this._tabInstance = 0;
     }
 
     init() {
@@ -111,6 +112,40 @@ export class NetworkPanel {
         const content = document.createElement('div');
         content.className = 'gn-net-root';
 
+        const instance = ++this._tabInstance;
+        const tabs = document.createElement('div');
+        tabs.className = 'gn-tabs';
+        tabs.setAttribute('role', 'tablist');
+        tabs.setAttribute('aria-label', 'Network views');
+
+        const statusTab = document.createElement('button');
+        statusTab.type = 'button';
+        statusTab.className = 'gn-tab active';
+        statusTab.textContent = 'Status';
+        statusTab.id = `gn-status-tab-${instance}`;
+        statusTab.setAttribute('role', 'tab');
+        statusTab.setAttribute('aria-selected', 'true');
+        statusTab.setAttribute('tabindex', '0');
+
+        const connectionsTab = document.createElement('button');
+        connectionsTab.type = 'button';
+        connectionsTab.className = 'gn-tab';
+        connectionsTab.textContent = 'Connections';
+        connectionsTab.id = `gn-connections-tab-${instance}`;
+        connectionsTab.setAttribute('role', 'tab');
+        connectionsTab.setAttribute('aria-selected', 'false');
+        connectionsTab.setAttribute('tabindex', '-1');
+        tabs.append(statusTab, connectionsTab);
+        content.appendChild(tabs);
+
+        const statusPanel = document.createElement('div');
+        statusPanel.className = 'gn-tab-panel gn-status-panel';
+        statusPanel.id = `gn-status-panel-${instance}`;
+        statusPanel.setAttribute('role', 'tabpanel');
+        statusPanel.setAttribute('aria-labelledby', statusTab.id);
+        statusPanel.hidden = false;
+        statusTab.setAttribute('aria-controls', statusPanel.id);
+
         // Keep connection state and discoverability visible while the peer
         // roster scrolls. This also gives a resized window one clear scroll
         // region instead of three competing nested ones.
@@ -161,7 +196,7 @@ export class NetworkPanel {
             this.renderPeerList();
         };
         overview.appendChild(toggleRow);
-        content.appendChild(overview);
+        statusPanel.appendChild(overview);
 
         const roster = document.createElement('div');
         roster.className = 'gn-roster-scroll';
@@ -185,7 +220,7 @@ export class NetworkPanel {
         recentSection.className = 'gn-roster-section gn-recent-section';
         roster.appendChild(recentSection);
         this._renderRecentInto(recentSection);
-        content.appendChild(roster);
+        statusPanel.appendChild(roster);
 
         // Footer actions
         const footer = document.createElement('div');
@@ -208,7 +243,46 @@ export class NetworkPanel {
         action('Friends', 'Open the Friends window', () => this.toggleFriends());
         action('Party', 'Open the Party window', () => this.toggleParty());
 
-        content.appendChild(footer);
+        statusPanel.appendChild(footer);
+
+        const connectionsPanel = this._buildConnectionsPanel(instance);
+        connectionsPanel.id = `gn-connections-panel-${instance}`;
+        connectionsPanel.setAttribute('role', 'tabpanel');
+        connectionsPanel.setAttribute('aria-labelledby', connectionsTab.id);
+        connectionsPanel.hidden = true;
+        connectionsTab.setAttribute('aria-controls', connectionsPanel.id);
+        content.append(statusPanel, connectionsPanel);
+
+        const selectTab = (selected) => {
+            const showStatus = selected === 'status';
+            statusTab.className = `gn-tab${showStatus ? ' active' : ''}`;
+            connectionsTab.className = `gn-tab${showStatus ? '' : ' active'}`;
+            statusTab.setAttribute('aria-selected', String(showStatus));
+            connectionsTab.setAttribute('aria-selected', String(!showStatus));
+            statusTab.setAttribute('tabindex', showStatus ? '0' : '-1');
+            connectionsTab.setAttribute('tabindex', showStatus ? '-1' : '0');
+            statusPanel.hidden = !showStatus;
+            connectionsPanel.hidden = showStatus;
+        };
+        statusTab.onclick = () => selectTab('status');
+        connectionsTab.onclick = () => {
+            selectTab('connections');
+            connectionsPanel.querySelector('.gn-direct-address')?.focus?.();
+        };
+        const tabButtons = [statusTab, connectionsTab];
+        for (const tab of tabButtons) {
+            tab.onkeydown = (event) => {
+                if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+                event.preventDefault();
+                const index = tabButtons.indexOf(tab);
+                const next = event.key === 'Home' ? 0
+                    : event.key === 'End' ? tabButtons.length - 1
+                    : (index + (event.key === 'ArrowRight' ? 1 : -1) + tabButtons.length)
+                        % tabButtons.length;
+                tabButtons[next]?.click();
+                tabButtons[next]?.focus();
+            };
+        }
 
         return {
             title: 'Network',
@@ -219,6 +293,95 @@ export class NetworkPanel {
             minHeight: 360,
             resizable: true
         };
+    }
+
+    _buildConnectionsPanel(instance) {
+        const panel = document.createElement('div');
+        panel.className = 'gn-tab-panel gn-connections-panel';
+
+        const card = document.createElement('section');
+        card.className = 'gn-direct-card';
+
+        const heading = document.createElement('div');
+        heading.className = 'gn-direct-heading';
+        heading.textContent = 'Direct connection';
+        const description = document.createElement('p');
+        description.className = 'gn-direct-description';
+        description.textContent = 'Connect this Grid directly to a peer that local discovery cannot see.';
+
+        const form = document.createElement('form');
+        form.className = 'gn-direct-form';
+        const label = document.createElement('label');
+        label.className = 'gn-direct-label';
+        label.textContent = 'IP address';
+
+        const controls = document.createElement('div');
+        controls.className = 'gn-direct-controls';
+        const input = document.createElement('input');
+        input.type = 'text';
+        input.className = 'gn-direct-address';
+        input.id = `gn-direct-address-${instance}`;
+        input.placeholder = '192.168.1.42:312';
+        input.autocomplete = 'off';
+        input.spellcheck = false;
+        input.setAttribute('inputmode', 'url');
+        input.setAttribute('aria-describedby', `gn-direct-help-${instance}`);
+        label.setAttribute('for', input.id);
+
+        const connect = document.createElement('button');
+        connect.type = 'submit';
+        connect.className = 'gn-action-button primary gn-direct-connect';
+        connect.textContent = 'Connect';
+        controls.append(input, connect);
+
+        const help = document.createElement('div');
+        help.id = `gn-direct-help-${instance}`;
+        help.className = 'gn-direct-help';
+        help.textContent = 'Use a LAN or Tailscale IP. Add :port if needed; for IPv6, use [address]:port.';
+        const result = document.createElement('div');
+        result.className = 'gn-direct-result';
+        result.setAttribute('role', 'status');
+        result.setAttribute('aria-live', 'polite');
+
+        form.append(label, controls, help, result);
+        form.onsubmit = async (event) => {
+            event?.preventDefault?.();
+            const address = String(input.value || '').trim();
+            if (!address) {
+                this._setDirectConnectionResult(result, 'Enter a peer IP address.', 'error');
+                input.focus?.();
+                return;
+            }
+
+            connect.disabled = true;
+            input.disabled = true;
+            connect.textContent = 'Connecting…';
+            this._setDirectConnectionResult(result, `Connecting to ${address}…`, 'pending');
+            try {
+                const connected = await this.net.connectDirectPeer(address);
+                const target = connected?.target || address;
+                this._setDirectConnectionResult(result, `Connected to ${target}.`, 'success');
+            } catch (error) {
+                this._setDirectConnectionResult(
+                    result,
+                    error?.message || 'Could not connect to that peer.',
+                    'error'
+                );
+            } finally {
+                connect.disabled = false;
+                input.disabled = false;
+                connect.textContent = 'Connect';
+            }
+        };
+
+        card.append(heading, description, form);
+        panel.appendChild(card);
+        return panel;
+    }
+
+    _setDirectConnectionResult(element, message, tone) {
+        element.textContent = message;
+        element.className = `gn-direct-result ${tone}`;
     }
 
     _buildRosterSection(className, title, description) {
@@ -694,6 +857,154 @@ export class NetworkPanel {
                 container-type: inline-size;
                 font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
                 color: #f4f4f5;
+            }
+
+            .gn-tabs {
+                display: grid;
+                grid-template-columns: repeat(2, minmax(0, 1fr));
+                flex: 0 0 auto;
+                gap: 4px;
+                padding: 3px;
+                border: 1px solid rgba(255, 255, 255, 0.08);
+                border-radius: 9px;
+                background: rgba(255, 255, 255, 0.025);
+            }
+
+            .gn-tab {
+                min-width: 0;
+                min-height: 30px;
+                padding: 6px 10px;
+                border: 1px solid transparent;
+                border-radius: 6px;
+                background: transparent;
+                color: rgba(255, 255, 255, 0.5);
+                font: 600 11px/1.2 system-ui, sans-serif;
+                cursor: pointer;
+                transition: background 0.16s ease, border-color 0.16s ease, color 0.16s ease;
+            }
+
+            .gn-tab:hover {
+                color: rgba(255, 255, 255, 0.8);
+                background: rgba(255, 255, 255, 0.04);
+            }
+
+            .gn-tab.active {
+                border-color: rgba(129, 140, 248, 0.3);
+                background: rgba(99, 102, 241, 0.18);
+                color: #eef2ff;
+            }
+
+            .gn-tab:focus-visible {
+                outline: 2px solid rgba(129, 140, 248, 0.9);
+                outline-offset: 1px;
+            }
+
+            .gn-tab-panel[hidden] {
+                display: none;
+            }
+
+            .gn-status-panel {
+                display: flex;
+                flex: 1 1 auto;
+                flex-direction: column;
+                gap: 10px;
+                min-height: 0;
+                overflow: hidden;
+            }
+
+            .gn-connections-panel {
+                flex: 1 1 auto;
+                min-height: 0;
+                overflow-y: auto;
+            }
+
+            .gn-direct-card {
+                padding: 14px;
+                border: 1px solid rgba(255, 255, 255, 0.09);
+                border-radius: 10px;
+                background: rgba(255, 255, 255, 0.025);
+            }
+
+            .gn-direct-heading {
+                color: #fff;
+                font-size: 14px;
+                font-weight: 650;
+            }
+
+            .gn-direct-description {
+                margin: 5px 0 14px;
+                color: rgba(255, 255, 255, 0.5);
+                font-size: 11px;
+                line-height: 1.45;
+            }
+
+            .gn-direct-form {
+                display: flex;
+                flex-direction: column;
+                gap: 7px;
+            }
+
+            .gn-direct-label {
+                color: rgba(255, 255, 255, 0.78);
+                font-size: 11px;
+                font-weight: 600;
+            }
+
+            .gn-direct-controls {
+                display: grid;
+                grid-template-columns: minmax(0, 1fr) auto;
+                gap: 7px;
+            }
+
+            .gn-direct-address {
+                min-width: 0;
+                height: 34px;
+                box-sizing: border-box;
+                padding: 7px 9px;
+                border: 1px solid rgba(255, 255, 255, 0.12);
+                border-radius: 8px;
+                outline: none;
+                background: rgba(0, 0, 0, 0.18);
+                color: #fff;
+                font: 12px/1.2 ui-monospace, SFMono-Regular, Menlo, monospace;
+            }
+
+            .gn-direct-address::placeholder {
+                color: rgba(255, 255, 255, 0.28);
+            }
+
+            .gn-direct-address:focus {
+                border-color: rgba(129, 140, 248, 0.72);
+                box-shadow: 0 0 0 2px rgba(99, 102, 241, 0.18);
+            }
+
+            .gn-direct-address:disabled,
+            .gn-direct-connect:disabled {
+                cursor: wait;
+                opacity: 0.65;
+            }
+
+            .gn-direct-help,
+            .gn-direct-result {
+                color: rgba(255, 255, 255, 0.42);
+                font-size: 10px;
+                line-height: 1.4;
+            }
+
+            .gn-direct-result {
+                min-height: 14px;
+            }
+
+            .gn-direct-result.pending {
+                color: #fcd34d;
+            }
+
+            .gn-direct-result.success {
+                color: #86efac;
+            }
+
+            .gn-direct-result.error {
+                color: #fca5a5;
             }
 
             .gn-overview {
