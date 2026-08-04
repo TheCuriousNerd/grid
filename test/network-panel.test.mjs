@@ -370,7 +370,7 @@ test('network status widget defaults off when no prior preference exists', async
     };
     modules.set('core.ui', { api: {}, widgetManager });
     modules.set('core.storage', {
-        api: { getUserSettings: async () => ({}) }
+        api: { readUserSettings: async () => ({ settings: {}, failed: false }) }
     });
     panel.grid.modules.on = () => {};
 
@@ -381,6 +381,32 @@ test('network status widget defaults off when no prior preference exists', async
     assert.equal(registration.kind, 'core.network:status');
     assert.equal(registration.options.defaultVisible, false);
     assert.deepEqual(visibility, [['core.network:status', false]]);
+});
+
+test('network widget migration waits for settings and preserves an explicit opt-in', async (t) => {
+    const { modules, panel } = createHarness(t);
+    const visibility = [];
+    let result = { settings: {}, failed: true };
+    modules.set('core.storage', {
+        api: { readUserSettings: async () => result }
+    });
+    panel.grid.modules.on = () => {};
+    panel._hadStatusWidgetLayout = false;
+    panel.setWidgetVisible = (visible) => visibility.push(visible);
+
+    panel._applyWidgetSetting();
+    await Promise.resolve();
+    assert.deepEqual(visibility, [], 'a failed read must not create widget layout');
+
+    result = { settings: {}, failed: false };
+    panel._applyWidgetSetting();
+    await Promise.resolve();
+    assert.deepEqual(visibility, [false], 'an unset legacy preference should default hidden');
+
+    result = { settings: { showNetworkWidget: true }, failed: false };
+    panel._applyWidgetSetting();
+    await Promise.resolve();
+    assert.deepEqual(visibility, [false, true], 'an explicit legacy opt-in should stay visible');
 });
 
 test('teardown uses kind disposers instead of closing placed Network windows', (t) => {

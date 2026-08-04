@@ -535,11 +535,15 @@ export class NetworkPanel {
         this.updateStatusWidget();
     }
 
-    // Visibility follows the legacy 'showNetworkWidget' user setting when it
-    // has an explicit value, then the shared widget layout owns future choices.
+    // Profiles without shared widget layout default hidden unless the legacy
+    // 'showNetworkWidget' setting explicitly opted in. Once migrated, the
+    // shared widget layout owns future choices.
     _applyWidgetSetting() {
         const storage = this.grid.modules.get('core.storage');
-        storage?.api?.getUserSettings?.().then((settings) => {
+        storage?.api?.readUserSettings?.().then(({ settings, failed }) => {
+            // Do not persist a fallback default over a legacy preference when
+            // the settings file was temporarily unavailable.
+            if (failed) return;
             // One-time compatibility for installs that predate WidgetManager.
             // Once a layout entry exists, the manager's per-profile state wins.
             if (!this._hadStatusWidgetLayout) {
