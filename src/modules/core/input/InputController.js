@@ -284,6 +284,21 @@ export class InputController {
             for (const bound of this.bindings.values()) {
                 if (bound === action) return;
             }
+
+            // An action the layout says nothing about is new since it was
+            // saved, so it does get its default key — but never by taking one
+            // the user assigned to something else. Arriving unbound is one
+            // click to fix in the keybind editor; quietly stealing the key
+            // would break a binding they chose, and could strand the action
+            // that had it.
+            const holder = this.bindings.get(code);
+            if (holder && holder !== action) {
+                console.warn(
+                    `[Input] '${action}' starts unbound: its default key '${code}' ` +
+                    `belongs to '${holder}' in the saved layout`
+                );
+                return;
+            }
         }
 
         // Surface silent key conflicts between modules instead of
@@ -340,6 +355,17 @@ export class InputController {
         this.bindings = new Map(Object.entries(map));
         this.unboundActions = new Set(unboundActions);
         this.customized = true;
+
+        // A layout cannot mention an action that did not exist when it was
+        // saved, and replacing the map wholesale would leave every such action
+        // with no key at all. Modules registering later are already covered,
+        // because their bind() calls run after this; the ones registered
+        // BEFORE it — this class's own movement and camera defaults — are not,
+        // so replay them through the same guard. Anything the layout already
+        // covers or deliberately cleared is left exactly as saved.
+        for (const [code, action] of [...this.defaultBindings]) {
+            this.bind(code, action);
+        }
     }
 
     // Bind an additional key to an action (e.g. filling a second slot).
