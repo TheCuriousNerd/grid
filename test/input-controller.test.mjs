@@ -94,6 +94,58 @@ test('movement defaults reserve Control for shortcuts while saved custom down bi
     controller.dispose();
 });
 
+test('arrow and page keys drive the camera without a mouse', (t) => {
+    const previousWindow = globalThis.window;
+    const previousDocument = globalThis.document;
+    const fakeWindow = new FakeWindow();
+    const body = target('BODY');
+    const listItem = target('LI', { closest: { role: 'option' } });
+    const documentStub = { activeElement: body };
+    globalThis.window = fakeWindow;
+    globalThis.document = documentStub;
+    t.after(() => {
+        if (previousWindow === undefined) delete globalThis.window;
+        else globalThis.window = previousWindow;
+        if (previousDocument === undefined) delete globalThis.document;
+        else globalThis.document = previousDocument;
+    });
+
+    const controller = new InputController();
+    // Yaw reuses the actions Q/E already own; only pitch needs new ones.
+    assert.equal(controller.bindings.get('ArrowLeft'), 'rotateLeft');
+    assert.equal(controller.bindings.get('ArrowRight'), 'rotateRight');
+    assert.equal(controller.bindings.get('KeyQ'), 'rotateLeft');
+    assert.equal(controller.bindings.get('ArrowUp'), 'lookUp');
+    assert.equal(controller.bindings.get('ArrowDown'), 'lookDown');
+    assert.equal(controller.bindings.get('PageUp'), 'up');
+    assert.equal(controller.bindings.get('PageDown'), 'down');
+
+    // Pitch is polled from keys, like every other held world action.
+    fakeWindow.dispatch('keydown', { code: 'ArrowUp', target: body, repeat: false });
+    assert.equal(controller.keys.lookUp, true);
+    fakeWindow.dispatch('keyup', { code: 'ArrowUp', target: body });
+    assert.equal(controller.keys.lookUp, false);
+
+    // Space and Page Up are two keys on one action, so letting go of one while
+    // the other is held must not drop the climb.
+    fakeWindow.dispatch('keydown', { code: 'Space', target: body, repeat: false });
+    fakeWindow.dispatch('keydown', { code: 'PageUp', target: body, repeat: false });
+    assert.equal(controller.keys.up, true);
+    fakeWindow.dispatch('keyup', { code: 'Space', target: body });
+    assert.equal(controller.keys.up, true, 'Page Up is still holding it');
+    fakeWindow.dispatch('keyup', { code: 'PageUp', target: body });
+    assert.equal(controller.keys.up, false);
+
+    // Arrows are how a focused list is navigated, so they must stay suppressed
+    // there rather than tilting the camera behind the window.
+    documentStub.activeElement = listItem;
+    fakeWindow.dispatch('keydown', { code: 'ArrowDown', target: listItem, repeat: false });
+    assert.equal(controller.keys.lookDown, false);
+    documentStub.activeElement = body;
+
+    controller.dispose();
+});
+
 test('key dispatch stays silent for polled and listener-driven actions', (t) => {
     const previousWindow = globalThis.window;
     const previousDocument = globalThis.document;

@@ -1145,8 +1145,10 @@ Two client-side requirements come with it, both already handled:
 
 Bindings are user-rebindable; register actions through `core.input` rather than raw keydown handlers.
 
-- W/A/S/D: move; Space: up; Z: down; Left Shift: sprint
-- Q/E: rotate; right-drag: look
+- W/A/S/D: move; Space or Page Up: up; Z or Page Down: down; Left Shift: sprint
+- Q/E or Left/Right arrow: rotate; Up/Down arrow: tilt; right-drag: look.
+  Keyboard yaw and pitch both turn at `rotateSpeed`, are clamped to the same
+  pole as mouse look, and are suppressed in Flatland along with mouse look.
 - Escape: profile menu/cancel active interaction; profile switch, create, lock,
   and Delete Profile are the session actions it holds. Deletion requires the
   exact case-sensitive display name plus the separate Yes action.

@@ -97,6 +97,8 @@ export class InputController {
             sprint: false,
             rotateLeft: false,
             rotateRight: false,
+            lookUp: false,
+            lookDown: false,
         };
 
         // Keybindings: code -> action (e.g., 'KeyW' -> 'moveForward')
@@ -173,6 +175,20 @@ export class InputController {
         this.bind('ShiftLeft', 'sprint');
         this.bind('KeyQ', 'rotateLeft');
         this.bind('KeyE', 'rotateRight');
+
+        // Keyboard-only camera control, for anyone without a mouse to drag or
+        // who would rather not hold a button to look around. The arrows are a
+        // second key on the yaw actions Q/E already drive rather than a
+        // parallel pair, so one row in the keybind editor owns turning left and
+        // one owns turning right; pitch has no Q/E equivalent, so it gets its
+        // own actions. Page Up/Page Down join the vertical movement actions for
+        // the same reason: they are Space and Z under a different key.
+        this.bind('ArrowLeft', 'rotateLeft');
+        this.bind('ArrowRight', 'rotateRight');
+        this.bind('ArrowUp', 'lookUp');
+        this.bind('ArrowDown', 'lookDown');
+        this.bind('PageUp', 'up');
+        this.bind('PageDown', 'down');
 
         // Handlers are kept so dispose() can remove them — a reloaded
         // input module must not leave a second set processing every key.
