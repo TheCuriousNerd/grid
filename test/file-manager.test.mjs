@@ -6957,6 +6957,162 @@ test('a visitor drop reaches the layer owner who is standing in another layer', 
     assert.equal(hostEntity.data.state, 'local');
 });
 
+test('a background download yields a slot mid-transfer and still finishes', async (t) => {
+    const hostKey = 'yielding-host-key';
+    const backgroundKey = 'background-provider-key';
+    const foregroundKey = 'foreground-provider-key';
+    const capability = (hash, owner, layerId) => ({
+        version: 1,
+        data: {
+            type: 'grid-file-share-v1',
+            hash,
+            owner,
+            space: { type: 'personal', ownerPublicKey: hostKey, layerId }
+        },
+        signature: `signed-${hash.slice(0, 8)}`,
+        signer: owner
+    });
+    // Two chunks each, so a transfer can be held open at exactly one chunk.
+    const twoChunks = (seed) => {
+        const bytes = new Uint8Array(CHUNK_BYTES + 41);
+        for (let i = 0; i < bytes.length; i++) bytes[i] = (i * 31 + seed) & 0xff;
+        return bytes;
+    };
+    const files = {
+        b1: { bytes: twoChunks(1), owner: backgroundKey, layerId: 3 },
+        b2: { bytes: twoChunks(2), owner: backgroundKey, layerId: 3 },
+        a1: { bytes: twoChunks(3), owner: foregroundKey, layerId: 0 }
+    };
+    for (const [fileId, file] of Object.entries(files)) {
+        file.hash = createHash('sha256').update(file.bytes).digest('hex');
+        file.manifest = {
+            id: fileId,
+            name: `${fileId}.bin`,
+            size: file.bytes.byteLength,
+            hash: file.hash,
+            owner: file.owner,
+            shareCapability: capability(file.hash, file.owner, file.layerId)
+        };
+    }
+
+    const hub = new NetworkHub();
+    // Hold the second chunk of every background file until the yield has been
+    // observed, so both background downloads are genuinely mid-transfer.
+    const backgroundNetwork = hub.add('background-provider-peer', backgroundKey);
+    const heldChunks = [];
+    let holding = true;
+    const sendSigned = backgroundNetwork.sendSignedToPeer;
+    backgroundNetwork.sendSignedToPeer = async (peerId, type, payload) => {
+        if (holding && type === 'file-fetch-chunk' && payload?.seq === 1) {
+            heldChunks.push(() => sendSigned(peerId, type, payload));
+            return true;
+        }
+        return await sendSigned(peerId, type, payload);
+    };
+    const releaseChunks = async () => {
+        holding = false;
+        const pending = heldChunks.splice(0, heldChunks.length);
+        for (const send of pending) await send();
+    };
+
+    const makeProvider = (network, userKey, ids, context) => {
+        const manager = new FileManager(makeGrid({
+            network,
+            storage: makeStorage(),
+            entities: ids.map((fileId) => ({
+                id: `${fileId}-source`,
+                type: 'core:file',
+                data: { ...files[fileId].manifest, id: `${fileId}-source`, state: 'local' }
+            })),
+            userKey,
+            context,
+            cryptoApi: { async verify() { return true; } }
+        }));
+        for (const fileId of ids) {
+            manager.blobsByHash.set(files[fileId].hash, new Blob([files[fileId].bytes]));
+        }
+        manager._setupTransferHandlers();
+        return manager;
+    };
+    const backgroundProvider = makeProvider(backgroundNetwork, backgroundKey, ['b1', 'b2'],
+        { type: 'visiting', owner: hostKey, targetLayer: 3 });
+    const foregroundProvider = makeProvider(
+        hub.add('foreground-provider-peer', foregroundKey), foregroundKey, ['a1'],
+        { type: 'visiting', owner: hostKey, targetLayer: 0 });
+
+    const hostEntities = Object.entries(files).map(([fileId, file]) => ({
+        id: fileId,
+        type: 'core:file',
+        data: { ...file.manifest, state: 'remote' },
+        updateVisualState(state) { this.data.state = state; },
+        setTransferProgress(progress) { this.progress = progress; }
+    }));
+    const hostStorage = makeStorage();
+    const host = new FileManager(makeGrid({
+        network: hub.add('yielding-host-peer', hostKey),
+        storage: hostStorage,
+        entities: hostEntities,
+        userKey: hostKey,
+        activeEntityIds: ['a1'],
+        backgroundLayers: { 3: ['b1', 'b2'] }
+    }));
+    t.after(() => {
+        backgroundProvider.destroy();
+        foregroundProvider.destroy();
+        host.destroy();
+    });
+    host._setupTransferHandlers();
+    const spaces = host.grid.modules.get('core.spaces').api;
+    const enterLayer = (layerId) => {
+        spaces.getActiveLayer = () => layerId;
+        spaces.getVisibleLayerIds = () => [layerId];
+    };
+
+    // Standing in layer 3, both of its files are foreground and take both slots.
+    enterLayer(3);
+    assert.equal(await host.maybeAutoDownload('b1'), true);
+    assert.equal(await host.maybeAutoDownload('b2'), true);
+    while (heldChunks.length < 2) await hub.flush();
+    assert.equal(host._activeTransferCount(), 2);
+
+    // Walk to layer 0 and want a file there. Both running downloads are now
+    // background and holding every slot.
+    const paused = waitFor(host, 'transfer-paused');
+    const foregroundDone = waitFor(host, 'transfer-complete');
+    enterLayer(0);
+    assert.equal(await host.maybeAutoDownload('a1'), true);
+
+    const yielded = await paused;
+    assert.equal(await foregroundDone.then((snapshot) => snapshot.fileId), 'a1');
+    assert.deepEqual(hostStorage.blobs.get(files.a1.hash), files.a1.bytes);
+    assert.equal(yielded.completedChunks, 1, 'the yielded download keeps its partial');
+    assert.deepEqual([...host.autoDownloadQueue.keys()], [yielded.fileId],
+        'the yielded download is queued again, not dropped');
+
+    // The held chunk lets the surviving background download finish, which frees
+    // the slot the yielded one is waiting for.
+    await releaseChunks();
+    while (hostStorage.blobs.size < 3) await hub.flush();
+
+    for (const [fileId, file] of Object.entries(files)) {
+        assert.deepEqual(hostStorage.blobs.get(file.hash), file.bytes, `${fileId} bytes`);
+    }
+    assert.deepEqual(hostEntities.map((entity) => entity.data.state),
+        ['local', 'local', 'local']);
+    assert.equal(host.autoDownloadQueue.size, 0);
+    // Resumed from the durable partial rather than restarting: chunk 0 of the
+    // yielded file was fetched exactly once.
+    const yieldedRequestIds = new Set(hub.messages
+        .filter((message) => message.type === 'file-fetch-request' &&
+            message.payload?.hash === yielded.hash)
+        .map((message) => message.payload.requestId));
+    assert.ok(yieldedRequestIds.size >= 2, 'the yielded download was requested again');
+    assert.equal(
+        hub.messages.filter((message) => message.type === 'file-fetch-chunk-request' &&
+            yieldedRequestIds.has(message.payload?.requestId) && message.seq === 0).length,
+        1);
+});
+
 test('a host refuses layer content to a peer that may not visit the layer', async (t) => {
     const bytes = new Uint8Array(Buffer.from('content a stranger must not be able to pull'));
     const hash = createHash('sha256').update(bytes).digest('hex');
