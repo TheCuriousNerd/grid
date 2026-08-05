@@ -421,8 +421,8 @@ test('managed window creation clamps click-positioned panels to the viewport', (
     assert.equal(win.el.style.top, '220px');
 });
 
-test('managed windows resize from their left, right, and bottom edges', (t) => {
-    const { manager } = createHarness(t);
+test('managed windows resize from their left, right, and bottom edges and bottom-left corner', (t) => {
+    const { document, manager } = createHarness(t);
     const listeners = new Map();
     window.addEventListener = (type, listener) => {
         if (!listeners.has(type)) listeners.set(type, new Set());
@@ -449,10 +449,22 @@ test('managed windows resize from their left, right, and bottom edges', (t) => {
         minWidth: 180,
         minHeight: 80
     });
-    assert.deepEqual(Object.keys(win.resizeHandles), ['left', 'right', 'bottom']);
+    assert.deepEqual(Object.keys(win.resizeHandles), ['left', 'right', 'bottom', 'bottom-left']);
     assert.equal(win.resizeHandles.left.getAttribute('aria-label'), 'Resize window from left edge');
     assert.equal(win.resizeHandles.right.getAttribute('aria-label'), 'Resize window from right edge');
     assert.equal(win.resizeHandles.bottom.getAttribute('aria-label'), 'Resize window from bottom edge');
+    assert.equal(
+        win.resizeHandles['bottom-left'].getAttribute('aria-label'),
+        'Resize window from bottom-left corner'
+    );
+    assert.equal(win.resizeHandles['bottom-left'].getAttribute('aria-orientation'), null,
+        'a corner drives both axes, so it reports no single orientation');
+    assert.match(
+        document.getElementById('grid-window-styles').textContent,
+        /\[data-edge="bottom-left"\][^}]*clip-path: polygon\(\s*0 0,\s*7px 0,\s*7px 9px,\s*16px 9px,\s*16px 16px,\s*0 16px\s*\)/,
+        'the corner is an L inside the frame the body reserves, so no pressable pixel of '
+            + 'it sits within an Electron guest’s nine-pixel motion-routing clearance'
+    );
     assert.equal(win.el.style.resize, 'both', 'the native bottom-right corner remains available');
     assert.match(
         win.body.style.cssText,
@@ -479,6 +491,16 @@ test('managed windows resize from their left, right, and bottom edges', (t) => {
     dispatchWindow('mousemove', pointer(200, 350));
     assert.equal(win.el.style.height, '250px');
     dispatchWindow('mouseup', pointer(200, 350));
+
+    win.el.style.width = '300px';
+    win.el.style.height = '200px';
+    win.el.style.left = '120px';
+    win.resizeHandles['bottom-left'].dispatch('mousedown', pointer(120, 300));
+    dispatchWindow('mousemove', pointer(80, 340));
+    assert.equal(win.el.style.width, '340px', 'the corner widens on the horizontal axis');
+    assert.equal(win.el.style.height, '240px', 'and grows on the vertical axis in the same drag');
+    assert.equal(win.el.style.left, '80px', 'while the desktop right edge stays pinned');
+    dispatchWindow('mouseup', pointer(80, 340));
 });
 
 test('placed windows translate edge drags through their CSS3D plane', (t) => {

@@ -27,6 +27,11 @@ const WINDOW_EDGE_RESIZE_HANDLE_SIZE = 7;
 // reroutes the subsequent motion into the guest process.
 const ELECTRON_GUEST_RESIZE_CLEARANCE = 9;
 const WINDOW_BODY_VERTICAL_PADDING = ELECTRON_GUEST_RESIZE_CLEARANCE + 1;
+// How far a corner reaches along each edge it meets. This is the inset the edge
+// strips already leave at both ends of the window's bottom — one end for
+// Chromium's native resizer, the other for our own grip.
+const WINDOW_CORNER_RESIZE_HANDLE_REACH =
+    WINDOW_EDGE_RESIZE_HANDLE_SIZE + ELECTRON_GUEST_RESIZE_CLEARANCE;
 const PLACED_WINDOW_HEADER_GAP = 8;
 const PLACED_WINDOW_OCCLUSION_INTERVAL_SECONDS = 0.25;
 const PLACED_WINDOW_OCCLUSION_EPSILON = 0.001;
@@ -2178,13 +2183,25 @@ export class WindowManager {
             el.style.overflow = 'hidden';
             el.style.minWidth = `${minWidth}px`;
             el.style.minHeight = `${minHeight}px`;
-            for (const edge of ['left', 'right', 'bottom']) {
+            // The corner grip is appended last so that it, not an edge strip,
+            // owns any pixel the two ever end up sharing.
+            for (const edge of ['left', 'right', 'bottom', 'bottom-left']) {
+                const corner = edge === 'bottom-left';
                 const handle = document.createElement('div');
                 handle.className = 'grid-window-resize-handle';
                 handle.dataset.edge = edge;
                 handle.setAttribute('role', 'separator');
-                handle.setAttribute('aria-label', `Resize window from ${edge} edge`);
-                handle.setAttribute('aria-orientation', edge === 'bottom' ? 'horizontal' : 'vertical');
+                handle.setAttribute(
+                    'aria-label',
+                    corner
+                        ? 'Resize window from bottom-left corner'
+                        : `Resize window from ${edge} edge`
+                );
+                // A corner drives both axes at once, so it has no single
+                // orientation to report.
+                if (!corner) {
+                    handle.setAttribute('aria-orientation', edge === 'bottom' ? 'horizontal' : 'vertical');
+                }
                 el.appendChild(handle);
                 resizeHandles[edge] = handle;
             }
@@ -2516,7 +2533,14 @@ export class WindowManager {
         const startPlaced = win.entityId
             ? this._placedWindowResizePoint(win, startScreen.x, startScreen.y)
             : null;
-        const cursor = edge === 'bottom' ? 'ns-resize' : 'ew-resize';
+        // A corner grip drives both axes; the edges each drive one. Which side
+        // stays pinned is what separates a left drag from a right one.
+        const horizontal = edge !== 'bottom';
+        const vertical = edge === 'bottom' || edge === 'bottom-left';
+        const pinsRightEdge = edge === 'left' || edge === 'bottom-left';
+        const cursor = edge === 'bottom-left'
+            ? 'nesw-resize'
+            : edge === 'bottom' ? 'ns-resize' : 'ew-resize';
 
         // A browser guest can steal all motion after the initial edge press.
         // A temporary top-level shield owns the rest of this one gesture in
@@ -2559,16 +2583,17 @@ export class WindowManager {
                 Number.parseFloat(win.el.style.maxHeight)
                     || window.innerHeight - DESKTOP_WINDOW_MARGIN * 2
             );
-            if (edge === 'left' || edge === 'right') {
-                const requested = edge === 'left'
+            if (horizontal) {
+                const requested = pinsRightEdge
                     ? startWidth - deltaX
                     : startWidth + deltaX;
                 const width = THREE.MathUtils.clamp(requested, win.minWidth, maxWidth);
                 win.el.style.width = `${Math.round(width)}px`;
-                if (!win.entityId && edge === 'left') {
+                if (!win.entityId && pinsRightEdge) {
                     win.el.style.left = `${Math.round(startLeft + startWidth - width)}px`;
                 }
-            } else {
+            }
+            if (vertical) {
                 const height = THREE.MathUtils.clamp(
                     startHeight + deltaY,
                     win.minHeight,
@@ -2811,7 +2836,7 @@ export class WindowManager {
             }
             .grid-window-resize-handle[data-edge="left"] {
                 top: 6px;
-                bottom: 16px;
+                bottom: ${WINDOW_CORNER_RESIZE_HANDLE_REACH}px;
                 left: 0;
                 width: ${WINDOW_EDGE_RESIZE_HANDLE_SIZE}px;
                 cursor: ew-resize;
@@ -2819,16 +2844,37 @@ export class WindowManager {
             .grid-window-resize-handle[data-edge="right"] {
                 top: 6px;
                 right: 0;
-                bottom: 16px;
+                bottom: ${WINDOW_CORNER_RESIZE_HANDLE_REACH}px;
                 width: ${WINDOW_EDGE_RESIZE_HANDLE_SIZE}px;
                 cursor: ew-resize;
             }
             .grid-window-resize-handle[data-edge="bottom"] {
-                right: 16px;
+                right: ${WINDOW_CORNER_RESIZE_HANDLE_REACH}px;
                 bottom: 0;
-                left: ${WINDOW_EDGE_RESIZE_HANDLE_SIZE}px;
+                left: ${WINDOW_CORNER_RESIZE_HANDLE_REACH}px;
                 height: ${WINDOW_EDGE_RESIZE_HANDLE_SIZE}px;
                 cursor: ns-resize;
+            }
+            .grid-window-resize-handle[data-edge="bottom-left"] {
+                bottom: 0;
+                left: 0;
+                width: ${WINDOW_CORNER_RESIZE_HANDLE_REACH}px;
+                height: ${WINDOW_CORNER_RESIZE_HANDLE_REACH}px;
+                cursor: nesw-resize;
+                /* An L, not a square. The filled arms are the frame strip the
+                   body's margin already reserves; the notch is the only part of
+                   the square that would reach inward past it, to within ~3px of
+                   an Electron guest — close enough that the press lands but the
+                   motion after it goes to the guest. Clipped away, every
+                   pressable pixel keeps the same clearance the edge strips have. */
+                clip-path: polygon(
+                    0 0,
+                    ${WINDOW_EDGE_RESIZE_HANDLE_SIZE}px 0,
+                    ${WINDOW_EDGE_RESIZE_HANDLE_SIZE}px ${WINDOW_CORNER_RESIZE_HANDLE_REACH - WINDOW_EDGE_RESIZE_HANDLE_SIZE}px,
+                    ${WINDOW_CORNER_RESIZE_HANDLE_REACH}px ${WINDOW_CORNER_RESIZE_HANDLE_REACH - WINDOW_EDGE_RESIZE_HANDLE_SIZE}px,
+                    ${WINDOW_CORNER_RESIZE_HANDLE_REACH}px ${WINDOW_CORNER_RESIZE_HANDLE_REACH}px,
+                    0 ${WINDOW_CORNER_RESIZE_HANDLE_REACH}px
+                );
             }
             .grid-window[data-grid-window-maximized="true"] > .grid-window-resize-handle {
                 pointer-events: none;
