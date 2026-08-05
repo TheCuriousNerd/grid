@@ -394,6 +394,7 @@ function createHarness(t, {
     const dom = installDom(t, { autoRestore: false });
     const notifications = [];
     const contextMenus = [];
+    const openedExternally = [];
     const placed = [];
     const saved = [];
     const removedPrefabs = [];
@@ -425,7 +426,7 @@ function createHarness(t, {
             return meta;
         },
         dropPosition: () => ({ x: 0, y: 1, z: 0 }),
-        openItem: () => true,
+        openItem: async (meta) => { openedExternally.push(meta.name); return true; },
         saveToDisk: async (meta) => { saved.push(meta); return true; },
         createFolder: async () => null,
         renameItem: () => {},
@@ -469,6 +470,7 @@ function createHarness(t, {
         ['core.entities', { api: { get: () => null } }]
     ]);
     const busListeners = new Map();
+    const emitted = [];
     const grid = {
         modules: {
             get: (id) => modulesById.get(id) || null,
@@ -477,6 +479,7 @@ function createHarness(t, {
                 busListeners.get(event).add(listener);
             },
             emit(event, payload) {
+                emitted.push({ event, payload });
                 for (const listener of busListeners.get(event) || []) listener(payload);
             }
         }
@@ -501,6 +504,8 @@ function createHarness(t, {
         root,
         notifications,
         contextMenus,
+        emitted,
+        openedExternally,
         placed,
         saved,
         removedPrefabs
@@ -1003,6 +1008,80 @@ test('a right-click inside a multi-selection keeps the group for batch actions',
     rendered[2].dispatch('contextmenu', { clientX: 1, clientY: 2 });
     assert.deepEqual(selectedCids(harness.root), ['c2']);
     assert.equal(harness.contextMenus.at(-1).entries[0].header, 'File');
+});
+
+test('Open on a stored file shows it in a managed 2D viewer window', async (t) => {
+    const hash = 'a'.repeat(64);
+    const harness = createHarness(t, {
+        items: [makeItem('c0', 'notes.md', { hash, mimeType: '', size: 512 })],
+        filesApi: { hasBlobFor: async () => true }
+    });
+    const [tile] = tiles(harness.root);
+
+    tile.dispatch('contextmenu', { clientX: 1, clientY: 2 });
+    const entries = harness.contextMenus.at(-1).entries;
+    assert.deepEqual(
+        entries.filter((entry) => entry.label).map((entry) => entry.label),
+        ['Open', 'Open External', 'Save to Disk', 'Properties', 'Place in World', 'Rename', 'Delete']);
+
+    await entries.find((entry) => entry.label === 'Open').action();
+    assert.deepEqual(harness.emitted.filter((entry) => entry.event === 'file:open-viewer'), [{
+        event: 'file:open-viewer',
+        payload: {
+            localFile: { hash, name: 'notes.md', size: 512, mimeType: 'text/markdown' }
+        }
+    }], 'the viewer target is resolved from the stored name when the record has no MIME type');
+    assert.deepEqual(harness.openedExternally, [], 'Open no longer leaves Grid');
+
+    // Double-click agrees with the menu's Open rather than keeping the old
+    // OS hand-off.
+    tile.dispatch('dblclick');
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(
+        harness.emitted.filter((entry) => entry.event === 'file:open-viewer').length, 2);
+    assert.deepEqual(harness.openedExternally, []);
+
+    // Open External stays available for the same file.
+    await entries.find((entry) => entry.label === 'Open External').action();
+    assert.deepEqual(harness.openedExternally, ['notes.md']);
+});
+
+test('a stored file Grid cannot preview keeps only the explicit external open', async (t) => {
+    const harness = createHarness(t, {
+        items: [makeItem('c0', 'backup.zip', {
+            hash: 'b'.repeat(64),
+            mimeType: 'application/zip'
+        })],
+        filesApi: { hasBlobFor: async () => true }
+    });
+    const [tile] = tiles(harness.root);
+
+    tile.dispatch('contextmenu', { clientX: 1, clientY: 2 });
+    const entries = harness.contextMenus.at(-1).entries;
+    assert.equal(entries.some((entry) => entry.label === 'Open'), false);
+
+    await entries.find((entry) => entry.label === 'Open External').action();
+    assert.deepEqual(harness.openedExternally, ['backup.zip']);
+    assert.deepEqual(harness.emitted.filter((entry) => entry.event === 'file:open-viewer'), []);
+});
+
+test('Open falls back to the external path when the bytes are not on this device', async (t) => {
+    const harness = createHarness(t, {
+        items: [makeItem('c0', 'poster.png', {
+            hash: 'c'.repeat(64),
+            mimeType: 'image/png'
+        })],
+        filesApi: { hasBlobFor: async () => false }
+    });
+    const [tile] = tiles(harness.root);
+
+    tile.dispatch('contextmenu', { clientX: 1, clientY: 2 });
+    await harness.contextMenus.at(-1).entries.find((entry) => entry.label === 'Open').action();
+
+    assert.deepEqual(harness.emitted.filter((entry) => entry.event === 'file:open-viewer'), [],
+        'a viewer window would only be able to report the missing copy');
+    assert.deepEqual(harness.openedExternally, ['poster.png'],
+        'openItem owns the "place it in the world to download it" guidance');
 });
 
 test('stored image and video items replace their icons with local thumbnails', async (t) => {
