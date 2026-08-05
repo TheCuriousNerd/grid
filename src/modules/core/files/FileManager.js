@@ -17,10 +17,18 @@ const COMPETING_PARTIAL_POLL_MS = 250;
 // does not turn the third item into a busy/rate-limit failure.
 const MAX_CONCURRENT_AUTO_DOWNLOADS = 2;
 // Layers kept loaded while the user stands elsewhere still receive files a
-// visitor drops into them, but that traffic never takes the last slot: walking
-// into a layer must find capacity rather than queue behind a background
-// layer's backlog.
-const MAX_BACKGROUND_AUTO_DOWNLOADS = Math.max(1, MAX_CONCURRENT_AUTO_DOWNLOADS - 1);
+// visitor drops into them, but that traffic yields to the layer being rendered.
+// Two separate bounds, because the interesting case is not admission:
+//   * how many background downloads may run while nothing else wants a slot;
+//   * how many keep running once foreground work is actually waiting. A
+//     download is classified by the layer its file is in, so walking out of a
+//     layer reclassifies transfers that are already holding slots — enforcing
+//     this only at admission would leave the new layer waiting behind them.
+// The second bound is the real reservation and is allowed to reach zero. The
+// first is clamped so a single-slot configuration still syncs background layers
+// while idle rather than never syncing them at all.
+const MAX_BACKGROUND_DOWNLOADS_UNDER_DEMAND = MAX_CONCURRENT_AUTO_DOWNLOADS - 1;
+const MAX_BACKGROUND_AUTO_DOWNLOADS = Math.max(1, MAX_BACKGROUND_DOWNLOADS_UNDER_DEMAND);
 const MAX_CONCURRENT_LOCAL_INGESTS = 2;
 // Provider-side abuse bounds. An upload occupies one slot from its signed
 // manifest request until cancellation/timeout; the pull protocol still keeps
@@ -3110,16 +3118,19 @@ export class FileManager {
             if (!['starting', 'queued', 'downloading', 'verifying'].includes(transfer.state)) {
                 continue;
             }
-            const fileIds = transfer.fileIds?.length
-                ? transfer.fileIds
-                : [transfer.fileId].filter(Boolean);
-            if (this._downloadLayerRank(fileIds) > 0) background++;
+            if (this._downloadLayerRank(this._transferFileIds(transfer)) > 0) background++;
         }
         return background;
     }
 
     _backgroundDownloadSlotFree() {
         return this._backgroundTransferCount() < MAX_BACKGROUND_AUTO_DOWNLOADS;
+    }
+
+    _transferFileIds(transfer) {
+        return transfer?.fileIds?.length
+            ? transfer.fileIds
+            : [transfer?.fileId].filter(Boolean);
     }
 
     // The layer the user is standing in is the one they are waiting on, so it
@@ -3137,6 +3148,42 @@ export class FileManager {
         return background;
     }
 
+    // A transfer belongs to the layer its file is in, so entering another layer
+    // turns downloads that are already running into background ones — still
+    // holding the slots the layer now on screen needs. Admission control cannot
+    // see that; reclaim the slot instead. Pausing keeps the durable partial, so
+    // the yielded download resumes from where it stopped rather than restarting.
+    //
+    // Only automatic downloads yield. A download the user asked for by name is
+    // never demoted because they walked somewhere, whichever layer it is in.
+    async _yieldBackgroundSlotForForeground(hasForegroundDemand) {
+        if (hasForegroundDemand !== true) return false;
+        const yielding = [...this.transfersByHash.values()]
+            .filter((transfer) => transfer.automatic === true &&
+                ['queued', 'downloading'].includes(transfer.state) &&
+                this._downloadLayerRank(this._transferFileIds(transfer)) > 0)
+            // Newest first: the longest-running background download is the
+            // closest to being finished with the slot anyway.
+            .sort((a, b) => (b.startedAt || 0) - (a.startedAt || 0));
+        if (yielding.length <= MAX_BACKGROUND_DOWNLOADS_UNDER_DEMAND) return false;
+        const [victim] = yielding;
+        if (!(await this.pauseTransfer(victim.fileId))) return false;
+        // Back onto the queue rather than left paused: it is still wanted, just
+        // behind the layer on screen. The reservation keeps it from restarting
+        // into the slot it just gave up.
+        await this.maybeAutoDownload(victim.fileId);
+        return true;
+    }
+
+    _hasQueuedForegroundDownload() {
+        for (const [fileId, queued] of this.autoDownloadQueue) {
+            const rank = this._downloadLayerRank(
+                queued.fileIds?.length ? queued.fileIds : [fileId]);
+            if (rank === 0) return true;
+        }
+        return false;
+    }
+
     async _drainAutoDownloadQueue() {
         if (this._autoDownloadDraining || this._destroyed) return;
         this._autoDownloadDraining = true;
@@ -3145,7 +3192,15 @@ export class FileManager {
                 // Shared with the parked-wait sweep. The provider's per-peer
                 // upload limit does not care which queue a download came from,
                 // so both must read one count or they overshoot it together.
-                if (this._activeTransferCount() >= MAX_CONCURRENT_AUTO_DOWNLOADS) break;
+                if (this._activeTransferCount() >= MAX_CONCURRENT_AUTO_DOWNLOADS) {
+                    // Every slot is taken. If background downloads outstayed
+                    // their reservation, one yields; each yield frees exactly
+                    // one slot, so this cannot spin.
+                    const yielded = await this._yieldBackgroundSlotForForeground(
+                        this._hasQueuedForegroundDownload());
+                    if (!yielded) break;
+                    continue;
+                }
                 const next = this._nextAutoDownload();
                 // Only background work is left and its slots are full. Every
                 // terminal transfer re-runs this drain, so it resumes there.
@@ -4277,7 +4332,13 @@ export class FileManager {
                 // reconnects turns most of a room into 'upload limit reached'.
                 // Leave the rest parked; each finished transfer re-runs this
                 // sweep, which drains them at the rate the provider accepts.
-                if (this._activeTransferCount() >= MAX_CONCURRENT_AUTO_DOWNLOADS) return;
+                if (this._activeTransferCount() >= MAX_CONCURRENT_AUTO_DOWNLOADS) {
+                    if (!(await this._yieldBackgroundSlotForForeground(rank === 0))) return;
+                    // Pausing re-drives the drain, which may take the freed slot
+                    // for a queued foreground file. Either way the foreground
+                    // got it; do not start a third transfer on top.
+                    if (this._activeTransferCount() >= MAX_CONCURRENT_AUTO_DOWNLOADS) return;
+                }
                 // Ranked waits are sorted foreground-first, so the rest of this
                 // sweep is background too once the reserved slot is taken.
                 if (rank > 0 && !this._backgroundDownloadSlotFree()) return;

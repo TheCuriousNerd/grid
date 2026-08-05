@@ -956,11 +956,35 @@ function makeAutoDownloadHarness(t, { active = [], background = [] }) {
         fileId, fileIds: [fileId], hash: hashForFile(fileId), provider: 'visitor-key'
     });
     // Stand in for a download holding one of the shared concurrency slots.
-    const occupy = (fileId) => manager.transfersByHash.set(hashForFile(fileId), {
-        fileId, fileIds: [fileId], hash: hashForFile(fileId), state: 'downloading'
-    });
+    let startedAt = 0;
+    const occupy = (fileId) => {
+        const transfer = {
+            requestId: `request-${fileId}`,
+            fileId,
+            fileIds: [fileId],
+            hash: hashForFile(fileId),
+            state: 'downloading',
+            automatic: true,
+            startedAt: ++startedAt,
+            updatedAt: startedAt,
+            receivedSet: new Set(),
+            completedRanges: [],
+            inFlightSeqs: new Map(),
+            providerSessions: new Map(),
+            controller: new AbortController()
+        };
+        manager.transfersByHash.set(transfer.hash, transfer);
+        manager.transfers.set(transfer.requestId, transfer);
+        return transfer;
+    };
     const finish = (fileId) => manager.transfersByHash.delete(hashForFile(fileId));
-    return { manager, started, queue, occupy, finish };
+    // Walk to another layer: only what counts as rendered changes.
+    const spaces = manager.grid.modules.get('core.spaces').api;
+    const enterLayer = (layerId) => {
+        spaces.getActiveLayer = () => layerId;
+        spaces.getVisibleLayerIds = () => [layerId];
+    };
+    return { manager, started, queue, occupy, finish, enterLayer };
 }
 
 test('the layer being rendered drains before layers kept loaded behind it', async (t) => {
@@ -1002,6 +1026,63 @@ test('background-layer downloads leave a slot free for the active layer', async 
     finish('a1');
     await manager._drainAutoDownloadQueue();
     assert.deepEqual(started, ['b1', 'a1', 'b2']);
+});
+
+test('entering a layer reclaims a slot from downloads it left behind', async (t) => {
+    const { manager, started, queue, occupy, enterLayer } = makeAutoDownloadHarness(t, {
+        active: ['a1'], background: ['b1', 'b2']
+    });
+    manager.requestTransfer = async (fileId) => {
+        started.push(fileId);
+        occupy(fileId);
+        return { ok: true };
+    };
+    const paused = [];
+    manager.on('transfer-paused', ({ fileId }) => paused.push(fileId));
+
+    // Both downloads start while their own layer is the one on screen, so
+    // neither is background and both take a slot.
+    enterLayer(3);
+    queue('b1');
+    queue('b2');
+    await manager._drainAutoDownloadQueue();
+    assert.deepEqual(started, ['b1', 'b2']);
+
+    // Walking to layer 0 reclassifies both as background while they are still
+    // holding every slot. The layer now on screen must not wait for them.
+    enterLayer(0);
+    queue('a1');
+    await manager._drainAutoDownloadQueue();
+
+    assert.deepEqual(started, ['b1', 'b2', 'a1']);
+    // The newest yields; the longer-running one keeps the background slot.
+    assert.deepEqual(paused, ['b2']);
+    assert.deepEqual([...manager.autoDownloadQueue.keys()], ['b2'],
+        'the yielded download is re-queued, not abandoned');
+    assert.equal(manager.transfersByHash.get(hashForFile('b1')).state, 'downloading');
+});
+
+test('a download the user asked for is not demoted by walking away', async (t) => {
+    const { manager, started, queue, occupy, enterLayer } = makeAutoDownloadHarness(t, {
+        active: ['a1'], background: ['b1', 'b2']
+    });
+    manager.requestTransfer = async (fileId) => {
+        started.push(fileId);
+        // A manual download is not part of the automatic budget.
+        occupy(fileId).automatic = false;
+        return { ok: true };
+    };
+    enterLayer(3);
+    queue('b1');
+    queue('b2');
+    await manager._drainAutoDownloadQueue();
+
+    enterLayer(0);
+    queue('a1');
+    await manager._drainAutoDownloadQueue();
+
+    assert.deepEqual(started, ['b1', 'b2']);
+    assert.deepEqual([...manager.autoDownloadQueue.keys()], ['a1']);
 });
 
 test('parked waits retry the active layer first and reserve its slot too', async (t) => {
