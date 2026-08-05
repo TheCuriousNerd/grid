@@ -2,6 +2,7 @@ import { ESSENTIAL_MODULES } from '../../../core/ModuleManager.js';
 import { fetchModuleText } from '../../../core/ModuleLoader.js';
 import { scanModuleSource, summarizeScanFindings } from '../../../core/ModuleScanner.js';
 import { setGridIcon } from '../ui/icons/GridIcon.js';
+import { enableTabStripWheelScroll } from '../ui/TabStripScroll.js';
 
 const CONSOLE_WINDOW_KIND = 'developer-console';
 const CONSOLE_STYLE_ID = 'developer-console-styles';
@@ -275,6 +276,7 @@ export class ConsoleManager {
         tabstrip.className = 'dev-console-tabs';
         tabstrip.setAttribute('role', 'tablist');
         tabstrip.setAttribute('aria-label', 'Console tabs');
+        enableTabStripWheelScroll(tabstrip);
 
         const search = document.createElement('input');
         search.className = 'dev-console-search';

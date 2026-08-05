@@ -8,6 +8,7 @@ import {
     renderIconValue,
     setGridIcon
 } from './icons/GridIcon.js';
+import { enableTabStripWheelScroll } from './TabStripScroll.js';
 
 const MAX_HELP_TABS = 12;
 const MAX_HELP_HISTORY = 64;
@@ -278,6 +279,7 @@ export class HelpMenu {
 
         const tabstrip = document.createElement('div');
         tabstrip.className = 'help-tabs';
+        enableTabStripWheelScroll(tabstrip);
 
         const page = document.createElement('div');
         page.className = 'help-page';

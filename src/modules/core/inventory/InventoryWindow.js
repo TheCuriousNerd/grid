@@ -17,6 +17,7 @@ import { LOCAL_FILE_PROPERTIES_KIND, LocalFileProperties } from './LocalFileProp
 import { PrefabPane } from './ObjectTemplatePane.js';
 import { StoredItemProperties } from './StoredItemProperties.js';
 import { appendIconLabel, renderIconValue, setGridIcon } from '../ui/icons/GridIcon.js';
+import { enableTabStripWheelScroll } from '../ui/TabStripScroll.js';
 
 export const INVENTORY_MIME = 'application/x-grid-inventory';
 export const LOCAL_FILE_MIME = 'application/x-grid-local-file';
@@ -430,8 +431,12 @@ export class InventoryWindow {
             .ginv-root { display:flex; flex-direction:column; min-height:180px;
                 height:calc(100% + 20px); margin:-10px -12px; font-size:12px; }
             .ginv-tabs { display:flex; align-items:center; gap:2px; padding:5px 10px 0;
-                border-bottom:1px solid #3a3a4a; flex:0 0 auto; }
+                border-bottom:1px solid #3a3a4a; flex:0 0 auto; overflow-x:auto;
+                scrollbar-width:thin; scrollbar-color:#555 transparent; }
+            .ginv-tabs::-webkit-scrollbar { height:4px; }
+            .ginv-tabs::-webkit-scrollbar-thumb { background:#555; border-radius:2px; }
             .ginv-tab { appearance:none; background:transparent; color:#888; border:0;
+                flex:0 0 auto; white-space:nowrap;
                 border-bottom:2px solid transparent; font:inherit; padding:5px 9px 6px;
                 cursor:pointer; }
             .ginv-tab:hover { color:#ddd; }
@@ -567,6 +572,7 @@ export class InventoryWindow {
         const tabs = document.createElement('div');
         tabs.className = 'ginv-tabs';
         tabs.setAttribute('role', 'tablist');
+        enableTabStripWheelScroll(tabs);
         const inventoryTab = this._makeTabButton('Inventory', 'inventory', root);
         const localTab = this._makeTabButton('Local Files', 'local', root);
         const templateTab = this.templatePane

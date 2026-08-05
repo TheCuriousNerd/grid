@@ -5542,6 +5542,35 @@ test('The Cyberdeck System tab lists in the strip, renders system sections, and 
     assert.equal(disposed, 1, 'a re-render releases the previous pane\'s section teardown');
 });
 
+test('the deck tab strip scrolls under the wheel once the window is too narrow', (t) => {
+    const harness = createHarness(t);
+    const root = harness.document.createElement('div');
+    root.className = 'cyb-root';
+    root._cyb = { user: 'me', tab: 'profile', privateTabs: true };
+    harness.cyberdeck._resolveUser = () => ({
+        isSelf: true, key: 'me', name: 'Me', profile: {}, presence: null, online: true
+    });
+    harness.cyberdeck._renderProfilePane = () => {};
+    harness.cyberdeck._render(root);
+
+    const strip = root.querySelector('.cyb-tabs');
+    strip.scrollWidth = 520;
+    strip.clientWidth = 260;
+    strip.scrollLeft = 0;
+
+    const event = strip.dispatch('wheel', { deltaX: 0, deltaY: 120, deltaMode: 0 });
+
+    assert.equal(strip.scrollLeft, 120,
+        'a resized deck reaches its clipped tabs without dragging the scrollbar');
+    assert.equal(event.defaultPrevented, true,
+        'the pane below does not scroll at the same time');
+
+    harness.cyberdeck._render(root);
+
+    assert.equal(root.querySelector('.cyb-tabs').scrollLeft, 120,
+        'a re-render rebuilds the strip without dropping the offset');
+});
+
 test('Settings sections survive a core.ui reload and leave with their module', (t) => {
     const unloadListeners = new Set();
     const emitted = [];
