@@ -1519,6 +1519,25 @@ cross-layer or unsupported descendants are not silently adopted and are listed
 as exclusions on the Prefab card. Attachment cycles are rejected. A single object
 without hierarchy exclusions may retain the version-1 definition shape.
 
+Saving also captures a rendered preview of the objects that were stored. The
+capture clones their live meshes into a detached scene and renders one framed
+three-quarter view, so the visible frame is never disturbed and no world
+geometry or material is mutated or disposed. The result is a bounded inline
+`image/webp` or `image/jpeg` data URL (at most 128x96 and 16 KB, validated on
+the way in and out exactly like a world-save preview) stored on the record as
+`thumbnail`. It is presentation state: attaching one leaves `updatedAt` and the
+revision alone, revision snapshots drop it, and a Prefab card falls back to the
+type icon whenever it is absent. A library saved before previews existed grows
+one the first time each definition is placed. A new variant borrows its base's
+image so its card is not blank, marked `inherited` so the variant's own first
+placement replaces it with a capture of its overrides rather than skipping as
+though it already had one. **Update Preview** on the card renders again from a
+linked instance or from a single selected world object of the same type, and
+**Clear Preview** removes it. A capture that is attempted and fails is reported
+as an error rather than as a missing source object, and a capture that resolves
+after a `core.inventory` reload is dropped instead of written over the
+replacement manager's library.
+
 The durable file remains `object_templates_<profile-key>.json`. When a library
 contains a version-2 graph, it adds `prefabsVersion: 2` and a `prefabs` array while
 continuing to write the top-level version-1 `templates` array as a root-only
@@ -1771,8 +1790,11 @@ Trusted behavior types use `components.api.registerBehavior(definition,
   inputs have stable ordering within one supported JavaScript runtime, but GRID
   makes no cross-browser, cross-device, or bitwise determinism claim.
   Collision/trigger events are not replicated.
-- Prefab previews remain lightweight derived card metadata rather than rendered
-  thumbnails. Linked reconciliation is owner-authoritative and shares the resulting
+- Prefab preview thumbnails are rendered from live world objects, never rebuilt
+  from a stored definition, so a Prefab that has never been placed in this
+  install shows its type icon until it is. A preview is a snapshot of how the
+  objects looked at capture time; it does not follow later definition revisions
+  on its own. Linked reconciliation is owner-authoritative and shares the resulting
   entity graph; definition libraries themselves are personal, not a collaborative
   multi-writer document.
 - Interaction and Trigger components remain local event producers, as do named
