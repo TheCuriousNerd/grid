@@ -415,29 +415,150 @@ test('help lists commands by category and resolves detailed alias help', async (
 
     await manager.executeCommand('? MODULES');
     assert.deepEqual(manager.entries.map((entry) => entry.message), [
-        'mod: Manage modules at runtime',
-        '  Category: Modules',
-        '  Usage: mod list | install <url> | uninstall <id> | load <url> | unload <id> | reload <id> | enable <id> | disable <id> | scan <id> | order | sort | safemode',
-        '  Aliases: module, modules',
-        '  Examples:',
-        '    mod list (alias: mod ls)',
-        '    mod remove ext.hello-grid',
-        '    mod reload core.ui',
-        '    module disable core.presence',
-        '    mod scan ext.hello-grid (risk scan, runs no code)',
-        '    mod order (load order + warnings)',
-        '    mod sort (auto-sort load order)',
-        '    mod safemode (core modules only)'
+        'mod — Manage modules at runtime',
+        '  Usage     mod list | install <url> | uninstall <id> | load <url> | unload <id> | reload <id> | enable <id> | disable <id> | scan <id> | order | sort | safemode',
+        '  Category  Modules',
+        '  Aliases   module, modules',
+        '  Module    core.console',
+        '  Examples  mod list (alias: mod ls)',
+        '            mod remove ext.hello-grid',
+        '            mod reload core.ui',
+        '            module disable core.presence',
+        '            mod scan ext.hello-grid (risk scan, runs no code)',
+        '            mod order (load order + warnings)',
+        '            mod sort (auto-sort load order)',
+        '            mod safemode (core modules only)'
     ]);
 
     manager.entries = [];
     await manager.executeCommand('help');
     const listing = manager.entries.map((entry) => entry.message);
-    assert.equal(listing[0], "Available commands (use 'help <command>' for details):");
-    assert.ok(listing.indexOf('General:') < listing.indexOf('Modules:'));
-    assert.ok(listing.indexOf('Modules:') < listing.indexOf('World:'));
-    assert.ok(listing.includes('  clear (cls): Clear output in the active console tab'));
-    assert.ok(listing.includes('  travel (go): Move to a destination'));
+    assert.equal(
+        listing[0],
+        "6 commands in 3 categories · 'help <name>' for details · Tab completes names"
+    );
+    assert.ok(listing.indexOf('General') < listing.indexOf('Modules'));
+    assert.ok(listing.indexOf('Modules') < listing.indexOf('World'));
+
+    // Padded columns: every description starts at the same offset.
+    const header = listing[1];
+    assert.equal(header, '  command  aliases         description');
+    const rows = listing.filter((line) => /^ {2}(clear|travel|mod) /.test(line));
+    assert.deepEqual(rows, [
+        '  clear    cls             Clear output in the active console tab',
+        '  mod      module modules  Manage modules at runtime',
+        '  travel   go              Move to a destination'
+    ]);
+    const descriptionColumn = header.indexOf('description');
+    assert.equal(rows[0].indexOf('Clear output'), descriptionColumn);
+    assert.equal(rows[1].indexOf('Manage modules'), descriptionColumn);
+    assert.equal(rows[2].indexOf('Move to a destination'), descriptionColumn);
+});
+
+test('command output is tagged so it can be pinned while log types are hidden', async () => {
+    const manager = createManager();
+    manager._registerDefaultCommands();
+    const tab = manager._activeTab();
+
+    const ambient = manager.log('background chatter');
+    const ambientError = manager.log('background failure', null, 'error');
+
+    const input = { value: 'echo hello' };
+    manager._handleInput({ key: 'Enter' }, { _els: { input } });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    const echo = manager.entries.find((entry) => entry.message === '> echo hello');
+    const output = manager.entries.find((entry) => entry.message === 'hello');
+    assert.equal(echo.level, 'command');
+    assert.equal(echo.source, 'command');
+    assert.equal(output.level, 'log');
+    assert.equal(output.source, 'command');
+    assert.equal(ambient.source, null);
+
+    // Everything visible by default.
+    for (const entry of [ambient, ambientError, echo, output]) {
+        assert.equal(manager._entryVisible(entry, tab), true);
+    }
+
+    // Hiding every log type leaves the command transcript behind.
+    tab.filters = new Set(['command']);
+    assert.equal(manager._entryVisible(ambient, tab), false);
+    assert.equal(manager._entryVisible(ambientError, tab), false);
+    assert.equal(manager._entryVisible(echo, tab), true);
+    assert.equal(manager._entryVisible(output, tab), true);
+
+    // With the command filter off, command output falls back to its log type.
+    tab.filters = new Set(['log']);
+    assert.equal(manager._entryVisible(echo, tab), false);
+    assert.equal(manager._entryVisible(output, tab), true);
+    assert.equal(manager._entryVisible(ambient, tab), true);
+});
+
+test('failures a command reports stay visible for an errors-only tab', async () => {
+    const manager = createManager();
+    const tab = manager._activeTab();
+    manager.registerCommand('explode', () => {
+        throw new Error('kaboom');
+    }, 'Fail', { owner: 'ext.example' });
+
+    await manager.executeCommand('explode');
+    const failure = manager.entries.at(-1);
+    assert.equal(failure.source, 'command');
+    assert.equal(failure.level, 'error');
+
+    tab.filters = new Set(['error']);
+    assert.equal(manager._entryVisible(failure, tab), true);
+
+    tab.filters = new Set(['command']);
+    assert.equal(manager._entryVisible(failure, tab), true);
+
+    tab.filters = new Set(['log', 'info']);
+    assert.equal(manager._entryVisible(failure, tab), false);
+});
+
+test('nested commands and console interception keep their command attribution', async () => {
+    const manager = createManager();
+    manager.registerCommand('inner', () => {
+        manager.log('inner output');
+    }, 'Inner');
+    manager.registerCommand('outer', async () => {
+        console.log('intercepted while running');
+        await manager.executeCommand('inner');
+        manager.log('after inner');
+    }, 'Outer');
+
+    manager.interceptConsole();
+    try {
+        await manager.executeCommand('outer');
+    } finally {
+        manager.restoreConsole();
+    }
+
+    assert.equal(manager._commandDepth, 0);
+    assert.deepEqual(
+        manager.entries.map((entry) => [entry.message, entry.source]),
+        [
+            ['intercepted while running', 'command'],
+            ['inner output', 'command'],
+            ['after inner', 'command']
+        ]
+    );
+
+    manager.log('after the command');
+    assert.equal(manager.entries.at(-1).source, null);
+});
+
+test('command attribution survives a hot-reload state snapshot', () => {
+    const manager = createManager();
+    manager.log('> echo hi', null, 'command', 'command');
+    manager.log('hi', null, 'log', 'command');
+    manager.log('ambient');
+
+    const restored = createManager(manager.captureState());
+    assert.deepEqual(
+        restored.entries.map((entry) => [entry.message, entry.source]),
+        [['> echo hi', 'command'], ['hi', 'command'], ['ambient', null]]
+    );
 });
 
 test('default aliases and mod subcommand aliases are case-insensitive and validate arguments', async () => {
