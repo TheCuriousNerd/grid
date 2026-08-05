@@ -422,7 +422,7 @@ test('managed window creation clamps click-positioned panels to the viewport', (
 });
 
 test('managed windows resize from their left, right, and bottom edges and bottom-left corner', (t) => {
-    const { manager } = createHarness(t);
+    const { document, manager } = createHarness(t);
     const listeners = new Map();
     window.addEventListener = (type, listener) => {
         if (!listeners.has(type)) listeners.set(type, new Set());
@@ -459,6 +459,12 @@ test('managed windows resize from their left, right, and bottom edges and bottom
     );
     assert.equal(win.resizeHandles['bottom-left'].getAttribute('aria-orientation'), null,
         'a corner drives both axes, so it reports no single orientation');
+    assert.match(
+        document.getElementById('grid-window-styles').textContent,
+        /\[data-edge="bottom-left"\][^}]*clip-path: polygon\(\s*0 0,\s*7px 0,\s*7px 9px,\s*16px 9px,\s*16px 16px,\s*0 16px\s*\)/,
+        'the corner is an L inside the frame the body reserves, so no pressable pixel of '
+            + 'it sits within an Electron guest’s nine-pixel motion-routing clearance'
+    );
     assert.equal(win.el.style.resize, 'both', 'the native bottom-right corner remains available');
     assert.match(
         win.body.style.cssText,
