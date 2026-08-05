@@ -583,6 +583,14 @@ instead — once when the file is dropped, and again if one is dropped onto a
 model asset slot or reaches the model parser. Prefer `.glb` over `.gltf` on
 export: GRID stores one content-addressed blob per asset, so a `.gltf` would
 arrive without its `.bin` and texture sidecars.
+
+**Cyberdeck → Settings → General → Files → 3D project file notices** turns off
+the notice shown when such a file is added to a space. It governs only that
+unsolicited message. Dropping a project file onto a model asset slot, or
+attempting to parse one, still explains itself, because those are answers to
+something the user just did and silencing them would leave an action failing
+with no reason given. An unwritten preference, and a settings read that fails,
+both mean "explain".
 Models load lazily, are cloned from a reference-counted cache, retain skeleton
 support, and are tagged for the existing selection/raycast path. The component
 can show or hide the imported model, choose Auto/Y-up/Z-up source orientation,

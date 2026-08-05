@@ -1,7 +1,8 @@
 import {
     describeSourceModelType,
     getDefaultModelUpAxis,
-    resolveMimeType
+    resolveMimeType,
+    shouldNoticeSourceModelFiles
 } from './FileTypeSupport.js';
 import { PRESENTATION_EPOCH_FIELD } from '../entities/Entity.js';
 import { setGridIcon } from '../ui/icons/GridIcon.js';
@@ -891,6 +892,22 @@ export class FileManager {
         };
     }
 
+    /**
+     * Tell the user once that a 3D authoring project file is not a model, and
+     * what to export instead. Suppressed by the Cyberdeck setting; a failed
+     * read leaves the notice on, because the default is to explain.
+     */
+    async _noticeSourceModelFile(sourceModel) {
+        let settings = null;
+        try {
+            settings = await this.grid.modules.get('core.storage')?.api?.getUserSettings?.();
+        } catch (error) {
+            console.warn('[Files] Could not read 3D project file notice preference:', error);
+        }
+        if (this._destroyed || !shouldNoticeSourceModelFiles(settings)) return;
+        this.grid.modules.get('core.ui')?.api?.showNotification?.(sourceModel.message, 9000);
+    }
+
     async spawnFileEntity(file, position, {
         referenceEligible = false,
         referencePath = null,
@@ -941,11 +958,10 @@ export class FileManager {
         // A modelling application's own project file still becomes an ordinary
         // file object — it is the user's file and they may well want it in the
         // space — but say once, at the moment it lands, that it is not a model
-        // Grid can open and what to export instead.
+        // Grid can open and what to export instead. Reading the preference must
+        // not delay the drop, so the notice resolves alongside the spawn.
         const sourceModel = describeSourceModelType(fileData.mimeType, file.name);
-        if (sourceModel) {
-            this.grid.modules.get('core.ui')?.api?.showNotification?.(sourceModel.message, 9000);
-        }
+        if (sourceModel) void this._noticeSourceModelFile(sourceModel);
 
         try {
             const modelUpAxis = getDefaultModelUpAxis(fileData.mimeType, file.name);

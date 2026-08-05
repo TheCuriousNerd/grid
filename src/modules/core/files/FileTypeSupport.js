@@ -177,6 +177,18 @@ export function isSourceModelType(mimeType, filename) {
     return Object.hasOwn(SOURCE_MODEL_FORMATS, extensionOf(filename));
 }
 
+// Governs only the unsolicited notice shown when a project file lands in the
+// world. The message a user gets after dropping one onto a model asset slot, or
+// after a parse is attempted, is the answer to something they just did and is
+// always shown — turning this off must not leave an action failing silently.
+export const SOURCE_MODEL_NOTICE_SETTING = 'warnAboutSourceModelFiles';
+export const DEFAULT_SOURCE_MODEL_NOTICE = true;
+
+export function shouldNoticeSourceModelFiles(settings) {
+    const value = settings?.[SOURCE_MODEL_NOTICE_SETTING];
+    return value === undefined || value === null ? DEFAULT_SOURCE_MODEL_NOTICE : value !== false;
+}
+
 /**
  * What this project file is and how to get something Grid can open out of it.
  * Returns null for anything that is not a known authoring format.

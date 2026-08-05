@@ -45,6 +45,11 @@ Export **glTF 2.0** (`File → Export → glTF 2.0`), and prefer **`.glb`**: Gri
 content-addressed blob per asset, so a `.gltf` with separate `.bin` and texture files
 arrives without its sidecars.
 
+If you keep `.blend` files in your spaces on purpose, **Cyberdeck → Settings → General →
+Files → 3D project file notices** turns off the message shown when one is added. The
+messages you get after dropping a project file onto a model asset slot are always shown —
+those answer something you just did.
+
 Two things worth knowing about that export:
 
 - **+Y up** is Blender's default and is correct — leave it on. It is why glTF needs no
