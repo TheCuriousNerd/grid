@@ -85,23 +85,37 @@ export function enableTabStripWheelScroll(element) {
 }
 
 /**
- * Put back an offset read from the strip a rebuild replaced. A panel that
- * refreshes on its own (presence ticks, layer events) otherwise snaps the strip
- * back to the left while the user is still reading it.
+ * Read the offset of the strip a rebuild is about to replace.
+ * @returns {number|null} `null` when there was no strip to read, which is what
+ *   tells `restoreTabStripOffset` there is nothing to put back. A strip the
+ *   user scrolled to its left edge reads as 0, not as nothing.
+ */
+export function captureTabStripOffset(element) {
+    const offset = Number(element?.scrollLeft);
+    return Number.isFinite(offset) ? offset : null;
+}
+
+/**
+ * Put back an offset captured before a rebuild. A panel that refreshes on its
+ * own (presence ticks, layer events) otherwise snaps the strip back to the left
+ * while the user is still reading it.
  *
  * Where the user scrolled to wins over the selected tab: revealing the
  * selection would drag a strip the user deliberately scrolled away from back to
- * whichever tab is open. Only a strip with nothing to restore gets the reveal,
- * which is the case that matters — a deck reopened on a tab that sits past the
- * right edge.
+ * whichever tab is open. Pass `null` for the cases where the selection should
+ * win instead — a first render, or a rebuild that changed tabs — since a tab
+ * chosen from somewhere other than the strip can sit past its right edge.
  * @param {Element|null} element the strip, already in the document
- * @param {number} offset the `scrollLeft` captured before the rebuild
+ * @param {number|null} offset the `scrollLeft` captured before the rebuild
  */
 export function restoreTabStripOffset(element, offset) {
     if (!element) return element;
-    const previous = Number(offset) || 0;
-    if (previous > 0) element.scrollLeft = previous;
-    else revealActiveTabStripItem(element);
+    const previous = Number(offset);
+    if (offset === null || offset === undefined || !Number.isFinite(previous)) {
+        revealActiveTabStripItem(element);
+        return element;
+    }
+    element.scrollLeft = previous;
     return element;
 }
 
