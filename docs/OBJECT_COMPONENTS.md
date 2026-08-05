@@ -1528,9 +1528,15 @@ the way in and out exactly like a world-save preview) stored on the record as
 `thumbnail`. It is presentation state: attaching one leaves `updatedAt` and the
 revision alone, revision snapshots drop it, and a Prefab card falls back to the
 type icon whenever it is absent. A library saved before previews existed grows
-one the first time each definition is placed; **Update Preview** on the card
-renders again from a linked instance or from a single selected world object of
-the same type, and **Clear Preview** removes it.
+one the first time each definition is placed. A new variant borrows its base's
+image so its card is not blank, marked `inherited` so the variant's own first
+placement replaces it with a capture of its overrides rather than skipping as
+though it already had one. **Update Preview** on the card renders again from a
+linked instance or from a single selected world object of the same type, and
+**Clear Preview** removes it. A capture that is attempted and fails is reported
+as an error rather than as a missing source object, and a capture that resolves
+after a `core.inventory` reload is dropped instead of written over the
+replacement manager's library.
 
 The durable file remains `object_templates_<profile-key>.json`. When a library
 contains a version-2 graph, it adds `prefabsVersion: 2` and a `prefabs` array while

@@ -551,6 +551,10 @@ export class ObjectTemplatePane {
         return entity?.type === template.type ? entity : null;
     }
 
+    // `false` means the manager found nothing live to render, which is the
+    // only outcome the user can act on. A render that was attempted and
+    // failed arrives as an error and keeps its own message rather than being
+    // reported as a missing object.
     async _updateThumbnail(template) {
         const ui = () => this.grid.modules.get('core.ui')?.api;
         try {

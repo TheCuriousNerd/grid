@@ -1571,14 +1571,71 @@ test('a Prefab preview is captured from the world and inherited by variants', as
     assert.deepEqual(created.thumbnail, normalizePrefabThumbnail(makeThumbnail()));
 
     const variant = await manager.createVariant(created.id, 'Radio Variant');
-    assert.deepEqual(variant.thumbnail, created.thumbnail,
-        'a variant looks like its base until it captures its own preview');
+    assert.deepEqual(variant.thumbnail, { ...created.thumbnail, inherited: true },
+        'a variant borrows its base picture, marked as borrowed');
 
     // A revision snapshot is definition state only: the twenty snapshots that
     // history holds must not each carry a copy of the encoded image.
     const stored = manager.get(variant.id);
     assert.ok(stored.thumbnail);
     assert.equal('thumbnail' in snapshotPrefabRevision(stored), false);
+
+    // The borrowed picture may be wrong for the variant's overrides, so its
+    // own first placement must still capture rather than skip as "has one".
+    const placed = { id: 'variant-instance', type: 'core:cube', data: {}, mesh: { isObject3D: true } };
+    captured.length = 0;
+    manager._captureThumbnail = async (entities) => {
+        captured.push(entities.map((item) => item.id));
+        return normalizePrefabThumbnail(makeThumbnail({ capturedAt: 5100 }));
+    };
+    await manager._backfillThumbnail(variant.id, placed);
+    assert.deepEqual(captured, [['variant-instance']]);
+    assert.equal(manager.get(variant.id).thumbnail.capturedAt, 5100);
+    assert.equal(manager.get(variant.id).thumbnail.inherited, undefined,
+        'a variant that captured its own preview keeps it');
+
+    captured.length = 0;
+    await manager._backfillThumbnail(variant.id, placed);
+    assert.deepEqual(captured, [], 'a preview the record owns is never replaced by a placement');
+});
+
+test('a Prefab preview capture cannot write into a manager that was torn down', async () => {
+    const harness = managerHarness();
+    const manager = new PrefabManager(harness.grid);
+    await manager.init();
+    manager._captureThumbnail = async () => null;
+    const created = await manager.createFromEntity(entity(), 'Radio');
+    const savesBefore = harness.calls.saved.length;
+
+    // A core.inventory reload lands between the render and the write: the
+    // replacement manager already holds its own normalized library, so this
+    // one must not save its stale collection over it.
+    manager._captureThumbnail = async () => {
+        manager.destroy();
+        return normalizePrefabThumbnail(makeThumbnail());
+    };
+    const source = { id: 'live-1', type: 'core:cube', data: {}, mesh: { isObject3D: true } };
+    assert.equal(await manager.captureThumbnail(created.id, { entity: source }), false);
+    assert.equal(manager.get(created.id).thumbnail, undefined);
+    assert.equal(harness.calls.saved.length, savesBefore, 'no stale library write');
+});
+
+test('Update Preview separates “nothing to render” from a failed render', async () => {
+    const harness = managerHarness();
+    const manager = new PrefabManager(harness.grid);
+    await manager.init();
+    manager._captureThumbnail = async () => null;
+    const created = await manager.createFromEntity(entity(), 'Radio');
+
+    assert.equal(await manager.captureThumbnail(created.id), false,
+        'no live source is the one answer the user can act on');
+    await assert.rejects(
+        manager.captureThumbnail(created.id, {
+            entity: { id: 'live-1', type: 'core:cube', data: {}, mesh: { isObject3D: true } }
+        }),
+        /could not be rendered/,
+        'a source that exists but will not render must not read as a missing object'
+    );
 });
 
 test('an existing Prefab grows a preview the first time it is placed', async () => {

@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { clone as cloneSkeleton } from 'three/examples/jsm/utils/SkeletonUtils.js';
 import { normalizeImageDataUrl } from '../../../core/imageDataUrl.js';
 
 /**
@@ -55,7 +56,11 @@ export function normalizePrefabThumbnail(value) {
         mimeType: image.mimeType,
         width: image.width,
         height: image.height,
-        capturedAt: Number.isFinite(capturedAt) && capturedAt > 0 ? Math.floor(capturedAt) : 0
+        capturedAt: Number.isFinite(capturedAt) && capturedAt > 0 ? Math.floor(capturedAt) : 0,
+        // A variant borrows its base's picture so its card is not blank on
+        // day one. That borrowed image is a placeholder, not this record's
+        // own capture, and the first placement of the variant replaces it.
+        ...(value?.inherited === true ? { inherited: true } : {})
     };
 }
 
@@ -82,7 +87,12 @@ function previewClone(object) {
     if (!object?.isObject3D || object.visible === false) return null;
     let clone = null;
     try {
-        clone = object.clone(true);
+        // SkeletonUtils, for the same reason cloneModelAsset uses it: a plain
+        // Object3D.clone() leaves a skinned mesh bound to the source skeleton,
+        // so a rigged model would preview broken or empty. Geometry, materials
+        // and textures stay shared with the live object either way — the
+        // preview never disposes them.
+        clone = cloneSkeleton(object);
     } catch {
         return null;
     }
