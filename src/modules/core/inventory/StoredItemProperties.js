@@ -12,6 +12,13 @@ import {
 } from '../permissions/PermissionManager.js';
 import { createFileDataView } from '../ui/FileDataView.js';
 import {
+    FOLDER_COLOR_PRESETS,
+    defaultFolderColor,
+    folderColor,
+    folderColorName,
+    normalizeFolderColor
+} from './FolderColor.js';
+import {
     attachFilePreview,
     describeFileKind,
     describeFileStorageState,
@@ -151,6 +158,7 @@ export class StoredItemProperties {
         getStoredData = null,
         getLocation = null,
         setSpawnDefaults,
+        setFolderColor = null,
         rename = null
     }) {
         this.grid = grid;
@@ -161,7 +169,12 @@ export class StoredItemProperties {
         this.getStoredData = getStoredData;
         this.getLocation = getLocation;
         this.setSpawnDefaults = setSpawnDefaults;
+        this.setFolderColor = setFolderColor;
         this.rename = rename;
+    }
+
+    _isFolder(descriptor) {
+        return descriptor?.type === 'core:directory';
     }
 
     buildOptions(params) {
@@ -249,7 +262,9 @@ export class StoredItemProperties {
     }
 
     _title(descriptor) {
-        const kind = this.source === 'prefab' ? 'Prefab' : 'Inventory file';
+        const kind = this.source === 'prefab'
+            ? 'Prefab'
+            : this._isFolder(descriptor) ? 'Inventory folder' : 'Inventory file';
         return descriptor ? `Properties — ${descriptor.name}` : `Properties — Unavailable ${kind}`;
     }
 
@@ -395,8 +410,13 @@ export class StoredItemProperties {
     _buildPropertiesPane(descriptor) {
         const pane = document.createElement('div');
         pane.className = 'stored-item-properties-pane';
+        const colorSection = this._buildFolderColorSection(descriptor);
+        if (colorSection) pane.appendChild(colorSection);
+        const kind = this.source === 'prefab'
+            ? 'Prefab'
+            : this._isFolder(descriptor) ? 'folder' : 'file';
         pane.appendChild(this._notice(
-            `These settings apply when this ${this.source === 'prefab' ? 'Prefab' : 'file'} is next placed. ` +
+            `These settings apply when this ${kind} is next placed. ` +
             'Leave any transform axis blank to use its usual placement value.'
         ));
         const transform = descriptor.spawnDefaults?.transform || {};
@@ -541,6 +561,96 @@ export class StoredItemProperties {
         return pane;
     }
 
+    // A folder's color is a property of the stored folder, not a spawn
+    // override: it tints the Inventory tile immediately and travels with the
+    // folder when it is placed. Only folders have one, and only where the
+    // caller supplied a writer.
+    _buildFolderColorSection(descriptor) {
+        if (!this._isFolder(descriptor) || !this.setFolderColor) return null;
+        const custom = normalizeFolderColor(descriptor.data?.color);
+        const current = folderColor(descriptor.data);
+        const fallback = defaultFolderColor(descriptor.data);
+
+        const section = document.createElement('div');
+        section.className = 'stored-item-folder-color';
+        section.style.cssText =
+            'margin-bottom:12px;padding:9px 10px;border-radius:7px;' +
+            'background:rgba(15,23,42,.5);border:1px solid #374151;';
+
+        const heading = document.createElement('div');
+        heading.textContent = 'Folder color';
+        heading.style.cssText = 'color:#cbd5e1;font-size:11px;font-weight:600;margin-bottom:2px;';
+        const help = document.createElement('div');
+        help.textContent =
+            'Tints this folder in the Inventory and when it is placed in the world.';
+        help.style.cssText = 'color:#94a3b8;font-size:10px;line-height:1.4;margin-bottom:8px;';
+        section.append(heading, help);
+
+        const apply = async (color) => {
+            await this.setFolderColor(color);
+            this._refreshOpenWindow('Properties');
+        };
+
+        const swatches = document.createElement('div');
+        swatches.style.cssText = 'display:flex;flex-wrap:wrap;gap:5px;margin-bottom:8px;';
+        for (const preset of FOLDER_COLOR_PRESETS) {
+            const swatch = document.createElement('button');
+            swatch.type = 'button';
+            swatch.className = 'stored-item-folder-swatch';
+            swatch.dataset.color = preset.color;
+            const active = current === preset.color;
+            swatch.setAttribute('aria-pressed', String(active));
+            swatch.setAttribute('aria-label', `${preset.name} folder color`);
+            swatch.title = preset.name;
+            swatch.style.cssText =
+                'width:22px;height:22px;padding:0;border-radius:5px;cursor:pointer;' +
+                `background:${preset.color};` +
+                `border:2px solid ${active ? '#f8fafc' : 'rgba(15,23,42,.6)'};`;
+            swatch.addEventListener('click', () => void apply(preset.color));
+            swatches.appendChild(swatch);
+        }
+        section.appendChild(swatches);
+
+        const row = document.createElement('div');
+        row.style.cssText = 'display:flex;align-items:center;gap:6px;flex-wrap:wrap;';
+        const picker = document.createElement('input');
+        picker.className = 'stored-item-folder-color-picker';
+        picker.type = 'color';
+        picker.value = current;
+        picker.setAttribute('aria-label', 'Custom folder color');
+        picker.title = 'Pick any color';
+        picker.style.cssText =
+            'width:44px;height:26px;padding:0;border:1px solid #555;border-radius:4px;' +
+            'background:#222;cursor:pointer;';
+        // The native picker fires `input` continuously while the user drags
+        // inside it; commit on `change` so one pick is one saved value.
+        picker.addEventListener('change', () => void apply(picker.value));
+
+        const value = document.createElement('span');
+        const presetName = folderColorName(current);
+        value.textContent = custom
+            ? `${current}${presetName ? ` · ${presetName}` : ''}`
+            : `Default (${fallback})`;
+        value.style.cssText = 'color:#cbd5e1;font-size:11px;font-family:monospace;flex:1;min-width:0;';
+
+        const reset = document.createElement('button');
+        reset.type = 'button';
+        reset.className = 'stored-item-folder-color-reset';
+        reset.textContent = 'Default';
+        reset.disabled = !custom;
+        reset.title = descriptor.data?.origin === 'grid'
+            ? 'Use the usual indigo of folders created in Grid'
+            : 'Use the usual amber of imported folders';
+        reset.style.cssText =
+            'padding:4px 9px;border-radius:5px;font:inherit;cursor:pointer;' +
+            'border:1px solid #475569;background:rgba(71,85,105,.18);color:#cbd5e1;';
+        reset.addEventListener('click', () => void apply(null));
+
+        row.append(picker, value, reset);
+        section.appendChild(row);
+        return section;
+    }
+
     _buildInfoPane(descriptor) {
         const pane = document.createElement('div');
         pane.className = 'stored-item-info-pane';
@@ -614,6 +724,19 @@ export class StoredItemProperties {
         if (descriptor.type === 'core:file' && Number.isFinite(Number(data.size))) {
             row('Size', this._formatSize(Number(data.size)));
         }
+        if (this._isFolder(descriptor)) {
+            const contents = this._folderContents(data);
+            row('Contains', contents.direct === contents.total
+                ? `${contents.direct} item${contents.direct === 1 ? '' : 's'}`
+                : `${contents.direct} item${contents.direct === 1 ? '' : 's'} · ` +
+                    `${contents.total} in all`);
+            if (contents.bytes) row('Size', this._formatSize(contents.bytes));
+            const custom = normalizeFolderColor(data.color);
+            const presetName = folderColorName(custom);
+            row('Color', custom
+                ? `${custom}${presetName ? ` · ${presetName}` : ''}`
+                : `Default (${defaultFolderColor(data)})`);
+        }
         if (this.source === 'prefab') {
             const objectCount = Number(metadata.objectCount) || 1;
             row('Contains', `${objectCount} object${objectCount === 1 ? '' : 's'}`);
@@ -665,6 +788,23 @@ export class StoredItemProperties {
         return pane;
     }
 
+    // Direct children, every descendant, and the bytes underneath a folder.
+    _folderContents(data) {
+        let direct = 0;
+        let total = 0;
+        let bytes = 0;
+        const walk = (children, depth) => {
+            for (const child of children || []) {
+                if (depth === 0) direct++;
+                total++;
+                if (child?.isDirectory) walk(child.children, depth + 1);
+                else if (Number.isFinite(Number(child?.size))) bytes += Number(child.size);
+            }
+        };
+        walk(data?.children, 0);
+        return { direct, total, bytes };
+    }
+
     _buildInfoPreview(descriptor, pane) {
         const preview = document.createElement('div');
         preview.style.cssText =
@@ -673,6 +813,7 @@ export class StoredItemProperties {
         const icon = document.createElement('span');
         renderIconValue(icon, this._kindIcon(descriptor), { size: 28 });
         icon.style.cssText = 'font-size:40px;line-height:1;';
+        if (this._isFolder(descriptor)) icon.style.color = folderColor(descriptor.data);
         preview.appendChild(icon);
         pane.appendChild(preview);
 
@@ -738,6 +879,7 @@ export class StoredItemProperties {
         if (this.source === 'prefab' && descriptor.type !== 'core:file') return 'grid:copy';
         if (descriptor.type !== 'core:file') {
             return {
+                'core:directory': 'grid:folder',
                 'core:cube': 'grid:cube',
                 'core:sphere': 'grid:sphere',
                 'core:pyramid': 'grid:cone',
@@ -759,6 +901,11 @@ export class StoredItemProperties {
     }
 
     _describeObjectKind(descriptor) {
+        if (this._isFolder(descriptor)) {
+            return descriptor.data?.origin === 'grid'
+                ? 'Folder (created in Grid)'
+                : 'Folder (imported)';
+        }
         if (descriptor.type !== 'core:file') {
             const typeName = descriptor.type.split(':')[1] || descriptor.type;
             return `${typeName.charAt(0).toUpperCase()}${typeName.slice(1)} object`;

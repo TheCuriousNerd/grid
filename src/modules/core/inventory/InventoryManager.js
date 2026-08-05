@@ -6,6 +6,7 @@ import {
     normalizeAnimationSpeed,
     resolveMimeType
 } from '../files/FileTypeSupport.js';
+import { normalizeFolderColor } from './FolderColor.js';
 import {
     applySpawnData,
     applySpawnVector,
@@ -230,13 +231,16 @@ export class InventoryManager {
         return true;
     }
 
+    // Files and folders both spawn from their stored metadata, so both answer
+    // the Properties window. Module chips do not: their placement rebuilds an
+    // inert chip from fixed fields rather than a spawn manifest.
     getSpawnDescriptor(cid, path = []) {
         const meta = this.resolveFolder(path)?.children?.find((item) => item.cid === cid);
-        if (!meta || meta.isDirectory || meta.itemType === 'module') return null;
+        if (!meta || meta.itemType === 'module') return null;
         return {
             id: meta.cid,
-            name: meta.name || 'File',
-            type: 'core:file',
+            name: meta.name || (meta.isDirectory ? 'Folder' : 'File'),
+            type: meta.isDirectory ? 'core:directory' : 'core:file',
             data: JSON.parse(JSON.stringify(meta)),
             transform: {
                 rotation: { x: 0, y: 0, z: 0 },
@@ -248,10 +252,26 @@ export class InventoryManager {
 
     async setSpawnDefaults(cid, path = [], rawDefaults = null) {
         const meta = this.resolveFolder(path)?.children?.find((item) => item.cid === cid);
-        if (!meta || meta.isDirectory || meta.itemType === 'module') return false;
+        if (!meta || meta.itemType === 'module') return false;
         const next = normalizeSpawnDefaults(rawDefaults);
         if (next) meta.spawnDefaults = next;
         else delete meta.spawnDefaults;
+        await this._changed();
+        return true;
+    }
+
+    // A folder's custom tint. Unlike a spawn default this is a property of the
+    // stored folder itself: it colors the Inventory tile as well as the world
+    // folder placed from it. `null` clears it back to the origin default.
+    async setFolderColor(cid, path = [], color = null) {
+        const meta = this.resolveFolder(path)?.children?.find((item) => item.cid === cid);
+        if (!meta?.isDirectory) return false;
+        const next = color === null || color === undefined || color === ''
+            ? null
+            : normalizeFolderColor(color);
+        if (color && !next) return false;
+        if (next) meta.color = next;
+        else delete meta.color;
         await this._changed();
         return true;
     }
@@ -463,6 +483,9 @@ export class InventoryManager {
             }
         } else if (meta.isDirectory) {
             meta.origin = data.origin || 'imported';
+            // World folders keep a numeric hex; the inventory keeps #RRGGBB.
+            const color = normalizeFolderColor(data.color);
+            if (color) meta.color = color;
             meta.children = JSON.parse(JSON.stringify(data.children || []));
         } else {
             meta.size = data.size;
@@ -758,6 +781,7 @@ export class InventoryManager {
 
         let entity = null;
         if (prepared.isDirectory) {
+            const tint = normalizeFolderColor(prepared.color);
             entity = await entities.api.spawn('core:directory', {
                 position: spawnPosition,
                 ...(spawnRotation ? { rotation: spawnRotation } : {}),
@@ -765,6 +789,10 @@ export class InventoryManager {
                 name: prepared.name,
                 origin: prepared.origin || 'grid',
                 children: JSON.parse(JSON.stringify(prepared.children || [])),
+                ...(tint ? { color: tint } : {}),
+                ...(prepared.displayLabel
+                    ? { displayLabel: String(prepared.displayLabel).slice(0, 128) }
+                    : {}),
                 ...(components ? { components } : {}),
                 ...(prepared.visible === false ? { visible: false } : {}),
                 ...(prepared.movementLocked === true ? { movementLocked: true } : {}),

@@ -589,6 +589,92 @@ test('inventory capture preserves non-default GIF speed and bezel settings', () 
     assert.equal(meta.showBezel, true);
 });
 
+test('inventory capture normalizes a world folder colour into portable hex', () => {
+    const inventory = Object.create(InventoryManager.prototype);
+    const tinted = inventory.metaFromEntity({
+        id: 'tinted-folder',
+        type: 'core:directory',
+        data: { name: 'Reference', origin: 'grid', color: 0x22c55e, children: [] },
+        rotation: new THREE.Euler()
+    });
+    assert.equal(tinted.color, '#22c55e',
+        'world folders keep a numeric hex; the inventory keeps #RRGGBB');
+
+    const plain = inventory.metaFromEntity({
+        id: 'plain-folder',
+        type: 'core:directory',
+        data: { name: 'Plain', origin: 'grid', children: [] },
+        rotation: new THREE.Euler()
+    });
+    assert.equal('color' in plain, false,
+        'an untinted folder stays on its origin default rather than freezing one');
+});
+
+test('a stored folder answers Properties and keeps a custom colour through placement', async () => {
+    const spawned = [];
+    const saves = [];
+    const modules = new Map([
+        ['core.entities', {
+            api: {
+                get: () => null,
+                remove: () => {},
+                spawn: async (type, data) => {
+                    const entity = { id: `placed-${spawned.length + 1}`, type, data };
+                    spawned.push(entity);
+                    return entity;
+                }
+            }
+        }],
+        ['core.files', { api: { prepareManifestForCurrentSpace: async (meta) => meta } }],
+        ['core.permissions', { api: { can: () => true } }],
+        ['core.spaces', {
+            api: {
+                getActiveLayer: () => 0,
+                getContext: () => ({ type: 'personal' }),
+                commitEntityTransform: () => {}
+            }
+        }],
+        ['core.storage', { api: { saveFile: async (name, body) => { saves.push(body); return true; } } }],
+        ['core.users', { api: { getCurrentUser: () => ({ publicKey: 'owner' }) } }],
+        ['core.ui', { api: { showNotification: () => {} } }]
+    ]);
+    const inventory = new InventoryManager({
+        modules: { get: (id) => modules.get(id), emit: () => {} }
+    });
+
+    const folder = await inventory.createFolder('Reference', []);
+    const descriptor = inventory.getSpawnDescriptor(folder.cid, []);
+    assert.equal(descriptor?.type, 'core:directory',
+        'folders describe themselves so the Properties window can open on them');
+    assert.equal(descriptor.name, 'Reference');
+
+    assert.equal(await inventory.setFolderColor(folder.cid, [], '#22C55E'), true);
+    assert.equal(inventory.items[0].color, '#22c55e', 'colours are stored lower-case');
+    assert.equal(await inventory.setFolderColor(folder.cid, [], 'not-a-colour'), false);
+    assert.equal(inventory.items[0].color, '#22c55e', 'an unreadable value changes nothing');
+    assert.equal(saves.at(-1).items[0].color, '#22c55e', 'the colour is persisted, not memory-only');
+
+    await inventory.setSpawnDefaults(folder.cid, [], { data: { movementLocked: true } });
+    await inventory.placeInWorld([folder.cid], [], { x: 0, y: 1, z: 0 }, { keep: true });
+    assert.equal(spawned[0].type, 'core:directory');
+    assert.equal(spawned[0].data.color, '#22c55e',
+        'the custom colour travels with the folder into the world');
+    assert.equal(spawned[0].data.movementLocked, true,
+        'folders honour their spawn defaults like stored files do');
+
+    assert.equal(await inventory.setFolderColor(folder.cid, [], null), true);
+    assert.equal('color' in inventory.items[0], false);
+    await inventory.placeInWorld([folder.cid], [], { x: 0, y: 1, z: 0 }, { keep: true });
+    assert.equal(spawned[1].data.color, undefined,
+        'clearing the colour returns the folder to its origin default');
+
+    const file = { cid: 'file-1', name: 'notes.txt', size: 4, isDirectory: false };
+    await inventory.addItems([file], []);
+    assert.equal(await inventory.setFolderColor('file-1', [], '#ef4444'), false,
+        'only folders take a folder colour');
+    assert.equal(inventory.getSpawnDescriptor('file-1', [])?.type, 'core:file');
+});
+
 test('inventory capture and placement round-trip video autoplay', async () => {
     const entities = new Map();
     const spawned = [];
