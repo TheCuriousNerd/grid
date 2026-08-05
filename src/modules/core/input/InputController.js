@@ -510,8 +510,9 @@ export class InputController {
     triggerAction(action, event = null) {
         const callbacks = this.listeners.get(action);
         if (!callbacks?.size) return false;
-        // One listener throwing must not strand the rest; a keydown reaches
-        // every one of them, and so does this.
+        // onKeyDown dispatches through here too, so a listener that throws is
+        // contained the same way whichever end it came from, and never
+        // strands the listeners behind it.
         for (const callback of [...callbacks]) {
             try {
                 callback(event);
@@ -789,11 +790,10 @@ export class InputController {
             // the same movement action compose correctly.
             this._composeAction(action);
 
-            // Trigger listeners
-            const callbacks = this.listeners.get(action);
-            if (callbacks) {
-                callbacks.forEach(cb => cb(event));
-            }
+            // The same dispatch an on-screen control gets, so a key and the
+            // button that stands in for it cannot drift apart — including in
+            // how a throwing listener is contained.
+            this.triggerAction(action, event);
         }
     }
 

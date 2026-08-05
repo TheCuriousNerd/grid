@@ -272,8 +272,24 @@ function harness(t, { layout = {}, share = null, desktopBridge = false } = {}) {
     manager = new WidgetManager(grid, { root });
     manager.init();
     manager.layer._rect = { left: 0, top: 0, width: 1200, height: 800 };
-    const launchers = new WindowLauncherWidgets(grid, manager);
+    let launchers = new WindowLauncherWidgets(grid, manager);
     launchers.init();
+
+    // The core.ui reload sequence ModuleManager actually runs: announce the
+    // reload, capture, tear the old pair down, then build a fresh pair from
+    // the captured state.
+    const reload = () => {
+        grid.modules.emit('module:before-unload', { id: 'core.ui', reloading: true });
+        const widgetState = manager.captureState();
+        launchers.destroy();
+        manager.destroy();
+        manager = new WidgetManager(grid, { root });
+        manager.init(widgetState);
+        manager.layer._rect = { left: 0, top: 0, width: 1200, height: 800 };
+        launchers = new WindowLauncherWidgets(grid, manager);
+        launchers.init();
+        manager.restore();
+    };
 
     t.after(() => {
         launchers.destroy();
@@ -287,8 +303,11 @@ function harness(t, { layout = {}, share = null, desktopBridge = false } = {}) {
     });
 
     return {
-        grid, document, manager, launchers, controller, shareRef, store,
-        notifications, contextMenus, windowListeners,
+        grid, document, controller, shareRef, store,
+        notifications, contextMenus, windowListeners, reload,
+        // Getters, not snapshots: a reload replaces both of these.
+        get manager() { return manager; },
+        get launchers() { return launchers; },
         handle: (key) => manager.get(launcherWidgetId(key)),
         button: (key) => launchers.buttons.get(key),
         move: (x, y) => {
@@ -490,6 +509,27 @@ test('right-clicking a launcher offers to hide it, and the layout survives', (t)
     hide.action();
     assert.equal(h.handle('friends').visible, false);
     assert.equal(h.store.get(WIDGET_LAYOUT_KEY)[launcherWidgetId('friends')].visible, false);
+});
+
+test('a launcher group survives a core.ui reload', (t) => {
+    const h = harness(t);
+    const cyberdeck = launcherWidgetId('cyberdeck');
+    const browser = launcherWidgetId('browser');
+    h.manager.setVisible(cyberdeck, true);
+    h.manager.setVisible(browser, true);
+
+    // Dropped onto the Web Browser circle, which becomes the lead. The lead is
+    // deliberately later in the rail than its member: rebuilding walks the
+    // list in order, so the member is remade while the lead is still live.
+    assert.equal(h.manager.groupWidgets(cyberdeck, browser), true);
+    assert.equal(h.handle('cyberdeck').groupLeadId, browser);
+
+    h.reload();
+
+    assert.equal(h.handle('cyberdeck').groupLeadId, browser,
+        'rebuilding a lead must not ungroup the members it is still leading');
+    assert.equal(h.store.get(WIDGET_LAYOUT_KEY)[cyberdeck].groupLeadId, browser,
+        'and must not persist the group away');
 });
 
 test('a core.ui reload rebuilds the buttons and keeps what the user chose', (t) => {

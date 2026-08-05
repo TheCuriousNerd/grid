@@ -306,3 +306,9 @@ Cyberdeck → Settings → Widgets.
   authoritative over the captured descriptor.
 - A real owner-module unload destroys its live instances and removes callable
   builders. A later reinstall may still reuse the user's saved layout.
+- A component that replaces its own instance against a fresh builder must call
+  `removeWidget(id, { preserveGroups: true })`. A plain removal treats the
+  widget as gone: if it is currently leading a launcher group, its members are
+  ungrouped *and persisted that way*, so the rebuild would permanently dissolve
+  a group the user built. Only a genuine removal should detach, which is why
+  that stays the default.

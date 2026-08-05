@@ -214,7 +214,9 @@ export class ChatPanel {
                 configurable: true
             }
         );
-        this.widgetManager.remove?.(CHAT_TOGGLE_WIDGET_ID);
+        // Rebuilt against this instance's builder, not removed: preserveGroups
+        // keeps a group the bubble leads from being dissolved by the rebuild.
+        this.widgetManager.remove?.(CHAT_TOGGLE_WIDGET_ID, { preserveGroups: true });
         this._toggleWidget = this.widgetManager.create({
             id: CHAT_TOGGLE_WIDGET_ID,
             kind: CHAT_TOGGLE_WIDGET_KIND,
