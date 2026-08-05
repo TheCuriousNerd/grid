@@ -493,9 +493,19 @@ export class RenderFeatureManager {
     }
 }
 
-function childPath(node) {
+/**
+ * A mesh's path relative to the root it was indexed from.
+ *
+ * The walk stops at `root` rather than at the scene. Grid's scene is flat —
+ * every object's mesh is a direct child of it — so a path that kept climbing
+ * would begin with the host object's index among its scene siblings, and a
+ * saved slot selector would silently stop matching the moment any unrelated
+ * object was added or removed. Relative to the object's own mesh, the path
+ * describes the model and nothing else.
+ */
+function childPath(node, root) {
     const names = [];
-    for (let current = node; current?.parent; current = current.parent) {
+    for (let current = node; current && current !== root && current.parent; current = current.parent) {
         const index = current.parent.children?.indexOf?.(current) ?? 0;
         names.push(`${String(current.name || current.type || 'node').replaceAll('/', '_')}[${index}]`);
     }
@@ -509,7 +519,7 @@ export function indexRenderMaterialSlots(root) {
         if (!node?.isMesh || !node.material) return;
         const materials = Array.isArray(node.material) ? node.material : [node.material];
         materials.forEach((material, materialIndex) => {
-            const path = childPath(node) || 'root';
+            const path = childPath(node, root) || 'root';
             slots.push({
                 id: `${path}#${materialIndex}`,
                 path,

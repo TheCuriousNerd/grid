@@ -1,6 +1,11 @@
 import * as THREE from 'three';
 import { splitSerializedColor } from '../../../../core/color.js';
 import { updateSharedPresentationTime } from '../SharedPresentationTime.js';
+import {
+    MATERIAL_SLOTS_FIELD,
+    publishMaterialSlots,
+    resolveMaterialSlotTargets
+} from './materialSlotField.js';
 
 export const MATERIAL_SURFACE_ORIGINAL = Symbol.for('grid.materialSurface.original');
 
@@ -323,13 +328,17 @@ export class MaterialSurfaceComponentRuntime {
 
     _reconcileMaterials(force = false) {
         if (this.destroyed || !this.object?.mesh) return;
+        const slotTargets = resolveMaterialSlotTargets(
+            this.object.mesh,
+            this.context.getComponent()?.properties?.materialSlots
+        );
         const seen = new Set();
         this.object.mesh.traverse((mesh) => {
             if (!mesh?.isMesh || !mesh.material || isIgnoredVisual(mesh, this.object.mesh)) return;
             const existing = this.records.get(mesh);
             if (existing && sameAssignment(mesh, existing)) {
                 seen.add(mesh);
-                this._applyRecord(existing, force);
+                this._applyRecord(existing, force, slotTargets);
                 return;
             }
             if (existing) this._releaseRecord(mesh, existing, false);
@@ -352,6 +361,10 @@ export class MaterialSurfaceComponentRuntime {
                 overrides,
                 wasArray: Array.isArray(mesh.material),
                 versions: originals.map((material) => material.version),
+                // Which slots this component is currently overriding, so one
+                // that stops being targeted can be handed back to its authored
+                // material exactly once.
+                targeted: originals.map(() => false),
                 shaderStates: originals.map(() => ({
                     appliedKey: null,
                     baseHook: null,
@@ -364,7 +377,7 @@ export class MaterialSurfaceComponentRuntime {
             mesh.material = record.wasArray ? overrides : overrides[0];
             this.records.set(mesh, record);
             seen.add(mesh);
-            this._applyRecord(record, true);
+            this._applyRecord(record, true, slotTargets);
         });
 
         for (const [mesh, record] of [...this.records]) {
@@ -613,11 +626,15 @@ export class MaterialSurfaceComponentRuntime {
         }
     }
 
-    _applyRecord(record, force) {
+    _applyRecord(record, force, slotTargets = null) {
         const properties = this.context.getComponent()?.properties || {};
         const shaderConfig = shaderConfiguration(properties, this.allowCustomShaders);
         const tint = safeColor(properties.tint, '#ffffff');
         const emissive = safeColor(properties.emissive, '#000000');
+        // A null target map means "every material", which is what this
+        // component did before slot targeting existed.
+        const selectedIndices = slotTargets?.get(record.mesh) ?? null;
+        const targetsThisMesh = !slotTargets || !!selectedIndices;
         this._tint.copy(tint.color);
         this._emissive.copy(emissive.color);
         const opacity = finiteNumber(properties.opacity, 1, 0, 1) * tint.alpha;
@@ -641,6 +658,28 @@ export class MaterialSurfaceComponentRuntime {
                 override[MATERIAL_SURFACE_ORIGINAL] = original;
                 record.versions[index] = original.version;
             }
+
+            // A slot this component does not target keeps the authored
+            // material exactly, including any shader hook the source installed.
+            const targeted = targetsThisMesh && (!selectedIndices || selectedIndices.has(index));
+            if (!targeted) {
+                // A slot that was being overridden until this pass has to be
+                // resynced, or it keeps whatever was last written to it. The
+                // copy() above only runs on a forced rebuild or an authored
+                // material edit, and neither happens when the selector list is
+                // what changed.
+                if (record.targeted[index]) {
+                    override.copy(original);
+                    override[MATERIAL_SURFACE_ORIGINAL] = original;
+                    record.versions[index] = original.version;
+                    record.targeted[index] = false;
+                }
+                this._syncShaderHook(
+                    override, original, record.shaderStates?.[index], shaderConfiguration({}, false));
+                override.needsUpdate = true;
+                return;
+            }
+            record.targeted[index] = true;
             const shaderChanged = this._syncShaderHook(
                 override,
                 original,
@@ -676,9 +715,25 @@ export class MaterialSurfaceComponentRuntime {
             }
 
             if (override.color && original.color) {
-                override.color.copy(original.color).multiply(this._tint);
+                // Multiply is the artistic default: the authored colour still
+                // shows through. Replace is what a glTF baseColorFactor needs,
+                // because a multiplier cannot express an absolute colour over
+                // an arbitrary source.
+                if (properties.overrideBaseColor === true) override.color.copy(this._tint);
+                else override.color.copy(original.color).multiply(this._tint);
             }
-            if (override.emissive && original.emissive) {
+            if (override.emissive && original.emissive && properties.overrideEmissive === true) {
+                // An absolute emissive keeps colour and strength separate, so
+                // KHR_materials_emissive_strength survives a round trip instead
+                // of being folded into the colour.
+                override.emissive.copy(this._emissive);
+                if ('emissiveIntensity' in override) override.emissiveIntensity = emissiveIntensity;
+                if ('emissiveMap' in override && this.textures.has('emissiveMap')
+                    && override.emissive.r === 0 && override.emissive.g === 0
+                    && override.emissive.b === 0) {
+                    override.emissive.setRGB(1, 1, 1);
+                }
+            } else if (override.emissive && original.emissive) {
                 const sourceIntensity = 'emissiveIntensity' in original
                     ? finiteNumber(original.emissiveIntensity, 1)
                     : 1;
@@ -702,7 +757,10 @@ export class MaterialSurfaceComponentRuntime {
                     override.emissive.setRGB(1, 1, 1);
                 }
             }
-            if ('emissiveIntensity' in override && 'emissiveIntensity' in original) {
+            // The additive path folds strength into the colour and normalizes
+            // intensity to 1; the absolute path deliberately keeps them apart.
+            if (properties.overrideEmissive !== true
+                && 'emissiveIntensity' in override && 'emissiveIntensity' in original) {
                 override.emissiveIntensity = 1;
             }
             if ('roughness' in override && 'roughness' in original) {
@@ -773,6 +831,13 @@ export class MaterialSurfaceComponentRuntime {
         }
     }
 
+    // Feeds the Material slots picker with the slots this object actually has.
+    // Slots inside another component's imported subtree are excluded, matching
+    // the boundary the rendering family draws.
+    getEditorState() {
+        return { slots: publishMaterialSlots(this.object?.mesh) };
+    }
+
     destroy() {
         if (this.destroyed) return;
         this.destroyed = true;
@@ -798,14 +863,17 @@ export class MaterialSurfaceComponentRuntime {
 export function createMaterialSurfaceComponentDefinition() {
     return {
         type: 'material-surface',
-        version: 2,
+        version: 3,
         displayName: 'Material / Surface',
-        description: 'Non-destructively restyles this object and can add a bounded PBR-preserving surface shader.',
+        description: 'Non-destructively restyles this object, targets individual material slots, and can add a bounded PBR-preserving surface shader.',
         category: 'Appearance',
         targets: ['object'],
         runtimeScope: 'visible',
         allowMultiple: false,
         defaultProperties: {
+            materialSlots: [],
+            overrideBaseColor: false,
+            overrideEmissive: false,
             tint: '#ffffff',
             emissive: '#000000',
             emissiveIntensity: 1,
@@ -837,15 +905,27 @@ export function createMaterialSurfaceComponentDefinition() {
             shaderFragmentBody: ''
         },
         propertySchema: {
+            materialSlots: MATERIAL_SLOTS_FIELD,
+            overrideBaseColor: {
+                type: 'boolean', label: 'Replace base color',
+                description: 'Set an absolute color instead of multiplying the authored one. Needed to express a glTF base color.'
+            },
             tint: {
-                type: 'color', label: 'Tint',
-                description: 'Multiplies each material’s authored color; white preserves it.'
+                type: 'color', label: 'Tint / base color',
+                description: 'Multiplies each material’s authored color; white preserves it. With “Replace base color” on, it is used as-is.'
+            },
+            overrideEmissive: {
+                type: 'boolean', label: 'Replace emissive',
+                description: 'Set an absolute emissive color and strength instead of adding to the authored values.'
             },
             emissive: {
-                type: 'color', label: 'Added emissive color',
-                description: 'Adds light-emitting color without erasing authored emissive values.'
+                type: 'color', label: 'Emissive color',
+                description: 'Added to the authored emissive value, or used as-is with “Replace emissive” on.'
             },
-            emissiveIntensity: { type: 'number', label: 'Emissive strength', min: 0, max: 100, step: 0.1 },
+            emissiveIntensity: {
+                type: 'number', label: 'Emissive strength', min: 0, max: 100, step: 0.1,
+                description: 'Kept separate from the color when “Replace emissive” is on, so an authored emissive strength survives a round trip.'
+            },
             overrideRoughness: { type: 'boolean', label: 'Override roughness' },
             roughness: {
                 type: 'number', label: 'Roughness', min: 0, max: 1, step: 0.05,
@@ -965,6 +1045,22 @@ export function createMaterialSurfaceComponentDefinition() {
                         shaderPreset: 'custom',
                         shaderIntensity: 1,
                         shaderFragmentBody: ''
+                    }
+                };
+            },
+            2(component) {
+                return {
+                    ...component,
+                    version: 3,
+                    enabled: component.enabled !== false,
+                    properties: {
+                        ...(component.properties || {}),
+                        // Every saved record keeps its exact appearance: no slot
+                        // selectors means all materials, and both overrides off
+                        // means the multiply/add behaviour version 2 had.
+                        materialSlots: [],
+                        overrideBaseColor: false,
+                        overrideEmissive: false
                     }
                 };
             }

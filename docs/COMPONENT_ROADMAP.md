@@ -120,7 +120,12 @@ migrations.
 - [x] Animation clip dropdown (from loaded clips) instead of free-text field
 - [x] Animation finished events surfaced to triggers; `play {clip, fade, speed}` args
 - [x] Native-scale mode (`fit` vs `native × multiplier`) for real-world-unit models
-- [ ] Per-material-slot targeting for overrides (stretch)
+- [x] Per-material-slot targeting for overrides — Material / Surface v3 shares the
+      rendering family's slot picker; slot ids are now object-relative, so a saved
+      selector no longer breaks when an unrelated object enters or leaves the scene
+- [x] Absolute base color and absolute emissive (with strength kept separate) on
+      Material / Surface, so an imported glTF material can be stated rather than
+      only adjusted — see [`docs/MODEL_GRAPH.md`](./MODEL_GRAPH.md)
 
 ## Tier 5 — Space camera effects MVP
 

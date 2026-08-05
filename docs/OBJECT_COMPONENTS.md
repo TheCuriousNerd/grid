@@ -356,6 +356,110 @@ runtime exposes no options so authoring is never blocked. Components opt in by
 returning the option array from their `getEditorState()`, e.g. Model Animation
 exposes `{ clips, activeClip, playing }`.
 
+The hint also works inside `list`, `struct`, and `map` values, so a repeated
+field can pick from live runtime state. Mesh Renderer, Reflection / Light Probe,
+and Shader Asset use a list of `runtime-enum` strings backed by `slots` for
+material-slot selection, replacing hand-written selector JSON. A nested control
+renders once rather than re-polling; it rebuilds with the rest of the card.
+
+### Editor hint: `objectRef`
+
+A property that already stores an object id as a plain string can adopt the
+reference picker without changing its serialized shape or its component version:
+
+```js
+parentObjectId: { type: 'string', editor: 'objectRef', label: 'Parent object' }
+```
+
+The control lists the active space's entities by display name, type, and
+shortened id, and adds a **Pick** button that resolves the id by clicking the
+object in the world. A string-typed field keeps committing `''` for "no object"
+while a true `objectRef` field commits `null`, so adopting the hint never
+rewrites saved data. Parent / Attachment and Portal / Spawn Point use it.
+
+A component whose own sentinel means "this object" declares it so the value
+stays a named choice instead of appearing as a missing reference:
+
+```js
+targetObjectId: { type: 'string', editor: 'objectRef', selfValue: 'self', selfLabel: 'This object' }
+```
+
+### Editor hint: `bitmask`
+
+Three.js render layers are bits 0-31 of an integer. Authoring that as a decimal
+means computing `1 + 8 = 9` to mean "layers 0 and 3", so an integer property can
+declare `editor: 'bitmask'` to offer the bits directly:
+
+```js
+layerMask: { type: 'integer', editor: 'bitmask', min: 1, max: 2147483647 }
+```
+
+The control renders numbered checkboxes with an **All** / **None** pair and a
+readout of the composed value; the stored property stays an integer. It composes
+unsigned, so bit 31 round-trips as a positive number rather than a negative
+signed read, and it refuses a mask below the schema's `min` instead of writing a
+value the runtime would clamp back — `None` is disabled when a layer is
+required. `bits` narrows the count below 32. Render Light, Mesh Renderer, Render
+Layer / Visibility, and Camera use it.
+
+### Conditional field visibility
+
+A field may declare `visibleWhen` so the inspector only offers settings that do
+something. The leaf form matches one sibling property:
+
+```js
+angle: { type: 'number', visibleWhen: { property: 'type', equals: 'spot' } }
+range: { type: 'number', visibleWhen: { property: 'type', oneOf: ['point', 'spot'] } }
+```
+
+`allOf` and `anyOf` take arrays of those conditions when a field depends on more
+than one property. Render Light uses this so shadow settings appear only when
+shadows are enabled *and* the chosen light type can allocate a shadow map at
+all — a record that enabled shadows as a spot light and was later switched to a
+hemisphere light keeps `castShadow: true`, but the settings no longer apply:
+
+```js
+visibleWhen: {
+    allOf: [
+        { property: 'castShadow', equals: true },
+        { property: 'type', oneOf: ['point', 'spot', 'directional'] }
+    ]
+}
+```
+
+Visibility is presentation only. A hidden field keeps its serialized value, and
+validation, migration, and cloning ignore `visibleWhen` entirely.
+
+### Editor gizmos
+
+Components that occupy space the renderer does not otherwise draw — a light's
+emission point, a projection volume, an arrival point, a motion path — expose a
+`showGizmo` boolean and build their helper through
+`src/modules/core/components/ComponentGizmos.js`. Shared builders cover wire
+boxes, wire spheres, wire rectangles, direction arrows and cones, polyline
+paths, pose markers, and camera frustums.
+
+`createComponentGizmoController(context, { build, resolve, host, property })`
+owns the lifecycle. A helper is shown when its `showGizmo` property is true
+**or** while its card is focused in the inspector, so opening a component
+reveals what it occupies without editing the object. `build` returns the
+Object3D; the optional `resolve` returns the world `{ position, quaternion }`
+for helpers that must stay in world units under a scaled or sheared host;
+`host` defaults to the object's mesh and is overridden by space components and
+by helpers authored in world coordinates. A builder that throws yields no
+helper rather than failing the component runtime.
+
+Every helper is tagged by `tagComponentGizmo`: raycasting is disabled, bounding
+boxes are emptied so selection boxes, Go To framing, and name tags stay on
+authored geometry, and `renderOrder` puts it above the scene. Helpers that
+follow a moving host re-derive their placement from `updateFrame`, which
+requires the runtime to set `needsUpdate = true`.
+
+Current users: Light, Render Light, Trigger Volume, Collider / Walkable
+Surface, Audio Source, Particle / Effects, Decal, Reflection / Light Probe,
+Camera, Portal / Spawn Point, Space Spawn Point, Transform Animator, and
+Parent / Attachment.
+
 ### Runtime lifecycle
 
 For each enabled, valid attachment, `createRuntime(context)` may return an
@@ -467,6 +571,22 @@ changes can keep parsed models and media alive.
 The `model` component attaches to an object and resolves a content-addressed
 model through `core.files` and the shared `core.assets` model loader. GLB/GLTF
 is preferred; OBJ, STL, PLY, and FBX use the formats already supported by GRID.
+
+A modelling application's own project file — `.blend`, `.ma`/`.mb`, `.max`,
+`.c4d`, `.skp` — is **not** one of those and never will be: these are
+serialized internal state whose layout tracks the application's own data
+structures and changes between releases, so opening one would mean
+reimplementing a large part of that application. GRID recognises them
+(`isSourceModelType` / `describeSourceModelType` in `files/FileTypeSupport.js`)
+and names the export to run instead of failing with "unsupported format".
+
+The guidance appears only where someone tries to use a project file **as a
+model** — dropping one onto a model asset slot, or reaching the model parser.
+Adding one to a space says nothing: a `.blend` is an ordinary file and belongs
+in a space like any other, and a notice on every drop would be telling users
+off for storing their own work. Prefer `.glb` over `.gltf` on export: GRID
+stores one content-addressed blob per asset, so a `.gltf` would arrive without
+its `.bin` and texture sidecars.
 Models load lazily, are cloned from a reference-counted cache, retain skeleton
 support, and are tagged for the existing selection/raycast path. The component
 can show or hide the imported model, choose Auto/Y-up/Z-up source orientation,
@@ -1020,6 +1140,34 @@ added emissive color, optional roughness and metalness overrides, wireframe,
 and double-sided rendering. Component-owned signs and particles opt out. On
 disable, replacement, model disposal, or teardown, temporary clones are
 unwrapped and disposed while exact original material pointers are restored.
+
+**Material slots** narrow which materials the component touches, using the same
+picker, the same selector shape, and the same `slots` runtime option key as Mesh
+Renderer, Reflection Probe, and Shader Material. An empty list means every
+material on the object, which is what the component did before slot targeting
+existed. A slot the component does not target keeps its authored material
+exactly, including any shader hook the source installed.
+
+Two switches make the component able to state a material rather than only adjust
+one, which is what an imported glTF material needs:
+
+- **Replace base color** uses the tint as an absolute color instead of
+  multiplying the authored one. A multiplier cannot express a
+  `baseColorFactor` over an arbitrary source material.
+- **Replace emissive** uses the emissive color as authored and keeps
+  **Emissive strength** in the material's own `emissiveIntensity` instead of
+  folding it into the color, so an authored emissive strength survives a round
+  trip. The default additive path still normalizes intensity to 1 and combines
+  both terms in rendered space.
+
+Version 3 adds those three properties. The v2 migration writes defaults that
+reproduce version 2's appearance exactly: no slot selectors, both switches off.
+
+Slot ids are measured relative to the object's own mesh. They were previously
+measured from the scene root, and because Grid's scene is flat every id began
+with the host object's index among its scene siblings — so a saved selector
+stopped matching whenever an unrelated object was added or removed anywhere
+before it. Mesh Renderer, Reflection Probe, and Shader Material share the fix.
 
 Six texture map slots layer onto the override clones: **Albedo** (sRGB),
 **Normal** (+ strength 0–5), **Roughness**, **Metalness**, **Emissive**

@@ -115,7 +115,9 @@ test('point-light budget includes all six shadow-map faces', () => {
 
 test('render-light definition exposes five bounded light families with local runtime', () => {
     const definition = createRenderLightComponentDefinition();
-    assert.deepEqual(definition.propertySchema.type.options,
-        ['point', 'spot', 'directional', 'hemisphere', 'rect-area']);
+    assert.deepEqual(
+        definition.propertySchema.type.options.map((option) => option.value),
+        ['point', 'spot', 'directional', 'hemisphere', 'rect-area']
+    );
     assert.equal(definition.replication.runtime, 'local-only');
 });

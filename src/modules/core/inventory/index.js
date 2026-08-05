@@ -50,6 +50,7 @@ export default {
         for (const method of [
             'openPrefabs',
             'createPrefab',
+            'buildPrefabRecords',
             'instantiatePrefab',
             'instantiateLinkedPrefab',
             'createPrefabVariant',
@@ -174,6 +175,13 @@ export default {
             const entity = this.grid.modules.get('core.entities')?.api?.get?.(entityId);
             if (!entity) throw new Error('That object is no longer available');
             return await this.templateManager?.createFromEntity(entity, name);
+        },
+
+        // Placeable records for a definition built on the fly rather than
+        // stored in the library. Used by model unpack, which replaces an
+        // object with the graph instead of placing a new one.
+        async buildPrefabRecords(definition, position = null, options = {}) {
+            return await this.templateManager?.buildRecords(definition, position, options);
         },
 
         async instantiatePrefab(prefabId, position = null, options = undefined) {

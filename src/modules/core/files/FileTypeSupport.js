@@ -149,6 +149,59 @@ export function is3DModelType(mimeType, filename) {
     return resolved.startsWith('model/') || MODEL_EXTENSIONS.has(extensionOf(filename));
 }
 
+/**
+ * A 3D authoring project file, as opposed to an interchange format Grid can
+ * open.
+ *
+ * These are the native save formats of modelling applications: serialized
+ * internal state whose layout tracks the application's own data structures and
+ * changes between releases. There is no loader for them and adding one would
+ * mean reimplementing a large part of the application.
+ *
+ * A project file is still an ordinary file and belongs in a space like any
+ * other, so nothing is said when one is added. The guidance appears only where
+ * someone tries to use one AS a model — dropping it on a model asset slot, or
+ * reaching the parser — because there the alternative is "unsupported format"
+ * and a user left to guess.
+ */
+const SOURCE_MODEL_FORMATS = Object.freeze({
+    blend: { app: 'Blender', export: 'File → Export → glTF 2.0 (.glb/.gltf)' },
+    blend1: { app: 'Blender', export: 'File → Export → glTF 2.0 (.glb/.gltf)' },
+    blend2: { app: 'Blender', export: 'File → Export → glTF 2.0 (.glb/.gltf)' },
+    ma: { app: 'Maya', export: 'File → Export All → glTF, or FBX' },
+    mb: { app: 'Maya', export: 'File → Export All → glTF, or FBX' },
+    max: { app: '3ds Max', export: 'File → Export → glTF (.glb/.gltf)' },
+    c4d: { app: 'Cinema 4D', export: 'File → Export → glTF 2.0' },
+    skp: { app: 'SketchUp', export: 'File → Export → 3D Model → glTF' },
+    spp: { app: 'Substance Painter', export: 'File → Export Mesh, or bake textures and export the mesh from its source app' },
+    zpr: { app: 'ZBrush', export: 'Export the tool as FBX or OBJ' }
+});
+
+export function isSourceModelType(mimeType, filename) {
+    return Object.hasOwn(SOURCE_MODEL_FORMATS, extensionOf(filename));
+}
+
+/**
+ * What this project file is and how to get something Grid can open out of it.
+ * Returns null for anything that is not a known authoring format.
+ */
+export function describeSourceModelType(mimeType, filename) {
+    const extension = extensionOf(filename);
+    const format = SOURCE_MODEL_FORMATS[extension];
+    if (!format) return null;
+    return {
+        extension,
+        app: format.app,
+        exportPath: format.export,
+        // GLB keeps geometry, materials and textures in one file, and Grid
+        // stores one content-addressed blob per asset — a .gltf with separate
+        // .bin and texture files would arrive without its sidecars.
+        message: `${filename || `.${extension}`} is a ${format.app} project file, not a 3D model Grid can open. `
+            + `In ${format.app}: ${format.export}. Prefer .glb, which keeps geometry, `
+            + 'materials and textures in one file.'
+    };
+}
+
 // New imports opt into model-local normalization. Missing modelUpAxis is
 // intentionally distinct from Auto: it identifies legacy entities whose
 // saved world rotation may already contain the manual -90° correction.

@@ -286,6 +286,275 @@ test('recursive struct, list, map, optional, union, and conditional controls pre
         'the condition reads its containing struct rather than an out-of-scope variable');
 });
 
+function shaderEditor(uniforms) {
+    return new ComponentEditor({ modules: {
+        get: (id) => id === 'core.components'
+            ? { api: { getComponentRuntimeState: () => ({ uniforms }) } }
+            : null,
+        emit() {}
+    } }, { target: { kind: 'object', id: 'entity-1' }, targetKind: 'object' });
+}
+
+test('shader uniform overrides get a control typed by their declaration', (t) => {
+    installDOM(t);
+    const editor = shaderEditor([
+        { name: 'uGain', type: 'float', min: 0, max: 4, default: 0.5 },
+        { name: 'uTint', type: 'color', default: '#ff8800' },
+        { name: 'uOn', type: 'boolean', default: true },
+        { name: 'uMap', type: 'texture', assetKind: 'image/' }
+    ]);
+    const writes = [];
+    editor._setProperty = (component, key, value) => writes.push([key, value]);
+
+    const control = editor._buildShaderUniformsControl(
+        { id: 'shader-1', type: 'shader-material' },
+        'uniforms',
+        { runtimeOptions: 'uniforms' },
+        { uGain: 1.25 }
+    );
+
+    assert.deepEqual(
+        control.querySelectorAll('.ce-field-label').map((node) => node.textContent),
+        ['uGain', 'uTint', 'uOn', 'uMap'],
+        'every declared uniform gets a row, in declaration order'
+    );
+    const numeric = control.querySelectorAll('input').find((input) => input.type === 'number');
+    assert.equal(numeric.value, '1.25', 'the saved override populates the control');
+    assert.equal(numeric.min, '0');
+    assert.equal(numeric.max, '4', 'the declared range bounds the control');
+    assert.ok(
+        control.querySelectorAll('input').some((input) => input.type === 'checkbox'),
+        'a boolean uniform is a checkbox, not typed JSON'
+    );
+
+    numeric.value = '2';
+    numeric.dispatch('change');
+    assert.deepEqual(writes.at(-1), ['uniforms', { uGain: 2 }]);
+});
+
+test('a shader uniform reverts to its declared default and keeps siblings', (t) => {
+    installDOM(t);
+    const editor = shaderEditor([
+        { name: 'uGain', type: 'float', default: 0.5 },
+        { name: 'uTint', type: 'color', default: '#ff8800' }
+    ]);
+    const writes = [];
+    editor._setProperty = (component, key, value) => writes.push(value);
+    const control = editor._buildShaderUniformsControl(
+        { id: 'shader-1' }, 'uniforms', {}, { uGain: 1.25, uTint: '#00ff00' }
+    );
+
+    const resets = control.querySelectorAll('button')
+        .filter((button) => button.textContent === 'Use default');
+    assert.equal(resets.length, 2, 'only overridden uniforms offer a reset');
+    resets[0].dispatch('click');
+    assert.deepEqual(writes.at(-1), { uTint: '#00ff00' },
+        'clearing one override leaves the other in place');
+});
+
+test('a shader uniform override left behind by a rename stays visible', (t) => {
+    installDOM(t);
+    const editor = shaderEditor([{ name: 'uGain', type: 'float', default: 0 }]);
+    const writes = [];
+    editor._setProperty = (component, key, value) => writes.push(value);
+    const control = editor._buildShaderUniformsControl(
+        { id: 'shader-1' }, 'uniforms', {}, { uGain: 1, uOldName: 7 }
+    );
+
+    const labels = control.querySelectorAll('.ce-field-label').map((node) => node.textContent);
+    assert.ok(labels.includes('uOldName (not declared)'),
+        'a stale override is surfaced rather than silently carried');
+    buttonWithText(control, 'Remove').dispatch('click');
+    assert.deepEqual(writes.at(-1), { uGain: 1 });
+});
+
+test('an asset with no declared uniforms says so instead of rendering nothing', (t) => {
+    installDOM(t);
+    const editor = shaderEditor([]);
+    const control = editor._buildShaderUniformsControl({ id: 'shader-1' }, 'uniforms', {}, {});
+    const message = control.querySelectorAll('.ce-message')[0];
+    assert.ok(message, 'an empty declaration list still explains itself');
+    assert.match(message.textContent, /declares no uniforms yet/);
+});
+
+test('the layer-mask control edits bits instead of decimal arithmetic', (t) => {
+    installDOM(t);
+    const editor = createEditor();
+    const changes = [];
+    // 9 == layers 0 and 3, the exact sum an author would otherwise compute.
+    const control = editor._buildBitmaskControl(9, { min: 1 }, (next) => changes.push(next));
+
+    const boxes = control.querySelectorAll('input');
+    assert.equal(boxes.length, 32, 'Three.js exposes 32 render layers');
+    assert.deepEqual(
+        boxes.map((box, bit) => (box.checked ? bit : -1)).filter((bit) => bit >= 0),
+        [0, 3],
+        'the saved mask is decomposed into its bits'
+    );
+
+    boxes[5].checked = true;
+    boxes[5].dispatch('change');
+    assert.equal(changes.at(-1), 9 + 32, 'ticking layer 5 adds its bit');
+
+    boxes[0].checked = false;
+    boxes[0].dispatch('change');
+    assert.equal(changes.at(-1), 8 + 32);
+});
+
+test('the layer-mask control refuses a mask below the schema minimum', (t) => {
+    installDOM(t);
+    const editor = createEditor();
+    const changes = [];
+    const control = editor._buildBitmaskControl(1, { min: 1 }, (next) => changes.push(next));
+    const boxes = control.querySelectorAll('input');
+
+    boxes[0].checked = false;
+    boxes[0].dispatch('change');
+    assert.deepEqual(changes, [], 'clearing the last layer would fall under min and is refused');
+
+    const none = buttonWithText(control, 'None');
+    assert.equal(none.disabled, true, 'None is unavailable when a layer is required');
+});
+
+test('the layer-mask control round-trips the high bit without going negative', (t) => {
+    installDOM(t);
+    const editor = createEditor();
+    const changes = [];
+    const control = editor._buildBitmaskControl(0, { min: 0 }, (next) => changes.push(next));
+    const boxes = control.querySelectorAll('input');
+
+    boxes[31].checked = true;
+    boxes[31].dispatch('change');
+    assert.equal(changes.at(-1), 2 ** 31, 'bit 31 stays a positive integer');
+
+    buttonWithText(control, 'All').dispatch('click');
+    assert.equal(changes.at(-1), 2 ** 32 - 1);
+    buttonWithText(control, 'None').dispatch('click');
+    assert.equal(changes.at(-1), 0);
+});
+
+test('a string property can adopt the object picker without changing its shape', (t) => {
+    installDOM(t);
+    const editor = createEditor();
+    const changes = [];
+    const control = editor._buildObjectRefControl(
+        '',
+        (next) => changes.push(next),
+        { selfValue: 'self', selfLabel: 'This object', emptyValue: '' }
+    );
+    const select = control.querySelectorAll('select')[0];
+    assert.deepEqual(
+        select.querySelectorAll('option').map((option) => option.textContent).slice(0, 2),
+        ['(none)', 'This object'],
+        'the self sentinel is a named choice, not a typed id'
+    );
+
+    select.value = 'entity-2';
+    select.dispatch('change');
+    assert.equal(changes.at(-1), 'entity-2');
+
+    select.value = '';
+    select.dispatch('change');
+    assert.equal(changes.at(-1), '', 'a string-typed field keeps committing an empty string');
+
+    select.value = 'self';
+    select.dispatch('change');
+    assert.equal(changes.at(-1), 'self');
+});
+
+test('a saved self sentinel is not reported as a missing object', (t) => {
+    installDOM(t);
+    const editor = createEditor();
+    const control = editor._buildObjectRefControl('self', () => {}, { selfValue: 'self' });
+    const labels = control.querySelectorAll('option').map((option) => option.textContent);
+    assert.ok(!labels.some((label) => label.includes('missing')), labels.join(' | '));
+
+    const orphan = editor._buildObjectRefControl('gone-id', () => {}, { selfValue: 'self' });
+    assert.ok(
+        orphan.querySelectorAll('option').some((option) => option.textContent.includes('(missing)')),
+        'a genuinely absent object is still flagged'
+    );
+});
+
+test('nested runtime-enum fields offer the live options a runtime publishes', (t) => {
+    installDOM(t);
+    const slots = [
+        { id: 'root/Body[0]#0', label: 'Paint' },
+        { id: 'root/Glass[1]#0', label: 'Glass' }
+    ];
+    const editor = new ComponentEditor({ modules: {
+        get: (id) => id === 'core.components'
+            ? { api: { getComponentRuntimeState: () => ({ slots }) } }
+            : null,
+        emit() {}
+    } }, { target: { kind: 'object', id: 'entity-1' }, targetKind: 'object' });
+
+    const component = { id: 'mesh-renderer-1', type: 'mesh-renderer' };
+    const schema = {
+        type: 'list',
+        items: { type: 'string', editor: 'runtime-enum', runtimeOptions: 'slots' }
+    };
+    const changes = [];
+    const control = editor._buildSchemaValueControl(
+        ['root/Glass[1]#0'],
+        schema,
+        (next) => changes.push(next),
+        { root: [], parent: [], component }
+    );
+
+    const select = control.querySelector('select');
+    assert.ok(select, 'a list item resolves the live option list instead of a text box');
+    assert.deepEqual(
+        select.querySelectorAll('option').map((option) => option.textContent),
+        ['Paint', 'Glass']
+    );
+    select.value = 'root/Body[0]#0';
+    select.dispatch('change');
+    assert.deepEqual(changes.at(-1), ['root/Body[0]#0']);
+});
+
+test('a nested runtime-enum still allows authoring before the runtime reports options', (t) => {
+    installDOM(t);
+    const editor = new ComponentEditor({ modules: {
+        get: (id) => id === 'core.components'
+            ? { api: { getComponentRuntimeState: () => ({ slots: [] }) } }
+            : null,
+        emit() {}
+    } }, { target: { kind: 'object', id: 'entity-1' }, targetKind: 'object' });
+
+    const changes = [];
+    const control = editor._buildSchemaValueControl(
+        'saved-slot',
+        { type: 'string', editor: 'runtime-enum', runtimeOptions: 'slots' },
+        (next) => changes.push(next),
+        { component: { id: 'c1' } }
+    );
+    assert.equal(control.tagName, 'INPUT', 'an empty option list degrades to free text');
+    assert.equal(control.value, 'saved-slot', 'the saved value is preserved, not blanked');
+});
+
+test('a saved runtime-enum value survives dropping out of the live list', (t) => {
+    installDOM(t);
+    const editor = new ComponentEditor({ modules: {
+        get: (id) => id === 'core.components'
+            ? { api: { getComponentRuntimeState: () => ({ slots: ['present'] }) } }
+            : null,
+        emit() {}
+    } }, { target: { kind: 'object', id: 'entity-1' }, targetKind: 'object' });
+
+    const control = editor._buildSchemaValueControl(
+        'removed-slot',
+        { type: 'string', editor: 'runtime-enum', runtimeOptions: 'slots' },
+        () => {},
+        { component: { id: 'c1' } }
+    );
+    assert.deepEqual(
+        control.querySelectorAll('option').map((option) => option.textContent),
+        ['present', 'removed-slot (not in list)']
+    );
+    assert.equal(control.value, 'removed-slot');
+});
+
 test('discriminated union initial values seed the selected tag in nested list and map additions', (t) => {
     installDOM(t);
     const editor = createEditor();

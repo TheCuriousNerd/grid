@@ -1,6 +1,12 @@
 import * as THREE from 'three';
+import {
+    createComponentGizmoController,
+    createPoseMarkerGizmo,
+    forwardFromYawDegrees
+} from '../ComponentGizmos.js';
 
 const SPAWN_SETTING_KEY = 'portalSpawnPoint';
+const PORTAL_GIZMO_COLOR = 0x38bdf8;
 const MAX_COORDINATE = 1000000;
 const MAX_PUBLIC_KEY_LENGTH = 4096;
 
@@ -86,10 +92,55 @@ export class PortalSpawnComponentRuntime {
     constructor(context) {
         this.context = context;
         this.destroyed = false;
+        this.needsUpdate = true;
+        this.updatePriority = 110;
+        this.gizmos = createComponentGizmoController(context, {
+            // The arrival point is authored in world coordinates, so the helper
+            // hangs off the scene rather than inheriting the portal's transform.
+            host: () => context.grid.modules.get('core.scene')?.scene || null,
+            build: ({ properties, componentId }) => this._buildGizmo(properties, componentId)
+        });
     }
 
     start() {
         if (!this.context.object) throw new Error('Portal / Spawn Point requires an object host');
+        this.gizmos.refresh();
+    }
+
+    _buildGizmo(properties, componentId) {
+        // A layer destination lives in a different layer than the one being
+        // edited. Drawing it here would point at a place that is not there.
+        const mode = ['object', 'layer'].includes(properties.targetMode)
+            ? properties.targetMode
+            : 'coordinates';
+        if (mode === 'layer') return null;
+        const position = mode === 'object'
+            ? this._resolveObjectDestination(properties)
+            : offsetPoint(pointFromProperties(properties), properties);
+        if (!position || !Object.values(position).every(Number.isFinite)) return null;
+        const marker = createPoseMarkerGizmo({
+            radius: 0.6,
+            forward: forwardFromYawDegrees(finiteNumber(properties.yaw, 0, -36000, 36000)),
+            color: PORTAL_GIZMO_COLOR,
+            componentId
+        });
+        marker.position.set(position.x, position.y, position.z);
+        return marker;
+    }
+
+    update() {
+        this.gizmos.refresh();
+    }
+
+    updateFrame() {
+        // An object destination moves with the object it tracks.
+        if (!this.gizmos.current) return;
+        if (this._properties().targetMode !== 'object') return;
+        this.gizmos.refresh();
+    }
+
+    setEditorFocused() {
+        this.gizmos.refresh();
     }
 
     async handleEvent(eventName) {
@@ -268,6 +319,7 @@ export class PortalSpawnComponentRuntime {
 
     destroy() {
         this.destroyed = true;
+        this.gizmos.destroy();
     }
 }
 
@@ -293,7 +345,8 @@ export function createPortalSpawnComponentDefinition() {
             offsetZ: 0,
             yaw: 0,
             activateOnInteract: true,
-            prompt: 'Enter portal'
+            prompt: 'Enter portal',
+            showGizmo: false
         },
         propertySchema: {
             targetMode: {
@@ -305,7 +358,13 @@ export function createPortalSpawnComponentDefinition() {
                 ]
             },
             targetObjectId: {
-                type: 'string', label: 'Target object ID', placeholder: 'Object UUID or self',
+                // Stays a string so the serialized shape and component version
+                // are unchanged; the hint only swaps the control for a picker.
+                type: 'string', editor: 'objectRef', label: 'Target object',
+                // 'self' predates the picker and still means the portal's own
+                // object, so it stays a named choice rather than a typed id.
+                selfValue: 'self', selfLabel: 'This object',
+                description: 'Arrive at this object plus the offset below.',
                 visibleWhen: { property: 'targetMode', equals: 'object' }
             },
             targetOwner: {
@@ -344,6 +403,11 @@ export function createPortalSpawnComponentDefinition() {
             prompt: {
                 type: 'string', label: 'Interaction label', placeholder: 'Enter portal',
                 visibleWhen: { property: 'activateOnInteract', equals: true }
+            },
+            showGizmo: {
+                type: 'boolean', label: 'Show arrival marker',
+                description: 'Draws where this portal drops you and which way you face. A user-layer destination is in another layer and cannot be previewed here.',
+                visibleWhen: { property: 'targetMode', oneOf: ['coordinates', 'object'] }
             }
         },
         actions: {
