@@ -29,6 +29,11 @@ import {
     createWorldSavePreviewFromFile
 } from './WorldSavePreview.js';
 import { appendIconLabel, setGridIcon } from './icons/GridIcon.js';
+import {
+    captureTabStripOffset,
+    enableTabStripWheelScroll,
+    restoreTabStripOffset
+} from './TabStripScroll.js';
 
 const INVENTORY_DRAG_MIME = 'application/x-grid-inventory';
 const LOCAL_FILE_DRAG_MIME = 'application/x-grid-local-file';
@@ -277,6 +282,14 @@ export class SpaceMap {
 
         root._componentEditor?.destroy?.();
         root._componentEditor = null;
+        // A narrow window scrolls its tab strip, and this panel rebuilds on
+        // every layer/presence event; without the offset the strip would jump
+        // back to the left while the user is still reading it. A render that
+        // changed section keeps `null` so the new section is revealed instead.
+        const previousTabOffset = root._smRenderedTab === root.dataset.tab
+            ? captureTabStripOffset(root.querySelector?.('.sm-tabs'))
+            : null;
+        root._smRenderedTab = root.dataset.tab;
         root.innerHTML = '';
 
         // Tab bar
@@ -305,7 +318,9 @@ export class SpaceMap {
             };
             tabs.appendChild(btn);
         }
+        enableTabStripWheelScroll(tabs);
         root.appendChild(tabs);
+        restoreTabStripOffset(tabs, previousTabOffset);
 
         // Context banner (shared by both tabs)
         root.appendChild(this._buildContextBanner(spacesModule));
@@ -405,7 +420,7 @@ export class SpaceMap {
             };
             tabs.appendChild(button);
         }
-        return tabs;
+        return enableTabStripWheelScroll(tabs);
     }
 
     _renderLocalMapTab(root, spacesModule) {
@@ -2219,14 +2234,26 @@ export class SpaceMap {
                 font-family: 'Inter', system-ui, sans-serif;
             }
 
+            /* Five tabs stop fitting well before the window's minimum width,
+               so the strip scrolls (wheel included) instead of squeezing the
+               labels down to a few letters each. */
             .sm-tabs {
                 display: flex;
                 gap: 4px;
                 border-bottom: 1px solid rgba(255,255,255,0.1);
                 padding-bottom: 6px;
+                overflow-x: auto;
+                scrollbar-width: thin;
+                scrollbar-color: #555 transparent;
             }
+            .sm-tabs::-webkit-scrollbar { height: 4px; }
+            .sm-tabs::-webkit-scrollbar-track { background: transparent; }
+            .sm-tabs::-webkit-scrollbar-thumb { background: #555; border-radius: 2px; }
             .sm-tab {
-                flex: 1 1 auto;
+                /* Equal shares while they fit; never narrower than the label. */
+                flex: 1 0 0;
+                min-width: max-content;
+                white-space: nowrap;
                 background: transparent;
                 border: none;
                 color: rgba(255,255,255,0.55);
@@ -2245,14 +2272,21 @@ export class SpaceMap {
             .sm-map-tabs {
                 display: grid;
                 grid-auto-flow: column;
-                grid-auto-columns: minmax(0, 1fr);
+                grid-auto-columns: minmax(max-content, 1fr);
                 gap: 4px;
                 padding: 3px;
                 border: 1px solid rgba(255,255,255,0.1);
                 border-radius: 8px;
                 background: rgba(255,255,255,0.035);
+                overflow-x: auto;
+                scrollbar-width: thin;
+                scrollbar-color: #555 transparent;
             }
+            .sm-map-tabs::-webkit-scrollbar { height: 4px; }
+            .sm-map-tabs::-webkit-scrollbar-track { background: transparent; }
+            .sm-map-tabs::-webkit-scrollbar-thumb { background: #555; border-radius: 2px; }
             .sm-map-tab {
+                white-space: nowrap;
                 border: 0;
                 border-radius: 6px;
                 background: transparent;

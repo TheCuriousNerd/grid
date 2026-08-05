@@ -25,6 +25,7 @@
 import { formatKeyName } from './HelpContent.js';
 import { createHardwarePane } from './SoundSettings.js';
 import { appendIconLabel, isGridIconToken, renderIconValue, setGridIcon } from './icons/GridIcon.js';
+import { enableTabStripWheelScroll } from './TabStripScroll.js';
 import {
     GRID_AUTHOR,
     GRID_PRODUCT_NAME,
@@ -157,6 +158,7 @@ export function createSettingsView(grid, {
         strip.appendChild(tab);
     }
 
+    enableTabStripWheelScroll(strip);
     root.append(strip, body);
     root._disposeSettingsView = () => pane?._dispose?.();
     render(current);
@@ -1064,6 +1066,7 @@ export function createSystemPane(grid, {
         strip.appendChild(tab);
     }
 
+    enableTabStripWheelScroll(strip);
     root.append(strip, body);
     root._dispose = () => pane?._dispose?.();
     render(current);

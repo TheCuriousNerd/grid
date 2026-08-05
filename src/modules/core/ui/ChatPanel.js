@@ -1,5 +1,6 @@
 import { getLayerChatRoomId } from '../network/RoomChatManager.js';
 import { setGridIcon } from './icons/GridIcon.js';
+import { enableTabStripWheelScroll } from './TabStripScroll.js';
 
 const CHAT_WINDOW_KIND = 'chat';
 export const CHAT_TOGGLE_WIDGET_KIND = 'core.ui:chat-toggle';
@@ -460,6 +461,7 @@ export class ChatPanel {
         tabs.className = 'chat-tabs';
         tabs.setAttribute('role', 'tablist');
         tabs.setAttribute('aria-label', 'Chat tabs');
+        enableTabStripWheelScroll(tabs);
         const add = document.createElement('button');
         add.type = 'button';
         add.className = 'chat-tab-add';

@@ -1,3 +1,9 @@
+import {
+    captureTabStripOffset,
+    enableTabStripWheelScroll,
+    restoreTabStripOffset
+} from './TabStripScroll.js';
+
 const FRIENDS_WINDOW_KIND = 'friends';
 const ROSTER_EVENTS = [
     'friend-status-changed', 'friend-added', 'friend-removed',
@@ -259,6 +265,10 @@ export class FriendsWindow {
             }
             : null;
         const previousScroll = root.querySelector?.('.friends-body')?.scrollTop || 0;
+        const previousTabOffset = root._friendsRenderedTab === tab
+            ? captureTabStripOffset(root.querySelector?.('.friends-tabs'))
+            : null;
+        root._friendsRenderedTab = tab;
 
         root.innerHTML = '';
 
@@ -278,7 +288,9 @@ export class FriendsWindow {
             };
             strip.appendChild(btn);
         }
+        enableTabStripWheelScroll(strip);
         root.appendChild(strip);
+        restoreTabStripOffset(strip, previousTabOffset);
 
         const body = document.createElement('div');
         body.className = 'friends-body';
@@ -888,9 +900,18 @@ export class FriendsWindow {
                 padding-bottom: 8px;
                 border-bottom: 1px solid rgba(255,255,255,0.08);
                 flex: 0 0 auto;
+                overflow-x: auto;
+                scrollbar-width: thin;
+                scrollbar-color: #555 transparent;
             }
+            .friends-tabs::-webkit-scrollbar { height: 4px; }
+            .friends-tabs::-webkit-scrollbar-track { background: transparent; }
+            .friends-tabs::-webkit-scrollbar-thumb { background: #555; border-radius: 2px; }
             .friends-tab {
-                flex: 1;
+                /* Equal shares while they fit; never narrower than the label. */
+                flex: 1 0 0;
+                min-width: max-content;
+                white-space: nowrap;
                 background: rgba(255,255,255,0.04);
                 border: 1px solid rgba(255,255,255,0.08);
                 border-radius: 8px;

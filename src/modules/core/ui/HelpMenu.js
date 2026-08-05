@@ -8,6 +8,11 @@ import {
     renderIconValue,
     setGridIcon
 } from './icons/GridIcon.js';
+import {
+    captureTabStripOffset,
+    enableTabStripWheelScroll,
+    restoreTabStripOffset
+} from './TabStripScroll.js';
 
 const MAX_HELP_TABS = 12;
 const MAX_HELP_HISTORY = 64;
@@ -278,6 +283,7 @@ export class HelpMenu {
 
         const tabstrip = document.createElement('div');
         tabstrip.className = 'help-tabs';
+        enableTabStripWheelScroll(tabstrip);
 
         const page = document.createElement('div');
         page.className = 'help-page';
@@ -389,6 +395,15 @@ export class HelpMenu {
     _renderTabs(root) {
         const { tabstrip } = root._els;
         const state = root._help;
+        // Navigating inside the open tab re-renders the whole strip, and
+        // emptying it clamps the offset to 0. Opening, closing, or switching
+        // tabs is the only case where the selection should win over where the
+        // user wheeled the strip to.
+        const signature = `${state.active}/${state.tabs.length}`;
+        const previousOffset = tabstrip._helpTabSignature === signature
+            ? captureTabStripOffset(tabstrip)
+            : null;
+        tabstrip._helpTabSignature = signature;
         tabstrip.innerHTML = '';
 
         state.tabs.forEach((tab, i) => {
@@ -428,8 +443,7 @@ export class HelpMenu {
         add.onclick = () => this._openTab(root, 'home');
         tabstrip.appendChild(add);
 
-        tabstrip.querySelector('.help-tab.active')
-            ?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+        restoreTabStripOffset(tabstrip, previousOffset);
     }
 
     _pageTitle(pageId) {

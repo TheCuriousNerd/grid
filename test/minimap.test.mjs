@@ -1602,6 +1602,33 @@ test('Space Map Access dropdowns give native option popups a dark palette', (t) 
     );
 });
 
+test('Space Map tab strips scroll instead of squeezing their labels', (t) => {
+    const { document } = installFakeDOM(t);
+    const spaceMap = new SpaceMap({ modules: { get: () => null } }, { registerKind() {} });
+    spaceMap._injectStyles();
+
+    // Five sections stop fitting long before a window reaches its minimum
+    // width, and a clipped label is worse than a strip that scrolls.
+    const styles = document.getElementById('space-map-styles')?.textContent || '';
+    assert.match(styles, /\.sm-tabs\s*\{[^}]*overflow-x:\s*auto;/s);
+    assert.match(styles, /\.sm-tab\s*\{[^}]*min-width:\s*max-content;/s);
+    assert.match(styles, /\.sm-map-tabs\s*\{[^}]*overflow-x:\s*auto;/s);
+
+    const root = document.createElement('div');
+    root.dataset.mapSource = 'local';
+    const strip = spaceMap._buildMapSourceTabs(root, {
+        api: { listLayerComposition: () => [] }
+    });
+    strip.scrollWidth = 300;
+    strip.clientWidth = 150;
+    strip.scrollLeft = 0;
+
+    const event = strip.dispatch('wheel', { deltaX: 0, deltaY: 90, deltaMode: 0 });
+
+    assert.equal(strip.scrollLeft, 90, 'hovering the strip is enough to reach the last tab');
+    assert.equal(event.defaultPrevented, true);
+});
+
 test('Space Map Access identity listeners detach from a replaced users module', () => {
     const calls = [];
     const makeUsers = (name) => ({
