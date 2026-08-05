@@ -47,8 +47,11 @@ export class FlatlandWidget {
         );
 
         // Replace a descriptor restored with the previous core.ui builder.
-        // WidgetManager deliberately retains the user's saved layout.
-        this.widgetManager.remove?.(FLATLAND_WIDGET_ID);
+        // WidgetManager deliberately retains the user's saved layout, and
+        // preserveGroups holds the rest: this is a rebuild, so removing a
+        // circle that is currently leading a group must not ungroup its
+        // members and persist that.
+        this.widgetManager.remove?.(FLATLAND_WIDGET_ID, { preserveGroups: true });
         this.widgetManager.create({
             id: FLATLAND_WIDGET_ID,
             kind: FLATLAND_WIDGET_KIND,

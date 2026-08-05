@@ -74,8 +74,9 @@ export class PushToTalkWidget {
 
         // A reload may have restored the stable instance against the previous
         // core.ui's builder; rebuild it from this one. The saved layout is
-        // manager-owned and survives the removal.
-        this.widgetManager.remove?.(PTT_WIDGET_ID);
+        // manager-owned and survives the removal, and preserveGroups keeps a
+        // rebuild of a group's lead from ungrouping the members it leads.
+        this.widgetManager.remove?.(PTT_WIDGET_ID, { preserveGroups: true });
         this.widgetManager.create({
             id: PTT_WIDGET_ID,
             kind: PTT_WIDGET_KIND,

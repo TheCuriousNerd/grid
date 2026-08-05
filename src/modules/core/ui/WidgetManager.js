@@ -619,10 +619,20 @@ export class WidgetManager {
         });
     }
 
-    remove(id) {
+    /**
+     * Remove a live instance. Its saved layout is deliberately kept, so
+     * recreating the same id restores it.
+     *
+     * `preserveGroups` is for the rebuild case — a component replacing its own
+     * instance against a fresh builder after a reload. Without it, removing a
+     * widget that is currently leading a group ungroups its members and
+     * persists that, so a rebuild would permanently dissolve a group the user
+     * built. A genuine removal still detaches, which is what the default is.
+     */
+    remove(id, { preserveGroups = false } = {}) {
         const widget = this.get(id);
         if (!widget) return false;
-        this._destroy(widget);
+        this._destroy(widget, { preserveGroups });
         return true;
     }
 
