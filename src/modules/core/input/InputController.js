@@ -497,6 +497,35 @@ export class InputController {
         }
     }
 
+    /**
+     * Run an action's listeners without a key press, for on-screen controls
+     * that mean the same thing as the keybind. Going through the action rather
+     * than the owning module's own toggle keeps button and key on one path,
+     * and keeps working when the user has cleared the key entirely.
+     *
+     * Returns false when nothing is listening — the owning module is absent,
+     * or never bound the action — which is what a launcher reads to show
+     * itself as unavailable instead of doing nothing on click.
+     */
+    triggerAction(action, event = null) {
+        const callbacks = this.listeners.get(action);
+        if (!callbacks?.size) return false;
+        // One listener throwing must not strand the rest; a keydown reaches
+        // every one of them, and so does this.
+        for (const callback of [...callbacks]) {
+            try {
+                callback(event);
+            } catch (error) {
+                console.error(`[Input] Error in '${action}' listener:`, error);
+            }
+        }
+        return true;
+    }
+
+    hasActionListeners(action) {
+        return (this.listeners.get(action)?.size || 0) > 0;
+    }
+
     onRelease(action, callback) {
         if (typeof callback !== 'function') return;
         if (!this.releaseListeners.has(action)) {
