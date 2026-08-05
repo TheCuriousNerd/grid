@@ -51,7 +51,9 @@ const IDLE_KEYS = Object.freeze({
     down: false,
     sprint: false,
     rotateLeft: false,
-    rotateRight: false
+    rotateRight: false,
+    lookUp: false,
+    lookDown: false
 });
 
 // Mouse deltas are consumed once, so each handleInput() call applies only the
@@ -803,6 +805,76 @@ test('first-person vertical look stops at the poles without flipping input', () 
     assert.ok(Math.abs(
         cameraOrientation(scene.camera).x + (MAX_LOOK_PITCH - 0.25)
     ) < 1e-9, 'reverse input immediately leaves the opposite pole too');
+});
+
+// Arrow-key tilt is a held action polled from getKeys(), so these drive keys
+// rather than a mouse delta. Yaw needs no scene coverage of its own: the arrows
+// are a second key on the rotate actions Q/E already exercise.
+function createTiltInput(keys) {
+    return {
+        getKeys: () => keys,
+        getMouseDelta: () => ({ x: 0, y: 0 })
+    };
+}
+
+test('keyboard tilt pitches first person at the yaw rate and holds at the pole', () => {
+    const keys = { ...IDLE_KEYS, lookUp: true };
+    const { scene } = createHarness({ input: createTiltInput(keys) });
+
+    scene.handleInput(0.5);
+    const step = scene.rotateSpeed * 0.5;
+    assert.ok(Math.abs(cameraOrientation(scene.camera).x - step) < 1e-9,
+        'held tilt turns at the same rate as held Q/E yaw');
+
+    keys.lookDown = true;
+    scene.handleInput(0.5);
+    assert.ok(Math.abs(cameraOrientation(scene.camera).x - step) < 1e-9,
+        'opposite keys cancel rather than fighting');
+
+    keys.lookDown = false;
+    for (let frame = 0; frame < 10; frame++) scene.handleInput(0.5);
+    const atPole = cameraOrientation(scene.camera);
+    assert.ok(Math.abs(atPole.x - MAX_LOOK_PITCH) < 1e-9,
+        'holding the key into the pole stops there');
+    assert.ok(Math.abs(atPole.z) < 1e-9, 'and never rolls the view over');
+
+    keys.lookUp = false;
+    keys.lookDown = true;
+    scene.handleInput(0.5);
+    assert.ok(Math.abs(
+        cameraOrientation(scene.camera).x - (MAX_LOOK_PITCH - step)
+    ) < 1e-9, 'the opposite key leaves the pole immediately');
+});
+
+test('keyboard tilt orbits the third-person camera around the avatar', () => {
+    const keys = { ...IDLE_KEYS, lookUp: true };
+    const { scene } = createHarness({ input: createTiltInput(keys) });
+    scene.api.setCameraMode('third', { persist: false });
+    const anchor = scene.thirdPersonPlayerPosition.clone();
+
+    scene.handleInput(0.5);
+
+    const pitch = scene.rotateSpeed * 0.5;
+    const distance = DEFAULT_THIRD_PERSON_POSITION_OFFSET.z;
+    const orbitCenter = anchor.clone();
+    orbitCenter.y += AVATAR_DISC_CENTER_HEIGHT + DEFAULT_THIRD_PERSON_POSITION_OFFSET.y;
+    // Looking up swings the rig below and behind the avatar, the mirror of the
+    // mouse-look case that swings it above.
+    assert.ok(Math.abs(scene.camera.position.x - orbitCenter.x) < 1e-9);
+    assert.ok(Math.abs(
+        scene.camera.position.y - orbitCenter.y + Math.sin(pitch) * distance
+    ) < 1e-9);
+    assert.ok(Math.abs(
+        scene.camera.position.z - orbitCenter.z - Math.cos(pitch) * distance
+    ) < 1e-9);
+    assert.ok(scene.thirdPersonPlayerPosition.distanceTo(anchor) < 1e-9,
+        'tilting the view never walks the player');
+
+    const viewDirection = new THREE.Vector3();
+    scene.camera.getWorldDirection(viewDirection);
+    const toOrbitCenter = orbitCenter.sub(scene.camera.position).normalize();
+    assert.ok(viewDirection.dot(toOrbitCenter) > 1 - 1e-9,
+        'and the camera keeps looking at the avatar it orbits');
 });
 
 test('first-person yaw keeps its direction while the view sits at a pole', () => {

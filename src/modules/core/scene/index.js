@@ -3825,7 +3825,7 @@ export default {
         }
 
         const keys = input.getKeys();
-        const { sprint, rotateLeft, rotateRight } = keys;
+        const { sprint, rotateLeft, rotateRight, lookUp, lookDown } = keys;
 
         // Get camera directions
         const direction = new THREE.Vector3();
@@ -3905,6 +3905,18 @@ export default {
             const angle = -this.rotateSpeed * deltaTime;
             if (!this._rotateThirdPersonOrbitOnWorldY?.(angle)) {
                 this.camera.rotateOnWorldAxis(new THREE.Vector3(0, 1, 0), angle);
+            }
+        }
+
+        // Keyboard pitch, turning at the same rate as keyboard yaw. Both look
+        // helpers clamp to the pole, so a held key stops at the limit instead
+        // of rolling the view over. Opposite keys held together cancel, which
+        // matches how the yaw pair already behaves.
+        const pitchInput = (lookUp ? 1 : 0) - (lookDown ? 1 : 0);
+        if (pitchInput !== 0) {
+            const angle = pitchInput * this.rotateSpeed * deltaTime;
+            if (!this._rotateThirdPersonOrbitOnLocalX?.(angle)) {
+                this._rotateFirstPersonPitch(angle);
             }
         }
 

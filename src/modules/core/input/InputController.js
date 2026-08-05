@@ -97,6 +97,8 @@ export class InputController {
             sprint: false,
             rotateLeft: false,
             rotateRight: false,
+            lookUp: false,
+            lookDown: false,
         };
 
         // Keybindings: code -> action (e.g., 'KeyW' -> 'moveForward')
@@ -173,6 +175,20 @@ export class InputController {
         this.bind('ShiftLeft', 'sprint');
         this.bind('KeyQ', 'rotateLeft');
         this.bind('KeyE', 'rotateRight');
+
+        // Keyboard-only camera control, for anyone without a mouse to drag or
+        // who would rather not hold a button to look around. The arrows are a
+        // second key on the yaw actions Q/E already drive rather than a
+        // parallel pair, so one row in the keybind editor owns turning left and
+        // one owns turning right; pitch has no Q/E equivalent, so it gets its
+        // own actions. Page Up/Page Down join the vertical movement actions for
+        // the same reason: they are Space and Z under a different key.
+        this.bind('ArrowLeft', 'rotateLeft');
+        this.bind('ArrowRight', 'rotateRight');
+        this.bind('ArrowUp', 'lookUp');
+        this.bind('ArrowDown', 'lookDown');
+        this.bind('PageUp', 'up');
+        this.bind('PageDown', 'down');
 
         // Handlers are kept so dispose() can remove them — a reloaded
         // input module must not leave a second set processing every key.
@@ -268,6 +284,21 @@ export class InputController {
             for (const bound of this.bindings.values()) {
                 if (bound === action) return;
             }
+
+            // An action the layout says nothing about is new since it was
+            // saved, so it does get its default key — but never by taking one
+            // the user assigned to something else. Arriving unbound is one
+            // click to fix in the keybind editor; quietly stealing the key
+            // would break a binding they chose, and could strand the action
+            // that had it.
+            const holder = this.bindings.get(code);
+            if (holder && holder !== action) {
+                console.warn(
+                    `[Input] '${action}' starts unbound: its default key '${code}' ` +
+                    `belongs to '${holder}' in the saved layout`
+                );
+                return;
+            }
         }
 
         // Surface silent key conflicts between modules instead of
@@ -324,6 +355,17 @@ export class InputController {
         this.bindings = new Map(Object.entries(map));
         this.unboundActions = new Set(unboundActions);
         this.customized = true;
+
+        // A layout cannot mention an action that did not exist when it was
+        // saved, and replacing the map wholesale would leave every such action
+        // with no key at all. Modules registering later are already covered,
+        // because their bind() calls run after this; the ones registered
+        // BEFORE it — this class's own movement and camera defaults — are not,
+        // so replay them through the same guard. Anything the layout already
+        // covers or deliberately cleared is left exactly as saved.
+        for (const [code, action] of [...this.defaultBindings]) {
+            this.bind(code, action);
+        }
     }
 
     // Bind an additional key to an action (e.g. filling a second slot).

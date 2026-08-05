@@ -94,6 +94,125 @@ test('movement defaults reserve Control for shortcuts while saved custom down bi
     controller.dispose();
 });
 
+test('arrow and page keys drive the camera without a mouse', (t) => {
+    const previousWindow = globalThis.window;
+    const previousDocument = globalThis.document;
+    const fakeWindow = new FakeWindow();
+    const body = target('BODY');
+    const listItem = target('LI', { closest: { role: 'option' } });
+    const documentStub = { activeElement: body };
+    globalThis.window = fakeWindow;
+    globalThis.document = documentStub;
+    t.after(() => {
+        if (previousWindow === undefined) delete globalThis.window;
+        else globalThis.window = previousWindow;
+        if (previousDocument === undefined) delete globalThis.document;
+        else globalThis.document = previousDocument;
+    });
+
+    const controller = new InputController();
+    // Yaw reuses the actions Q/E already own; only pitch needs new ones.
+    assert.equal(controller.bindings.get('ArrowLeft'), 'rotateLeft');
+    assert.equal(controller.bindings.get('ArrowRight'), 'rotateRight');
+    assert.equal(controller.bindings.get('KeyQ'), 'rotateLeft');
+    assert.equal(controller.bindings.get('ArrowUp'), 'lookUp');
+    assert.equal(controller.bindings.get('ArrowDown'), 'lookDown');
+    assert.equal(controller.bindings.get('PageUp'), 'up');
+    assert.equal(controller.bindings.get('PageDown'), 'down');
+
+    // Pitch is polled from keys, like every other held world action.
+    fakeWindow.dispatch('keydown', { code: 'ArrowUp', target: body, repeat: false });
+    assert.equal(controller.keys.lookUp, true);
+    fakeWindow.dispatch('keyup', { code: 'ArrowUp', target: body });
+    assert.equal(controller.keys.lookUp, false);
+
+    // Space and Page Up are two keys on one action, so letting go of one while
+    // the other is held must not drop the climb.
+    fakeWindow.dispatch('keydown', { code: 'Space', target: body, repeat: false });
+    fakeWindow.dispatch('keydown', { code: 'PageUp', target: body, repeat: false });
+    assert.equal(controller.keys.up, true);
+    fakeWindow.dispatch('keyup', { code: 'Space', target: body });
+    assert.equal(controller.keys.up, true, 'Page Up is still holding it');
+    fakeWindow.dispatch('keyup', { code: 'PageUp', target: body });
+    assert.equal(controller.keys.up, false);
+
+    // Arrows are how a focused list is navigated, so they must stay suppressed
+    // there rather than tilting the camera behind the window.
+    documentStub.activeElement = listItem;
+    fakeWindow.dispatch('keydown', { code: 'ArrowDown', target: listItem, repeat: false });
+    assert.equal(controller.keys.lookDown, false);
+    documentStub.activeElement = body;
+
+    controller.dispose();
+});
+
+test('a layout saved before an action existed still gets its default key', (t) => {
+    const previousWindow = globalThis.window;
+    const previousDocument = globalThis.document;
+    const previousWarn = console.warn;
+    const warnings = [];
+    globalThis.window = new FakeWindow();
+    globalThis.document = { activeElement: target('BODY') };
+    console.warn = (...args) => warnings.push(args.join(' '));
+    t.after(() => {
+        console.warn = previousWarn;
+        if (previousWindow === undefined) delete globalThis.window;
+        else globalThis.window = previousWindow;
+        if (previousDocument === undefined) delete globalThis.document;
+        else globalThis.document = previousDocument;
+    });
+
+    // A layout from before tilt existed: it names no arrow or page key, and it
+    // cannot, because those actions had not been written yet.
+    const legacy = new InputController();
+    legacy.applySavedBindings({
+        KeyW: 'forward',
+        KeyS: 'backward',
+        KeyR: 'up',
+        KeyZ: 'down',
+        KeyQ: 'rotateLeft',
+        KeyE: 'rotateRight'
+    });
+
+    assert.equal(legacy.bindings.get('ArrowUp'), 'lookUp',
+        'an action the layout never heard of arrives with its default key');
+    assert.equal(legacy.bindings.get('ArrowDown'), 'lookDown');
+    assert.equal(legacy.bindings.get('KeyR'), 'up',
+        'and the key the user chose for an action they did bind is untouched');
+    assert.equal(legacy.bindings.has('Space'), false,
+        'so the default it replaced never comes back');
+    assert.equal(legacy.bindings.has('PageUp'), false,
+        'a second default key is not an action of its own to restore');
+    assert.equal(legacy.bindings.get('ArrowLeft'), undefined,
+        'rotateLeft already has Q, so it keeps only what the layout gave it');
+    assert.deepEqual(warnings, []);
+    legacy.dispose();
+
+    // A layout that already spends the arrows on something else keeps them.
+    const reassigned = new InputController();
+    reassigned.applySavedBindings({
+        ArrowUp: 'forward',
+        ArrowDown: 'backward',
+        KeyA: 'left',
+        KeyD: 'right'
+    });
+    assert.equal(reassigned.bindings.get('ArrowUp'), 'forward',
+        'the user\'s own key choice outranks a newly introduced default');
+    assert.equal(reassigned.bindings.get('ArrowDown'), 'backward');
+    assert.equal(reassigned.getBindings().some(({ action }) => action === 'lookUp'), false,
+        'the new action starts unbound rather than stealing the key');
+    assert.ok(reassigned.getActions().includes('lookUp'),
+        'and it still gets a row in the editor to be bound from');
+    assert.ok(warnings.some((line) => line.includes('lookUp') && line.includes('ArrowUp')),
+        'the collision is reported instead of resolved silently');
+
+    // The editor can hand it a key, and that survives the next boot.
+    reassigned.addBinding('KeyT', 'lookUp');
+    assert.equal(reassigned.bindings.get('KeyT'), 'lookUp');
+    assert.equal(reassigned.bindings.get('ArrowUp'), 'forward');
+    reassigned.dispose();
+});
+
 test('key dispatch stays silent for polled and listener-driven actions', (t) => {
     const previousWindow = globalThis.window;
     const previousDocument = globalThis.document;
