@@ -13,6 +13,7 @@ import {
     worldSaveDescriptorToFile
 } from '../spaces/WorldSaveFile.js';
 import { attachFilePreview } from './FileInfoFormat.js';
+import { folderColor } from './FolderColor.js';
 import { LOCAL_FILE_PROPERTIES_KIND, LocalFileProperties } from './LocalFileProperties.js';
 import { PrefabPane } from './ObjectTemplatePane.js';
 import { StoredItemProperties } from './StoredItemProperties.js';
@@ -303,6 +304,8 @@ export class InventoryWindow {
             setSpawnDefaults: (defaults) => this.grid.modules.get('core.inventory')
                 ?.manager
                 ?.setSpawnDefaults?.(params.cid, path, defaults),
+            setFolderColor: (color) => this.grid.modules.get('core.inventory')
+                ?.manager?.setFolderColor?.(params.cid, path, color),
             rename: (name) => this.grid.modules.get('core.inventory')
                 ?.manager?.renameItem?.(params.cid, path, name)
         });
@@ -1652,6 +1655,9 @@ export class InventoryWindow {
         const icon = document.createElement('span');
         icon.className = 'ginv-icon';
         renderIconValue(icon, this._iconFor(meta), { size: 22 });
+        // Grid icons stroke with currentColor, so a folder's custom tint (or
+        // its origin default) is one style away from the world folder's look.
+        if (meta.isDirectory) icon.style.color = folderColor(meta);
         preview.appendChild(icon);
 
         const name = document.createElement('span');
@@ -1997,7 +2003,18 @@ export class InventoryWindow {
         } else if (meta.isDirectory) {
             items.push(
                 { header: 'Folder' },
-                { label: 'Open', icon: 'grid:folderOpen', action: () => openFolder([...itemPath, meta.cid]) }
+                { label: 'Open', icon: 'grid:folderOpen', action: () => openFolder([...itemPath, meta.cid]) },
+                {
+                    label: 'Properties',
+                    icon: 'grid:settings',
+                    action: () => this.openStoredProperties({
+                        source: 'inventory',
+                        cid: meta.cid,
+                        path: itemPath,
+                        x: e.clientX,
+                        y: e.clientY
+                    })
+                }
             );
         } else if (meta.itemType === 'module') {
             items.push(

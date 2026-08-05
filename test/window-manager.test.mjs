@@ -2243,6 +2243,145 @@ test('stored file and Prefab Properties windows share Info and Data tabs with so
     assert.match(prefabInfoText, /Prefabs/);
 });
 
+test('a stored folder Properties window sets a custom colour and clears it again', async (t) => {
+    const { grid } = createHarness(t);
+    grid.modules.get = () => null;
+
+    const textTree = (node) => [
+        node?.textContent || '',
+        ...(node?.children || []).map(textTree)
+    ].join(' ');
+    const folder = {
+        name: 'Reference',
+        origin: 'grid',
+        isDirectory: true,
+        addedAt: 1000,
+        children: [
+            { cid: 'a', name: 'one.txt', size: 1024 },
+            { cid: 'b', name: 'Nested', isDirectory: true, children: [
+                { cid: 'c', name: 'two.txt', size: 2048 }
+            ] }
+        ]
+    };
+    const writes = [];
+    const inspector = new StoredItemProperties(grid, {
+        source: 'inventory',
+        key: '[]:folder-1',
+        getLocation: () => 'Inventory',
+        getDescriptor: () => ({
+            id: 'folder-1',
+            name: folder.name,
+            type: 'core:directory',
+            data: JSON.parse(JSON.stringify(folder)),
+            transform: {
+                rotation: { x: 0, y: 0, z: 0 },
+                scale: { x: 1, y: 1, z: 1 }
+            }
+        }),
+        setSpawnDefaults: async () => true,
+        setFolderColor: async (color) => {
+            writes.push(color);
+            if (color === null) delete folder.color;
+            else folder.color = color;
+            return true;
+        },
+        rename: async () => true
+    });
+
+    const options = inspector.buildOptions({ tab: 'Properties' });
+    assert.deepEqual(
+        options.content.children[1].children.map((button) => button.textContent),
+        ['Properties', 'Access', 'Components', 'Info'],
+        'a folder has no file Data tab'
+    );
+    assert.equal(options.title, 'Properties — Reference');
+
+    const section = () => options.content.querySelector('.stored-item-folder-color');
+    assert.ok(section(), 'folders get a colour control');
+    const picker = () => options.content.querySelector('.stored-item-folder-color-picker');
+    const reset = () => options.content.querySelector('.stored-item-folder-color-reset');
+    assert.equal(picker().value, '#6366f1', 'a Grid-made folder starts on indigo');
+    assert.equal(reset().disabled, true, 'nothing to reset until a colour is picked');
+
+    // The stub selector engine only understands class names.
+    const swatches = () => {
+        const found = [];
+        const visit = (node) => {
+            for (const child of node.children) {
+                if (child.classList.contains('stored-item-folder-swatch')) found.push(child);
+                visit(child);
+            }
+        };
+        visit(section());
+        return found;
+    };
+    const swatch = swatches().find((candidate) => candidate.dataset.color === '#22c55e');
+    assert.ok(swatch, 'the presets include a green');
+    swatch.dispatch('click');
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(writes, ['#22c55e']);
+
+    options.refresh();
+    assert.equal(picker().value, '#22c55e');
+    assert.equal(reset().disabled, false);
+
+    picker().value = '#ff00aa';
+    picker().dispatch('change');
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(writes, ['#22c55e', '#ff00aa']);
+
+    options.refresh();
+    options.setTab('Info');
+    const infoText = textTree(options.content.children[2]);
+    assert.match(infoText, /Folder \(created in Grid\)/);
+    assert.match(infoText, /2 items · 3 in all/);
+    assert.match(infoText, /3 KB \(3,072 bytes\)/);
+    assert.match(infoText, /Color #ff00aa/);
+
+    options.setTab('Properties');
+    reset().dispatch('click');
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(writes, ['#22c55e', '#ff00aa', null]);
+    options.refresh();
+    assert.equal(picker().value, '#6366f1');
+    assert.equal(reset().disabled, true);
+});
+
+test('only folders get the folder colour control', (t) => {
+    const { grid } = createHarness(t);
+    grid.modules.get = () => null;
+    const descriptor = (type) => ({
+        id: 'item-1',
+        name: type === 'core:file' ? 'poster.png' : 'Reference',
+        type,
+        data: { name: 'poster.png', origin: 'grid', children: [] },
+        transform: { rotation: { x: 0, y: 0, z: 0 }, scale: { x: 1, y: 1, z: 1 } }
+    });
+    const inspector = (options) => new StoredItemProperties(grid, {
+        source: 'inventory',
+        key: '[]:item-1',
+        getDescriptor: () => descriptor('core:file'),
+        setSpawnDefaults: async () => true,
+        ...options
+    });
+
+    assert.equal(
+        inspector({ setFolderColor: async () => true })
+            ._buildFolderColorSection(descriptor('core:file')),
+        null,
+        'a stored file has no folder colour'
+    );
+    assert.equal(
+        inspector({})._buildFolderColorSection(descriptor('core:directory')),
+        null,
+        'a caller that cannot write the colour does not offer the control'
+    );
+    assert.ok(
+        inspector({ setFolderColor: async () => true })
+            ._buildFolderColorSection(descriptor('core:directory'))
+    );
+});
+
 test('stored file Data defers availability to live storage status', async (t) => {
     const { grid } = createHarness(t);
     const hash = 'b'.repeat(64);

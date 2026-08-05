@@ -450,11 +450,12 @@ function createHarness(t, {
         get: () => null
     } : null;
 
+    const createdWindows = [];
     const uiApi = {
         registerWindowKind: () => () => {},
         showContextMenu: (x, y, entries) => { contextMenus.push({ x, y, entries }); },
         showNotification: (message) => { notifications.push(message); },
-        createWindow: () => null
+        createWindow: (options) => { createdWindows.push(options); return null; }
     };
     const modulesById = new Map([
         ['core.input', { api: { bind() {}, on() {}, off() {} } }],
@@ -501,6 +502,7 @@ function createHarness(t, {
         root,
         notifications,
         contextMenus,
+        createdWindows,
         placed,
         saved,
         removedPrefabs
@@ -1003,6 +1005,59 @@ test('a right-click inside a multi-selection keeps the group for batch actions',
     rendered[2].dispatch('contextmenu', { clientX: 1, clientY: 2 });
     assert.deepEqual(selectedCids(harness.root), ['c2']);
     assert.equal(harness.contextMenus.at(-1).entries[0].header, 'File');
+});
+
+test('a folder right-click opens Properties for that folder', (t) => {
+    const harness = createHarness(t, {
+        items: [
+            makeItem('f0', 'Reference', { isDirectory: true, origin: 'grid', children: [] }),
+            makeItem('c1', 'notes.txt')
+        ]
+    });
+    const rendered = tiles(harness.root);
+
+    rendered[0].dispatch('contextmenu', { clientX: 12, clientY: 34 });
+    const entries = harness.contextMenus.at(-1).entries;
+    assert.equal(entries[0].header, 'Folder');
+    assert.ok(entries.find((entry) => entry.label === 'Open'));
+    const properties = entries.find((entry) => entry.label === 'Properties');
+    assert.ok(properties, 'a folder has its own Properties entry');
+
+    properties.action();
+    const opened = harness.createdWindows.at(-1);
+    assert.equal(opened.kind, 'stored-item-properties');
+    assert.equal(opened.params.source, 'inventory');
+    assert.equal(opened.params.cid, 'f0');
+    assert.deepEqual(opened.params.path, []);
+    assert.equal(opened.x, 12);
+    assert.equal(opened.y, 34);
+
+    // Files keep the menu they already had.
+    rendered[1].dispatch('contextmenu', { clientX: 1, clientY: 2 });
+    const fileEntries = harness.contextMenus.at(-1).entries;
+    assert.equal(fileEntries[0].header, 'File');
+    assert.ok(fileEntries.find((entry) => entry.label === 'Properties'));
+});
+
+test('folder tiles paint their custom colour and fall back to the origin default', (t) => {
+    const harness = createHarness(t, {
+        items: [
+            makeItem('f0', 'Tinted', {
+                isDirectory: true, origin: 'grid', color: '#22c55e', children: []
+            }),
+            makeItem('f1', 'Made here', { isDirectory: true, origin: 'grid', children: [] }),
+            makeItem('f2', 'Dropped in', { isDirectory: true, origin: 'imported', children: [] }),
+            makeItem('c3', 'notes.txt')
+        ]
+    });
+    const iconColor = (cid) => harness.root._invList
+        .querySelector(`.ginv-tile[data-cid="${cid}"]`)
+        .querySelector('.ginv-icon').style.color;
+
+    assert.equal(iconColor('f0'), '#22c55e');
+    assert.equal(iconColor('f1'), '#6366f1', 'folders made in Grid stay indigo');
+    assert.equal(iconColor('f2'), '#ffc107', 'imported folders stay amber');
+    assert.equal(iconColor('c3'), undefined, 'files keep the tile colour');
 });
 
 test('stored image and video items replace their icons with local thumbnails', async (t) => {

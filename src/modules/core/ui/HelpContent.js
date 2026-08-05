@@ -1012,6 +1012,11 @@ const BUILT_IN_HELP_PAGES = [
                 <li><strong>Properties</strong> in a stored file's right-click menu sets optional spawn
                     position, rotation, scale, file behavior, Access, and Components. Blank transform axes
                     keep their normal placement value.</li>
+                <li>Stored <strong>folders</strong> have their own <strong>Properties</strong> with the same
+                    spawn, Access, and Components settings, plus a <strong>Folder color</strong>: pick a
+                    preset or any custom color and the folder is tinted both on its Inventory tile and when
+                    it is placed in the world. <strong>Default</strong> returns it to the usual indigo of
+                    folders created in Grid, or amber for folders dropped in from your computer.</li>
             </ul>
             <p class="help-note">While visiting another user's layer, placed items always stay in your
             inventory (the layer owner still has to accept them), and only objects you own can be
