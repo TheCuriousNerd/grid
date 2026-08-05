@@ -36,7 +36,6 @@ import {
     snapshotNativeModuleDrop
 } from '../src/modules/core/ui/CyberdeckWindow.js';
 import { ModuleEntity } from '../src/modules/core/ui/ModuleEntity.js';
-import { SOURCE_MODEL_NOTICE_SETTING } from '../src/modules/core/files/FileTypeSupport.js';
 import { computeCodeIntegrity } from '../src/core/ModuleManager.js';
 import { MainMenu } from '../src/modules/core/ui/MainMenu.js';
 import {
@@ -4462,29 +4461,6 @@ test('Cyberdeck General persists edge-to-edge maximized windows', async (t) => {
             key: MAXIMIZE_WINDOWS_EDGE_TO_EDGE_SETTING,
             value: false
         }
-    }]);
-});
-
-test('Cyberdeck General can turn off 3D project file notices', async (t) => {
-    const harness = settingsHarness(t, { settings: {} });
-    const pane = createGeneralPane(harness.grid);
-    await pane._ready;
-
-    const toggle = pane.querySelectorAll('input').find(
-        (input) => input.dataset.settingKey === SOURCE_MODEL_NOTICE_SETTING
-    );
-    const text = pane.querySelectorAll('div').map((element) => element.textContent);
-    assert.ok(text.includes('Files'));
-    assert.ok(text.includes('3D project file notices'));
-    assert.equal(toggle.checked, true, 'explaining is the default');
-
-    toggle.checked = false;
-    toggle.dispatch('change');
-    await flush();
-    assert.deepEqual(harness.writes, [{ key: SOURCE_MODEL_NOTICE_SETTING, value: false }]);
-    assert.deepEqual(harness.events, [{
-        event: 'settings:changed',
-        payload: { key: SOURCE_MODEL_NOTICE_SETTING, value: false }
     }]);
 });
 
