@@ -1,0 +1,561 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+
+import { WidgetManager } from '../src/modules/core/ui/WidgetManager.js';
+import {
+    WINDOW_LAUNCHERS,
+    WindowLauncherWidgets,
+    launcherWidgetId
+} from '../src/modules/core/ui/WindowLauncherWidgets.js';
+import { InputController } from '../src/modules/core/input/InputController.js';
+
+const WIDGET_LAYOUT_KEY = 'widgetLayout:v1';
+
+class FakeClassList {
+    constructor(element) {
+        this.element = element;
+    }
+
+    _tokens() {
+        return new Set(this.element.className.split(/\s+/).filter(Boolean));
+    }
+
+    _write(tokens) {
+        this.element.className = [...tokens].join(' ');
+    }
+
+    add(...names) {
+        const tokens = this._tokens();
+        names.forEach((name) => tokens.add(name));
+        this._write(tokens);
+    }
+
+    remove(...names) {
+        const tokens = this._tokens();
+        names.forEach((name) => tokens.delete(name));
+        this._write(tokens);
+    }
+
+    contains(name) {
+        return this._tokens().has(name);
+    }
+
+    toggle(name, force) {
+        const tokens = this._tokens();
+        const on = force === undefined ? !tokens.has(name) : !!force;
+        if (on) tokens.add(name);
+        else tokens.delete(name);
+        this._write(tokens);
+        return on;
+    }
+}
+
+class FakeElement {
+    constructor(tagName) {
+        this.nodeType = 1;
+        this.tagName = tagName.toUpperCase();
+        this.parentNode = null;
+        this.children = [];
+        this.listeners = new Map();
+        this.attributes = new Map();
+        this.dataset = {};
+        this.className = '';
+        this.classList = new FakeClassList(this);
+        this.id = '';
+        this.hidden = false;
+        this.disabled = false;
+        this.title = '';
+        this.textContent = '';
+        this.innerHTML = '';
+        this.properties = new Map();
+        this.style = {
+            setProperty: (name, value) => this.properties.set(name, value),
+            getPropertyValue: (name) => this.properties.get(name) ?? ''
+        };
+    }
+
+    get parentElement() {
+        return this.parentNode;
+    }
+
+    append(...nodes) {
+        nodes.forEach((node) => this.appendChild(node));
+    }
+
+    appendChild(node) {
+        if (node.parentNode) node.parentNode.removeChild(node);
+        this.children.push(node);
+        node.parentNode = this;
+        return node;
+    }
+
+    removeChild(node) {
+        const index = this.children.indexOf(node);
+        if (index >= 0) this.children.splice(index, 1);
+        node.parentNode = null;
+        return node;
+    }
+
+    replaceChildren(...nodes) {
+        for (const child of this.children) child.parentNode = null;
+        this.children = [];
+        this.append(...nodes);
+    }
+
+    remove() {
+        this.parentNode?.removeChild(this);
+    }
+
+    contains(node) {
+        return this === node || this.children.some((child) => child.contains?.(node));
+    }
+
+    closest(selector) {
+        let node = this;
+        while (node) {
+            if (selector.split(',').some((part) => {
+                const one = part.trim();
+                if (one.startsWith('#')) return node.id === one.slice(1);
+                if (one.startsWith('.')) return node.classList.contains(one.slice(1));
+                return node.tagName === one.toUpperCase();
+            })) return node;
+            node = node.parentNode;
+        }
+        return null;
+    }
+
+    setAttribute(name, value) {
+        this.attributes.set(name, String(value));
+    }
+
+    getAttribute(name) {
+        return this.attributes.get(name) ?? null;
+    }
+
+    addEventListener(type, listener) {
+        if (!this.listeners.has(type)) this.listeners.set(type, []);
+        this.listeners.get(type).push(listener);
+    }
+
+    dispatch(type, overrides = {}) {
+        const event = {
+            button: 0,
+            code: '',
+            clientX: 0,
+            clientY: 0,
+            repeat: false,
+            target: this,
+            preventDefault() {},
+            stopPropagation() {},
+            ...overrides
+        };
+        for (const listener of this.listeners.get(type) || []) listener(event);
+        return event;
+    }
+
+    getBoundingClientRect() {
+        return this._rect || { left: 0, top: 0, width: 48, height: 48 };
+    }
+}
+
+class FakeDocument {
+    constructor() {
+        this.head = new FakeElement('head');
+        this.body = new FakeElement('body');
+        this.listeners = new Map();
+    }
+
+    addEventListener(type, listener) {
+        if (!this.listeners.has(type)) this.listeners.set(type, new Set());
+        this.listeners.get(type).add(listener);
+    }
+
+    removeEventListener(type, listener) {
+        this.listeners.get(type)?.delete(listener);
+    }
+
+    createElement(tagName) {
+        return new FakeElement(tagName);
+    }
+
+    createTextNode(text) {
+        const node = new FakeElement('#text');
+        node.nodeType = 3;
+        node.textContent = String(text);
+        return node;
+    }
+
+    getElementById(id) {
+        const find = (node) => {
+            if (node.id === id) return node;
+            for (const child of node.children || []) {
+                const match = find(child);
+                if (match) return match;
+            }
+            return null;
+        };
+        return find(this.head) || find(this.body);
+    }
+}
+
+function harness(t, { layout = {}, share = null, desktopBridge = false } = {}) {
+    const previousDocument = globalThis.document;
+    const previousWindow = globalThis.window;
+    const previousDesktop = globalThis.gridDesktop;
+    const document = new FakeDocument();
+    globalThis.document = document;
+    const windowListeners = new Map();
+    globalThis.window = {
+        innerWidth: 1200,
+        innerHeight: 800,
+        addEventListener: (type, fn) => {
+            if (!windowListeners.has(type)) windowListeners.set(type, new Set());
+            windowListeners.get(type).add(fn);
+        },
+        removeEventListener: (type, fn) => windowListeners.get(type)?.delete(fn)
+    };
+    if (desktopBridge) globalThis.gridDesktop = { desktopShare: { prepare() {} } };
+    else delete globalThis.gridDesktop;
+
+    // The real controller, so triggerAction is exercised against the same
+    // listener registry a key press goes through.
+    const controller = new InputController();
+    const shareRef = { api: share };
+    const store = new Map([[WIDGET_LAYOUT_KEY, structuredClone(layout)]]);
+    const moduleListeners = new Map();
+    const notifications = [];
+    const contextMenus = [];
+
+    let manager;
+    const grid = {
+        moduleId: 'core.ui',
+        modules: {
+            get(id) {
+                if (id === 'core.storage') {
+                    return { api: {
+                        get: (key, fallback) =>
+                            store.has(key) ? structuredClone(store.get(key)) : fallback,
+                        set: (key, value) => store.set(key, structuredClone(value))
+                    } };
+                }
+                if (id === 'core.input') {
+                    return { api: {
+                        getBindings: () => controller.getBindings(),
+                        triggerAction: (action) => controller.triggerAction(action),
+                        hasActionListeners: (action) => controller.hasActionListeners(action)
+                    } };
+                }
+                if (id === 'core.desktops') return shareRef.api ? { api: shareRef.api } : null;
+                if (id === 'core.ui') {
+                    return { widgetManager: manager, api: {
+                        showContextMenu: (x, y, items, context) =>
+                            contextMenus.push({ x, y, items, context }),
+                        hideContextMenu() {},
+                        showNotification: (text) => notifications.push(text)
+                    } };
+                }
+                return null;
+            },
+            on(event, listener) {
+                if (!moduleListeners.has(event)) moduleListeners.set(event, new Set());
+                moduleListeners.get(event).add(listener);
+            },
+            off(event, listener) { moduleListeners.get(event)?.delete(listener); },
+            emit(event, payload) {
+                for (const listener of [...(moduleListeners.get(event) || [])]) listener(payload);
+            }
+        }
+    };
+
+    const root = document.createElement('div');
+    document.body.appendChild(root);
+    manager = new WidgetManager(grid, { root });
+    manager.init();
+    manager.layer._rect = { left: 0, top: 0, width: 1200, height: 800 };
+    let launchers = new WindowLauncherWidgets(grid, manager);
+    launchers.init();
+
+    // The core.ui reload sequence ModuleManager actually runs: announce the
+    // reload, capture, tear the old pair down, then build a fresh pair from
+    // the captured state.
+    const reload = () => {
+        grid.modules.emit('module:before-unload', { id: 'core.ui', reloading: true });
+        const widgetState = manager.captureState();
+        launchers.destroy();
+        manager.destroy();
+        manager = new WidgetManager(grid, { root });
+        manager.init(widgetState);
+        manager.layer._rect = { left: 0, top: 0, width: 1200, height: 800 };
+        launchers = new WindowLauncherWidgets(grid, manager);
+        launchers.init();
+        manager.restore();
+    };
+
+    t.after(() => {
+        launchers.destroy();
+        manager.destroy();
+        if (previousDocument === undefined) delete globalThis.document;
+        else globalThis.document = previousDocument;
+        if (previousWindow === undefined) delete globalThis.window;
+        else globalThis.window = previousWindow;
+        if (previousDesktop === undefined) delete globalThis.gridDesktop;
+        else globalThis.gridDesktop = previousDesktop;
+    });
+
+    return {
+        grid, document, controller, shareRef, store,
+        notifications, contextMenus, windowListeners, reload,
+        // Getters, not snapshots: a reload replaces both of these.
+        get manager() { return manager; },
+        get launchers() { return launchers; },
+        handle: (key) => manager.get(launcherWidgetId(key)),
+        button: (key) => launchers.buttons.get(key),
+        move: (x, y) => {
+            for (const fn of windowListeners.get('mousemove') || []) fn({ clientX: x, clientY: y });
+        },
+        release: () => {
+            for (const fn of [...(windowListeners.get('mouseup') || [])]) fn({});
+        }
+    };
+}
+
+test('every listed window gets a hidden circular launcher', (t) => {
+    const h = harness(t);
+
+    assert.equal(WINDOW_LAUNCHERS.length, 11);
+    assert.deepEqual(
+        WINDOW_LAUNCHERS.map((launcher) => launcher.label),
+        ['Cyberdeck', 'Objects', 'Inventory', 'Network', 'Space Map', 'Web Browser',
+            'Help', 'Party', 'Friends', 'Console', 'Screen Share']
+    );
+
+    for (const launcher of WINDOW_LAUNCHERS) {
+        const handle = h.handle(launcher.key);
+        assert.ok(handle, `${launcher.key} exists as soon as core.ui loads`);
+        assert.equal(handle.visible, false, `${launcher.key} starts toggled off`);
+        assert.equal(handle.el.classList.contains('grid-widget--bare'), true);
+        assert.equal(handle.dragSurface, handle.body, 'a bare widget drags by its body');
+        assert.equal(handle.body.children[0], h.button(launcher.key));
+        // Settings → Widgets is the only way back for a widget with no title
+        // bar to dismiss from, so it has to be listed there.
+        assert.equal(handle.configurable, true);
+        assert.equal(handle.label, `${launcher.label} button`);
+    }
+});
+
+test('the rail keeps its listed order and reserves no corner slots', (t) => {
+    const h = harness(t);
+
+    for (const launcher of WINDOW_LAUNCHERS) {
+        const handle = h.handle(launcher.key);
+        assert.equal(handle.placement, 'top-left');
+        assert.equal(handle.order, launcher.order);
+        assert.equal(handle.el.style.order, String(launcher.order));
+        // Eleven mostly-hidden buttons must not each claim a corner index, or
+        // turning one on would strand it in a column of holes.
+        assert.equal(handle.cornerSlot, null);
+    }
+
+    // They still snap into the shared corner model once dragged.
+    assert.deepEqual(h.handle('help')._options.cornerSnapping,
+        { size: 48, gap: 10, edge: 20, snapDistance: 80 });
+});
+
+test('a launcher fires its window action exactly as the key does', (t) => {
+    const h = harness(t);
+    const opened = [];
+    h.controller.bind('KeyI', 'toggleInventory');
+    h.controller.on('toggleInventory', () => opened.push('inventory'));
+    h.launchers._render();
+
+    const button = h.button('inventory');
+    assert.equal(button.disabled, false);
+    button.dispatch('mouseenter');
+    assert.equal(button.title, 'Open Inventory (I)\nRight-click for options');
+
+    button.dispatch('click');
+    assert.deepEqual(opened, ['inventory']);
+});
+
+test('a cleared keybind does not disarm the button', (t) => {
+    const h = harness(t);
+    const opened = [];
+    h.controller.bind('Backquote', 'toggleConsole');
+    h.controller.on('toggleConsole', () => opened.push('console'));
+
+    h.controller.clearAction('toggleConsole');
+    h.launchers._render();
+    const button = h.button('console');
+
+    // The window is still there to open; only its key went away.
+    assert.equal(button.disabled, false);
+    button.dispatch('mouseenter');
+    assert.equal(button.title, 'Open Console\nRight-click for options');
+    button.dispatch('click');
+    assert.deepEqual(opened, ['console']);
+});
+
+test('a button whose module is not loaded says so instead of doing nothing', (t) => {
+    const h = harness(t);
+    const button = h.button('browser');
+
+    assert.equal(button.disabled, true);
+    assert.equal(button.getAttribute('aria-label'), 'Web Browser is unavailable');
+
+    // core.browser loads after core.ui and binds on the way up.
+    h.controller.bind('KeyB', 'toggleBrowser');
+    h.controller.on('toggleBrowser', () => {});
+    h.grid.modules.emit('module:loaded', { id: 'core.browser' });
+
+    assert.equal(button.disabled, false);
+    assert.equal(button.getAttribute('aria-label'), 'Open Web Browser');
+
+    h.controller.off('toggleBrowser', [...h.controller.listeners.get('toggleBrowser')][0]);
+    h.grid.modules.emit('module:unloaded', { id: 'core.browser' });
+    assert.equal(button.disabled, true);
+});
+
+test('the Screen Share button opens a share and reports a refusal', async (t) => {
+    const calls = [];
+    const h = harness(t, {
+        desktopBridge: true,
+        share: { openShare: async (options) => { calls.push(options); return {}; } }
+    });
+
+    const button = h.button('screen-share');
+    assert.equal(button.disabled, false);
+    button.dispatch('mouseenter');
+    // It opens a new share every time rather than toggling one window, and it
+    // has no keybind to advertise.
+    assert.equal(button.title, 'Share a screen or window\nRight-click for options');
+
+    button.dispatch('click');
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(calls.length, 1);
+
+    h.shareRef.api = {
+        openShare: async () => { throw new Error('Screen sharing needs the Grid desktop app'); }
+    };
+    button.dispatch('click');
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(h.notifications,
+        ['Could not start screen sharing: Screen sharing needs the Grid desktop app']);
+});
+
+test('Screen Share is unavailable without a desktop bridge', (t) => {
+    const h = harness(t, {
+        desktopBridge: false,
+        share: { openShare: async () => ({}) }
+    });
+
+    // core.desktops loads in a browser tab too, but nothing there can share a
+    // screen, so the button must not look live.
+    assert.equal(h.button('screen-share').disabled, true);
+});
+
+test('dragging a launcher moves it without opening its window', (t) => {
+    const h = harness(t);
+    const opened = [];
+    h.controller.bind('KeyM', 'toggleSpaceMap');
+    h.controller.on('toggleSpaceMap', () => opened.push('space-map'));
+    h.launchers._render();
+
+    const button = h.button('space-map');
+    // Grabbed 40px in from the button's own top-left corner, so the circle
+    // keeps that grip rather than jumping under the pointer.
+    button.dispatch('mousedown', { clientX: 40, clientY: 40 });
+    h.move(400, 300);
+    h.release();
+
+    const handle = h.handle('space-map');
+    assert.equal(handle.x, 360);
+    assert.equal(handle.y, 260);
+
+    // The click that follows the drag's mouseup is the one to swallow.
+    button.dispatch('click');
+    assert.deepEqual(opened, [], 'moving a button is not pressing it');
+
+    // The next real click still works.
+    button.dispatch('click');
+    assert.deepEqual(opened, ['space-map']);
+});
+
+test('a drag that ends near a corner docks into the shared slot model', (t) => {
+    const h = harness(t);
+    const button = h.button('party');
+
+    button.dispatch('mousedown', { clientX: 10, clientY: 10 });
+    h.move(1140, 740);
+    h.release();
+
+    const handle = h.handle('party');
+    assert.deepEqual(handle.cornerSlot,
+        { corner: 'bottom-right', axis: 'vertical', index: 0 });
+    assert.equal(handle.x, 1200 - 20 - 48);
+    assert.equal(handle.y, 800 - 20 - 48);
+});
+
+test('right-clicking a launcher offers to hide it, and the layout survives', (t) => {
+    const h = harness(t);
+    const handle = h.handle('friends');
+    h.manager.setVisible(handle.id, true);
+    assert.equal(h.handle('friends').visible, true);
+
+    handle.el.dispatch('contextmenu', { clientX: 30, clientY: 40 });
+    const items = h.contextMenus.at(-1).items;
+    const hide = items.find((item) => item.label === 'Hide Friends button');
+    assert.ok(hide, 'a widget with no title bar needs a menu to dismiss from');
+
+    hide.action();
+    assert.equal(h.handle('friends').visible, false);
+    assert.equal(h.store.get(WIDGET_LAYOUT_KEY)[launcherWidgetId('friends')].visible, false);
+});
+
+test('a launcher group survives a core.ui reload', (t) => {
+    const h = harness(t);
+    const cyberdeck = launcherWidgetId('cyberdeck');
+    const browser = launcherWidgetId('browser');
+    h.manager.setVisible(cyberdeck, true);
+    h.manager.setVisible(browser, true);
+
+    // Dropped onto the Web Browser circle, which becomes the lead. The lead is
+    // deliberately later in the rail than its member: rebuilding walks the
+    // list in order, so the member is remade while the lead is still live.
+    assert.equal(h.manager.groupWidgets(cyberdeck, browser), true);
+    assert.equal(h.handle('cyberdeck').groupLeadId, browser);
+
+    h.reload();
+
+    assert.equal(h.handle('cyberdeck').groupLeadId, browser,
+        'rebuilding a lead must not ungroup the members it is still leading');
+    assert.equal(h.store.get(WIDGET_LAYOUT_KEY)[cyberdeck].groupLeadId, browser,
+        'and must not persist the group away');
+});
+
+test('a core.ui reload rebuilds the buttons and keeps what the user chose', (t) => {
+    const h = harness(t, {
+        layout: {
+            [launcherWidgetId('help')]: {
+                visible: true, placement: 'bottom-left', x: 120, y: 64
+            }
+        }
+    });
+
+    const before = h.handle('help');
+    assert.equal(before.visible, true, 'a saved choice outlives the default');
+    assert.equal(before.x, 120);
+    assert.equal(before.y, 64);
+
+    // The second init is the shape of a hot reload: same manager, fresh
+    // component, stale button references replaced rather than left attached.
+    const staleButton = h.button('help');
+    h.launchers.destroy();
+    h.launchers.init();
+
+    const after = h.handle('help');
+    assert.ok(after, 'the instance comes back');
+    assert.notEqual(h.button('help'), staleButton, 'against the new builder');
+    assert.equal(after.visible, true);
+    assert.equal(after.x, 120);
+    assert.equal(after.y, 64);
+});

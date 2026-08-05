@@ -215,6 +215,36 @@ launchers use this shared circular-control behavior. Their visibility and
 positions are managed in the same place as every other widget rather than by
 feature-specific screen coordinates.
 
+A `cornerSlot` default is right for a control that ships visible, because the
+slot it names is the slot it keeps. It is the wrong default for a family of
+controls that ship hidden: a slot is reserved by every instance that holds it,
+on screen or not, so a set of mostly-hidden launchers would leave the ones the
+user turns on separated by the gaps of the ones they did not. Give those a
+`defaultPlacement` region instead, where only visible widgets take up room, and
+keep `cornerSnapping` so any of them still docks into the corner model once
+dragged. `WindowLauncherWidgets` is the worked example.
+
+## Window launchers
+
+`WindowLauncherWidgets` (`src/modules/core/ui/WindowLauncherWidgets.js`) is a
+round button for each of Grid's windows — Cyberdeck, Objects, Inventory,
+Network, Space Map, Web Browser, Help, Party, Friends, Console — plus one for
+Screen Share. Every one of them starts hidden and is turned on individually
+from Cyberdeck → Settings → Widgets, or hidden again from its right-click menu.
+Their shared home is the `top-left` region, in the order listed above.
+
+A launcher does not call its window's own toggle. It fires the same input
+action the window's keybind fires, through `core.input.api.triggerAction()`,
+so the button and the key stay one path and a rebound or cleared key changes
+nothing about the button. `hasActionListeners()` answers whether anything would
+respond, which is how a launcher whose module is not loaded shows itself as
+unavailable rather than looking live and doing nothing. Screen Share is the
+exception: it opens a new share rather than toggling one window, so it calls
+`core.desktops.api.openShare()` and reports a refusal as a notification.
+
+Adding a window to the rail is one entry in `WINDOW_LAUNCHERS` — a key, label,
+icon token, and the input action it fires.
+
 ## Circular widget groups
 
 Bare widgets with `cornerSnapping` participate in launcher grouping by
@@ -276,3 +306,9 @@ Cyberdeck → Settings → Widgets.
   authoritative over the captured descriptor.
 - A real owner-module unload destroys its live instances and removes callable
   builders. A later reinstall may still reuse the user's saved layout.
+- A component that replaces its own instance against a fresh builder must call
+  `removeWidget(id, { preserveGroups: true })`. A plain removal treats the
+  widget as gone: if it is currently leading a launcher group, its members are
+  ungrouped *and persisted that way*, so the rebuild would permanently dissolve
+  a group the user built. Only a genuine removal should detach, which is why
+  that stays the default.

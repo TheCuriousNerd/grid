@@ -497,6 +497,36 @@ export class InputController {
         }
     }
 
+    /**
+     * Run an action's listeners without a key press, for on-screen controls
+     * that mean the same thing as the keybind. Going through the action rather
+     * than the owning module's own toggle keeps button and key on one path,
+     * and keeps working when the user has cleared the key entirely.
+     *
+     * Returns false when nothing is listening — the owning module is absent,
+     * or never bound the action — which is what a launcher reads to show
+     * itself as unavailable instead of doing nothing on click.
+     */
+    triggerAction(action, event = null) {
+        const callbacks = this.listeners.get(action);
+        if (!callbacks?.size) return false;
+        // onKeyDown dispatches through here too, so a listener that throws is
+        // contained the same way whichever end it came from, and never
+        // strands the listeners behind it.
+        for (const callback of [...callbacks]) {
+            try {
+                callback(event);
+            } catch (error) {
+                console.error(`[Input] Error in '${action}' listener:`, error);
+            }
+        }
+        return true;
+    }
+
+    hasActionListeners(action) {
+        return (this.listeners.get(action)?.size || 0) > 0;
+    }
+
     onRelease(action, callback) {
         if (typeof callback !== 'function') return;
         if (!this.releaseListeners.has(action)) {
@@ -760,11 +790,10 @@ export class InputController {
             // the same movement action compose correctly.
             this._composeAction(action);
 
-            // Trigger listeners
-            const callbacks = this.listeners.get(action);
-            if (callbacks) {
-                callbacks.forEach(cb => cb(event));
-            }
+            // The same dispatch an on-screen control gets, so a key and the
+            // button that stands in for it cannot drift apart — including in
+            // how a throwing listener is contained.
+            this.triggerAction(action, event);
         }
     }
 

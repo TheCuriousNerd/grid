@@ -11,6 +11,7 @@ import { FPSCounter } from './FPSCounter.js';
 import { PushToTalkWidget } from './PushToTalkWidget.js';
 import { FlatlandWidget } from './FlatlandWidget.js';
 import { MobileKeyboardWidget } from './MobileKeyboardWidget.js';
+import { WindowLauncherWidgets } from './WindowLauncherWidgets.js';
 import { ObjectsMenu } from './ObjectsMenu.js';
 import { HelpMenu } from './HelpMenu.js';
 import { WelcomeTour } from './WelcomeTour.js';
@@ -84,6 +85,11 @@ const CoreUI = {
 
         this.mobileKeyboardWidget = new MobileKeyboardWidget(grid, this.widgetManager);
         this.mobileKeyboardWidget.init();
+
+        // Registers its kinds before the windows they open exist; the buttons
+        // resolve their targets live and read as unavailable until then.
+        this.windowLaunchers = new WindowLauncherWidgets(grid, this.widgetManager);
+        this.windowLaunchers.init();
 
         this.spaceMap = new SpaceMap(grid, this.windowManager);
         this.spaceMap.init();
@@ -302,7 +308,8 @@ const CoreUI = {
             this.moduleActionsRegistry,
             this.settingsRegistry, this.helpRegistry, this.objectsMenu,
             this.worldInteractions, this.chatPanel, this.contextMenu,
-            this.spaceMap, this.mobileKeyboardWidget, this.flatlandWidget,
+            this.spaceMap, this.windowLaunchers, this.mobileKeyboardWidget,
+            this.flatlandWidget,
             this.pushToTalkWidget,
             this.fpsCounter, this.minimap,
             this.widgetManager, this.windowManager,
@@ -320,6 +327,7 @@ const CoreUI = {
         this.settingsRegistry = this.moduleActionsRegistry = null;
         this.worldInteractions = this.chatPanel = this.contextMenu = null;
         this.spaceMap = this.mobileKeyboardWidget = this.flatlandWidget = null;
+        this.windowLaunchers = null;
         this.pushToTalkWidget = null;
         this.fpsCounter = null;
         this.minimap = this.widgetManager = this.windowManager = null;
@@ -557,8 +565,10 @@ const CoreUI = {
             return this.widgetManager.listSummaries();
         },
 
-        removeWidget(id) {
-            return this.widgetManager.remove(id);
+        // Pass { preserveGroups: true } when replacing an instance against a
+        // fresh builder, so the rebuild cannot dissolve a group it leads.
+        removeWidget(id, options) {
+            return this.widgetManager.remove(id, options);
         },
 
         setWidgetVisible(id, visible) {

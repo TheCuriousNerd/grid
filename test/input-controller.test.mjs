@@ -9,7 +9,7 @@ import {
     keyboardEventTargetsEditableUI,
     keyboardEventTargetsInteractiveUI
 } from '../src/modules/core/input/InputController.js';
-import { readSavedLayout } from '../src/modules/core/input/index.js';
+import inputModule, { readSavedLayout } from '../src/modules/core/input/index.js';
 import { PartyHUD } from '../src/modules/core/ui/PartyHUD.js';
 
 class FakeWindow {
@@ -497,6 +497,103 @@ test('keyless actions leave with the module that registered them', (t) => {
         'a bound action still has a row without its registration');
 
     controller.dispose();
+});
+
+test('an action can be run without a key, and reports whether anything answered', (t) => {
+    const previousWindow = globalThis.window;
+    const previousDocument = globalThis.document;
+    const previousError = console.error;
+    const errors = [];
+    globalThis.window = new FakeWindow();
+    globalThis.document = { activeElement: target('BODY') };
+    console.error = (...args) => errors.push(args);
+    let controller = null;
+    t.after(() => {
+        controller?.dispose();
+        console.error = previousError;
+        if (previousWindow === undefined) delete globalThis.window;
+        else globalThis.window = previousWindow;
+        if (previousDocument === undefined) delete globalThis.document;
+        else globalThis.document = previousDocument;
+    });
+
+    controller = new InputController();
+    // Nothing is listening yet: on-screen controls read this as "the window
+    // this opens is not here", rather than looking live and doing nothing.
+    assert.equal(controller.hasActionListeners('toggleHelp'), false);
+    assert.equal(controller.triggerAction('toggleHelp'), false);
+
+    const seen = [];
+    controller.on('toggleHelp', (event) => seen.push(event));
+    assert.equal(controller.hasActionListeners('toggleHelp'), true);
+    assert.equal(controller.triggerAction('toggleHelp'), true);
+    assert.deepEqual(seen, [null], 'listeners are called with no keyboard event');
+
+    // A key is not required, and clearing one does not disarm the action for
+    // the button that stands in for it.
+    controller.bind('KeyH', 'toggleHelp');
+    controller.clearAction('toggleHelp');
+    assert.equal(controller.triggerAction('toggleHelp'), true);
+    assert.equal(seen.length, 2);
+
+    // One broken listener must not strand the others, exactly as for a key.
+    controller.on('toggleHelp', () => { throw new Error('boom'); });
+    let reached = 0;
+    controller.on('toggleHelp', () => reached++);
+    assert.equal(controller.triggerAction('toggleHelp'), true);
+    assert.equal(reached, 1);
+    assert.equal(errors.length, 1);
+
+    // "Exactly as for a key" has to be true, not just claimed: a real keydown
+    // dispatches through the same path, so a thrower cannot strand the
+    // listeners behind it there either, nor escape into the window handler.
+    // addBinding, not bind: the clear above is sticky by design, so bind()
+    // would decline to hand the key back.
+    controller.addBinding('KeyH', 'toggleHelp');
+    errors.length = 0;
+    assert.doesNotThrow(() => globalThis.window.dispatch('keydown',
+        { code: 'KeyH', target: target('BODY'), repeat: false }));
+    assert.equal(reached, 2, 'the listener after the thrower still ran');
+    assert.equal(errors.length, 1);
+});
+
+test('every core.input api method survives being called off the api object', async (t) => {
+    const previousWindow = globalThis.window;
+    const previousDocument = globalThis.document;
+    globalThis.window = new FakeWindow();
+    globalThis.document = { activeElement: target('BODY'), addEventListener() {}, removeEventListener() {} };
+    t.after(async () => {
+        await inputModule.onUnload?.({ modules: { off() {} } }, {});
+        if (previousWindow === undefined) delete globalThis.window;
+        else globalThis.window = previousWindow;
+        if (previousDocument === undefined) delete globalThis.document;
+        else globalThis.document = previousDocument;
+    });
+
+    const grid = { modules: { get: () => null, on() {}, off() {}, emit() {} } };
+    await inputModule.onLoad(grid, {});
+
+    // Callers hold `const input = grid.modules.get('core.input').api` and call
+    // through it, so `this` inside an api method is the api object, not the
+    // module. Every one of them reaches the controller through `this`, so an
+    // unbound method is a TypeError the first time anything uses it — which is
+    // a runtime crash, not a test failure, unless it is checked here.
+    const unbound = Object.entries(inputModule.api)
+        .filter(([, value]) => typeof value === 'function')
+        .filter(([, value]) => !value.name.startsWith('bound '))
+        .map(([name]) => name);
+    assert.deepEqual(unbound, [], 'every api method must be bound in onLoad');
+
+    // Not just bound in name: detached calls have to actually work.
+    const { triggerAction, hasActionListeners, on, getBindings } = inputModule.api;
+    assert.equal(hasActionListeners('toggleHelp'), false);
+    assert.equal(triggerAction('toggleHelp'), false);
+    let fired = 0;
+    on('toggleHelp', () => fired++);
+    assert.equal(hasActionListeners('toggleHelp'), true);
+    assert.equal(triggerAction('toggleHelp'), true);
+    assert.equal(fired, 1);
+    assert.ok(Array.isArray(getBindings()));
 });
 
 test('saved keybind layouts read both the legacy map and the cleared-action format', () => {
