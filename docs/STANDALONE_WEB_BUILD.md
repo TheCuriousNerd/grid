@@ -108,6 +108,16 @@ OPFS**.
    it runs from `file://` with full persistence. Space import/export files
    are the portability path between hosted instances and saved copies.
 
+## Switching modes from inside Grid
+
+Cyberdeck → System → Storage mode shows which mode this boot chose and
+offers the switch: **Go standalone** on a server-backed page, **Look for a
+Grid server** on a standalone one (hidden on a saved `file://` page, which
+has no address a server could answer on). The mode is chosen before the
+engine exists, so switching reloads Grid with the `?standalone` flag pinned
+or cleared and opens the other mode's profile picker — each mode keeps its
+own profiles and data, and space export/import moves worlds across.
+
 ## Known degradations in the saved single file
 
 `file://` cannot fetch sibling or remote files, so inside a saved
