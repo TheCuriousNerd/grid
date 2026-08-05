@@ -369,7 +369,7 @@ specifications and intentionally describe more than the current runtime.
 | [Icon System](./docs/ICONS.md) | Current runtime | Semantic icon names, `grid:` tokens, the in-app Icon Reference, regeneration |
 | [Module Hot Loading & Hooks](./docs/HOT_RELOAD.md) | Current runtime | Lifecycle, contexts, hooks, external modules, HMR |
 | [Console Commands](./docs/CONSOLE_COMMANDS.md) | Current runtime | Built-in commands and extension command registration |
-| [Standalone Web Build](./docs/STANDALONE_WEB_BUILD.md) | Partly implemented | Serverless static hosting with in-browser (IndexedDB) storage; planned single-file offline variant |
+| [Standalone Web Build](./docs/STANDALONE_WEB_BUILD.md) | Current runtime | Serverless static hosting with in-browser (IndexedDB) storage, plus the single-file offline `grid.html` |
 | [Smoke Tests](./docs/SMOKE_TESTS.md) | Current runtime | Fast server/WebSocket validation and targeted test map |
 | [Extension API](./docs/EXTENSION_API.md) | Mixed | Current runtime module surface and compatibility-first authoring first; historical planned API afterward |
 | [Module System](./docs/MODULE_SYSTEM.md) | Mixed specification | Implemented runtime status plus the broader architecture design |

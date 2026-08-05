@@ -1,10 +1,10 @@
 # Standalone Web Build
 
-Status: phase 1 (storage) implemented; phases 2-3 planned. This document
-describes the serverless build of
-Grid: `dist/` hosted by any static HTTP server, with the client running fully
-on the visitor's machine, and a single-file variant that keeps working when
-saved locally and opened from `file://`.
+Status: implemented. This document describes the serverless build of Grid:
+`dist/` hosted by any static HTTP server, with the client running fully on
+the visitor's machine, and a single-file variant that keeps working when
+saved locally and opened from `file://`. Build both with `npm run build:web`;
+run the backend/detection tests with `npm run test:standalone`.
 
 ## Goal
 
@@ -89,10 +89,36 @@ OPFS**.
    the flow was verified end to end against `python3 -m http.server` serving
    `dist/`: gate → profile vault → engine ready → save/blob → reload →
    unlock → data intact.
-2. **Standalone capability flag** — pending: suppress Network/Update/Feedback
-   and add-on surfaces when `window.gridStandalone` is set; fix the API-base
-   and WS-URL same-origin bugs.
-3. **`build:web` target** — pending: the normal `dist/` for static hosting
-   plus a single-file `grid.html` for the save-and-carry story. Space
-   import/export files are the portability path between hosted instances and
-   saved copies.
+2. **Standalone surface stand-down** — implemented. `isStandaloneRuntime()`
+   (`src/core/serverEndpoint.js`) reads the boot flag `main.js` sets.
+   NetworkManager neither dials nor reconnects; it reports a `standalone`
+   status that the Network panel and status widget explain, and manual
+   retry/direct-peer answers name the reason. UpdateManager answers
+   status/check/apply locally as an unsupported channel (`reason:
+   'standalone'`) so the console command and Cyberdeck System section degrade
+   like an unsupported install; FeedbackManager reports the disabled shape
+   the server sends when no transport is configured. Same-origin API bases
+   now resolve against the page's directory, so a subpath static or proxied
+   host addresses `/grid/api/...` instead of the origin root.
+3. **`build:web` target** — implemented. `npm run build:web`
+   (`scripts/build-web.mjs`) produces the normal `dist/` for static hosting
+   plus `dist/grid.html`: a second Vite pass with `inlineDynamicImports`
+   folds the dynamic pdf.js chunk into one bundle, which is then inlined into
+   a single self-contained page. Save it (or download it from the host) and
+   it runs from `file://` with full persistence. Space import/export files
+   are the portability path between hosted instances and saved copies.
+
+## Known degradations in the saved single file
+
+`file://` cannot fetch sibling or remote files, so inside a saved
+`grid.html`:
+
+- Draco/Basis-compressed models cannot load their wasm decoders
+  (uncompressed glTF/GLB and all blob-stored media work).
+- pdf.js falls back to its main-thread path and cannot fetch cmaps, standard
+  fonts, or wasm image decoders; exotic PDFs may render incompletely.
+- Installing external modules by URL needs the module host to allow
+  cross-origin fetches from a `null` origin.
+
+None of these apply to the hosted `dist/` form, where the same assets are
+served alongside the bundle.
