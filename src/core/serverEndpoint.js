@@ -101,17 +101,32 @@ export function resolveServerEndpoint(location = globalThis.location, saved = {}
     };
 }
 
-// Base URL for a server API prefix. Returns a root-relative path behind a
-// proxy, an absolute loopback URL otherwise; both interpolate the same way at
-// call sites.
+// Base URL for a server API prefix. Behind a proxy this is a path on the
+// page's own origin, resolved against the page's directory — identical to the
+// old root-relative answer for the supported root-fronting proxies, and
+// correct when an operator serves the bundle under a subpath (the built
+// assets already resolve relatively via base './'). Loopback pages get an
+// absolute URL naming the server port; both interpolate the same way at call
+// sites.
 export function resolveServerApiBase(prefix, location = globalThis.location) {
     const endpoint = resolveServerEndpoint(location);
-    if (endpoint.sameOrigin) return prefix;
+    if (endpoint.sameOrigin) {
+        const directory = (location?.pathname || '/').replace(/[^/]*$/, '');
+        return `${directory.replace(/\/$/, '')}${prefix}`;
+    }
     return `${endpoint.httpProtocol}//${endpoint.host}:${endpoint.port}${prefix}`;
 }
 
 export function resolveStorageApiBase(location = globalThis.location) {
     return resolveServerApiBase('/api/storage', location);
+}
+
+// Whether this boot chose in-browser storage. main.js sets the flag before
+// the engine exists, so every module constructed afterwards can read it
+// synchronously; server-only surfaces (network, update, feedback) use it to
+// stand down instead of fetching endpoints that do not exist here.
+export function isStandaloneRuntime() {
+    return globalThis.window?.gridStandalone === true;
 }
 
 // Whether this page should use in-browser (IndexedDB) storage instead of a

@@ -1,4 +1,4 @@
-import { resolveServerApiBase } from '../../../core/serverEndpoint.js';
+import { isStandaloneRuntime, resolveServerApiBase } from '../../../core/serverEndpoint.js';
 
 // How long after boot the first automatic check waits. Boot competes for the
 // network with space restore and presence; an update check is never urgent.
@@ -68,7 +68,20 @@ export class UpdateManager {
         return await response.json();
     }
 
+    // A standalone page has no update service; the answer is shaped like the
+    // server's own "unsupported" result so the console command and the
+    // Cyberdeck System section degrade the same way they do on an
+    // unsupported install, just with a reason they can name.
+    _standaloneStatus() {
+        return {
+            supported: false,
+            reason: 'standalone',
+            detail: 'This Grid runs standalone from its web page; new versions come from the site that hosts it.'
+        };
+    }
+
     async getStatus() {
+        if (isStandaloneRuntime()) return this._standaloneStatus();
         return await this._fetch('/status');
     }
 
@@ -93,6 +106,7 @@ export class UpdateManager {
     // Release checks may still authenticate without one, through GH_TOKEN in
     // the environment or the committed pre-public default.
     async isGithubTokenStored() {
+        if (isStandaloneRuntime()) return false;
         const response = await fetch(this.appSettingsUrl, { signal: this.ctx.signal });
         if (!response.ok) throw new Error(`App settings unavailable (${response.status})`);
         return (await response.json())?.githubTokenConfigured === true;
@@ -103,6 +117,9 @@ export class UpdateManager {
     // remote or mobile renderer gets a 403 surfaced as the thrown error; the
     // response never echoes the token, only whether one is now configured.
     async setGithubToken(token) {
+        if (isStandaloneRuntime()) {
+            throw new Error('A standalone page has no machine-wide settings to store a token in');
+        }
         const response = await fetch(this.appSettingsUrl, {
             method: 'PUT',
             headers: { 'Content-Type': 'application/json' },
@@ -120,6 +137,9 @@ export class UpdateManager {
     }
 
     async check(channel = this.getChannel()) {
+        if (isStandaloneRuntime()) {
+            return { ...this._standaloneStatus(), channel: CHANNEL_TO_WIRE[channel] || 'auto' };
+        }
         const result = await this._fetch('/check', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
@@ -156,6 +176,7 @@ export class UpdateManager {
     // Starts an update and resolves with the finished job (or the refusal).
     // The server applies commits/install/build on its own; this only polls.
     async apply({ onProgress = null } = {}) {
+        if (isStandaloneRuntime()) return { started: false, ...this._standaloneStatus() };
         if (this.applying) return { started: false, busy: 'updating' };
         this.applying = true;
         try {
@@ -321,6 +342,9 @@ export class UpdateManager {
     // --- Presentation helpers --------------------------------------------
 
     describeStatus(status) {
+        if (status?.reason === 'standalone') {
+            return status.detail || 'This Grid runs standalone from its web page; there is no update service.';
+        }
         const lines = [];
         const pref = this.getChannel();
         const resolved = pref === 'auto' ? (status?.defaultChannel || 'source') : CHANNEL_TO_WIRE[pref];
