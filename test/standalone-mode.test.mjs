@@ -133,6 +133,23 @@ test('standaloneModeUrl pins or clears the flag and keeps other coordinates', ()
         'http://localhost:5173/?serverPort=313');
 });
 
+test('standaloneModeUrl strips one-shot launch parameters', () => {
+    // A --guest window's flag survives ordinary reloads by design, but a mode
+    // switch promises the other mode's profile picker — replaying it would
+    // silently mint the target mode's guest profile. profileAction and
+    // discoverable are spent boot instructions and must not replay either.
+    assert.equal(
+        standaloneModeUrl(true, {
+            href: 'http://localhost:312/?guest=1&discoverable=0&profileAction=create&profile=b'
+        }),
+        'http://localhost:312/?profile=b&standalone=1');
+    assert.equal(
+        standaloneModeUrl(false, {
+            href: 'https://pages.example/grid/?standalone=1&guest=1'
+        }),
+        'https://pages.example/grid/');
+});
+
 test('a proxied subpath page resolves the API beside the bundle, not at the root', () => {
     assert.equal(resolveServerApiBase('/api/storage', at('https://proxy.example/')),
         '/api/storage');
