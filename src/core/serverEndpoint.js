@@ -113,3 +113,52 @@ export function resolveServerApiBase(prefix, location = globalThis.location) {
 export function resolveStorageApiBase(location = globalThis.location) {
     return resolveServerApiBase('/api/storage', location);
 }
+
+// Whether this page should use in-browser (IndexedDB) storage instead of a
+// Grid server. 'local' and 'server' are decided; 'auto' means probe with
+// detectGridServer. Explicit ?serverHost/Port/Protocol coordinates always mean
+// a server: the two-instance testing recipe must fail loudly when its target
+// is down rather than silently booting a divergent standalone world.
+export function resolveStandalonePreference(location = globalThis.location) {
+    const params = new URLSearchParams(location?.search || '');
+    const requested = params.get('standalone');
+    if (requested === '1' || requested === 'true') return 'local';
+    if (requested === '0' || requested === 'false') return 'server';
+    if (params.get('serverHost') || params.get('serverPort') || params.get('serverProtocol')) {
+        return 'server';
+    }
+    // A non-http(s) page (file://, a saved copy) has no origin a server could
+    // answer on.
+    const protocol = location?.protocol || '';
+    if (protocol !== 'http:' && protocol !== 'https:') return 'local';
+    return 'auto';
+}
+
+// True when something that speaks the Grid API answers at the resolved
+// endpoint. A static host fronting only the bundle answers /api/app-settings
+// with its 404 page (or the SPA's HTML), never with Grid's JSON — so require
+// a JSON body carrying either the settings shape or a structured Grid error
+// (a reachable server may still deny a remote renderer with one).
+export async function detectGridServer(location = globalThis.location, {
+    fetchImpl = globalThis.fetch,
+    timeoutMs = 4000
+} = {}) {
+    const url = resolveServerApiBase('/api/app-settings', location);
+    const controller = typeof AbortController === 'function' ? new AbortController() : null;
+    const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+    try {
+        const response = await fetchImpl(url, {
+            cache: 'no-store',
+            ...(controller ? { signal: controller.signal } : {})
+        });
+        const contentType = response.headers?.get?.('content-type') || '';
+        if (!contentType.includes('application/json')) return false;
+        const payload = await response.json().catch(() => null);
+        if (!payload || typeof payload !== 'object') return false;
+        return typeof payload.mobileAccess === 'boolean' || typeof payload.error === 'string';
+    } catch {
+        return false;
+    } finally {
+        if (timer) clearTimeout(timer);
+    }
+}

@@ -109,6 +109,7 @@ npm run test:physics    # Spatial queries, fixed physics, controllers, component
 npm run test:navigation # Navigation mesh, agents, perception, behavior trees
 npm run test:input      # Input controller
 npm run test:remote     # Remote-origin and loopback access guards
+npm run test:standalone # In-browser (IndexedDB) storage backends and server detection
 npm run test:camera     # Camera FOV and third-person behavior
 npm run test:voice      # Voice transmission modes, devices, and levels
 npm run test:profiles   # Profile vault and signed chat

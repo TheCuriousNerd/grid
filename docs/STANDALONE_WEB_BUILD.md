@@ -1,6 +1,7 @@
 # Standalone Web Build
 
-Status: design + in progress. This document describes the serverless build of
+Status: phase 1 (storage) implemented; phases 2-3 planned. This document
+describes the serverless build of
 Grid: `dist/` hosted by any static HTTP server, with the client running fully
 on the visitor's machine, and a single-file variant that keeps working when
 saved locally and opened from `file://`.
@@ -72,14 +73,26 @@ OPFS**.
 
 ## Plan
 
-1. **Local storage backend (IndexedDB)** — implement the `ProfileTransport`
-   interface and a StorageManager document/blob backend on IndexedDB;
-   `getBlobUrl()` returns `URL.createObjectURL` object URLs. Backend selected
-   by runtime probe (server reachable → HTTP, otherwise local) with an
-   explicit `?standalone=1` override.
-2. **Standalone capability flag** — suppress Network/Update/Feedback/add-on
-   surfaces when no server is present; fix the API-base and WS-URL
-   same-origin bugs.
-3. **`build:web` target** — the normal `dist/` for static hosting plus a
-   single-file `grid.html` for the save-and-carry story. Space import/export
-   files are the portability path between hosted instances and saved copies.
+1. **Local storage backend (IndexedDB)** — implemented. `LocalGridStore`
+   (`src/core/LocalGridStore.js`) mirrors the `/api/storage` response shapes
+   over IndexedDB: documents, content-addressed blobs (SHA-256 verified with
+   `hash-wasm`), partial transfers, GC/cleanup/stats, and synchronous
+   `getBlobUrl()` object URLs minted from a warmed blob-handle cache.
+   `LocalProfileTransport` (`src/profiles/LocalProfileTransport.js`) is the
+   matching `ProfileTransport`; it deliberately omits the app-settings methods
+   so the gate hides machine-wide switches that belong to a Node server.
+   Selection happens in `main.js` before the engine exists: `?standalone=1`
+   forces local, explicit `?serverHost/Port/Protocol` force a server, a
+   non-http(s) page is local, and otherwise `detectGridServer()`
+   (`src/core/serverEndpoint.js`) probes `/api/app-settings` for a Grid JSON
+   answer. `npm run test:standalone` covers the backends and detection;
+   the flow was verified end to end against `python3 -m http.server` serving
+   `dist/`: gate → profile vault → engine ready → save/blob → reload →
+   unlock → data intact.
+2. **Standalone capability flag** — pending: suppress Network/Update/Feedback
+   and add-on surfaces when `window.gridStandalone` is set; fix the API-base
+   and WS-URL same-origin bugs.
+3. **`build:web` target** — pending: the normal `dist/` for static hosting
+   plus a single-file `grid.html` for the save-and-carry story. Space
+   import/export files are the portability path between hosted instances and
+   saved copies.
