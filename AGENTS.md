@@ -87,6 +87,7 @@ npm run dev             # Vite renderer only, http://localhost:5173
 npm run server          # Express/WebSocket/P2P server, starts at port 312
 npm run dev:full        # Server + Vite; normal browser development mode
 npm run serve:remote    # Build + serve renderer/API/WS on one proxy-ready origin
+npm run build:web       # dist/ for any static host + single-file dist/grid.html
 npm run electron        # Vite + Electron + embedded server; renderer HMR enabled
 npm run mvp             # Electron with DEV_LOCAL_DATA=true (repo-local grid_data)
 
@@ -109,6 +110,7 @@ npm run test:physics    # Spatial queries, fixed physics, controllers, component
 npm run test:navigation # Navigation mesh, agents, perception, behavior trees
 npm run test:input      # Input controller
 npm run test:remote     # Remote-origin and loopback access guards
+npm run test:standalone # In-browser (IndexedDB) storage backends and server detection
 npm run test:camera     # Camera FOV and third-person behavior
 npm run test:voice      # Voice transmission modes, devices, and levels
 npm run test:profiles   # Profile vault and signed chat
@@ -1235,6 +1237,7 @@ Choose tests based on the changed surface, and report what was not exercised.
 | Server/network transport | `npm run test:network` and `npm run smoke:test`; signed identify, exact-id/key-fallback routing, relayed-proof rejection, mesh heartbeat/redial, and targeted WebSocket behavior |
 | Storage/reference/recovery | `npm run test:storage` and `npm run smoke:test`; document/blob/partial APIs plus native-token/search authority and cancellation |
 | Self-contained server add-on | `npm run test:addons`; exact-route/trusted-origin activation, bounded waiters, failure closure, socket separation, and awaited shutdown |
+| Standalone/static-host storage | `npm run test:standalone`; document/blob/partial parity against the server shapes, profile vault round-trip on the local transport, standalone preference/probe decisions, and the server-only surfaces standing down |
 | Remote access/origin guards | `npm run test:remote`; confirm a LAN client is still refused the bundle, storage API, CA download, and WebSocket upgrade — including one forging an allowlisted `Host` — with Mobile access off; with it on, verify a trusted direct TLS handshake, HTTPS storage, `wss://`, stable CA across restart, and that a remote client still cannot write `/api/app-settings` |
 | Touch/input | `npm run test:input`; on a coarse-pointer viewport drive joystick, look, and edge altitude, and confirm release clears every held action; long-press an object and empty ground for both context menus; double-tap empty space into interact mode, drag an object and box-select, and swap modes mid-drag |
 | Module lifecycle/registry | `npm run test:modules`; reload self plus `core.network`, `core.ui`, `core.scene`, `core.entities`; unload and disable/enable |

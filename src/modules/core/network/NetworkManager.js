@@ -1,4 +1,4 @@
-import { resolveServerEndpoint } from '../../../core/serverEndpoint.js';
+import { isStandaloneRuntime, resolveServerEndpoint } from '../../../core/serverEndpoint.js';
 import { NetworkPanel } from '../ui/NetworkPanel.js';
 
 const IDENTIFY_FALLBACK_MS = 750;
@@ -257,7 +257,14 @@ export class NetworkManager {
         // Load blocked peers
         await this._loadBlockedPeers();
 
-        this._connect();
+        // A standalone page has no Grid server to dial: opening the socket
+        // would only feed the reconnect loop forever. The panel still opens
+        // so the state is explained rather than looking broken.
+        if (isStandaloneRuntime()) {
+            this._setStatus('standalone', { skipHealth: true });
+        } else {
+            this._connect();
+        }
         this.panelUI = new NetworkPanel(this);
         this.panelUI.init();
         this._wireVoiceQuality();
@@ -1166,6 +1173,10 @@ export class NetworkManager {
     }
 
     _scheduleReconnect(reason = 'unknown') {
+        if (isStandaloneRuntime()) {
+            this._setStatus('standalone', { skipHealth: true });
+            return;
+        }
         if (this.reconnectTimer) {
             clearTimeout(this.reconnectTimer);
         }
@@ -1185,6 +1196,12 @@ export class NetworkManager {
     }
 
     retryConnection() {
+        if (isStandaloneRuntime()) {
+            this._logDiagnostic('manual-retry-skipped', {
+                message: 'Standalone page: there is no Grid server to connect to'
+            });
+            return false;
+        }
         const closedState = globalThis.WebSocket?.CLOSED ?? 3;
         if (this.ws && this.ws.readyState !== closedState) {
             this._logDiagnostic('manual-retry-skipped', {
@@ -1203,6 +1220,12 @@ export class NetworkManager {
     }
 
     async connectDirectPeer(address) {
+        if (isStandaloneRuntime()) {
+            this._logDiagnostic('direct-connect-failed', {
+                message: 'Standalone page: peer connections need a Grid server', address
+            });
+            throw new Error('This Grid runs standalone in your browser; connecting to peers needs the Grid app or server');
+        }
         const endpoint = this.connectionEndpoint || this._resolveServerEndpoint();
         const url = new URL(endpoint.url);
         url.protocol = endpoint.protocol === 'wss' ? 'https:' : 'http:';

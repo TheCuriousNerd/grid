@@ -1,4 +1,4 @@
-import { resolveServerApiBase } from '../../../core/serverEndpoint.js';
+import { isStandaloneRuntime, resolveServerApiBase } from '../../../core/serverEndpoint.js';
 import { openOutboundLink } from '../ui/OutboundLinks.js';
 
 export function combineAbortSignals(...values) {
@@ -70,6 +70,20 @@ export class FeedbackManager {
 
     async getStatus({ signal = null, refresh = false } = {}) {
         if (this.lastStatus && !refresh) return this.lastStatus;
+        // The relay lives on the Grid server; a standalone page reports the
+        // same disabled shape the server does when no transport is configured,
+        // so the panel's "not configured" notice explains the state.
+        if (isStandaloneRuntime()) {
+            this.lastStatus = {
+                enabled: false,
+                mode: null,
+                standalone: true,
+                repositoryUrl: null,
+                repositoryPrivate: true,
+                limits: {}
+            };
+            return this.lastStatus;
+        }
         this.lastStatus = await this._fetch('/status', {}, signal);
         return this.lastStatus;
     }
@@ -92,6 +106,9 @@ export class FeedbackManager {
     }
 
     async submit(fields, { signal = null } = {}) {
+        if (isStandaloneRuntime()) {
+            throw new Error('Sending feedback needs a Grid server; this page runs standalone');
+        }
         return await this._fetch('', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
