@@ -47,6 +47,7 @@ import {
 } from '../permissions/PermissionManager.js';
 import { getFirstPersonCameraHeight } from '../scene/index.js';
 import {
+    MODEL_UP_AXES,
     applyModelOrientationToEntity,
     getModelOrientationCorrection,
     getPortableModelUpAxis,
@@ -208,7 +209,14 @@ export function normalizeFileViewerTarget(target) {
             hash,
             name,
             size: Number.isFinite(size) && size >= 0 ? Math.floor(size) : 0,
-            mimeType: resolveMimeType(file.mimeType, name)
+            mimeType: resolveMimeType(file.mimeType, name),
+            // An explicit up-axis is what tells the model preview to correct
+            // asset space. Absent means "legacy" — the preview then falls back
+            // to the entity's own world rotation — so an unknown value must
+            // stay absent rather than normalizing into an explicit 'auto'.
+            ...(MODEL_UP_AXES.includes(file.modelUpAxis)
+                ? { modelUpAxis: file.modelUpAxis }
+                : {})
         }
     };
 }
