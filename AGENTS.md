@@ -745,10 +745,17 @@ time:
   capability for, and the bytes are filed under that layer's space key
   (`owned` for a layer you own, which is also what keeps cache cleanup off
   them). Standing in a layer still takes priority: the rendered layer drains
-  first, and background-layer traffic never holds more than
-  `MAX_BACKGROUND_AUTO_DOWNLOADS` of the shared `MAX_CONCURRENT_AUTO_DOWNLOADS`
-  slots, so walking into a layer finds capacity instead of a backlog. The
-  parked-wait sweep applies the same order and reservation. Retention follows
+  first, and background traffic holds at most `MAX_BACKGROUND_AUTO_DOWNLOADS`
+  of the shared `MAX_CONCURRENT_AUTO_DOWNLOADS` slots. Admission control is not
+  enough on its own, because a download is classified by the layer its file is
+  in — leaving a layer turns transfers that are already running into background
+  ones, still holding their slots. So when foreground work is waiting and
+  background downloads have outstayed `MAX_BACKGROUND_DOWNLOADS_UNDER_DEMAND`
+  (the reservation proper, which may be zero), the newest yields: it pauses,
+  keeping its durable partial, and goes back on the queue to resume later.
+  Only automatic downloads yield — one the user asked for by name is never
+  demoted for walking somewhere. The parked-wait sweep applies the same order,
+  reservation, and yield. Retention follows
   the same widening — `clearOldRemoteData` keeps every loaded layer's hashes
   via `_collectLoadedSpaceFileManifests` — while authorization deliberately
   keeps using the narrower current-space collector.
