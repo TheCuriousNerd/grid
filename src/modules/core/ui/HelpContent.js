@@ -66,6 +66,7 @@ function buildControlsPage(grid) {
         toggleFriends: 'Friends window (list, requests, blocked)',
         toggleParty: 'Party list',
         toggleNetworkPanel: 'Network panel',
+        toggleBrowser: 'Web browser window',
         toggleConsole: 'Console',
         pushToTalk: 'Push to talk (hold) — no key by default'
     };
@@ -577,6 +578,7 @@ const BUILT_IN_HELP_PAGES = [
                 <tr><td class="help-keys-cell"><kbd>F</kbd></td><td>Friends list</td></tr>
                 <tr><td class="help-keys-cell"><kbd>P</kbd></td><td>Party window</td></tr>
                 <tr><td class="help-keys-cell"><kbd>N</kbd></td><td>Network panel</td></tr>
+                <tr><td class="help-keys-cell"><kbd>B</kbd></td><td>Web browser</td></tr>
                 <tr><td class="help-keys-cell"><kbd>\`</kbd></td><td>Console</td></tr>
             </table>
         `
