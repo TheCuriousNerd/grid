@@ -6,6 +6,7 @@ import {
 } from '../ui/ComponentEditor.js';
 import { captureScrollOffsets } from '../ui/ScrollPreservation.js';
 import { setGridIcon } from '../ui/icons/GridIcon.js';
+import { enableTabStripWheelScroll } from '../ui/TabStripScroll.js';
 
 export const COMPONENT_LIST_WINDOW_KIND = 'component-list';
 const STYLE_ID = 'component-list-window-styles';
@@ -233,6 +234,7 @@ export class ComponentListWindow {
         tabs.className = 'cl-tabs';
         tabs.setAttribute('role', 'tablist');
         tabs.setAttribute('aria-label', 'Component sources');
+        enableTabStripWheelScroll(tabs);
         const builtInTab = document.createElement('button');
         builtInTab.type = 'button';
         builtInTab.className = 'cl-tab';
@@ -544,7 +546,7 @@ export class ComponentListWindow {
         style.id = STYLE_ID;
         style.textContent = `
             .component-list-window{height:100%;box-sizing:border-box;display:flex;flex-direction:column;gap:9px;color:#e5e7eb;font:12px/1.4 Inter,system-ui,sans-serif}
-            .cl-tabs{display:flex;gap:4px;border-bottom:1px solid rgba(255,255,255,.1)}.cl-tab{border:0;border-bottom:2px solid transparent;background:transparent;color:#94a3b8;padding:7px 10px;font:inherit;cursor:pointer}.cl-tab:hover{color:#e2e8f0}.cl-tab.active{border-bottom-color:#818cf8;color:#f8fafc;background:rgba(99,102,241,.1)}.cl-tab:focus-visible{outline:2px solid rgba(129,140,248,.65);outline-offset:-2px}
+            .cl-tabs{display:flex;gap:4px;border-bottom:1px solid rgba(255,255,255,.1);overflow-x:auto;scrollbar-width:thin;scrollbar-color:#555 transparent}.cl-tabs::-webkit-scrollbar{height:4px}.cl-tabs::-webkit-scrollbar-thumb{background:#555;border-radius:2px}.cl-tab{flex:0 0 auto;white-space:nowrap;border:0;border-bottom:2px solid transparent;background:transparent;color:#94a3b8;padding:7px 10px;font:inherit;cursor:pointer}.cl-tab:hover{color:#e2e8f0}.cl-tab.active{border-bottom-color:#818cf8;color:#f8fafc;background:rgba(99,102,241,.1)}.cl-tab:focus-visible{outline:2px solid rgba(129,140,248,.65);outline-offset:-2px}
             .cl-controls{display:grid;grid-template-columns:minmax(180px,1fr) auto auto;gap:7px;align-items:center;position:sticky;top:0;z-index:2;background:rgba(20,20,30,.98);padding-bottom:8px;border-bottom:1px solid rgba(255,255,255,.1)}
             .cl-search{box-sizing:border-box;width:100%;border:1px solid rgba(255,255,255,.16);border-radius:6px;background:#111827;color:#f8fafc;padding:7px 9px;font:inherit}.cl-search:focus{outline:2px solid rgba(129,140,248,.55);outline-offset:1px}
             .cl-lock{display:flex;align-items:center;gap:5px;color:#cbd5e1;white-space:nowrap}.cl-lock input,.cl-enabled input{accent-color:#6366f1}
