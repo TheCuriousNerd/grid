@@ -1,3 +1,4 @@
+import { getActiveLocalGridStore } from '../../../core/LocalGridStore.js';
 import { resolveStorageApiBase } from '../../../core/serverEndpoint.js';
 
 // Inventory, object templates and world saves are stored one document per user
@@ -95,6 +96,11 @@ export class StorageManager {
         // both the bundle and /api on one origin and gets relative URLs.
         this.apiBase = resolveStorageApiBase(window.location);
 
+        // Standalone (no Grid server): main.js activated the in-browser store
+        // before the engine was constructed, so adopting it here is
+        // synchronous. Null means every physical operation goes over HTTP.
+        this._local = getActiveLocalGridStore();
+
         // User settings are stored as one JSON document. Serialize every
         // read/merge/write transaction so independent callers cannot read the
         // same stale snapshot and overwrite one another's changes.
@@ -168,6 +174,7 @@ export class StorageManager {
     // --- File Storage (Server API) ---
 
     async _savePhysicalFile(filename, content) {
+        if (this._local) return await this._local.saveDocument(filename, content);
         try {
             const response = await fetch(`${this.apiBase}/save`, {
                 method: 'POST',
@@ -190,6 +197,7 @@ export class StorageManager {
     // what it read and writes the whole file back must not confuse them — the
     // second one means writing its defaults over data it simply could not see.
     async _readPhysicalFileResult(filename) {
+        if (this._local) return await this._local.readDocumentResult(filename);
         try {
             const response = await fetch(`${this.apiBase}/load/${encodeURIComponent(filename)}`);
             if (response.status === 404) return { ok: true, content: null };
@@ -206,6 +214,7 @@ export class StorageManager {
     }
 
     async _deletePhysicalFile(filename) {
+        if (this._local) return await this._local.deleteDocument(filename);
         try {
             const response = await fetch(`${this.apiBase}/file/${encodeURIComponent(filename)}`, {
                 method: 'DELETE'
@@ -223,6 +232,7 @@ export class StorageManager {
     }
 
     async _listPhysicalFiles() {
+        if (this._local) return await this._local.listDocuments();
         try {
             const response = await fetch(`${this.apiBase}/list`);
             if (!response.ok) throw new Error(`Storage returned ${response.status}`);
@@ -434,6 +444,7 @@ export class StorageManager {
             onProgress = meta;
             meta = {};
         }
+        if (this._local) return await this._local.storeBlob(blob, meta, onProgress, signal);
         try {
             return await this._uploadRaw(
                 `${this.apiBase}/blob`,
@@ -455,6 +466,7 @@ export class StorageManager {
             onProgress = meta;
             meta = {};
         }
+        if (this._local) return await this._local.saveBlob(hash, blob, meta, onProgress, signal);
         try {
             await this._uploadRaw(
                 `${this.apiBase}/blob/${hash}`,
@@ -670,6 +682,8 @@ export class StorageManager {
 
     async getMissingFileSearch(jobId) {
         if (typeof jobId !== 'string' || jobId.length < 1 || jobId.length > 128) return null;
+        // Recovery jobs run inside the desktop app's embedded backend.
+        if (this._local) return null;
         try {
             const response = await fetch(
                 `${this.apiBase}/recovery/jobs/${encodeURIComponent(jobId)}`);
@@ -683,6 +697,7 @@ export class StorageManager {
 
     async cancelMissingFileSearch(jobId) {
         if (typeof jobId !== 'string' || jobId.length < 1 || jobId.length > 128) return false;
+        if (this._local) return false;
         try {
             const response = await fetch(
                 `${this.apiBase}/recovery/jobs/${encodeURIComponent(jobId)}`,
@@ -697,6 +712,7 @@ export class StorageManager {
     }
 
     async loadBlob(hash) {
+        if (this._local) return await this._local.loadBlob(hash);
         try {
             // Blob availability can change after recovery, a peer transfer, or
             // a retained-source revalidation. A cached 404/410 must never hide
@@ -713,6 +729,7 @@ export class StorageManager {
     }
 
     async hasBlob(hash) {
+        if (this._local) return await this._local.hasBlob(hash);
         try {
             const response = await fetch(`${this.apiBase}/blob/${hash}`, {
                 method: 'HEAD',
@@ -728,6 +745,7 @@ export class StorageManager {
         if (typeof hash !== 'string' || !/^[a-f0-9]{64}$/.test(hash)) {
             return { storageKind: 'missing', available: false, referenced: false, broken: false };
         }
+        if (this._local) return await this._local.getBlobStatus(hash);
         try {
             const query = verifyReference ? '' : '?passive=1';
             const response = await fetch(`${this.apiBase}/blob/${hash}/status${query}`, {
@@ -742,6 +760,7 @@ export class StorageManager {
 
     async revalidateBlobReference(hash) {
         if (typeof hash !== 'string' || !/^[a-f0-9]{64}$/.test(hash)) return null;
+        if (this._local) return await this._local.revalidateBlobReference(hash);
         try {
             const response = await fetch(`${this.apiBase}/blob/${hash}/revalidate`, {
                 method: 'POST'
@@ -757,6 +776,7 @@ export class StorageManager {
         if (typeof hash !== 'string' || !/^[a-f0-9]{64}$/.test(hash)) {
             return { success: false, deleted: false, error: 'Invalid hash' };
         }
+        if (this._local) return await this._local.deleteBlob(hash, this.profileId || null);
         try {
             const headers = this.profileId
                 ? { 'X-Grid-Profile-Id': this.profileId }
@@ -790,6 +810,9 @@ export class StorageManager {
 
     getBlobUrl(hash, { downloadName = null, preview = false, mimeType = null } = {}) {
         if (typeof hash !== 'string' || !/^[a-f0-9]{64}$/.test(hash)) return null;
+        // Standalone media sources are object URLs minted from the warmed
+        // blob-handle cache, so this stays synchronous in both backends.
+        if (this._local) return this._local.getBlobUrl(hash, { mimeType });
         const params = new URLSearchParams();
         params.set('gridBlob', BLOB_URL_CACHE_REVISION);
         if (typeof downloadName === 'string' && downloadName.length > 0) {
@@ -810,6 +833,7 @@ export class StorageManager {
         if (end === start) {
             return await this.hasBlob(hash) ? new Blob([]) : null;
         }
+        if (this._local) return await this._local.loadBlobRange(hash, start, end);
         try {
             const response = await fetch(`${this.apiBase}/blob/${hash}`, {
                 cache: 'no-store',
@@ -824,6 +848,7 @@ export class StorageManager {
     }
 
     async gcBlobs(keepHashes, { rollback = [] } = {}) {
+        if (this._local) return await this._local.gcBlobs(keepHashes, { rollback });
         try {
             const response = await fetch(`${this.apiBase}/blobs/gc`, {
                 method: 'POST',
@@ -839,6 +864,7 @@ export class StorageManager {
     }
 
     async getBlobStats({ details = false, verifyReferences = false } = {}) {
+        if (this._local) return await this._local.getBlobStats({ details });
         try {
             const query = new URLSearchParams();
             if (details) query.set('details', '1');
@@ -854,6 +880,7 @@ export class StorageManager {
     }
 
     async getBlobSize(hash) {
+        if (this._local) return await this._local.getBlobSize(hash);
         try {
             const response = await fetch(`${this.apiBase}/blob/${hash}`, { method: 'HEAD' });
             if (!response.ok) return null;
@@ -865,6 +892,7 @@ export class StorageManager {
     }
 
     async cleanupBlobs(options = {}) {
+        if (this._local) return await this._local.cleanupBlobs(options);
         try {
             const response = await fetch(`${this.apiBase}/blobs/cleanup`, {
                 method: 'POST',
@@ -880,6 +908,7 @@ export class StorageManager {
     }
 
     async getPartial(hash) {
+        if (this._local) return await this._local.getPartial(hash);
         try {
             const response = await fetch(`${this.apiBase}/partial/${hash}`);
             if (!response.ok) return null;
@@ -894,6 +923,9 @@ export class StorageManager {
         if (typeof meta === 'function') {
             onProgress = meta;
             meta = {};
+        }
+        if (this._local) {
+            return await this._local.savePartialChunk(hash, seq, chunk, meta, onProgress, signal);
         }
         const total = meta.total ?? meta.totalChunks;
         const size = meta.size ?? meta.totalSize;
@@ -967,6 +999,7 @@ export class StorageManager {
     }
 
     async finalizePartial(hash, meta = {}, signal = null) {
+        if (this._local) return await this._local.finalizePartial(hash, meta, signal);
         try {
             const response = await fetch(`${this.apiBase}/partial/${hash}/finalize`, {
                 method: 'POST',
@@ -993,6 +1026,7 @@ export class StorageManager {
     }
 
     async deletePartial(hash, session = crypto.randomUUID()) {
+        if (this._local) return await this._local.deletePartial(hash, session);
         try {
             const response = await fetch(`${this.apiBase}/partial/${hash}`, {
                 method: 'DELETE',

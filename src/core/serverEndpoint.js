@@ -101,15 +101,84 @@ export function resolveServerEndpoint(location = globalThis.location, saved = {}
     };
 }
 
-// Base URL for a server API prefix. Returns a root-relative path behind a
-// proxy, an absolute loopback URL otherwise; both interpolate the same way at
-// call sites.
+// Base URL for a server API prefix. Behind a proxy this is a path on the
+// page's own origin, resolved against the page's directory — identical to the
+// old root-relative answer for the supported root-fronting proxies, and
+// correct when an operator serves the bundle under a subpath (the built
+// assets already resolve relatively via base './'). Loopback pages get an
+// absolute URL naming the server port; both interpolate the same way at call
+// sites.
 export function resolveServerApiBase(prefix, location = globalThis.location) {
     const endpoint = resolveServerEndpoint(location);
-    if (endpoint.sameOrigin) return prefix;
+    if (endpoint.sameOrigin) {
+        const directory = (location?.pathname || '/').replace(/[^/]*$/, '');
+        return `${directory.replace(/\/$/, '')}${prefix}`;
+    }
     return `${endpoint.httpProtocol}//${endpoint.host}:${endpoint.port}${prefix}`;
 }
 
 export function resolveStorageApiBase(location = globalThis.location) {
     return resolveServerApiBase('/api/storage', location);
+}
+
+// Whether this boot chose in-browser storage. main.js sets the flag before
+// the engine exists, so every module constructed afterwards can read it
+// synchronously; server-only surfaces (network, update, feedback) use it to
+// stand down instead of fetching endpoints that do not exist here.
+export function isStandaloneRuntime() {
+    return globalThis.window?.gridStandalone === true;
+}
+
+// Whether this page should use in-browser (IndexedDB) storage instead of a
+// Grid server. 'local' and 'server' are decided; 'auto' means probe with
+// detectGridServer. Explicit ?serverHost/Port/Protocol coordinates always mean
+// a server: the two-instance testing recipe must fail loudly when its target
+// is down rather than silently booting a divergent standalone world.
+export function resolveStandalonePreference(location = globalThis.location) {
+    const params = new URLSearchParams(location?.search || '');
+    const requested = params.get('standalone');
+    if (requested === '1' || requested === 'true') return 'local';
+    if (requested === '0' || requested === 'false') return 'server';
+    if (params.get('serverHost') || params.get('serverPort') || params.get('serverProtocol')) {
+        return 'server';
+    }
+    // A non-http(s) page (file://, a saved copy) has no origin a server could
+    // answer on.
+    const protocol = location?.protocol || '';
+    if (protocol !== 'http:' && protocol !== 'https:') return 'local';
+    return 'auto';
+}
+
+// The exact denial server.js sends a renderer it does not trust. Accepting
+// only this string (and not arbitrary error JSON) keeps a static host or
+// gateway that serves JSON 404s from masquerading as a reachable Grid.
+const GRID_DENIAL_ERROR = 'Local Grid access only';
+
+// True when something that speaks the Grid API answers at the resolved
+// endpoint. A static host fronting only the bundle answers /api/app-settings
+// with its 404 page (or the SPA's HTML), never with Grid's JSON — so require
+// a JSON body carrying either the settings shape or Grid's own denial text
+// (a reachable server may still refuse a remote renderer with it).
+export async function detectGridServer(location = globalThis.location, {
+    fetchImpl = globalThis.fetch,
+    timeoutMs = 4000
+} = {}) {
+    const url = resolveServerApiBase('/api/app-settings', location);
+    const controller = typeof AbortController === 'function' ? new AbortController() : null;
+    const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+    try {
+        const response = await fetchImpl(url, {
+            cache: 'no-store',
+            ...(controller ? { signal: controller.signal } : {})
+        });
+        const contentType = String(response.headers?.get?.('content-type') || '').toLowerCase();
+        if (!contentType.includes('application/json')) return false;
+        const payload = await response.json().catch(() => null);
+        if (!payload || typeof payload !== 'object') return false;
+        return typeof payload.mobileAccess === 'boolean' || payload.error === GRID_DENIAL_ERROR;
+    } catch {
+        return false;
+    } finally {
+        if (timer) clearTimeout(timer);
+    }
 }
