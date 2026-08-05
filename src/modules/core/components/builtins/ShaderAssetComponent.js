@@ -1,5 +1,8 @@
 import * as THREE from 'three';
-import { selectRenderMaterialSlots } from '../../scene/RenderFeatureManager.js';
+import {
+    indexRenderMaterialSlots,
+    selectRenderMaterialSlots
+} from '../../scene/RenderFeatureManager.js';
 import {
     compileShaderAssetPlan,
     normalizeShaderAsset
@@ -9,6 +12,161 @@ import { updateSharedPresentationTime } from '../SharedPresentationTime.js';
 const SHADER_REPLICATION = Object.freeze({
     runtime: 'local-only',
     fields: { '*': 'authored-configuration' }
+});
+
+export const CUSTOM_SHADER_BLOCKED_MESSAGE =
+    'This shader asset is blocked by your local settings. Enable Custom shaders in '
+    + 'Cyberdeck (C) > Settings > General > Visual Effects to run this authored GLSL.';
+
+/** A shader asset only needs consent once it actually carries authored GLSL. */
+export function assetHasAuthoredSource(asset) {
+    return String(asset?.vertexBody || '').trim().length > 0
+        || String(asset?.fragmentBody || '').trim().length > 0;
+}
+
+export function shaderAssetFallback(asset) {
+    const fallback = asset?.fallback;
+    return ['original', 'standard', 'hidden'].includes(fallback) ? fallback : 'original';
+}
+
+const UNIFORM_TYPE_OPTIONS = Object.freeze([
+    { value: 'float', label: 'Float' },
+    { value: 'integer', label: 'Integer' },
+    { value: 'boolean', label: 'Boolean' },
+    { value: 'vector2', label: 'Vector 2' },
+    { value: 'vector3', label: 'Vector 3' },
+    { value: 'vector4', label: 'Vector 4' },
+    { value: 'color', label: 'Color' },
+    { value: 'texture', label: 'Texture' }
+]);
+
+/**
+ * A uniform's default is typed by the sibling `type` field, so the control has
+ * to follow it. Nested conditionals read their containing struct, which keeps
+ * one serialized `default` key instead of eight type-specific ones.
+ */
+function uniformDefaultSchema() {
+    const when = (type, then, otherwise) => ({
+        type: 'conditional', when: { property: 'type', equals: type }, then, else: otherwise
+    });
+    const axes = (length) => ({
+        type: 'list', label: 'Default value', itemLabel: 'Component',
+        minItems: length, maxItems: length,
+        items: { type: 'number', label: 'Value', step: 0.01 }
+    });
+    return when('texture', { type: 'asset', label: 'Default texture', assetKind: 'image/' },
+        when('color', { type: 'color', label: 'Default color' },
+            when('boolean', { type: 'boolean', label: 'Default value' },
+                when('integer', { type: 'integer', label: 'Default value', step: 1 },
+                    when('vector2', { type: 'vector2', label: 'Default value', step: 0.01 },
+                        when('vector3', { type: 'vector3', label: 'Default value', step: 0.01 },
+                            when('vector4', axes(4),
+                                { type: 'number', label: 'Default value', step: 0.01 })))))));
+}
+
+const GLSL_BODY_RULES = 'No preprocessor directives, loops, main(), return, discard, '
+    + 'or direct framebuffer writes. Up to 32 KiB and 8 nested blocks.';
+
+const SHADER_ASSET_SCHEMA = Object.freeze({
+    type: 'struct',
+    label: 'Shader asset',
+    fields: {
+        name: { type: 'string', label: 'Asset name', maxLength: 256 },
+        stage: {
+            type: 'enum', label: 'Stage',
+            description: 'Only Surface compiles in this release; the others are reserved.',
+            options: [
+                { value: 'surface', label: 'Surface material' },
+                { value: 'post-process', label: 'Post-process (reserved)' },
+                { value: 'particle', label: 'Particle (reserved)' }
+            ]
+        },
+        fragmentBody: {
+            type: 'string', label: 'Fragment body', multiline: true, rows: 10,
+            group: 'GLSL',
+            description: `Runs per fragment before Three.js writes its output. Reads gridShaderTime, gridShaderDeltaTime, gridLocalPosition, gridUv, and your declared uniforms; modifies outgoingLight and diffuseColor.a. ${GLSL_BODY_RULES}`
+        },
+        vertexBody: {
+            type: 'string', label: 'Vertex body', multiline: true, rows: 8,
+            group: 'GLSL',
+            description: `Runs per vertex before the projection. Reads the same inputs and may displace the vertex through "transformed". ${GLSL_BODY_RULES}`
+        },
+        uniforms: {
+            type: 'list',
+            label: 'Uniform declarations',
+            group: 'Uniforms',
+            description: 'Each entry becomes a GLSL uniform of the same name. Instances override the defaults below without re-hashing the asset.',
+            itemLabel: 'Uniform',
+            addLabel: '+ Declare a uniform',
+            maxItems: 32,
+            items: {
+                type: 'struct',
+                fields: {
+                    name: {
+                        type: 'string', label: 'Name', maxLength: 64, default: '',
+                        description: 'A GLSL identifier: letters, digits, and underscores, not starting with a digit.'
+                    },
+                    // A newly declared uniform has to start at a concrete type,
+                    // or the type-dependent fields below have nothing to match
+                    // and the row renders as if no type were chosen.
+                    type: {
+                        type: 'enum', label: 'Type', default: 'float',
+                        options: [...UNIFORM_TYPE_OPTIONS]
+                    },
+                    default: uniformDefaultSchema(),
+                    assetKind: {
+                        type: 'string', label: 'Accepted file kind', maxLength: 128,
+                        default: 'image/',
+                        description: 'MIME prefix the texture picker filters by, e.g. image/.',
+                        visibleWhen: { property: 'type', equals: 'texture' }
+                    },
+                    min: {
+                        type: 'number', label: 'Minimum', step: 0.01, group: 'Range',
+                        visibleWhen: { property: 'type', oneOf: ['float', 'integer'] }
+                    },
+                    max: {
+                        type: 'number', label: 'Maximum', step: 0.01, group: 'Range',
+                        visibleWhen: { property: 'type', oneOf: ['float', 'integer'] }
+                    }
+                }
+            }
+        },
+        blend: {
+            type: 'enum', label: 'Blend mode', group: 'Rendering',
+            options: [
+                { value: 'opaque', label: 'Opaque' },
+                { value: 'cutout', label: 'Cutout' },
+                { value: 'fade', label: 'Fade' },
+                { value: 'additive', label: 'Additive' },
+                { value: 'multiply', label: 'Multiply' }
+            ]
+        },
+        depth: { type: 'boolean', label: 'Write depth', group: 'Rendering' },
+        fallback: {
+            type: 'enum', label: 'If the shader cannot run', group: 'Rendering',
+            description: 'Used when compilation fails, the budget suspends it, or a viewer has not enabled Custom shaders.',
+            options: [
+                { value: 'original', label: 'Keep the original material' },
+                { value: 'standard', label: 'Use a standard material' },
+                { value: 'hidden', label: 'Hide the surface' }
+            ]
+        },
+        materialSlots: {
+            type: 'list',
+            label: 'Default material slots',
+            group: 'Rendering',
+            description: 'Baked into the asset hash. The component-level slot picker overrides this per instance.',
+            itemLabel: 'Slot',
+            addLabel: '+ Add default slot',
+            maxItems: 64,
+            items: { type: 'string', label: 'Slot selector' }
+        },
+        compatibility: {
+            type: 'string', label: 'Renderer compatibility', readOnly: true, group: 'Rendering',
+            description: 'Only three-0.160 compiles in this release.'
+        },
+        version: { type: 'integer', label: 'Asset version', readOnly: true, group: 'Rendering' }
+    }
 });
 
 const GLSL_UNIFORM_TYPES = Object.freeze({
@@ -271,6 +429,8 @@ export class ShaderAssetComponentRuntime {
         this.presentationTime = { time: 0, delta: 0, synchronized: false, clockId: '' };
         this.hash = '';
         this.lastError = '';
+        this.allowCustomShaders = false;
+        this.customBlocked = false;
         this.schedule = [{
             id: 'shader-asset-uniforms',
             phase: 'render-adjacent',
@@ -289,6 +449,26 @@ export class ShaderAssetComponentRuntime {
         return await this._apply();
     }
 
+    /**
+     * Authored GLSL from this asset compiles and runs on the local GPU, which is
+     * the same exposure Material Surface gates behind the default-off Custom
+     * shaders setting. core.components already refreshes this component type
+     * when that setting changes; without this read the refresh had nothing to
+     * act on and the consent control did not actually govern shader assets.
+     */
+    async _refreshCustomShaderPermission() {
+        let allowed = false;
+        try {
+            const storage = this.context.grid?.modules?.get?.('core.storage')?.api;
+            const settings = await storage?.getUserSettings?.();
+            allowed = settings?.allowCustomShaders === true;
+        } catch {
+            // Missing or unreadable local consent is deliberately fail-closed.
+        }
+        if (!this.destroyed) this.allowCustomShaders = allowed;
+        return allowed;
+    }
+
     async update() {
         return await this._apply();
     }
@@ -302,12 +482,26 @@ export class ShaderAssetComponentRuntime {
         this.plan = null;
         this.hash = '';
         this.lastError = '';
+        this.customBlocked = false;
         await this._disposeTextures();
         if (this.destroyed || generation !== this.generation) return false;
 
         const properties = this.context.getComponent()?.properties || {};
         if (properties.enabled === false) {
             this.context.setStatus('ready', 'Shader asset is disabled');
+            return true;
+        }
+
+        await this._refreshCustomShaderPermission();
+        if (this.destroyed || generation !== this.generation) return false;
+        if (!this.allowCustomShaders && assetHasAuthoredSource(properties.asset)) {
+            // The authored source stays serialized and synchronized; only this
+            // client declines to compile it, so consent needs no world edit.
+            this.customBlocked = true;
+            this._applyFallback(
+                shaderAssetFallback(properties.asset),
+                this._effectiveSlotSelectors(properties));
+            this.context.setStatus('warning', CUSTOM_SHADER_BLOCKED_MESSAGE);
             return true;
         }
         const scene = this.context.grid.modules.get('core.scene');
@@ -333,7 +527,9 @@ export class ShaderAssetComponentRuntime {
                 const diagnostic = scene.api.getShaderDiagnostics?.();
                 const record = diagnostic?.assets?.find?.((entry) => entry.hash === this.hash);
                 this.lastError = record?.error || 'The shader asset used its declared fallback';
-                this._applyFallback(normalized.fallback);
+                this._applyFallback(
+                    normalized.fallback,
+                    this._effectiveSlotSelectors(properties, normalized));
                 this.context.setStatus('warning', this.lastError);
                 return false;
             }
@@ -477,9 +673,31 @@ export class ShaderAssetComponentRuntime {
         }
     }
 
-    _applyFallback(fallback) {
+    /**
+     * The slots this component actually drives: the instance's own selectors
+     * when it has any, otherwise the ones the asset declares. An empty result
+     * genuinely means every material.
+     */
+    _effectiveSlotSelectors(properties = {}, plan = null) {
+        if (Array.isArray(properties.materialSlots) && properties.materialSlots.length) {
+            return properties.materialSlots;
+        }
+        if (Array.isArray(plan?.materialSlots) && plan.materialSlots.length) {
+            return plan.materialSlots;
+        }
+        const declared = properties.asset?.materialSlots;
+        return Array.isArray(declared) ? declared : [];
+    }
+
+    /**
+     * A fallback must cover exactly the slots the shader would have driven. A
+     * hidden fallback that ignored the selectors would make an entire object
+     * disappear for anyone who has not enabled custom shaders, even though the
+     * shader itself only targeted one submesh.
+     */
+    _applyFallback(fallback, selectors = []) {
         if (fallback !== 'hidden') return;
-        for (const slot of selectRenderMaterialSlots(this.context.object?.mesh)) {
+        for (const slot of selectRenderMaterialSlots(this.context.object?.mesh, selectors)) {
             if (!slot.material || this.fallbackMaterials.has(slot.material)) continue;
             this.fallbackMaterials.set(
                 slot.material,
@@ -536,12 +754,28 @@ export class ShaderAssetComponentRuntime {
             hash: this.hash,
             stage: this.plan?.stage || null,
             materialSlots: this.records.size,
-            uniforms: this.plan?.uniforms?.map((uniform) => ({
+            // Feeds the material-slot picker the same stable ids the runtime
+            // selects with, so the field needs no hand-written selectors.
+            slots: indexRenderMaterialSlots(this.context.object?.mesh)
+                .filter((slot) => !slot.node.userData?.componentId)
+                .map((slot) => ({ id: slot.id, label: slot.label })),
+            // Drives the typed override editor: without a compiled plan it
+            // falls back to the authored declarations so a shader can be set up
+            // before it first compiles.
+            uniforms: (this.plan?.uniforms
+                || this.context.getComponent()?.properties?.asset?.uniforms
+                || []).map((uniform) => ({
                 name: uniform.name,
                 type: uniform.type,
+                min: uniform.min ?? null,
+                max: uniform.max ?? null,
+                assetKind: uniform.assetKind || 'image/',
+                default: uniform.default ?? null,
                 hasTexture: uniform.type !== 'texture' || this.textures.has(uniform.name)
-            })) || [],
+            })),
             fallback: this.plan?.fallback || null,
+            customBlocked: this.customBlocked,
+            allowCustomShaders: this.allowCustomShaders,
             error: this.lastError,
             feature: this.feature?.getStatus?.() || null
         };
@@ -594,17 +828,41 @@ export function createShaderAssetComponentDefinition() {
             }
         },
         propertySchema: {
-            enabled: { type: 'boolean' },
+            enabled: { type: 'boolean', label: 'Enabled' },
             syncTime: {
                 type: 'boolean',
                 label: 'Synchronize shader time',
                 description: 'Resolve procedural time from the shared network clock.'
             },
-            priority: { type: 'number', min: -1000, max: 1000 },
-            expectedHash: { type: 'text', label: 'Expected SHA-256 (optional)' },
-            materialSlots: { type: 'any', label: 'Material-slot selectors (JSON)' },
-            uniforms: { type: 'any', label: 'Uniform instance overrides (JSON)' },
-            asset: { type: 'any', label: 'Shader asset (JSON)' }
+            priority: {
+                type: 'number', label: 'Budget priority', min: -1000, max: 1000, step: 1
+            },
+            expectedHash: {
+                type: 'string', label: 'Expected SHA-256', maxLength: 64,
+                description: 'Optional. Refuses the asset above unless it hashes to this value.'
+            },
+            materialSlots: {
+                type: 'list',
+                label: 'Material slots',
+                description: 'Leave empty to affect every material on the object.',
+                itemLabel: 'Slot',
+                addLabel: '+ Add material slot',
+                maxItems: 64,
+                items: {
+                    type: 'string',
+                    editor: 'runtime-enum',
+                    runtimeOptions: 'slots',
+                    label: 'Slot'
+                }
+            },
+            uniforms: {
+                type: 'object',
+                editor: 'shader-uniforms',
+                runtimeOptions: 'uniforms',
+                label: 'Uniform values',
+                description: 'Per-instance values for the uniforms this asset declares. Untouched uniforms use their declared default.'
+            },
+            asset: SHADER_ASSET_SCHEMA
         },
         validate(component) {
             try {

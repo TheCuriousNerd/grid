@@ -132,7 +132,7 @@ test('material surface exposes texture map slots and transparency schema', () =>
     );
     assert.equal(defaults.normalScale, 1);
     assert.equal(defaults.aoIntensity, 1);
-    assert.equal(definition.version, 2);
+    assert.equal(definition.version, 3);
     assert.equal(defaults.mode, 'standard');
     assert.deepEqual(
         definition.propertySchema.mode.options.map((option) => option.value),
@@ -169,8 +169,14 @@ test('material surface v1 migrates to standard mode and custom statements are bo
     const migrated = registry.prepare(legacy, 'object');
     assert.equal(migrated.errors.length, 0);
     assert.equal(migrated.migrated, true);
-    assert.equal(migrated.component.version, 2);
+    assert.equal(migrated.component.version, 3);
     assert.equal(migrated.component.properties.mode, 'standard');
+    // v2 -> v3 must leave a saved record looking exactly as it did: no slot
+    // selectors means every material, and both replace flags off keeps the
+    // multiply/add behaviour.
+    assert.deepEqual(migrated.component.properties.materialSlots, []);
+    assert.equal(migrated.component.properties.overrideBaseColor, false);
+    assert.equal(migrated.component.properties.overrideEmissive, false);
     assert.equal(migrated.component.properties.shaderPreset, 'custom');
     assert.equal(migrated.component.properties.shaderIntensity, 1);
     assert.equal(migrated.component.properties.shaderFragmentBody, '');

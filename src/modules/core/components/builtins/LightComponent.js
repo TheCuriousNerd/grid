@@ -38,6 +38,10 @@ export class LightComponentRuntime {
         this.gizmo = null;
         this.destroyed = false;
         this.updatePriority = 110;
+        // updateFrame re-derives the gizmo's world placement. Without this the
+        // task is never scheduled, so a helper built against the host's old
+        // matrix keeps that stale inverse and skews when the object is rescaled.
+        this.needsUpdate = true;
         this._gizmoPosition = new THREE.Vector3();
         this._gizmoTarget = new THREE.Vector3();
         this._gizmoDirection = new THREE.Vector3();
@@ -308,6 +312,7 @@ export function createLightComponentDefinition() {
             },
             decay: {
                 type: 'number', label: 'Distance decay', min: 0, max: 10, step: 0.1,
+                description: 'How quickly brightness drops with distance. 2 is physically correct.',
                 visibleWhen: { property: 'lightType', oneOf: ['point', 'spot'] }
             },
             angle: {
@@ -316,6 +321,7 @@ export function createLightComponentDefinition() {
             },
             penumbra: {
                 type: 'number', label: 'Soft edge', min: 0, max: 1, step: 0.05,
+                description: 'Softness of the cone edge. 0 is a hard edge, 1 fades across the whole cone.',
                 visibleWhen: { property: 'lightType', equals: 'spot' }
             },
             castShadow: {

@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { Entity } from './Entity.js';
 import { CubeEntity } from './default/CubeEntity.js';
+import { GroupEntity } from './default/GroupEntity.js';
 import { PrimitiveEntity } from './default/PrimitiveEntity.js';
 import { WindowEntity } from './default/WindowEntity.js';
 import {
@@ -111,6 +112,16 @@ export default {
             owner: grid.moduleId,
             replace: true,
             flatlandPresentation: 'camera-facing'
+        });
+        // Transform-only object: what a glTF empty, armature root, or Blender
+        // collection becomes when a model is unpacked into objects. Its
+        // presentation is canonical rather than upright: a structural node's
+        // authored transform is what holds the model's hierarchy together, so
+        // reorienting it for Flatland would take the model apart.
+        this.api.registerType('core:group', GroupEntity, {
+            owner: grid.moduleId,
+            replace: true,
+            flatlandPresentation: 'canonical'
         });
 
         // Route scene hover events to entity hooks (name tags expand to

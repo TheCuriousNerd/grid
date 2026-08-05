@@ -2581,6 +2581,18 @@ export class WorldInteractions {
         if (!this._canLocally('entity:spawn')) {
             throw new Error('You do not have permission to spawn entities here');
         }
+        this._validateGraphRecords(records);
+        const spawned = await this._spawnGraphRecords(records);
+        this._pushGraphSpawnUndo(historyLabel, spawned);
+        return spawned;
+    }
+
+    /**
+     * The placement contract every graph must satisfy before anything is
+     * created. `ignoreExistingId` lets a caller that is about to remove an
+     * object reuse its ID in the replacement graph.
+     */
+    _validateGraphRecords(records, { ignoreExistingId = null } = {}) {
         if (!Array.isArray(records) || !records.length || records.length > 256) {
             throw new Error('Prefab graphs must contain between 1 and 256 objects');
         }
@@ -2593,7 +2605,8 @@ export class WorldInteractions {
             if (typeof record?.type !== 'string' || !types.has(record.type)) {
                 throw new Error(`The object type '${record?.type || 'unknown'}' is not installed`);
             }
-            if (typeof id !== 'string' || !id || ids.has(id) || entities?.api?.get?.(id)) {
+            const taken = id !== ignoreExistingId && entities?.api?.get?.(id);
+            if (typeof id !== 'string' || !id || ids.has(id) || taken) {
                 throw new Error('Prefab graph contains a duplicate or unavailable object ID');
             }
             if (![position?.x, position?.y, position?.z]
@@ -2602,7 +2615,15 @@ export class WorldInteractions {
             }
             ids.add(id);
         }
+    }
 
+    /**
+     * Spawn a validated graph parent-first with component runtimes deferred
+     * until every object exists, removing everything already created if any
+     * child fails.
+     */
+    async _spawnGraphRecords(records) {
+        const entities = this.grid.modules.get('core.entities');
         const scene = this.grid.modules.get('core.scene');
         records = scene?.api?.preparePlacementGraph?.(records) || records;
         const spawned = [];
@@ -2628,7 +2649,57 @@ export class WorldInteractions {
             delete entity._deferComponentRuntime;
             components?.attachObject?.(entity);
         }
-        this._pushGraphSpawnUndo(historyLabel, spawned);
+        return spawned;
+    }
+
+    /**
+     * Replace one object with a whole graph, atomically and as a single undo
+     * entry. Unpacking a model into objects is the first caller: the object
+     * holding the `model` component goes away and the graph describing that
+     * model's structure takes its place.
+     *
+     * The source is removed only once the graph has been validated, and a
+     * failure mid-spawn restores it, so a failed unpack cannot leave the world
+     * holding neither the original object nor a complete graph.
+     */
+    async replaceEntityWithGraph(sourceEntityId, records, historyLabel = 'unpack') {
+        const entities = this.grid.modules.get('core.entities');
+        const source = entities?.api?.get?.(sourceEntityId);
+        if (!source) throw new Error('That object is no longer in this space');
+        if (!this._canLocally('entity:delete', source.data?.owner, source.data?.mutationAccess)) {
+            throw new Error('You do not have permission to replace that object here');
+        }
+        if (!this._canLocally('entity:spawn')) {
+            throw new Error('You do not have permission to spawn objects here');
+        }
+
+        const sourceSnapshot = this._serializeEntity(source);
+        this._validateGraphRecords(records, { ignoreExistingId: sourceEntityId });
+
+        entities.api.remove(sourceEntityId, { reason: 'model-unpack' });
+
+        let spawned = [];
+        try {
+            spawned = await this._spawnGraphRecords(records);
+        } catch (error) {
+            // Put the original object back before surfacing the failure.
+            await this._respawnSnapshots([sourceSnapshot]);
+            throw error;
+        }
+
+        const graphSnapshots = spawned.map((entity) => this._serializeEntity(entity));
+        const graphIds = graphSnapshots.map((snapshot) => snapshot.id);
+        this.history.push({
+            label: historyLabel,
+            undo: async () => {
+                await this._removeByIds(graphIds);
+                await this._respawnSnapshots([sourceSnapshot]);
+            },
+            redo: async () => {
+                await this._removeByIds([sourceEntityId]);
+                await this._respawnGraphSnapshots(graphSnapshots);
+            }
+        });
         return spawned;
     }
 
