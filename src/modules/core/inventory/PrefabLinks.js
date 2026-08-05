@@ -142,6 +142,10 @@ export function applyPrefabNodePatches(nodes, patches) {
 export function snapshotPrefabRevision(definition) {
     const snapshot = clonePrefabValue(definition, {});
     delete snapshot.revisionHistory;
+    // The preview thumbnail is presentation, not definition state: keeping a
+    // copy per revision would multiply an encoded image across the twenty
+    // snapshots this history holds. A restored revision recaptures instead.
+    delete snapshot.thumbnail;
     return snapshot;
 }
 

@@ -20,6 +20,11 @@ import {
     setPrefabValueAtPath
 } from './PrefabLinks.js';
 import {
+    capturePrefabThumbnail,
+    collectPrefabThumbnailSources,
+    normalizePrefabThumbnail
+} from './PrefabThumbnail.js';
+import {
     applySpawnData,
     applySpawnVector,
     hasSpawnVector,
@@ -31,6 +36,12 @@ export {
     PREFAB_MAX_NESTING_DEPTH,
     PREFAB_MAX_OBJECTS
 } from './PrefabLinks.js';
+export {
+    PREFAB_THUMBNAIL_HEIGHT,
+    PREFAB_THUMBNAIL_MAX_BYTES,
+    PREFAB_THUMBNAIL_WIDTH,
+    normalizePrefabThumbnail
+} from './PrefabThumbnail.js';
 
 // The durable version-1 store deliberately keeps its historical filename and
 // `templates` payload key so existing profile libraries and blob-GC scans stay
@@ -347,6 +358,7 @@ export function normalizeObjectTemplate(raw) {
     if (!data) return null;
     stripStaleCapabilities(data);
     const spawnDefaults = normalizeSpawnDefaults(raw.spawnDefaults);
+    const thumbnail = normalizePrefabThumbnail(raw.thumbnail);
     return {
         version: 1,
         id: raw.id,
@@ -360,7 +372,8 @@ export function normalizeObjectTemplate(raw) {
                 typeof value === 'string' && value && value !== 'self'))]
             : findExternalTemplateTargets(data.components),
         data,
-        ...(spawnDefaults ? { spawnDefaults } : {})
+        ...(spawnDefaults ? { spawnDefaults } : {}),
+        ...(thumbnail ? { thumbnail } : {})
     };
 }
 
@@ -386,6 +399,7 @@ export function normalizePrefabDefinition(raw) {
     if (!raw || raw.version !== PREFAB_DEFINITION_VERSION
         || typeof raw.id !== 'string' || !raw.id) return null;
 
+    const thumbnail = normalizePrefabThumbnail(raw.thumbnail);
     const variant = normalizePrefabVariant(raw.variant);
     if (variant) {
         const createdAt = Number.isFinite(Number(raw.createdAt)) ? Number(raw.createdAt) : Date.now();
@@ -410,6 +424,7 @@ export function normalizePrefabDefinition(raw) {
             nestedPrefabs: [],
             variant,
             ...(spawnDefaults ? { spawnDefaults } : {}),
+            ...(thumbnail ? { thumbnail } : {}),
             revisionHistory: normalizeRevisionHistory(raw.revisionHistory, raw.id),
             preview: {
                 rootType: typeof raw.type === 'string' && raw.type ? raw.type : 'core:cube',
@@ -547,6 +562,7 @@ export function normalizePrefabDefinition(raw) {
             : [],
         nestedPrefabs,
         ...(spawnDefaults ? { spawnDefaults } : {}),
+        ...(thumbnail ? { thumbnail } : {}),
         revisionHistory: normalizeRevisionHistory(raw.revisionHistory, raw.id),
         preview: {
             rootType: root.type,
@@ -561,6 +577,9 @@ function legacyProjection(definition, resolveDefinition = null) {
     if (definition?.version !== PREFAB_DEFINITION_VERSION) {
         return normalizeObjectTemplate(definition);
     }
+    // A variant resolves to its base for placement, but the preview belongs to
+    // the record the user is looking at, so it is read before the swap.
+    const thumbnail = definition.thumbnail;
     if (definition.variant && typeof resolveDefinition === 'function') {
         const resolved = resolveDefinition(definition.id);
         if (resolved) definition = resolved;
@@ -595,7 +614,8 @@ function legacyProjection(definition, resolveDefinition = null) {
         updatedAt: definition.updatedAt,
         externalTargets: definition.externalTargets,
         data,
-        spawnDefaults: definition.spawnDefaults
+        spawnDefaults: definition.spawnDefaults,
+        thumbnail
     });
 }
 
@@ -827,7 +847,8 @@ export class ObjectTemplateManager {
             }],
             internalReferences: [],
             externalReferences,
-            externalTargets: template.externalTargets || []
+            externalTargets: template.externalTargets || [],
+            thumbnail: template.thumbnail
         });
     }
 
@@ -848,7 +869,8 @@ export class ObjectTemplateManager {
     }
 
     async createFromEntity(entity, name = null) {
-        const template = this._captureDefinition(entity, name);
+        const included = [];
+        const template = this._captureDefinition(entity, name, { includedOut: included });
         const files = this.grid.modules.get('core.files')?.api;
         const missing = [];
         for (const hash of collectTemplateHashes(template)) {
@@ -859,9 +881,114 @@ export class ObjectTemplateManager {
                 `Download this object's ${missing.length} referenced asset${missing.length === 1 ? '' : 's'} first`
             );
         }
+        // The source objects are on screen and fully loaded right now, which
+        // is the best preview this Prefab will ever get. Capture before the
+        // insert so the library is written once, and never let a failed
+        // render cost the user the Prefab itself.
+        const thumbnail = await this._captureThumbnail(included);
+        if (thumbnail) template.thumbnail = thumbnail;
         this.templates.unshift(template);
         await this._changed();
         return cloneJSON(template);
+    }
+
+    async _captureThumbnail(entities) {
+        try {
+            return await capturePrefabThumbnail(collectPrefabThumbnailSources(entities));
+        } catch (error) {
+            console.warn('[Prefabs] Could not capture a preview:', error);
+            return null;
+        }
+    }
+
+    // Preview state only: `updatedAt` deliberately stays put so attaching a
+    // thumbnail cannot reorder the library, bump a revision, or outrank a
+    // legacy record during the version-1 store merge.
+    //
+    // Capture is asynchronous, so a `core.inventory` reload can land between a
+    // render and this write. The replacement manager has already adopted its
+    // own normalized copy of the library, and writing here would both save a
+    // stale collection over it and leave the live UI without the preview. A
+    // destroyed manager therefore declines, and the next placement recaptures.
+    async setThumbnail(id, rawThumbnail) {
+        const template = this.loaded ? this.get(id) : null;
+        if (!template) return false;
+        const thumbnail = normalizePrefabThumbnail(rawThumbnail);
+        if (!thumbnail && rawThumbnail) {
+            throw new Error('That Prefab preview is invalid or too large');
+        }
+        if (!thumbnail && !template.thumbnail) return false;
+        if (thumbnail) template.thumbnail = thumbnail;
+        else delete template.thumbnail;
+        await this._changed();
+        return true;
+    }
+
+    async clearThumbnail(id) {
+        return await this.setThumbnail(id, null);
+    }
+
+    /**
+     * Re-render a Prefab's preview from the world. A linked instance is the
+     * faithful source; otherwise an explicitly supplied object (the world
+     * selection, when it is the same type) stands in.
+     *
+     * Returns false only when there is nothing live to render, which is the
+     * one outcome the caller can talk the user out of. A source that exists
+     * but cannot be rendered or compressed throws instead, so the two never
+     * arrive as the same answer.
+     */
+    async captureThumbnail(id, { entity = null } = {}) {
+        if (!this.get(id)) throw new Error('That Prefab is no longer available');
+        const entities = this.grid.modules.get('core.entities')?.api?.getAll?.() || [];
+        const source = entities.find((candidate) =>
+            candidate?.data?.prefabInstance?.definitionId === id) || entity || null;
+        if (!source?.mesh) return false;
+        const thumbnail = await this._captureThumbnail(this._attachedSubtree(source));
+        if (!thumbnail) throw new Error('That object could not be rendered into a preview');
+        return await this.setThumbnail(id, thumbnail);
+    }
+
+    // A placement is the one moment an older Prefab's objects are guaranteed
+    // to exist in the world, so it is where a library saved before previews
+    // (or one whose capture failed, or a variant still showing its base's
+    // borrowed picture) grows its own. Never fails a placement.
+    async _backfillThumbnail(id, entity) {
+        const template = this.get(id);
+        const owned = template?.thumbnail && template.thumbnail.inherited !== true;
+        if (!template || owned || !entity?.mesh) return;
+        try {
+            const thumbnail = await this._captureThumbnail(this._attachedSubtree(entity));
+            if (thumbnail) await this.setThumbnail(id, thumbnail);
+        } catch (error) {
+            console.warn('[Prefabs] Could not backfill a preview:', error);
+        }
+    }
+
+    // A placed Prefab is a root plus whatever it attached below it, so a
+    // preview of a live instance has to follow the same attachment edges the
+    // capture walk does — without its validation, which a preview never needs.
+    _attachedSubtree(rootEntity) {
+        const childrenByParent = new Map();
+        for (const candidate of this.grid.modules.get('core.entities')?.api?.getAll?.() || []) {
+            const parentId = String(
+                getParentAttachmentComponent(candidate)?.properties?.parentObjectId || ''
+            ).trim();
+            if (!parentId) continue;
+            if (!childrenByParent.has(parentId)) childrenByParent.set(parentId, []);
+            childrenByParent.get(parentId).push(candidate);
+        }
+        const included = [];
+        const seen = new Set();
+        const walk = (entity) => {
+            const id = String(entity?.id ?? '');
+            if (!entity || seen.has(id) || included.length >= PREFAB_MAX_OBJECTS) return;
+            seen.add(id);
+            included.push(entity);
+            for (const child of childrenByParent.get(id) || []) walk(child);
+        };
+        walk(rootEntity);
+        return included;
     }
 
     async createVariant(baseDefinitionId, name, overrides = []) {
@@ -891,7 +1018,11 @@ export class ObjectTemplateManager {
                 baseDefinitionId: base.id,
                 baseRevision: base.revision,
                 overrides: patches
-            }
+            },
+            // A fresh variant borrows its base's picture so its card is not
+            // blank, marked as borrowed: overrides can change what the object
+            // looks like, so the variant's own first placement replaces it.
+            thumbnail: base.thumbnail ? { ...base.thumbnail, inherited: true } : undefined
         });
         this.templates.unshift(variant);
         await this._changed();
@@ -1047,7 +1178,10 @@ export class ObjectTemplateManager {
         return true;
     }
 
-    _captureDefinition(rootEntity, name = null) {
+    // `includedOut` collects the live entities the definition was captured
+    // from, in capture order, so the caller can render a preview of exactly
+    // what it stored (attachment children included, exclusions left out).
+    _captureDefinition(rootEntity, name = null, { includedOut = null } = {}) {
         if (!canCreateObjectTemplate(rootEntity)) {
             throw new Error('This object type cannot be saved as a Prefab');
         }
@@ -1115,6 +1249,7 @@ export class ObjectTemplateManager {
             visiting.delete(id);
         };
         walk(rootEntity);
+        if (Array.isArray(includedOut)) includedOut.push(...included);
 
         const rootAttachment = getParentAttachmentComponent(rootEntity);
         const rootParentId = String(rootAttachment?.properties?.parentObjectId || '').trim();
@@ -1329,7 +1464,9 @@ export class ObjectTemplateManager {
             await this._changed();
         }
         if (template.version === PREFAB_DEFINITION_VERSION) {
-            return await this._instantiateDefinition(template, position, options);
+            const placed = await this._instantiateDefinition(template, position, options);
+            await this._backfillThumbnail(id, placed);
+            return placed;
         }
         const entities = this.grid.modules.get('core.entities')?.api;
         if (!(entities?.getTypes?.() || []).includes(template.type)) {
@@ -1370,11 +1507,13 @@ export class ObjectTemplateManager {
         if (ui?.spawnEntityFromData) {
             const entity = await ui.spawnEntityFromData(template.type, data, 'place prefab');
             this._notifyExternalTargets(template, entity);
+            await this._backfillThumbnail(id, entity);
             return entity;
         }
         const entity = await entities.spawn(template.type, data, { placement: true });
         if (entity) this.grid.modules.get('core.spaces')?.api?.commitEntityTransform?.(entity.id);
         this._notifyExternalTargets(template, entity);
+        await this._backfillThumbnail(id, entity);
         return entity;
     }
 
