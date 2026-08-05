@@ -1,4 +1,8 @@
-import { enableTabStripWheelScroll, restoreTabStripOffset } from './TabStripScroll.js';
+import {
+    captureTabStripOffset,
+    enableTabStripWheelScroll,
+    restoreTabStripOffset
+} from './TabStripScroll.js';
 
 const FRIENDS_WINDOW_KIND = 'friends';
 const ROSTER_EVENTS = [
@@ -261,7 +265,10 @@ export class FriendsWindow {
             }
             : null;
         const previousScroll = root.querySelector?.('.friends-body')?.scrollTop || 0;
-        const previousTabOffset = root.querySelector?.('.friends-tabs')?.scrollLeft || 0;
+        const previousTabOffset = root._friendsRenderedTab === tab
+            ? captureTabStripOffset(root.querySelector?.('.friends-tabs'))
+            : null;
+        root._friendsRenderedTab = tab;
 
         root.innerHTML = '';
 

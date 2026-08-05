@@ -28,7 +28,9 @@ import { ObjectsMenu } from '../src/modules/core/ui/ObjectsMenu.js';
 import { SpaceMap } from '../src/modules/core/ui/SpaceMap.js';
 import {
     TAB_STRIP_SCROLL_ATTRIBUTE,
+    captureTabStripOffset,
     enableTabStripWheelScroll,
+    restoreTabStripOffset,
     revealActiveTabStripItem
 } from '../src/modules/core/ui/TabStripScroll.js';
 import {
@@ -630,6 +632,76 @@ test('a rebuilt tab strip scrolls its selected tab back into view', (t) => {
     assert.equal(strip.scrollLeft, 200);
     assert.equal(revealActiveTabStripItem(strip), false,
         'a tab already in view keeps the offset the user scrolled to');
+});
+
+test('a strip scrolled to its left edge is a position, not a missing one', (t) => {
+    const { document } = createHarness(t);
+    const strip = document.createElement('div');
+    strip.scrollWidth = 480;
+    strip.clientWidth = 240;
+    strip.scrollLeft = 0;
+    strip.offsetLeft = 0;
+    const active = document.createElement('button');
+    active.className = 'cyb-tab active';
+    active.offsetLeft = 360;
+    active.offsetWidth = 80;
+    strip.appendChild(active);
+
+    assert.equal(captureTabStripOffset(null), null, 'no previous strip is nothing to restore');
+    assert.equal(captureTabStripOffset(strip), 0);
+
+    // The user wheeled a strip whose selected tab sits off the right edge back
+    // to the left edge. A rebuild must leave it there.
+    restoreTabStripOffset(strip, 0);
+    assert.equal(strip.scrollLeft, 0);
+
+    restoreTabStripOffset(strip, null);
+    assert.equal(strip.scrollLeft, 200,
+        'a first render, or one that switched tabs, still reveals the selection');
+});
+
+test('Help keeps a wheeled tab strip while navigating inside the open tab', (t) => {
+    const { document, grid, manager } = createHarness(t);
+    const menu = new HelpMenu(grid, manager);
+    // The page body renders Markdown through text nodes the fake DOM has no
+    // use for; this test is about the strip above it.
+    menu._renderPage = () => {};
+    const root = menu._buildOptions({ tabs: [{ history: ['home'], pos: 0 }] }).content;
+    const strip = root._els.tabstrip;
+    strip.scrollWidth = 400;
+    strip.clientWidth = 100;
+    strip.scrollLeft = 150;
+
+    // `innerHTML = ''` empties a real strip; teach this one to do the same, or
+    // the stale tabs stay behind and answer the lookup for the selected one.
+    Object.defineProperty(strip, 'innerHTML', {
+        get: () => '',
+        set: () => {
+            for (const child of strip.children) child.parentNode = null;
+            strip.children = [];
+        }
+    });
+
+    // Lay the rebuilt tabs out left to right so revealing one has somewhere to
+    // scroll to; without measurements every reveal is a no-op.
+    const create = document.createElement.bind(document);
+    let laidOut = 0;
+    document.createElement = (tagName) => {
+        const el = create(tagName);
+        el.offsetWidth = 80;
+        el.offsetLeft = laidOut++ * 80;
+        return el;
+    };
+
+    menu._navigate(root, 'objects');
+
+    assert.equal(strip.scrollLeft, 150,
+        'reading a different page in the same tab leaves the strip alone');
+
+    menu._openTab(root, 'windows');
+
+    assert.notEqual(strip.scrollLeft, 150,
+        'a new tab is a selection change, so the strip reveals it instead');
 });
 
 test('a placed window scrolls a hovered tab strip sideways', (t) => {

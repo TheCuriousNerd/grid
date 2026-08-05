@@ -34,7 +34,11 @@ import {
     removeSettingsStyles
 } from './SettingsView.js';
 import { appendIconLabel, renderIconValue, setGridIcon } from './icons/GridIcon.js';
-import { enableTabStripWheelScroll, restoreTabStripOffset } from './TabStripScroll.js';
+import {
+    captureTabStripOffset,
+    enableTabStripWheelScroll,
+    restoreTabStripOffset
+} from './TabStripScroll.js';
 import {
     DEFAULT_CAMERA_FOV,
     MIN_CAMERA_FOV,
@@ -1184,8 +1188,12 @@ export class CyberdeckWindow {
         root.querySelector('.cyb-settings')?._disposeSettingsView?.();
         root.querySelector('.cyb-system')?._disposeSystemView?.();
         // Six tabs outgrow a narrow deck, and the strip is rebuilt here like
-        // everything else; keep where the user scrolled it to.
-        const previousTabOffset = root.querySelector('.cyb-tabs')?.scrollLeft || 0;
+        // everything else; keep where the user scrolled it to, unless this
+        // render switched tabs — a tab opened from outside the strip (a param,
+        // a peer's deck) can sit past the right edge.
+        const previousTabOffset = sameTab
+            ? captureTabStripOffset(root.querySelector('.cyb-tabs'))
+            : null;
         root.innerHTML = '';
 
         if (tabs.length > 1) {

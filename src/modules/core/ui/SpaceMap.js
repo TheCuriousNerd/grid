@@ -29,7 +29,11 @@ import {
     createWorldSavePreviewFromFile
 } from './WorldSavePreview.js';
 import { appendIconLabel, setGridIcon } from './icons/GridIcon.js';
-import { enableTabStripWheelScroll, restoreTabStripOffset } from './TabStripScroll.js';
+import {
+    captureTabStripOffset,
+    enableTabStripWheelScroll,
+    restoreTabStripOffset
+} from './TabStripScroll.js';
 
 const INVENTORY_DRAG_MIME = 'application/x-grid-inventory';
 const LOCAL_FILE_DRAG_MIME = 'application/x-grid-local-file';
@@ -280,8 +284,12 @@ export class SpaceMap {
         root._componentEditor = null;
         // A narrow window scrolls its tab strip, and this panel rebuilds on
         // every layer/presence event; without the offset the strip would jump
-        // back to the left while the user is still reading it.
-        const previousTabOffset = root.querySelector?.('.sm-tabs')?.scrollLeft || 0;
+        // back to the left while the user is still reading it. A render that
+        // changed section keeps `null` so the new section is revealed instead.
+        const previousTabOffset = root._smRenderedTab === root.dataset.tab
+            ? captureTabStripOffset(root.querySelector?.('.sm-tabs'))
+            : null;
+        root._smRenderedTab = root.dataset.tab;
         root.innerHTML = '';
 
         // Tab bar
