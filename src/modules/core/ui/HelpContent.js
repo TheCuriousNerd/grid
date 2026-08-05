@@ -1333,8 +1333,13 @@ const BUILT_IN_HELP_PAGES = [
                     clicking away to close it.</li>
                 <li>Use <strong>+</strong> to keep several console tabs in one window. Each tab remembers
                     its own command history, draft, filters, and cleared output.</li>
-                <li>Open <strong>Filters</strong> to show only logs, info, debug messages, warnings, errors,
-                    or commands. New output continues to be captured while a type is hidden.</li>
+                <li>Open <strong>Filters</strong> to choose which log types are shown — logs, info, debug
+                    messages, warnings, or errors. New output continues to be captured while a type is
+                    hidden.</li>
+                <li><strong>Command output</strong> is a separate switch below those types. While it is on,
+                    everything you type and everything your commands print stays visible even with every
+                    log type hidden, so <strong>None</strong> leaves a clean command transcript. Turn it off
+                    and command output is filtered by its log type like anything else.</li>
                 <li>The window can be dragged, resized, or placed into the world like other Grid windows.</li>
             </ul>
             <p>Useful starting points include <code>goto</code>, <code>where</code>, <code>who</code>,
