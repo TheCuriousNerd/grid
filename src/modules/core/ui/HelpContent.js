@@ -1009,6 +1009,12 @@ const BUILT_IN_HELP_PAGES = [
                     <kbd>C</kbd> → Settings → General → Inventory. Turn it off to make a normal drag
                     move in both directions and <kbd>ALT</kbd>-drag copy.</li>
                 <li><strong>Place in World</strong> in the right-click menu always moves the item out.</li>
+                <li><strong>Open</strong> — in the right-click menu or by double-clicking a tile — shows a
+                    stored text, image, PDF, or model in a managed 2D Grid window, and its cube control can
+                    place that view in 3D afterwards. Formats Grid cannot preview offer only
+                    <strong>Open External</strong>, which hands the file to your operating system. Neither
+                    can open a file whose bytes are not on this device yet; Grid says so and you can
+                    <strong>Place in World</strong> to download them first.</li>
                 <li><strong>Properties</strong> in a stored file's right-click menu sets optional spawn
                     position, rotation, scale, file behavior, Access, and Components. Blank transform axes
                     keep their normal placement value.</li>

@@ -94,7 +94,9 @@ export function canOpenLocalFileInSpace(file) {
  *   dispatches 'grid:entity-drop' on the list element (marked with
  *   data-grid-entity-drop) when a carried entity is released over it.
  * - Right-click items or empty space for organize actions (open, place,
- *   rename, delete, new folder, sort).
+ *   rename, delete, new folder, sort). Open on a previewable stored file
+ *   shows it in a managed 2D viewer window inside Grid; Open External is the
+ *   separate OS hand-off.
  * - The Local Files tab catalogs durable content-addressed bytes rather than
  *   stored items; right-click a row to open, save, or inspect it in a
  *   LocalFileProperties window keyed by content hash.
@@ -1707,7 +1709,7 @@ export class InventoryWindow {
             } else if (meta.itemType === 'module') {
                 this.grid.modules.get('core.ui')?.api?.openCyberdeck?.('modules');
             } else {
-                this.manager.openItem(meta);
+                void this._openStoredFile(meta);
             }
         });
 
@@ -1738,6 +1740,52 @@ export class InventoryWindow {
             this._makeInternalDropTarget(tile, root, () => [...itemPath, meta.cid]);
         }
         return tile;
+    }
+
+    // Open a stored file: previewable formats go to the managed 2D viewer
+    // window, everything else keeps the OS hand-off. Shared by the tile
+    // double-click and the right-click menu's Open, so both agree.
+    async _openStoredFile(meta) {
+        if (!meta || meta.isDirectory || meta.itemType === 'module') return false;
+        if (await this._openStoredFileInGrid(meta)) return true;
+        // The availability probe above is awaited, so this window may have
+        // been torn down by an inventory reload in the meantime; a dead
+        // instance must not reach the old manager.
+        if (this._destroyed) return false;
+        return await this.manager.openItem(meta);
+    }
+
+    // Stored items address their bytes by hash, so the viewer takes the same
+    // detached localFile target the Local Files catalog uses rather than an
+    // entity id. Without a local copy there is nothing to render and no entity
+    // to download through, so the caller falls back to openItem — which says
+    // how to get the bytes instead of opening a window onto an error.
+    async _openStoredFileInGrid(meta) {
+        const hash = String(meta?.hash || '').toLowerCase();
+        if (!/^[a-f0-9]{64}$/.test(hash) || !canOpenLocalFileInSpace(meta)) return false;
+        const files = this.grid.modules.get('core.files')?.api;
+        if (typeof files?.hasBlobFor === 'function' && !await files.hasBlobFor(hash)) {
+            return false;
+        }
+        // An inventory reload during the probe leaves this instance dead;
+        // opening a window on its behalf would outlive the window that asked.
+        // The caller's own destroyed check then stops the external fallback
+        // rather than treating this as "not previewable".
+        if (this._destroyed) return false;
+        this.grid.modules.emit('file:open-viewer', {
+            localFile: {
+                hash,
+                name: meta.name,
+                size: meta.size,
+                mimeType: resolveMimeType(meta.mimeType, meta.name),
+                // Stored models keep whatever explicit up-axis they were
+                // captured with; dropping it opens a Z-up asset on its side.
+                ...(meta.modelUpAxis === undefined
+                    ? {}
+                    : { modelUpAxis: meta.modelUpAxis })
+            }
+        });
+        return true;
     }
 
     _sortItems(items) {
@@ -2026,9 +2074,23 @@ export class InventoryWindow {
                 }
             );
         } else {
+            items.push({ header: 'File' });
+            // Only offer a plain "Open" when Grid can actually show the file
+            // itself; a format without an in-app preview keeps the OS path
+            // under its explicit label so Open never silently leaves Grid.
+            if (canOpenLocalFileInSpace(meta)) {
+                items.push({
+                    label: 'Open',
+                    icon: is3DModelType(meta.mimeType, meta.name) ? 'grid:model' : 'grid:file',
+                    action: () => this._openStoredFile(meta)
+                });
+            }
             items.push(
-                { header: 'File' },
-                { label: 'Open', icon: 'grid:file', action: () => this.manager.openItem(meta) },
+                {
+                    label: 'Open External',
+                    icon: 'grid:worldWeb',
+                    action: () => this.manager.openItem(meta)
+                },
                 { label: 'Save to Disk', icon: 'grid:save', action: () => this.manager.saveToDisk(meta) },
                 {
                     label: 'Properties',
