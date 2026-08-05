@@ -97,15 +97,18 @@ test('loadBlobRange slices like Blob.slice', async () => {
     assert.equal(await store.loadBlobRange(sha256('missing'), 0, 4), null);
 });
 
-test('getBlobUrl mints stable object URLs from warmed handles', async () => {
+test('getBlobUrl mints a fresh caller-owned object URL per call', async () => {
     const store = await makeStore();
     const { hash } = await store.storeBlob(blobOf('media bytes', 'text/plain'));
     const url = store.getBlobUrl(hash, {});
     assert.ok(typeof url === 'string' && url.startsWith('blob:'));
-    assert.equal(store.getBlobUrl(hash, {}), url);
-    const typed = store.getBlobUrl(hash, { mimeType: 'application/octet-stream' });
-    assert.ok(typed.startsWith('blob:'));
-    assert.notEqual(typed, url);
+    // Existing UI revokes blob: URLs it used (image previews), so a second
+    // consumer must get its own URL that survives the first one's revocation.
+    const second = store.getBlobUrl(hash, {});
+    assert.notEqual(second, url);
+    URL.revokeObjectURL(url);
+    assert.equal(await (await fetch(second)).text(), 'media bytes');
+    assert.ok(store.getBlobUrl(hash, { mimeType: 'application/octet-stream' }).startsWith('blob:'));
     assert.equal(store.getBlobUrl(sha256('missing'), {}), null);
 });
 

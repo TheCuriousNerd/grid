@@ -73,6 +73,14 @@ test('detectGridServer recognizes a Grid answer, including a structured denial',
         }
     });
     assert.equal(denied, true);
+
+    // Header casing must not force standalone.
+    const cased = await detectGridServer(at('http://localhost:5173/'), {
+        fetchImpl: async () => jsonResponse(
+            { mobileAccess: true, githubTokenConfigured: false },
+            { contentType: 'Application/JSON; charset=utf-8' })
+    });
+    assert.equal(cased, true);
 });
 
 test('detectGridServer rejects static-host and unreachable answers', async () => {
@@ -84,6 +92,12 @@ test('detectGridServer rejects static-host and unreachable answers', async () =>
     // JSON that is not Grid's shape (a JSON-happy static host or other app).
     assert.equal(await detectGridServer(at('https://pages.example/'), {
         fetchImpl: async () => jsonResponse({ hello: 'world' })
+    }), false);
+
+    // A gateway's JSON 404 must not masquerade as a Grid denial: only the
+    // server's exact denial text counts, not arbitrary error JSON.
+    assert.equal(await detectGridServer(at('https://pages.example/'), {
+        fetchImpl: async () => jsonResponse({ error: 'Not Found' }, { status: 404 })
     }), false);
 
     // Connection refused.
