@@ -5,7 +5,8 @@ import {
     detectGridServer,
     isStandaloneRuntime,
     resolveServerApiBase,
-    resolveStandalonePreference
+    resolveStandalonePreference,
+    standaloneModeUrl
 } from '../src/core/serverEndpoint.js';
 import { NetworkManager } from '../src/modules/core/network/NetworkManager.js';
 import { UpdateManager } from '../src/modules/core/update/UpdateManager.js';
@@ -113,6 +114,23 @@ test('detectGridServer rejects static-host and unreachable answers', async () =>
                 () => reject(new DOMException('Aborted', 'AbortError')));
         })
     }), false);
+});
+
+test('standaloneModeUrl pins or clears the flag and keeps other coordinates', () => {
+    assert.equal(
+        standaloneModeUrl(true, { href: 'https://pages.example/grid/' }),
+        'https://pages.example/grid/?standalone=1');
+    // Other parameters (profile, server coordinates) survive the switch, and
+    // clearing the flag returns the page to the auto probe.
+    assert.equal(
+        standaloneModeUrl(true, { href: 'http://localhost:5173/?profile=b' }),
+        'http://localhost:5173/?profile=b&standalone=1');
+    assert.equal(
+        standaloneModeUrl(false, { href: 'https://pages.example/grid/?standalone=1' }),
+        'https://pages.example/grid/');
+    assert.equal(
+        standaloneModeUrl(false, { href: 'http://localhost:5173/?standalone=1&serverPort=313' }),
+        'http://localhost:5173/?serverPort=313');
 });
 
 test('a proxied subpath page resolves the API beside the bundle, not at the root', () => {

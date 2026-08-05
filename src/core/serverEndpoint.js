@@ -129,6 +129,17 @@ export function isStandaloneRuntime() {
     return globalThis.window?.gridStandalone === true;
 }
 
+// URL for rebooting this page into or out of standalone storage. Enabling
+// pins ?standalone=1 so later reloads stay standalone; disabling removes the
+// flag so the next boot probes for a server again (explicit ?serverHost/Port
+// coordinates keep meaning a server on their own).
+export function standaloneModeUrl(enable, location = globalThis.location) {
+    const url = new URL(location.href);
+    if (enable) url.searchParams.set('standalone', '1');
+    else url.searchParams.delete('standalone');
+    return url.toString();
+}
+
 // Whether this page should use in-browser (IndexedDB) storage instead of a
 // Grid server. 'local' and 'server' are decided; 'auto' means probe with
 // detectGridServer. Explicit ?serverHost/Port/Protocol coordinates always mean
