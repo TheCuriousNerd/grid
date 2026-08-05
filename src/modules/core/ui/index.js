@@ -565,8 +565,10 @@ const CoreUI = {
             return this.widgetManager.listSummaries();
         },
 
-        removeWidget(id) {
-            return this.widgetManager.remove(id);
+        // Pass { preserveGroups: true } when replacing an instance against a
+        // fresh builder, so the rebuild cannot dissolve a group it leads.
+        removeWidget(id, options) {
+            return this.widgetManager.remove(id, options);
         },
 
         setWidgetVisible(id, visible) {

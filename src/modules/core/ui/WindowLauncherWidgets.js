@@ -93,7 +93,12 @@ export class WindowLauncherWidgets {
             // A reload may have restored the instance against the previous
             // core.ui's builder. Rebuild from this one; the saved layout is
             // manager-owned and survives the removal.
-            this.widgetManager.remove?.(kind);
+            //
+            // Groups have to be held across that gap. These are built in rail
+            // order, so a launcher grouped under a later one is remade while
+            // its lead is still live — and removing a live lead would ungroup
+            // its members and write that away, dissolving the group for good.
+            this.widgetManager.remove?.(kind, { preserveGroups: true });
             this.widgetManager.create({ id: kind, kind, params: {} });
         }
 
@@ -202,6 +207,12 @@ export class WindowLauncherWidgets {
         button.type = 'button';
         button.className = 'grid-window-launcher';
         button.dataset.launcher = launcher.key;
+        // Nothing here but an icon, so it is never unlabelled — _renderOne
+        // sharpens this into availability and the current key, but a teardown
+        // before that runs must not leave an anonymous button behind.
+        button.setAttribute('aria-label', launcher.share
+            ? 'Share a screen or window'
+            : `Open ${launcher.label}`);
         const icon = document.createElement('span');
         icon.className = 'grid-window-launcher__icon';
         icon.setAttribute('aria-hidden', 'true');

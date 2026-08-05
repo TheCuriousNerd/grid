@@ -543,6 +543,18 @@ test('an action can be run without a key, and reports whether anything answered'
     assert.equal(controller.triggerAction('toggleHelp'), true);
     assert.equal(reached, 1);
     assert.equal(errors.length, 1);
+
+    // "Exactly as for a key" has to be true, not just claimed: a real keydown
+    // dispatches through the same path, so a thrower cannot strand the
+    // listeners behind it there either, nor escape into the window handler.
+    // addBinding, not bind: the clear above is sticky by design, so bind()
+    // would decline to hand the key back.
+    controller.addBinding('KeyH', 'toggleHelp');
+    errors.length = 0;
+    assert.doesNotThrow(() => globalThis.window.dispatch('keydown',
+        { code: 'KeyH', target: target('BODY'), repeat: false }));
+    assert.equal(reached, 2, 'the listener after the thrower still ran');
+    assert.equal(errors.length, 1);
 });
 
 test('every core.input api method survives being called off the api object', async (t) => {
