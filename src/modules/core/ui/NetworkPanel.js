@@ -414,6 +414,22 @@ export class NetworkPanel {
         const health = this.net.connectionHealth;
         const metrics = this.net.metrics;
 
+        // Standalone is a deliberate solo deployment, not a degraded link, so
+        // it renders before the health heuristics can call it "good".
+        if (status === 'standalone') {
+            el.innerHTML = `
+                <div class="gn-status-row">
+                    <div class="gn-status-dot" style="background:#8ab4ff;box-shadow:0 0 8px #8ab4ff;"></div>
+                    <span class="gn-status-label">Standalone</span>
+                </div>
+                <div class="gn-standalone-note">
+                    This Grid runs entirely in your browser. Multiplayer, chat,
+                    and voice need the Grid app or a Grid server.
+                </div>
+            `;
+            return;
+        }
+
         const color = health === 'good' ? '#00e676' :
             health === 'unstable' ? '#ffb300' :
             (status === 'connecting' || status === 'reconnecting') ? '#ffb300' : '#ff5252';
@@ -620,7 +636,9 @@ export class NetworkPanel {
         let tone = 'success';
         let text = 'Good connection';
 
-        if (this.net.connectionStatus === 'reconnecting' || this.net.connectionStatus === 'connecting') {
+        if (this.net.connectionStatus === 'standalone') {
+            text = 'Standalone';
+        } else if (this.net.connectionStatus === 'reconnecting' || this.net.connectionStatus === 'connecting') {
             tone = 'warning';
             if (this.net.nextReconnectAt) {
                 const seconds = Math.max(0, Math.round((this.net.nextReconnectAt - Date.now()) / 1000));
@@ -1042,6 +1060,13 @@ export class NetworkPanel {
                 grid-template-columns: repeat(3, minmax(0, 1fr));
                 gap: 6px;
                 margin-top: 10px;
+            }
+
+            .gn-standalone-note {
+                margin-top: 8px;
+                font-size: 11px;
+                line-height: 1.45;
+                color: rgba(255, 255, 255, 0.6);
             }
 
             .gn-metric {

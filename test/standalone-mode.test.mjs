@@ -3,8 +3,23 @@ import test from 'node:test';
 
 import {
     detectGridServer,
+    isStandaloneRuntime,
+    resolveServerApiBase,
     resolveStandalonePreference
 } from '../src/core/serverEndpoint.js';
+import { NetworkManager } from '../src/modules/core/network/NetworkManager.js';
+import { UpdateManager } from '../src/modules/core/update/UpdateManager.js';
+
+// Run a callback with the boot flag main.js sets in standalone mode.
+async function asStandalone(run) {
+    const previousWindow = globalThis.window;
+    globalThis.window = { ...(previousWindow || {}), gridStandalone: true };
+    try {
+        return await run();
+    } finally {
+        globalThis.window = previousWindow;
+    }
+}
 
 const at = (href) => {
     const url = new URL(href);
@@ -12,6 +27,7 @@ const at = (href) => {
         protocol: url.protocol,
         hostname: url.hostname,
         port: url.port,
+        pathname: url.pathname,
         search: url.search
     };
 };
@@ -83,4 +99,68 @@ test('detectGridServer rejects static-host and unreachable answers', async () =>
                 () => reject(new DOMException('Aborted', 'AbortError')));
         })
     }), false);
+});
+
+test('a proxied subpath page resolves the API beside the bundle, not at the root', () => {
+    assert.equal(resolveServerApiBase('/api/storage', at('https://proxy.example/')),
+        '/api/storage');
+    assert.equal(resolveServerApiBase('/api/storage', at('https://proxy.example/index.html')),
+        '/api/storage');
+    assert.equal(resolveServerApiBase('/api/storage', at('https://pages.example/grid/')),
+        '/grid/api/storage');
+    assert.equal(resolveServerApiBase('/api/update', at('https://pages.example/grid/index.html')),
+        '/grid/api/update');
+});
+
+test('standalone network manager neither dials nor reconnects', async () => {
+    await asStandalone(async () => {
+        assert.equal(isStandaloneRuntime(), true);
+        const net = Object.create(NetworkManager.prototype);
+        net.eventListeners = new Map();
+        net.diagnosticsLog = [];
+        net.metrics = {};
+        net.connectionHealth = 'unknown';
+        net.nextReconnectAt = null;
+        net.panelUI = null;
+        net.reconnectTimer = null;
+
+        net._scheduleReconnect('close');
+        assert.equal(net.reconnectTimer, null);
+        assert.equal(net.connectionStatus, 'standalone');
+
+        assert.equal(net.retryConnection(), false);
+        assert.equal(net.diagnosticsLog[0].type, 'manual-retry-skipped');
+
+        await assert.rejects(net.connectDirectPeer('192.168.0.20:312'), /standalone/);
+    });
+});
+
+test('standalone update manager answers locally and never fetches', async () => {
+    await asStandalone(async () => {
+        const storage = new Map();
+        const manager = Object.create(UpdateManager.prototype);
+        manager.grid = {
+            storage: {
+                get: (key, fallback) => storage.get(key) ?? fallback,
+                set: (key, value) => storage.set(key, value)
+            }
+        };
+        manager.ctx = { signal: undefined };
+
+        const status = await manager.getStatus();
+        assert.equal(status.supported, false);
+        assert.equal(status.reason, 'standalone');
+        assert.match(manager.describeStatus(status), /standalone/);
+
+        const check = await manager.check();
+        assert.equal(check.supported, false);
+        assert.equal(check.reason, 'standalone');
+
+        const applied = await manager.apply();
+        assert.equal(applied.started, false);
+        assert.equal(applied.reason, 'standalone');
+
+        assert.equal(await manager.isGithubTokenStored(), false);
+        await assert.rejects(manager.setGithubToken('token'), /standalone|machine-wide/);
+    });
 });
