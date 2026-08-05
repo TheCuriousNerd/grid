@@ -1046,6 +1046,43 @@ test('Open on a stored file shows it in a managed 2D viewer window', async (t) =
     assert.deepEqual(harness.openedExternally, ['notes.md']);
 });
 
+test('a stored model carries its up-axis into the viewer target', async (t) => {
+    const hash = 'd'.repeat(64);
+    const harness = createHarness(t, {
+        items: [makeItem('c0', 'part.stl', { hash, mimeType: '', modelUpAxis: 'z-up' })],
+        filesApi: { hasBlobFor: async () => true }
+    });
+
+    tiles(harness.root)[0].dispatch('contextmenu', { clientX: 1, clientY: 2 });
+    await harness.contextMenus.at(-1).entries.find((entry) => entry.label === 'Open').action();
+
+    assert.equal(
+        harness.emitted.at(-1).payload.localFile.modelUpAxis, 'z-up',
+        'dropping it would open a Z-up asset on its side in the preview');
+});
+
+test('an inventory teardown mid-probe cancels the open it was waiting on', async (t) => {
+    let releaseProbe;
+    const harness = createHarness(t, {
+        items: [makeItem('c0', 'notes.md', { hash: 'e'.repeat(64), mimeType: 'text/markdown' })],
+        filesApi: {
+            hasBlobFor: () => new Promise((resolve) => { releaseProbe = resolve; })
+        }
+    });
+
+    tiles(harness.root)[0].dispatch('contextmenu', { clientX: 1, clientY: 2 });
+    const opening = harness.contextMenus.at(-1).entries
+        .find((entry) => entry.label === 'Open').action();
+
+    // core.inventory reloads while the availability probe is still pending.
+    harness.window.destroy();
+    releaseProbe(true);
+    assert.equal(await opening, false);
+    assert.deepEqual(harness.emitted.filter((entry) => entry.event === 'file:open-viewer'), [],
+        'a dead window must not leave a viewer behind');
+    assert.deepEqual(harness.openedExternally, []);
+});
+
 test('a stored file Grid cannot preview keeps only the explicit external open', async (t) => {
     const harness = createHarness(t, {
         items: [makeItem('c0', 'backup.zip', {

@@ -1742,6 +1742,10 @@ export class InventoryWindow {
     async _openStoredFile(meta) {
         if (!meta || meta.isDirectory || meta.itemType === 'module') return false;
         if (await this._openStoredFileInGrid(meta)) return true;
+        // The availability probe above is awaited, so this window may have
+        // been torn down by an inventory reload in the meantime; a dead
+        // instance must not reach the old manager.
+        if (this._destroyed) return false;
         return await this.manager.openItem(meta);
     }
 
@@ -1757,12 +1761,22 @@ export class InventoryWindow {
         if (typeof files?.hasBlobFor === 'function' && !await files.hasBlobFor(hash)) {
             return false;
         }
+        // An inventory reload during the probe leaves this instance dead;
+        // opening a window on its behalf would outlive the window that asked.
+        // The caller's own destroyed check then stops the external fallback
+        // rather than treating this as "not previewable".
+        if (this._destroyed) return false;
         this.grid.modules.emit('file:open-viewer', {
             localFile: {
                 hash,
                 name: meta.name,
                 size: meta.size,
-                mimeType: resolveMimeType(meta.mimeType, meta.name)
+                mimeType: resolveMimeType(meta.mimeType, meta.name),
+                // Stored models keep whatever explicit up-axis they were
+                // captured with; dropping it opens a Z-up asset on its side.
+                ...(meta.modelUpAxis === undefined
+                    ? {}
+                    : { modelUpAxis: meta.modelUpAxis })
             }
         });
         return true;

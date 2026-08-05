@@ -6645,6 +6645,17 @@ test('local storage files open through serializable managed viewer targets', (t)
         }
     });
     assert.equal('sourcePath' in harness.windowManager.created.params.localFile, false);
+
+    // An explicit up-axis decides the model preview's asset-space correction,
+    // so it has to survive normalization…
+    assert.equal(normalizeFileViewerTarget({
+        localFile: { hash: 'b'.repeat(64), name: 'part.stl', modelUpAxis: 'z-up' }
+    }).localFile.modelUpAxis, 'z-up');
+    // …while an absent or unrecognized one stays absent, which is what keeps a
+    // legacy model on its saved world rotation instead of inventing 'auto'.
+    assert.equal('modelUpAxis' in normalizeFileViewerTarget({
+        localFile: { hash: 'b'.repeat(64), name: 'part.stl', modelUpAxis: 'sideways' }
+    }).localFile, false);
 });
 
 test('Markdown rendering recognizes extensions and blocks active embedded content', () => {
