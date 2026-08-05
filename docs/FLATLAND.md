@@ -110,7 +110,7 @@ The initial control contract is:
 | Sprint | Increase pan speed through the existing sprint multiplier |
 | Wheel | Zoom around the player anchor |
 | Pointer | Remain unlocked for selecting, dragging, and marquee selection |
-| Mouse look / rotate-left / rotate-right | Suppressed while north-up Flatland is active |
+| Mouse look / rotate-left / rotate-right / look-up / look-down | Suppressed while north-up Flatland is active |
 | Jump/Fly Up and Fly Down | Suppressed; Flatland does not alter the saved Walk/Fly preference |
 
 Horizontal motion is intentionally collision-free in the initial mode. Walls

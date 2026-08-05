@@ -29,7 +29,9 @@ export function formatKeyName(keyCode) {
         'ArrowUp': '↑',
         'ArrowDown': '↓',
         'ArrowLeft': '←',
-        'ArrowRight': '→'
+        'ArrowRight': '→',
+        'PageUp': 'PG UP',
+        'PageDown': 'PG DN'
     };
 
     if (keyMap[keyCode]) return keyMap[keyCode];
@@ -53,6 +55,8 @@ function buildControlsPage(grid) {
         sprint: 'Sprint (hold)',
         rotateLeft: 'Rotate camera left',
         rotateRight: 'Rotate camera right',
+        lookUp: 'Tilt camera up',
+        lookDown: 'Tilt camera down',
         toggleHelp: 'Help window (this one)',
         toggleMainMenu: 'Profile menu (switch, create, lock, delete)',
         toggleSpaceMap: 'Space map',
@@ -434,9 +438,10 @@ const BUILT_IN_HELP_PAGES = [
         icon: 'grid:gamepad',
         title: 'Controls & Shortcuts',
         blurb: 'Every key and mouse control, live from your current layout.',
-        keywords: ['keys', 'keyboard', 'mouse', 'shortcuts', 'hotkeys', 'bindings', 'wasd'],
+        keywords: ['keys', 'keyboard', 'mouse', 'shortcuts', 'hotkeys', 'bindings', 'wasd', 'arrow keys'],
         searchText: 'Keyboard and mouse controls. Move forward backward strafe left right walk jump gravity fly up down '
-            + 'sprint rotate camera. Profile menu space map objects menu inventory cyberdeck settings keybinds rebind widgets '
+            + 'sprint rotate tilt camera arrow keys page up page down. '
+            + 'Profile menu space map objects menu inventory cyberdeck settings keybinds rebind widgets '
             + 'module settings friends list network panel console '
             + 'help window. Left click select interact, right drag look around, right click context menu, '
             + 'double Jump Fly Up toggles walk fly, double click free look pointer lock. '
@@ -449,6 +454,7 @@ const BUILT_IN_HELP_PAGES = [
         title: 'Movement & Camera',
         blurb: 'Walking, jumping, flying, and controlling your view.',
         keywords: ['move', 'walk', 'jump', 'gravity', 'fly', 'camera', 'look', 'sprint', 'rotate',
+            'tilt', 'arrow keys', 'page up', 'page down',
             'pointer lock', 'navigation', 'touch', 'joystick', 'phone', 'tablet',
             'interact mode', 'long press', 'drag', 'mobile'],
         html: `
@@ -460,14 +466,17 @@ const BUILT_IN_HELP_PAGES = [
             <ul>
                 <li><kbd>W</kbd> / <kbd>S</kbd> — forward / backward</li>
                 <li><kbd>A</kbd> / <kbd>D</kbd> — strafe left / right</li>
-                <li><kbd>SPACE</kbd> (default) — fly up in Fly Mode; jump in Walk Mode</li>
-                <li><kbd>Z</kbd> — fly down in Fly Mode</li>
+                <li><kbd>SPACE</kbd> or <kbd>PG UP</kbd> — fly up in Fly Mode; jump in Walk Mode</li>
+                <li><kbd>Z</kbd> or <kbd>PG DN</kbd> — fly down in Fly Mode</li>
                 <li>Double-tap the same Jump/Fly Up key — switch between Walk and Fly modes</li>
                 <li><kbd>L-SHIFT</kbd> (hold) — sprint</li>
             </ul>
             <h3>Looking around</h3>
             <ul>
-                <li><kbd>Q</kbd> / <kbd>E</kbd> — rotate the camera left / right</li>
+                <li><kbd>Q</kbd> / <kbd>E</kbd> or <kbd>←</kbd> / <kbd>→</kbd> — rotate the camera
+                    left / right</li>
+                <li><kbd>↑</kbd> / <kbd>↓</kbd> — tilt the camera up / down. With the arrow keys and
+                    <kbd>PG UP</kbd> / <kbd>PG DN</kbd> you can steer the whole camera without a mouse.</li>
                 <li><strong>Right-drag</strong> — hold the right mouse button and move the mouse to look</li>
                 <li><strong>Double-click empty space</strong> — enter free-look (pointer lock): the mouse
                     steers the camera directly. Press <kbd>ESC</kbd> to release the pointer.</li>

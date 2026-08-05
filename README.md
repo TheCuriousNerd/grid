@@ -213,8 +213,9 @@ Defaults include:
 
 | Input | Action |
 |---|---|
-| W/A/S/D, Space, Z | Move / fly up / fly down |
-| Q/E, right-drag | Rotate / look |
+| W/A/S/D, Space or Page Up, Z or Page Down | Move / fly up / fly down |
+| Q/E or ←/→, right-drag | Rotate / look |
+| ↑/↓ | Tilt the camera up / down |
 | Left Shift | Sprint |
 | M / O / I / C | Space Map / Objects / Inventory / Cyberdeck |
 | F / P / N / H / backquote | Friends / Party / Network / Help / Console |
