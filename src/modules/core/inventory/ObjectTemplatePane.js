@@ -325,6 +325,33 @@ export class ObjectTemplatePane {
         this._renderSelectionCount(pane);
     }
 
+    // A rendered preview of what the Prefab places, with the type icon as the
+    // placeholder: a library saved before previews existed, or one whose
+    // capture could not run, still reads as a card rather than a blank.
+    _preview(template) {
+        const preview = document.createElement('div');
+        preview.className = 'ginv-preview';
+        const icon = document.createElement('div');
+        icon.className = 'ginv-icon';
+        renderIconValue(icon, templateIcon(template.type), { size: 24 });
+        preview.appendChild(icon);
+
+        const dataUrl = String(template.thumbnail?.dataUrl || '');
+        // Stored thumbnails are validated on the way in; this keeps a record
+        // hand-edited into the store from reaching an <img> as anything but
+        // an inline raster image.
+        if (!/^data:image\/(?:webp|jpeg);base64,/.test(dataUrl)) return preview;
+        const image = document.createElement('img');
+        image.className = 'gtemplate-thumb';
+        image.src = dataUrl;
+        image.alt = '';
+        image.draggable = false;
+        image.setAttribute('aria-hidden', 'true');
+        image.addEventListener('error', () => preview.replaceChildren(icon));
+        preview.replaceChildren(image);
+        return preview;
+    }
+
     _card(template, pane = null) {
         const state = pane?._templateState || null;
         const card = document.createElement('div');
@@ -336,9 +363,7 @@ export class ObjectTemplatePane {
         card.setAttribute('aria-selected', String(selected));
         if (selected) card.classList.add('ginv-selected');
 
-        const icon = document.createElement('div');
-        icon.className = 'ginv-icon';
-        renderIconValue(icon, templateIcon(template.type), { size: 24 });
+        const preview = this._preview(template);
         const details = document.createElement('div');
         details.className = 'gtemplate-details';
         const name = document.createElement('div');
@@ -401,7 +426,7 @@ export class ObjectTemplatePane {
         const actions = document.createElement('div');
         actions.className = 'gtemplate-actions';
         actions.append(place, placeLinked);
-        card.append(icon, details, actions);
+        card.append(preview, details, actions);
         card.addEventListener('click', (event) => {
             if (event.target?.closest?.('button, input')) return;
             event.stopPropagation();
@@ -459,6 +484,16 @@ export class ObjectTemplatePane {
                         )
                     },
                     { label: 'Rename', icon: 'grid:rename', action: () => this._beginRename(card, template) },
+                    {
+                        label: 'Update Preview',
+                        icon: 'grid:refresh',
+                        action: () => this._updateThumbnail(template)
+                    },
+                    ...(template.thumbnail ? [{
+                        label: 'Clear Preview',
+                        icon: 'grid:close',
+                        action: () => this._clearThumbnail(template)
+                    }] : []),
                     { separator: true },
                     {
                         label: 'Delete Prefab',
@@ -503,6 +538,43 @@ export class ObjectTemplatePane {
             return false;
         } finally {
             this.placements.delete(placementKey);
+        }
+    }
+
+    // The Prefab's own linked instance is the faithful source; a single
+    // selected object of the same type stands in for a detached placement,
+    // which carries no link back to the definition.
+    _selectedSource(template) {
+        const ids = this.grid.modules.get('core.ui')?.api?.getSelectedObjectIds?.() || [];
+        if (ids.length !== 1) return null;
+        const entity = this.grid.modules.get('core.entities')?.api?.get?.(ids[0]);
+        return entity?.type === template.type ? entity : null;
+    }
+
+    async _updateThumbnail(template) {
+        const ui = () => this.grid.modules.get('core.ui')?.api;
+        try {
+            const updated = await this.manager.captureThumbnail?.(template.id, {
+                entity: this._selectedSource(template)
+            });
+            ui()?.showNotification?.(
+                updated
+                    ? `Updated the preview for ${template.name}`
+                    : 'Place this Prefab, or select the object it came from, then try again',
+                3000
+            );
+        } catch (error) {
+            ui()?.showNotification?.(error?.message || 'Could not update the preview', 3500);
+        }
+    }
+
+    async _clearThumbnail(template) {
+        try {
+            await this.manager.clearThumbnail?.(template.id);
+        } catch (error) {
+            this.grid.modules.get('core.ui')?.api?.showNotification?.(
+                error?.message || 'Could not clear the preview', 3500
+            );
         }
     }
 

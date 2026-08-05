@@ -533,6 +533,10 @@ export class InventoryWindow {
             .ginv-tag-space { color:#a7f3d0; background:rgba(5,150,105,0.25); }
             .ginv-local-size { color:#aaa; white-space:nowrap; font-size:11px; }
             .gtemplate-card { position:relative; }
+            /* Contain, not cover: a Prefab preview is framed on the object,
+               so cropping it to the tile would cut the object's edges off. */
+            .gtemplate-thumb { width:100%; height:100%; object-fit:contain;
+                display:block; border-radius:5px; pointer-events:none; }
             .gtemplate-list.ginv-grid .gtemplate-card { min-height:90px;
                 justify-content:center; padding-bottom:8px; }
             .gtemplate-list.ginv-rows .gtemplate-card { min-width:0; }
