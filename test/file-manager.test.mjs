@@ -844,6 +844,272 @@ test('a missing file owned by the current profile does not wait for itself as a 
     assert.match(notifications.at(-1)?.message, /your file.*local bytes.*Find Missing Files/i);
 });
 
+function makeBackgroundLayerFile(fileId, { hash, owner = 'visitor-key', size = 7 }) {
+    return {
+        id: fileId,
+        type: 'core:file',
+        data: { id: fileId, name: `${fileId}.bin`, size, hash, owner, state: 'remote' },
+        updateVisualState(state) { this.data.state = state; }
+    };
+}
+
+function makeSingleProviderNetwork(publicKey, requests) {
+    const peer = { id: `${publicKey}-peer`, publicKey };
+    return {
+        on() {},
+        off() {},
+        getPeerByPublicKey: (key) => (key === publicKey ? { ...peer } : null),
+        getPeerById: (id) => (id === peer.id ? { ...peer } : null),
+        sendMessage: () => true,
+        async sendSignedToPeer(peerId, type, payload) {
+            requests.push({ peerId, type, payload });
+            return true;
+        }
+    };
+}
+
+test('a file dropped in a loaded inactive layer is fetched bound to that layer', async (t) => {
+    const hash = 'b'.repeat(64);
+    const fileId = 'dropped-while-away';
+    const requests = [];
+    const manager = new FileManager(makeGrid({
+        network: makeSingleProviderNetwork('visitor-key', requests),
+        storage: makeStorage(),
+        entity: makeBackgroundLayerFile(fileId, { hash }),
+        userKey: 'local-key',
+        // We are standing in an empty layer 0 while layer 3 stays loaded.
+        activeEntityIds: [],
+        backgroundLayers: { 3: [fileId] }
+    }));
+    t.after(() => manager.destroy());
+
+    const result = await manager.requestTransfer(fileId, 'visitor-key');
+
+    assert.equal(result.ok, true);
+    const request = requests.find((entry) => entry.type === 'file-fetch-request');
+    // The provider only holds a capability for the layer the file was dropped
+    // in, so a request naming the layer we happen to be standing in is refused.
+    assert.deepEqual(request?.payload?.space, {
+        type: 'personal', ownerPublicKey: 'local-key', layerId: 3
+    });
+    const transfer = manager.transfersByHash.get(hash);
+    assert.equal(transfer.spaceKey, 'personal:local-key:3');
+    // Bytes landing in a layer we own are our copy, not evictable remote cache.
+    assert.equal(transfer.storageOrigin, 'owned');
+});
+
+test('a file in a loaded inactive network layer is fetched bound to its owner', async (t) => {
+    const hash = 'c'.repeat(64);
+    const fileId = 'dropped-in-visited-layer';
+    const requests = [];
+    const manager = new FileManager(makeGrid({
+        network: makeSingleProviderNetwork('visitor-key', requests),
+        storage: makeStorage(),
+        entity: makeBackgroundLayerFile(fileId, { hash }),
+        userKey: 'local-key',
+        activeEntityIds: [],
+        backgroundLayers: { 4: [fileId] },
+        layerOwners: { 4: 'host-key' }
+    }));
+    t.after(() => manager.destroy());
+
+    assert.equal((await manager.requestTransfer(fileId, 'visitor-key')).ok, true);
+
+    const request = requests.find((entry) => entry.type === 'file-fetch-request');
+    assert.deepEqual(request?.payload?.space, {
+        type: 'personal', ownerPublicKey: 'host-key', layerId: 4
+    });
+    const transfer = manager.transfersByHash.get(hash);
+    assert.equal(transfer.spaceKey, 'visiting:host-key:4');
+    assert.equal(transfer.storageOrigin, 'remote');
+    // The layer's host is worth asking for its content even though we are not
+    // standing in that layer.
+    assert.deepEqual(transfer.candidateProviders, ['visitor-key', 'host-key']);
+});
+
+// Distinct valid content hashes, one per queued fixture file.
+function hashForFile(fileId) {
+    let digest = 0;
+    for (const character of fileId) digest = (digest * 31 + character.charCodeAt(0)) >>> 0;
+    return digest.toString(16).padStart(64, '0');
+}
+
+function makeAutoDownloadHarness(t, { active = [], background = [] }) {
+    const entities = [...active, ...background].map((id) =>
+        makeBackgroundLayerFile(id, { hash: hashForFile(id) }));
+    const manager = new FileManager(makeGrid({
+        network: { on() {}, off() {}, getPeerByPublicKey: () => null },
+        storage: makeStorage(),
+        entities,
+        userKey: 'local-key',
+        activeEntityIds: active,
+        backgroundLayers: { 3: background }
+    }));
+    t.after(() => manager.destroy());
+
+    const started = [];
+    manager.requestTransfer = async (fileId) => {
+        started.push(fileId);
+        return { ok: true };
+    };
+    const queue = (fileId) => manager.autoDownloadQueue.set(fileId, {
+        fileId, fileIds: [fileId], hash: hashForFile(fileId), provider: 'visitor-key'
+    });
+    // Stand in for a download holding one of the shared concurrency slots.
+    let startedAt = 0;
+    const occupy = (fileId) => {
+        const transfer = {
+            requestId: `request-${fileId}`,
+            fileId,
+            fileIds: [fileId],
+            hash: hashForFile(fileId),
+            state: 'downloading',
+            automatic: true,
+            startedAt: ++startedAt,
+            updatedAt: startedAt,
+            receivedSet: new Set(),
+            completedRanges: [],
+            inFlightSeqs: new Map(),
+            providerSessions: new Map(),
+            controller: new AbortController()
+        };
+        manager.transfersByHash.set(transfer.hash, transfer);
+        manager.transfers.set(transfer.requestId, transfer);
+        return transfer;
+    };
+    const finish = (fileId) => manager.transfersByHash.delete(hashForFile(fileId));
+    // Walk to another layer: only what counts as rendered changes.
+    const spaces = manager.grid.modules.get('core.spaces').api;
+    const enterLayer = (layerId) => {
+        spaces.getActiveLayer = () => layerId;
+        spaces.getVisibleLayerIds = () => [layerId];
+    };
+    return { manager, started, queue, occupy, finish, enterLayer };
+}
+
+test('the layer being rendered drains before layers kept loaded behind it', async (t) => {
+    const { manager, started, queue } = makeAutoDownloadHarness(t, {
+        active: ['a1'], background: ['b1', 'b2']
+    });
+
+    queue('b1');
+    queue('a1');
+    queue('b2');
+    await manager._drainAutoDownloadQueue();
+
+    assert.deepEqual(started, ['a1', 'b1', 'b2']);
+});
+
+test('background-layer downloads leave a slot free for the active layer', async (t) => {
+    const { manager, started, queue, occupy, finish } = makeAutoDownloadHarness(t, {
+        active: ['a1'], background: ['b1', 'b2']
+    });
+    manager.requestTransfer = async (fileId) => {
+        started.push(fileId);
+        occupy(fileId);
+        return { ok: true };
+    };
+
+    queue('b1');
+    queue('b2');
+    await manager._drainAutoDownloadQueue();
+    // One background transfer runs; the second waits rather than filling the
+    // last slot, and stays queued instead of being dropped.
+    assert.deepEqual(started, ['b1']);
+    assert.deepEqual([...manager.autoDownloadQueue.keys()], ['b2']);
+
+    queue('a1');
+    await manager._drainAutoDownloadQueue();
+    assert.deepEqual(started, ['b1', 'a1']);
+
+    finish('b1');
+    finish('a1');
+    await manager._drainAutoDownloadQueue();
+    assert.deepEqual(started, ['b1', 'a1', 'b2']);
+});
+
+test('entering a layer reclaims a slot from downloads it left behind', async (t) => {
+    const { manager, started, queue, occupy, enterLayer } = makeAutoDownloadHarness(t, {
+        active: ['a1'], background: ['b1', 'b2']
+    });
+    manager.requestTransfer = async (fileId) => {
+        started.push(fileId);
+        occupy(fileId);
+        return { ok: true };
+    };
+    const paused = [];
+    manager.on('transfer-paused', ({ fileId }) => paused.push(fileId));
+
+    // Both downloads start while their own layer is the one on screen, so
+    // neither is background and both take a slot.
+    enterLayer(3);
+    queue('b1');
+    queue('b2');
+    await manager._drainAutoDownloadQueue();
+    assert.deepEqual(started, ['b1', 'b2']);
+
+    // Walking to layer 0 reclassifies both as background while they are still
+    // holding every slot. The layer now on screen must not wait for them.
+    enterLayer(0);
+    queue('a1');
+    await manager._drainAutoDownloadQueue();
+
+    assert.deepEqual(started, ['b1', 'b2', 'a1']);
+    // The newest yields; the longer-running one keeps the background slot.
+    assert.deepEqual(paused, ['b2']);
+    assert.deepEqual([...manager.autoDownloadQueue.keys()], ['b2'],
+        'the yielded download is re-queued, not abandoned');
+    assert.equal(manager.transfersByHash.get(hashForFile('b1')).state, 'downloading');
+});
+
+test('a download the user asked for is not demoted by walking away', async (t) => {
+    const { manager, started, queue, occupy, enterLayer } = makeAutoDownloadHarness(t, {
+        active: ['a1'], background: ['b1', 'b2']
+    });
+    manager.requestTransfer = async (fileId) => {
+        started.push(fileId);
+        // A manual download is not part of the automatic budget.
+        occupy(fileId).automatic = false;
+        return { ok: true };
+    };
+    enterLayer(3);
+    queue('b1');
+    queue('b2');
+    await manager._drainAutoDownloadQueue();
+
+    enterLayer(0);
+    queue('a1');
+    await manager._drainAutoDownloadQueue();
+
+    assert.deepEqual(started, ['b1', 'b2']);
+    assert.deepEqual([...manager.autoDownloadQueue.keys()], ['a1']);
+});
+
+test('parked waits retry the active layer first and reserve its slot too', async (t) => {
+    const { manager, started, occupy } = makeAutoDownloadHarness(t, {
+        active: ['a1'], background: ['b1', 'b2']
+    });
+    manager.requestTransfer = async (fileId) => {
+        started.push(fileId);
+        occupy(fileId);
+        return { ok: true };
+    };
+    manager.grid.modules.get('core.network').api.getPeerByPublicKey = (key) =>
+        ({ id: `${key}-peer`, publicKey: key });
+    for (const fileId of ['b1', 'a1', 'b2']) {
+        manager._recordProviderWait(
+            hashForFile(fileId), [fileId], 'visitor-key', ['visitor-key'], true);
+    }
+
+    await manager._retryProviderWaits();
+
+    // Active layer first, then a single background wait; the rest stay parked
+    // for the sweep each finished transfer re-runs.
+    assert.deepEqual(started, ['a1', 'b1']);
+    assert.equal(manager.autoDownloadQueue.size, 0);
+    assert.equal(manager._providerWaits.size, 3);
+});
+
 function makeLocalStorage(initial = {}) {
     const values = new Map(Object.entries(initial));
     return {
@@ -968,16 +1234,25 @@ function makeGrid({ network, storage, entity = null, entities: entityList = null
     persistedLayers = {}, canUserVisitLayer = () => true, plazaEntities = [],
     plazaComponents = null, componentReferences = [], layerComponents = {},
     cryptoApi = null, notifications = [], installedEntries = [],
-    liveModuleManifests = [], colocated = null }) {
+    liveModuleManifests = [], colocated = null, backgroundLayers = {},
+    layerOwners = {} }) {
     const initialEntities = entityList || (entity ? [entity] : []);
     const entities = new Map(initialEntities.map((item) => [item.id, item]));
     const activeIds = activeEntityIds || [...entities.keys()];
     const activeContext = context || {
         type: 'personal', owner: userKey, targetLayer: 0
     };
+    const activeLayer = activeContext.targetLayer ?? 0;
+    // Layers kept loaded while the user stands elsewhere: their objects live in
+    // core.entities exactly like the active layer's, but are not in the active
+    // id set and are not what the camera is rendering.
+    const layerEntities = new Map([[activeLayer, new Set(activeIds)]]);
+    for (const [layerId, ids] of Object.entries(backgroundLayers)) {
+        layerEntities.set(Number(layerId), new Set(ids));
+    }
     const spacesModule = {
         manager: {
-            layerEntities: new Map([[0, new Set(activeIds)]]),
+            layerEntities,
             layerComponents: new Map(Object.entries(layerComponents)
                 .map(([layerId, components]) => [Number(layerId), components])),
             persistedState: { layers: persistedLayers },
@@ -985,7 +1260,24 @@ function makeGrid({ network, storage, entity = null, entities: entityList = null
         },
         api: {
             getActiveEntityIds: () => new Set(activeIds),
-            getActiveLayer: () => activeContext.targetLayer ?? 0,
+            getLoadedEntityIds: () => new Set(
+                [...layerEntities.values()].flatMap((ids) => [...ids])),
+            getActiveLayer: () => activeLayer,
+            getVisibleLayerIds: () => [activeLayer],
+            getEntityLayerId: (entityId) => {
+                for (const [layerId, ids] of layerEntities) {
+                    if (ids.has(entityId)) return layerId;
+                }
+                return null;
+            },
+            getLayerContext: (layerId) => {
+                const id = Number(layerId);
+                if (id === activeLayer) return { ...activeContext };
+                const owner = layerOwners[id];
+                return owner && owner !== userKey
+                    ? { type: 'visiting', owner, targetLayer: id }
+                    : { type: 'personal', owner: owner || null, targetLayer: id };
+            },
             getContext: () => ({ ...activeContext }),
             registerPendingEntity: () => true,
             commitPendingEntity: () => true,
@@ -6592,6 +6884,233 @@ test('a personal-layer owner retains a visitor upload as durable owned bytes', a
     assert.deepEqual(new Set(storedOrigins), new Set(['owned']));
     assert.equal(host.files.get(fileId)?.owner, uploaderKey,
         'durable custodianship does not rewrite the original uploader');
+});
+
+test('a visitor drop reaches the layer owner who is standing in another layer', async (t) => {
+    const bytes = new Uint8Array(Buffer.from('dropped into a layer its owner is not in'));
+    const hash = createHash('sha256').update(bytes).digest('hex');
+    const hostKey = 'away-host-key';
+    const uploaderKey = 'dropping-visitor-key';
+    const fileId = 'file-dropped-in-background-layer';
+    // A real drop signs the capability for the layer the visitor is standing
+    // in, so the host's request has to name layer 3 to be served at all.
+    const manifest = {
+        id: fileId,
+        name: 'dropped.bin',
+        size: bytes.byteLength,
+        hash,
+        owner: uploaderKey,
+        shareCapability: {
+            version: 1,
+            data: {
+                type: 'grid-file-share-v1',
+                hash,
+                owner: uploaderKey,
+                space: { type: 'personal', ownerPublicKey: hostKey, layerId: 3 }
+            },
+            signature: 'signed-drop',
+            signer: uploaderKey
+        }
+    };
+    const hub = new NetworkHub();
+    const uploader = new FileManager(makeGrid({
+        network: hub.add('dropping-visitor-peer', uploaderKey),
+        storage: makeStorage(),
+        entity: {
+            id: 'visitor-drop-source',
+            type: 'core:file',
+            data: { ...manifest, id: 'visitor-drop-source', state: 'local' }
+        },
+        userKey: uploaderKey,
+        context: { type: 'visiting', owner: hostKey, targetLayer: 3 },
+        cryptoApi: { async verify() { return true; } }
+    }));
+    const hostStorage = makeStorage();
+    const hostEntity = {
+        id: fileId,
+        type: 'core:file',
+        data: { ...manifest, state: 'remote' },
+        updateVisualState(state) { this.data.state = state; },
+        setTransferProgress(progress) { this.progress = progress; }
+    };
+    const host = new FileManager(makeGrid({
+        network: hub.add('away-host-peer', hostKey),
+        storage: hostStorage,
+        entity: hostEntity,
+        userKey: hostKey,
+        // The host is at home in layer 0; layer 3 is only kept loaded.
+        activeEntityIds: [],
+        backgroundLayers: { 3: [fileId] }
+    }));
+    t.after(() => {
+        uploader.destroy();
+        host.destroy();
+    });
+    uploader.blobsByHash.set(hash, new Blob([bytes]));
+    uploader._setupTransferHandlers();
+    host._setupTransferHandlers();
+
+    const completed = waitFor(host, 'transfer-complete');
+    assert.equal((await host.maybeAutoDownload(fileId)), true);
+    assert.equal((await completed).state, 'available');
+    assert.deepEqual(hostStorage.blobs.get(hash), bytes);
+    assert.equal(hostEntity.data.state, 'local');
+});
+
+test('a background download yields a slot mid-transfer and still finishes', async (t) => {
+    const hostKey = 'yielding-host-key';
+    const backgroundKey = 'background-provider-key';
+    const foregroundKey = 'foreground-provider-key';
+    const capability = (hash, owner, layerId) => ({
+        version: 1,
+        data: {
+            type: 'grid-file-share-v1',
+            hash,
+            owner,
+            space: { type: 'personal', ownerPublicKey: hostKey, layerId }
+        },
+        signature: `signed-${hash.slice(0, 8)}`,
+        signer: owner
+    });
+    // Two chunks each, so a transfer can be held open at exactly one chunk.
+    const twoChunks = (seed) => {
+        const bytes = new Uint8Array(CHUNK_BYTES + 41);
+        for (let i = 0; i < bytes.length; i++) bytes[i] = (i * 31 + seed) & 0xff;
+        return bytes;
+    };
+    const files = {
+        b1: { bytes: twoChunks(1), owner: backgroundKey, layerId: 3 },
+        b2: { bytes: twoChunks(2), owner: backgroundKey, layerId: 3 },
+        a1: { bytes: twoChunks(3), owner: foregroundKey, layerId: 0 }
+    };
+    for (const [fileId, file] of Object.entries(files)) {
+        file.hash = createHash('sha256').update(file.bytes).digest('hex');
+        file.manifest = {
+            id: fileId,
+            name: `${fileId}.bin`,
+            size: file.bytes.byteLength,
+            hash: file.hash,
+            owner: file.owner,
+            shareCapability: capability(file.hash, file.owner, file.layerId)
+        };
+    }
+
+    const hub = new NetworkHub();
+    // Hold the second chunk of every background file until the yield has been
+    // observed, so both background downloads are genuinely mid-transfer.
+    const backgroundNetwork = hub.add('background-provider-peer', backgroundKey);
+    const heldChunks = [];
+    let holding = true;
+    const sendSigned = backgroundNetwork.sendSignedToPeer;
+    backgroundNetwork.sendSignedToPeer = async (peerId, type, payload) => {
+        if (holding && type === 'file-fetch-chunk' && payload?.seq === 1) {
+            heldChunks.push(() => sendSigned(peerId, type, payload));
+            return true;
+        }
+        return await sendSigned(peerId, type, payload);
+    };
+    const releaseChunks = async () => {
+        holding = false;
+        const pending = heldChunks.splice(0, heldChunks.length);
+        for (const send of pending) await send();
+    };
+
+    const makeProvider = (network, userKey, ids, context) => {
+        const manager = new FileManager(makeGrid({
+            network,
+            storage: makeStorage(),
+            entities: ids.map((fileId) => ({
+                id: `${fileId}-source`,
+                type: 'core:file',
+                data: { ...files[fileId].manifest, id: `${fileId}-source`, state: 'local' }
+            })),
+            userKey,
+            context,
+            cryptoApi: { async verify() { return true; } }
+        }));
+        for (const fileId of ids) {
+            manager.blobsByHash.set(files[fileId].hash, new Blob([files[fileId].bytes]));
+        }
+        manager._setupTransferHandlers();
+        return manager;
+    };
+    const backgroundProvider = makeProvider(backgroundNetwork, backgroundKey, ['b1', 'b2'],
+        { type: 'visiting', owner: hostKey, targetLayer: 3 });
+    const foregroundProvider = makeProvider(
+        hub.add('foreground-provider-peer', foregroundKey), foregroundKey, ['a1'],
+        { type: 'visiting', owner: hostKey, targetLayer: 0 });
+
+    const hostEntities = Object.entries(files).map(([fileId, file]) => ({
+        id: fileId,
+        type: 'core:file',
+        data: { ...file.manifest, state: 'remote' },
+        updateVisualState(state) { this.data.state = state; },
+        setTransferProgress(progress) { this.progress = progress; }
+    }));
+    const hostStorage = makeStorage();
+    const host = new FileManager(makeGrid({
+        network: hub.add('yielding-host-peer', hostKey),
+        storage: hostStorage,
+        entities: hostEntities,
+        userKey: hostKey,
+        activeEntityIds: ['a1'],
+        backgroundLayers: { 3: ['b1', 'b2'] }
+    }));
+    t.after(() => {
+        backgroundProvider.destroy();
+        foregroundProvider.destroy();
+        host.destroy();
+    });
+    host._setupTransferHandlers();
+    const spaces = host.grid.modules.get('core.spaces').api;
+    const enterLayer = (layerId) => {
+        spaces.getActiveLayer = () => layerId;
+        spaces.getVisibleLayerIds = () => [layerId];
+    };
+
+    // Standing in layer 3, both of its files are foreground and take both slots.
+    enterLayer(3);
+    assert.equal(await host.maybeAutoDownload('b1'), true);
+    assert.equal(await host.maybeAutoDownload('b2'), true);
+    while (heldChunks.length < 2) await hub.flush();
+    assert.equal(host._activeTransferCount(), 2);
+
+    // Walk to layer 0 and want a file there. Both running downloads are now
+    // background and holding every slot.
+    const paused = waitFor(host, 'transfer-paused');
+    const foregroundDone = waitFor(host, 'transfer-complete');
+    enterLayer(0);
+    assert.equal(await host.maybeAutoDownload('a1'), true);
+
+    const yielded = await paused;
+    assert.equal(await foregroundDone.then((snapshot) => snapshot.fileId), 'a1');
+    assert.deepEqual(hostStorage.blobs.get(files.a1.hash), files.a1.bytes);
+    assert.equal(yielded.completedChunks, 1, 'the yielded download keeps its partial');
+    assert.deepEqual([...host.autoDownloadQueue.keys()], [yielded.fileId],
+        'the yielded download is queued again, not dropped');
+
+    // The held chunk lets the surviving background download finish, which frees
+    // the slot the yielded one is waiting for.
+    await releaseChunks();
+    while (hostStorage.blobs.size < 3) await hub.flush();
+
+    for (const [fileId, file] of Object.entries(files)) {
+        assert.deepEqual(hostStorage.blobs.get(file.hash), file.bytes, `${fileId} bytes`);
+    }
+    assert.deepEqual(hostEntities.map((entity) => entity.data.state),
+        ['local', 'local', 'local']);
+    assert.equal(host.autoDownloadQueue.size, 0);
+    // Resumed from the durable partial rather than restarting: chunk 0 of the
+    // yielded file was fetched exactly once.
+    const yieldedRequestIds = new Set(hub.messages
+        .filter((message) => message.type === 'file-fetch-request' &&
+            message.payload?.hash === yielded.hash)
+        .map((message) => message.payload.requestId));
+    assert.ok(yieldedRequestIds.size >= 2, 'the yielded download was requested again');
+    assert.equal(
+        hub.messages.filter((message) => message.type === 'file-fetch-chunk-request' &&
+            yieldedRequestIds.has(message.payload?.requestId) && message.seq === 0).length,
+        1);
 });
 
 test('a host refuses layer content to a peer that may not visit the layer', async (t) => {
