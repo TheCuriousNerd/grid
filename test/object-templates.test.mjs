@@ -6,7 +6,11 @@ import { cloneComponentInstances } from '../src/modules/core/components/Componen
 import {
     PREFAB_STORE_VERSION,
     PREFAB_DEFINITION_VERSION,
+    PREFAB_THUMBNAIL_HEIGHT,
+    PREFAB_THUMBNAIL_MAX_BYTES,
+    PREFAB_THUMBNAIL_WIDTH,
     OBJECT_TEMPLATE_STORE_VERSION,
+    normalizePrefabThumbnail,
     canCreatePrefab,
     canCreateObjectTemplate,
     capturePrefab,
@@ -21,6 +25,7 @@ import {
     PrefabPane,
     ObjectTemplatePane
 } from '../src/modules/core/inventory/ObjectTemplatePane.js';
+import { snapshotPrefabRevision } from '../src/modules/core/inventory/PrefabLinks.js';
 import CoreInventory from '../src/modules/core/inventory/index.js';
 import {
     Entity,
@@ -1442,4 +1447,209 @@ test('Plaza baseline rotation patches preserve existing component overrides', ()
         { components: [], animate: true, rotate: true, rotationSpeed: 90 },
         'an explicit empty component list still removes the override'
     );
+});
+
+// --- Previews ------------------------------------------------------------
+
+function thumbnailBytes(byteLength, width, height) {
+    const bytes = Buffer.alloc(Math.max(byteLength, 30));
+    bytes.write('RIFF', 0, 'ascii');
+    bytes.writeUInt32LE(bytes.length - 8, 4);
+    bytes.write('WEBP', 8, 'ascii');
+    bytes.write('VP8 ', 12, 'ascii');
+    bytes.writeUInt32LE(bytes.length - 20, 16);
+    bytes.set([0x00, 0x00, 0x00, 0x9d, 0x01, 0x2a], 20);
+    bytes.writeUInt16LE(width, 26);
+    bytes.writeUInt16LE(height, 28);
+    return bytes;
+}
+
+function makeThumbnail({
+    byteLength = 64,
+    width = PREFAB_THUMBNAIL_WIDTH,
+    height = PREFAB_THUMBNAIL_HEIGHT,
+    capturedAt = 1700
+} = {}) {
+    return {
+        dataUrl: `data:image/webp;base64,${thumbnailBytes(byteLength, width, height).toString('base64')}`,
+        width,
+        height,
+        capturedAt
+    };
+}
+
+test('Prefab previews are bounded inline raster images', () => {
+    const thumbnail = makeThumbnail();
+    assert.deepEqual(normalizePrefabThumbnail(thumbnail), {
+        dataUrl: thumbnail.dataUrl,
+        mimeType: 'image/webp',
+        width: PREFAB_THUMBNAIL_WIDTH,
+        height: PREFAB_THUMBNAIL_HEIGHT,
+        capturedAt: 1700
+    });
+
+    assert.equal(normalizePrefabThumbnail(null), null);
+    assert.equal(
+        normalizePrefabThumbnail(makeThumbnail({ byteLength: PREFAB_THUMBNAIL_MAX_BYTES + 1 })),
+        null,
+        'a preview over the per-record budget is refused'
+    );
+    assert.equal(
+        normalizePrefabThumbnail({ ...makeThumbnail(), width: 64 }),
+        null,
+        'declared dimensions must match the encoded image'
+    );
+    assert.equal(
+        normalizePrefabThumbnail(makeThumbnail({ width: PREFAB_THUMBNAIL_WIDTH + 1 })),
+        null,
+        'an image that decodes larger than a thumbnail is refused'
+    );
+    assert.equal(
+        normalizePrefabThumbnail({
+            dataUrl: 'data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=',
+            width: PREFAB_THUMBNAIL_WIDTH,
+            height: PREFAB_THUMBNAIL_HEIGHT
+        }),
+        null,
+        'a scriptable image type never reaches an <img>'
+    );
+});
+
+test('a Prefab preview persists on both store payloads without reordering the library', async () => {
+    const { grid, calls } = managerHarness();
+    const manager = new PrefabManager(grid);
+    await manager.init();
+    const created = await manager.createFromEntity(entity(), 'Radio');
+    const savedAt = manager.get(created.id).updatedAt;
+
+    const thumbnail = makeThumbnail();
+    assert.equal(await manager.setThumbnail(created.id, thumbnail), true);
+    assert.deepEqual(manager.list()[0].thumbnail, normalizePrefabThumbnail(thumbnail));
+    assert.equal(manager.get(created.id).updatedAt, savedAt,
+        'a preview is presentation state and must not reorder or outrank the record');
+
+    assert.deepEqual(calls.saved.at(-1).value.templates[0].thumbnail,
+        normalizePrefabThumbnail(thumbnail));
+
+    // A linked placement promotes the version-1 record to a full definition,
+    // which is where the store starts writing both payloads.
+    await manager.instantiateLinked(created.id);
+    const payload = calls.saved.at(-1).value;
+    assert.deepEqual(payload.prefabs[0].thumbnail, normalizePrefabThumbnail(thumbnail),
+        'promotion to a Prefab definition keeps the preview');
+    assert.deepEqual(payload.templates[0].thumbnail, normalizePrefabThumbnail(thumbnail),
+        'the version-1 compatibility projection carries the preview too');
+
+    const reloaded = new PrefabManager(managerHarness(payload).grid);
+    await reloaded.init();
+    assert.deepEqual(reloaded.get(created.id).thumbnail, normalizePrefabThumbnail(thumbnail));
+
+    await assert.rejects(
+        manager.setThumbnail(created.id, { ...thumbnail, width: 4 }),
+        /invalid or too large/
+    );
+    assert.equal(await manager.clearThumbnail(created.id), true);
+    assert.equal('thumbnail' in manager.get(created.id), false);
+    assert.equal(await manager.clearThumbnail(created.id), false);
+    assert.equal(await manager.setThumbnail('missing-prefab', thumbnail), false);
+});
+
+test('a Prefab preview is captured from the world and inherited by variants', async () => {
+    const harness = managerHarness();
+    const manager = new PrefabManager(harness.grid);
+    await manager.init();
+    const captured = [];
+    manager._captureThumbnail = async (entities) => {
+        captured.push(entities.map((item) => item.id));
+        return normalizePrefabThumbnail(makeThumbnail());
+    };
+
+    const source = entity();
+    const created = await manager.createFromEntity(source, 'Radio');
+    assert.deepEqual(captured, [['object-1']],
+        'the objects the definition was captured from are the preview source');
+    assert.deepEqual(created.thumbnail, normalizePrefabThumbnail(makeThumbnail()));
+
+    const variant = await manager.createVariant(created.id, 'Radio Variant');
+    assert.deepEqual(variant.thumbnail, created.thumbnail,
+        'a variant looks like its base until it captures its own preview');
+
+    // A revision snapshot is definition state only: the twenty snapshots that
+    // history holds must not each carry a copy of the encoded image.
+    const stored = manager.get(variant.id);
+    assert.ok(stored.thumbnail);
+    assert.equal('thumbnail' in snapshotPrefabRevision(stored), false);
+});
+
+test('an existing Prefab grows a preview the first time it is placed', async () => {
+    const harness = managerHarness();
+    const placedEntity = { id: 'placed-1', type: 'core:cube', data: {}, mesh: { isObject3D: true } };
+    harness.modules.set('core.ui', {
+        api: {
+            spawnEntityFromData: async () => placedEntity,
+            showNotification() {}
+        }
+    });
+    const manager = new PrefabManager(harness.grid);
+    await manager.init();
+    manager._captureThumbnail = async () => null;
+    const created = await manager.createFromEntity(entity(), 'Radio');
+    assert.equal(created.thumbnail, undefined, 'a failed capture never blocks the save');
+
+    let captures = 0;
+    manager._captureThumbnail = async (entities) => {
+        captures++;
+        assert.deepEqual(entities.map((item) => item.id), ['placed-1']);
+        return normalizePrefabThumbnail(makeThumbnail());
+    };
+    await manager.instantiate(created.id);
+    assert.equal(captures, 1);
+    assert.deepEqual(manager.get(created.id).thumbnail, normalizePrefabThumbnail(makeThumbnail()));
+
+    await manager.instantiate(created.id);
+    assert.equal(captures, 1, 'a Prefab that already has a preview is left alone');
+});
+
+test('Update Preview renders a live instance, or a stand-in of the same type', async () => {
+    const harness = managerHarness();
+    const linked = {
+        id: 'linked-1',
+        type: 'core:cube',
+        mesh: { isObject3D: true },
+        data: { prefabInstance: { definitionId: 'prefab-a' } }
+    };
+    const live = [];
+    harness.modules.set('core.entities', {
+        api: { getTypes: () => ['core:cube'], get: () => null, getAll: () => live }
+    });
+    const manager = new PrefabManager(harness.grid);
+    await manager.init();
+    manager._captureThumbnail = async () => null;
+
+    const created = await manager.createFromEntity(entity(), 'Radio');
+    linked.data.prefabInstance.definitionId = created.id;
+    const rendered = [];
+    manager._captureThumbnail = async (entities) => {
+        rendered.push(entities.map((item) => item.id));
+        return entities.length
+            ? normalizePrefabThumbnail(makeThumbnail({ capturedAt: 4200 }))
+            : null;
+    };
+
+    assert.equal(await manager.captureThumbnail(created.id), false,
+        'with nothing live to render, the library is left untouched');
+    assert.deepEqual(rendered, [], 'no live object means no render at all');
+    assert.equal(manager.get(created.id).thumbnail, undefined);
+
+    const selected = { id: 'detached-1', type: 'core:cube', data: {}, mesh: { isObject3D: true } };
+    assert.equal(await manager.captureThumbnail(created.id, { entity: selected }), true);
+    assert.equal(manager.get(created.id).thumbnail.capturedAt, 4200);
+
+    live.push(linked);
+    await manager.clearThumbnail(created.id);
+    rendered.length = 0;
+    assert.equal(await manager.captureThumbnail(created.id, { entity: selected }), true);
+    assert.deepEqual(rendered, [['linked-1']],
+        'the Prefab’s own instance outranks a selected stand-in');
+    await assert.rejects(manager.captureThumbnail('missing-prefab'), /no longer available/);
 });

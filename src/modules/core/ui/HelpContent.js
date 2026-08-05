@@ -1047,6 +1047,11 @@ const BUILT_IN_HELP_PAGES = [
             while links inside the saved hierarchy follow the new copies. Prefab cards show the object count,
             warn about excluded descendants, and flag links that still target an outside object's stable ID.
             Outside links are preserved by default and may be unresolved in another space.</p>
+            <p>Saving a Prefab also captures a small rendered <strong>preview</strong> of the objects it
+            stored, and a card shows it in place of the type icon. A Prefab from an older library grows one
+            the first time you place it. Right-click a card and choose <strong>Update Preview</strong> to
+            render it again from a placed instance — or from a single selected world object of the same
+            type — or <strong>Clear Preview</strong> to go back to the icon.</p>
             <p>Right-click a Prefab and choose <strong>Properties</strong> to configure its root object's
             spawn defaults, Access policy, and Components. These settings affect future placements; leaving
             a transform axis blank preserves the Prefab's ordinary placement on that axis.</p>

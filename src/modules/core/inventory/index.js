@@ -1,6 +1,7 @@
 import { InventoryManager } from './InventoryManager.js';
 import { InventoryWindow } from './InventoryWindow.js';
 import { PrefabManager } from './ObjectTemplateManager.js';
+import { disposePrefabThumbnailRenderer } from './PrefabThumbnail.js';
 
 /**
  * core.inventory - a per-user stash of files, folders, and module chips, browsed in a
@@ -90,6 +91,9 @@ export default {
         this.window?.destroy?.();
         this.manager?.destroy?.();
         this.templateManager?.destroy?.();
+        // The preview renderer owns a GL context that outlives this module
+        // object; a reload would otherwise strand one per swap.
+        disposePrefabThumbnailRenderer();
         const prefabs = this.templateManager?.prefabs ||
             this.templateManager?.templates || [];
         const rollbackTemplates = prefabs.some((prefab) => prefab?.version === 2)

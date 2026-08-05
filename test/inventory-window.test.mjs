@@ -1475,6 +1475,45 @@ test('a single prefab card keeps its own menu and clicking a button never select
     assert.ok(entries.find((entry) => entry.label === 'Rename'));
 });
 
+test('a prefab card shows its rendered preview, with the type icon as fallback', (t) => {
+    const dataUrl = 'data:image/webp;base64,UklGRhIAAABXRUJQ';
+    const harness = createHarness(t, {
+        prefabs: [
+            { ...makePrefab('p1', 'Bench'), thumbnail: { dataUrl, width: 128, height: 96 } },
+            makePrefab('p2', 'Lamp'),
+            { ...makePrefab('p3', 'Tree'), thumbnail: { dataUrl: 'javascript:alert(1)' } }
+        ]
+    });
+    harness.window._setTab(harness.root, 'templates');
+    const [bench, lamp, tree] = prefabCards(harness.root);
+
+    const image = bench.querySelector('.gtemplate-thumb');
+    assert.equal(image.src, dataUrl);
+    assert.equal(image.parentNode.className, 'ginv-preview');
+    assert.equal(bench.querySelectorAll('.ginv-icon').length, 0);
+
+    assert.equal(lamp.querySelector('.gtemplate-thumb'), null,
+        'a Prefab with no preview keeps its type icon');
+    assert.equal(lamp.querySelectorAll('.ginv-icon').length, 1);
+    assert.equal(tree.querySelector('.gtemplate-thumb'), null,
+        'only inline raster data URLs reach an <img>');
+
+    image.dispatch('error');
+    assert.equal(bench.querySelectorAll('.ginv-icon').length, 1,
+        'a preview that cannot decode falls back to the icon');
+
+    bench.dispatch('contextmenu', { clientX: 1, clientY: 2, target: bench });
+    const benchEntries = harness.contextMenus.at(-1).entries;
+    assert.ok(benchEntries.find((entry) => entry.label === 'Update Preview'));
+    assert.ok(benchEntries.find((entry) => entry.label === 'Clear Preview'));
+
+    lamp.dispatch('contextmenu', { clientX: 1, clientY: 2, target: lamp });
+    const lampEntries = harness.contextMenus.at(-1).entries;
+    assert.ok(lampEntries.find((entry) => entry.label === 'Update Preview'));
+    assert.equal(lampEntries.find((entry) => entry.label === 'Clear Preview'), undefined,
+        'there is nothing to clear until a Prefab has a preview');
+});
+
 test('Ctrl+A on the Prefabs tab selects the listed prefabs', (t) => {
     const harness = createHarness(t, {
         prefabs: [makePrefab('p1', 'Bench'), makePrefab('p2', 'Lamp')]
