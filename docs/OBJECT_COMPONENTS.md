@@ -577,20 +577,16 @@ A modelling application's own project file — `.blend`, `.ma`/`.mb`, `.max`,
 serialized internal state whose layout tracks the application's own data
 structures and changes between releases, so opening one would mean
 reimplementing a large part of that application. GRID recognises them
-(`isSourceModelType` / `describeSourceModelType` in `files/FileTypeSupport.js`),
-still accepts them as ordinary file objects, and names the export to run
-instead — once when the file is dropped, and again if one is dropped onto a
-model asset slot or reaches the model parser. Prefer `.glb` over `.gltf` on
-export: GRID stores one content-addressed blob per asset, so a `.gltf` would
-arrive without its `.bin` and texture sidecars.
+(`isSourceModelType` / `describeSourceModelType` in `files/FileTypeSupport.js`)
+and names the export to run instead of failing with "unsupported format".
 
-**Cyberdeck → Settings → General → Files → 3D project file notices** turns off
-the notice shown when such a file is added to a space. It governs only that
-unsolicited message. Dropping a project file onto a model asset slot, or
-attempting to parse one, still explains itself, because those are answers to
-something the user just did and silencing them would leave an action failing
-with no reason given. An unwritten preference, and a settings read that fails,
-both mean "explain".
+The guidance appears only where someone tries to use a project file **as a
+model** — dropping one onto a model asset slot, or reaching the model parser.
+Adding one to a space says nothing: a `.blend` is an ordinary file and belongs
+in a space like any other, and a notice on every drop would be telling users
+off for storing their own work. Prefer `.glb` over `.gltf` on export: GRID
+stores one content-addressed blob per asset, so a `.gltf` would arrive without
+its `.bin` and texture sidecars.
 Models load lazily, are cloned from a reference-counted cache, retain skeleton
 support, and are tagged for the existing selection/raycast path. The component
 can show or hide the imported model, choose Auto/Y-up/Z-up source orientation,

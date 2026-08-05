@@ -156,9 +156,13 @@ export function is3DModelType(mimeType, filename) {
  * These are the native save formats of modelling applications: serialized
  * internal state whose layout tracks the application's own data structures and
  * changes between releases. There is no loader for them and adding one would
- * mean reimplementing a large part of the application, so Grid names what the
- * file is and how to get a usable version out of it rather than failing with
- * "unsupported format" and leaving the user to guess.
+ * mean reimplementing a large part of the application.
+ *
+ * A project file is still an ordinary file and belongs in a space like any
+ * other, so nothing is said when one is added. The guidance appears only where
+ * someone tries to use one AS a model — dropping it on a model asset slot, or
+ * reaching the parser — because there the alternative is "unsupported format"
+ * and a user left to guess.
  */
 const SOURCE_MODEL_FORMATS = Object.freeze({
     blend: { app: 'Blender', export: 'File → Export → glTF 2.0 (.glb/.gltf)' },
@@ -175,18 +179,6 @@ const SOURCE_MODEL_FORMATS = Object.freeze({
 
 export function isSourceModelType(mimeType, filename) {
     return Object.hasOwn(SOURCE_MODEL_FORMATS, extensionOf(filename));
-}
-
-// Governs only the unsolicited notice shown when a project file lands in the
-// world. The message a user gets after dropping one onto a model asset slot, or
-// after a parse is attempted, is the answer to something they just did and is
-// always shown — turning this off must not leave an action failing silently.
-export const SOURCE_MODEL_NOTICE_SETTING = 'warnAboutSourceModelFiles';
-export const DEFAULT_SOURCE_MODEL_NOTICE = true;
-
-export function shouldNoticeSourceModelFiles(settings) {
-    const value = settings?.[SOURCE_MODEL_NOTICE_SETTING];
-    return value === undefined || value === null ? DEFAULT_SOURCE_MODEL_NOTICE : value !== false;
 }
 
 /**

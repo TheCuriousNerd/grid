@@ -23,10 +23,6 @@
  */
 
 import { formatKeyName } from './HelpContent.js';
-import {
-    DEFAULT_SOURCE_MODEL_NOTICE,
-    SOURCE_MODEL_NOTICE_SETTING
-} from '../files/FileTypeSupport.js';
 import { createHardwarePane } from './SoundSettings.js';
 import { appendIconLabel, isGridIconToken, renderIconValue, setGridIcon } from './icons/GridIcon.js';
 import {
@@ -376,15 +372,6 @@ async function fillGeneralPane(grid, pane, { notify, use }) {
         'spawnImagesAndPdfsFlat',
         'Spawn images and PDFs flat',
         'Lay newly placed images and PDFs face-up instead of standing them upright toward you.'
-    );
-
-    const files = makeSection('Files');
-    toggleRow(
-        files,
-        SOURCE_MODEL_NOTICE_SETTING,
-        '3D project file notices',
-        'Explain what to export when a Blender, Maya, 3ds Max, Cinema 4D, or SketchUp project file is added to a space. Messages you get after dropping one onto a model slot are always shown.',
-        { defaultValue: DEFAULT_SOURCE_MODEL_NOTICE }
     );
 
     const inventory = makeSection('Inventory');

@@ -38,17 +38,15 @@ glTF.
 Grid opens interchange formats — `glb`, `gltf`, `obj`, `stl`, `ply`, `fbx` — not
 authoring project files. A `.blend` is serialized Blender internal state whose layout
 tracks Blender's own data structures and changes between releases; opening one would mean
-reimplementing a large part of Blender. Grid recognises project files, keeps them as
-ordinary file objects, and names the export to run instead.
+reimplementing a large part of Blender.
+
+Keeping `.blend` files in a space is fine and Grid says nothing about it — they are
+ordinary files. It is only when one is used **as a model**, by dropping it onto a model
+asset slot, that Grid names the export to run instead of reporting an unsupported format.
 
 Export **glTF 2.0** (`File → Export → glTF 2.0`), and prefer **`.glb`**: Grid stores one
 content-addressed blob per asset, so a `.gltf` with separate `.bin` and texture files
 arrives without its sidecars.
-
-If you keep `.blend` files in your spaces on purpose, **Cyberdeck → Settings → General →
-Files → 3D project file notices** turns off the message shown when one is added. The
-messages you get after dropping a project file onto a model asset slot are always shown —
-those answer something you just did.
 
 Two things worth knowing about that export:
 
