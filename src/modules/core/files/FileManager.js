@@ -16,6 +16,11 @@ const COMPETING_PARTIAL_POLL_MS = 250;
 // Match the provider's per-peer upload bound so a normal queue from one owner
 // does not turn the third item into a busy/rate-limit failure.
 const MAX_CONCURRENT_AUTO_DOWNLOADS = 2;
+// Layers kept loaded while the user stands elsewhere still receive files a
+// visitor drops into them, but that traffic never takes the last slot: walking
+// into a layer must find capacity rather than queue behind a background
+// layer's backlog.
+const MAX_BACKGROUND_AUTO_DOWNLOADS = Math.max(1, MAX_CONCURRENT_AUTO_DOWNLOADS - 1);
 const MAX_CONCURRENT_LOCAL_INGESTS = 2;
 // Provider-side abuse bounds. An upload occupies one slot from its signed
 // manifest request until cancellation/timeout; the pull protocol still keeps
@@ -2683,13 +2688,14 @@ export class FileManager {
         const currentUserKey = this.grid.modules.get('core.users')?.api
             ?.getCurrentUser?.()?.publicKey || null;
         const locallyOwned = !!provider && provider === currentUserKey;
+        const sourceSpace = this._transferSpaceBindingForFile(fileId);
         // `options.providers` carries the peers a previous attempt has not tried
         // yet, so walking the list never restarts from a peer that just declined.
         const candidates = blocked
             ? []
             : (Array.isArray(options?.providers)
                 ? options.providers
-                : this._transferProviderCandidates(provider)
+                : this._transferProviderCandidates(provider, sourceSpace)
             ).filter((key) => typeof key === 'string' && key && !isBlocked(key));
         const reachable = candidates
             .map((key) => ({ key, peer: network?.api?.getPeerByPublicKey?.(key) }))
@@ -2704,7 +2710,6 @@ export class FileManager {
             -1);
         const providerPeer = selected[0]?.peer || null;
         const sourceProvider = selected[0]?.key || provider;
-        const sourceSpace = this._getTransferSpaceBinding();
         const locallyOwnedLayer = sourceSpace?.type === 'personal' &&
             sourceSpace.ownerPublicKey === currentUserKey;
         if (!sourceSpace || !network?.api?.sendSignedToPeer || !providerPeer) {
@@ -2790,7 +2795,7 @@ export class FileManager {
             failedProviders: new Set(
                 candidates.slice(0, lastSelectedIndex)
                     .filter((key) => !selectedKeys.has(key))),
-            spaceKey: this._getCurrentSpaceKey(),
+            spaceKey: this._spaceKeyForFile(fileId),
             startedAt: starting.startedAt,
             updatedAt: Date.now(),
             lastProgressEventAt: 0,
@@ -2879,7 +2884,7 @@ export class FileManager {
             chunkSize: finiteNonNegative(partial.chunkSize, TRANSFER_CHUNK_BYTES),
             chunks: null,
             requestedSeq: null,
-            spaceKey: partial.spaceKey || this._getCurrentSpaceKey(),
+            spaceKey: partial.spaceKey || this._spaceKeyForFile(fileId),
             startedAt: Date.now(),
             updatedAt: Date.now(),
             lastProgressEventAt: 0,
@@ -2888,7 +2893,7 @@ export class FileManager {
             partialSession: partial.session || crypto.randomUUID(),
             storageOrigin: partial.origin === 'owned'
                 ? 'owned'
-                : this._downloadStorageOrigin(this._getTransferSpaceBinding())
+                : this._downloadStorageOrigin(this._transferSpaceBindingForFile(fileId))
         };
         this.transfers.set(requestId, transfer);
         this.transfersByHash.set(hash, transfer);
@@ -3075,6 +3080,63 @@ export class FileManager {
         return true;
     }
 
+    // Where a queued download sits relative to what the user is looking at:
+    // 0 for a layer being rendered, 1 for one we merely keep loaded. An object
+    // no layer claims (a directory child, or one already removed) counts as
+    // foreground — those come from a deliberate action, not background sync.
+    _downloadLayerRank(fileIds) {
+        const spaces = this.grid.modules.get('core.spaces')?.api;
+        if (typeof spaces?.getEntityLayerId !== 'function') return 0;
+        const visible = new Set();
+        for (const layerId of spaces.getVisibleLayerIds?.() || []) {
+            if (Number.isSafeInteger(layerId)) visible.add(layerId);
+        }
+        const active = spaces.getActiveLayer?.();
+        if (Number.isSafeInteger(active)) visible.add(active);
+
+        let rank = 0;
+        for (const fileId of fileIds || []) {
+            const layerId = spaces.getEntityLayerId(fileId);
+            if (!Number.isSafeInteger(layerId)) continue;
+            if (visible.has(layerId)) return 0;
+            rank = 1;
+        }
+        return rank;
+    }
+
+    _backgroundTransferCount() {
+        let background = 0;
+        for (const transfer of this.transfersByHash.values()) {
+            if (!['starting', 'queued', 'downloading', 'verifying'].includes(transfer.state)) {
+                continue;
+            }
+            const fileIds = transfer.fileIds?.length
+                ? transfer.fileIds
+                : [transfer.fileId].filter(Boolean);
+            if (this._downloadLayerRank(fileIds) > 0) background++;
+        }
+        return background;
+    }
+
+    _backgroundDownloadSlotFree() {
+        return this._backgroundTransferCount() < MAX_BACKGROUND_AUTO_DOWNLOADS;
+    }
+
+    // The layer the user is standing in is the one they are waiting on, so it
+    // drains first; a background layer's files take only the slots the
+    // foreground is not using. Insertion order still separates equal ranks.
+    _nextAutoDownload() {
+        const backgroundAllowed = this._backgroundDownloadSlotFree();
+        let background = null;
+        for (const [fileId, queued] of this.autoDownloadQueue) {
+            const rank = this._downloadLayerRank(
+                queued.fileIds?.length ? queued.fileIds : [fileId]);
+            if (rank === 0) return { fileId, queued };
+            if (backgroundAllowed && !background) background = { fileId, queued };
+        }
+        return background;
+    }
+
     async _drainAutoDownloadQueue() {
         if (this._autoDownloadDraining || this._destroyed) return;
         this._autoDownloadDraining = true;
@@ -3084,9 +3146,12 @@ export class FileManager {
                 // upload limit does not care which queue a download came from,
                 // so both must read one count or they overshoot it together.
                 if (this._activeTransferCount() >= MAX_CONCURRENT_AUTO_DOWNLOADS) break;
-                const [fileId, queued] = this.autoDownloadQueue.entries().next().value;
-                this.autoDownloadQueue.delete(fileId);
-                await this.requestTransfer(fileId, queued.provider, { automatic: true });
+                const next = this._nextAutoDownload();
+                // Only background work is left and its slots are full. Every
+                // terminal transfer re-runs this drain, so it resumes there.
+                if (!next) break;
+                this.autoDownloadQueue.delete(next.fileId);
+                await this.requestTransfer(next.fileId, next.queued.provider, { automatic: true });
             }
         } finally {
             this._autoDownloadDraining = false;
@@ -3680,7 +3745,7 @@ export class FileManager {
     // space's content; anyone else in this space may have downloaded it already
     // and can re-seed it. Bounded so one missing file cannot fan out into a
     // request storm across a crowded space.
-    _transferProviderCandidates(recordedProvider) {
+    _transferProviderCandidates(recordedProvider, spaceBinding = null) {
         const candidates = [];
         const self = this.grid.modules.get('core.users')?.api?.getCurrentUser?.()?.publicKey;
         const push = (key) => {
@@ -3688,8 +3753,10 @@ export class FileManager {
             if (!candidates.includes(key)) candidates.push(key);
         };
         push(recordedProvider);
-        const context = this.grid.modules.get('core.spaces')?.api?.getContext?.();
-        if (context?.type === 'visiting') push(context.owner);
+        // The host of the space holding this file, which for a layer we keep
+        // loaded in the background is not the space we are standing in.
+        const binding = spaceBinding || this._getTransferSpaceBinding();
+        if (binding?.type === 'personal') push(binding.ownerPublicKey);
         const colocated = this.grid.modules.get('core.presence')
             ?.api?.getColocatedPublicKeys?.({ requireActivity: true }) || [];
         for (const key of colocated) {
@@ -4165,10 +4232,27 @@ export class FileManager {
         if (!network?.api?.getPeerByPublicKey) return;
         this._retryingProviderWaits = true;
         try {
-            for (const [hash, wait] of [...this._providerWaits]) {
+            // Same priority as the auto-download queue: waits on the layer being
+            // rendered are retried first, and a background layer's waits take
+            // only the slots the foreground leaves free.
+            const ordered = [...this._providerWaits]
+                .map(([hash, wait]) => ({
+                    hash, wait, rank: this._downloadLayerRank(wait.fileIds)
+                }))
+                .sort((a, b) => a.rank - b.rank);
+            for (const { hash, wait, rank } of ordered) {
                 if (this._destroyed) return;
                 if (this._providerWaits.get(hash) !== wait) continue;
-                const providers = this._transferProviderCandidates(wait.recordedProvider);
+                const fileId = wait.fileIds.find((id) =>
+                    this.grid.modules.get('core.entities')?.api?.get?.(id) || this.files.has(id))
+                    || wait.fileIds[0];
+                if (!fileId) {
+                    this._providerWaits.delete(hash);
+                    continue;
+                }
+                const providers = this._transferProviderCandidates(
+                    wait.recordedProvider,
+                    this._transferSpaceBindingForFile(fileId));
                 for (const key of wait.providers) {
                     if (!providers.includes(key)) providers.push(key);
                 }
@@ -4194,13 +4278,9 @@ export class FileManager {
                 // Leave the rest parked; each finished transfer re-runs this
                 // sweep, which drains them at the rate the provider accepts.
                 if (this._activeTransferCount() >= MAX_CONCURRENT_AUTO_DOWNLOADS) return;
-                const fileId = wait.fileIds.find((id) =>
-                    this.grid.modules.get('core.entities')?.api?.get?.(id) || this.files.has(id))
-                    || wait.fileIds[0];
-                if (!fileId) {
-                    this._providerWaits.delete(hash);
-                    continue;
-                }
+                // Ranked waits are sorted foreground-first, so the rest of this
+                // sweep is background too once the reserved slot is taken.
+                if (rank > 0 && !this._backgroundDownloadSlotFree()) return;
                 if (await this.hasBlobFor(hash)) {
                     this._providerWaits.delete(hash);
                     continue;
@@ -4216,10 +4296,9 @@ export class FileManager {
         }
     }
 
-    _getTransferSpaceBinding() {
-        const spaces = this.grid.modules.get('core.spaces')?.api;
-        const context = spaces?.getContext?.();
+    _spaceBindingForContext(context) {
         if (context?.type === 'plaza') return { type: 'plaza' };
+        const spaces = this.grid.modules.get('core.spaces')?.api;
         const currentUser = this.grid.modules.get('core.users')?.api?.getCurrentUser?.();
         const ownerPublicKey = context?.type === 'visiting'
             ? context.owner
@@ -4228,6 +4307,36 @@ export class FileManager {
         return this._normalizeTransferSpaceBinding({
             type: 'personal', ownerPublicKey, layerId
         });
+    }
+
+    _getTransferSpaceBinding() {
+        return this._spaceBindingForContext(
+            this.grid.modules.get('core.spaces')?.api?.getContext?.());
+    }
+
+    // The layer an object actually lives in, which is not always the one we are
+    // standing in: a layer kept loaded in the background keeps receiving objects
+    // from the visitors in it. Anything that names a space on this object's
+    // behalf — the capability a provider checks, the storage scope its bytes are
+    // filed under — has to name that layer rather than the camera's, or the
+    // provider is asked to authorize a room the file was never placed in.
+    _entityLayerContext(fileId) {
+        const spaces = this.grid.modules.get('core.spaces')?.api;
+        const runtimeLayerId = spaces?.getEntityLayerId?.(fileId);
+        if (!Number.isSafeInteger(runtimeLayerId)) return null;
+        return spaces?.getLayerContext?.(runtimeLayerId) || null;
+    }
+
+    _transferSpaceBindingForFile(fileId) {
+        const context = this._entityLayerContext(fileId);
+        return context
+            ? this._spaceBindingForContext(context)
+            : this._getTransferSpaceBinding();
+    }
+
+    _spaceKeyForFile(fileId) {
+        const context = this._entityLayerContext(fileId);
+        return context ? this._spaceKeyForContext(context) : this._getCurrentSpaceKey();
     }
 
     // Bytes retained by the owner of a personal layer are durable layer data,
@@ -5280,7 +5389,7 @@ export class FileManager {
         }
         for (const entity of this.grid.modules.get('core.entities')?.api?.getAll?.() || []) {
             if (!this._valueContainsFileHash(entity?.data, hash)) continue;
-            const layerId = spaces?.getEntityLayer?.(entity.id)
+            const layerId = spaces?.getEntityLayerId?.(entity.id)
                 ?? spaces?.activeLayer
                 ?? 0;
             addSpaceRecord({ id: entity.id, data: entity.data }, layerId,
@@ -6543,9 +6652,22 @@ export class FileManager {
     }
 
     _collectCurrentSpaceFileManifests() {
+        return this._collectFileManifests(
+            this.grid.modules.get('core.spaces')?.api?.getActiveEntityIds?.());
+    }
+
+    // Every loaded layer, not just the one being rendered. Authorization must
+    // keep using the current-space collector — widening it would let a peer pull
+    // a hash out of a layer they are not in — but cache retention is the
+    // opposite: bytes a background layer is still holding are not stale.
+    _collectLoadedSpaceFileManifests() {
+        const spaces = this.grid.modules.get('core.spaces')?.api;
+        return this._collectFileManifests(
+            spaces?.getLoadedEntityIds?.() ?? spaces?.getActiveEntityIds?.());
+    }
+
+    _collectFileManifests(activeIds) {
         const entities = this.grid.modules.get('core.entities');
-        const spaces = this.grid.modules.get('core.spaces');
-        const activeIds = spaces?.api?.getActiveEntityIds?.();
         const all = entities?.api?.getAll?.() || [];
         const files = [];
         const manifestsById = new Map();
@@ -6611,7 +6733,7 @@ export class FileManager {
 
     async clearOldRemoteData(options = {}) {
         const keep = new Set(Array.isArray(options.keep) ? options.keep.filter((hash) => this._isValidHash(hash)) : []);
-        for (const file of this._collectCurrentSpaceFileManifests()) {
+        for (const file of this._collectLoadedSpaceFileManifests()) {
             if (this._isValidHash(file.hash)) keep.add(file.hash);
         }
         for (const transfer of this.transfersByHash.values()) {
@@ -6634,14 +6756,19 @@ export class FileManager {
         return result || { deleted: 0, freedBytes: 0 };
     }
 
-    _getCurrentSpaceKey() {
+    _spaceKeyForContext(context) {
         const spaces = this.grid.modules.get('core.spaces')?.api;
-        const context = spaces?.getContext?.() || { type: 'personal' };
-        const layer = context.targetLayer ?? spaces?.getActiveLayer?.() ?? 0;
-        if (context.type === 'plaza') return 'plaza';
-        if (context.type === 'visiting') return `visiting:${context.owner || 'unknown'}:${layer}`;
+        const resolved = context || { type: 'personal' };
+        const layer = resolved.targetLayer ?? spaces?.getActiveLayer?.() ?? 0;
+        if (resolved.type === 'plaza') return 'plaza';
+        if (resolved.type === 'visiting') return `visiting:${resolved.owner || 'unknown'}:${layer}`;
         const me = this.grid.modules.get('core.users')?.api?.getCurrentUser?.();
         return `personal:${me?.publicKey || me?.id || 'local'}:${layer}`;
+    }
+
+    _getCurrentSpaceKey() {
+        return this._spaceKeyForContext(
+            this.grid.modules.get('core.spaces')?.api?.getContext?.());
     }
 
     _bytesToBase64(bytes) {

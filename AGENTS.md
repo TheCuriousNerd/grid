@@ -735,8 +735,25 @@ time:
 - The default data policy auto-downloads remote files (`autoDownload: 'always'`),
   bounded by `remoteCacheCapBytes` and `cleanupAfterDays`. Remote placeholders
   stay visible either way; Cyberdeck → Data still offers Never/Small.
+- **Every loaded layer syncs, not only the one being rendered.** A visitor who
+  drops a file into a layer you keep loaded while you stand elsewhere reaches
+  you: the delta applies live, the placeholder spawns hidden, and auto-download
+  runs. What makes that work is that a request names the *file's* layer rather
+  than the camera's — `_transferSpaceBindingForFile` resolves the entity's
+  runtime layer through `core.spaces` `getEntityLayerId`/`getLayerContext` — so
+  the provider is asked to authorize the space it actually signed its
+  capability for, and the bytes are filed under that layer's space key
+  (`owned` for a layer you own, which is also what keeps cache cleanup off
+  them). Standing in a layer still takes priority: the rendered layer drains
+  first, and background-layer traffic never holds more than
+  `MAX_BACKGROUND_AUTO_DOWNLOADS` of the shared `MAX_CONCURRENT_AUTO_DOWNLOADS`
+  slots, so walking into a layer finds capacity instead of a backlog. The
+  parked-wait sweep applies the same order and reservation. Retention follows
+  the same widening — `clearOldRemoteData` keeps every loaded layer's hashes
+  via `_collectLoadedSpaceFileManifests` — while authorization deliberately
+  keeps using the narrower current-space collector.
 - A download asks candidates in likelihood order — the recorded uploader, the
-  host of the space being visited, then peers `core.presence` reports as
+  host of the space the *file* is in, then peers `core.presence` reports as
   colocated — capped at `MAX_PROVIDER_CANDIDATES`. One aggregate download opens
   up to `MAX_ACTIVE_SWARM_PROVIDERS` authenticated provider sessions (and never
   more sessions than chunks), assigns a different missing chunk to every ready
@@ -1252,7 +1269,7 @@ Choose tests based on the changed surface, and report what was not exercised.
 | Screen Share / RustDesk | `npm run test:desktops`, `npm run test:browser`, `npm run test:windows`, and `npm run build`; verify explicit default-Cancel selection, 2D preview, place/retract, view-only second client, source change/end, renderer/module/UI reload, redacted RustDesk launch, and no source metadata in the anchor |
 | Managed widget | `npm run test:widgets`; stable-id restore, six-region and four-corner docking, free drag, movement lock, hide/re-enable from Cyberdeck, owner unload, persistence, and UI reload |
 | Help/manual page | `npm run test:help`; links/history/search, cross-module and outbound links, owner unload, UI reload, placed-window restore |
-| Files/models/media | Fresh local bytes, persisted blob restore, remote/transfer path, cleanup |
+| Files/models/media | Fresh local bytes, persisted blob restore, remote/transfer path, a drop into a layer kept loaded while you stand elsewhere, cleanup |
 | Components/creator runtime/VFX | `npm run test:components`; transaction rollback, Worker/grant/quota/cancellation boundaries, edit, persist/reload, duplicate, sync, and cleanup |
 | Runtime replication | `npm run test:replication`; two profiles, reconnect/late join, authority transfer, rejection and budget diagnostics |
 | Prefabs | `npm run test:prefabs`; detached/linked/nested/variant placement, explicit references, limits, atomic rollback/reconciliation, undo, legacy projection, and recursive asset retention |
