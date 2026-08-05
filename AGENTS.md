@@ -554,9 +554,20 @@ coordinates, movement lock, and corner slot by stable instance ID under
 profile-local `widgetLayout:v1`. Small circular controls should use the shared
 four-corner ordered slot model (`top-left`, `top-right`, `bottom-left`,
 `bottom-right`, with base/horizontal/vertical positions) so occupied slots are
-skipped and resizing stays coherent. Hiding or removing a launcher does not
-erase its saved layout. Any hideable configurable widget must remain listed in
-Cyberdeck → Settings → Widgets so the user can re-enable it.
+skipped and resizing stays coherent — but a `cornerSlot` **default** only suits
+a control that ships visible. A slot is held by every instance that names it,
+on screen or not, so a family of launchers that ship hidden must default to a
+`defaultPlacement` region (only visible widgets take up room there) and keep
+`cornerSnapping` for docking after a drag; see `WindowLauncherWidgets`. Hiding
+or removing a launcher does not erase its saved layout. Any hideable
+configurable widget must remain listed in Cyberdeck → Settings → Widgets so the
+user can re-enable it.
+
+`core.input.api.triggerAction(action)` runs an action's listeners without a key
+press, and `hasActionListeners(action)` reports whether anything would answer.
+An on-screen control that stands in for a keybind must go through these rather
+than call the owning module's toggle directly, so button and key stay one path
+and a rebound or cleared key changes nothing.
 
 `WorldInteractions` owns object selection, box selection, move/rotate/free-transform, snapping, copy/paste transforms, align/distribute, duplicate, undo/redo, properties, context menus, and file opening. Extend the existing interaction state machines instead of adding competing global input handlers.
 

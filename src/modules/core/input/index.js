@@ -79,11 +79,14 @@ export default {
         this.api.removeBinding = this.api.removeBinding.bind(this);
         this.api.clearAction = this.api.clearAction.bind(this);
         this.api.registerAction = this.api.registerAction.bind(this);
+        this.api.unregisterAction = this.api.unregisterAction.bind(this);
         this.api.getActions = this.api.getActions.bind(this);
         this.api.isActionUnbound = this.api.isActionUnbound.bind(this);
         this.api.resetBindings = this.api.resetBindings.bind(this);
         this.api.on = this.api.on.bind(this);
         this.api.off = this.api.off.bind(this);
+        this.api.triggerAction = this.api.triggerAction.bind(this);
+        this.api.hasActionListeners = this.api.hasActionListeners.bind(this);
         this.api.onRelease = this.api.onRelease.bind(this);
         this.api.offRelease = this.api.offRelease.bind(this);
         this.api.onSuppressedKeyDown = this.api.onSuppressedKeyDown.bind(this);
@@ -263,6 +266,18 @@ export default {
 
         off(action, callback) {
             this.controller.off(action, callback);
+        },
+
+        // Run an action exactly as its key would, for on-screen controls that
+        // stand in for a keybind. False means nothing was listening.
+        triggerAction(action) {
+            return this.controller.triggerAction(action);
+        },
+
+        // Whether anything would answer triggerAction, so a control can show
+        // itself as unavailable rather than looking live and doing nothing.
+        hasActionListeners(action) {
+            return this.controller.hasActionListeners(action);
         },
 
         // The end of a press, for actions that do something while held.
