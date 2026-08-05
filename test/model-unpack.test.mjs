@@ -155,6 +155,48 @@ test('unpack builds records at the object position and swaps the object for them
     disposeModelAsset(model);
 });
 
+test('a model whose bounds are off its own origin unpacks where it was displayed', async () => {
+    const model = twoPartModel();
+    // Shift both parts up so the model's bounds centre is well away from its
+    // own origin — the case where centring actually moves something.
+    model.children[0].position.set(0, 5, 0);
+    model.children[1].position.set(0, 3, 0);
+
+    const { grid, calls, graph } = makeGrid(model, {
+        componentProperties: { scaleMode: 'native', scaleMultiplier: 1, center: true }
+    });
+    assert.equal(graph.bounds.center.y, 4);
+
+    await unpackModelObject(grid, 'lamp-object');
+
+    // The Model component centred the model inside the object, so the graph has
+    // to be placed at the object position plus that offset. The prefab format
+    // forces a root node's own position to the origin, so the offset has
+    // nowhere else to go.
+    const placed = calls.buildRecords[0].position;
+    assert.equal(placed.x, 5);
+    assert.ok(Math.abs(placed.y - (0 - 4)) < 1e-9,
+        'the centring offset reaches the placement position');
+    assert.equal(placed.z, -3);
+
+    disposeModelAsset(model);
+});
+
+test('an uncentred model is placed exactly at the object position', async () => {
+    const model = twoPartModel();
+    model.children[0].position.set(0, 5, 0);
+    model.children[1].position.set(0, 3, 0);
+
+    const { grid, calls } = makeGrid(model, {
+        componentProperties: { scaleMode: 'native', scaleMultiplier: 1, center: false }
+    });
+    await unpackModelObject(grid, 'lamp-object');
+
+    assert.deepEqual(calls.buildRecords[0].position, { x: 5, y: 0, z: -3 });
+
+    disposeModelAsset(model);
+});
+
 test('the fit and centring the Model component applied lands on the unpacked root', async () => {
     const model = twoPartModel();
     const { grid, calls } = makeGrid(model);
@@ -247,6 +289,73 @@ test('core.assets registers an owner-scoped unpack command and hands back its di
 
         disposers[0]();
         assert.equal(commands.has('unpack'), false, 'the disposer removes the command');
+    } finally {
+        assetsModule.onUnload.call(assetsModule);
+    }
+});
+
+test('unpack parses flags and the object id in either order', async () => {
+    const assetsModule = (await import('../src/modules/core/assets/index.js')).default;
+    const commands = new Map();
+    const logged = [];
+    const planned = [];
+    const grid = {
+        moduleId: 'core.assets',
+        modules: {
+            get: (id) => {
+                if (id === 'core.console') {
+                    return {
+                        api: {
+                            registerCommand(name, callback) {
+                                commands.set(name, callback);
+                                return () => commands.delete(name);
+                            },
+                            log: (message) => logged.push(message)
+                        }
+                    };
+                }
+                if (id === 'core.ui') return { api: { getSelectedObjectIds: () => ['selected'] } };
+                // Record which object the command resolved, then stop.
+                if (id === 'core.entities') {
+                    return {
+                        api: {
+                            get(objectId) {
+                                planned.push(objectId);
+                                return null;
+                            }
+                        }
+                    };
+                }
+                return null;
+            },
+            on() {}
+        }
+    };
+
+    await assetsModule.onLoad.call(assetsModule, grid, { use() {} });
+    try {
+        const run = async (args) => {
+            logged.length = 0;
+            planned.length = 0;
+            await commands.get('unpack')(args);
+            return { logged: [...logged], planned: [...planned] };
+        };
+
+        // The documented form. Treating args[0] as an id would have looked for
+        // an object literally named '--preview'.
+        assert.deepEqual((await run(['--preview'])).planned, ['selected']);
+        assert.deepEqual((await run(['--depth', '1'])).planned, ['selected']);
+        assert.deepEqual((await run(['thing', '--preview'])).planned, ['thing']);
+        assert.deepEqual((await run(['--preview', 'thing'])).planned, ['thing']);
+
+        // A depth that is missing or not a number must not quietly become
+        // "no limit" and unpack the whole model.
+        for (const args of [['--depth'], ['--depth', 'foo'], ['--bogus'], ['a', 'b']]) {
+            const result = await run(args);
+            assert.deepEqual(result.planned, [], `${args.join(' ')} must not act`);
+            assert.ok(result.logged.some((message) => /Usage: unpack/.test(message)),
+                `${args.join(' ')} explains itself`);
+        }
     } finally {
         assetsModule.onUnload.call(assetsModule);
     }

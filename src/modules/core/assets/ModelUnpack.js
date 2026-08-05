@@ -93,16 +93,17 @@ export async function planUnpackForObject(grid, objectId, options = {}) {
         name: asset.name, mimeType: asset.mimeType
     });
 
+    const rootTransform = resolveUnpackRootTransform(graph, component.properties, asset);
     const plan = planModelUnpack(graph, {
         asset,
         rootName: object.data?.name || asset.name || 'Model',
         maxDepth: Number.isFinite(Number(options.maxDepth))
             ? Number(options.maxDepth)
             : Infinity,
-        rootTransform: resolveUnpackRootTransform(graph, component.properties, asset),
+        rootTransform,
         now: 0
     });
-    return { graph, plan, object, asset };
+    return { graph, plan, object, asset, rootTransform };
 }
 
 /**
@@ -112,15 +113,23 @@ export async function planUnpackForObject(grid, objectId, options = {}) {
  * can report what the model could not keep.
  */
 export async function unpackModelObject(grid, objectId, options = {}) {
-    const { graph, plan, object } = await planUnpackForObject(grid, objectId, options);
+    const { graph, plan, object, rootTransform } = await planUnpackForObject(
+        grid, objectId, options);
     if (plan.blocked) throw new Error(plan.blocked);
 
     const inventory = grid.modules.get('core.inventory')?.api;
     if (!inventory?.buildPrefabRecords) {
         throw new Error('This Grid build cannot place multi-object graphs');
     }
+    // The prefab format forces a root node's own position to the origin, so the
+    // centring the Model component applied has nowhere to live except the
+    // placement position. Without this the graph lands on the model's own
+    // origin rather than where the model was displayed, and a model whose
+    // bounds sit away from that origin visibly jumps when it is unpacked.
     const built = await inventory.buildPrefabRecords(plan.definition, {
-        x: object.position.x, y: object.position.y, z: object.position.z
+        x: object.position.x + rootTransform.position.x,
+        y: object.position.y + rootTransform.position.y,
+        z: object.position.z + rootTransform.position.z
     });
     const records = built?.records;
     if (!Array.isArray(records) || !records.length) {

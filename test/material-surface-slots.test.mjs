@@ -134,6 +134,30 @@ test('selecting one slot leaves the other material untouched', async () => {
     assert.equal(object.legs.material, legsOriginal);
 });
 
+test('a slot that stops being targeted gets its authored material back', async () => {
+    const object = makeObject();
+    const authored = object.seat.material.color.clone();
+
+    const harness = makeContext(
+        makeComponent({ tint: '#ff0000', materialSlots: ['Seat[0]#0'] }), object);
+    const runtime = new MaterialSurfaceComponentRuntime(harness.context);
+    await runtime.start();
+    assert.ok(object.seat.material.color.g < 1e-6, 'the seat starts tinted');
+
+    // Re-target without a forced rebuild. Slot ids embed a mesh's sibling
+    // index, so targeting can change when a mesh is added or removed under the
+    // object — no property edit, and updateFrame reconciles with force off.
+    harness.setComponent(makeComponent({ tint: '#ff0000', materialSlots: ['Legs[1]#0'] }));
+    runtime.updateFrame(0);
+
+    assert.ok(Math.abs(object.seat.material.color.g - authored.g) < 1e-6,
+        'the seat must not keep a tint it is no longer targeted by');
+    assert.ok(Math.abs(object.seat.material.color.r - authored.r) < 1e-6);
+    assert.ok(object.legs.material.color.g < 1e-6, 'and the newly targeted slot is tinted');
+
+    runtime.destroy();
+});
+
 test('a selector matching nothing affects nothing', async () => {
     const object = makeObject();
     const legsBefore = object.legs.material.color.clone();

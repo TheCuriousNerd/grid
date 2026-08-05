@@ -50,19 +50,55 @@ export default {
             for (const warning of plan.warnings || []) say(`  ${warning}`, '#fbbf24', 'warn');
         };
 
+        const usage = () => {
+            say('Usage: unpack [objectId] [--preview] [--depth N]', '#67d8ef', 'info');
+            say('Select an object with a model, or pass its ID.', '#67d8ef', 'info');
+        };
+
+        // Flags and the optional object id are parsed separately so either
+        // order works. Taking args[0] as the id would make the documented
+        // `unpack --preview` look for an object literally named '--preview'.
+        const parseArguments = (args) => {
+            const positional = [];
+            let preview = false;
+            let maxDepth = null;
+            for (let index = 0; index < args.length; index += 1) {
+                const argument = args[index];
+                if (argument === '--preview') {
+                    preview = true;
+                } else if (argument === '--depth') {
+                    const value = Number(args[index + 1]);
+                    // A missing or non-numeric depth must not silently become
+                    // "no limit" and unpack the whole model.
+                    if (!Number.isFinite(value) || value < 0) return null;
+                    maxDepth = Math.floor(value);
+                    index += 1;
+                } else if (argument.startsWith('--')) {
+                    return null;
+                } else {
+                    positional.push(argument);
+                }
+            }
+            if (positional.length > 1) return null;
+            return { objectId: positional[0] || null, preview, maxDepth };
+        };
+
         const dispose = consoleApi.registerCommand('unpack', async (args) => {
-            const objectId = args[0] || selectedObjectId();
+            const parsed = parseArguments(args);
+            if (!parsed) {
+                usage();
+                return;
+            }
+            const objectId = parsed.objectId || selectedObjectId();
             if (!objectId) {
-                say('Usage: unpack [objectId] [--preview] [--depth N]', '#67d8ef', 'info');
-                say('Select an object with a model, or pass its ID.', '#67d8ef', 'info');
+                usage();
                 return;
             }
 
-            const depthFlag = args.indexOf('--depth');
-            const options = depthFlag >= 0 ? { maxDepth: Number(args[depthFlag + 1]) } : {};
+            const options = parsed.maxDepth === null ? {} : { maxDepth: parsed.maxDepth };
 
             try {
-                if (args.includes('--preview')) {
+                if (parsed.preview) {
                     const { plan } = await planUnpackForObject(grid, objectId, options);
                     if (plan.blocked) {
                         say(plan.blocked, '#ff7272', 'error');

@@ -361,6 +361,10 @@ export class MaterialSurfaceComponentRuntime {
                 overrides,
                 wasArray: Array.isArray(mesh.material),
                 versions: originals.map((material) => material.version),
+                // Which slots this component is currently overriding, so one
+                // that stops being targeted can be handed back to its authored
+                // material exactly once.
+                targeted: originals.map(() => false),
                 shaderStates: originals.map(() => ({
                     appliedKey: null,
                     baseHook: null,
@@ -657,12 +661,25 @@ export class MaterialSurfaceComponentRuntime {
 
             // A slot this component does not target keeps the authored
             // material exactly, including any shader hook the source installed.
-            if (!targetsThisMesh || (selectedIndices && !selectedIndices.has(index))) {
+            const targeted = targetsThisMesh && (!selectedIndices || selectedIndices.has(index));
+            if (!targeted) {
+                // A slot that was being overridden until this pass has to be
+                // resynced, or it keeps whatever was last written to it. The
+                // copy() above only runs on a forced rebuild or an authored
+                // material edit, and neither happens when the selector list is
+                // what changed.
+                if (record.targeted[index]) {
+                    override.copy(original);
+                    override[MATERIAL_SURFACE_ORIGINAL] = original;
+                    record.versions[index] = original.version;
+                    record.targeted[index] = false;
+                }
                 this._syncShaderHook(
                     override, original, record.shaderStates?.[index], shaderConfiguration({}, false));
                 override.needsUpdate = true;
                 return;
             }
+            record.targeted[index] = true;
             const shaderChanged = this._syncShaderHook(
                 override,
                 original,

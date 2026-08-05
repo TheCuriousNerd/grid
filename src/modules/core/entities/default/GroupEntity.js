@@ -6,21 +6,25 @@ import { Entity } from '../Entity.js';
 // the world, so an unpacked model with two hundred empties costs two GPU
 // resources rather than four hundred.
 const PICK_SIZE = 0.2;
-let sharedPickGeometry = null;
-let sharedPickMaterial = null;
 
-function pickGeometry() {
-    if (!sharedPickGeometry) {
-        sharedPickGeometry = new THREE.BoxGeometry(PICK_SIZE, PICK_SIZE, PICK_SIZE);
-    }
-    return sharedPickGeometry;
-}
+// The cache is keyed on a global symbol rather than held in module scope.
+// core.entities carries live entities across its own hot reload, and a reload
+// re-evaluates this module — so module-scoped singletons would give every
+// reload generation its own "shared" geometry and material while entities from
+// earlier generations kept the old ones alive. That accumulates GPU resources
+// across reloads, which is exactly what sharing them was meant to avoid.
+const PICK_RESOURCES = Symbol.for('grid.groupEntity.pickResources');
 
-function pickMaterial() {
-    if (!sharedPickMaterial) {
-        sharedPickMaterial = new THREE.MeshBasicMaterial({ visible: false });
+function pickResources() {
+    let resources = globalThis[PICK_RESOURCES];
+    if (!resources?.geometry || !resources?.material) {
+        resources = {
+            geometry: new THREE.BoxGeometry(PICK_SIZE, PICK_SIZE, PICK_SIZE),
+            material: new THREE.MeshBasicMaterial({ visible: false })
+        };
+        globalThis[PICK_RESOURCES] = resources;
     }
-    return sharedPickMaterial;
+    return resources;
 }
 
 /**
@@ -45,7 +49,8 @@ export class GroupEntity extends Entity {
         this.mesh.scale.copy(this.scale);
 
         if (this.data.pickable !== false) {
-            this.pickProxy = new THREE.Mesh(pickGeometry(), pickMaterial());
+            const { geometry, material } = pickResources();
+            this.pickProxy = new THREE.Mesh(geometry, material);
             this.pickProxy.userData.entityId = this.id;
             this.mesh.add(this.pickProxy);
         }
@@ -55,7 +60,8 @@ export class GroupEntity extends Entity {
         const next = pickable !== false;
         this.data.pickable = next;
         if (next && !this.pickProxy) {
-            this.pickProxy = new THREE.Mesh(pickGeometry(), pickMaterial());
+            const { geometry, material } = pickResources();
+            this.pickProxy = new THREE.Mesh(geometry, material);
             this.pickProxy.userData.entityId = this.id;
             this.mesh?.add(this.pickProxy);
             return;
