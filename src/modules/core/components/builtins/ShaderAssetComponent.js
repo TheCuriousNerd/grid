@@ -498,7 +498,9 @@ export class ShaderAssetComponentRuntime {
             // The authored source stays serialized and synchronized; only this
             // client declines to compile it, so consent needs no world edit.
             this.customBlocked = true;
-            this._applyFallback(shaderAssetFallback(properties.asset));
+            this._applyFallback(
+                shaderAssetFallback(properties.asset),
+                this._effectiveSlotSelectors(properties));
             this.context.setStatus('warning', CUSTOM_SHADER_BLOCKED_MESSAGE);
             return true;
         }
@@ -525,7 +527,9 @@ export class ShaderAssetComponentRuntime {
                 const diagnostic = scene.api.getShaderDiagnostics?.();
                 const record = diagnostic?.assets?.find?.((entry) => entry.hash === this.hash);
                 this.lastError = record?.error || 'The shader asset used its declared fallback';
-                this._applyFallback(normalized.fallback);
+                this._applyFallback(
+                    normalized.fallback,
+                    this._effectiveSlotSelectors(properties, normalized));
                 this.context.setStatus('warning', this.lastError);
                 return false;
             }
@@ -669,9 +673,31 @@ export class ShaderAssetComponentRuntime {
         }
     }
 
-    _applyFallback(fallback) {
+    /**
+     * The slots this component actually drives: the instance's own selectors
+     * when it has any, otherwise the ones the asset declares. An empty result
+     * genuinely means every material.
+     */
+    _effectiveSlotSelectors(properties = {}, plan = null) {
+        if (Array.isArray(properties.materialSlots) && properties.materialSlots.length) {
+            return properties.materialSlots;
+        }
+        if (Array.isArray(plan?.materialSlots) && plan.materialSlots.length) {
+            return plan.materialSlots;
+        }
+        const declared = properties.asset?.materialSlots;
+        return Array.isArray(declared) ? declared : [];
+    }
+
+    /**
+     * A fallback must cover exactly the slots the shader would have driven. A
+     * hidden fallback that ignored the selectors would make an entire object
+     * disappear for anyone who has not enabled custom shaders, even though the
+     * shader itself only targeted one submesh.
+     */
+    _applyFallback(fallback, selectors = []) {
         if (fallback !== 'hidden') return;
-        for (const slot of selectRenderMaterialSlots(this.context.object?.mesh)) {
+        for (const slot of selectRenderMaterialSlots(this.context.object?.mesh, selectors)) {
             if (!slot.material || this.fallbackMaterials.has(slot.material)) continue;
             this.fallbackMaterials.set(
                 slot.material,

@@ -325,7 +325,7 @@ test('post-process component instantiates reusable assets through the shared ren
     assert.deepEqual(assets.getDiagnostics(), []);
 });
 
-function consentHarness({ allowCustomShaders, asset = shaderAsset() } = {}) {
+function consentHarness({ allowCustomShaders, asset = shaderAsset(), materialSlots = [] } = {}) {
     const manager = new ShaderAssetManager({
         compiler: async (value) => compileShaderAssetPlan(value)
     });
@@ -342,7 +342,17 @@ function consentHarness({ allowCustomShaders, asset = shaderAsset() } = {}) {
     mesh.name = 'Mesh';
     const root = new THREE.Object3D();
     root.add(mesh);
-    const component = { id: 'shader-1', type: 'shader-material', properties: { asset, uniforms: {} } };
+    // A second, unrelated slot, so a test can tell whether a fallback stayed
+    // inside the slots the shader actually targets.
+    const otherMaterial = new THREE.MeshStandardMaterial();
+    const otherMesh = new THREE.Mesh(new THREE.BoxGeometry(), otherMaterial);
+    otherMesh.name = 'Other';
+    root.add(otherMesh);
+    const component = {
+        id: 'shader-1',
+        type: 'shader-material',
+        properties: { asset, uniforms: {}, materialSlots }
+    };
     const statuses = [];
     const runtime = new ShaderAssetComponentRuntime({
         component,
@@ -356,9 +366,11 @@ function consentHarness({ allowCustomShaders, asset = shaderAsset() } = {}) {
         await runtime.destroy();
         mesh.geometry.dispose();
         material.dispose();
+        otherMesh.geometry.dispose();
+        otherMaterial.dispose();
         manager.destroy();
     };
-    return { runtime, material, inherited, statuses, component, cleanup };
+    return { runtime, material, otherMaterial, inherited, statuses, component, cleanup };
 }
 
 test('authored shader source does not run without local Custom shaders consent', async () => {
@@ -391,6 +403,43 @@ test('a blocked shader honours the asset’s declared fallback', async () => {
     assert.equal(harness.material.visible === false || harness.material.opacity === 0, true,
         'a hidden fallback still hides the surface when consent is missing');
     await harness.cleanup();
+});
+
+test('a hidden fallback stays inside the slots the shader targets', async () => {
+    const hidden = (material) => material.visible === false || material.opacity === 0;
+
+    // Targeted at one slot: a viewer without consent must lose that surface
+    // only, not the whole object.
+    const scoped = consentHarness({
+        allowCustomShaders: false,
+        asset: shaderAsset({ fallback: 'hidden' }),
+        materialSlots: ['Mesh[0]#0']
+    });
+    await scoped.runtime.start();
+    assert.equal(hidden(scoped.material), true, 'the targeted slot is hidden');
+    assert.equal(hidden(scoped.otherMaterial), false,
+        'an untargeted slot must not disappear for viewers without consent');
+    await scoped.cleanup();
+
+    // Declared on the asset rather than the instance, same expectation.
+    const declared = consentHarness({
+        allowCustomShaders: false,
+        asset: shaderAsset({ fallback: 'hidden', materialSlots: ['Mesh[0]#0'] })
+    });
+    await declared.runtime.start();
+    assert.equal(hidden(declared.material), true);
+    assert.equal(hidden(declared.otherMaterial), false);
+    await declared.cleanup();
+
+    // No selectors anywhere still means every material.
+    const everything = consentHarness({
+        allowCustomShaders: false,
+        asset: shaderAsset({ fallback: 'hidden' })
+    });
+    await everything.runtime.start();
+    assert.equal(hidden(everything.material), true);
+    assert.equal(hidden(everything.otherMaterial), true);
+    await everything.cleanup();
 });
 
 test('consent is unreadable-safe and only gates assets that carry source', async () => {
