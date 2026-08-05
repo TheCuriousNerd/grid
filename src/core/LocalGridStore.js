@@ -147,8 +147,16 @@ export class IndexedDbDriver {
         return new Promise((resolve, reject) => {
             const tx = this._db.transaction(store, mode);
             const request = run(tx.objectStore(store));
-            request.onsuccess = () => resolve(request.result);
-            request.onerror = () => reject(request.error);
+            let result;
+            request.onsuccess = () => { result = request.result; };
+            // Resolve on transaction completion, not request success: a
+            // readwrite transaction can still abort after the request
+            // succeeded (quota, constraint), and resolving early would report
+            // a rolled-back write as durable.
+            tx.oncomplete = () => resolve(result);
+            tx.onerror = () => reject(tx.error || request.error);
+            tx.onabort = () => reject(tx.error || request.error
+                || new Error('IndexedDB transaction aborted'));
         });
     }
 
@@ -193,7 +201,6 @@ export class LocalGridStore {
         // so keeping every stored blob's handle resident is cheap and is what
         // lets getBlobUrl stay synchronous like its server-URL counterpart.
         this._blobHandles = new Map();
-        this._objectUrls = new Map();
         this._partialQueues = new Map();
     }
 
@@ -315,7 +322,6 @@ export class LocalGridStore {
         await this.driver.put('blobs', hash, blob);
         await this._mergeBlobMeta(hash, blob.size, meta);
         this._blobHandles.set(hash, blob);
-        this._revokeObjectUrls(hash);
         return created;
     }
 
@@ -450,7 +456,6 @@ export class LocalGridStore {
                 await this.driver.delete('blobs', hash);
                 await this.driver.delete('blobMeta', hash);
                 this._blobHandles.delete(hash);
-                this._revokeObjectUrls(hash);
             }
             return {
                 success: true,
@@ -468,29 +473,19 @@ export class LocalGridStore {
         }
     }
 
-    _revokeObjectUrls(hash) {
-        for (const [key, url] of this._objectUrls) {
-            if (!key.startsWith(`${hash}|`)) continue;
-            try { URL.revokeObjectURL(url); } catch { /* already revoked */ }
-            this._objectUrls.delete(key);
-        }
-    }
-
     getBlobUrl(hash, { mimeType = null } = {}) {
         const handle = this._blobHandles.get(hash);
         if (!handle) return null;
         const contentType = normalizeBlobContentType(mimeType) || handle.type || '';
-        const key = `${hash}|${contentType}`;
-        let url = this._objectUrls.get(key);
-        if (!url) {
-            // Re-wrapping composes a new blob by reference; no bytes copy.
-            const source = contentType && handle.type !== contentType
-                ? new Blob([handle], { type: contentType })
-                : handle;
-            url = URL.createObjectURL(source);
-            this._objectUrls.set(key, url);
-        }
-        return url;
+        // Every call mints a fresh object URL and ownership passes to the
+        // caller: existing UI treats any blob: URL as its own and revokes it
+        // after use (image previews), so a shared cached URL would be
+        // poisoned by the first such consumer. Re-wrapping composes a new
+        // blob by reference; no bytes copy.
+        const source = contentType && handle.type !== contentType
+            ? new Blob([handle], { type: contentType })
+            : handle;
+        return URL.createObjectURL(source);
     }
 
     async loadBlobRange(hash, start, end) {
@@ -553,7 +548,6 @@ export class LocalGridStore {
                 await this.driver.delete('blobs', hash);
                 await this.driver.delete('blobMeta', hash);
                 this._blobHandles.delete(hash);
-                this._revokeObjectUrls(hash);
                 deleted++;
                 deletedBlobs++;
             }
@@ -714,7 +708,6 @@ export class LocalGridStore {
                     await this.driver.delete('blobs', candidate.hash);
                     await this.driver.delete('blobMeta', candidate.hash);
                     this._blobHandles.delete(candidate.hash);
-                    this._revokeObjectUrls(candidate.hash);
                     deletedBlobs++;
                 }
                 remoteBytes -= candidate.size;

@@ -149,11 +149,16 @@ export function resolveStandalonePreference(location = globalThis.location) {
     return 'auto';
 }
 
+// The exact denial server.js sends a renderer it does not trust. Accepting
+// only this string (and not arbitrary error JSON) keeps a static host or
+// gateway that serves JSON 404s from masquerading as a reachable Grid.
+const GRID_DENIAL_ERROR = 'Local Grid access only';
+
 // True when something that speaks the Grid API answers at the resolved
 // endpoint. A static host fronting only the bundle answers /api/app-settings
 // with its 404 page (or the SPA's HTML), never with Grid's JSON — so require
-// a JSON body carrying either the settings shape or a structured Grid error
-// (a reachable server may still deny a remote renderer with one).
+// a JSON body carrying either the settings shape or Grid's own denial text
+// (a reachable server may still refuse a remote renderer with it).
 export async function detectGridServer(location = globalThis.location, {
     fetchImpl = globalThis.fetch,
     timeoutMs = 4000
@@ -166,11 +171,11 @@ export async function detectGridServer(location = globalThis.location, {
             cache: 'no-store',
             ...(controller ? { signal: controller.signal } : {})
         });
-        const contentType = response.headers?.get?.('content-type') || '';
+        const contentType = String(response.headers?.get?.('content-type') || '').toLowerCase();
         if (!contentType.includes('application/json')) return false;
         const payload = await response.json().catch(() => null);
         if (!payload || typeof payload !== 'object') return false;
-        return typeof payload.mobileAccess === 'boolean' || typeof payload.error === 'string';
+        return typeof payload.mobileAccess === 'boolean' || payload.error === GRID_DENIAL_ERROR;
     } catch {
         return false;
     } finally {
