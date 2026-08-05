@@ -1,4 +1,5 @@
 import { DEFAULT_FILE_DATA_POLICY } from '../files/FileManager.js';
+import { enableTabStripWheelScroll } from './TabStripScroll.js';
 
 const KIB = 1024;
 const MIB = KIB * 1024;
@@ -1386,6 +1387,7 @@ export function createDataManagerView(grid, {
     strip.className = 'file-data-subtabs';
     strip.setAttribute('role', 'tablist');
     strip.setAttribute('aria-label', 'Data views');
+    enableTabStripWheelScroll(strip);
     const body = document.createElement('div');
     body.className = 'file-data-subtab-body';
     const buttons = new Map();

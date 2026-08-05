@@ -27,6 +27,11 @@ import { NetworkPanel } from '../src/modules/core/ui/NetworkPanel.js';
 import { ObjectsMenu } from '../src/modules/core/ui/ObjectsMenu.js';
 import { SpaceMap } from '../src/modules/core/ui/SpaceMap.js';
 import {
+    TAB_STRIP_SCROLL_ATTRIBUTE,
+    enableTabStripWheelScroll,
+    revealActiveTabStripItem
+} from '../src/modules/core/ui/TabStripScroll.js';
+import {
     clampDesktopWindowPosition,
     PLACED_WINDOW_PUNCH_LAYER,
     PRIVATE_WINDOW_ANCHOR_KIND,
@@ -547,6 +552,116 @@ test('placed-window wheel controls receive their own wheel gesture', (t) => {
 
     assert.equal(prevented, 1);
     assert.equal(stopped, 0);
+});
+
+test('a tab strip turns the wheel into horizontal scrolling while it overflows', (t) => {
+    const { document } = createHarness(t);
+    const strip = document.createElement('div');
+    strip.scrollWidth = 480;
+    strip.clientWidth = 240;
+    strip.scrollLeft = 0;
+    enableTabStripWheelScroll(strip);
+
+    assert.equal(strip.getAttribute(TAB_STRIP_SCROLL_ATTRIBUTE), 'true');
+
+    let prevented = 0;
+    const wheel = (overrides) => strip.dispatch('wheel', {
+        deltaX: 0,
+        deltaY: 0,
+        deltaMode: 0,
+        preventDefault: () => { prevented += 1; },
+        ...overrides
+    });
+
+    wheel({ deltaY: 100 });
+    assert.equal(strip.scrollLeft, 100);
+    assert.equal(prevented, 1);
+
+    // Line-mode deltas (reported by some mice) still move a usable distance.
+    wheel({ deltaY: 3, deltaMode: 1 });
+    assert.equal(strip.scrollLeft, 148);
+
+    // A trackpad's sideways gesture keeps working once the strip owns the event.
+    wheel({ deltaX: -48, deltaY: 4 });
+    assert.equal(strip.scrollLeft, 100);
+
+    // Against the end the strip clamps and hands the gesture back, so a wheel
+    // that can no longer move tabs still scrolls whatever is behind them.
+    strip.scrollLeft = 240;
+    wheel({ deltaY: 100 });
+    assert.equal(strip.scrollLeft, 240);
+    assert.equal(prevented, 3);
+});
+
+test('a tab strip that fits leaves the wheel to the pane behind it', (t) => {
+    const { document } = createHarness(t);
+    const strip = document.createElement('div');
+    strip.scrollWidth = 240;
+    strip.clientWidth = 240;
+    strip.scrollLeft = 0;
+    enableTabStripWheelScroll(strip);
+    let prevented = 0;
+
+    strip.dispatch('wheel', {
+        deltaY: 100,
+        preventDefault: () => { prevented += 1; }
+    });
+
+    assert.equal(strip.scrollLeft, 0);
+    assert.equal(prevented, 0);
+});
+
+test('a rebuilt tab strip scrolls its selected tab back into view', (t) => {
+    const { document } = createHarness(t);
+    const strip = document.createElement('div');
+    strip.scrollWidth = 480;
+    strip.clientWidth = 240;
+    strip.scrollLeft = 0;
+    strip.offsetLeft = 0;
+    const active = document.createElement('button');
+    active.className = 'sm-tab active';
+    active.offsetLeft = 360;
+    active.offsetWidth = 80;
+    strip.appendChild(active);
+
+    // Panels rebuild their strip on every render, which drops the offset back
+    // to 0 and can leave the tab the user just picked off the right edge.
+    assert.equal(revealActiveTabStripItem(strip), true);
+    assert.equal(strip.scrollLeft, 200);
+    assert.equal(revealActiveTabStripItem(strip), false,
+        'a tab already in view keeps the offset the user scrolled to');
+});
+
+test('a placed window scrolls a hovered tab strip sideways', (t) => {
+    const { document, manager } = createHarness(t);
+    const content = document.createElement('div');
+    const strip = document.createElement('div');
+    strip.scrollWidth = 400;
+    strip.clientWidth = 200;
+    strip.scrollLeft = 0;
+    enableTabStripWheelScroll(strip);
+    const tab = document.createElement('button');
+    strip.appendChild(tab);
+    content.appendChild(strip);
+    const win = manager.create({ title: 'Placed deck', content });
+    win.entityId = 'placed-deck';
+    document.elementFromPoint = () => tab;
+    let prevented = 0;
+    let stopped = 0;
+
+    manager._onGlobalWheel({
+        clientX: 20,
+        clientY: 20,
+        deltaY: 120,
+        preventDefault: () => { prevented += 1; },
+        stopPropagation: () => { stopped += 1; }
+    });
+
+    // The strip's own listener never runs for a window in the world: the
+    // native event went to the canvas, so the manager applies the gesture.
+    assert.equal(strip.scrollLeft, 120);
+    assert.equal(prevented, 1);
+    assert.equal(stopped, 1);
 });
 
 test('overlay world surfaces recover Chromium-misdirected wheel input above the underlay', (t) => {

@@ -7,6 +7,7 @@ import {
     normalizeMaximizeWindowsEdgeToEdge
 } from './WindowPreferences.js';
 import { appendIconLabel, setGridIcon } from './icons/GridIcon.js';
+import { isTabStripElement, scrollTabStripByWheel } from './TabStripScroll.js';
 
 export const PRIVATE_WINDOW_ANCHOR_KIND = 'core:private-window';
 // Punch meshes render only on this layer, enabled solely on the main render
@@ -3555,6 +3556,10 @@ export class WindowManager {
         let node = target;
         const boundary = win?.el?.parentElement || win?.el?.parentNode;
         while (node && node !== boundary) {
+            // A tab strip scrolls sideways under the same vertical gesture,
+            // and its own wheel listener never runs here: the native event
+            // went to the canvas, not into the transformed DOM.
+            if (isTabStripElement(node) && scrollTabStripByWheel(node, event)) break;
             if (node.scrollHeight > node.clientHeight + 1
                 && /(auto|scroll)/.test(getComputedStyle(node).overflowY)) {
                 node.scrollTop += event.deltaY;
