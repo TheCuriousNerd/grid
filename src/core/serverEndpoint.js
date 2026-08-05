@@ -20,6 +20,8 @@
 // all means an operator deliberately put a proxy in front of it — the same
 // condition that makes same-origin the right answer.
 
+import { stripLaunchParams } from './launchOptions.js';
+
 // Deliberately the same three spellings server.js accepts in
 // isLoopbackHostHeader. A browser reports an IPv6 literal host with brackets.
 // Keeping the two lists identical means a host the server would reject can
@@ -127,6 +129,27 @@ export function resolveStorageApiBase(location = globalThis.location) {
 // stand down instead of fetching endpoints that do not exist here.
 export function isStandaloneRuntime() {
     return globalThis.window?.gridStandalone === true;
+}
+
+// URL for rebooting this page into or out of standalone storage. Enabling
+// pins ?standalone=1 so later reloads stay standalone; disabling removes the
+// flag so the next boot probes for a server again (explicit ?serverHost/Port
+// coordinates keep meaning a server on their own).
+export function standaloneModeUrl(enable, location = globalThis.location) {
+    const url = new URL(location.href);
+    // A mode switch is an explicit session exit and promises the other
+    // mode's profile picker. `guest` survives ordinary reloads by design
+    // (it names the profile this window opens), so it must be stripped here
+    // explicitly — left in place, a `--guest` window would skip the picker
+    // and silently mint the target mode's guest profile. `profileAction` and
+    // `discoverable` are one-shot boot instructions that are normally spent
+    // and cleared during boot; deleting them too covers a boot that could
+    // not rewrite the URL.
+    stripLaunchParams(url);
+    url.searchParams.delete('profileAction');
+    if (enable) url.searchParams.set('standalone', '1');
+    else url.searchParams.delete('standalone');
+    return url.toString();
 }
 
 // Whether this page should use in-browser (IndexedDB) storage instead of a
