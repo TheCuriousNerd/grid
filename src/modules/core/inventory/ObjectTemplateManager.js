@@ -904,8 +904,14 @@ export class ObjectTemplateManager {
     // Preview state only: `updatedAt` deliberately stays put so attaching a
     // thumbnail cannot reorder the library, bump a revision, or outrank a
     // legacy record during the version-1 store merge.
+    //
+    // Capture is asynchronous, so a `core.inventory` reload can land between a
+    // render and this write. The replacement manager has already adopted its
+    // own normalized copy of the library, and writing here would both save a
+    // stale collection over it and leave the live UI without the preview. A
+    // destroyed manager therefore declines, and the next placement recaptures.
     async setThumbnail(id, rawThumbnail) {
-        const template = this.get(id);
+        const template = this.loaded ? this.get(id) : null;
         if (!template) return false;
         const thumbnail = normalizePrefabThumbnail(rawThumbnail);
         if (!thumbnail && rawThumbnail) {
@@ -925,8 +931,12 @@ export class ObjectTemplateManager {
     /**
      * Re-render a Prefab's preview from the world. A linked instance is the
      * faithful source; otherwise an explicitly supplied object (the world
-     * selection, when it is the same type) stands in. Returns false when
-     * there is nothing live to render.
+     * selection, when it is the same type) stands in.
+     *
+     * Returns false only when there is nothing live to render, which is the
+     * one outcome the caller can talk the user out of. A source that exists
+     * but cannot be rendered or compressed throws instead, so the two never
+     * arrive as the same answer.
      */
     async captureThumbnail(id, { entity = null } = {}) {
         if (!this.get(id)) throw new Error('That Prefab is no longer available');
@@ -935,16 +945,18 @@ export class ObjectTemplateManager {
             candidate?.data?.prefabInstance?.definitionId === id) || entity || null;
         if (!source?.mesh) return false;
         const thumbnail = await this._captureThumbnail(this._attachedSubtree(source));
-        if (!thumbnail) return false;
+        if (!thumbnail) throw new Error('That object could not be rendered into a preview');
         return await this.setThumbnail(id, thumbnail);
     }
 
     // A placement is the one moment an older Prefab's objects are guaranteed
     // to exist in the world, so it is where a library saved before previews
-    // (or one whose capture failed) grows one. Never fails a placement.
+    // (or one whose capture failed, or a variant still showing its base's
+    // borrowed picture) grows its own. Never fails a placement.
     async _backfillThumbnail(id, entity) {
         const template = this.get(id);
-        if (!template || template.thumbnail || !entity?.mesh) return;
+        const owned = template?.thumbnail && template.thumbnail.inherited !== true;
+        if (!template || owned || !entity?.mesh) return;
         try {
             const thumbnail = await this._captureThumbnail(this._attachedSubtree(entity));
             if (thumbnail) await this.setThumbnail(id, thumbnail);
@@ -1007,9 +1019,10 @@ export class ObjectTemplateManager {
                 baseRevision: base.revision,
                 overrides: patches
             },
-            // A fresh variant looks like its base until one of its own
-            // instances is placed and backfills a preview of the overrides.
-            thumbnail: base.thumbnail
+            // A fresh variant borrows its base's picture so its card is not
+            // blank, marked as borrowed: overrides can change what the object
+            // looks like, so the variant's own first placement replaces it.
+            thumbnail: base.thumbnail ? { ...base.thumbnail, inherited: true } : undefined
         });
         this.templates.unshift(variant);
         await this._changed();
