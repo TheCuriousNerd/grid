@@ -1,8 +1,10 @@
+import { isStandaloneRuntime, standaloneModeUrl } from '../../../core/serverEndpoint.js';
 import { StorageManager } from './StorageManager.js';
 
 export default {
-    async onLoad(grid) {
+    async onLoad(grid, ctx) {
         this.grid = grid;
+        this.ctx = ctx;
         console.log('core.storage loading...');
 
         this.manager = new StorageManager(
@@ -64,6 +66,80 @@ export default {
         // Initialize user settings file (creates with defaults if missing)
         await this.manager.getUserSettings();
         console.log('core.storage: User settings initialized');
+    },
+
+    // core.ui loads after core.storage, so the Cyberdeck contribution waits
+    // for onReady, when every module is present.
+    onReady(grid) {
+        const ui = (grid || this.grid).modules.get('core.ui');
+        this.ctx?.use?.(ui?.api?.registerSettingsSection?.({
+            id: 'core.storage:mode',
+            label: 'Storage mode',
+            description: 'Where this Grid keeps its data: a Grid server or this browser',
+            icon: 'grid:database',
+            order: 350,
+            system: true, // renders in Cyberdeck → System, not Module Settings
+            render: (container) => this._renderModeSettings(container)
+        }, { owner: (grid || this.grid).moduleId }));
+    },
+
+    // Cyberdeck → System → Storage mode. The mode is chosen at boot (the
+    // transports are constructed before the engine exists), so switching is a
+    // reload with the ?standalone flag set or cleared — the same pattern
+    // profile switching uses. Each mode keeps its own profiles and data.
+    _renderModeSettings(container) {
+        container.innerHTML = '';
+        const standalone = isStandaloneRuntime();
+        const pageProtocol = globalThis.location?.protocol || '';
+        const canReachServer = pageProtocol === 'http:' || pageProtocol === 'https:';
+
+        const card = document.createElement('div');
+        card.className = 'cyb-system-card';
+        const heading = document.createElement('div');
+        heading.className = 'cyb-system-card-heading';
+        heading.textContent = 'Storage mode';
+        const status = document.createElement('div');
+        status.className = 'cyb-system-status';
+        status.textContent = standalone
+            ? 'Standalone: profiles, spaces, and files live in this browser. Multiplayer, chat, and voice are off.'
+            : 'Grid server: profiles, spaces, and files live in the server\'s data directory.';
+
+        const hint = document.createElement('div');
+        hint.className = 'cyb-hint';
+        hint.textContent = standalone && !canReachServer
+            ? 'A saved page always runs standalone: it has no address a Grid server could answer on.'
+            : 'Each mode keeps its own profiles and data. Switching reloads Grid and opens the other mode\'s profile picker; use space export/import to move worlds across.';
+
+        const actions = document.createElement('div');
+        actions.className = 'cyb-system-actions';
+        const switchTo = (enable, message) => {
+            if (typeof globalThis.confirm === 'function' && !globalThis.confirm(message)) return;
+            globalThis.location?.assign?.(standaloneModeUrl(enable));
+        };
+        if (standalone && canReachServer) {
+            const reconnect = document.createElement('button');
+            reconnect.className = 'cyb-btn cyb-btn-primary';
+            reconnect.textContent = 'Look for a Grid server';
+            reconnect.title = 'Reload and connect to a Grid server if one answers';
+            reconnect.onclick = () => switchTo(false,
+                'Look for a Grid server? Grid reloads and connects if a server answers; ' +
+                'server profiles and data are separate from your standalone ones.');
+            actions.appendChild(reconnect);
+        } else if (!standalone) {
+            const detach = document.createElement('button');
+            detach.className = 'cyb-btn';
+            detach.textContent = 'Go standalone';
+            detach.title = 'Reload without the server: run this Grid entirely in your browser';
+            detach.onclick = () => switchTo(true,
+                'Go standalone? Grid reloads and runs entirely in this browser with its own ' +
+                'profiles and data; multiplayer, chat, and voice turn off until you switch back.');
+            actions.appendChild(detach);
+        }
+
+        card.append(heading, status, hint);
+        if (actions.childElementCount > 0) card.appendChild(actions);
+        container.appendChild(card);
+        return null;
     },
 
     api: {
