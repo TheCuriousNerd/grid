@@ -183,6 +183,50 @@ export function parsePeerEndpoint(input, { defaultPort = PUBLIC_MESH_DEFAULT_POR
     };
 }
 
+// Expand an IPv6 literal to its eight 16-bit groups, resolving `::`
+// compression and any embedded dotted-quad tail.
+//
+// Classifying IPv6 by string prefix does not work, and the failure is a
+// security one rather than cosmetic: `::ffff:127.0.0.1` and
+// `0:0:0:0:0:ffff:127.0.0.1` are the same loopback address, and
+// `2001:db8::1` and `2001:0db8::1` are the same documentation address, but
+// only one spelling of each starts with the prefix a string check looks for.
+// Working from the expanded groups makes every spelling classify alike.
+function expandIpv6(value) {
+    if (isIP(value) !== 6) return null;
+    let text = value;
+    const groups = [];
+
+    // A trailing dotted quad (::ffff:127.0.0.1) becomes two groups.
+    const dotted = text.lastIndexOf(':');
+    const tail = text.slice(dotted + 1);
+    if (tail.includes('.')) {
+        if (isIP(tail) !== 4) return null;
+        const octets = tail.split('.').map(Number);
+        text = `${text.slice(0, dotted + 1)}${((octets[0] << 8) | octets[1]).toString(16)}:`
+            + `${((octets[2] << 8) | octets[3]).toString(16)}`;
+    }
+
+    const halves = text.split('::');
+    if (halves.length > 2) return null;
+    const head = halves[0] ? halves[0].split(':') : [];
+    const rest = halves.length === 2 ? (halves[1] ? halves[1].split(':') : []) : null;
+    if (rest === null) {
+        if (head.length !== 8) return null;
+        groups.push(...head.map((part) => parseInt(part, 16)));
+    } else {
+        const fill = 8 - head.length - rest.length;
+        if (fill < 0) return null;
+        groups.push(...head.map((part) => parseInt(part, 16)));
+        for (let i = 0; i < fill; i += 1) groups.push(0);
+        groups.push(...rest.map((part) => parseInt(part, 16)));
+    }
+    if (groups.length !== 8 || groups.some((group) => !Number.isInteger(group) || group < 0 || group > 0xffff)) {
+        return null;
+    }
+    return groups;
+}
+
 // Classify one IP literal. 'public' is the only class the public mesh may
 // dial; 'loopback' | 'private' route to the existing LAN/Tailscale path;
 // 'special' (unspecified, multicast, broadcast, documentation, benchmarking,
@@ -192,8 +236,15 @@ export function classifyPeerAddress(address) {
     let value = address.trim().toLowerCase();
     const zone = value.indexOf('%');
     if (zone !== -1) value = value.slice(0, zone);
-    if (value.startsWith('::ffff:') && isIP(value.slice(7)) === 4) {
-        value = value.slice(7);
+
+    // Any IPv4-mapped form, however it is spelled, is classified as the IPv4
+    // address it carries — never as an unrelated IPv6 address.
+    const groups = expandIpv6(value);
+    if (groups && groups[0] === 0 && groups[1] === 0 && groups[2] === 0
+        && groups[3] === 0 && groups[4] === 0 && groups[5] === 0xffff) {
+        value = [
+            groups[6] >> 8, groups[6] & 0xff, groups[7] >> 8, groups[7] & 0xff
+        ].join('.');
     }
 
     if (isIP(value) === 4) {
@@ -215,18 +266,23 @@ export function classifyPeerAddress(address) {
         return 'public';
     }
 
-    if (isIP(value) === 6) {
-        if (value === '::1') return 'loopback';
-        if (value === '::') return 'special';
-        if (value.startsWith('fe') && /^fe[89ab]/.test(value)) return 'private'; // link-local
-        if (value.startsWith('fc') || value.startsWith('fd')) return 'private';  // ULA
-        if (value.startsWith('ff')) return 'special';       // multicast
-        if (value.startsWith('2001:db8:') || value === '2001:db8::' || value.startsWith('2001:db8::')) {
-            return 'special';                               // documentation
-        }
-        if (value.startsWith('2002:')) return 'special';    // 6to4 embeds IPv4
-        if (value.startsWith('64:ff9b:')) return 'special'; // NAT64 embeds IPv4
-        if (value.startsWith('::')) return 'special';       // other v4-compatible forms
+    if (groups) {
+        const [a, b] = groups;
+        const allZeroExcept = (last) => groups.slice(0, 7).every((group) => group === 0)
+            && groups[7] === last;
+        if (allZeroExcept(1)) return 'loopback';            // ::1
+        if (groups.every((group) => group === 0)) return 'special'; // ::
+        // ::x.y.z.w and every other address inside ::/96 — deprecated
+        // v4-compatible forms that carry an embedded IPv4 destination.
+        if (groups.slice(0, 6).every((group) => group === 0)) return 'special';
+        if ((a & 0xff00) === 0xff00) return 'special';      // ff00::/8 multicast
+        if ((a & 0xffc0) === 0xfe80) return 'private';      // fe80::/10 link-local
+        if ((a & 0xfe00) === 0xfc00) return 'private';      // fc00::/7 ULA (incl. Tailscale)
+        if (a === 0x2002) return 'special';                 // 6to4 embeds IPv4
+        if (a === 0x0064 && b === 0xff9b) return 'special'; // NAT64 embeds IPv4
+        if (a === 0x2001 && b === 0x0db8) return 'special'; // documentation
+        if (a === 0x2001 && b === 0x0000) return 'special'; // Teredo embeds IPv4
+        if (a === 0x2001 && b >= 0x0020 && b <= 0x002f) return 'special'; // ORCHIDv2
         return 'public';
     }
 
