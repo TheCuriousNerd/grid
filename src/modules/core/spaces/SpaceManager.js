@@ -8,7 +8,8 @@ import {
     reconcileEntityPersistenceTransform
 } from '../entities/Entity.js';
 import { normalizeObjectMutationAccess } from '../permissions/PermissionManager.js';
-import { SPACE_COMPONENTS_ATTRIBUTION_ID } from './LayerHistory.js';
+import { SPACE_COMPONENTS_ATTRIBUTION_ID, isHistoryHash } from './LayerHistory.js';
+import { PACKAGE_MAX_BYTES } from './LayerHistoryPackage.js';
 import { LayerHistoryStore } from './LayerHistoryStore.js';
 import {
     WORLD_SAVE_FILE_EXTENSION,
@@ -2002,6 +2003,10 @@ export class SpaceManager {
             branch: refs?.branch ?? null,
             detached: refs?.detached === true,
             branches: refs?.branches || {},
+            // Fork lineage, so a reader can see where this layer came from and
+            // a merge can find the ID space the two sides share.
+            upstream: refs?.upstream || null,
+            remap: refs?.remap || null,
             canCommit: this.canCommitLayerHistory(layerId),
             canRevert: this.canRevertLayerToCommit(layerId)
         };
@@ -2169,6 +2174,344 @@ export class SpaceManager {
             console.warn('[Spaces] Could not record the revert commit:', error);
         }
         return true;
+    }
+
+    // --- Branches and checkout ---------------------------------------------
+    listLayerBranches(layerId = this.activeLayer) {
+        const refs = this.layerHistory.getLayerRefs(layerId);
+        return Object.entries(refs?.branches || {})
+            .map(([name, commit]) => ({
+                name,
+                commit,
+                current: !refs.detached && refs.branch === name
+            }))
+            .sort((a, b) => a.name.localeCompare(b.name));
+    }
+
+    createLayerBranch(layerId, name, fromCommit = null) {
+        if (!this.canCommitLayerHistory(layerId)) {
+            return Promise.reject(new Error('Only this layer\'s owner can branch it'));
+        }
+        return this.layerHistory.createBranch(layerId, name, fromCommit);
+    }
+
+    async deleteLayerBranch(layerId, name) {
+        if (!this.canCommitLayerHistory(layerId)) {
+            throw new Error('Only this layer\'s owner can delete its branches');
+        }
+        const dropped = await this.layerHistory.deleteBranch(layerId, name);
+        if (dropped) this.grid.modules.emit('layer-history:branches-changed', { layerId });
+        return dropped;
+    }
+
+    // Whether the live world differs from what head recorded. Checking out
+    // over unrecorded work would discard it with no way back, so this is the
+    // gate the checkout paths ask before replacing anything.
+    async hasUncommittedLayerChanges(layerId = this.activeLayer) {
+        const refs = this.layerHistory.getLayerRefs(layerId);
+        if (!refs?.head) return true;
+        const head = await this.layerHistory.readCommit(refs.head);
+        if (!head) return true;
+
+        const current = this._snapshotLayer(layerId);
+        const { treeEncoded } = await this.layerHistory.buildTree(
+            {
+                version: WORLD_SNAPSHOT_VERSION,
+                components: this._cloneComponentRecords(current.components, []),
+                entities: this._cloneJSON(current.entities || [])
+            },
+            this.layerInfo.get(layerId) || current.layerInfo || null
+        );
+        return treeEncoded.hash !== head.tree;
+    }
+
+    /**
+     * Move the layer to a branch tip or to a bare commit.
+     *
+     * Unlike a revert, this moves head rather than recording a new commit —
+     * checking out `main` and committing must extend `main`, not a chain that
+     * happens to contain it. A bare commit produces an explicitly detached
+     * head, so the next commit does not silently land on whatever branch was
+     * last current.
+     */
+    checkoutLayerHistory(layerId, target, options = {}) {
+        if (!this._acceptingWorldSaveOperations) return Promise.resolve(null);
+        return this._queueWorldRestore(
+            () => this._checkoutLayerHistoryNow(layerId, target, options)
+        );
+    }
+
+    async _checkoutLayerHistoryNow(layerId, target, { force = false } = {}) {
+        if (!this.canRevertLayerToCommit(layerId)) {
+            console.warn('[Spaces] Only the active layer owner can check out its history');
+            return { ok: false, reason: 'not-permitted' };
+        }
+
+        const refs = this.layerHistory.getLayerRefs(layerId);
+        const branchName = typeof target === 'string' && refs?.branches?.[target]
+            ? target
+            : null;
+        const commitHash = branchName ? refs.branches[branchName] : target;
+        if (!isHistoryHash(commitHash)) return { ok: false, reason: 'unknown-target' };
+        if (commitHash === refs?.head && branchName === (refs?.branch ?? null)) {
+            return { ok: true, reason: 'already-current', commit: commitHash };
+        }
+
+        if (!force && await this.hasUncommittedLayerChanges(layerId)) {
+            return { ok: false, reason: 'uncommitted-changes' };
+        }
+
+        const materialized = await this.layerHistory.materialize(commitHash);
+        if (!materialized) return { ok: false, reason: 'unreadable-commit' };
+
+        const collisions = this._historyIdCollisions(materialized.snapshot.entities, layerId);
+        if (collisions.length > 0) return { ok: false, reason: 'id-collision' };
+
+        const snapshot = this._normalizeWorldSnapshot(materialized.snapshot, layerId);
+        if (!snapshot) return { ok: false, reason: 'malformed-commit' };
+
+        if (!await this._applyAuthoritativeSnapshot(snapshot, layerId, 'layer-history-checkout')) {
+            return { ok: false, reason: 'restore-failed' };
+        }
+        await this.layerHistory.setHead(layerId, { commit: commitHash, branch: branchName });
+
+        this.grid.modules.emit('layer-history:checked-out', {
+            layerId,
+            commit: commitHash,
+            branch: branchName
+        });
+        return { ok: true, commit: commitHash, branch: branchName };
+    }
+
+    // --- Forking ------------------------------------------------------------
+    // Entity IDs are global across loaded layers and are also reserved by
+    // persisted-but-unloaded ones, which would collide the moment they load.
+    // Both are checked, because a fork's whole value is that its IDs still
+    // match its source's wherever they safely can.
+    _reservedEntityIds(exceptLayerId) {
+        const reserved = new Set();
+        for (const [layerId, ids] of this.layerEntities.entries()) {
+            if (layerId === exceptLayerId) continue;
+            for (const id of ids) reserved.add(id);
+        }
+        for (const [rawId, layer] of Object.entries(this.persistedState?.layers || {})) {
+            if (Number(rawId) === exceptLayerId) continue;
+            for (const entity of layer?.entities || []) {
+                if (entity?.id) reserved.add(entity.id);
+            }
+        }
+        return reserved;
+    }
+
+    /**
+     * Copy a layer — or a commit of one, or a layer being visited — into a new
+     * personal layer, preserving entity IDs.
+     *
+     * IDs are what lineage is made of: merge matches objects by ID, so a fork
+     * that rewrote every ID could never be merged back. Only IDs that actually
+     * collide with something already reserved are remapped, and the table that
+     * records those substitutions is persisted with the fork's refs so a later
+     * merge can translate between the two ID spaces.
+     */
+    forkLayer(sourceLayerId, options = {}) {
+        if (!this._acceptingWorldSaveOperations) return Promise.resolve(null);
+        return this._queueWorldSaveMutation(() => this._forkLayerNow(sourceLayerId, options));
+    }
+
+    async _forkLayerNow(sourceLayerId, { commit = null, name = '' } = {}) {
+        const source = await this._resolveForkSource(sourceLayerId, commit);
+        if (!source) {
+            console.warn(`[Spaces] Layer ${sourceLayerId} cannot be forked`);
+            return null;
+        }
+
+        const layerId = await this.createLayer({
+            name: String(name || '').trim() || `${source.label} (fork)`
+        });
+        if (!Number.isSafeInteger(layerId) || layerId < 0) return null;
+
+        const reserved = this._reservedEntityIds(layerId);
+        const idMap = new Map();
+        for (const entity of source.snapshot.entities || []) {
+            if (entity?.id && reserved.has(entity.id)) idMap.set(entity.id, crypto.randomUUID());
+        }
+
+        const snapshot = idMap.size === 0
+            ? source.snapshot
+            : {
+                ...source.snapshot,
+                components: this._remapDeepIds(source.snapshot.components || [], idMap),
+                entities: source.snapshot.entities.map((entity) => {
+                    const id = idMap.get(entity.id) || entity.id;
+                    const data = this._remapDeepIds(entity.data || {}, idMap);
+                    data.id = id;
+                    return { ...entity, id, data };
+                })
+            };
+
+        const normalized = this._normalizeWorldSnapshot(snapshot, layerId);
+        if (!normalized) {
+            await this.deleteLayer(layerId).catch(() => {});
+            return null;
+        }
+        await this._loadSnapshotIntoLayer(normalized, layerId);
+        await this._persistState();
+
+        const remap = idMap.size ? Object.fromEntries(idMap) : null;
+        const upstream = source.upstream;
+        try {
+            if (source.commit && !remap) {
+                // Nothing had to change, so the fork can share the source
+                // commit itself — the most exact lineage there is.
+                await this.layerHistory.adoptHistory(layerId, { commit: source.commit, upstream });
+            } else {
+                const result = await this._commitLayerNow(layerId, {
+                    message: `Forked from ${source.label}`,
+                    awaitRestore: false
+                });
+                if (result?.committed) {
+                    await this.layerHistory.setLineage(layerId, { upstream, remap });
+                }
+            }
+        } catch (error) {
+            console.warn('[Spaces] Could not record the fork\'s lineage:', error);
+        }
+
+        this.grid.modules.emit('layer-history:forked', {
+            layerId,
+            sourceLayerId,
+            commit: source.commit || null,
+            remapped: idMap.size
+        });
+        return layerId;
+    }
+
+    async _resolveForkSource(sourceLayerId, commit) {
+        // A layer being visited is a read-only source: what we fork is the
+        // signed snapshot the owner already sent us.
+        const remote = this.remoteLayerRuntimes.get(sourceLayerId);
+        if (remote) {
+            const current = this._snapshotLayer(sourceLayerId);
+            return {
+                label: remote.name || `Layer ${remote.layerId}`,
+                commit: null,
+                snapshot: {
+                    version: WORLD_SNAPSHOT_VERSION,
+                    components: this._cloneComponentRecords(current.components, []),
+                    entities: this._cloneJSON(current.entities || [])
+                },
+                upstream: {
+                    ownerPublicKey: remote.ownerPublicKey,
+                    layerId: remote.layerId,
+                    commit: null
+                }
+            };
+        }
+
+        if (!Number.isSafeInteger(sourceLayerId) || sourceLayerId < 0) return null;
+        const info = this.layerInfo.get(sourceLayerId);
+        if (!info) return null;
+        const label = info.name || `Layer ${sourceLayerId}`;
+        const upstream = {
+            ownerPublicKey: info.owner || null,
+            layerId: sourceLayerId,
+            commit: null
+        };
+
+        const refs = this.layerHistory.getLayerRefs(sourceLayerId);
+        const target = commit || refs?.head || null;
+        if (target) {
+            const materialized = await this.layerHistory.materialize(target);
+            if (materialized) {
+                return {
+                    label,
+                    commit: target,
+                    snapshot: materialized.snapshot,
+                    upstream: { ...upstream, commit: target }
+                };
+            }
+        }
+
+        const current = this._snapshotLayer(sourceLayerId);
+        return {
+            label,
+            commit: null,
+            snapshot: {
+                version: WORLD_SNAPSHOT_VERSION,
+                components: this._cloneComponentRecords(current.components, []),
+                entities: this._cloneJSON(current.entities || [])
+            },
+            upstream
+        };
+    }
+
+    // --- Packaging ----------------------------------------------------------
+    /**
+     * A portable, signed history package for a commit range.
+     *
+     * Anyone may package history they can read; only a layer's owner can apply
+     * one. What the receiver can verify is the point: each commit carries its
+     * author's signature over its own hash, so authorship survives the trip.
+     */
+    async exportLayerHistoryPackage(layerId, {
+        head = null,
+        baseCommit = null,
+        label = '',
+        embedAssets = true
+    } = {}) {
+        const refs = this.layerHistory.getLayerRefs(layerId);
+        const tip = head || refs?.head || null;
+        if (!tip) throw new Error('This layer has no history to package');
+
+        return await this.layerHistory.exportPackage({
+            layerId,
+            head: tip,
+            baseCommit,
+            label: label || this.layerInfo.get(layerId)?.name || `Layer ${layerId}`,
+            embedAssets,
+            ownerPublicKey: this.layerInfo.get(layerId)?.owner
+                || this.grid.modules.get('core.users')?.api?.getCurrentUser?.()?.publicKey
+                || null
+        });
+    }
+
+    /**
+     * Verify a package and store its objects.
+     *
+     * Importing never touches a world. It makes the packaged commits readable
+     * so the owner can diff them against their layer and apply what they want
+     * — the review flow, with authority staying exactly where it was.
+     */
+    // Read a `.grid-history` file. Bounded before parsing, because the whole
+    // point of an offline package is that it arrived from someone else.
+    async importLayerHistoryPackageFile(file) {
+        if (!file || typeof file.text !== 'function') {
+            throw new Error('Expected a layer history file');
+        }
+        if (Number.isFinite(file.size) && file.size > PACKAGE_MAX_BYTES) {
+            throw new Error('This history package is too large to read');
+        }
+        const text = await file.text();
+        if (text.length > PACKAGE_MAX_BYTES) {
+            throw new Error('This history package is too large to read');
+        }
+        let parsed;
+        try {
+            parsed = JSON.parse(text);
+        } catch {
+            throw new Error('This file is not a layer history package');
+        }
+        return await this.importLayerHistoryPackage(parsed);
+    }
+
+    async importLayerHistoryPackage(rawPackage) {
+        const result = await this.layerHistory.importPackage(rawPackage);
+        this.grid.modules.emit('layer-history:package-imported', {
+            head: result.head,
+            commits: result.commits.length,
+            missingAssets: result.missingAssets.length
+        });
+        return result;
     }
 
     // --- Applying part of a commit -----------------------------------------

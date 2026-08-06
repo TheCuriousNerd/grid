@@ -2,6 +2,11 @@ import {
     formatDiffValue,
     summarizeObjectDiff
 } from '../spaces/LayerHistoryDiff.js';
+import {
+    LAYER_HISTORY_PACKAGE_EXTENSION,
+    LAYER_HISTORY_PACKAGE_MIME,
+    packageFilename
+} from '../spaces/LayerHistoryPackage.js';
 
 /**
  * LayerHistoryWindow - the managed 'layer-history' window.
@@ -81,6 +86,10 @@ export class LayerHistoryWindow {
             'layer-history:restored',
             'layer-history:objects-applied',
             'layer-history:component-restored',
+            'layer-history:checked-out',
+            'layer-history:branches-changed',
+            'layer-history:forked',
+            'layer-history:package-imported',
             'world:replaced',
             'world-save:created',
             'layer:renamed',
@@ -243,6 +252,18 @@ export class LayerHistoryWindow {
             : 'no history yet';
         header.append(title, meta);
 
+        const upstream = refs.upstream;
+        if (upstream) {
+            const lineage = document.createElement('div');
+            lineage.className = 'glh-note';
+            lineage.textContent = `Forked from ${this._displayName(upstream.ownerPublicKey)}`
+                + `${Number.isSafeInteger(upstream.layerId) ? ` · layer ${upstream.layerId}` : ''}`
+                + `${upstream.commit ? ` · ${shortHash(upstream.commit)}` : ''}`;
+            header.appendChild(lineage);
+        }
+
+        header.appendChild(this._buildBranchBar(root, layerId, refs));
+
         if (!refs.canCommit) {
             const readOnly = document.createElement('div');
             readOnly.className = 'glh-note';
@@ -303,6 +324,161 @@ export class LayerHistoryWindow {
         form.append(input, button);
         header.append(form, status);
         return header;
+    }
+
+    /**
+     * Branch picker plus the lineage actions.
+     *
+     * Switching branches replaces the layer's objects, so a switch that would
+     * discard unrecorded work asks first rather than after. Fork and package
+     * are read-only against the source, so a visitor keeps them; only the
+     * owner sees the controls that write.
+     */
+    _buildBranchBar(root, layerId, refs) {
+        const bar = document.createElement('div');
+        bar.className = 'glh-branch-bar';
+        const api = this.spaces?.api;
+        const branches = api?.listLayerBranches?.(layerId) || [];
+
+        if (refs.head && branches.length) {
+            const picker = document.createElement('select');
+            picker.className = 'glh-select';
+            picker.setAttribute('aria-label', 'Branch');
+            picker.disabled = !refs.canRevert;
+            if (refs.detached) {
+                const detached = document.createElement('option');
+                detached.value = '';
+                detached.textContent = `detached · ${shortHash(refs.head)}`;
+                picker.appendChild(detached);
+            }
+            for (const branch of branches) {
+                const option = document.createElement('option');
+                option.value = branch.name;
+                option.textContent = branch.name;
+                if (branch.current) option.selected = true;
+                picker.appendChild(option);
+            }
+            picker.onchange = () => this._checkout(root, layerId, picker.value);
+            bar.appendChild(picker);
+        }
+
+        if (refs.canCommit && refs.head) {
+            bar.appendChild(this._smallButton('New branch', async () => {
+                const name = globalThis.prompt?.('Name the new branch', 'experiment');
+                if (!name) return;
+                try {
+                    await api?.createLayerBranch?.(layerId, name.trim());
+                } catch (error) {
+                    this._notify(error?.message || 'Could not create that branch');
+                }
+                this._refreshAll();
+            }));
+        }
+
+        bar.appendChild(this._smallButton('Fork', async () => {
+            try {
+                const forkId = await api?.forkLayer?.(layerId, {});
+                this._notify(Number.isSafeInteger(forkId) && forkId >= 0
+                    ? `Forked into layer ${forkId}`
+                    : 'Could not fork this layer');
+            } catch (error) {
+                console.warn('[UI] Fork failed:', error);
+                this._notify('Could not fork this layer');
+            }
+            this._refreshAll();
+        }));
+
+        if (refs.head) {
+            bar.appendChild(this._smallButton('Package…', () => this._exportPackage(layerId)));
+        }
+        if (refs.canRevert) {
+            bar.appendChild(this._smallButton('Import…', () => this._importPackage()));
+        }
+        return bar;
+    }
+
+    _smallButton(label, onClick) {
+        const button = document.createElement('button');
+        button.className = 'glh-btn tiny';
+        button.type = 'button';
+        button.textContent = label;
+        button.onclick = onClick;
+        return button;
+    }
+
+    async _checkout(root, layerId, target) {
+        const api = this.spaces?.api;
+        let result = await api?.checkoutLayerHistory?.(layerId, target);
+        if (result?.reason === 'uncommitted-changes') {
+            const proceed = globalThis.confirm?.(
+                'This layer has changes that are not committed. Switching discards them. Continue?'
+            );
+            if (!proceed) {
+                this._refreshAll();
+                return;
+            }
+            result = await api?.checkoutLayerHistory?.(layerId, target, { force: true });
+        }
+        if (!result?.ok) this._notify('Could not switch to that branch');
+        this._refreshAll();
+    }
+
+    async _exportPackage(layerId) {
+        try {
+            const envelope = await this.spaces?.api?.exportLayerHistoryPackage?.(layerId);
+            if (!envelope) throw new Error('nothing to package');
+            const name = this.spaces?.api?.getLayerInfo?.(layerId)?.name || `layer-${layerId}`;
+            const blob = new Blob([JSON.stringify(envelope)], { type: LAYER_HISTORY_PACKAGE_MIME });
+            const url = URL.createObjectURL(blob);
+            const anchor = document.createElement('a');
+            anchor.href = url;
+            anchor.download = packageFilename(name);
+            document.body.appendChild(anchor);
+            anchor.click();
+            anchor.remove();
+            URL.revokeObjectURL(url);
+
+            const embedded = envelope.assets.filter((asset) => asset.bytes).length;
+            this._notify(
+                `Packaged ${envelope.manifest.commits.length} commit(s)`
+                + (envelope.assets.length
+                    ? `, ${embedded}/${envelope.assets.length} assets embedded`
+                    : '')
+            );
+        } catch (error) {
+            console.warn('[UI] Could not package layer history:', error);
+            this._notify(error?.message || 'Could not package this history');
+        }
+    }
+
+    _importPackage() {
+        const input = document.createElement('input');
+        input.type = 'file';
+        input.accept = LAYER_HISTORY_PACKAGE_EXTENSION;
+        input.hidden = true;
+        const cleanup = () => input.remove();
+        input.addEventListener('cancel', cleanup, { once: true });
+        input.addEventListener('change', async () => {
+            const file = input.files?.[0] || null;
+            try {
+                if (!file) return;
+                const result = await this.spaces?.api?.importLayerHistoryPackageFile?.(file);
+                this._notify(
+                    `Imported ${result.commits.length} commit(s)`
+                    + (result.missingAssets.length
+                        ? `; ${result.missingAssets.length} asset(s) did not come with it`
+                        : '')
+                );
+            } catch (error) {
+                console.warn('[UI] Could not import a history package:', error);
+                this._notify(error?.message || 'Could not import that package');
+            } finally {
+                cleanup();
+                this._refreshAll();
+            }
+        }, { once: true });
+        document.body.appendChild(input);
+        input.click();
     }
 
     _buildCommitRow(root, layerId, refs, commit, now) {
@@ -746,6 +922,21 @@ export class LayerHistoryWindow {
             .glh-empty { padding: 10px 4px; color: #8fa0b4; font-size: 12px; }
             .glh-error { color: #ff9b9b; }
             .glh-btn.tiny { padding: 2px 7px; font-size: 11px; }
+            .glh-branch-bar {
+                display: flex;
+                flex-wrap: wrap;
+                align-items: center;
+                gap: 5px;
+            }
+            .glh-select {
+                padding: 3px 6px;
+                border-radius: 4px;
+                border: 1px solid rgba(120, 160, 200, 0.3);
+                background: rgba(10, 18, 28, 0.7);
+                color: #e8eef5;
+                font-size: 11px;
+                max-width: 160px;
+            }
             .glh-diff {
                 margin-top: 6px;
                 padding-top: 6px;

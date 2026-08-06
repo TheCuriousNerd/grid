@@ -1,9 +1,10 @@
 # Layer & Prefab Source Control
 
-Status: **Phases 1-2 implemented; phases 3-5 are design**. Personal layers have
-a durable, browsable commit history with semantic diffs, selective apply, and
-per-object/per-component revert. Fork, branch, merge, packaging, and Prefab
-parity remain designed but unbuilt, and are marked as such below.
+Status: **Phases 1-3 implemented; phases 4-5 are design**. Personal layers have
+a durable, browsable commit history with semantic diffs, selective apply,
+per-object/per-component revert, branches, ID-preserving forks, and portable
+signed packages. Merge/review and Prefab parity remain designed but unbuilt,
+and are marked as such below.
 
 Tracking issue: [#251](https://github.com/TheCuriousNerd/grid/issues/251). The
 original investigation lives in the closed draft PR #200.
@@ -81,13 +82,17 @@ Per identity, in `layer_history_<key16>.json`:
 
 ```
 { version: 1, historyVersion: 1,
-  layers: { "<layerId>": { head, branch, detached, branches: { main: hash } } },
-  retain: [{ hash }, ...] }
+  layers: { "<layerId>": { head, branch, detached, branches: { main: hash },
+                           upstream: { ownerPublicKey, layerId, commit } | null,
+                           remap: { "<originalId>": "<localId>" } | null } },
+  retain: [{ hash }, ...],
+  signatures: { "<commitHash>": "<authorSignatureHex>" } }
 ```
 
 The symbolic current branch is persisted, and a detached head is represented
 explicitly (`detached: true`, `branch: null`) rather than inferred from a
-missing field.
+missing field. `upstream` and `remap` are fork lineage; `signatures` is the
+authorship proof described under packages below.
 
 `retain` is the retention root, and it is why history survives blob GC. Blob GC
 harvests sha256-shaped `hash` fields from persisted documents — on this client
@@ -113,6 +118,10 @@ full walk, which is what lets unreachable objects become collectible again.
 | Apply selected | `spaces.api.applyLayerCommitObjects(layerId, hash, ids)`, `layer apply`, the window's checkboxes |
 | Revert one component | `spaces.api.restoreLayerObjectComponent(layerId, hash, entityId, componentId)`, the window's Revert component |
 | Revert whole world | `spaces.api.revertLayerToCommit(layerId, hash)`, `layer revert <id> <commit> --yes` |
+| Branches | `spaces.api.listLayerBranches/createLayerBranch/deleteLayerBranch`, `layer branch`, the window's picker |
+| Checkout | `spaces.api.checkoutLayerHistory(layerId, branchOrCommit, { force })`, `layer checkout` |
+| Fork | `spaces.api.forkLayer(sourceLayerId, { commit, name })`, `layer fork`, the window's Fork |
+| Package | `spaces.api.exportLayerHistoryPackage/importLayerHistoryPackage(File)`, `layer package`, the window's Package…/Import… |
 
 Committing is owner-only and identity scoped: only the owner of a personal
 layer records its history. The Plaza, visited layers, and network layers are
@@ -153,6 +162,56 @@ reinserting at the position it held in the commit when it is missing locally.
 Selective apply and component revert each record their own forward commit, and
 refuse an object that is currently loaded in another layer rather than
 duplicating an ID.
+
+### Branches, forks, and packages (Phase 3)
+
+**Branches** are named refs on the same DAG. Checkout *moves head* rather than
+recording a commit — checking out `main` and committing has to extend `main`,
+not a chain that merely contains it — and a bare commit produces an explicitly
+detached head so the next commit does not silently land on whatever branch was
+last current. Checkout refuses when the live world differs from head, because
+replacing objects would discard unrecorded work with no way back; `--force`
+(or the window's confirm) is the deliberate override. Deleting a branch
+recomputes the retention closure, which is what lets the commits only it
+reached become collectible.
+
+**Forks** preserve entity IDs. IDs are what lineage is made of — merge matches
+objects by ID — so a fork that rewrote them all could never be merged back.
+Only IDs that actually collide with something already reserved are remapped
+(checking loaded layers *and* persisted-but-unloaded ones, since those reserve
+IDs the moment they load), and the substitution table is persisted in the
+fork's ref entry so a later merge can translate between the two ID spaces.
+When nothing had to change, the fork adopts the source commit itself as its
+head — the most exact lineage there is. A layer being visited is a read-only
+fork source: what gets forked is the signed snapshot its owner already sent.
+
+**Packages** are portable `.grid-history` files carrying a commit range: the
+commit, tree, and entity objects, per-commit signatures, and optionally the
+asset bytes those objects reference. Two signatures do two different jobs, and
+conflating them is the mistake the format is shaped to avoid:
+
+- **Per-commit signatures prove authorship.** Each is the commit author's
+  signature over that commit's own content hash, kept beside the objects
+  because a signature over bytes cannot live inside those bytes. Import
+  verifies every one against the key the commit itself names and refuses the
+  whole package if any fails. A content hash alone proves only that bytes are
+  intact — anyone can assemble bytes claiming someone else's authorship. An
+  unsigned commit cannot be exported at all.
+- **The envelope signature proves delivery** — who assembled and sent this
+  file, over the exact commit set it carries. It says nothing about authorship.
+
+Import verifies, in order and fail-closed: every object's bytes hash to the key
+it is filed under; every commit is signed by the author it names; the manifest
+matches what the objects actually contain. Nothing is written until all three
+pass, and importing never touches a world — it makes the commits *readable* so
+the owner can diff and apply what they want, with authority unchanged.
+
+Assets are embedded as bytes rather than as a capability: Grid's blob upload
+path already verifies bytes against the hash they claim, so an embedded asset
+cannot lie about what it is, and a source-space-bound share capability would
+not survive being stripped from canonical history anyway. Assets past the byte
+budget are named but not embedded, and import reports them as missing rather
+than pretending they arrived.
 
 ### Correctness properties this implementation holds to
 
@@ -206,16 +265,6 @@ a reload both come back pointing at the same layer.
 The phases below are unchanged design from #251. They are listed here so the
 gap between this document and the runtime stays explicit.
 
-**Phase 3 — fork, branches, packaging.** Named branch creation/checkout on the
-existing refs schema. ID-preserving forks that remap only live collisions and
-persist the remap table (merge-base computation must run in original-ID space,
-so blind remapping is not an option). Portable signed history envelopes:
-offline packages must cryptographically authenticate authorship, since a
-content hash alone does not prove who authored it, and packaged component or
-module assets need embedded bytes or a signed package-specific transfer
-capability the upload path accepts — existing source-space-bound share
-capabilities are insufficient once stripped from canonical history.
-
 **Phase 4 — merge and review.** Merge-base, three-way merge across entities,
 space-level components, and mutable tree metadata (not only entity hashes),
 explicit conflict handling, and packaged-proposal review where only the layer
@@ -239,6 +288,7 @@ and retention policy first.
 |---|---|
 | `src/modules/core/spaces/LayerHistory.js` | Canonical form, hashing, object shapes, tree comparison |
 | `src/modules/core/spaces/LayerHistoryDiff.js` | Semantic object/component/property diffs (pure) |
+| `src/modules/core/spaces/LayerHistoryPackage.js` | Portable package format, manifest, and structural validation |
 | `src/modules/core/spaces/LayerHistoryStore.js` | Blob-backed object store, refs document, commit writer, diffs, materialize, retention |
 | `src/modules/core/spaces/SpaceManager.js` | Attribution, commit/revert operations, the authoritative snapshot path |
 | `src/modules/core/spaces/index.js` | `core.spaces` API, `layer` console subcommands, `files:gc-keep` contributor |
