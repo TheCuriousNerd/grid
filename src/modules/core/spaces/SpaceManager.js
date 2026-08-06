@@ -2019,6 +2019,27 @@ export class SpaceManager {
         return this.layerHistory.summarizeCommit(commitHash);
     }
 
+    // Semantic per-object changes one commit introduced, relative to its first
+    // parent unless another base is named.
+    diffLayerCommit(commitHash, baseHash = undefined) {
+        return this.layerHistory.diffCommit(commitHash, baseHash);
+    }
+
+    // What applying a commit to the live layer would do, phrased in that
+    // direction: `added` would come back, `removed` would be deleted.
+    diffLayerAgainstCommit(layerId, commitHash) {
+        const current = this._snapshotLayer(layerId);
+        return this.layerHistory.diffSnapshotToCommit(
+            {
+                version: WORLD_SNAPSHOT_VERSION,
+                components: this._cloneComponentRecords(current.components, []),
+                entities: this._cloneJSON(current.entities || [])
+            },
+            this.layerInfo.get(layerId) || current.layerInfo || null,
+            commitHash
+        );
+    }
+
     commitLayer(layerId = this.activeLayer, options = {}) {
         if (!this._acceptingWorldSaveOperations) return Promise.resolve(null);
         return this._queueWorldSaveMutation(() => this._commitLayerNow(layerId, options));
@@ -2146,6 +2167,203 @@ export class SpaceManager {
             // The world is already the reverted one and persisted; a failed
             // follow-up commit is a history gap, not a lost world.
             console.warn('[Spaces] Could not record the revert commit:', error);
+        }
+        return true;
+    }
+
+    // --- Applying part of a commit -----------------------------------------
+    // One authored object change, applied exactly the way an owner's own edit
+    // is: apply locally (live or cold), then broadcast it as a signed delta.
+    // The broadcast helper also records the attribution.
+    async _applyAuthoredObjectDelta(layerId, action, payload) {
+        const ownerPublicKey = this.layerInfo.get(layerId)?.owner || null;
+        if (!ownerPublicKey) return false;
+
+        const applied = this.layerEntities.has(layerId)
+            ? await this._applyDeltaLive({ action, ...payload }, layerId)
+            : this._applyDeltaCold({ action, ...payload }, layerId);
+        if (!applied) return false;
+
+        this._broadcastEntityDelta(action, payload, {
+            context: 'layer',
+            ownerPublicKey,
+            layerId
+        });
+        return true;
+    }
+
+    // Restoring one object replaces it outright rather than patching it.
+    // `_applyEntityPropertyPatch` is the replication allow-list; a historical
+    // object must come back with the complete authored payload it was stored
+    // with, including fields replication never carries.
+    async _replaceLayerObject(layerId, serialized) {
+        if (!serialized?.id || !serialized.type) return false;
+        if (this.layerEntities.get(layerId)?.has(serialized.id)) {
+            const removed = await this._applyAuthoredObjectDelta(layerId, 'remove', {
+                entityId: serialized.id
+            });
+            if (!removed) return false;
+        }
+        return await this._applyAuthoredObjectDelta(layerId, 'spawn', {
+            entity: this._cloneJSON(serialized)
+        });
+    }
+
+    _serializedLayerEntity(layerId, entityId) {
+        const entity = this.grid.modules.get('core.entities')?.api?.get?.(entityId);
+        if (entity && this.layerEntities.get(layerId)?.has(entityId)) {
+            return this._serializeEntity(entity);
+        }
+        const persisted = this._getPersistedLayerSnapshot(layerId);
+        const stored = (persisted?.entities || []).find((entry) => entry?.id === entityId);
+        return stored ? this._cloneJSON(stored) : null;
+    }
+
+    /**
+     * Apply the selected objects from a commit to the live layer.
+     *
+     * This is one mechanism for three user-facing actions: reverting a single
+     * object, reverting one component (through a merged record), and the
+     * review flow's "apply selected". An object the commit does not contain is
+     * removed, which is what makes the checkbox next to a "would be removed"
+     * row mean what it says.
+     */
+    applyLayerCommitObjects(layerId, commitHash, entityIds) {
+        if (!this._acceptingWorldSaveOperations) return Promise.resolve(null);
+        return this._queueWorldRestore(
+            () => this._applyLayerCommitObjectsNow(layerId, commitHash, entityIds)
+        );
+    }
+
+    async _applyLayerCommitObjectsNow(layerId, commitHash, entityIds) {
+        if (!this.canRevertLayerToCommit(layerId)) {
+            console.warn('[Spaces] Only the active layer owner can apply commit objects to it');
+            return null;
+        }
+
+        const selected = [...new Set(
+            (Array.isArray(entityIds) ? entityIds : [entityIds])
+                .filter((id) => typeof id === 'string' && id)
+        )];
+        if (!selected.length) return { applied: [], removed: [], failed: [] };
+
+        const result = { applied: [], removed: [], failed: [] };
+        for (const entityId of selected) {
+            let stored = null;
+            try {
+                stored = await this.layerHistory.readEntityAt(commitHash, entityId);
+            } catch (error) {
+                console.warn(`[Spaces] Could not read '${entityId}' at ${commitHash}:`, error);
+                result.failed.push(entityId);
+                continue;
+            }
+
+            if (!stored) {
+                // Absent at that commit means applying it removes the object.
+                if (!this.layerEntities.get(layerId)?.has(entityId)) continue;
+                const removed = await this._applyAuthoredObjectDelta(layerId, 'remove', { entityId });
+                (removed ? result.removed : result.failed).push(entityId);
+                continue;
+            }
+
+            if (this._historyIdCollisions([stored], layerId).length > 0) {
+                console.warn(`[Spaces] Object '${entityId}' is loaded in another layer; skipping`);
+                result.failed.push(entityId);
+                continue;
+            }
+            const replaced = await this._replaceLayerObject(layerId, stored);
+            (replaced ? result.applied : result.failed).push(entityId);
+        }
+
+        const changed = result.applied.length + result.removed.length;
+        if (changed > 0) {
+            this.grid.modules.emit('layer-history:objects-applied', {
+                layerId,
+                commit: commitHash,
+                applied: [...result.applied],
+                removed: [...result.removed]
+            });
+            try {
+                await this._commitLayerNow(layerId, {
+                    message: `Applied ${changed} object${changed === 1 ? '' : 's'} `
+                        + `from ${commitHash.slice(0, 8)}`,
+                    awaitRestore: false
+                });
+            } catch (error) {
+                console.warn('[Spaces] Could not record the selective-apply commit:', error);
+            }
+        }
+        return result;
+    }
+
+    /**
+     * Revert one component of one object to how a commit stored it, leaving
+     * the rest of the live object alone. A component absent at that commit is
+     * removed; one that is present but missing locally is reinserted at the
+     * position it held there, because component order is authored data.
+     */
+    restoreLayerObjectComponent(layerId, commitHash, entityId, componentId) {
+        if (!this._acceptingWorldSaveOperations) return Promise.resolve(false);
+        return this._queueWorldRestore(
+            () => this._restoreLayerObjectComponentNow(layerId, commitHash, entityId, componentId)
+        );
+    }
+
+    async _restoreLayerObjectComponentNow(layerId, commitHash, entityId, componentId) {
+        if (!this.canRevertLayerToCommit(layerId)) {
+            console.warn('[Spaces] Only the active layer owner can revert one of its components');
+            return false;
+        }
+
+        const live = this._serializedLayerEntity(layerId, entityId);
+        if (!live) return false;
+
+        let stored = null;
+        try {
+            stored = await this.layerHistory.readEntityAt(commitHash, entityId);
+        } catch (error) {
+            console.warn(`[Spaces] Could not read '${entityId}' at ${commitHash}:`, error);
+            return false;
+        }
+        if (!stored) return false;
+
+        const storedComponents = Array.isArray(stored.data?.components) ? stored.data.components : [];
+        const storedIndex = storedComponents.findIndex((record) => record?.id === componentId);
+        const components = Array.isArray(live.data?.components)
+            ? this._cloneJSON(live.data.components)
+            : [];
+        const liveIndex = components.findIndex((record) => record?.id === componentId);
+
+        if (storedIndex < 0 && liveIndex < 0) return false;
+        if (storedIndex < 0) components.splice(liveIndex, 1);
+        else if (liveIndex >= 0) components[liveIndex] = this._cloneJSON(storedComponents[storedIndex]);
+        else {
+            components.splice(
+                Math.min(storedIndex, components.length),
+                0,
+                this._cloneJSON(storedComponents[storedIndex])
+            );
+        }
+
+        const replaced = await this._replaceLayerObject(layerId, {
+            ...live,
+            data: { ...live.data, components }
+        });
+        if (!replaced) return false;
+
+        this.grid.modules.emit('layer-history:component-restored', {
+            layerId,
+            commit: commitHash,
+            entityId,
+            componentId
+        });
+        try {
+            await this._commitLayerNow(layerId, {
+                message: `Reverted a component of ${entityId.slice(0, 8)} to ${commitHash.slice(0, 8)}`,
+                awaitRestore: false
+            });
+        } catch (error) {
+            console.warn('[Spaces] Could not record the component revert commit:', error);
         }
         return true;
     }

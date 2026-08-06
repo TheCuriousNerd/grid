@@ -1,8 +1,9 @@
 # Layer & Prefab Source Control
 
-Status: **Phase 1 implemented; phases 2-5 are design**. Personal layers now have
-a durable, browsable commit history. Diff, fork, branch, merge, packaging, and
-Prefab parity remain designed but unbuilt, and are marked as such below.
+Status: **Phases 1-2 implemented; phases 3-5 are design**. Personal layers have
+a durable, browsable commit history with semantic diffs, selective apply, and
+per-object/per-component revert. Fork, branch, merge, packaging, and Prefab
+parity remain designed but unbuilt, and are marked as such below.
 
 Tracking issue: [#251](https://github.com/TheCuriousNerd/grid/issues/251). The
 original investigation lives in the closed draft PR #200.
@@ -108,12 +109,50 @@ full walk, which is what lets unreachable objects become collectible again.
 | Checkpoint | Automatic on world-save creation; an ordinary commit flagged `checkpoint` |
 | History | `spaces.api.listLayerCommits(layerId)`, `layer history`, the history window |
 | Change summary | `spaces.api.summarizeLayerCommit(hash)` — added/removed/changed objects plus space-component and layer-metadata flags |
+| Semantic diff | `spaces.api.diffLayerCommit(hash, base?)` and `diffLayerAgainstCommit(layerId, hash)`, `layer diff`, the window's Show changes |
+| Apply selected | `spaces.api.applyLayerCommitObjects(layerId, hash, ids)`, `layer apply`, the window's checkboxes |
+| Revert one component | `spaces.api.restoreLayerObjectComponent(layerId, hash, entityId, componentId)`, the window's Revert component |
 | Revert whole world | `spaces.api.revertLayerToCommit(layerId, hash)`, `layer revert <id> <commit> --yes` |
 
 Committing is owner-only and identity scoped: only the owner of a personal
 layer records its history. The Plaza, visited layers, and network layers are
-out of scope. Reverting is restricted exactly as restoring a world save is —
-the active layer's owner, holding `space:restore`.
+out of scope. Reverting, applying, and per-component revert are restricted
+exactly as restoring a world save is — the active layer's owner, holding
+`space:restore`.
+
+### Diff and selective apply (Phase 2)
+
+`spaces/LayerHistoryDiff.js` turns a hash difference into words a reviewer can
+act on. It is pure and unit tested; loading the blobs behind a changed hash is
+the store's job and rendering is the window's.
+
+- A changed transform is **one** change ("Moved"), not nine scalar rows.
+- Components are matched by their stable component id rather than by array
+  position, so a pure reorder is reported as its own change instead of as every
+  component having moved.
+- Property trees diff to dotted leaf paths (`color.r`), bounded in depth and
+  count — a diff is read, not replayed.
+- Arrays compare whole, because authored order is content.
+
+A live diff is computed in the direction the reader acts in: `added` are
+objects applying would bring back, `removed` are ones it would delete,
+`changed` are ones it would overwrite. That is what makes a checkbox next to a
+row mean what it says. Building the live tree hashes the world but writes
+nothing.
+
+**Applying is per-object, not per-world.** Each selected object is applied as an
+ordinary signed `layer-entity` delta through the same path an owner's own edit
+takes — visitors do not receive a whole-world replacement because one object
+changed. A restored object is *replaced* (remove + spawn with the stored
+record) rather than property-patched, because `_applyEntityPropertyPatch` is
+the replication allow-list and a historical object must come back with the
+complete authored payload it was stored with. Reverting one component merges
+that single record into the live object and replaces it the same way,
+reinserting at the position it held in the commit when it is missing locally.
+
+Selective apply and component revert each record their own forward commit, and
+refuse an object that is currently loaded in another layer rather than
+duplicating an ID.
 
 ### Correctness properties this implementation holds to
 
@@ -167,11 +206,6 @@ a reload both come back pointing at the same layer.
 The phases below are unchanged design from #251. They are listed here so the
 gap between this document and the runtime stays explicit.
 
-**Phase 2 — diff and selective apply.** Semantic per-object/per-component
-diffs rendered as human-readable changes rather than raw JSON; apply-selected
-from a proposed tree; per-object and per-component revert by re-applying a
-historical entity blob as an ordinary delta.
-
 **Phase 3 — fork, branches, packaging.** Named branch creation/checkout on the
 existing refs schema. ID-preserving forks that remap only live collisions and
 persist the remap table (merge-base computation must run in original-ID space,
@@ -204,7 +238,8 @@ and retention policy first.
 | File | Role |
 |---|---|
 | `src/modules/core/spaces/LayerHistory.js` | Canonical form, hashing, object shapes, tree comparison |
-| `src/modules/core/spaces/LayerHistoryStore.js` | Blob-backed object store, refs document, commit writer, materialize, retention |
+| `src/modules/core/spaces/LayerHistoryDiff.js` | Semantic object/component/property diffs (pure) |
+| `src/modules/core/spaces/LayerHistoryStore.js` | Blob-backed object store, refs document, commit writer, diffs, materialize, retention |
 | `src/modules/core/spaces/SpaceManager.js` | Attribution, commit/revert operations, the authoritative snapshot path |
 | `src/modules/core/spaces/index.js` | `core.spaces` API, `layer` console subcommands, `files:gc-keep` contributor |
 | `src/modules/core/ui/LayerHistoryWindow.js` | The managed `layer-history` window |
