@@ -15,10 +15,16 @@ const LEVELS = Object.freeze({
     debug: { label: 'Debug', badge: 'DEBUG', color: '#b6a2ff' },
     warn: { label: 'Warnings', badge: 'WARN', color: '#ffbd66' },
     error: { label: 'Errors', badge: 'ERROR', color: '#ff7272' },
-    command: { label: 'Commands', badge: 'CMD', color: '#91a0b5' }
+    command: { label: 'Command output', badge: 'CMD', color: '#91a0b5' }
 });
 
-const FILTER_LEVELS = Object.freeze(Object.keys(LEVELS));
+// Levels describe severity; the command filter describes provenance. An entry
+// produced by a command is pinned by the command filter *in addition to* its
+// own level, so a transcript stays readable with every level switched off and
+// a failing command still surfaces for anyone watching Errors only.
+const LEVEL_FILTERS = Object.freeze(['log', 'info', 'debug', 'warn', 'error']);
+const COMMAND_FILTER = 'command';
+const FILTER_LEVELS = Object.freeze([...LEVEL_FILTERS, COMMAND_FILTER]);
 
 export class ConsoleManager {
     // Live module lookups (never cached): hot-swapped modules are always current.
@@ -35,6 +41,8 @@ export class ConsoleManager {
         this.nextEntryId = 1;
         this.nextTabId = 1;
         this.maxLines = 500;
+        // Depth, not a flag: a command may run another command.
+        this._commandDepth = 0;
 
         this.views = new Set();
         this._registeredWindowManager = null;
@@ -121,11 +129,17 @@ export class ConsoleManager {
             activeTabId: this.activeTabId,
             nextEntryId: this.nextEntryId,
             nextTabId: this.nextTabId,
+            // 'mod reload core.console' captures state mid-command. The
+            // replacement inherits the depth so the rest of that command's
+            // output is still attributed to it; the frames holding the depth
+            // live on this instance and release it forward from executeCommand.
+            commandDepth: this._commandDepth,
             desktopOpen: !!this._findWindow({ desktopOnly: true })
         };
     }
 
     dispose() {
+        this._disposed = true;
         this.restoreConsole();
 
         const input = this.grid.modules.get('core.input');
@@ -154,8 +168,16 @@ export class ConsoleManager {
                 level: LEVELS[entry.level] ? entry.level : 'log',
                 message: entry.message,
                 color: entry.color || null,
+                source: entry.source === 'command' ? 'command' : null,
                 timestamp: Number.isFinite(entry.timestamp) ? entry.timestamp : Date.now()
             }));
+
+        // Clamped: a corrupted carry-over must not pin every later log as
+        // command output, and the depth is released by the disposed instance.
+        const carriedDepth = Number.isFinite(previousState?.commandDepth)
+            ? previousState.commandDepth
+            : 0;
+        this._commandDepth = Math.min(Math.max(0, Math.trunc(carriedDepth)), 8);
 
         const highestEntryId = this.entries.reduce((max, entry) => Math.max(max, entry.id), 0);
         this.nextEntryId = Math.max(previousState?.nextEntryId || 1, highestEntryId + 1);
@@ -455,6 +477,13 @@ export class ConsoleManager {
                 padding:2px 4px 7px; color:#8e99aa; font-size:10px; font-weight:700;
                 letter-spacing:.08em; text-transform:uppercase;
             }
+            .dev-console-filter-heading-split {
+                margin-top:6px; padding-top:8px;
+                border-top:1px solid rgba(255,255,255,0.11);
+            }
+            .dev-console-filter-hint {
+                padding:2px 7px 3px; color:#727d8f; font-size:10px; line-height:1.45;
+            }
             .dev-console-filter-actions { display:flex; gap:4px; }
             .dev-console-filter-action {
                 border:0; border-radius:4px; padding:2px 5px; background:rgba(255,255,255,0.06);
@@ -503,6 +532,13 @@ export class ConsoleManager {
                 white-space:pre-wrap; overflow-wrap:anywhere;
             }
             .dev-console-line:hover { background:rgba(255,255,255,0.035); }
+            .dev-console-line-from-command {
+                background:rgba(129,140,248,0.05);
+                box-shadow:inset 2px 0 0 rgba(129,140,248,0.55);
+            }
+            .dev-console-line-from-command:hover { background:rgba(129,140,248,0.1); }
+            .dev-console-line-echo { border-top:1px solid rgba(255,255,255,0.06); }
+            .dev-console-line-echo .dev-console-message { color:#e7ebf2; font-weight:600; }
             .dev-console-time { color:#586174; font-variant-numeric:tabular-nums; user-select:none; }
             .dev-console-badge { font-size:10px; font-weight:700; letter-spacing:.03em; user-select:none; }
             .dev-console-message { min-width:0; }
@@ -604,7 +640,7 @@ export class ConsoleManager {
         } else if (event.key === 'Enter') {
             const command = input.value.trim();
             if (!command) return;
-            this.log(`> ${command}`, LEVELS.command.color, 'command');
+            this.log(`> ${command}`, LEVELS.command.color, 'command', 'command');
             tab.history.push(command);
             tab.historyIndex = tab.history.length;
             tab.draft = '';
@@ -910,31 +946,72 @@ export class ConsoleManager {
         const tab = this._activeTab();
         if (!tab) return;
 
-        const count = tab.filters.size;
-        filterButton.textContent = count === FILTER_LEVELS.length
-            ? 'Filters'
-            : `Filters ${count}/${FILTER_LEVELS.length}`;
-        filterButton.title = count === FILTER_LEVELS.length
-            ? 'Filter console output'
-            : `${count} of ${FILTER_LEVELS.length} output types visible`;
+        const levelCount = LEVEL_FILTERS.filter((level) => tab.filters.has(level)).length;
+        const commandsOn = tab.filters.has(COMMAND_FILTER);
+        if (levelCount === LEVEL_FILTERS.length && commandsOn) {
+            filterButton.textContent = 'Filters';
+            filterButton.title = 'Filter console output';
+        } else if (!levelCount && commandsOn) {
+            filterButton.textContent = 'Commands only';
+            filterButton.title = 'Only command output is shown';
+        } else {
+            const count = levelCount + (commandsOn ? 1 : 0);
+            filterButton.textContent = `Filters ${count}/${FILTER_LEVELS.length}`;
+            filterButton.title = `${count} of ${FILTER_LEVELS.length} output types visible`;
+        }
 
         const wasHidden = filterMenu.hidden;
         filterMenu.innerHTML = '';
 
+        const toggle = (key) => {
+            if (tab.filters.has(key)) tab.filters.delete(key);
+            else tab.filters.add(key);
+            this._syncViews({ scrollToBottom: true, preserveFilterMenu: true });
+        };
+
+        const buildOption = (key, { label, hint } = {}) => {
+            const meta = LEVELS[key];
+            const option = document.createElement('button');
+            option.className = 'dev-console-filter-option';
+            option.type = 'button';
+            option.setAttribute('aria-pressed', String(tab.filters.has(key)));
+
+            const check = document.createElement('span');
+            check.className = 'dev-console-filter-check';
+            check.textContent = tab.filters.has(key) ? '✓' : '';
+            const text = document.createElement('span');
+            text.textContent = label || meta.label;
+            if (hint) text.title = hint;
+            const dot = document.createElement('span');
+            dot.className = 'dev-console-level-dot';
+            dot.style.background = meta.color;
+
+            option.append(check, text, dot);
+            option.addEventListener('click', () => toggle(key));
+            return option;
+        };
+
         const heading = document.createElement('div');
         heading.className = 'dev-console-filter-heading';
         const label = document.createElement('span');
-        label.textContent = 'Output types';
+        label.textContent = 'Log types';
         const actions = document.createElement('div');
         actions.className = 'dev-console-filter-actions';
 
-        for (const [text, levels] of [['All', FILTER_LEVELS], ['None', []]]) {
+        // These presets move the level rows only. Command output has its own
+        // switch below, so 'None' leaves a clean command transcript behind.
+        for (const [text, levels] of [['All', LEVEL_FILTERS], ['None', []]]) {
             const action = document.createElement('button');
             action.className = 'dev-console-filter-action';
             action.type = 'button';
             action.textContent = text;
+            action.title = text === 'None'
+                ? 'Hide every log type (command output keeps its own switch)'
+                : 'Show every log type';
             action.addEventListener('click', () => {
-                tab.filters = new Set(levels);
+                const filters = new Set(levels);
+                if (tab.filters.has(COMMAND_FILTER)) filters.add(COMMAND_FILTER);
+                tab.filters = filters;
                 this._syncViews({ scrollToBottom: true, preserveFilterMenu: true });
             });
             actions.appendChild(action);
@@ -942,30 +1019,23 @@ export class ConsoleManager {
         heading.append(label, actions);
         filterMenu.appendChild(heading);
 
-        for (const level of FILTER_LEVELS) {
-            const meta = LEVELS[level];
-            const option = document.createElement('button');
-            option.className = 'dev-console-filter-option';
-            option.type = 'button';
-            option.setAttribute('aria-pressed', String(tab.filters.has(level)));
+        for (const level of LEVEL_FILTERS) filterMenu.appendChild(buildOption(level));
 
-            const check = document.createElement('span');
-            check.className = 'dev-console-filter-check';
-            check.textContent = tab.filters.has(level) ? '✓' : '';
-            const text = document.createElement('span');
-            text.textContent = meta.label;
-            const dot = document.createElement('span');
-            dot.className = 'dev-console-level-dot';
-            dot.style.background = meta.color;
+        const commandHeading = document.createElement('div');
+        commandHeading.className = 'dev-console-filter-heading dev-console-filter-heading-split';
+        commandHeading.textContent = 'Commands';
+        filterMenu.appendChild(commandHeading);
+        filterMenu.appendChild(buildOption(COMMAND_FILTER, {
+            label: 'Command output',
+            hint: 'Commands you type and everything they print'
+        }));
 
-            option.append(check, text, dot);
-            option.addEventListener('click', () => {
-                if (tab.filters.has(level)) tab.filters.delete(level);
-                else tab.filters.add(level);
-                this._syncViews({ scrollToBottom: true, preserveFilterMenu: true });
-            });
-            filterMenu.appendChild(option);
-        }
+        const hint = document.createElement('div');
+        hint.className = 'dev-console-filter-hint';
+        hint.textContent = commandsOn
+            ? 'Stays visible even when every log type above is hidden.'
+            : 'Off: command output is filtered by its log type instead.';
+        filterMenu.appendChild(hint);
 
         filterMenu.hidden = wasHidden;
         filterButton.setAttribute('aria-expanded', String(!wasHidden));
@@ -998,7 +1068,7 @@ export class ConsoleManager {
                 ? `No output matches “${tab.searchQuery.trim()}”.`
                 : tab.filters.size
                 ? 'No matching output in this tab.'
-                : 'All output types are hidden. Open Filters to select one.';
+                : 'All log types and command output are hidden. Open Filters to select one.';
             fragment.appendChild(empty);
         }
         output.appendChild(fragment);
@@ -1006,7 +1076,8 @@ export class ConsoleManager {
     }
 
     _entryVisible(entry, tab = this._activeTab()) {
-        if (!tab || entry.id <= tab.clearedThrough || !tab.filters.has(entry.level)) return false;
+        if (!tab || entry.id <= tab.clearedThrough) return false;
+        if (!this._entryPassesFilters(entry, tab)) return false;
         const query = tab.searchQuery.trim().toLocaleLowerCase();
         if (!query) return true;
         const meta = LEVELS[entry.level] || LEVELS.log;
@@ -1015,10 +1086,22 @@ export class ConsoleManager {
             .includes(query);
     }
 
+    _entryPassesFilters(entry, tab) {
+        if (this._isCommandEntry(entry) && tab.filters.has(COMMAND_FILTER)) return true;
+        return entry.level !== COMMAND_FILTER && tab.filters.has(entry.level);
+    }
+
+    _isCommandEntry(entry) {
+        return entry?.source === 'command' || entry?.level === COMMAND_FILTER;
+    }
+
     _createLine(entry) {
         const meta = LEVELS[entry.level] || LEVELS.log;
+        const isCommand = this._isCommandEntry(entry);
         const line = document.createElement('div');
         line.className = `dev-console-line dev-console-line-${entry.level}`;
+        if (isCommand) line.classList.add('dev-console-line-from-command');
+        if (entry.level === COMMAND_FILTER) line.classList.add('dev-console-line-echo');
         line.dataset.entryId = String(entry.id);
 
         const time = document.createElement('span');
@@ -1030,9 +1113,17 @@ export class ConsoleManager {
             second: '2-digit'
         });
 
+        // A command reply is already marked by its accent gutter, so repeating
+        // an informational badge down every row of a listing is noise — that
+        // covers INFO and DEBUG too, since a help listing renders its category
+        // headings at info level. Warnings and errors keep their badge because
+        // severity still matters inside command output.
+        const mutedBadge = isCommand
+            && entry.level !== COMMAND_FILTER
+            && !['warn', 'error'].includes(entry.level);
         const badge = document.createElement('span');
         badge.className = 'dev-console-badge';
-        badge.textContent = meta.badge;
+        badge.textContent = mutedBadge ? '' : meta.badge;
         badge.style.color = meta.color;
 
         const message = document.createElement('span');
@@ -1067,13 +1158,24 @@ export class ConsoleManager {
         if (output) output.scrollTop = output.scrollHeight;
     }
 
-    log(message, color = null, level = 'log') {
+    // `source` is normally inferred: anything logged while a command runs —
+    // including console.* a command triggers indirectly — is its output. The
+    // window spans the command's awaits, because a command's own result
+    // usually lands after one; a browser has no async context to narrow it
+    // with, so unrelated traffic arriving mid-await is attributed too. That
+    // stays safe only because the command filter is additive: an entry it
+    // over-claims is still shown by its own level.
+    log(message, color = null, level = 'log', source = undefined) {
         level = LEVELS[level] ? level : 'log';
+        const resolvedSource = source === undefined
+            ? (this._commandDepth > 0 ? 'command' : null)
+            : (source === 'command' ? 'command' : null);
         const entry = {
             id: this.nextEntryId++,
             level,
             message: String(message),
             color,
+            source: resolvedSource,
             timestamp: Date.now()
         };
         this.entries.push(entry);
@@ -1432,26 +1534,19 @@ export class ConsoleManager {
                 this.log(`No help found for '${requested}'.`, '#ff7272', 'error');
                 return;
             }
-
-            const { name, command } = resolved;
-            this.log(`${name}: ${command.help}`, '#67d8ef', 'info');
-            this.log(`  Category: ${command.category}`, '#cbd5e1', 'log');
-            this.log(`  Usage: ${command.usage}`, '#cbd5e1', 'log');
-            if (command.aliases.length) {
-                this.log(`  Aliases: ${command.aliases.join(', ')}`, '#cbd5e1', 'log');
-            }
-            if (command.examples.length) {
-                this.log('  Examples:', '#cbd5e1', 'log');
-                for (const example of command.examples) {
-                    this.log(`    ${example}`, '#cbd5e1', 'log');
-                }
-            }
+            this._showCommandDetail(resolved);
             return;
         }
 
-        this.log("Available commands (use 'help <command>' for details):", '#67d8ef', 'info');
+        this._showCommandIndex();
+    }
+
+    // The console is monospace, so padded columns line up: names, then
+    // aliases, then descriptions, read as a table instead of a ragged list.
+    _showCommandIndex() {
+        const commands = [...this.commands.values()];
         const byCategory = new Map();
-        for (const command of this.commands.values()) {
+        for (const command of commands) {
             if (!byCategory.has(command.category)) byCategory.set(command.category, []);
             byCategory.get(command.category).push(command);
         }
@@ -1464,13 +1559,58 @@ export class ConsoleManager {
             if (b === 'Other') return -1;
             return a.localeCompare(b);
         });
+
+        const aliasText = (command) => command.aliases.join(' ');
+        const columnWidth = (pick, cap) =>
+            Math.min(cap, commands.reduce((width, command) => Math.max(width, pick(command).length), 0));
+        let nameWidth = columnWidth((command) => command.name, 20);
+        let aliasWidth = columnWidth(aliasText, 16);
+        // The column header only appears when something has an alias; widen
+        // the columns to fit it so the header and the rows stay aligned.
+        if (aliasWidth) {
+            nameWidth = Math.max(nameWidth, 'command'.length);
+            aliasWidth = Math.max(aliasWidth, 'aliases'.length);
+        }
+
+        this.log(
+            `${commands.length} ${commands.length === 1 ? 'command' : 'commands'} in `
+            + `${categories.length} ${categories.length === 1 ? 'category' : 'categories'}`
+            + " · 'help <name>' for details · Tab completes names",
+            '#67d8ef',
+            'info'
+        );
+
+        if (aliasWidth) {
+            this.log(
+                `  ${'command'.padEnd(nameWidth)}  ${'aliases'.padEnd(aliasWidth)}  description`,
+                '#727d8f',
+                'log'
+            );
+        }
+
         for (const category of categories) {
-            this.log(`${category}:`, '#b6a2ff', 'info');
-            const commands = byCategory.get(category).sort((a, b) => a.name.localeCompare(b.name));
-            for (const command of commands) {
-                const aliases = command.aliases.length ? ` (${command.aliases.join(', ')})` : '';
-                this.log(`  ${command.name}${aliases}: ${command.help}`, '#cbd5e1', 'log');
+            this.log(category, '#b6a2ff', 'info');
+            const sorted = byCategory.get(category).sort((a, b) => a.name.localeCompare(b.name));
+            for (const command of sorted) {
+                const columns = [command.name.padEnd(nameWidth)];
+                if (aliasWidth) columns.push(aliasText(command).padEnd(aliasWidth));
+                this.log(`  ${columns.join('  ')}  ${command.help}`, '#cbd5e1', 'log');
             }
+        }
+    }
+
+    _showCommandDetail({ name, command }) {
+        const labelWidth = 8;
+        const detail = (label, value) =>
+            this.log(`  ${label.padEnd(labelWidth)}  ${value}`, '#cbd5e1', 'log');
+
+        this.log(`${name} — ${command.help}`, '#67d8ef', 'info');
+        detail('Usage', command.usage);
+        detail('Category', command.category);
+        if (command.aliases.length) detail('Aliases', command.aliases.join(', '));
+        if (command.owner) detail('Module', command.owner);
+        for (const [index, example] of command.examples.entries()) {
+            detail(index === 0 ? 'Examples' : '', example);
         }
     }
 
@@ -1693,28 +1833,43 @@ export class ConsoleManager {
     }
 
     async executeCommand(input) {
-        let parts;
+        // Everything logged inside this window — parse errors, the callback's
+        // own output, and whatever it logs while awaiting — is command output.
+        this._commandDepth++;
         try {
-            parts = this._tokenizeCommand(input);
-        } catch (e) {
-            this.log(`Command parse error: ${e.message}`, '#ff7272', 'error');
-            return;
-        }
-        if (!parts.length) return;
+            let parts;
+            try {
+                parts = this._tokenizeCommand(input);
+            } catch (e) {
+                this.log(`Command parse error: ${e.message}`, '#ff7272', 'error');
+                return;
+            }
+            if (!parts.length) return;
 
-        const requestedName = parts[0];
-        const args = parts.slice(1);
-        const resolved = this._resolveCommand(requestedName);
+            const requestedName = parts[0];
+            const args = parts.slice(1);
+            const resolved = this._resolveCommand(requestedName);
 
-        if (!resolved) {
-            this.log(`Unknown command: '${requestedName}'`, '#ff7272', 'error');
-            return;
-        }
+            if (!resolved) {
+                this.log(`Unknown command: '${requestedName}'`, '#ff7272', 'error');
+                return;
+            }
 
-        try {
-            await resolved.command.callback(args);
-        } catch (e) {
-            this.log(`Error executing '${resolved.name}': ${e.message}`, '#ff7272', 'error');
+            try {
+                await resolved.command.callback(args);
+            } catch (e) {
+                this.log(`Error executing '${resolved.name}': ${e.message}`, '#ff7272', 'error');
+            }
+        } finally {
+            this._commandDepth = Math.max(0, this._commandDepth - 1);
+            // A command can reload core.console out from under itself. This
+            // frame's depth was carried into the replacement by captureState,
+            // so release it there — the same live-manager lookup 'mod' uses to
+            // report through whichever manager survived.
+            if (this._disposed) {
+                const live = this.grid?.modules?.get('core.console')?.manager;
+                if (live && live !== this && live._commandDepth > 0) live._commandDepth--;
+            }
         }
     }
 }
