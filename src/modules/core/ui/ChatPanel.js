@@ -14,6 +14,36 @@ const TOGGLE_GAP = 10;
 const TOGGLE_DRAG_THRESHOLD = 5;
 const TOGGLE_SNAP_DISTANCE = 80;
 const CHAT_BOTTOM_THRESHOLD = 24;
+const WINDOW_MARGIN = 28;
+const WINDOW_EDGE = 20;
+
+// The launcher outlives the window it opens, and the widget layer draws above
+// desktop windows, so chat's default corner would otherwise put its Send button
+// and resize corner under a circle. Open clear of the widgets in the way: above
+// them when there is headroom, otherwise beside them. Clearing only chat's own
+// button is not enough — it usually sits at the foot of a rail of them, so the
+// blockers are taken together and rechecked after each move. A window the user
+// has placed keeps its own coordinates; this is only where a new one opens.
+export function placeClearOfWidgets(desired, rects = []) {
+    const { width, height } = desired;
+    const blockers = rects.filter((rect) => rect?.width > 0 && rect?.height > 0);
+    let { x, y } = desired;
+    for (let pass = 0; pass < 3; pass++) {
+        const inTheWay = blockers.filter((rect) => x < rect.right && x + width > rect.left
+            && y < rect.bottom && y + height > rect.top);
+        if (!inTheWay.length) return { x, y };
+        const lifted = Math.min(...inTheWay.map((rect) => rect.top)) - TOGGLE_GAP - height;
+        if (lifted >= WINDOW_EDGE) {
+            y = lifted;
+            continue;
+        }
+        const beside = Math.min(...inTheWay.map((rect) => rect.left)) - TOGGLE_GAP - width;
+        if (beside < WINDOW_EDGE) break;
+        x = beside;
+        y = desired.y;
+    }
+    return { x: desired.x, y: desired.y };
+}
 
 function cleanLabel(value, fallback = 'Chat') {
     return String(value || fallback).trim().slice(0, 80) || fallback;
@@ -181,7 +211,10 @@ export class ChatPanel {
                 content: this._createToggleButton(),
                 width: TOGGLE_SIZE,
                 className: 'chat-toggle-widget',
-                ariaLabel: 'Open chat',
+                // The shell names the region; the button inside it names the
+                // action, which changes with chat's state. Naming both would
+                // leave this one stale the moment the other moved on.
+                ariaLabel: 'Chat',
                 cornerSnapping: {
                     size: TOGGLE_SIZE,
                     gap: TOGGLE_GAP,
@@ -401,10 +434,16 @@ export class ChatPanel {
         const owner = this.users?.api?.getCurrentUser?.()?.publicKey || null;
         const options = this._buildWindowOptions({ owner });
         if (!options) return null;
+        const placement = placeClearOfWidgets({
+            x: Math.max(WINDOW_EDGE, window.innerWidth - options.width - WINDOW_MARGIN),
+            y: Math.max(WINDOW_EDGE, window.innerHeight - options.height - WINDOW_MARGIN),
+            width: options.width,
+            height: options.height
+        }, this._widgetRects());
         const win = this.windowManager.create({
             ...options,
-            x: Math.max(20, window.innerWidth - options.width - 28),
-            y: Math.max(20, window.innerHeight - options.height - 28),
+            x: placement.x,
+            y: placement.y,
             kind: CHAT_WINDOW_KIND,
             params: { owner },
             // Chat history and recipients are personal UI state. A private
@@ -418,6 +457,15 @@ export class ChatPanel {
 
     openDM(publicKey, title = null) {
         return this.open({ type: 'dm', publicKey, title });
+    }
+
+    _widgetRects() {
+        // Measured rather than read off the layout model: a widget that is
+        // hidden, collapsed, or folded into a group measures zero here and so
+        // blocks nothing, whatever its saved placement says.
+        const layer = this.widgetManager?.layer;
+        return [...(layer?.querySelectorAll?.('.grid-widget') || [])]
+            .map((el) => el.getBoundingClientRect());
     }
 
     _buildWindowOptions(params = {}, context = null) {

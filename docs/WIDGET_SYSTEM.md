@@ -222,6 +222,15 @@ raises a buried window or restores a minimized one. The chat launcher retitles
 itself instead — "Open chat", "Show chat", or "Bring chat back to the desktop"
 while chat is placed in the world — so the tooltip names what a click will do.
 
+The widget layer draws above desktop windows, so a launcher that stays put must
+not be opening a window underneath itself. Chat measures the visible widgets
+before it places a new window and opens above them, or beside them when there is
+no headroom, rather than putting its Send button and resize corner under a
+circle. Measure the rendered widgets rather than reading saved placements: a
+hidden, collapsed, or grouped-away widget measures zero and is in nobody's way.
+Only the placement of a new window is chosen this way — a window the user has
+moved keeps its own coordinates.
+
 A `cornerSlot` default is right for a control that ships visible, because the
 slot it names is the slot it keeps. It is the wrong default for a family of
 controls that ship hidden: a slot is reserved by every instance that holds it,
