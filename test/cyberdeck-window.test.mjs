@@ -4158,7 +4158,7 @@ test('Cyberdeck guest security section offers an in-place profile upgrade', (t) 
 function settingsHarness(t, {
     settings = {},
     widgets = [],
-    widgetLayoutReset = { restored: 0, skipped: [] },
+    widgetLayoutReset = { restored: [], skipped: [], failed: [] },
     bindings = [],
     actions = null,
     startupPreference = 'layer0',
@@ -4892,7 +4892,11 @@ test('Cyberdeck Settings resets the widget layout and reports what stayed put', 
         widgets: [
             { id: 'core.ui:fps', label: 'FPS', configurable: true, visible: true }
         ],
-        widgetLayoutReset: { restored: 12, skipped: ['ext.notes:pinned'] }
+        widgetLayoutReset: {
+            restored: Array.from({ length: 12 }, (unused, index) => `widget:${index}`),
+            skipped: ['ext.notes:pinned'],
+            failed: ['ext.camera:launcher', 'ext.midi:pads']
+        }
     });
 
     const pane = createWidgetsPane(harness.grid);
@@ -4901,10 +4905,23 @@ test('Cyberdeck Settings resets the widget layout and reports what stayed put', 
 
     reset.dispatch('click');
     assert.deepEqual(harness.widgetCalls, [{ op: 'reset' }]);
-    // An inline widget cannot be rebuilt from a descriptor, so a flat "reset"
-    // would claim more than the screen shows.
+    // Left in place and unavailable look different on screen — one is still
+    // sitting there, the other is gone — so a flat "reset" would claim more
+    // than the screen shows, and one shared count would hide which is which.
     assert.deepEqual(harness.notifications,
-        ['Widget layout reset (12 restored, 1 left in place)']);
+        ['Widget layout reset (12 restored, 1 left in place, 2 unavailable)']);
+});
+
+test('Cyberdeck Settings says plain "reset" when nothing was left behind', (t) => {
+    const harness = settingsHarness(t, {
+        widgets: [
+            { id: 'core.ui:fps', label: 'FPS', configurable: true, visible: true }
+        ],
+        widgetLayoutReset: { restored: ['core.ui:fps'], skipped: [], failed: [] }
+    });
+
+    createWidgetsPane(harness.grid).querySelector('.cyb-widget-reset').dispatch('click');
+    assert.deepEqual(harness.notifications, ['Widget layout reset to defaults']);
 });
 
 test('Toggling a minimized deck restores it instead of closing it', () => {

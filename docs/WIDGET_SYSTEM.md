@@ -92,7 +92,7 @@ removeWidget(id)
 setWidgetVisible(id, visible)
 toggleWidget(id)
 setWidgetPlacement(id, placement, order)
-resetWidgetLayout()                      // { restored, skipped } — back to defaults
+resetWidgetLayout()                      // { restored, skipped, failed } id lists
 setWidgetPosition(id, x, y)
 setWidgetMovementLocked(id, locked)
 groupWidgets(sourceId, targetId)
@@ -330,14 +330,26 @@ everything with its own title bar. `listWidgets()` reports `circular` and
 manager.
 
 `resetWidgetLayout()` — Settings → Widgets → **Reset to Defaults** — discards
-the saved layout entirely and comes back up on the shipped defaults. Because
-defaults are only ever resolved in `create()` against an empty saved layout,
-this destroys and rebuilds each instance in creation order rather than patching
-it; a widget created inline, with no registered kind, has no descriptor to
-rebuild from and is returned in `skipped` instead. The manager emits
-`widget:layout-reset` with both lists, which is what the Cyberdeck listens for
-to re-render the pane: visibility, grouping, and placement all move at once, so
-the in-place checkbox sync is not enough.
+the saved layout and comes back up on the shipped defaults. Because defaults
+are only ever resolved in `create()` against an empty saved layout, this
+destroys and rebuilds each instance in creation order rather than patching it.
+
+It returns, and emits as `widget:layout-reset`, three id lists, because a reset
+does not reach every widget the same way:
+
+| List | What happened | Where it is |
+| --- | --- | --- |
+| `restored` | Rebuilt against its kind's defaults. | Its default slot or group. |
+| `skipped` | Created inline, so no descriptor to rebuild from. | Still on screen, unmoved — and its saved entry is written back rather than cleared with the rest, so a restart does not move it either. |
+| `failed` | Its builder declined or threw on the way back up. | Off screen; the descriptor is queued in `pendingWidgets`, so the owner's next `registerKind` brings it back. |
+
+Report the last two apart. They look different on screen — one is still sitting
+there, the other is gone — and a flat "reset" over a screen that visibly did
+not fully move claims more than happened.
+
+The Cyberdeck listens for the event to re-render the pane: visibility,
+grouping, and placement all move at once, so the in-place checkbox sync is not
+enough.
 
 ## Ownership and hot reload
 
