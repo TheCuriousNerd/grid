@@ -8,6 +8,8 @@ import {
     reconcileEntityPersistenceTransform
 } from '../entities/Entity.js';
 import { normalizeObjectMutationAccess } from '../permissions/PermissionManager.js';
+import { SPACE_COMPONENTS_ATTRIBUTION_ID } from './LayerHistory.js';
+import { LayerHistoryStore } from './LayerHistoryStore.js';
 import {
     WORLD_SAVE_FILE_EXTENSION,
     WORLD_SAVE_FILE_FORMAT,
@@ -35,6 +37,9 @@ const CORE_SPACE_OWNER = 'core.spaces';
 const SPACE_DEFINITION_ID_RE = /^[a-z0-9](?:[a-z0-9._:-]{0,127})$/;
 const WORLD_SNAPSHOT_REPLACED = 'world-snapshot-replaced';
 const WORLD_REVISIONS_KEY = 'worldRevisions:v2';
+// Uncommitted edit attribution is normally bounded by the objects touched since
+// the last commit; this caps a session that never commits.
+const PENDING_AUTHOR_LIMIT = 10000;
 // 'unstable' grades the health of a socket that is still open (latency, jitter,
 // or loss past a threshold) — it is not a connectivity state. Packet loss is
 // counted cumulatively per socket, so one lost probe holds a session over the
@@ -165,6 +170,14 @@ export class SpaceManager {
         // persistence above.
         this.worldSaves = [];
         this.worldSavesLoaded = false;
+
+        // Durable per-layer history: a content-addressed commit DAG in the
+        // blob store, plus the attribution the owner node observes as it
+        // applies edits. Layer -> (entityId -> author public key), last writer
+        // wins, drained into the next commit once its refs are durable.
+        this.layerHistory = new LayerHistoryStore(grid);
+        this._pendingAuthors = new Map();
+
         this._worldSaveMutations = Promise.resolve();
         this._worldRestoreQueue = Promise.resolve();
         this._remoteLayerWork = Promise.resolve();
@@ -309,10 +322,19 @@ export class SpaceManager {
             } else {
                 await this._loadWorldSaves();
             }
+            // Re-reading the refs document across a reload would be correct but
+            // would also race a commit that is mid-write, so carry live state.
+            if (previousState.pendingAuthors instanceof Map) {
+                this._pendingAuthors = previousState.pendingAuthors;
+            }
+            if (!this.layerHistory.adoptState(previousState.layerHistory)) {
+                await this.layerHistory.load();
+            }
         } else {
             await this._loadPersistedState();
             await this._loadPlazaState();
             await this._loadWorldSaves();
+            await this.layerHistory.load();
             this._ensureDefaultLayers();
         }
         if (this.context.type === 'visiting' && this.activeLayer <= VISITING_LAYER) {
@@ -383,6 +405,8 @@ export class SpaceManager {
             persistedStateGeneration: this._persistedStateGeneration,
             plazaState: this.plazaState,
             worldSaves: this.worldSaves,
+            layerHistory: this.layerHistory.captureState(),
+            pendingAuthors: this._pendingAuthors,
             worldRevisions: this.worldRevisions,
             remoteEntityIdMap: this.remoteEntityIdMap,
             networkLayerCatalogs: this.networkLayerCatalogs,
@@ -1700,8 +1724,23 @@ export class SpaceManager {
             }
 
             this.grid.modules.emit('world-save:created', { id: save.id });
+            await this._recordHistoryCheckpoint(this.activeLayer, `Saved '${save.name}'`);
             return this.listWorldSaves().find((saved) => saved.id === save.id) || null;
         });
+    }
+
+    // Checkpoints piggyback on moments the world already treats as
+    // significant, so history has a recorded state to compare against without
+    // the user having to commit first. They are ordinary commits flagged
+    // `checkpoint`, so the UI can collapse them, and never fail their trigger.
+    async _recordHistoryCheckpoint(layerId, message) {
+        if (!this.canCommitLayerHistory(layerId)) return null;
+        try {
+            return await this._commitLayerNow(layerId, { message, checkpoint: true });
+        } catch (error) {
+            console.warn('[Spaces] Could not record a layer history checkpoint:', error);
+            return null;
+        }
     }
 
     // Replace one named save with a fresh capture while preserving its stable
@@ -1871,11 +1910,31 @@ export class SpaceManager {
             return false;
         }
 
+        const reason = save.kind === 'space-template' ? 'space-template' : 'world-save';
+        if (!await this._applyAuthoritativeSnapshot(snapshot, layerId, reason)) return false;
+
+        this.grid.modules.emit('world-save:restored', {
+            id: save.id,
+            name: save.name,
+            layerId,
+            protected: save.protected === true,
+            kind: save.kind || 'world-save',
+            remote: false
+        });
+        return true;
+    }
+
+    // The one owner-authoritative whole-world replacement sequence: atomic
+    // rollback-safe replace, world revision advance, signed snapshot broadcast,
+    // deferred-delta flush, then `world:replaced`. Every caller that swaps a
+    // whole layer (world save restore, history revert) must go through this —
+    // _replaceLayerTransaction alone leaves visitors on a stale world.
+    async _applyAuthoritativeSnapshot(snapshot, layerId, reason) {
         this._restoringLayers.add(layerId);
         try {
             const replaced = await this._replaceLayerTransaction(snapshot, layerId, {
                 persist: true,
-                reason: save.kind === 'space-template' ? 'space-template' : 'world-save',
+                reason,
                 manageLock: false,
                 emitReplaced: false
             });
@@ -1907,21 +1966,188 @@ export class SpaceManager {
             // Any local edit made while the replacement was being signed is
             // sent after the full snapshot, preserving wire order for visitors.
             this._flushDeferredEntityDeltas(layerId);
-            const reason = save.kind === 'space-template' ? 'space-template' : 'world-save';
             this.grid.modules.emit('world:replaced', { layerId, reason });
-            this.grid.modules.emit('world-save:restored', {
-                id: save.id,
-                name: save.name,
-                layerId,
-                protected: save.protected === true,
-                kind: save.kind || 'world-save',
-                remote: false
-            });
             return true;
         } finally {
             this._restoringLayers.delete(layerId);
             this._flushDeferredEntityDeltas(layerId);
         }
+    }
+
+    // --- Layer history ----------------------------------------------------
+    // History is owner-authoritative and identity scoped: only the owner of a
+    // personal layer records or applies commits. Visited and network layers are
+    // read-only sources, and the Plaza is out of scope.
+    canCommitLayerHistory(layerId = this.activeLayer) {
+        if (!Number.isSafeInteger(layerId) || layerId < 0) return false;
+        const ownerKey = this.layerInfo.get(layerId)?.owner || null;
+        const currentKey = this.grid.modules.get('core.users')
+            ?.api?.getCurrentUser?.()?.publicKey || null;
+        return !!currentKey && currentKey === ownerKey;
+    }
+
+    // Reverting replaces the live world, so it is exactly as restricted as
+    // restoring a world save: the active layer's owner, holding space:restore.
+    canRevertLayerToCommit(layerId = this.activeLayer) {
+        return layerId === this.activeLayer
+            && this.canCommitLayerHistory(layerId)
+            && this.canRestoreWorldSave();
+    }
+
+    getLayerHistory(layerId = this.activeLayer) {
+        const refs = this.layerHistory.getLayerRefs(layerId);
+        return {
+            layerId,
+            head: refs?.head || null,
+            branch: refs?.branch ?? null,
+            detached: refs?.detached === true,
+            branches: refs?.branches || {},
+            canCommit: this.canCommitLayerHistory(layerId),
+            canRevert: this.canRevertLayerToCommit(layerId)
+        };
+    }
+
+    listLayerCommits(layerId = this.activeLayer, options = {}) {
+        return this.layerHistory.listCommits(layerId, options);
+    }
+
+    readLayerCommit(commitHash) {
+        return this.layerHistory.readCommit(commitHash);
+    }
+
+    summarizeLayerCommit(commitHash) {
+        return this.layerHistory.summarizeCommit(commitHash);
+    }
+
+    commitLayer(layerId = this.activeLayer, options = {}) {
+        if (!this._acceptingWorldSaveOperations) return Promise.resolve(null);
+        return this._queueWorldSaveMutation(() => this._commitLayerNow(layerId, options));
+    }
+
+    // awaitRestore is false only for the follow-up commit a revert records:
+    // that call already runs inside the restore queue, so waiting on the queue
+    // would be waiting on itself.
+    async _commitLayerNow(layerId, { message = '', checkpoint = false, awaitRestore = true } = {}) {
+        if (!this._acceptingWorldSaveOperations) return null;
+        if (!this.canCommitLayerHistory(layerId)) {
+            console.warn('[Spaces] Only a personal layer owner can record its history');
+            return null;
+        }
+        // A capture taken while a restore is mid-flight would record neither
+        // the old world nor the new one.
+        if (awaitRestore) await this._worldRestoreQueue.catch(() => {});
+        if (!this._acceptingWorldSaveOperations) return null;
+
+        // One atomic capture: snapshot, revision, and attribution are read
+        // synchronously, before any hashing or storage await can let the world
+        // move underneath them.
+        const current = this._snapshotLayer(layerId);
+        const snapshot = {
+            version: WORLD_SNAPSHOT_VERSION,
+            components: this._cloneComponentRecords(current.components, []),
+            entities: this._cloneJSON(current.entities || [])
+        };
+        const layerInfo = this.layerInfo.get(layerId) || current.layerInfo || null;
+        const ownerPublicKey = layerInfo?.owner || null;
+        const worldRevision = this._getWorldRevision(ownerPublicKey, layerId);
+        const { included, authors } = this._snapshotPendingAuthors(layerId);
+
+        const result = await this.layerHistory.commit({
+            layerId,
+            snapshot,
+            layerInfo,
+            authorPublicKey: ownerPublicKey,
+            message,
+            worldRevision,
+            authors,
+            checkpoint
+        });
+
+        if (!result?.committed) return result || null;
+
+        // Refs are durable now, so the attribution this commit recorded can be
+        // dropped. Anything authored during the write above stays pending.
+        this._clearIncludedAuthors(layerId, included);
+        this.grid.modules.emit('layer-history:committed', {
+            layerId,
+            commit: result.hash,
+            checkpoint: checkpoint === true
+        });
+        return result;
+    }
+
+    // Entity IDs are global across every loaded layer. A commit's objects
+    // belong to this layer, but one of them may have been moved elsewhere
+    // since; restoring would then try to spawn an ID that is already live.
+    _historyIdCollisions(entities, layerId) {
+        const collisions = [];
+        for (const definition of entities || []) {
+            for (const [otherLayerId, ids] of this.layerEntities.entries()) {
+                if (otherLayerId === layerId) continue;
+                if (ids.has(definition?.id)) collisions.push(definition.id);
+            }
+        }
+        return collisions;
+    }
+
+    revertLayerToCommit(layerId, commitHash) {
+        if (!this._acceptingWorldSaveOperations) return Promise.resolve(false);
+        return this._queueWorldRestore(() => this._revertLayerToCommitNow(layerId, commitHash));
+    }
+
+    // git-revert semantics: the world moves back, history moves forward. The
+    // reverted state is recorded as a new commit whose parent is the current
+    // head, so nothing in the recorded past is rewritten or lost.
+    async _revertLayerToCommitNow(layerId, commitHash) {
+        if (!this.canRevertLayerToCommit(layerId)) {
+            console.warn('[Spaces] Only the active layer owner can revert it to a commit');
+            return false;
+        }
+
+        let materialized = null;
+        try {
+            materialized = await this.layerHistory.materialize(commitHash);
+        } catch (error) {
+            console.warn('[Spaces] Could not read layer history commit:', error);
+            return false;
+        }
+        if (!materialized) {
+            console.warn(`[Spaces] Layer history commit '${commitHash}' is missing or unreadable`);
+            return false;
+        }
+
+        const collisions = this._historyIdCollisions(materialized.snapshot.entities, layerId);
+        if (collisions.length > 0) {
+            console.warn(
+                `[Spaces] Refusing revert: ${collisions.length} object(s) from this commit are ` +
+                'currently loaded in another layer'
+            );
+            return false;
+        }
+
+        const snapshot = this._normalizeWorldSnapshot(materialized.snapshot, layerId);
+        if (!snapshot) {
+            console.warn(`[Spaces] Refusing malformed layer history commit '${commitHash}'`);
+            return false;
+        }
+
+        if (!await this._applyAuthoritativeSnapshot(snapshot, layerId, 'layer-history')) {
+            return false;
+        }
+
+        this.grid.modules.emit('layer-history:restored', { layerId, commit: commitHash });
+
+        try {
+            await this._commitLayerNow(layerId, {
+                message: `Revert to ${commitHash.slice(0, 8)}`,
+                awaitRestore: false
+            });
+        } catch (error) {
+            // The world is already the reverted one and persisted; a failed
+            // follow-up commit is a history gap, not a lost world.
+            console.warn('[Spaces] Could not record the revert commit:', error);
+        }
+        return true;
     }
 
     // Create a new layer with permissions
@@ -2032,6 +2258,14 @@ export class SpaceManager {
         await this.unloadLayer(layerId, { clearPersisted: true });
         this.layerInfo.delete(layerId);
         this.layerOrder = this.layerOrder.filter((id) => id !== layerId);
+        this._pendingAuthors.delete(layerId);
+        // Forgetting the refs is what lets this layer's history objects become
+        // collectible; anything shared with another layer stays reachable.
+        try {
+            await this.layerHistory.dropLayer(layerId);
+        } catch (error) {
+            console.warn(`[Spaces] Could not drop layer ${layerId} history:`, error);
+        }
 
         this.grid.modules.emit('layer:deleted', { layerId });
         this._schedulePersist();
@@ -3611,6 +3845,67 @@ export class SpaceManager {
         return true;
     }
 
+    // --- Edit attribution -------------------------------------------------
+    // What a delta changed, from history's point of view. Space-level
+    // components belong to the layer rather than to any object, so they get a
+    // reserved id that cannot collide with an entity UUID.
+    _attributionTargetId(action, payload) {
+        if (action === 'space-components') return SPACE_COMPONENTS_ATTRIBUTION_ID;
+        const id = payload?.entity?.id || payload?.entityId;
+        return typeof id === 'string' && id ? id : null;
+    }
+
+    _recordEntityAuthor(layerId, publicKey, entityId) {
+        if (!Number.isSafeInteger(layerId) || layerId < 0) return false;
+        if (!publicKey || !entityId) return false;
+        if (!this._pendingAuthors.has(layerId)) this._pendingAuthors.set(layerId, new Map());
+        const pending = this._pendingAuthors.get(layerId);
+        // Normally bounded by the objects touched since the last commit. A
+        // session that never commits and keeps spawning and deleting is not,
+        // so stop growing rather than hold an unbounded map; what is already
+        // recorded stays accurate.
+        if (pending.size >= PENDING_AUTHOR_LIMIT && !pending.has(entityId)) {
+            if (!this._pendingAuthorLimitWarned) {
+                this._pendingAuthorLimitWarned = true;
+                console.warn(
+                    `[Spaces] Edit attribution paused at ${PENDING_AUTHOR_LIMIT} objects; `
+                    + 'commit this layer to record and reset it'
+                );
+            }
+            return false;
+        }
+        pending.set(entityId, publicKey);
+        return true;
+    }
+
+    // One consistent attribution set for a commit, inverted into the
+    // { publicKey: [entityId...] } shape commits record. The entries stay in
+    // place until the commit's refs are durable — see _clearIncludedAuthors.
+    _snapshotPendingAuthors(layerId) {
+        const pending = this._pendingAuthors.get(layerId);
+        if (!pending?.size) return { included: new Map(), authors: {} };
+
+        const included = new Map(pending);
+        const authors = {};
+        for (const [entityId, publicKey] of included) {
+            if (!authors[publicKey]) authors[publicKey] = [];
+            authors[publicKey].push(entityId);
+        }
+        return { included, authors };
+    }
+
+    // Drop only what the durable commit actually recorded. An edit that landed
+    // while the commit was being hashed and written stays pending for the next
+    // one instead of being attributed to a commit that predates it.
+    _clearIncludedAuthors(layerId, included) {
+        const pending = this._pendingAuthors.get(layerId);
+        if (!pending) return;
+        for (const [entityId, publicKey] of included) {
+            if (pending.get(entityId) === publicKey) pending.delete(entityId);
+        }
+        if (!pending.size) this._pendingAuthors.delete(layerId);
+    }
+
     // --- Live entity sync ---
     // Broadcasts spawn/remove/move deltas for the layer the local user is editing
     // so peers viewing the same space (plaza) or visiting this layer stay in sync.
@@ -3622,6 +3917,18 @@ export class SpaceManager {
             : this.activeLayer;
         const personalLayer = scopeOverride?.context === 'layer'
             || this.context.type === 'personal';
+
+        // Every locally authored change to one of our own layers passes
+        // through here, which makes it the one place attribution has to be
+        // recorded for the owner's own edits. Visitor edits are attributed
+        // where the owner validates and applies them instead.
+        if (personalLayer) {
+            this._recordEntityAuthor(
+                layerId,
+                this.grid.modules.get('core.users')?.api?.getCurrentUser?.()?.publicKey || null,
+                this._attributionTargetId(action, payload)
+            );
+        }
         if (personalLayer && this._restoringLayers.has(layerId)) {
             if (!this._deferredEntityDeltas.has(layerId)) {
                 this._deferredEntityDeltas.set(layerId, []);
@@ -4226,6 +4533,14 @@ export class SpaceManager {
             deny('could not apply change');
             return;
         }
+
+        // The owner node validated this edit and knows whose signed request it
+        // was, so attribution is exactly as trustworthy as that check.
+        this._recordEntityAuthor(
+            layerId,
+            requesterPublicKey,
+            this._attributionTargetId(delta.action, delta)
+        );
 
         // Rebroadcast so all visitors of this layer (including the requester,
         // who deduplicates) converge on the authoritative state.
