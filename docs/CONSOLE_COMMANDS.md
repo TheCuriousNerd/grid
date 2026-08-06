@@ -123,8 +123,11 @@ persisted, and synchronized through world interactions.
 | `layer switch <id>` | Switch to a personal layer. |
 | `layer create [name]` | Create a personal layer. |
 | `layer rename <id> <name>` | Rename a personal layer. |
+| `layer history [id]` | List a layer's recent commits, newest first. |
+| `layer commit [id] [message]` | Record the layer's current state as a commit. |
 | `layer clear <id> --yes` | Remove a layer's objects and persisted snapshot. |
 | `layer delete <id> --yes` | Permanently delete a non-active personal layer. |
+| `layer revert <id> <commit> --yes` | Replace the active layer with a commit; history moves forward. |
 
 `spaces` and `layers` alias the entire `space` and `layer` command families,
 respectively.

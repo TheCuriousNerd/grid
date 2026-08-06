@@ -1122,6 +1122,18 @@ export class SpaceMap {
                 actions.appendChild(renameBtn);
             }
 
+            if (spacesModule.api.listLayerCommits) {
+                const historyBtn = document.createElement('button');
+                historyBtn.className = 'sm-btn';
+                setGridIcon(historyBtn, 'clock', { size: 16 });
+                historyBtn.title = 'Browse this layer\'s commit history';
+                historyBtn.setAttribute('aria-label', `History for ${layer.name}`);
+                historyBtn.onclick = () => {
+                    this.grid.modules.get('core.ui')?.api?.openLayerHistory?.(layer.id);
+                };
+                actions.appendChild(historyBtn);
+            }
+
             const runtimeBtn = document.createElement('button');
             runtimeBtn.className = 'sm-btn';
             runtimeBtn.textContent = layer.active

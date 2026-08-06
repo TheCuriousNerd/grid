@@ -474,6 +474,38 @@ Creating/importing a save does not replace the world. Restore remains
 owner-authoritative: only the active personal-layer owner with
 `space:restore` may atomically replace the layer.
 
+### Layer history
+
+Personal layers keep a durable commit history: a content-addressed DAG of
+entity/tree/commit objects in the existing blob store, with per-identity refs in
+`layer_history_<key16>.json`. See
+[`docs/LAYER_SOURCE_CONTROL.md`](./docs/LAYER_SOURCE_CONTROL.md) — phase 1
+(commits, attribution, browsing, whole-world revert) is implemented; diff, fork,
+branch, merge, packaging, and Prefab parity are still design. Invariants that
+must not be relaxed:
+
+- `spaces/LayerHistory.js` decides which bytes are hashed. It canonicalizes the
+  **complete persisted authored payload**; `_entityPropertyPatch` is a
+  replication allow-list, not the persistence schema, and must never become the
+  filter. Only the explicit `VOLATILE_FIELDS` list is stripped. Object keys sort;
+  **array order is authored data** (component/action/waypoint order can change
+  behavior), so only the entity map — an object keyed by id — is sorted.
+- A commit reads its snapshot, world revision, and attribution set
+  synchronously, writes every object before moving any ref, and clears
+  attribution only after the refs document is durable.
+- `_applyAuthoritativeSnapshot` is the single whole-world replacement path
+  (rollback-safe replace, revision advance, signed `world-snapshot-replaced`,
+  deferred-delta flush, `world:replaced`). World-save restore and history revert
+  both use it; `_replaceLayerTransaction` alone leaves visitors on a stale world.
+- Reverting moves history forward with a new commit rather than rewriting it,
+  and refuses when a committed object is live in another layer instead of
+  remapping its ID — remapping would destroy the lineage that later fork/merge
+  work depends on.
+- The refs document's `retain` list is the GC root, because blob GC harvests
+  `hash` fields from persisted documents and nothing else references a history
+  object. `core.spaces` also contributes a `files:gc-keep` handler that returns
+  `null` — vetoing the whole pass — when the refs document could not be read.
+
 ## Managed Windows and UI
 
 Use `core.ui.api.createWindow()` rather than inventing a new floating panel. A managed window has standard chrome, focus, drag, resize, scrolling, and a control that places it in 3D as a `core:window` entity.
@@ -1316,6 +1348,7 @@ Choose tests based on the changed surface, and report what was not exercised.
 | Runtime replication | `npm run test:replication`; two profiles, reconnect/late join, authority transfer, rejection and budget diagnostics |
 | Prefabs | `npm run test:prefabs`; detached/linked/nested/variant placement, explicit references, limits, atomic rollback/reconciliation, undo, legacy projection, and recursive asset retention |
 | Portable world saves/layers | `npm run test:spaces`; `.grid-save` version/size/preview rejection, independent import, owner-only atomic restore, and active/visible/background layer-runtime boundaries |
+| Layer history/commits | `npm run test:spaces` and `npm run test:storage`; canonical round trip, unchanged-object dedupe, owner-only commit/revert, visitor attribution, signed replacement on revert, and blob GC retaining every reachable history object |
 | Cameras/animation/timelines | `npm run test:cinematics`; activate/consent, blend, scrub/restore, reverse/loop/seek, missing-target fallback |
 | Navigation/AI | `npm run test:navigation` and `npm run test:physics`; rebuild/cancel, path invalidation, agent budgets, authority fail-closed |
 | Audio/rendering/World UI | `npm run test:rendering`; accessibility fallbacks, renderer/audio budgets, focus/navigation, dependency reload and cleanup |
