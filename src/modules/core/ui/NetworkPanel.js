@@ -4,6 +4,12 @@ import {
     buildDiagnosticsReport,
     formatTimeAgo
 } from './NetworkDiagnosticsWindow.js';
+import {
+    formatFingerprint,
+    formatOwnerKey,
+    looksPrivateLiteral,
+    parsePairingInvite
+} from '../network/PublicServerTrust.js';
 
 /**
  * NetworkPanel - all DOM/UI for the network module: the network window
@@ -313,7 +319,7 @@ export class NetworkPanel {
         form.className = 'gn-direct-form';
         const label = document.createElement('label');
         label.className = 'gn-direct-label';
-        label.textContent = 'IP address';
+        label.textContent = 'IP address or hostname';
 
         const controls = document.createElement('div');
         controls.className = 'gn-direct-controls';
@@ -321,7 +327,7 @@ export class NetworkPanel {
         input.type = 'text';
         input.className = 'gn-direct-address';
         input.id = `gn-direct-address-${instance}`;
-        input.placeholder = '192.168.1.42:312';
+        input.placeholder = 'grid.example.com:4312';
         input.autocomplete = 'off';
         input.spellcheck = false;
         input.setAttribute('inputmode', 'url');
@@ -337,30 +343,58 @@ export class NetworkPanel {
         const help = document.createElement('div');
         help.id = `gn-direct-help-${instance}`;
         help.className = 'gn-direct-help';
-        help.textContent = 'Use a LAN or Tailscale IP. Add :port if needed; for IPv6, use [address]:port.';
+        help.textContent = 'A LAN or Tailscale IP connects locally. A hostname or public IP connects over '
+            + 'TLS and must prove who owns that server. Add :port if needed; for IPv6, use [address]:port.';
         const result = document.createElement('div');
         result.className = 'gn-direct-result';
         result.setAttribute('role', 'status');
         result.setAttribute('aria-live', 'polite');
+        // Where a verified-but-unrecognized server's identity and the
+        // Connect/Cancel choice appear. Empty (and hidden) until a handshake
+        // actually produces something to confirm.
+        const confirmation = document.createElement('div');
+        confirmation.className = 'gn-server-confirm';
+        confirmation.hidden = true;
 
-        form.append(label, controls, help, result);
+        form.append(label, controls, help, result, confirmation);
         form.onsubmit = async (event) => {
             event?.preventDefault?.();
-            const address = String(input.value || '').trim();
-            if (!address) {
-                this._setDirectConnectionResult(result, 'Enter a peer IP address.', 'error');
+            const raw = String(input.value || '').trim();
+            if (!raw) {
+                this._setDirectConnectionResult(result, 'Enter a peer IP address or hostname.', 'error');
                 input.focus?.();
                 return;
             }
 
-            connect.disabled = true;
-            input.disabled = true;
-            connect.textContent = 'Connecting…';
+            this._clearServerConfirmation(confirmation);
+            const invite = parsePairingInvite(raw);
+            const address = invite ? invite.address : raw;
+            const busy = (on) => {
+                connect.disabled = on;
+                input.disabled = on;
+                connect.textContent = on ? 'Connecting…' : 'Connect';
+            };
+
+            busy(true);
             this._setDirectConnectionResult(result, `Connecting to ${address}…`, 'pending');
             try {
-                const connected = await this.net.connectDirectPeer(address);
-                const target = connected?.target || address;
-                this._setDirectConnectionResult(result, `Connected to ${target}.`, 'success');
+                // A private literal keeps the existing plaintext LAN/Tailscale
+                // path; anything else is an Internet endpoint and must go
+                // through the authenticated TLS handshake.
+                if (!invite && looksPrivateLiteral(address) && this.net.connectDirectPeer) {
+                    const connected = await this.net.connectDirectPeer(address);
+                    this._setDirectConnectionResult(
+                        result, `Connected to ${connected?.target || address}.`, 'success');
+                    return;
+                }
+                if (!this.net.connectPublicPeer) {
+                    throw new Error('This Grid cannot connect to public servers.');
+                }
+                const attempt = await this.net.connectPublicPeer(address, {
+                    inviteToken: invite?.token || null,
+                    fingerprint: invite?.fingerprint || null
+                });
+                this._presentPublicConnection(attempt, { result, confirmation, address, input });
             } catch (error) {
                 this._setDirectConnectionResult(
                     result,
@@ -368,20 +402,225 @@ export class NetworkPanel {
                     'error'
                 );
             } finally {
-                connect.disabled = false;
-                input.disabled = false;
-                connect.textContent = 'Connect';
+                busy(false);
             }
         };
 
         card.append(heading, description, form);
         panel.appendChild(card);
+
+        const trusted = document.createElement('section');
+        trusted.className = 'gn-roster-section gn-trusted-section';
+        const trustedHeading = document.createElement('div');
+        trustedHeading.className = 'gn-section-heading';
+        const trustedCopy = document.createElement('div');
+        trustedCopy.className = 'gn-section-copy';
+        const trustedLabel = document.createElement('div');
+        trustedLabel.className = 'gn-section-label';
+        trustedLabel.textContent = 'Saved servers';
+        const trustedDescription = document.createElement('div');
+        trustedDescription.className = 'gn-section-description';
+        trustedDescription.textContent = 'Public servers you have trusted, remembered by identity rather than address.';
+        trustedCopy.append(trustedLabel, trustedDescription);
+        const trustedCount = document.createElement('span');
+        trustedCount.className = 'gn-section-count';
+        trustedHeading.append(trustedCopy, trustedCount);
+        const trustedList = document.createElement('div');
+        trustedList.className = 'gn-peer-list gn-trusted-list';
+        trustedList.setAttribute('role', 'list');
+        trusted.append(trustedHeading, trustedList);
+        panel.appendChild(trusted);
+        this._renderTrustedServersInto(trustedList, trustedCount);
+
         return panel;
     }
 
     _setDirectConnectionResult(element, message, tone) {
         element.textContent = message;
         element.className = `gn-direct-result ${tone}`;
+    }
+
+    _clearServerConfirmation(container) {
+        if (!container) return;
+        container.innerHTML = '';
+        container.hidden = true;
+    }
+
+    // Render what the handshake proved, and — when the profile has never
+    // trusted this server — the explicit choice that turns it into a
+    // connection. A hard stop renders the same identity block with no
+    // Connect button at all, because no amount of confirming should be able
+    // to reach a blocked owner or a server that changed hands.
+    _presentPublicConnection(attempt, { result, confirmation, address, input }) {
+        const decision = attempt?.decision;
+        if (!decision) {
+            this._setDirectConnectionResult(result, 'That server did not identify itself.', 'error');
+            return;
+        }
+        const target = attempt.target || address;
+
+        if (attempt.connected) {
+            this._setDirectConnectionResult(
+                result, `${decision.title} — connected to ${target}.`, 'success');
+            if (input) input.value = '';
+            this.renderTrustedServers();
+            return;
+        }
+
+        this._setDirectConnectionResult(result, `${decision.title} — ${target}`,
+            decision.canConnect ? 'pending' : 'error');
+        this._clearServerConfirmation(confirmation);
+        confirmation.hidden = false;
+
+        const detail = document.createElement('p');
+        detail.className = 'gn-server-confirm-detail';
+        detail.textContent = decision.detail;
+        confirmation.appendChild(detail);
+
+        const facts = document.createElement('dl');
+        facts.className = 'gn-server-facts';
+        const addFact = (term, value) => {
+            if (!value) return;
+            const dt = document.createElement('dt');
+            dt.textContent = term;
+            const dd = document.createElement('dd');
+            dd.textContent = value;
+            facts.append(dt, dd);
+        };
+        addFact('Server', formatFingerprint(decision.fingerprint));
+        addFact('Owner', decision.owner ? formatOwnerKey(decision.owner) : 'Unclaimed');
+        addFact('Transport', this._describeTransport(attempt.transport));
+        confirmation.appendChild(facts);
+
+        if (!decision.canConnect) return;
+
+        const actions = document.createElement('div');
+        actions.className = 'gn-server-confirm-actions';
+        const accept = document.createElement('button');
+        accept.type = 'button';
+        accept.className = 'gn-action-button primary gn-server-accept';
+        accept.textContent = 'Connect and save';
+        const decline = document.createElement('button');
+        decline.type = 'button';
+        decline.className = 'gn-action-button gn-server-decline';
+        decline.textContent = 'Cancel';
+
+        accept.onclick = async () => {
+            accept.disabled = true;
+            decline.disabled = true;
+            try {
+                const completed = await this.net.completePublicConnection(attempt.pending, true);
+                if (completed?.connected) {
+                    this._setDirectConnectionResult(result, `Connected to ${target}.`, 'success');
+                    if (input) input.value = '';
+                    this.renderTrustedServers();
+                } else {
+                    this._setDirectConnectionResult(result, 'That connection was not completed.', 'error');
+                }
+            } catch (error) {
+                this._setDirectConnectionResult(
+                    result, error?.message || 'Could not complete the connection.', 'error');
+            } finally {
+                this._clearServerConfirmation(confirmation);
+            }
+        };
+        decline.onclick = async () => {
+            accept.disabled = true;
+            decline.disabled = true;
+            try {
+                await this.net.completePublicConnection(attempt.pending, false);
+            } catch { /* the socket closes on its own timeout either way */ }
+            this._setDirectConnectionResult(result, 'Connection cancelled.', 'error');
+            this._clearServerConfirmation(confirmation);
+        };
+
+        actions.append(accept, decline);
+        confirmation.appendChild(actions);
+        accept.focus?.();
+    }
+
+    _describeTransport(transport) {
+        if (!transport) return '';
+        const tls = {
+            webpki: 'TLS verified against a public certificate authority',
+            'grid-bound': 'TLS bound to this server\'s Grid identity',
+            proxy: 'TLS terminated by a reverse proxy'
+        }[transport.tls] || 'TLS';
+        return transport.pinnedAddress ? `${tls} · ${transport.pinnedAddress}` : tls;
+    }
+
+    // Re-render saved servers across every open copy of the panel, the same
+    // way renderPeerList() does for the roster.
+    renderTrustedServers() {
+        for (const root of document.querySelectorAll('.gn-net-root')) {
+            const list = root.querySelector('.gn-trusted-list');
+            const count = root.querySelector('.gn-trusted-section .gn-section-count');
+            if (list) this._renderTrustedServersInto(list, count);
+        }
+    }
+
+    _renderTrustedServersInto(list, countElement) {
+        const servers = this.net.getTrustedServers?.() || [];
+        list.innerHTML = '';
+        if (countElement) countElement.textContent = servers.length ? String(servers.length) : '';
+
+        if (!servers.length) {
+            const empty = document.createElement('div');
+            empty.className = 'gn-empty-state gn-empty-state-compact';
+            empty.textContent = 'No saved servers yet.';
+            list.appendChild(empty);
+            return;
+        }
+
+        for (const server of servers) {
+            const row = document.createElement('div');
+            row.className = 'gn-peer-item';
+            row.setAttribute('role', 'listitem');
+
+            const info = document.createElement('div');
+            info.className = 'gn-peer-info';
+            const name = document.createElement('div');
+            name.className = 'gn-peer-name';
+            name.textContent = server.label || server.addresses?.[0] || formatFingerprint(server.fingerprint);
+            const meta = document.createElement('div');
+            meta.className = 'gn-peer-machine';
+            meta.textContent = server.ownerPublicKey
+                ? `owner ${formatOwnerKey(server.ownerPublicKey)} · ${formatFingerprint(server.fingerprint)}`
+                : `unclaimed · ${formatFingerprint(server.fingerprint)}`;
+            info.append(name, meta);
+
+            const reconnect = document.createElement('button');
+            reconnect.type = 'button';
+            reconnect.className = 'gn-ping-btn gn-trusted-connect';
+            reconnect.textContent = 'Connect';
+            reconnect.title = 'Connect to this saved server again';
+            reconnect.onclick = async () => {
+                const address = server.addresses?.[0];
+                if (!address) return;
+                reconnect.disabled = true;
+                try {
+                    await this.net.connectPublicPeer?.(address);
+                } catch (error) {
+                    console.warn('[Network] Saved server connection failed:', error?.message);
+                } finally {
+                    reconnect.disabled = false;
+                }
+            };
+
+            const forget = document.createElement('button');
+            forget.type = 'button';
+            forget.className = 'gn-ping-btn gn-trusted-forget';
+            forget.textContent = 'Forget';
+            forget.title = 'Remove this server\'s saved trust';
+            forget.onclick = async () => {
+                forget.disabled = true;
+                await this.net.forgetTrustedServer?.(server.serverPublicKey);
+                this.renderTrustedServers();
+            };
+
+            row.append(info, reconnect, forget);
+            list.appendChild(row);
+        }
     }
 
     _buildRosterSection(className, title, description) {
@@ -1023,6 +1262,52 @@ export class NetworkPanel {
 
             .gn-direct-result.error {
                 color: #fca5a5;
+            }
+
+            .gn-server-confirm {
+                margin-top: 10px;
+                padding: 10px;
+                border: 1px solid rgba(255, 255, 255, 0.12);
+                border-radius: 8px;
+                background: rgba(255, 255, 255, 0.03);
+                display: flex;
+                flex-direction: column;
+                gap: 8px;
+            }
+
+            .gn-server-confirm-detail {
+                margin: 0;
+                font-size: 12px;
+                line-height: 1.5;
+                color: #cbd5e1;
+            }
+
+            .gn-server-facts {
+                display: grid;
+                grid-template-columns: max-content 1fr;
+                gap: 3px 10px;
+                margin: 0;
+                font-size: 11px;
+            }
+
+            .gn-server-facts dt {
+                color: #94a3b8;
+            }
+
+            .gn-server-facts dd {
+                margin: 0;
+                color: #e2e8f0;
+                /* Fingerprints and addresses must never widen the window. */
+                overflow-wrap: anywhere;
+            }
+
+            .gn-server-confirm-actions {
+                display: flex;
+                gap: 8px;
+            }
+
+            .gn-trusted-list .gn-peer-item {
+                align-items: center;
             }
 
             .gn-overview {

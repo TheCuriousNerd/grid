@@ -25,6 +25,8 @@ import {
     collectLocalHttpsNames,
     ensureLocalHttpsIdentity
 } from './local-https.js';
+import { ServerIdentityService } from './server-identity.js';
+import { PublicMeshManager } from './public-mesh.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DATA_DIR_LOCK_FILE = '.grid-server.lock';
@@ -583,7 +585,31 @@ async function startServerLocked(
     // the guards below, so flipping the switch needs no restart. A missing or
     // unreadable file fails closed to loopback-only.
     const APP_SETTINGS_FILE = path.join(DATA_DIR, 'app_settings.json');
-    const appSettings = { mobileAccess: false, githubToken: null };
+    const appSettings = {
+        mobileAccess: false,
+        githubToken: null,
+        // The explicit opt-in for the public mesh listener. Disabled by
+        // default; GRID_PUBLIC_P2P* environment variables override it for
+        // one session without persisting.
+        publicMesh: { enabled: false, port: 4312, certPath: null, keyPath: null, proxy: false }
+    };
+    const normalizePublicMeshSettings = (value) => {
+        if (!value || typeof value !== 'object') return null;
+        const port = value.port === undefined ? 4312 : Number(value.port);
+        if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
+        const asPath = (candidate) => (
+            typeof candidate === 'string' && candidate.trim() && candidate.length <= 1024
+                ? candidate.trim()
+                : null
+        );
+        return {
+            enabled: value.enabled === true,
+            port,
+            certPath: asPath(value.certPath),
+            keyPath: asPath(value.keyPath),
+            proxy: value.proxy === true
+        };
+    };
     // A GitHub token is a single secret-shaped line; anything else (objects,
     // whitespace runs, kilobytes of noise) is a mistake, not a token.
     const normalizeGithubToken = (value) => {
@@ -605,6 +631,8 @@ async function startServerLocked(
             const raw = JSON.parse(fs.readFileSync(APP_SETTINGS_FILE, 'utf-8'));
             appSettings.mobileAccess = raw?.mobileAccess === true;
             appSettings.githubToken = normalizeGithubToken(raw?.githubToken);
+            const publicMeshSettings = normalizePublicMeshSettings(raw?.publicMesh);
+            if (publicMeshSettings) appSettings.publicMesh = publicMeshSettings;
         }
     } catch (error) {
         console.warn(`[Grid] Ignoring unreadable app settings: ${error.message}`);
@@ -636,6 +664,24 @@ async function startServerLocked(
         persistAppSettings({ ...appSettings, githubToken: normalizeGithubToken(token) });
     };
     const githubTokenConfigured = () => !!appSettings.githubToken;
+    const setPublicMeshSettings = (settings) => {
+        persistAppSettings({ ...appSettings, publicMesh: settings });
+    };
+    // Environment variables force the listener on for one session (headless
+    // operators); otherwise the persisted app setting decides.
+    const resolvePublicMeshBootConfig = () => {
+        if (process.env.GRID_PUBLIC_P2P === 'true') {
+            const port = Number(process.env.GRID_PUBLIC_P2P_PORT);
+            return {
+                enabled: true,
+                port: Number.isInteger(port) && port >= 1 && port <= 65535 ? port : 4312,
+                certPath: process.env.GRID_PUBLIC_P2P_CERT || null,
+                keyPath: process.env.GRID_PUBLIC_P2P_KEY || null,
+                proxy: process.env.GRID_PUBLIC_P2P_PROXY === 'true'
+            };
+        }
+        return { ...appSettings.publicMesh };
+    };
     if (mobileAccessEnabled()) {
         console.log('[Grid] Mobile access is enabled: LAN/tailnet clients may connect as renderers.');
     }
@@ -832,6 +878,8 @@ async function startServerLocked(
     // from swallowing the private-network probe.
     let machineId = null;
     let p2pManager = null;
+    let serverIdentity = null;
+    let publicMesh = null;
     app.get('/api/network/identity', (req, res) => {
         if (!directPeerIdentityRequestAllowed(req)) {
             return res.status(403).json({ error: 'Grid peer identity is private-network only' });
@@ -933,6 +981,146 @@ async function startServerLocked(
                 : (error?.message || 'Could not connect to that Grid peer');
             console.warn(`[P2P] Direct connection to ${requested.target} failed: ${message}`);
             return res.status(502).json({ error: message });
+        }
+    });
+
+    // ----- Server identity, ownership claims, and the public mesh ----------
+    //
+    // Reads follow the ordinary renderer guard; every mutation uses the
+    // strict host-machine guard, and the destructive/durable ones are
+    // additionally challenge-bound and signature-verified inside
+    // ServerIdentityService. The renderer signs with the unlocked profile's
+    // vault key; only signed artifacts ever reach these routes.
+    const identityMutation = (failure, handler) => async (req, res) => {
+        if (!isHostMachineWriteRequest(req)) {
+            return res.status(403).json({ error: 'Server ownership can only be changed from this machine' });
+        }
+        if (!serverIdentity) {
+            return res.status(503).json({ error: 'Server identity is unavailable' });
+        }
+        try {
+            return res.json(await handler(req));
+        } catch (error) {
+            const status = Number.isInteger(error?.status) ? error.status : 500;
+            return res.status(status).json({ error: error?.message || failure });
+        }
+    };
+
+    app.get('/api/server-identity', (req, res) => {
+        if (!isAuthorizedRendererHttpRequest(req)) {
+            return res.status(403).json({ error: 'Local Grid access only' });
+        }
+        if (!serverIdentity) {
+            return res.status(503).json({ error: 'Server identity is unavailable' });
+        }
+        res.set('Cache-Control', 'no-store');
+        return res.json({
+            ...serverIdentity.describe(),
+            publicMesh: publicMesh ? publicMesh.status() : null,
+            publicMeshSettings: { ...appSettings.publicMesh },
+            publicMeshEnvForced: process.env.GRID_PUBLIC_P2P === 'true'
+        });
+    });
+    app.post('/api/server-identity/challenge', identityMutation('Could not issue a challenge', async () => ({
+        challenge: serverIdentity.issueChallenge(),
+        serverPublicKey: serverIdentity.publicKeyHex
+    })));
+    app.post('/api/server-identity/claim', identityMutation('Could not claim this server', async (req) => ({
+        record: await serverIdentity.applyClaim(req.body || {})
+    })));
+    app.post('/api/server-identity/refresh', identityMutation('Could not refresh the claim', async (req) => ({
+        record: await serverIdentity.applyClaim(req.body || {}, { action: 'refresh' })
+    })));
+    app.post('/api/server-identity/transfer', identityMutation('Could not start the transfer', async (req) => ({
+        pendingTransfer: await serverIdentity.beginTransfer(req.body || {})
+    })));
+    app.post('/api/server-identity/transfer-accept', identityMutation('Could not accept the transfer', async (req) => ({
+        record: await serverIdentity.acceptTransfer(req.body || {})
+    })));
+    app.post('/api/server-identity/transfer-cancel', identityMutation('Could not cancel the transfer', async () => {
+        serverIdentity.cancelTransfer();
+        return { pendingTransfer: null };
+    }));
+    app.post('/api/server-identity/revoke', identityMutation('Could not revoke the claim', async (req) => {
+        const revocation = await serverIdentity.revoke(req.body || {});
+        return { revocation };
+    }));
+    app.post('/api/server-identity/rotate', identityMutation('Could not rotate the server identity', async (req) => {
+        const rotation = await serverIdentity.rotate(req.body || {});
+        return rotation;
+    }));
+    app.post('/api/server-identity/reset', identityMutation('Could not reset the server identity', async (req) => {
+        // Destructive recovery: an explicit confirmation phrase stands in
+        // for a signature, because this path exists precisely for the case
+        // where the owner's identity is lost.
+        if (req.body?.confirm !== 'reset-server-identity') {
+            const error = new Error('Confirm the reset with confirm: "reset-server-identity"');
+            error.status = 400;
+            throw error;
+        }
+        const result = await serverIdentity.reset();
+        publicMesh?.dropAuthenticatedPeers();
+        console.warn('[Identity] Server identity was destructively reset');
+        return result;
+    }));
+    app.post('/api/server-identity/invite', identityMutation('Could not create a pairing invite', async () => (
+        serverIdentity.createInvite()
+    )));
+    app.post('/api/server-identity/trust', identityMutation('Could not update the block lists', async (req) => {
+        const trust = serverIdentity.setBlockedKeys(req.body || {});
+        publicMesh?.enforceBlocks();
+        return { trust };
+    }));
+
+    // Authenticated public connections. The handshake and its verification
+    // run here; the renderer applies trust policy (friend keys, pins,
+    // first-connection confirmation) and then completes or declines the
+    // pending admission.
+    app.post('/api/network/public-connect', async (req, res) => {
+        if (!isHostMachineWriteRequest(req)) {
+            return res.status(403).json({ error: 'Public peer connections can only be started from this machine' });
+        }
+        if (!publicMesh || !serverIdentity) {
+            return res.status(503).json({ error: 'Public peer networking is unavailable' });
+        }
+        const inviteToken = typeof req.body?.inviteToken === 'string'
+            && req.body.inviteToken.length >= 16 && req.body.inviteToken.length <= 128
+            ? req.body.inviteToken
+            : null;
+        const expectedFingerprint = typeof req.body?.fingerprint === 'string'
+            && /^[0-9a-f]{64}$/.test(req.body.fingerprint)
+            ? req.body.fingerprint
+            : null;
+        try {
+            const result = await publicMesh.connect(req.body?.address, {
+                inviteToken,
+                expectedFingerprint
+            });
+            return res.json(result);
+        } catch (error) {
+            const status = Number.isInteger(error?.status) ? error.status : 502;
+            return res.status(status).json({
+                error: error?.message || 'Could not connect to that Grid server',
+                code: error?.code ?? null
+            });
+        }
+    });
+    app.post('/api/network/public-connect/complete', async (req, res) => {
+        if (!isHostMachineWriteRequest(req)) {
+            return res.status(403).json({ error: 'Public peer connections can only be completed from this machine' });
+        }
+        if (!publicMesh) {
+            return res.status(503).json({ error: 'Public peer networking is unavailable' });
+        }
+        const token = req.body?.pending;
+        if (typeof token !== 'string' || !/^[0-9a-f]{32}$/.test(token)) {
+            return res.status(400).json({ error: 'Provide the pending connection token' });
+        }
+        try {
+            return res.json(publicMesh.complete(token, req.body?.accept === true));
+        } catch (error) {
+            const status = Number.isInteger(error?.status) ? error.status : 500;
+            return res.status(status).json({ error: error?.message || 'Could not complete the connection' });
         }
     });
 
@@ -1060,7 +1248,12 @@ async function startServerLocked(
             mobileAccess: mobileAccessEnabled(),
             // Presence only — the token itself is never readable over HTTP.
             githubTokenConfigured: githubTokenConfigured(),
-            localHttps
+            localHttps,
+            publicMesh: {
+                ...appSettings.publicMesh,
+                envForced: process.env.GRID_PUBLIC_P2P === 'true',
+                listener: publicMesh ? publicMesh.status() : null
+            }
         });
     });
     app.get('/api/local-https-ca.cer', (req, res) => {
@@ -1078,14 +1271,41 @@ async function startServerLocked(
         });
         return res.send(localHttpsState.material.caDer);
     });
-    app.put('/api/app-settings', (req, res) => {
+    app.put('/api/app-settings', async (req, res) => {
         if (!isHostMachineWriteRequest(req)) {
             return res.status(403).json({ error: 'App settings can only be changed on this machine' });
         }
         const hasMobileAccess = req.body?.mobileAccess !== undefined;
         const hasGithubToken = Object.prototype.hasOwnProperty.call(req.body || {}, 'githubToken');
-        if (!hasMobileAccess && !hasGithubToken) {
-            return res.status(400).json({ error: 'Provide mobileAccess and/or githubToken' });
+        const hasPublicMesh = Object.prototype.hasOwnProperty.call(req.body || {}, 'publicMesh');
+        if (!hasMobileAccess && !hasGithubToken && !hasPublicMesh) {
+            return res.status(400).json({ error: 'Provide mobileAccess, githubToken, and/or publicMesh' });
+        }
+        let nextPublicMesh = null;
+        if (hasPublicMesh) {
+            nextPublicMesh = normalizePublicMeshSettings(req.body.publicMesh);
+            if (!nextPublicMesh) {
+                return res.status(400).json({ error: 'publicMesh must carry enabled, a valid port, optional certPath/keyPath, and proxy' });
+            }
+        }
+        // Unlike the pure switches above, the listener is applied BEFORE the
+        // setting persists: a certificate path that cannot load should fail
+        // this request, not persist as enabled-but-broken for the next boot.
+        if (nextPublicMesh) {
+            if (publicMesh) {
+                try {
+                    await publicMesh.configure(nextPublicMesh);
+                } catch (error) {
+                    return res.status(error?.status ?? 500).json({
+                        error: `Could not apply the public mesh settings: ${error.message}`
+                    });
+                }
+            } else if (nextPublicMesh.enabled) {
+                const reason = process.env.GRID_DISABLE_P2P === 'true'
+                    ? 'peer networking is disabled (GRID_DISABLE_P2P)'
+                    : 'peer networking is still starting';
+                return res.status(503).json({ error: `Cannot enable the public mesh: ${reason}` });
+            }
         }
         if (hasMobileAccess && typeof req.body.mobileAccess !== 'boolean') {
             return res.status(400).json({ error: 'mobileAccess must be a boolean' });
@@ -1099,6 +1319,7 @@ async function startServerLocked(
         try {
             if (hasMobileAccess) setMobileAccess(req.body.mobileAccess);
             if (hasGithubToken) setGithubToken(req.body.githubToken);
+            if (nextPublicMesh) setPublicMeshSettings(nextPublicMesh);
         } catch (error) {
             return res.status(500).json({ error: `Could not persist app settings: ${error.message}` });
         }
@@ -1109,9 +1330,17 @@ async function startServerLocked(
             // The value never reaches the log; only the transition does.
             console.log(`[Grid] Self-update GitHub token ${githubTokenConfigured() ? 'stored' : 'cleared'}`);
         }
+        if (nextPublicMesh) {
+            console.log(`[Grid] Public mesh ${nextPublicMesh.enabled ? `enabled on port ${nextPublicMesh.port}` : 'disabled'} from settings`);
+        }
         return res.json({
             mobileAccess: mobileAccessEnabled(),
-            githubTokenConfigured: githubTokenConfigured()
+            githubTokenConfigured: githubTokenConfigured(),
+            publicMesh: {
+                ...appSettings.publicMesh,
+                envForced: process.env.GRID_PUBLIC_P2P === 'true',
+                listener: publicMesh ? publicMesh.status() : null
+            }
         });
     });
 
@@ -4209,9 +4438,35 @@ async function startServerLocked(
     }
     console.log(`Machine ID: ${machineId}`);
 
+    // The machine id above is a routing label. The server's cryptographic
+    // identity — the key the public mesh authenticates and ownership claims
+    // bind to — is separate and lives under server_identity/. Failure to
+    // load it disables ownership and the public mesh, never the LAN server.
+    try {
+        serverIdentity = await ServerIdentityService.load(DATA_DIR, { machineId });
+        console.log(`[Identity] Server identity ${serverIdentity.fingerprint.slice(0, 16)}…`);
+    } catch (error) {
+        console.error(`[Identity] Server identity unavailable: ${error.message}`);
+    }
+
     let shuttingDown = false;
+    // The public mesh owns a listening socket and outbound TLS sockets, so
+    // its teardown is awaited like an add-on's rather than fired and
+    // forgotten: an unclosed listener keeps the process alive after
+    // server.close() reports done.
+    let publicMeshShutdown = null;
+    const stopPublicMesh = () => {
+        if (!publicMesh) return Promise.resolve();
+        if (!publicMeshShutdown) {
+            publicMeshShutdown = Promise.resolve()
+                .then(() => publicMesh.stop())
+                .catch((error) => console.warn('[PublicMesh] Shutdown failed:', error.message));
+        }
+        return publicMeshShutdown;
+    };
     const stopP2P = () => {
         shuttingDown = true;
+        void stopPublicMesh();
         try { p2pManager?.stop?.(); } catch (error) {
             console.warn('[P2P] Shutdown failed:', error.message);
         }
@@ -4436,7 +4691,7 @@ async function startServerLocked(
                     stopP2P();
                     stopReferenceState();
                     flushPartialCheckpoints();
-                    void addonHost.close().finally(() => {
+                    void Promise.all([addonHost.close(), stopPublicMesh()]).finally(() => {
                         // Add-ons may own child processes and private state in
                         // the same data directory. Do not release the lock
                         // until their async shutdown is actually complete.
@@ -4454,6 +4709,7 @@ async function startServerLocked(
                     if (!gracefulClose) {
                         gracefulClose = (async () => {
                             await addonHost.close();
+                            await stopPublicMesh();
                             if (localHttpsState.server?.listening) {
                                 await new Promise((resolveHttps, rejectHttps) => {
                                     localHttpsState.server.close((error) =>
@@ -4591,6 +4847,24 @@ async function startServerLocked(
                             console.error('[P2P] Failed to initialize:', error);
                             stopP2P();
                         });
+
+                        // The public mesh needs both the identity service and
+                        // the peer table; it stays dormant unless configured.
+                        if (serverIdentity) {
+                            publicMesh = new PublicMeshManager({
+                                identity: serverIdentity,
+                                p2p: p2pManager,
+                                machineId,
+                                serverPort: listeningPort,
+                                dataDir: DATA_DIR
+                            });
+                            const meshBootConfig = resolvePublicMeshBootConfig();
+                            if (meshBootConfig.enabled) {
+                                publicMesh.configure(meshBootConfig).catch((error) => {
+                                    console.error(`[PublicMesh] Listener failed to start: ${error.message}`);
+                                });
+                            }
+                        }
                         if (shuttingDown) stopP2P();
                     }).catch((error) => {
                         console.error('[P2P] Failed to start:', error);
@@ -4608,6 +4882,8 @@ async function startServerLocked(
                     httpsCaFingerprint: localHttpsState.material?.caFingerprint || null,
                     wss,
                     getP2P: () => p2pManager,
+                    getServerIdentity: () => serverIdentity,
+                    getPublicMesh: () => publicMesh,
                     addonHost,
                     createFileReferenceToken,
                     startMissingFileSearch,

@@ -1,5 +1,13 @@
 import { isStandaloneRuntime, resolveServerEndpoint } from '../../../core/serverEndpoint.js';
 import { NetworkPanel } from '../ui/NetworkPanel.js';
+import {
+    TRUST_STATES,
+    buildServerPin,
+    evaluateServerTrust,
+    isAutomaticTrustState,
+    isHardStopTrustState,
+    updateServerPin
+} from './PublicServerTrust.js';
 
 const IDENTIFY_FALLBACK_MS = 750;
 // Servers relay this connection's identity proof to the rest of the mesh, and
@@ -177,6 +185,11 @@ export class NetworkManager {
         this.clientId = null;
         this.peers = []; // Array of { id, name, status, publicKey, etc }
         this.recentConnections = []; // Array of past peers { name, publicKey, lastSeen, ... }
+        // Public Grid servers this profile has explicitly trusted, keyed by
+        // the server's identity key rather than its address: a server that
+        // moves, changes DNS name, or sits behind a new proxy is still the
+        // same server, and an address that changes hands is not.
+        this.trustedServers = [];
         this.blockedPeers = new Set(); // Set of peer IDs we've disconnected from
         this.discoverable = true; // Whether this client is discoverable by others
         // Set when the stored preference could not be read, so this session is
@@ -253,6 +266,9 @@ export class NetworkManager {
 
         // Load recent connections
         await this._loadRecentConnections();
+
+        // Load trusted public servers
+        await this._loadTrustedServers();
 
         // Load blocked peers
         await this._loadBlockedPeers();
@@ -1260,6 +1276,389 @@ export class NetworkManager {
             peerId: payload.peerId || null
         });
         return payload;
+    }
+
+    // Build a URL on the local Grid server's own origin. Public connections
+    // are started by this machine's backend, never by the browser: the
+    // renderer has no business dialing an arbitrary Internet host, and the
+    // handshake needs Node's TLS layer anyway.
+    _localApiUrl(pathname) {
+        const endpoint = this.connectionEndpoint || this._resolveServerEndpoint();
+        const url = new URL(endpoint.url);
+        url.protocol = endpoint.protocol === 'wss' ? 'https:' : 'http:';
+        url.pathname = pathname;
+        url.search = '';
+        url.hash = '';
+        return url;
+    }
+
+    async _postLocalApi(pathname, body, { failure = 'Could not reach the local Grid server' } = {}) {
+        if (isStandaloneRuntime()) {
+            throw new Error('This Grid runs standalone in your browser; connecting to peers needs the Grid app or server');
+        }
+        let response;
+        let payload = null;
+        try {
+            response = await fetch(this._localApiUrl(pathname), {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(body ?? {})
+            });
+            payload = await response.json().catch(() => null);
+        } catch {
+            throw new Error(failure);
+        }
+        if (!response.ok) {
+            const error = new Error(payload?.error || failure);
+            error.status = response.status;
+            error.code = payload?.code ?? null;
+            throw error;
+        }
+        return payload ?? {};
+    }
+
+    async _getLocalApi(pathname, { failure = 'Could not reach the local Grid server' } = {}) {
+        if (isStandaloneRuntime()) throw new Error(failure);
+        let response;
+        let payload = null;
+        try {
+            response = await fetch(this._localApiUrl(pathname), {
+                headers: { Accept: 'application/json' }
+            });
+            payload = await response.json().catch(() => null);
+        } catch {
+            throw new Error(failure);
+        }
+        if (!response.ok) {
+            const error = new Error(payload?.error || failure);
+            error.status = response.status;
+            throw error;
+        }
+        return payload ?? {};
+    }
+
+    // Start an authenticated public connection. The backend performs the TLS
+    // dial and the mutual signed handshake, then HOLDS the socket; this
+    // method applies the profile's trust policy to what the handshake proved
+    // and either completes the connection, or returns a decision the UI must
+    // present. Nothing joins the mesh until `completePublicConnection` runs.
+    async connectPublicPeer(address, { inviteToken = null, fingerprint = null } = {}) {
+        const result = await this._postLocalApi('/api/network/public-connect', {
+            address, inviteToken, fingerprint
+        }, { failure: 'Could not reach the local Grid server' });
+
+        if (!result.pending) {
+            throw new Error('That server did not offer a connection to confirm');
+        }
+
+        const decision = this.evaluatePublicServer(result.summary, { invited: result.invited === true });
+        const pending = {
+            pending: result.pending,
+            target: result.target,
+            transport: result.transport ?? null,
+            summary: result.summary,
+            decision
+        };
+
+        // A hard stop is closed immediately rather than left waiting: leaving
+        // an authenticated socket parked for a server the user must not talk
+        // to is exactly the state this policy exists to prevent.
+        if (isHardStopTrustState(decision.state)) {
+            await this.completePublicConnection(result.pending, false).catch(() => {});
+            this._logDiagnostic('public-connect-refused', {
+                message: `${decision.title}: ${result.target}`,
+                state: decision.state
+            });
+            return { ...pending, connected: false, closed: true };
+        }
+
+        if (isAutomaticTrustState(decision.state)) {
+            const completed = await this.completePublicConnection(result.pending, true);
+            return { ...pending, ...completed };
+        }
+
+        return pending;
+    }
+
+    // Resolve a held connection. Accepting also records the pin that turns
+    // this server into a "previously trusted" one next time.
+    async completePublicConnection(pending, accept, { label = null } = {}) {
+        const result = await this._postLocalApi('/api/network/public-connect/complete', {
+            pending, accept: accept === true
+        }, { failure: 'Could not reach the local Grid server' });
+
+        if (accept === true && result.connected && result.summary?.serverPublicKey) {
+            await this._rememberTrustedServer(result.summary, {
+                address: result.target ?? null,
+                label
+            });
+            this._logDiagnostic('public-connect', {
+                message: `Connected to ${result.target || 'a public Grid server'}`,
+                peerId: result.peerId || null
+            });
+        }
+        return result;
+    }
+
+    // Apply this profile's friends, blocks, and pins to a verified server.
+    evaluatePublicServer(summary, { invited = false } = {}) {
+        const users = this.users?.api;
+        const friendKeys = (users?.getFriends?.() || [])
+            .map((friend) => friend?.publicKey)
+            .filter(Boolean);
+        const blockedKeys = users?.getBlockedUsers?.() || [];
+        const peerNames = {};
+        for (const friend of users?.getFriends?.() || []) {
+            if (friend?.publicKey && friend?.name) peerNames[friend.publicKey] = friend.name;
+        }
+        return evaluateServerTrust(summary, {
+            friendKeys,
+            blockedKeys,
+            peerNames,
+            invited,
+            pin: this.getTrustedServer(summary?.serverPublicKey)
+        });
+    }
+
+    getTrustedServers() {
+        return this.trustedServers;
+    }
+
+    getTrustedServer(serverPublicKey) {
+        if (!serverPublicKey) return null;
+        return this.trustedServers.find((entry) => entry.serverPublicKey === serverPublicKey) || null;
+    }
+
+    async forgetTrustedServer(serverPublicKey) {
+        const before = this.trustedServers.length;
+        this.trustedServers = this.trustedServers.filter(
+            (entry) => entry.serverPublicKey !== serverPublicKey);
+        if (this.trustedServers.length === before) return false;
+        await this._saveTrustedServers();
+        this._emit('trusted-servers-changed', { serverPublicKey, removed: true });
+        return true;
+    }
+
+    async _rememberTrustedServer(summary, { address = null, label = null } = {}) {
+        const existing = this.getTrustedServer(summary.serverPublicKey);
+        const pin = existing
+            ? updateServerPin(existing, summary, { address })
+            : buildServerPin(summary, { address, label });
+        this.trustedServers = [
+            pin,
+            ...this.trustedServers.filter((entry) => entry.serverPublicKey !== pin.serverPublicKey)
+        ].slice(0, 50);
+        await this._saveTrustedServers();
+        this._emit('trusted-servers-changed', { serverPublicKey: pin.serverPublicKey, removed: false });
+        return pin;
+    }
+
+    async _saveTrustedServers() {
+        const storage = this.grid.modules.get('core.storage');
+        if (!storage?.api?.setUserSetting) return;
+        try {
+            await storage.api.setUserSetting('trustedServers', this.trustedServers);
+        } catch (error) {
+            console.error('[Network] Failed to save trusted servers:', error);
+        }
+    }
+
+    async _loadTrustedServers() {
+        const storage = this.grid.modules.get('core.storage');
+        if (!storage?.api?.getUserSettings) return;
+        try {
+            const settings = await storage.api.getUserSettings();
+            if (Array.isArray(settings.trustedServers)) {
+                this.trustedServers = settings.trustedServers.filter(
+                    (entry) => typeof entry?.serverPublicKey === 'string');
+            }
+        } catch (error) {
+            console.error('[Network] Failed to load trusted servers:', error);
+        }
+    }
+
+    // ----- machine-local server identity and ownership --------------------
+    //
+    // These front the host-machine-guarded backend routes. Every mutation is
+    // signed by the unlocked profile's own key against a server-issued
+    // single-use challenge; the private key never leaves the vault, and only
+    // the resulting signed artifact is sent.
+
+    async getServerIdentity() {
+        return await this._getLocalApi('/api/server-identity', {
+            failure: 'Could not read this server\'s identity'
+        });
+    }
+
+    // Every ownership operation needs a signing identity; without one the
+    // failure should name the cause rather than surface as a TypeError from
+    // whichever call happened to reach for `sign` first.
+    _requireSigningProfile() {
+        const api = this.crypto?.api;
+        if (!api?.sign || !api.getPublicKey?.()) {
+            throw new Error('Unlock a profile before changing server ownership');
+        }
+        return api;
+    }
+
+    async _signOwnershipRequest(action, body = null) {
+        const crypto = this._requireSigningProfile();
+        const { challenge } = await this._postLocalApi('/api/server-identity/challenge', {}, {
+            failure: 'Could not start an ownership request'
+        });
+        // Field order is the canonicalization on both sides; do not reorder.
+        const signed = await crypto.sign({
+            type: 'grid-server-ownership-request-v1',
+            action,
+            challenge,
+            at: Date.now(),
+            body
+        });
+        return { data: signed.data, signature: signed.signature, signer: signed.signer };
+    }
+
+    async claimServer({ validityMs = 90 * 24 * 60 * 60 * 1000 } = {}) {
+        const crypto = this._requireSigningProfile();
+        const identity = await this.getServerIdentity();
+        const ownerPublicKey = crypto.getPublicKey();
+        const existing = identity.claim?.claim;
+        const issuedAt = Date.now();
+        const claim = {
+            type: 'grid-server-ownership-v1',
+            serverPublicKey: identity.serverPublicKey,
+            ownerPublicKey,
+            generation: existing?.ownerPublicKey === ownerPublicKey ? existing.generation : 1,
+            issuedAt,
+            validUntil: issuedAt + validityMs
+        };
+        const signed = await crypto.sign(claim);
+        const requestProof = await this._signOwnershipRequest('claim', {
+            claimHash: await this._sha256Hex(JSON.stringify(claim))
+        });
+        return await this._postLocalApi('/api/server-identity/claim', {
+            claim, ownerSignature: signed.signature, requestProof
+        }, { failure: 'Could not claim this server' });
+    }
+
+    async revokeServerClaim() {
+        const identity = await this.getServerIdentity();
+        const claim = identity.claim?.claim;
+        if (!claim) throw new Error('This server has no ownership claim to revoke');
+        const crypto = this._requireSigningProfile();
+        const revocation = {
+            type: 'grid-server-ownership-revocation-v1',
+            serverPublicKey: claim.serverPublicKey,
+            ownerPublicKey: claim.ownerPublicKey,
+            generation: claim.generation,
+            at: Date.now()
+        };
+        const signed = await crypto.sign(revocation);
+        const requestProof = await this._signOwnershipRequest('revoke', {
+            revocationHash: await this._sha256Hex(JSON.stringify(revocation))
+        });
+        return await this._postLocalApi('/api/server-identity/revoke', {
+            revocation, ownerSignature: signed.signature, requestProof
+        }, { failure: 'Could not revoke the ownership claim' });
+    }
+
+    async transferServerOwnership(toOwnerPublicKey) {
+        if (!/^04[0-9a-f]{128}$/i.test(String(toOwnerPublicKey || ''))) {
+            throw new Error('Enter the new owner\'s full profile public key');
+        }
+        const identity = await this.getServerIdentity();
+        const claim = identity.claim?.claim;
+        if (!claim) throw new Error('This server has no owner to transfer from');
+        const crypto = this._requireSigningProfile();
+        const transfer = {
+            type: 'grid-server-ownership-transfer-v1',
+            serverPublicKey: claim.serverPublicKey,
+            fromOwnerPublicKey: claim.ownerPublicKey,
+            toOwnerPublicKey: String(toOwnerPublicKey).toLowerCase(),
+            generation: claim.generation + 1,
+            at: Date.now()
+        };
+        const signed = await crypto.sign(transfer);
+        const requestProof = await this._signOwnershipRequest('transfer', {
+            transferHash: await this._sha256Hex(JSON.stringify(transfer))
+        });
+        return await this._postLocalApi('/api/server-identity/transfer', {
+            transfer, ownerSignature: signed.signature, requestProof
+        }, { failure: 'Could not start the ownership transfer' });
+    }
+
+    async acceptServerOwnership({ validityMs = 90 * 24 * 60 * 60 * 1000 } = {}) {
+        const identity = await this.getServerIdentity();
+        const pending = identity.pendingTransfer?.transfer;
+        if (!pending) throw new Error('This server has no pending ownership transfer');
+        const crypto = this._requireSigningProfile();
+        const ownerPublicKey = crypto.getPublicKey();
+        if (ownerPublicKey !== pending.toOwnerPublicKey) {
+            throw new Error('This transfer names a different profile');
+        }
+        const issuedAt = Date.now();
+        const claim = {
+            type: 'grid-server-ownership-v1',
+            serverPublicKey: pending.serverPublicKey,
+            ownerPublicKey,
+            generation: pending.generation,
+            issuedAt,
+            validUntil: issuedAt + validityMs
+        };
+        const signed = await crypto.sign(claim);
+        const requestProof = await this._signOwnershipRequest('transfer-accept', {
+            claimHash: await this._sha256Hex(JSON.stringify(claim))
+        });
+        return await this._postLocalApi('/api/server-identity/transfer-accept', {
+            claim, ownerSignature: signed.signature, requestProof
+        }, { failure: 'Could not accept the ownership transfer' });
+    }
+
+    async rotateServerIdentity() {
+        const requestProof = await this._signOwnershipRequest('rotate');
+        const result = await this._postLocalApi('/api/server-identity/rotate', { requestProof }, {
+            failure: 'Could not rotate this server\'s identity'
+        });
+        // The old claim named the retired key, so the owner immediately signs
+        // a fresh one — otherwise the server would advertise as unclaimed.
+        await this.claimServer().catch(() => {});
+        return result;
+    }
+
+    async resetServerIdentity() {
+        return await this._postLocalApi('/api/server-identity/reset', {
+            confirm: 'reset-server-identity'
+        }, { failure: 'Could not reset this server\'s identity' });
+    }
+
+    async createPairingInvite() {
+        return await this._postLocalApi('/api/server-identity/invite', {}, {
+            failure: 'Could not create a pairing invite'
+        });
+    }
+
+    async setPublicMeshSettings(settings) {
+        const url = this._localApiUrl('/api/app-settings');
+        let response;
+        let payload = null;
+        try {
+            response = await fetch(url, {
+                method: 'PUT',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ publicMesh: settings })
+            });
+            payload = await response.json().catch(() => null);
+        } catch {
+            throw new Error('Could not reach the local Grid server');
+        }
+        if (!response.ok) throw new Error(payload?.error || 'Could not change the public mesh setting');
+        return payload;
+    }
+
+    async _sha256Hex(text) {
+        const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
+        return Array.from(new Uint8Array(digest))
+            .map((byte) => byte.toString(16).padStart(2, '0'))
+            .join('');
     }
 
     _startLatencySampling() {

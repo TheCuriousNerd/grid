@@ -1,0 +1,260 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+
+import {
+    TRUST_STATES,
+    buildServerPin,
+    evaluateServerTrust,
+    formatFingerprint,
+    formatOwnerKey,
+    isAutomaticTrustState,
+    isHardStopTrustState,
+    parsePairingInvite,
+    updateServerPin
+} from '../src/modules/core/network/PublicServerTrust.js';
+
+const FRIEND = `04${'1'.repeat(128)}`;
+const STRANGER = `04${'2'.repeat(128)}`;
+const ENEMY = `04${'3'.repeat(128)}`;
+const SERVER_KEY = `04${'a'.repeat(128)}`;
+const FINGERPRINT = 'b'.repeat(64);
+
+function summary(overrides = {}) {
+    return {
+        serverPublicKey: SERVER_KEY,
+        fingerprint: FINGERPRINT,
+        ownerPublicKey: FRIEND,
+        claimState: 'valid',
+        generation: 1,
+        validUntil: Date.now() + 60_000,
+        rotations: [],
+        ...overrides
+    };
+}
+
+test('a friend-owned server with a valid claim connects without asking', () => {
+    const decision = evaluateServerTrust(summary(), {
+        friendKeys: [FRIEND],
+        peerNames: { [FRIEND]: 'Ada' }
+    });
+    assert.equal(decision.state, TRUST_STATES.VERIFIED_FRIEND);
+    assert.equal(decision.canConnect, true);
+    assert.equal(decision.requiresConfirmation, false);
+    assert.equal(isAutomaticTrustState(decision.state), true);
+    assert.match(decision.title, /Ada/);
+});
+
+test('a non-friend owner requires explicit confirmation and shows the fingerprint', () => {
+    const decision = evaluateServerTrust(summary({ ownerPublicKey: STRANGER }), {
+        friendKeys: [FRIEND]
+    });
+    assert.equal(decision.state, TRUST_STATES.UNCLAIMED);
+    assert.equal(decision.canConnect, true);
+    assert.equal(decision.requiresConfirmation, true);
+    assert.match(decision.detail, new RegExp(formatFingerprint(FINGERPRINT)));
+    assert.equal(isAutomaticTrustState(decision.state), false);
+});
+
+test('an unclaimed server requires confirmation', () => {
+    const decision = evaluateServerTrust(
+        summary({ ownerPublicKey: null, claimState: 'unclaimed', generation: null }),
+        { friendKeys: [FRIEND] }
+    );
+    assert.equal(decision.state, TRUST_STATES.UNCLAIMED);
+    assert.equal(decision.requiresConfirmation, true);
+    assert.match(decision.detail, /does not claim an owner/);
+});
+
+test('a pin makes a non-friend server previously trusted', () => {
+    const pin = buildServerPin(summary({ ownerPublicKey: STRANGER }), { address: '203.0.113.20:4312' });
+    const decision = evaluateServerTrust(summary({ ownerPublicKey: STRANGER }), {
+        friendKeys: [FRIEND],
+        pin
+    });
+    assert.equal(decision.state, TRUST_STATES.PREVIOUSLY_TRUSTED);
+    assert.equal(decision.canConnect, true);
+    assert.equal(isAutomaticTrustState(decision.state), true);
+});
+
+test('a blocked owner is refused outright, even with a pin', () => {
+    const pin = buildServerPin(summary({ ownerPublicKey: ENEMY }));
+    const decision = evaluateServerTrust(summary({ ownerPublicKey: ENEMY }), {
+        friendKeys: [ENEMY],
+        blockedKeys: [ENEMY],
+        pin
+    });
+    assert.equal(decision.state, TRUST_STATES.BLOCKED);
+    assert.equal(decision.canConnect, false);
+    assert.equal(isHardStopTrustState(decision.state), true);
+});
+
+test('a changed owner on a pinned server is a hard stop', () => {
+    const pin = buildServerPin(summary({ ownerPublicKey: FRIEND }));
+    const decision = evaluateServerTrust(
+        summary({ ownerPublicKey: STRANGER, generation: 2 }),
+        { friendKeys: [FRIEND, STRANGER], pin }
+    );
+    assert.equal(decision.state, TRUST_STATES.OWNERSHIP_CHANGED);
+    assert.equal(decision.canConnect, false);
+    assert.equal(isHardStopTrustState(decision.state), true);
+    // Even a friend inheriting the server must not connect silently.
+    assert.match(decision.detail, /Forget the saved server/);
+});
+
+test('a pinned server that drops its owner is a hard stop', () => {
+    const pin = buildServerPin(summary());
+    const decision = evaluateServerTrust(
+        summary({ ownerPublicKey: null, claimState: 'unclaimed', generation: null }),
+        { friendKeys: [FRIEND], pin }
+    );
+    assert.equal(decision.state, TRUST_STATES.OWNERSHIP_CHANGED);
+    assert.equal(decision.canConnect, false);
+});
+
+test('a rolled-back ownership generation is a hard stop', () => {
+    const pin = buildServerPin(summary({ generation: 3 }));
+    const decision = evaluateServerTrust(summary({ generation: 2 }), {
+        friendKeys: [FRIEND],
+        pin
+    });
+    assert.equal(decision.state, TRUST_STATES.OWNERSHIP_CHANGED);
+    assert.match(decision.detail, /older ownership claim/);
+});
+
+test('a moving-forward generation on the same owner still connects', () => {
+    const pin = buildServerPin(summary({ generation: 1 }));
+    const decision = evaluateServerTrust(summary({ generation: 2 }), {
+        friendKeys: [FRIEND],
+        pin
+    });
+    assert.equal(decision.state, TRUST_STATES.VERIFIED_FRIEND);
+});
+
+test('an unverifiable claim is refused rather than downgraded', () => {
+    const decision = evaluateServerTrust(summary({ claimState: 'invalid' }), {
+        friendKeys: [FRIEND]
+    });
+    assert.equal(decision.state, TRUST_STATES.INVALID_CLAIM);
+    assert.equal(decision.canConnect, false);
+    assert.equal(isHardStopTrustState(decision.state), true);
+});
+
+test('an expired claim never counts as friend-verified', () => {
+    const decision = evaluateServerTrust(summary({ claimState: 'expired' }), {
+        friendKeys: [FRIEND],
+        peerNames: { [FRIEND]: 'Ada' }
+    });
+    assert.equal(decision.state, TRUST_STATES.UNCLAIMED);
+    assert.equal(decision.requiresConfirmation, true);
+    assert.match(decision.title, /Expired/);
+});
+
+test('a removed friend keeps the claim but loses automatic trust', () => {
+    // Friend removed: no pin, no friend key. The claim is still valid, so
+    // the server is offered — with confirmation, not silently.
+    const decision = evaluateServerTrust(summary(), { friendKeys: [] });
+    assert.equal(decision.state, TRUST_STATES.UNCLAIMED);
+    assert.equal(decision.requiresConfirmation, true);
+
+    // With a pin it stays connectable without a fresh prompt.
+    const pinned = evaluateServerTrust(summary(), {
+        friendKeys: [],
+        pin: buildServerPin(summary())
+    });
+    assert.equal(pinned.state, TRUST_STATES.PREVIOUSLY_TRUSTED);
+});
+
+test('an invite pairs an unclaimed server without a fingerprint prompt', () => {
+    const decision = evaluateServerTrust(
+        summary({ ownerPublicKey: null, claimState: 'unclaimed', generation: null }),
+        { invited: true }
+    );
+    assert.equal(decision.state, TRUST_STATES.UNCLAIMED);
+    assert.equal(decision.canConnect, true);
+    assert.equal(decision.requiresConfirmation, false);
+    assert.match(decision.detail, /one-time invite/);
+});
+
+test('an invite does not override a block or an ownership change', () => {
+    const blocked = evaluateServerTrust(summary({ ownerPublicKey: ENEMY }), {
+        blockedKeys: [ENEMY],
+        invited: true
+    });
+    assert.equal(blocked.state, TRUST_STATES.BLOCKED);
+
+    const changed = evaluateServerTrust(summary({ ownerPublicKey: STRANGER }), {
+        pin: buildServerPin(summary({ ownerPublicKey: FRIEND })),
+        invited: true
+    });
+    assert.equal(changed.state, TRUST_STATES.OWNERSHIP_CHANGED);
+});
+
+test('a server with no identity at all is refused', () => {
+    const decision = evaluateServerTrust(null, { friendKeys: [FRIEND] });
+    assert.equal(decision.state, TRUST_STATES.INVALID_CLAIM);
+    assert.equal(decision.canConnect, false);
+});
+
+test('pins carry identity and address history, never secrets', () => {
+    const pin = buildServerPin(summary(), { address: 'grid.example.com:4312', label: 'Ada\'s box' });
+    assert.deepEqual(Object.keys(pin).sort(), [
+        'addresses', 'fingerprint', 'firstTrustedAt', 'generation',
+        'label', 'lastConnectedAt', 'ownerPublicKey', 'serverPublicKey'
+    ]);
+    assert.deepEqual(pin.addresses, ['grid.example.com:4312']);
+
+    const moved = updateServerPin(pin, summary({ generation: 2 }), { address: '203.0.113.20:4312' });
+    assert.deepEqual(moved.addresses, ['203.0.113.20:4312', 'grid.example.com:4312']);
+    assert.equal(moved.generation, 2);
+    assert.equal(moved.firstTrustedAt, pin.firstTrustedAt);
+
+    // Re-connecting from a known address moves it to the front without
+    // duplicating it, and the history stays bounded.
+    let bounded = moved;
+    for (let i = 0; i < 12; i += 1) {
+        bounded = updateServerPin(bounded, summary(), { address: `host-${i}.example:4312` });
+    }
+    assert.equal(bounded.addresses.length, 8);
+    const again = updateServerPin(bounded, summary(), { address: bounded.addresses[3] });
+    assert.equal(again.addresses.length, 8);
+    assert.equal(new Set(again.addresses).size, 8);
+});
+
+test('a pin never lets a stale generation outrank a newer one', () => {
+    const pin = buildServerPin(summary({ generation: 4 }));
+    const stale = updateServerPin(pin, summary({ generation: 2 }));
+    assert.equal(stale.generation, 4);
+});
+
+test('fingerprint and owner-key rendering are stable and short', () => {
+    assert.equal(formatFingerprint('a'.repeat(64)), 'AAAA-AAAA-AAAA-AAAA-AAAA');
+    assert.equal(formatFingerprint('short'), '');
+    assert.equal(formatOwnerKey(FRIEND), '0411111111…111111');
+    assert.equal(formatOwnerKey(null), '');
+});
+
+test('parses well-formed pairing invites and rejects malformed ones', () => {
+    const parsed = parsePairingInvite(
+        `grid://connect?host=203.0.113.20&port=4312&key=${FINGERPRINT}&token=abcdefghijklmnop`);
+    assert.deepEqual(parsed, {
+        address: '203.0.113.20:4312',
+        fingerprint: FINGERPRINT,
+        token: 'abcdefghijklmnop'
+    });
+
+    const named = parsePairingInvite('grid://connect?host=grid.example.com');
+    assert.equal(named.address, 'grid.example.com');
+    assert.equal(named.token, null);
+
+    const v6 = parsePairingInvite('grid://connect?host=2001%3Adb8%3A%3A20&port=4312');
+    assert.equal(v6.address, '[2001:db8::20]:4312');
+
+    assert.equal(parsePairingInvite('https://evil.example/connect?host=x'), null);
+    assert.equal(parsePairingInvite('grid://connect?port=4312'), null);
+    assert.equal(parsePairingInvite('grid://connect?host=a&port=99999x'), null);
+    assert.equal(parsePairingInvite(`grid://connect?host=a&key=nothex`), null);
+    assert.equal(parsePairingInvite('grid://connect?host=a&token=short'), null);
+    assert.equal(parsePairingInvite('grid://connect?host=a&token=has spaces and more'), null);
+    assert.equal(parsePairingInvite(''), null);
+    assert.equal(parsePairingInvite(null), null);
+});

@@ -359,6 +359,7 @@ specifications and intentionally describe more than the current runtime.
 | Document | Status | Purpose |
 |---|---|---|
 | [Local Profiles and Data](./docs/PROFILES.md) | Current runtime | Profile vaults, guests, data boundaries, backups, migration, signed chat |
+| [Public Peer Connections](./docs/PUBLIC_PEERS.md) | Current runtime | Internet-facing peer connections: server identity, profile ownership claims, TLS-only transport, trust states, operator setup |
 | [Objects and Components](./docs/OBJECT_COMPONENTS.md) | Current runtime | Object/space components, editor, behaviors, Prefabs, persistence |
 | [Model Graph](./docs/MODEL_GRAPH.md) | Partly implemented | Component-native 3D model import: node addressing, unpack planning, export |
 | [WebXR](./docs/WEBXR.md) | Initial runtime slice | Vision Pro gaze-and-pinch, Quest hands/controllers, session lifecycle, object grabbing, current limits |
