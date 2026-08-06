@@ -834,10 +834,14 @@ export function wouldStrandProtectedAction(input, code, action) {
 // --- Widgets ---
 
 /**
- * Order the circular launchers the way they stack on screen: each group's
- * lead, then the buttons hidden behind it, then the next lead. A member whose
- * lead is not in this list — an unconfigurable one, or one whose module is
- * unloaded — is listed on its own rather than dropped from the pane.
+ * Order the circular launchers by label, with each group's members folded in
+ * directly under their lead. Only the grouping is taken from the screen; the
+ * order is alphabetical on purpose, because a settings list is read by name,
+ * and ordering by corner slot would reshuffle the whole pane every time a
+ * button was dragged somewhere else.
+ *
+ * A member whose lead is not in this list — an unconfigurable one, or one
+ * whose module is unloaded — is listed on its own rather than dropped.
  */
 function orderCircularWidgets(circles) {
     const byId = new Map(circles.map((widget) => [widget.id, widget]));
@@ -969,13 +973,18 @@ export function createWidgetsPane(grid) {
         reset.className = 'cyb-btn cyb-btn-small cyb-widget-reset';
         reset.textContent = 'Reset to Defaults';
         reset.addEventListener('click', () => {
-            const { restored, skipped } = ui.resetWidgetLayout();
-            // Inline widgets have no kind to rebuild from and keep their
-            // position. Saying so beats a flat "reset" over a screen that
-            // visibly did not fully move.
+            const { restored, skipped, failed } = ui.resetWidgetLayout();
+            // Two different kinds of not-reset, and they look different on
+            // screen: a skipped widget is still sitting where it was, while a
+            // failed one is gone until its owner rebuilds it. A flat "reset"
+            // would claim more than the screen shows in either case.
+            const notes = [
+                skipped?.length ? `${skipped.length} left in place` : null,
+                failed?.length ? `${failed.length} unavailable` : null
+            ].filter(Boolean);
             grid.modules.get('core.ui')?.api?.showNotification?.(
-                skipped?.length
-                    ? `Widget layout reset (${restored} restored, ${skipped.length} left in place)`
+                notes.length
+                    ? `Widget layout reset (${restored.length} restored, ${notes.join(', ')})`
                     : 'Widget layout reset to defaults',
                 2500
             );

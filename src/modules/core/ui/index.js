@@ -584,8 +584,9 @@ const CoreUI = {
         },
 
         // Discards every saved widget choice and rebuilds on the shipped
-        // defaults. Returns { restored, skipped } — `skipped` names the inline
-        // widgets that had no kind to rebuild from.
+        // defaults. Returns three id lists: { restored, skipped, failed } —
+        // rebuilt, left in place with no kind to rebuild from, and queued
+        // because a builder declined on the way back up.
         resetWidgetLayout() {
             return this.widgetManager.resetLayout();
         },

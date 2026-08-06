@@ -997,7 +997,11 @@ test('resetting the layout rebuilds every kind on its shipped defaults', (t) => 
 
     const result = manager.resetLayout();
 
-    assert.deepEqual(result, { restored: 2, skipped: ['inline-note'] });
+    assert.deepEqual(result, {
+        restored: ['circle-a', 'circle-b'],
+        skipped: ['inline-note'],
+        failed: []
+    });
     assert.deepEqual(harness.storage.get(WIDGET_LAYOUT_KEY)['circle-a'], {
         visible: true,
         collapsed: false,
@@ -1022,12 +1026,54 @@ test('resetting the layout rebuilds every kind on its shipped defaults', (t) => 
     // silently destroyed or silently left out of the count.
     assert.equal(manager.get('inline-note'), inline);
     assert.deepEqual([inline.x, inline.y], [200, 200]);
+    // And it keeps its saved entry: storage has to keep describing the screen,
+    // or the next restart would move something the reset explicitly left alone.
+    assert.deepEqual(harness.storage.get(WIDGET_LAYOUT_KEY)['inline-note'], {
+        visible: true,
+        collapsed: false,
+        placement: 'top-right',
+        order: 0,
+        x: 200,
+        y: 200
+    });
 
     assert.ok(harness.events.some(({ event, payload }) =>
         event === 'widget:layout-reset'
         && payload.restored.includes('circle-a')
         && payload.skipped.includes('inline-note')
     ));
+});
+
+test('a builder that declines during a reset is queued, not lost', (t) => {
+    const harness = createHarness(t, {
+        'example:fragile': { visible: true, placement: 'bottom-left', x: 300, y: 120 }
+    });
+    const manager = initManager(harness);
+
+    let declining = false;
+    const builder = () => (declining ? null : { title: 'Fragile', content: 'Live' });
+    manager.registerKind('example:fragile', builder, { owner: 'ext.fragile' });
+    manager.create({ id: 'example:fragile', kind: 'example:fragile' });
+    assert.deepEqual([manager.get('example:fragile').x, manager.get('example:fragile').y],
+        [300, 120]);
+
+    // The old instance and its saved position are already gone by the time the
+    // builder refuses, so claiming this one as restored would report a widget
+    // that is not on screen and has nothing left to come back to.
+    declining = true;
+    assert.deepEqual(manager.resetLayout(), {
+        restored: [],
+        skipped: [],
+        failed: ['example:fragile']
+    });
+    assert.equal(manager.get('example:fragile'), null);
+
+    declining = false;
+    manager.registerKind('example:fragile', builder, { owner: 'ext.fragile' });
+    const rebuilt = manager.get('example:fragile');
+    assert.ok(rebuilt, 'the queued descriptor comes back on the next registration');
+    assert.equal(rebuilt.cornerSlot, null, 'and comes back on defaults, not the old position');
+    assert.equal(harness.storage.get(WIDGET_LAYOUT_KEY)['example:fragile'].x, undefined);
 });
 
 test('module unload purges an inline widget owned by that module', (t) => {
