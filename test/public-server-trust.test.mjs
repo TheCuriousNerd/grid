@@ -189,6 +189,42 @@ test('an invite does not override a block or an ownership change', () => {
     assert.equal(changed.state, TRUST_STATES.OWNERSHIP_CHANGED);
 });
 
+// A trust decision is only as good as its behavior on input it did not
+// expect. None of these may reach a state that connects without asking.
+test('malformed or hostile input never reaches an automatic trust state', () => {
+    const base = summary();
+    const cases = [
+        ['missing claimState', { ...base, claimState: undefined }, { friendKeys: [FRIEND] }],
+        ['null owner with null friend key', { ...base, ownerPublicKey: null }, { friendKeys: [null] }],
+        ['undefined owner', { ...base, ownerPublicKey: undefined }, { friendKeys: [undefined] }],
+        ['empty-string owner', { ...base, ownerPublicKey: '' }, { friendKeys: [''] }],
+        ['inherited peer name', base, { friendKeys: [], peerNames: { __proto__: { [FRIEND]: 'Ada' } } }],
+        ['owner named constructor', { ...base, ownerPublicKey: 'constructor' }, { friendKeys: [] }],
+        ['no summary', null, { friendKeys: [FRIEND] }],
+        ['empty summary', {}, { friendKeys: [FRIEND] }],
+        ['claimState unclaimed but owner set', { ...base, claimState: 'unclaimed' }, { friendKeys: [FRIEND] }]
+    ];
+    for (const [label, input, context] of cases) {
+        const decision = evaluateServerTrust(input, context);
+        assert.equal(isAutomaticTrustState(decision.state), false,
+            `${label} must not connect without asking (got ${decision.state})`);
+    }
+
+    // The control: a genuine friend-owned valid claim still connects, so the
+    // assertions above are not passing because everything is refused.
+    assert.equal(evaluateServerTrust(base, { friendKeys: [FRIEND] }).state,
+        TRUST_STATES.VERIFIED_FRIEND);
+});
+
+test('an inherited peer name does not become a display name', () => {
+    const decision = evaluateServerTrust(summary(), {
+        friendKeys: [FRIEND],
+        peerNames: { __proto__: { [FRIEND]: 'Attacker' } }
+    });
+    assert.equal(decision.ownerName, null);
+    assert.ok(!decision.title.includes('Attacker'));
+});
+
 test('a server with no identity at all is refused', () => {
     const decision = evaluateServerTrust(null, { friendKeys: [FRIEND] });
     assert.equal(decision.state, TRUST_STATES.INVALID_CLAIM);
