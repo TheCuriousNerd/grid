@@ -942,6 +942,94 @@ test('unresolved pending descriptors survive repeated capture and restore', (t) 
     assert.deepEqual(capturedTwice.widgets, [descriptor]);
 });
 
+test('resetting the layout rebuilds every kind on its shipped defaults', (t) => {
+    const harness = createHarness(t, {
+        'circle-a': {
+            visible: false, placement: 'top-left', x: 120, y: 64,
+            groupPopoutDirection: 'left'
+        },
+        'circle-b': { visible: true, placement: 'top-left', x: 400, y: 300 }
+    });
+    const manager = initManager(harness);
+    manager.layer.getBoundingClientRect = () => ({ left: 0, top: 0, width: 800, height: 600 });
+
+    const buildCircle = ({ label, slot, lead }) => ({
+        chrome: 'bare',
+        content: harness.document.createElement('button'),
+        width: 48,
+        ariaLabel: label,
+        cornerSnapping: { size: 48, gap: 10, edge: 20 },
+        ...(lead ? { groupLeadId: lead } : { cornerSlot: slot })
+    });
+    manager.registerKind('example:circle', (params) => buildCircle(params), {
+        owner: 'ext.circles',
+        singleton: false
+    });
+
+    const created = () => ([
+        manager.create({
+            id: 'circle-a',
+            kind: 'example:circle',
+            params: {
+                label: 'A',
+                slot: { corner: 'bottom-right', axis: 'vertical', index: 0 }
+            }
+        }),
+        manager.create({
+            id: 'circle-b',
+            kind: 'example:circle',
+            params: { label: 'B', lead: 'circle-a' }
+        })
+    ]);
+    created();
+    const inline = manager.create({
+        id: 'inline-note',
+        owner: 'ext.inline',
+        title: 'Inline',
+        content: 'No kind to rebuild from'
+    });
+    inline.setPosition(200, 200);
+
+    // The saved layout is what the manager came up on: A hidden and parked at
+    // 120,64, B loose at 400,300, neither of them grouped.
+    assert.equal(manager.get('circle-a').visible, false);
+    assert.equal(manager.get('circle-b').groupLeadId, null);
+
+    const result = manager.resetLayout();
+
+    assert.deepEqual(result, { restored: 2, skipped: ['inline-note'] });
+    assert.deepEqual(harness.storage.get(WIDGET_LAYOUT_KEY)['circle-a'], {
+        visible: true,
+        collapsed: false,
+        placement: 'top-right',
+        order: 0,
+        x: 732,
+        y: 532,
+        cornerSlot: { corner: 'bottom-right', axis: 'vertical', index: 0 }
+    });
+
+    const lead = manager.get('circle-a');
+    const member = manager.get('circle-b');
+    assert.notEqual(lead, null, 'the instance comes back under the same id');
+    assert.equal(lead.visible, true, 'a hidden default returns visible');
+    assert.deepEqual([lead.x, lead.y], [732, 532]);
+    assert.deepEqual(lead.cornerSlot, { corner: 'bottom-right', axis: 'vertical', index: 0 });
+    assert.equal(lead.groupPopoutDirection, 'auto', 'a chosen fan direction is a saved choice too');
+    assert.equal(member.groupLeadId, 'circle-a', 'the shipped group is rebuilt');
+    assert.deepEqual([member.x, member.y], [lead.x, lead.y]);
+
+    // Nothing to rebuild an inline widget from, so it is reported rather than
+    // silently destroyed or silently left out of the count.
+    assert.equal(manager.get('inline-note'), inline);
+    assert.deepEqual([inline.x, inline.y], [200, 200]);
+
+    assert.ok(harness.events.some(({ event, payload }) =>
+        event === 'widget:layout-reset'
+        && payload.restored.includes('circle-a')
+        && payload.skipped.includes('inline-note')
+    ));
+});
+
 test('module unload purges an inline widget owned by that module', (t) => {
     const harness = createHarness(t);
     const manager = initManager(harness);

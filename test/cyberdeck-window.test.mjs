@@ -4158,6 +4158,7 @@ test('Cyberdeck guest security section offers an in-place profile upgrade', (t) 
 function settingsHarness(t, {
     settings = {},
     widgets = [],
+    widgetLayoutReset = { restored: 0, skipped: [] },
     bindings = [],
     actions = null,
     startupPreference = 'layer0',
@@ -4295,6 +4296,10 @@ function settingsHarness(t, {
                                 widgetCalls.push({ op: 'visible', widgetId, visible }),
                             setWidgetPlacement: (widgetId, placement) =>
                                 widgetCalls.push({ op: 'placement', widgetId, placement }),
+                            resetWidgetLayout: () => {
+                                widgetCalls.push({ op: 'reset' });
+                                return widgetLayoutReset;
+                            },
                             showNotification: (message) => notifications.push(message)
                         }
                     };
@@ -4818,6 +4823,88 @@ test('Cyberdeck Settings widget rows drive visibility and placement', (t) => {
         { op: 'visible', widgetId: 'core.ui:minimap', visible: true },
         { op: 'placement', widgetId: 'core.ui:minimap', placement: 'top-left' }
     ]);
+});
+
+test('Cyberdeck Settings lists circle buttons as their groups, above the panels', (t) => {
+    const harness = settingsHarness(t, {
+        widgets: [
+            {
+                id: 'core.ui:minimap', label: 'Minimap', configurable: true,
+                visible: false, placement: 'bottom-right'
+            },
+            {
+                id: 'launcher:browser', label: 'Web Browser button', configurable: true,
+                circular: true, visible: true, placement: 'top-left',
+                groupLeadId: 'launcher:cyberdeck'
+            },
+            {
+                id: 'launcher:cyberdeck', label: 'Cyberdeck button', configurable: true,
+                circular: true, visible: true, placement: 'top-left', groupLeadId: null
+            },
+            {
+                id: 'launcher:network', label: 'Network button', configurable: true,
+                circular: true, visible: true, placement: 'top-left',
+                groupLeadId: 'launcher:cyberdeck'
+            },
+            {
+                id: 'launcher:help', label: 'Help button', configurable: true,
+                circular: true, visible: true, placement: 'top-left', groupLeadId: null
+            },
+            // A member whose lead is not configurable has nothing to indent
+            // under, so it has to stand on its own rather than vanish.
+            {
+                id: 'launcher:orphan', label: 'Orphan button', configurable: true,
+                circular: true, visible: true, placement: 'top-left',
+                groupLeadId: 'launcher:unlisted'
+            }
+        ]
+    });
+
+    const pane = createWidgetsPane(harness.grid);
+    assert.deepEqual(
+        pane.querySelectorAll('.cyb-settings-heading').map((el) => el.textContent),
+        ['Circle Buttons', 'Panels', 'Layout']
+    );
+    assert.deepEqual(
+        pane.querySelectorAll('.cyb-widget-visibility-toggle').map((box) => box.dataset.widgetId),
+        [
+            'launcher:cyberdeck', 'launcher:network', 'launcher:browser',
+            'launcher:help', 'launcher:orphan',
+            'core.ui:minimap'
+        ],
+        'each lead is followed by the buttons stacked behind it, then the panels'
+    );
+    assert.deepEqual(
+        pane.querySelectorAll('.cyb-settings-row--grouped')
+            .map((row) => row.querySelector('.cyb-widget-visibility-toggle').dataset.widgetId),
+        ['launcher:network', 'launcher:browser'],
+        'only the members are indented'
+    );
+    assert.match(
+        pane.querySelectorAll('.cyb-settings-row--grouped')[0]
+            .querySelector('.cyb-settings-description').textContent,
+        /^Stacked behind Cyberdeck button\./
+    );
+});
+
+test('Cyberdeck Settings resets the widget layout and reports what stayed put', (t) => {
+    const harness = settingsHarness(t, {
+        widgets: [
+            { id: 'core.ui:fps', label: 'FPS', configurable: true, visible: true }
+        ],
+        widgetLayoutReset: { restored: 12, skipped: ['ext.notes:pinned'] }
+    });
+
+    const pane = createWidgetsPane(harness.grid);
+    const reset = pane.querySelector('.cyb-widget-reset');
+    assert.ok(reset, 'the reset lives with the widget list it undoes');
+
+    reset.dispatch('click');
+    assert.deepEqual(harness.widgetCalls, [{ op: 'reset' }]);
+    // An inline widget cannot be rebuilt from a descriptor, so a flat "reset"
+    // would claim more than the screen shows.
+    assert.deepEqual(harness.notifications,
+        ['Widget layout reset (12 restored, 1 left in place)']);
 });
 
 test('Toggling a minimized deck restores it instead of closing it', () => {

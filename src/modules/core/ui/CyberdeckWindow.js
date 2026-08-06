@@ -836,6 +836,10 @@ export class CyberdeckWindow {
         this.grid.modules.on('module-actions:changed', this._refreshHandler);
         this.grid.modules.on('widget:visibility-changed', ({ id, visible } = {}) =>
             this._syncWidgetVisibility(id, visible));
+        // A reset moves every widget, regroups them, and flips visibility, so
+        // the in-place checkbox sync is not enough — the pane's grouping and
+        // placement selects have to be rebuilt from the new state.
+        this.grid.modules.on('widget:layout-reset', this._refreshHandler);
 
         // Modules tab live refresh + error capture (bus, auto-cleaned).
         for (const event of ['module:loaded', 'module:unloaded', 'module:reloaded',

@@ -167,7 +167,7 @@ test('core.feedback opens its hosted form through the Grid browser', async (t) =
     assert.deepEqual(widget.cornerSlot, {
         corner: 'bottom-right',
         axis: 'vertical',
-        index: 2
+        index: 4
     });
     assert.equal(widget.content.tagName, 'BUTTON');
     assert.equal(widget.content.attributes.get('aria-label'), 'Send feedback');
