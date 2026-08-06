@@ -479,11 +479,11 @@ owner-authoritative: only the active personal-layer owner with
 Personal layers keep a durable commit history: a content-addressed DAG of
 entity/tree/commit objects in the existing blob store, with per-identity refs in
 `layer_history_<key16>.json`. See
-[`docs/LAYER_SOURCE_CONTROL.md`](./docs/LAYER_SOURCE_CONTROL.md) — phases 1-4
-(commits, attribution, browsing, semantic diffs, selective apply, per-object and
-per-component revert, whole-world revert, branches, forks, signed portable
-packages, three-way merge and proposal review) are implemented; Prefab parity is
-still design. Invariants that must not be relaxed:
+[`docs/LAYER_SOURCE_CONTROL.md`](./docs/LAYER_SOURCE_CONTROL.md). Prefab
+definitions keep the same kind of history on the same store, keyed by definition
+id — `LayerHistoryStore`'s `keyKind` is the only difference — while the
+twenty-snapshot ring keeps being written as the rollback-compatible projection.
+Invariants that must not be relaxed:
 
 - `spaces/LayerHistory.js` decides which bytes are hashed. It canonicalizes the
   **complete persisted authored payload**; `_entityPropertyPatch` is a
@@ -521,6 +521,13 @@ still design. Invariants that must not be relaxed:
   hashes; and unresolved conflicts stop it rather than defaulting to a side.
   An imported package is recorded as an `incoming` ref, which is both the
   review queue and the retention root that keeps GC off an unreviewed proposal.
+- A Prefab commit's snapshot excludes `revisionHistory` and the thumbnail: the
+  ring inside a commit would put every earlier revision in every commit. A
+  variant merges its *overrides*, not nodes it does not have, and an override
+  whose path the base itself changed is a conflict rather than a silent
+  overwrite. Publishing requires a version-2 definition, because the version-1
+  shape carries no author and the authority check would treat an import as the
+  receiver's own.
 - Packages carry two different signatures and they are not interchangeable:
   per-commit signatures over each commit's own hash prove **authorship** and
   are verified against the key the commit names; the envelope signature proves
@@ -1374,6 +1381,7 @@ Choose tests based on the changed surface, and report what was not exercised.
 | Layer history diff/apply | `npm run test:spaces`; component matching by stable id, live-direction diffs, selective apply as per-object signed deltas, complete authored payload on restore, and per-component revert leaving the rest of the object alone |
 | Layer branches/forks/packages | `npm run test:spaces`; checkout extending the branch it checked out, detached-head representation, refusal over uncommitted work, forks keeping IDs and persisting only real remaps, and package import refusing a bad object hash or a commit signature that does not match its named author |
 | Layer merge/review | `npm run test:spaces`; both-sides-deleted as agreement, delete-versus-modify as a conflict, component and metadata conflicts, deterministic merge base, two-parent merge commits through the signed replacement path, ID translation into a remapped fork, and incoming proposals surviving GC until discarded |
+| Prefab history | `npm run test:prefabs`; a commit per revision alongside the still-capped ring, a revision readable past it, forward-moving revert, variant merge-from-base with base-changed conflicts, publish/adopt keeping upstream lineage, and a deleted Prefab's history becoming collectible |
 | Cameras/animation/timelines | `npm run test:cinematics`; activate/consent, blend, scrub/restore, reverse/loop/seek, missing-target fallback |
 | Navigation/AI | `npm run test:navigation` and `npm run test:physics`; rebuild/cancel, path invalidation, agent budgets, authority fail-closed |
 | Audio/rendering/World UI | `npm run test:rendering`; accessibility fallbacks, renderer/audio budgets, focus/navigation, dependency reload and cleanup |

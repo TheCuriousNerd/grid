@@ -619,7 +619,7 @@ function legacyProjection(definition, resolveDefinition = null) {
     });
 }
 
-function normalizeAnyPrefab(raw) {
+export function normalizeAnyPrefab(raw) {
     return normalizePrefabDefinition(raw) || normalizeObjectTemplate(raw);
 }
 
@@ -705,12 +705,18 @@ export class ObjectTemplateManager {
         await this._saving;
     }
 
-    async _changed() {
+    async _changed(changed = null, message = '') {
         this.grid.modules.emit('prefabs:changed', {});
         // Compatibility event for installed modules built against the original
         // Object Template API. Emit exactly once for each mutation.
         this.grid.modules.emit('templates:changed', {});
         await this._save();
+        // Durable history, recorded after the definition reaches its final
+        // state and after it is saved. The twenty-snapshot ring is written by
+        // recordPrefabRevision as before and remains the rollback projection.
+        if (changed?.id && this.history) {
+            await this.history.record(changed, message);
+        }
     }
 
     list() {
@@ -888,7 +894,7 @@ export class ObjectTemplateManager {
         const thumbnail = await this._captureThumbnail(included);
         if (thumbnail) template.thumbnail = thumbnail;
         this.templates.unshift(template);
-        await this._changed();
+        await this._changed(template, 'Created');
         return cloneJSON(template);
     }
 
@@ -1025,7 +1031,7 @@ export class ObjectTemplateManager {
             thumbnail: base.thumbnail ? { ...base.thumbnail, inherited: true } : undefined
         });
         this.templates.unshift(variant);
-        await this._changed();
+        await this._changed(variant, 'Created as a variant');
         return cloneJSON(variant);
     }
 
@@ -1072,7 +1078,7 @@ export class ObjectTemplateManager {
             this.templates[definitionIndex] = normalizePrefabDefinition(before);
             throw error;
         }
-        await this._changed();
+        await this._changed(definition, 'Mounted a nested Prefab');
         await this.reconcileDefinitionInstances(definition.id);
         return cloneJSON(mount);
     }
@@ -1085,7 +1091,7 @@ export class ObjectTemplateManager {
         if (index < 0) return false;
         recordPrefabRevision(definition);
         definition.nestedPrefabs.splice(index, 1);
-        await this._changed();
+        await this._changed(definition, 'Removed a nested Prefab');
         await this.reconcileDefinitionInstances(definition.id);
         return true;
     }
@@ -1173,7 +1179,7 @@ export class ObjectTemplateManager {
         } else {
             applyPrefabNodePatches(definition.nodes, normalized);
         }
-        await this._changed();
+        await this._changed(definition, 'Revised');
         await this.reconcileDefinitionInstances(definition.id);
         return true;
     }
@@ -1353,7 +1359,7 @@ export class ObjectTemplateManager {
         if (!template || !clean || template.name === clean) return false;
         template.name = clean;
         template.updatedAt = Date.now();
-        await this._changed();
+        await this._changed(template, 'Renamed');
         return true;
     }
 
@@ -1402,7 +1408,7 @@ export class ObjectTemplateManager {
             this.templates[definitionIndex] = normalizePrefabDefinition(before);
             throw new Error(`Cannot rebase Prefab dependency: ${error?.message || error}`);
         }
-        await this._changed();
+        await this._changed(definition, 'Rebased a dependency');
         await this.reconcileDefinitionInstances(definition.id);
         return true;
     }
@@ -1425,6 +1431,9 @@ export class ObjectTemplateManager {
         }
         this.templates.splice(index, 1);
         await this._changed();
+        // Forgetting the refs is what lets a deleted Prefab's history objects
+        // become collectible; anything another definition shares stays.
+        await this.history?.drop?.(id);
         return true;
     }
 
@@ -2275,6 +2284,12 @@ export class ObjectTemplateManager {
         if (!beforeById.size) return false;
         const remaining = status.overrides.filter((override) => !selected.includes(override));
         await this._changed();
+        // Applying an instance's overrides can revise several definitions at
+        // once, so each gets its own commit rather than one standing in.
+        for (const definitionId of beforeById.keys()) {
+            const revised = this.get(definitionId);
+            if (revised) await this.history?.record?.(revised, 'Applied instance overrides');
+        }
         const overridesByInstance = new Map([[status.instanceId, remaining]]);
         for (const definitionId of beforeById.keys()) {
             await this.reconcileDefinitionInstances(definitionId, { overridesByInstance });

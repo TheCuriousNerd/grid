@@ -95,8 +95,17 @@ function bytesFromBase64(text) {
  *      unreachable objects become collectible again.
  */
 export class LayerHistoryStore {
-    constructor(grid) {
+    /**
+     * `keyKind` decides what a history is kept *per*. Layers are numbered, so
+     * their keys are non-negative integers; Prefab definitions are UUIDs, so
+     * theirs are strings. Everything else — commits, branches, retention,
+     * signatures, packaging, merge — is identical, which is the whole reason
+     * Prefab history reuses this class instead of growing a parallel one.
+     */
+    constructor(grid, { filePrefix = REFS_FILE_PREFIX, keyKind = 'layer' } = {}) {
         this.grid = grid;
+        this.filePrefix = filePrefix;
+        this.keyKind = keyKind === 'id' ? 'id' : 'layer';
         this.refs = this._emptyRefs();
         this.loaded = false;
         // A read that failed is not the same as "no history": GC must veto
@@ -128,7 +137,16 @@ export class LayerHistoryStore {
         const key = this.grid.modules.get('core.users')
             ?.api?.getCurrentUser?.()?.publicKey || '';
         const safe = key.replace(/[^a-zA-Z0-9]/g, '').slice(0, 16) || 'default';
-        return `${REFS_FILE_PREFIX}${safe}.json`;
+        return `${this.filePrefix}${safe}.json`;
+    }
+
+    // The only thing that differs between a layer history and a Prefab one.
+    normalizeKey(value) {
+        if (this.keyKind === 'id') {
+            return typeof value === 'string' && value ? value : null;
+        }
+        const layerId = Number(value);
+        return Number.isSafeInteger(layerId) && layerId >= 0 ? layerId : null;
     }
 
     // Live state carried across a core.spaces hot reload: re-reading the
@@ -198,11 +216,11 @@ export class LayerHistoryStore {
             return refs;
         }
         for (const [rawId, entry] of Object.entries(stored.layers || {})) {
-            const layerId = Number(rawId);
-            if (!Number.isSafeInteger(layerId) || layerId < 0) continue;
+            const key = this.normalizeKey(rawId);
+            if (key === null) continue;
             if (!entry || typeof entry !== 'object') continue;
             const normalized = this._normalizeLayerEntry(entry);
-            if (normalized) refs.layers[layerId] = normalized;
+            if (normalized) refs.layers[key] = normalized;
         }
         for (const entry of Array.isArray(stored.incoming) ? stored.incoming : []) {
             if (!isHistoryHash(entry?.head)) continue;
@@ -409,8 +427,8 @@ export class LayerHistoryStore {
         committedAt = Date.now(),
         allowEmpty = false
     } = {}) {
-        if (!Number.isSafeInteger(layerId) || layerId < 0) {
-            throw new Error('Layer history is only kept for personal layers');
+        if (this.normalizeKey(layerId) === null) {
+            throw new Error('History is only kept for personal layers and Prefabs');
         }
         if (!this.loaded && !this.unreadable) await this.load();
         if (this.unreadable) {

@@ -1,10 +1,12 @@
 # Layer & Prefab Source Control
 
-Status: **Phases 1-4 implemented; phase 5 is design**. Personal layers have a
-durable, browsable commit history with semantic diffs, selective apply,
-per-object/per-component revert, branches, ID-preserving forks, portable signed
-packages, and three-way merge with explicit conflicts. Prefab parity remains
-designed but unbuilt, and is marked as such below.
+Status: **Implemented**, phases 1-5. Personal layers have a durable, browsable
+commit history with semantic diffs, selective apply, per-object/per-component
+revert, branches, ID-preserving forks, portable signed packages, and three-way
+merge with explicit conflicts. Prefab definitions have commit-backed history on
+the same object store, with the twenty-snapshot ring kept as the
+rollback-compatible projection, variant merge-from-base, linked-instance pull
+diffs, and signed publish/pull.
 
 Tracking issue: [#251](https://github.com/TheCuriousNerd/grid/issues/251). The
 original investigation lives in the closed draft PR #200.
@@ -306,22 +308,66 @@ non-committer contributors, a change summary, and a two-click Revert. The
 layer id lives in the window's serializable params, so a copy placed in 3D and
 a reload both come back pointing at the same layer.
 
+### Prefab history (Phase 5)
+
+A Prefab commit *is* a layer commit. The same object store, refs, retention,
+per-commit author signatures, packaging, and merge machinery, keyed by
+definition id instead of layer id (`LayerHistoryStore`'s only difference is
+`keyKind`), with a tree that holds exactly one record:
+
+```
+record = { id: <definitionId>, type: 'prefab:definition', data: <snapshot> }
+```
+
+The snapshot deliberately excludes `revisionHistory` — otherwise every commit
+would contain every earlier one — and the thumbnail, which is presentation and
+would multiply an encoded image across every revision. Both are exactly what
+`snapshotPrefabRevision` already strips for the ring.
+
+**The twenty-snapshot ring keeps being written.** It is the
+rollback-compatible projection: a build that predates this history still finds
+the history it knows how to read, exactly like the dual `templates`/`prefabs`
+payload. This history is the durable one, and a revision stays readable long
+after the ring has dropped it.
+
+Recording hooks `_changed(definition, message)`, which runs once per mutation
+after the definition reaches its final state, so the ring and the commit log
+stay in step. Deleting a Prefab drops its refs, letting its objects become
+collectible.
+
+**Variants merge from their base.** A variant does not hold its own nodes — its
+content is a list of overrides against a base pinned at `baseRevision`, which
+is precisely a merge base. So the three sides are the base at that revision,
+the base now, and the overrides, and the question per override is whether it
+still means what it meant: its node gone from the base is a conflict, and so is
+the base changing that exact path, because keeping the override would silently
+discard the base's new value — the very thing "update from base" was pressed
+for. Resolving `theirs` drops the override; `ours` keeps it.
+
+**Linked-instance reconcile reads as a pull.** `diffPrefabInstancePull` answers
+what reconciling would bring an instance pinned at an older revision, resolved
+through history so the answer survives past the ring.
+
+**Publish and pull are the package flow.** Publishing a Prefab exports the same
+signed envelope a layer does, so authorship is verifiable offline; importing
+puts it in the review queue. Adopting keeps upstream lineage and stays
+read-only against the author, and "editable copy" is a fork — a new id and this
+profile's key — that still records where it came from so later upstream
+revisions can be merged in. Publishing requires a version-2 definition: the
+version-1 legacy shape has no author field, so a receiver could not tell an
+imported Prefab from one of their own, and the authority check would treat it
+as theirs. Revising a Prefab promotes it.
+
 ## Not implemented yet
-
-The phases below are unchanged design from #251. They are listed here so the
-gap between this document and the runtime stays explicit.
-
-**Phase 5 — Prefab parity.** Prefabs already have revisions, author keys, a
-20-snapshot history ring, variant base revisions, and linked-instance source
-revisions. Parity means commit-backed definition history with a
-rollback-compatible projection of the ring, variants as branches with
-merge-from-base, linked-instance reconcile presented as a pull diff, and signed
-publish/pull between users.
 
 **Auto-checkpoint retention.** Checkpoints currently piggyback only on
 world-save creation, which the user initiates, so growth is bounded by explicit
 action. Broader triggers (layer switch, debounced edit windows) need a pruning
 and retention policy first.
+
+**A Prefab history surface in the UI.** The operations are on
+`core.inventory.api`; the Prefab pane does not yet show a commit list the way
+the layer-history window does.
 
 ## Where the code lives
 
@@ -335,4 +381,7 @@ and retention policy first.
 | `src/modules/core/spaces/SpaceManager.js` | Attribution, commit/revert operations, the authoritative snapshot path |
 | `src/modules/core/spaces/index.js` | `core.spaces` API, `layer` console subcommands, `files:gc-keep` contributor |
 | `src/modules/core/ui/LayerHistoryWindow.js` | The managed `layer-history` window |
+| `src/modules/core/inventory/PrefabHistory.js` | Prefab record shape, definition diff, variant override merge (pure) |
+| `src/modules/core/inventory/PrefabHistoryManager.js` | Prefab commit recording, revert, variant merge, publish/pull |
 | `test/layer-history.test.mjs` | `npm run test:spaces` |
+| `test/prefab-history.test.mjs` | `npm run test:prefabs` |
