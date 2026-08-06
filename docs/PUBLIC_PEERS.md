@@ -27,6 +27,22 @@ capabilities.
 
 ## Trust model
 
+### Two directions, two questions
+
+Outbound and inbound are separate decisions, and only one of them has a user
+in the loop.
+
+**Outbound** — you typed an address. The trust states below decide whether
+Grid connects, asks you, or refuses.
+
+**Inbound** — someone else's server called yours. There is nobody to ask, so
+completing the handshake is deliberately *not* sufficient: the handshake
+proves who is calling, not that you want to talk to them. Your server admits
+an inbound connection only when the caller redeems a pairing invite you
+issued, or when its key is one your server already trusted outbound. Everyone
+else is refused with "does not accept unsolicited connections". Without that
+gate, opening the port would mean anyone on the Internet joins your mesh.
+
 ### What the connecting user is asking
 
 "Is the machine at this address the one my friend said it would be?" Nothing
@@ -72,6 +88,9 @@ fail:
   friend's public key requires your friend's profile private key, which lives
   in their encrypted vault. Countersigning it requires the server's identity
   private key. Neither is obtainable from any public surface.
+- **Connect to your server uninvited.** Inbound admission requires an invite
+  or a prior outbound trust decision, so completing the handshake is not by
+  itself a way in.
 - **Reach Grid's other APIs through the exposed port.** The public listener is
   a separate HTTP(S) server with three routes. The renderer bundle, storage
   API, profile documents, app settings, update routes, feedback routes, and
@@ -187,16 +206,18 @@ The transcript is:
 }
 ```
 
-`tlsBinding` is the SHA-256 of the listener's leaf certificate, or the literal
-`proxy-webpki` when TLS terminates at a reverse proxy. **A raw-IP endpoint
-whose listener declares `proxy-webpki` is refused**: there would be no channel
-binding at all, since neither WebPKI nor a certificate attestation applies.
-Connect to proxy-fronted servers by DNS name.
+`tlsBinding` is the SHA-256 of the listener's leaf certificate, always. A
+listener that cannot attest one is refused rather than trusted, because a
+transcript with no channel binding can be relayed verbatim by a man in the
+middle (see "Reverse proxies" below).
 
 ### TLS rules
 
 - Public connections are `wss://` only. There is no fallback to `ws://`, at any
   point, for any reason.
+- TLS terminates at Grid's own listener. There is no mode in which a proxy
+  decrypts and re-encrypts, because the certificate attestation is the
+  handshake's channel binding.
 - DNS endpoints use ordinary WebPKI validation, against the **hostname**, while
   the TCP connection goes to the **pinned resolved address**.
 - Raw-IP endpoints accept a self-signed certificate at the TLS layer and then
@@ -238,7 +259,12 @@ valid address and guessing would connect to the wrong machine.
 - Per-IP: 12 connection attempts per minute, 4 concurrent pending handshakes.
 - Per-process: 64 authenticated public peers, 16 pending admissions.
 - One live link per server identity key; a duplicate is refused rather than
-  replacing a working link.
+  replacing a working link. An admitted public peer is keyed in the peer
+  table by its *proven* identity key, never by the machine id it claims, so
+  it cannot squat or displace another peer's entry.
+- Automatic redials re-check ownership: a link that comes back with a
+  different owner, or an older claim generation, is refused rather than
+  silently reconnected.
 - 300 messages/second per authenticated public socket after admission.
 - A held connection expires after 90 seconds if the user never resolves it.
 
@@ -285,7 +311,6 @@ GRID_PUBLIC_P2P=true
 GRID_PUBLIC_P2P_PORT=4312
 GRID_PUBLIC_P2P_CERT=/path/to/fullchain.pem
 GRID_PUBLIC_P2P_KEY=/path/to/privkey.pem
-GRID_PUBLIC_P2P_PROXY=true      # TLS terminates at your reverse proxy
 ```
 
 Environment variables force the listener on for that session without
@@ -304,58 +329,86 @@ There is **no NAT traversal in this version**. One of these has to be true:
 - **Global IPv6** on the machine, with the firewall allowing inbound TCP on
   your chosen port. Peers connect to `[2001:db8::20]:4312`.
 - **Router port forwarding** of a public IPv4 port to the machine's port.
-- **A TLS reverse proxy** on a host that is already reachable.
+- **A TLS pass-through proxy** on a host that is already reachable — one
+  that forwards the connection at the TCP/SNI layer without decrypting it.
 
 DNS is optional but recommended: an `A` record for IPv4 and an `AAAA` record
 for IPv6, both pointing at the exposed address. A DNS endpoint gets ordinary
 WebPKI validation, which is strictly better than a fingerprint you have to
 compare by hand.
 
-### Caddy
+### Reverse proxies: pass TLS through, do not terminate it
 
-```text
-grid.example.com:4312 {
-	reverse_proxy 127.0.0.1:4312
-}
-```
+**Grid must hold the TLS certificate itself.** The handshake's only channel
+binding is the leaf certificate the listener attests and the dialer
+independently observed; that is what makes a relayed signature useless. A
+proxy that terminates TLS leaves the listener with no certificate to attest,
+and an attacker who controls DNS for the name could then obtain a valid
+certificate for it, accept your connection, relay your nonce and key to the
+real server, and forward back the real server's signature over the identical
+transcript. Both sides would complete the handshake around the attacker.
+Binding the hostname would not help either — the attacker uses the same
+hostname. So there is no proxy-terminated mode, and a dialer refuses a
+listener that presents no certificate fingerprint.
 
-Caddy obtains and renews the certificate itself. Run Grid with
-`GRID_PUBLIC_P2P_PROXY=true` so the listener binds loopback and declares the
-proxy binding.
+A proxy is still fine as long as it forwards the TLS connection unopened.
 
-### nginx
+#### nginx (stream, SNI routing)
 
 ```nginx
-server {
-    listen 4312 ssl;
-    listen [::]:4312 ssl;
-    server_name grid.example.com;
-
-    ssl_certificate     /etc/letsencrypt/live/grid.example.com/fullchain.pem;
-    ssl_certificate_key /etc/letsencrypt/live/grid.example.com/privkey.pem;
-    ssl_protocols       TLSv1.2 TLSv1.3;
-
-    location /grid-public-mesh {
-        proxy_pass http://127.0.0.1:4312;
-        proxy_http_version 1.1;
-        proxy_set_header Upgrade $http_upgrade;
-        proxy_set_header Connection "upgrade";
-        proxy_read_timeout 3600s;
+stream {
+    map $ssl_preread_server_name $grid_upstream {
+        grid.example.com 127.0.0.1:4312;
     }
 
-    location /api/public/identity { proxy_pass http://127.0.0.1:4312; }
-    location /healthz            { proxy_pass http://127.0.0.1:4312; }
+    server {
+        listen 4312;
+        listen [::]:4312;
+        ssl_preread on;
+        proxy_pass $grid_upstream;
+    }
 }
 ```
 
-The proxy must support WebSocket upgrades and should not buffer them.
+`ssl_preread` reads only the SNI name from the ClientHello and forwards the
+untouched connection, so Grid still completes TLS and still holds the
+certificate.
+
+#### HAProxy (TCP mode)
+
+```text
+frontend grid_tls
+    bind :4312
+    mode tcp
+    option tcplog
+    default_backend grid_mesh
+
+backend grid_mesh
+    mode tcp
+    server grid 127.0.0.1:4312
+```
+
+`mode tcp` is load bearing. `mode http` terminates TLS and is not supported.
+
+#### Certificates without a terminating proxy
+
+Point your ACME client at Grid's certificate files and give it the paths:
+
+```text
+GRID_PUBLIC_P2P_CERT=/etc/letsencrypt/live/grid.example.com/fullchain.pem
+GRID_PUBLIC_P2P_KEY=/etc/letsencrypt/live/grid.example.com/privkey.pem
+```
+
+A DNS-01 challenge works without exposing port 80. An HTTP-01 challenge needs
+port 80 served by something else; that is fine, since only the mesh port
+matters here.
 
 ### Certificate renewal
 
 Grid reads the certificate when the listener starts. After a renewal, re-apply
 the setting (toggle it off and on in Settings, or restart Grid) so the new
-certificate is loaded. A proxy that reloads its own certificate needs nothing
-from Grid, which is one more reason to prefer the proxy shape.
+certificate is loaded. A renewal hook that toggles the setting through the
+local API is the automated version of that.
 
 ### Diagnostics
 
@@ -366,7 +419,8 @@ from Grid, which is one more reason to prefer the proxy shape.
 | "The TLS certificate does not match …" | Certificate is for a different name than the one you dialed |
 | "TLS interception detected …" | Something between you and the server substituted its certificate |
 | "… does not resolve to a public address" | Mixed or private DNS answers (rebinding defense) |
-| "… sits behind a TLS proxy; connect to it by DNS name" | Raw-IP dial at a proxy-terminated listener |
+| "… did not attest its TLS certificate" | The far server is behind a TLS-terminating proxy; it must pass TLS through instead |
+| "… does not accept unsolicited connections" | That server has not invited you and has never trusted yours; ask its operator for an invite |
 | "This server is already owned by another profile" | Transfer or reset ownership first |
 
 ## Not in this version

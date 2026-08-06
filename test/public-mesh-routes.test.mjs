@@ -208,6 +208,8 @@ test('the public mesh is off by default and opt-in through app settings', async 
     const persisted = JSON.parse(await fs.readFile(path.join(dataA, 'app_settings.json'), 'utf-8'));
     assert.equal(persisted.publicMesh.enabled, true);
     assert.equal(persisted.publicMesh.port, meshPort);
+    assert.equal(persisted.publicMesh.proxy, undefined,
+        'proxy-terminated TLS is not a supported mode');
 
     const disabled = await fetch(api(serverA.port, '/api/app-settings'), {
         method: 'PUT',
@@ -288,7 +290,12 @@ test('two servers connect over the authenticated public path and join the mesh',
     assert.equal(refused.body.code, 'private-endpoint');
 
     const meshA = serverA.getPublicMesh();
-    const attempt = await meshA.connect(`127.0.0.1:${listenerPort}`, { allowPrivate: true });
+    // Inbound admission is explicit: B must have issued an invite or already
+    // trusted A. Redeem a real invite, which is the operator-facing path.
+    const invite = (await post(serverB.port, '/api/server-identity/invite', {})).body;
+    const attempt = await meshA.connect(`127.0.0.1:${listenerPort}`, {
+        allowPrivate: true, inviteToken: invite.token
+    });
     assert.ok(attempt.pending);
     assert.equal(attempt.summary.claimState, 'valid');
     assert.equal(attempt.summary.ownerPublicKey, alice.publicKey);

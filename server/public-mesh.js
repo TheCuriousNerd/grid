@@ -19,12 +19,23 @@
 // Transport rules: dialing is TLS-only and never falls back to `ws://`.
 // DNS endpoints use WebPKI validation against the pinned resolution's
 // hostname; raw-IP endpoints accept a private/self-signed certificate but
-// then REQUIRE the Grid identity proof plus channel binding. A listener
-// behind a TLS-terminating reverse proxy cannot attest its certificate, so
-// dialers require WebPKI-validated DNS in that case.
+// then REQUIRE the Grid identity proof plus channel binding.
+//
+// TLS MUST terminate at this listener. That is a security requirement, not a
+// deployment preference: the transcript's only channel binding is the leaf
+// certificate the listener attests and the dialer independently observed. A
+// listener whose TLS terminated at an HTTP reverse proxy could not attest a
+// certificate at all, and signing a constant in its place is worthless —
+// an attacker who controls DNS for the name can obtain a valid certificate
+// for it, accept the victim's connection, relay the victim's nonce and key
+// to the real server, and forward back the real server's signature over
+// that identical transcript. Both sides would complete the handshake with
+// the attacker in the middle. Binding the hostname does not help either,
+// because the attacker uses the same hostname. Operators who need a proxy
+// must pass TLS through at the TCP/SNI layer so this listener still holds
+// the certificate; see docs/PUBLIC_PEERS.md.
 
 import fs from 'fs';
-import http from 'http';
 import https from 'https';
 import path from 'path';
 import tls from 'tls';
@@ -51,9 +62,6 @@ import {
 export const PUBLIC_MESH_PATH = '/grid-public-mesh';
 export const PUBLIC_MESH_PROTOCOL_VERSIONS = [1];
 export const TRANSCRIPT_TYPE = 'grid-public-mesh-transcript-v1';
-// A proxy-terminated listener cannot attest a certificate; the transcript
-// then binds this marker and the dialer must have validated WebPKI itself.
-export const TLS_BINDING_PROXY = 'proxy-webpki';
 
 export const CLOSE_PROTOCOL_ERROR = 4400;
 export const CLOSE_AUTH_FAILED = 4401;
@@ -103,6 +111,12 @@ export function canonicalTranscript({ v, clientNonce, serverNonce, clientKey, se
 }
 
 function isValidNonce(value) {
+    return typeof value === 'string' && HEX_64.test(value);
+}
+
+// A listener that cannot present this is one whose TLS terminated somewhere
+// else, which the handshake cannot authenticate.
+function isCertFingerprint(value) {
     return typeof value === 'string' && HEX_64.test(value);
 }
 
@@ -331,7 +345,7 @@ export class PublicMeshManager {
         this.dataDir = dataDir;
         this.listener = null;       // http(s).Server
         this.listenerWss = null;
-        this.listenerConfig = { enabled: false, port: null, proxy: false };
+        this.listenerConfig = { enabled: false, port: null };
         this.listenerFingerprint = null; // sha256 of our own leaf cert (hex)
         this.pendingAdmissions = new Map(); // token -> { ws, summary, endpoint, expiresAt, timer }
         this.authenticatedByKey = new Map(); // serverPublicKey -> ws
@@ -355,7 +369,6 @@ export class PublicMeshManager {
         return {
             enabled: !!this.listener,
             port: this.listener?.address?.()?.port ?? this.listenerConfig.port ?? null,
-            proxy: !!this.listenerConfig.proxy,
             tlsFingerprint: this.listenerFingerprint,
             authenticatedPeers: this.authenticatedByKey.size
         };
@@ -363,7 +376,11 @@ export class PublicMeshManager {
 
     // (Re)configure the public listener. `enabled: false` stops it. Errors
     // throw and leave the listener stopped rather than half-open.
-    async configure({ enabled = false, port = 4312, certPath = null, keyPath = null, proxy = false } = {}) {
+    //
+    // There is deliberately no "TLS terminates elsewhere" mode: this listener
+    // always holds the certificate, because attesting it is the handshake's
+    // only channel binding (see the header comment).
+    async configure({ enabled = false, port = 4312, certPath = null, keyPath = null } = {}) {
         await this.stopListener();
         if (!enabled || this._stopped) return this.status();
 
@@ -371,31 +388,23 @@ export class PublicMeshManager {
             throw new PublicMeshError('Invalid public mesh port', 400);
         }
 
-        let server;
-        if (proxy) {
-            // TLS terminates at the operator's reverse proxy. Bind loopback
-            // only — a plaintext public bind would violate TLS-only transport.
-            server = http.createServer(this._handleListenerRequest.bind(this));
-            this.listenerFingerprint = null;
+        let key;
+        let cert;
+        if (certPath || keyPath) {
+            if (!certPath || !keyPath) {
+                throw new PublicMeshError('Public mesh TLS needs both a certificate and a key', 400);
+            }
+            key = fs.readFileSync(keyPath, 'utf-8');
+            cert = fs.readFileSync(certPath, 'utf-8');
         } else {
-            let key;
-            let cert;
-            if (certPath || keyPath) {
-                if (!certPath || !keyPath) {
-                    throw new PublicMeshError('Public mesh TLS needs both a certificate and a key', 400);
-                }
-                key = fs.readFileSync(keyPath, 'utf-8');
-                cert = fs.readFileSync(certPath, 'utf-8');
-            } else {
-                ({ key, cert } = generateSelfSignedTls(this.identity.dir));
-            }
-            this.listenerFingerprint = pemCertificateFingerprint(cert);
-            if (!this.listenerFingerprint) {
-                throw new PublicMeshError('Could not read the public mesh certificate', 500);
-            }
-            server = https.createServer({ key, cert, minVersion: 'TLSv1.2' },
-                this._handleListenerRequest.bind(this));
+            ({ key, cert } = generateSelfSignedTls(this.identity.dir));
         }
+        this.listenerFingerprint = pemCertificateFingerprint(cert);
+        if (!this.listenerFingerprint) {
+            throw new PublicMeshError('Could not read the public mesh certificate', 500);
+        }
+        const server = https.createServer({ key, cert, minVersion: 'TLSv1.2' },
+            this._handleListenerRequest.bind(this));
 
         const wss = new WebSocketServer({ noServer: true, maxPayload: MAX_MESH_PAYLOAD_BYTES });
         server.on('upgrade', (request, socket, head) => {
@@ -405,7 +414,7 @@ export class PublicMeshManager {
         await new Promise((resolve, reject) => {
             const onError = (error) => reject(error);
             server.once('error', onError);
-            server.listen(port, proxy ? '127.0.0.1' : undefined, () => {
+            server.listen(port, () => {
                 server.off('error', onError);
                 resolve();
             });
@@ -413,8 +422,8 @@ export class PublicMeshManager {
 
         this.listener = server;
         this.listenerWss = wss;
-        this.listenerConfig = { enabled: true, port: server.address().port, certPath, keyPath, proxy };
-        console.log(`[PublicMesh] ${proxy ? 'Proxy-fronted' : 'TLS'} listener on port ${this.listenerConfig.port}`);
+        this.listenerConfig = { enabled: true, port: server.address().port, certPath, keyPath };
+        console.log(`[PublicMesh] TLS listener on port ${this.listenerConfig.port}`);
         return this.status();
     }
 
@@ -423,7 +432,7 @@ export class PublicMeshManager {
         this.listener = null;
         this.listenerWss = null;
         this.listenerFingerprint = null;
-        this.listenerConfig = { enabled: false, port: null, proxy: false };
+        this.listenerConfig = { enabled: false, port: null };
         if (!server) return;
         await new Promise((resolve) => {
             try { server.close(() => resolve()); } catch { resolve(); }
@@ -510,15 +519,33 @@ export class PublicMeshManager {
             socket.destroy();
             return;
         }
-        this.pendingByIp.set(ip, (this.pendingByIp.get(ip) ?? 0) + 1);
+        // Count the pending handshake only once the upgrade actually
+        // succeeded. ws abandons a malformed upgrade (bad method, bad key,
+        // bad version) without ever invoking this callback, so incrementing
+        // beforehand would leak a slot per malformed request and permanently
+        // exhaust the per-IP budget — a denial of service that costs the
+        // attacker four TCP connections.
         wss.handleUpgrade(request, socket, head, (ws) => {
-            this._runListenerHandshake(ws, ip).catch((error) => {
-                closeWith(ws, error?.closeCode ?? CLOSE_PROTOCOL_ERROR, error?.message);
-            }).finally(() => {
+            this.pendingByIp.set(ip, (this.pendingByIp.get(ip) ?? 0) + 1);
+            let released = false;
+            const release = () => {
+                if (released) return;
+                released = true;
                 const count = (this.pendingByIp.get(ip) ?? 1) - 1;
                 if (count <= 0) this.pendingByIp.delete(ip);
                 else this.pendingByIp.set(ip, count);
-            });
+            };
+            // A socket that dies mid-handshake releases its slot too, rather
+            // than waiting on the handshake promise's own timeout.
+            ws.once('close', release);
+            this._runListenerHandshake(ws, ip).catch((error) => {
+                // Only the curated protocol reasons go out. An unexpected
+                // internal error (a filesystem failure, for instance) carries
+                // local paths and usernames in its message, and a remote peer
+                // has no business reading those.
+                const code = error?.closeCode ?? CLOSE_PROTOCOL_ERROR;
+                closeWith(ws, code, error?.closeCode ? error.message : 'Handshake failed');
+            }).finally(release);
         });
     }
 
@@ -550,7 +577,9 @@ export class PublicMeshManager {
         }
 
         const serverNonce = nonceHex();
-        const tlsBinding = this.listenerFingerprint ?? TLS_BINDING_PROXY;
+        // Always a real certificate fingerprint: the listener holds its own
+        // TLS, so there is no case where this is a placeholder.
+        const tlsBinding = this.listenerFingerprint;
         const transcript = canonicalTranscript({
             v: version,
             clientNonce: hello.nonce,
@@ -591,6 +620,13 @@ export class PublicMeshManager {
             throw error;
         }
 
+        // Inbound admission is NOT implied by a completed handshake. The
+        // handshake proves which server is calling; it says nothing about
+        // whether this machine wants to talk to it, and there is no user to
+        // ask on this side. Without this gate, anyone who can reach the port
+        // gets a mesh link and everything that rides on one. So an inbound
+        // peer must either redeem an invite the operator issued, or already
+        // be a server this machine chose to trust outbound.
         let invited = false;
         if (join.inviteToken !== undefined) {
             invited = this.identity.consumeInvite(join.inviteToken);
@@ -599,6 +635,12 @@ export class PublicMeshManager {
                 error.closeCode = CLOSE_AUTH_FAILED;
                 throw error;
             }
+            this.identity.allowServer(hello.serverPublicKey, { label: hello.machineId });
+        } else if (!this.identity.isServerAllowed(hello.serverPublicKey)) {
+            const error = new Error(
+                'This server does not accept unsolicited connections; ask its operator for an invite');
+            error.closeCode = CLOSE_REFUSED;
+            throw error;
         }
 
         const existing = this.authenticatedByKey.get(hello.serverPublicKey);
@@ -612,6 +654,7 @@ export class PublicMeshManager {
         this._admit(ws, {
             serverPublicKey: hello.serverPublicKey,
             ownerPublicKey: summary.ownerPublicKey,
+            generation: summary.generation,
             machineId: hello.machineId,
             port: hello.port,
             address: ip,
@@ -622,7 +665,7 @@ export class PublicMeshManager {
     }
 
     // Post-handshake: register with P2PManager and track by server key.
-    _admit(ws, { serverPublicKey, ownerPublicKey = null, machineId, port, address, inbound }) {
+    _admit(ws, { serverPublicKey, ownerPublicKey = null, generation = null, machineId, port, address, inbound }) {
         this.authenticatedByKey.set(serverPublicKey, ws);
         this.ownerByServerKey.set(serverPublicKey, ownerPublicKey);
         ws.once('close', () => {
@@ -649,17 +692,21 @@ export class PublicMeshManager {
         });
 
         this.p2p.adoptAuthenticatedPeer(ws, {
+            serverPublicKey,
             machineId,
             port,
             address,
             publicTransport: true
         });
         if (!inbound) {
-            // Outbound links remember how to redial through the public path.
+            // Outbound links remember how to redial through the public path,
+            // including the ownership a redial must find unchanged.
             this.p2p.rememberPublicServer({
                 machineId,
                 port,
-                serverPublicKey
+                serverPublicKey,
+                ownerPublicKey,
+                generation
             }, this.sessionTrust.get(serverPublicKey) ?? null);
         }
     }
@@ -674,6 +721,8 @@ export class PublicMeshManager {
         expectedFingerprint = null,
         autoAdmit = false,
         expectedServerKey = null,
+        expectedOwner = undefined,
+        expectedGeneration = undefined,
         lookup = undefined,
         allowPrivate = false
     } = {}) {
@@ -721,9 +770,30 @@ export class PublicMeshManager {
             }
 
             if (autoAdmit) {
+                // A redial reconnects without asking anyone, so it has to
+                // re-check the things the user was asked about the first
+                // time. The server key already matched above; ownership can
+                // still have changed underneath it, and an owner change is a
+                // hard stop rather than something to reconnect through.
+                if (expectedOwner !== undefined && expectedOwner !== null
+                    && result.summary.ownerPublicKey !== expectedOwner) {
+                    const error = new PublicMeshError(
+                        'That server\'s owner has changed since you trusted it', 409);
+                    closeWith(ws, CLOSE_REFUSED, error.message);
+                    throw error;
+                }
+                if (Number.isInteger(expectedGeneration)
+                    && Number.isInteger(result.summary.generation)
+                    && result.summary.generation < expectedGeneration) {
+                    const error = new PublicMeshError(
+                        'That server presented an older ownership claim than the one you trusted', 409);
+                    closeWith(ws, CLOSE_REFUSED, error.message);
+                    throw error;
+                }
                 this._admit(ws, {
                     serverPublicKey: result.summary.serverPublicKey,
                     ownerPublicKey: result.summary.ownerPublicKey,
+                    generation: result.summary.generation,
                     machineId: result.remote.machineId,
                     port: result.remote.port,
                     address: endpoint.pinnedAddress,
@@ -851,24 +921,22 @@ export class PublicMeshManager {
             throw new PublicMeshError('That address belongs to this Grid server', 400);
         }
 
-        // Channel binding. A listener that attests its certificate must be
-        // the endpoint TLS actually terminated at; one that cannot (reverse
-        // proxy) is acceptable only when WebPKI already authenticated the
-        // hostname. Raw-IP + proxy would leave no binding at all, so it is
-        // refused before any proof is checked.
-        let tlsBinding;
-        if (hello.tlsFingerprint === null || hello.tlsFingerprint === undefined) {
-            if (!webpki) {
-                throw new PublicMeshError(
-                    'That server sits behind a TLS proxy; connect to it by DNS name', 409);
-            }
-            tlsBinding = TLS_BINDING_PROXY;
-        } else if (hello.tlsFingerprint === observedTlsFingerprint) {
-            tlsBinding = hello.tlsFingerprint;
-        } else {
+        // Channel binding, and the whole reason a relayed signature cannot
+        // impersonate a server: the listener attests the certificate it
+        // serves, and that must be byte-identical to the one TLS actually
+        // presented here. A man in the middle necessarily terminates TLS on
+        // its own certificate, so it can never produce the real server's
+        // signature over a transcript naming its own fingerprint.
+        if (!isCertFingerprint(hello.tlsFingerprint)) {
+            throw new PublicMeshError(
+                'That server did not attest its TLS certificate; it may be running behind a '
+                + 'TLS-terminating proxy, which Grid cannot authenticate', 409);
+        }
+        if (hello.tlsFingerprint !== observedTlsFingerprint) {
             throw new PublicMeshError(
                 'TLS interception detected: the certificate does not belong to that Grid server', 502);
         }
+        const tlsBinding = hello.tlsFingerprint;
 
         const transcript = canonicalTranscript({
             v: hello.v,
@@ -903,12 +971,16 @@ export class PublicMeshManager {
         return {
             summary,
             rawIdentity: hello.identity ?? null,
-            invited: welcome.invited === true,
+            // Whether an invite was redeemed is OUR fact, not the peer's. A
+            // hostile server could otherwise claim `invited` for a token we
+            // never sent and suppress the fingerprint confirmation the user
+            // should have seen.
+            invited: !!inviteToken && welcome.invited === true,
             remote: { machineId: hello.machineId, port: hello.port },
             transport: {
                 display: endpoint.display,
                 pinnedAddress: endpoint.pinnedAddress,
-                tls: webpki ? 'webpki' : (tlsBinding === TLS_BINDING_PROXY ? 'proxy' : 'grid-bound'),
+                tls: webpki ? 'webpki' : 'grid-bound',
                 tlsFingerprint: observedTlsFingerprint
             }
         };
@@ -964,11 +1036,16 @@ export class PublicMeshManager {
         this._admit(pending.ws, {
             serverPublicKey: result.summary.serverPublicKey,
             ownerPublicKey: result.summary.ownerPublicKey,
+            generation: result.summary.generation,
             machineId: result.remote.machineId,
             port: result.remote.port,
             address: endpoint.pinnedAddress,
             inbound: false
         });
+        // Trusting a server outbound is also what lets it call back: a mesh
+        // link is symmetric, and a peer whose link drops must be able to
+        // re-establish it from its own side.
+        this.identity.allowServer(result.summary.serverPublicKey, { label: result.remote.machineId });
         this.sessionTrust.set(result.summary.serverPublicKey, endpoint.input);
         this.p2p.rememberPublicServer({
             machineId: result.remote.machineId,
@@ -1027,6 +1104,8 @@ export class PublicMeshManager {
             await this.connect(input, {
                 autoAdmit: true,
                 expectedServerKey: serverKey,
+                expectedOwner: record.publicEndpoint.ownerPublicKey ?? null,
+                expectedGeneration: record.publicEndpoint.generation ?? undefined,
                 allowPrivate: record.publicEndpoint.allowPrivate === true
             });
             console.log(`[PublicMesh] Re-established public link to ${record.info?.machineId}`);

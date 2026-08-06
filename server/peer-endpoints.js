@@ -277,6 +277,7 @@ export function classifyPeerAddress(address) {
         if (groups.slice(0, 6).every((group) => group === 0)) return 'special';
         if ((a & 0xff00) === 0xff00) return 'special';      // ff00::/8 multicast
         if ((a & 0xffc0) === 0xfe80) return 'private';      // fe80::/10 link-local
+        if ((a & 0xffc0) === 0xfec0) return 'private';      // fec0::/10 deprecated site-local
         if ((a & 0xfe00) === 0xfc00) return 'private';      // fc00::/7 ULA (incl. Tailscale)
         if (a === 0x2002) return 'special';                 // 6to4 embeds IPv4
         if (a === 0x0064 && b === 0xff9b) return 'special'; // NAT64 embeds IPv4

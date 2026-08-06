@@ -1246,8 +1246,12 @@ const BUILT_IN_HELP_PAGES = [
             or inventory. Layer permissions and file sharing still decide those exactly as they did before.</p>
             <p>To let others reach <em>your</em> Grid, open Cyberdeck → System → <strong>This Grid server</strong>,
             claim it with your profile, and turn on <strong>Accept public Grid connections</strong>. You also
-            need the port reachable from outside — global IPv6, a forwarded router port, or a TLS reverse
-            proxy. Grid does not punch through NAT for you.</p>
+            need the port reachable from outside — global IPv6, a forwarded router port, or a proxy that
+            forwards TLS without decrypting it. Grid does not punch through NAT for you.</p>
+            <p>Turning that switch on does not open your Grid to strangers. Someone connecting in has to
+            either redeem a <strong>pairing invite</strong> you generated, or be a server you already
+            connected out to and trusted. Everyone else is refused, so an exposed port is not an open
+            door.</p>
             <p>Both steps need to arrive, so a peer that never appears is usually a firewall dropping
             <em>incoming</em> connections on one machine. The symptom is one-sided or total: you may see them
             while they cannot see you, or neither of you appears to the other. Grid retries and, if the machine

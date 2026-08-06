@@ -1213,7 +1213,22 @@ separate trust model; see `docs/PUBLIC_PEERS.md`. The invariants:
   by both sides. A raw-IP endpoint at a proxy-terminated listener has no
   binding available and is refused rather than trusted on the application
   proof alone.
-- **TLS only, never a `ws://` fallback**, at any point in the public path.
+- **TLS only, never a `ws://` fallback**, at any point in the public path,
+  and **TLS must terminate at Grid's own listener**. There is deliberately no
+  proxy-terminated mode: the certificate attestation IS the channel binding,
+  and a transcript without one can be relayed verbatim by a man in the middle
+  who holds a valid certificate for the name (DNS control is enough to get
+  one). Binding the hostname does not fix it — the attacker uses the same
+  hostname. A dialer refuses a listener that presents no fingerprint.
+  Operators front the port with a TLS **pass-through** proxy (nginx `stream` +
+  `ssl_preread`, HAProxy `mode tcp`), never a terminating one.
+- **Inbound admission is not implied by a completed handshake.** The handshake
+  proves who is calling; it says nothing about whether this machine wants to
+  talk to them, and inbound has no user to ask. An inbound peer must redeem a
+  pairing invite or already be a server this machine trusted outbound
+  (`allowedServers` in the identity service's trust file, populated by invite
+  redemption and by accepting an outbound connection). Without that gate,
+  opening the port hands the mesh to anyone who can reach it.
 - **Server identity is separate from `.machine_id`.** The machine id stays a
   routing label. The identity key lives in `<data-dir>/server_identity/` at
   mode 0600, is imported non-extractable/sign-only, and a corrupt key file
@@ -1237,6 +1252,19 @@ separate trust model; see `docs/PUBLIC_PEERS.md`. The invariants:
   must be public for the public path; a mixed public/private set is the
   rebinding shape and is refused. The dial uses the pinned address while the
   hostname carries SNI and WebPKI validation; retries re-resolve.
+- **Automatic redials re-check ownership.** A redial admits without asking
+  anyone, so it must re-apply what the user was asked the first time: a link
+  that returns with a different owner, or an older claim generation, is
+  refused rather than silently reconnected.
+- **An authenticated public peer is keyed by its proven identity key**, not by
+  the machine id it claims. A machine id is self-asserted and only charset
+  checked, so keying on it would let a public peer name itself after a LAN
+  peer and inherit that peer's targeted routes.
+- **The main port's mesh upgrade is private-address only.** That path has no
+  cryptography at all — the header is its whole admission — which is
+  acceptable only because LAN, Tailscale, and the direct-connect path are
+  private by construction. Public peers arrive at the dedicated listener and
+  authenticate before reaching `P2PManager`.
 - **Public mesh teardown is awaited** in `server.close()` alongside add-ons.
   An unclosed listener or outbound TLS socket keeps the process alive after
   close reports done. Tests that boot a server must close `wss` before

@@ -193,6 +193,7 @@ export class ServerIdentitySettings {
                 onClick: () => this.network.claimServer()
             }));
             actions.appendChild(this._button('Create pairing invite', {
+                primary: true,
                 onClick: async () => {
                     const invite = await this.network.createPairingInvite();
                     this._showInvite(invite);
@@ -298,6 +299,20 @@ export class ServerIdentitySettings {
                 + 'authenticated mesh handshake — no renderer, storage, or settings API is reachable through it. '
                 + 'Your router still has to forward the port.';
         section.appendChild(note);
+
+        // The switch reads like "open to the Internet", so say plainly that
+        // it is not: an exposed port still admits only invited or already
+        // trusted servers.
+        const admission = document.createElement('p');
+        admission.className = 'gsi-note gsi-note-muted';
+        admission.textContent = 'Turning this on does not let strangers in. A server connecting to yours '
+            + 'must redeem a pairing invite you created, or be one you already connected out to and '
+            + 'trusted. Anything else is refused.';
+        section.appendChild(admission);
+        if (this.state.allowedServers) {
+            section.appendChild(this._row('Servers allowed to call in',
+                String(this.state.allowedServers)));
+        }
 
         if (listener?.enabled) {
             section.appendChild(this._row('Listening on', `port ${listener.port}`));
