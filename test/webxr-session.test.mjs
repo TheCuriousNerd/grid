@@ -140,11 +140,9 @@ test('the managed WebXR widget directly toggles immersion and reflects session s
     const { definition } = instance._launcherWidget;
     assert.equal(definition.chrome, 'bare');
     assert.equal(definition.width, 48);
-    assert.deepEqual(definition.cornerSlot, {
-        corner: 'bottom-right',
-        axis: 'vertical',
-        index: 3
-    });
+    // No slot of its own: it ships stacked behind the Flatland button.
+    assert.equal(definition.cornerSlot, undefined);
+    assert.equal(definition.groupLeadId, 'core.ui:flatland-toggle');
     assert.equal(definition.content.attributes.get('aria-label'), 'Enter WebXR');
     assert.equal(definition.content.attributes.get('aria-disabled'), 'false');
     assert.equal(definition.content.attributes.get('aria-pressed'), 'false');

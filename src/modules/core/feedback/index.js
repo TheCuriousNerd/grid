@@ -183,10 +183,12 @@ export default {
                 edge: LAUNCHER_EDGE,
                 snapDistance: LAUNCHER_SNAP_DISTANCE
             },
+            // The top of the bottom-right column: chat, push-to-talk, the
+            // Inventory launcher and Flatland hold the slots below it.
             cornerSlot: {
                 corner: 'bottom-right',
                 axis: 'vertical',
-                index: 2
+                index: 4
             },
             contextMenuItems: (widget) => [{
                 label: 'Hide feedback button',

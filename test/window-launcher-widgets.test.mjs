@@ -319,7 +319,7 @@ function harness(t, { layout = {}, share = null, desktopBridge = false } = {}) {
     };
 }
 
-test('every listed window gets a hidden circular launcher', (t) => {
+test('every listed window gets a circular launcher, and they ship on', (t) => {
     const h = harness(t);
 
     assert.equal(WINDOW_LAUNCHERS.length, 11);
@@ -332,7 +332,7 @@ test('every listed window gets a hidden circular launcher', (t) => {
     for (const launcher of WINDOW_LAUNCHERS) {
         const handle = h.handle(launcher.key);
         assert.ok(handle, `${launcher.key} exists as soon as core.ui loads`);
-        assert.equal(handle.visible, false, `${launcher.key} starts toggled off`);
+        assert.equal(handle.visible, true, `${launcher.key} starts on`);
         assert.equal(handle.el.classList.contains('grid-widget--bare'), true);
         assert.equal(handle.dragSurface, handle.body, 'a bare widget drags by its body');
         assert.equal(handle.body.children[0], h.button(launcher.key));
@@ -343,20 +343,49 @@ test('every listed window gets a hidden circular launcher', (t) => {
     }
 });
 
-test('the rail keeps its listed order and reserves no corner slots', (t) => {
+test('each launcher starts in the slot it names, or behind its group lead', (t) => {
     const h = harness(t);
 
     for (const launcher of WINDOW_LAUNCHERS) {
         const handle = h.handle(launcher.key);
-        assert.equal(handle.placement, 'top-left');
+        // Kept for the region a launcher falls back to if it is ever placed
+        // by `setPlacement` instead of a slot; a positioned widget has no
+        // flex order to carry.
         assert.equal(handle.order, launcher.order);
-        assert.equal(handle.el.style.order, String(launcher.order));
-        // Eleven mostly-hidden buttons must not each claim a corner index, or
-        // turning one on would strand it in a column of holes.
-        assert.equal(handle.cornerSlot, null);
+        assert.equal(handle.el.style.order, '');
+        if (launcher.groupUnder) {
+            assert.equal(handle.groupLeadId, launcherWidgetId(launcher.groupUnder),
+                `${launcher.key} stacks behind ${launcher.groupUnder}`);
+            // A member is positioned by its lead. Its own slot would be
+            // honoured first and pull it straight back out of the group.
+            assert.equal(handle.cornerSlot, null);
+        } else {
+            assert.deepEqual(handle.cornerSlot, launcher.slot,
+                `${launcher.key} keeps the slot it asked for`);
+            assert.equal(handle.groupLeadId, null);
+        }
     }
 
-    // They still snap into the shared corner model once dragged.
+    // 48px circles, 10px apart, 20px in from the edges of a 1200x800 layer.
+    // Distinct slots all round, so nothing is nudged along by the occupancy
+    // check that runs when a default lands on a taken index.
+    assert.deepEqual(
+        ['cyberdeck', 'space-map', 'friends', 'inventory', 'help', 'screen-share', 'console']
+            .map((key) => [h.handle(key).x, h.handle(key).y]),
+        [[958, 732], [1016, 732], [1074, 732], [1132, 616], [1132, 20], [1132, 78], [20, 732]]
+    );
+
+    // Members sit exactly on their lead until it is hovered or focused.
+    for (const key of ['network', 'browser']) {
+        assert.deepEqual([h.handle(key).x, h.handle(key).y],
+            [h.handle('cyberdeck').x, h.handle('cyberdeck').y]);
+    }
+    assert.deepEqual([h.handle('objects').x, h.handle('objects').y],
+        [h.handle('inventory').x, h.handle('inventory').y]);
+    assert.deepEqual([h.handle('party').x, h.handle('party').y],
+        [h.handle('friends').x, h.handle('friends').y]);
+
+    // And every one of them still docks into the shared corner model.
     assert.deepEqual(h.handle('help')._options.cornerSnapping,
         { size: 48, gap: 10, edge: 20, snapDistance: 80 });
 });
@@ -482,13 +511,13 @@ test('dragging a launcher moves it without opening its window', (t) => {
 
 test('a drag that ends near a corner docks into the shared slot model', (t) => {
     const h = harness(t);
-    const button = h.button('party');
+    const button = h.button('screen-share');
 
     button.dispatch('mousedown', { clientX: 10, clientY: 10 });
     h.move(1140, 740);
     h.release();
 
-    const handle = h.handle('party');
+    const handle = h.handle('screen-share');
     assert.deepEqual(handle.cornerSlot,
         { corner: 'bottom-right', axis: 'vertical', index: 0 });
     assert.equal(handle.x, 1200 - 20 - 48);
@@ -498,7 +527,6 @@ test('a drag that ends near a corner docks into the shared slot model', (t) => {
 test('right-clicking a launcher offers to hide it, and the layout survives', (t) => {
     const h = harness(t);
     const handle = h.handle('friends');
-    h.manager.setVisible(handle.id, true);
     assert.equal(h.handle('friends').visible, true);
 
     handle.el.dispatch('contextmenu', { clientX: 30, clientY: 40 });
@@ -513,23 +541,26 @@ test('right-clicking a launcher offers to hide it, and the layout survives', (t)
 
 test('a launcher group survives a core.ui reload', (t) => {
     const h = harness(t);
-    const cyberdeck = launcherWidgetId('cyberdeck');
-    const browser = launcherWidgetId('browser');
-    h.manager.setVisible(cyberdeck, true);
-    h.manager.setVisible(browser, true);
+    const spaceMap = launcherWidgetId('space-map');
+    const help = launcherWidgetId('help');
 
-    // Dropped onto the Web Browser circle, which becomes the lead. The lead is
-    // deliberately later in the rail than its member: rebuilding walks the
-    // list in order, so the member is remade while the lead is still live.
-    assert.equal(h.manager.groupWidgets(cyberdeck, browser), true);
-    assert.equal(h.handle('cyberdeck').groupLeadId, browser);
+    // Dropped onto the Help circle, which becomes the lead. The lead is
+    // deliberately later in the list than its member: rebuilding walks it in
+    // order, so the member is remade while the lead is still live.
+    assert.equal(h.manager.groupWidgets(spaceMap, help), true);
+    assert.equal(h.handle('space-map').groupLeadId, help);
 
     h.reload();
 
-    assert.equal(h.handle('cyberdeck').groupLeadId, browser,
+    assert.equal(h.handle('space-map').groupLeadId, help,
         'rebuilding a lead must not ungroup the members it is still leading');
-    assert.equal(h.store.get(WIDGET_LAYOUT_KEY)[cyberdeck].groupLeadId, browser,
+    assert.equal(h.store.get(WIDGET_LAYOUT_KEY)[spaceMap].groupLeadId, help,
         'and must not persist the group away');
+
+    // The groups the launchers ship with go through the same rebuild.
+    assert.equal(h.handle('browser').groupLeadId, launcherWidgetId('cyberdeck'));
+    assert.equal(h.handle('objects').groupLeadId, launcherWidgetId('inventory'));
+    assert.equal(h.handle('party').groupLeadId, launcherWidgetId('friends'));
 });
 
 test('a core.ui reload rebuilds the buttons and keeps what the user chose', (t) => {

@@ -18,41 +18,68 @@ export function launcherWidgetId(key) {
 }
 
 /**
- * One circular button per window Grid can open, in the order they appear on
- * the rail. `action` is the input action the window's own keybind fires, so
+ * One circular button per window Grid can open, in the order they appear in
+ * Settings. `action` is the input action the window's own keybind fires, so
  * button and key are the same path and a rebound or cleared key changes
  * nothing here. Screen Share has no toggle action — it opens a new share each
  * time — so it names the call to make instead.
+ *
+ * `slot` is where the button docks on a screen nobody has arranged yet, and
+ * `groupUnder` names the launcher it starts stacked behind instead. The two
+ * are exclusive: a group member takes its position from its lead, and a
+ * corner slot of its own would pull it straight back out of the group.
  */
 export const WINDOW_LAUNCHERS = Object.freeze([
-    { key: 'cyberdeck', label: 'Cyberdeck', icon: 'desktop', action: 'toggleCyberdeck' },
-    { key: 'objects', label: 'Objects', icon: 'cube', action: 'toggleObjectsMenu' },
-    { key: 'inventory', label: 'Inventory', icon: 'backpack', action: 'toggleInventory' },
-    { key: 'network', label: 'Network', icon: 'network', action: 'toggleNetworkPanel' },
-    { key: 'space-map', label: 'Space Map', icon: 'world', action: 'toggleSpaceMap' },
-    { key: 'browser', label: 'Web Browser', icon: 'browser', action: 'toggleBrowser' },
-    { key: 'help', label: 'Help', icon: 'help', action: 'toggleHelp' },
-    { key: 'party', label: 'Party', icon: 'sparkles', action: 'toggleParty' },
-    { key: 'friends', label: 'Friends', icon: 'users', action: 'toggleFriends' },
-    { key: 'console', label: 'Console', icon: 'terminal', action: 'toggleConsole' },
-    { key: 'screen-share', label: 'Screen Share', icon: 'share', share: true }
+    {
+        key: 'cyberdeck', label: 'Cyberdeck', icon: 'desktop', action: 'toggleCyberdeck',
+        slot: { corner: 'bottom-right', axis: 'horizontal', index: 3 }
+    },
+    { key: 'objects', label: 'Objects', icon: 'cube', action: 'toggleObjectsMenu', groupUnder: 'inventory' },
+    {
+        key: 'inventory', label: 'Inventory', icon: 'backpack', action: 'toggleInventory',
+        slot: { corner: 'bottom-right', axis: 'vertical', index: 2 }
+    },
+    { key: 'network', label: 'Network', icon: 'network', action: 'toggleNetworkPanel', groupUnder: 'cyberdeck' },
+    {
+        key: 'space-map', label: 'Space Map', icon: 'world', action: 'toggleSpaceMap',
+        slot: { corner: 'bottom-right', axis: 'horizontal', index: 2 }
+    },
+    { key: 'browser', label: 'Web Browser', icon: 'browser', action: 'toggleBrowser', groupUnder: 'cyberdeck' },
+    {
+        key: 'help', label: 'Help', icon: 'help', action: 'toggleHelp',
+        slot: { corner: 'top-right', axis: 'vertical', index: 0 }
+    },
+    { key: 'party', label: 'Party', icon: 'sparkles', action: 'toggleParty', groupUnder: 'friends' },
+    {
+        key: 'friends', label: 'Friends', icon: 'users', action: 'toggleFriends',
+        slot: { corner: 'bottom-right', axis: 'horizontal', index: 1 }
+    },
+    {
+        key: 'console', label: 'Console', icon: 'terminal', action: 'toggleConsole',
+        slot: { corner: 'bottom-left', axis: 'vertical', index: 0 }
+    },
+    {
+        key: 'screen-share', label: 'Screen Share', icon: 'share', share: true,
+        slot: { corner: 'top-right', axis: 'vertical', index: 1 }
+    }
 ].map((launcher, index) => Object.freeze({ ...launcher, order: index })));
 
 /**
- * WindowLauncherWidgets - a round button for every window, all off by default.
+ * WindowLauncherWidgets - a round button for every window, on and arranged.
  *
  * Grid's windows are reachable by key and from the deck; these are the same
- * doors for anyone who would rather click one. Every button starts hidden so
- * nobody inherits eleven new circles on their screen: they are turned on one
- * at a time from Cyberdeck → Settings → Widgets, or from a neighbour's
- * right-click menu.
+ * doors for anyone who would rather click one. All eleven ship visible in the
+ * layout the corner model was built for: a column and a row growing inward
+ * from the bottom-right, alongside the chat and microphone circles; Help and
+ * Screen Share down the top right; Console in the bottom-left corner. Windows
+ * that belong together travel as groups behind one face — Objects behind
+ * Inventory, Network and Web Browser behind the Cyberdeck, Party behind
+ * Friends — so a screen of doors is four circles wide, not eleven.
  *
- * Their home is a flowing screen region rather than a fixed corner slot,
- * because the slot model reserves an index per widget whether or not it is on
- * screen — eleven mostly-hidden launchers would leave a column of holes.
- * A region packs only what is visible, and `cornerSnapping` still lets any of
- * them be dragged into the corner slots, or dropped onto another circle to
- * form a group, like every other launcher.
+ * None of that is fixed. Every button can be dragged to any corner or dropped
+ * onto another circle to regroup, hidden from its own right-click menu, and
+ * turned back on from Cyberdeck → Settings → Widgets. `WINDOW_LAUNCHERS` only
+ * says where each one begins.
  */
 export class WindowLauncherWidgets {
     constructor(grid, widgetManager) {
@@ -82,9 +109,7 @@ export class WindowLauncherWidgets {
                         ? 'Round launcher that opens a new Screen Share window.'
                         : `Round launcher that opens and closes the ${launcher.label} window.`,
                     defaultPlacement: 'top-left',
-                    // Opt-in, not opt-out: eleven circles nobody asked for
-                    // would be worse than the keys they already have.
-                    defaultVisible: false,
+                    defaultVisible: true,
                     configurable: true
                 }
             );
@@ -243,8 +268,8 @@ export class WindowLauncherWidgets {
             width: BUTTON_SIZE,
             className: 'grid-window-launcher-widget',
             ariaLabel: `Open ${launcher.label}`,
-            // Order holds the rail in the listed sequence no matter which
-            // buttons are on or in what order they were created.
+            // Order holds the listed sequence no matter which buttons are on
+            // or in what order they were created.
             order: launcher.order,
             cornerSnapping: {
                 size: BUTTON_SIZE,
@@ -252,6 +277,11 @@ export class WindowLauncherWidgets {
                 edge: SCREEN_EDGE,
                 snapDistance: CORNER_SNAP_DISTANCE
             },
+            // Only ever one of the two. A member with a slot of its own would
+            // be ungrouped the moment the manager honoured it.
+            ...(launcher.groupUnder
+                ? { groupLeadId: launcherWidgetId(launcher.groupUnder) }
+                : { cornerSlot: { ...launcher.slot } }),
             contextMenuItems: (widget) => [{
                 label: `Hide ${launcher.label} button`,
                 icon: 'grid:close',
