@@ -5,7 +5,7 @@ import { DirectMessageManager } from '../src/modules/core/chat/DirectMessageMana
 import { RoomChatManager, getLayerChatRoomId } from '../src/modules/core/network/RoomChatManager.js';
 import { CryptoManager } from '../src/modules/core/crypto/CryptoManager.js';
 import { PartyManager } from '../src/modules/core/spaces/PartyManager.js';
-import { ChatPanel, normalizeChatTab } from '../src/modules/core/ui/ChatPanel.js';
+import { ChatPanel, normalizeChatTab, placeClearOfWidgets } from '../src/modules/core/ui/ChatPanel.js';
 
 function eventBusApi(extra = {}) {
     const handlers = new Map();
@@ -235,6 +235,34 @@ test('chat launcher stays visible while the chat window is open and retitles its
     panel._syncToggle();
     assert.equal(panel.toggleButton.hidden, false);
     assert.equal(panel.toggleButton.title, 'Open chat');
+});
+
+test('a new chat window opens clear of the launcher that opened it', () => {
+    const circle = (top) => ({ left: 1212, top, right: 1260, bottom: top + 48, width: 48, height: 48 });
+    const desired = { x: 692, y: 252, width: 560, height: 440 };
+
+    assert.deepEqual(placeClearOfWidgets(desired, [circle(652)]), { x: 692, y: 202 },
+        'the window lifts above the launcher rather than under its Send button');
+
+    assert.deepEqual(placeClearOfWidgets({ ...desired, height: 300 }, [circle(652)]),
+        { x: 692, y: 252 },
+        'a window already clear of the widgets keeps the placement it asked for');
+
+    const rail = [circle(420), circle(478), circle(536), circle(594), circle(652)];
+    assert.deepEqual(placeClearOfWidgets(desired, rail), { x: 642, y: 252 },
+        'a rail with no headroom above it moves the window beside the whole rail');
+
+    assert.deepEqual(placeClearOfWidgets(desired, [circle(652), { width: 0, height: 0 }]),
+        { x: 692, y: 202 },
+        'a hidden or grouped-away widget measures zero and blocks nothing');
+
+    assert.deepEqual(
+        placeClearOfWidgets({ x: 20, y: 20, width: 1240, height: 680 }, [circle(420)]),
+        { x: 20, y: 20 },
+        'a window with nowhere to go keeps the placement it asked for');
+
+    assert.deepEqual(placeClearOfWidgets(desired, []), { x: 692, y: 252 },
+        'no widgets, no adjustment');
 });
 
 test('chat launcher retracts a placed chat window back to the desktop', async () => {
