@@ -604,6 +604,7 @@ export class WidgetManager {
                 label: widget.label,
                 description: widget.description,
                 configurable: widget.configurable,
+                circular: this._isCircularControl(widget),
                 placement: widget.placement,
                 order: widget.order,
                 visible: widget.visible,
@@ -1095,6 +1096,56 @@ export class WidgetManager {
         return Object.prototype.hasOwnProperty.call(this.layout, id);
     }
 
+    /**
+     * Forget every saved widget choice and come back up on the shipped
+     * defaults — the screen a profile would have had if nobody had arranged it.
+     *
+     * Defaults are resolved by `create()` against an empty saved layout, and
+     * only there, so this is a teardown and a rebuild rather than a patch.
+     * Rebuilding in creation order is what makes it come back the same: a
+     * member built before its lead still finds it, and a corner slot is only
+     * stepped over when something is genuinely already in it.
+     *
+     * A widget created inline has no kind to rebuild from. Those keep their
+     * position and are reported back, so a caller can say what it could not
+     * reach rather than implying the screen is fully reset.
+     */
+    resetLayout() {
+        const rebuildable = [];
+        const skipped = [];
+        for (const widget of this.widgets.values()) {
+            if (widget.kind && this.kinds.has(widget.kind)) {
+                rebuildable.push({
+                    id: widget.id,
+                    kind: widget.kind,
+                    params: widget.params,
+                    owner: widget.owner
+                });
+            } else {
+                skipped.push(widget.id);
+            }
+        }
+
+        // preserveGroups: the groups being torn down here are the ones this
+        // is about to rebuild. Letting each removal ungroup its members would
+        // be work done against a layout that is discarded a moment later.
+        for (const { id } of rebuildable) {
+            const widget = this.widgets.get(id);
+            if (widget) this._destroy(widget, { notify: false, preserveGroups: true });
+        }
+
+        this.layout = {};
+        this.grid.modules.get('core.storage')?.api?.set?.(WIDGET_LAYOUT_KEY, this.layout);
+
+        for (const descriptor of rebuildable) this.create(descriptor);
+
+        this.grid.modules.emit?.('widget:layout-reset', {
+            restored: rebuildable.map(({ id }) => id),
+            skipped
+        });
+        return { restored: rebuildable.length, skipped };
+    }
+
     _applyDescriptor(widget, descriptor) {
         // Persisted layout wins across full restarts. The captured descriptor
         // supplies the same fields when storage is unavailable during reload.
@@ -1161,10 +1212,18 @@ export class WidgetManager {
         if (widget.el.parentElement !== region) region.appendChild(widget.el);
     }
 
-    _isGroupable(widget) {
-        return !!widget && widget._options.groupable !== false
-            && widget._options.chrome === 'bare'
+    /**
+     * A circular control: no chrome of its own, docked by the corner model.
+     * This is what the launchers, chat bubble and microphone have in common,
+     * and what tells them apart from the panel widgets in Settings.
+     */
+    _isCircularControl(widget) {
+        return !!widget && widget._options.chrome === 'bare'
             && !!widget._options.cornerSnapping;
+    }
+
+    _isGroupable(widget) {
+        return this._isCircularControl(widget) && widget._options.groupable !== false;
     }
 
     _ensureGroupPosition(widget) {

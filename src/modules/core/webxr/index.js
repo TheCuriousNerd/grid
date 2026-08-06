@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { TransformGestureManager } from '../ui/TransformGestureManager.js';
+import { FLATLAND_WIDGET_ID } from '../ui/FlatlandWidget.js';
 import { PLACED_WINDOW_PUNCH_LAYER } from '../ui/WindowManager.js';
 import {
     XRInteractionManager,
@@ -376,11 +377,10 @@ export default {
                 edge: LAUNCHER_EDGE,
                 snapDistance: LAUNCHER_SNAP_DISTANCE
             },
-            cornerSlot: {
-                corner: 'bottom-right',
-                axis: 'vertical',
-                index: 3
-            },
+            // Both of these switch what the local camera is, so the headset
+            // starts stacked behind the Flatland button instead of claiming a
+            // slot of its own. Dragging it out gives it one.
+            groupLeadId: FLATLAND_WIDGET_ID,
             contextMenuItems: (widget) => [{
                 label: 'Hide WebXR button',
                 icon: 'grid:close',

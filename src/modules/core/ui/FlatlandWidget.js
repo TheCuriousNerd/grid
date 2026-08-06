@@ -143,11 +143,13 @@ export class FlatlandWidget {
                 edge: SCREEN_EDGE,
                 snapDistance: CORNER_SNAP_DISTANCE
             },
-            // Chat owns the corner and push-to-talk starts one slot above it.
+            // Chat owns the corner, push-to-talk the slot above it, and the
+            // Inventory launcher the one above that. WebXR starts stacked
+            // behind this button rather than beside it.
             cornerSlot: {
                 corner: 'bottom-right',
                 axis: 'vertical',
-                index: 2
+                index: 3
             },
             contextMenuItems: (widget) => [{
                 label: 'Hide Flatland button',

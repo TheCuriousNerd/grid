@@ -550,7 +550,7 @@ test('the Flatland circle toggles and reflects the live scene view mode', (t) =>
     assert.ok(handle, 'the stable managed widget is created');
     assert.equal(handle.el.classList.contains('grid-widget--bare'), true);
     assert.deepEqual(handle.cornerSlot,
-        { corner: 'bottom-right', axis: 'vertical', index: 2 });
+        { corner: 'bottom-right', axis: 'vertical', index: 3 });
     assert.equal(handle.configurable, true, 'Settings → Widgets can restore it');
     assert.equal(button.getAttribute('aria-pressed'), 'false');
     assert.match(button.getAttribute('aria-label'), /Enter Flatland/);

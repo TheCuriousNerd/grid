@@ -583,6 +583,13 @@ const CoreUI = {
             return this.widgetManager.setPlacement(id, placement, order);
         },
 
+        // Discards every saved widget choice and rebuilds on the shipped
+        // defaults. Returns { restored, skipped } — `skipped` names the inline
+        // widgets that had no kind to rebuild from.
+        resetWidgetLayout() {
+            return this.widgetManager.resetLayout();
+        },
+
         setWidgetPosition(id, x, y) {
             return this.widgetManager.setPosition(id, x, y);
         },
