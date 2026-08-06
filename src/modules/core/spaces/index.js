@@ -4,6 +4,7 @@ import { VoidSpace } from './default/void.js';
 import { PlazaSpace } from './default/plaza.js';
 import { PartyManager } from './PartyManager.js';
 import { collectUserRecords, resolveUserTarget } from '../console/CommandUtils.js';
+import { describeConflict } from './LayerHistoryMerge.js';
 
 const CONSOLE_COLORS = {
     info: '#67d8ef',
@@ -450,6 +451,71 @@ export function registerSpaceConsoleCommands(module, ctx = null) {
                         + 'Use the History window to save it to a file.', 'muted');
                     break;
                 }
+                case 'incoming': {
+                    const incoming = api.listIncomingHistory?.() || [];
+                    if (!incoming.length) {
+                        log('No imported history is waiting for review.', 'muted');
+                        break;
+                    }
+                    log(`Imported history (${incoming.length}):`);
+                    for (const entry of incoming) {
+                        log(`  ${entry.head.slice(0, 8)}  ${entry.label || '(no label)'}  `
+                            + `from ${userLabel(grid, entry.sourceOwnerPublicKey)}`, 'muted');
+                    }
+                    break;
+                }
+                case 'merge': {
+                    const layerId = parseLayerId(args[1]);
+                    requireLayer(api, layerId);
+                    const target = String(args[2] || '').trim().toLowerCase();
+                    if (!/^[0-9a-f]{4,64}$/.test(target)) {
+                        throw new Error('Usage: layer merge <id> <commit> [--ours|--theirs]');
+                    }
+                    // The interesting merge sources are imported proposals and
+                    // other branches, so both are searched, not just this
+                    // layer's own first-parent chain.
+                    const candidates = [
+                        ...(api.listIncomingHistory?.() || []).map((entry) => entry.head),
+                        ...Object.values(api.getLayerHistory?.(layerId)?.branches || {}),
+                        ...((await api.listLayerCommits?.(layerId, { limit: 200 })) || [])
+                            .map((entry) => entry.hash)
+                    ];
+                    const matches = [...new Set(candidates)]
+                        .filter((hash) => hash.startsWith(target));
+                    if (matches.length === 0) throw new Error(`No commit starting with '${target}'.`);
+                    if (matches.length > 1) {
+                        throw new Error(`'${target}' matches ${matches.length} commits.`);
+                    }
+
+                    const strategy = args.includes('--theirs')
+                        ? 'theirs'
+                        : args.includes('--ours') ? 'ours' : null;
+                    const preview = await api.prepareLayerMerge?.(layerId, matches[0]);
+                    if (!preview?.ok) {
+                        throw new Error(`Cannot merge: ${preview?.reason || 'unknown reason'}.`);
+                    }
+                    const resolutions = {};
+                    if (strategy) {
+                        for (const conflict of preview.conflicts) resolutions[conflict.id] = strategy;
+                    }
+
+                    const result = await api.mergeLayerCommit?.(layerId, matches[0], { resolutions });
+                    if (!result?.ok) {
+                        if (result?.reason === 'conflicts') {
+                            log(`Merge stopped on ${result.conflicts.length} conflict(s):`, 'error');
+                            for (const conflict of result.conflicts) {
+                                log(`  ${describeConflict(conflict, result.names)}`, 'muted');
+                            }
+                            log('Re-run with --ours or --theirs, or resolve them in the '
+                                + 'History window.', 'muted');
+                            break;
+                        }
+                        throw new Error(`Could not merge: ${result?.reason || 'failed'}.`);
+                    }
+                    log(`Merged ${matches[0].slice(0, 8)} as ${result.commit.slice(0, 8)}`
+                        + `${result.base ? ` (base ${result.base.slice(0, 8)})` : ''}.`, 'success');
+                    break;
+                }
                 case 'revert': {
                     const layerId = parseLayerId(args[1]);
                     const layer = requireLayer(api, layerId);
@@ -475,7 +541,7 @@ export function registerSpaceConsoleCommands(module, ctx = null) {
         }
     }, 'List and manage your personal layers, including their commit history.', {
         owner,
-        usage: 'layer list | switch <id> | create [name] | rename <id> <name> | history [id] | commit [id] [message] | diff [id] <commit> [base|--live] | branch [id] [name] [from|--delete] | checkout <id> <branch|commit> [--force] | fork [id] [commit] [--name <name>] | package [id] [base] | clear <id> --yes | delete <id> --yes | apply <id> <commit> <objectId...> --yes | revert <id> <commit> --yes',
+        usage: 'layer list | switch <id> | create [name] | rename <id> <name> | history [id] | commit [id] [message] | diff [id] <commit> [base|--live] | branch [id] [name] [from|--delete] | checkout <id> <branch|commit> [--force] | fork [id] [commit] [--name <name>] | package [id] [base] | incoming | merge <id> <commit> [--ours|--theirs] | clear <id> --yes | delete <id> --yes | apply <id> <commit> <objectId...> --yes | revert <id> <commit> --yes',
         examples: [
             'layer list',
             'layer create "Workshop"',
@@ -599,6 +665,10 @@ export default {
         this.api.importLayerHistoryPackage = this.api.importLayerHistoryPackage.bind(this);
         this.api.importLayerHistoryPackageFile =
             this.api.importLayerHistoryPackageFile.bind(this);
+        this.api.prepareLayerMerge = this.api.prepareLayerMerge.bind(this);
+        this.api.mergeLayerCommit = this.api.mergeLayerCommit.bind(this);
+        this.api.listIncomingHistory = this.api.listIncomingHistory.bind(this);
+        this.api.discardIncomingHistory = this.api.discardIncomingHistory.bind(this);
         this.api.enterUserLayer = this.api.enterUserLayer.bind(this);
         this.api.kickVisitor = this.api.kickVisitor.bind(this);
         this.api.revalidateVisitors = this.api.revalidateVisitors.bind(this);
@@ -952,6 +1022,25 @@ export default {
 
         async importLayerHistoryPackageFile(file) {
             return await this.manager.importLayerHistoryPackageFile(file);
+        },
+
+        // Three-way merge against the commit both sides descend from. Preview
+        // first: a conflicted merge is reported, never silently resolved.
+        async prepareLayerMerge(layerId, commitHash) {
+            return await this.manager.prepareLayerMerge(layerId, commitHash);
+        },
+
+        async mergeLayerCommit(layerId, commitHash, options = {}) {
+            return await this.manager.mergeLayerCommit(layerId, commitHash, options);
+        },
+
+        // Imported packages awaiting review.
+        listIncomingHistory() {
+            return this.manager.listIncomingHistory();
+        },
+
+        async discardIncomingHistory(head) {
+            return await this.manager.discardIncomingHistory(head);
         },
 
         // Enter another user's layer

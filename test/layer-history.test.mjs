@@ -16,6 +16,11 @@ import {
     formatDiffValue,
     summarizeObjectDiff
 } from '../src/modules/core/spaces/LayerHistoryDiff.js';
+import {
+    COMPONENTS_CONFLICT_ID,
+    resolveMerge,
+    threeWayMergeTrees
+} from '../src/modules/core/spaces/LayerHistoryMerge.js';
 import { LayerHistoryStore } from '../src/modules/core/spaces/LayerHistoryStore.js';
 import { SpaceManager } from '../src/modules/core/spaces/SpaceManager.js';
 import {
@@ -1272,6 +1277,294 @@ test('a malformed or foreign file is rejected before anything is stored', async 
         }),
         /too large/
     );
+});
+
+// --- three-way merge --------------------------------------------------------
+
+function tree(entities, extra = {}) {
+    return { layerInfo: { name: 'Workshop', spaceId: 'home' }, components: [], entities, ...extra };
+}
+
+test('a merge takes the side that changed and leaves agreement alone', () => {
+    const merged = threeWayMergeTrees(
+        tree({ same: '1', ours: '1', theirs: '1', gone: '1' }),
+        tree({ same: '1', ours: '2', theirs: '1' }),
+        tree({ same: '1', ours: '1', theirs: '3' })
+    );
+
+    assert.equal(merged.clean, true);
+    assert.deepEqual(merged.entities, { same: '1', ours: '2', theirs: '3' });
+    assert.ok(!('gone' in merged.entities),
+        'both sides deleting is agreement, not a conflict');
+});
+
+test('an object one side deleted and the other changed is a conflict, not a deletion', () => {
+    const merged = threeWayMergeTrees(
+        tree({ contested: '1' }),
+        tree({}),
+        tree({ contested: '2' })
+    );
+
+    assert.equal(merged.clean, false);
+    assert.equal(merged.conflicts[0].kind, 'deleted-by-us');
+    assert.equal(merged.conflicts[0].theirs, '2');
+});
+
+test('an object deleted on one side and untouched on the other simply goes', () => {
+    const merged = threeWayMergeTrees(
+        tree({ doomed: '1' }),
+        tree({ doomed: '1' }),
+        tree({})
+    );
+    assert.equal(merged.clean, true);
+    assert.deepEqual(merged.entities, {});
+});
+
+test('space components and layer metadata merge too, as their own conflicts', () => {
+    const merged = threeWayMergeTrees(
+        tree({}, { components: [{ id: 'c1' }], layerInfo: { name: 'A', spaceId: 'home' } }),
+        tree({}, { components: [{ id: 'c1' }, { id: 'c2' }], layerInfo: { name: 'B', spaceId: 'home' } }),
+        tree({}, { components: [{ id: 'c1' }, { id: 'c3' }], layerInfo: { name: 'A', spaceId: 'home' } })
+    );
+
+    assert.equal(merged.conflicts.length, 1,
+        'components differ on both sides; the rename is only on ours');
+    assert.equal(merged.conflicts[0].id, COMPONENTS_CONFLICT_ID);
+    assert.equal(merged.layerInfo.name, 'B');
+});
+
+test('a merge is not resolved until every conflict has been answered', () => {
+    const merged = threeWayMergeTrees(
+        tree({ a: '1', b: '1' }),
+        tree({ a: '2', b: '2' }),
+        tree({ a: '3', b: '3' })
+    );
+
+    const partial = resolveMerge(merged, { a: 'theirs' });
+    assert.equal(partial.resolved, false);
+    assert.deepEqual(partial.unresolved.map((conflict) => conflict.id), ['b']);
+
+    const full = resolveMerge(merged, { a: 'theirs', b: 'ours' });
+    assert.equal(full.resolved, true);
+    assert.deepEqual(full.entities, { a: '3', b: '2' });
+});
+
+test('the merge base is the nearest common ancestor and is chosen deterministically', async () => {
+    const harness = createHarness();
+    await harness.manager.layerHistory.load();
+    const cube = harness.addEntity(makeEntity('cube-1'));
+    const root = await harness.manager.commitLayer(LAYER, { message: 'root' });
+    cube.position.x = 1;
+    const shared = await harness.manager.commitLayer(LAYER, { message: 'shared' });
+
+    await harness.manager.createLayerBranch(LAYER, 'side');
+    cube.position.x = 2;
+    const ours = await harness.manager.commitLayer(LAYER, { message: 'ours' });
+
+    await harness.manager.checkoutLayerHistory(LAYER, 'side', { force: true });
+    harness.entities.get('cube-1').position.z = 5;
+    const theirs = await harness.manager.commitLayer(LAYER, { message: 'theirs' });
+
+    const base = await harness.manager.layerHistory.findMergeBase(ours.hash, theirs.hash);
+    assert.equal(base, shared.hash);
+    assert.notEqual(base, root.hash);
+});
+
+// --- merging end to end -----------------------------------------------------
+
+test('a clean merge combines both sides and records a commit with two parents', async () => {
+    const harness = createHarness();
+    await harness.manager.layerHistory.load();
+    harness.addEntity(makeEntity('cube-1'));
+    await harness.manager.commitLayer(LAYER, { message: 'base' });
+
+    await harness.manager.createLayerBranch(LAYER, 'side');
+    harness.addEntity(makeEntity('ours-1', 'core:sphere'));
+    const ours = await harness.manager.commitLayer(LAYER, { message: 'ours' });
+
+    await harness.manager.checkoutLayerHistory(LAYER, 'side', { force: true });
+    harness.addEntity(makeEntity('theirs-1', 'core:sphere'));
+    const theirs = await harness.manager.commitLayer(LAYER, { message: 'theirs' });
+
+    await harness.manager.checkoutLayerHistory(LAYER, 'main', { force: true });
+    const result = await harness.manager.mergeLayerCommit(LAYER, theirs.hash);
+    assert.equal(result.ok, true);
+
+    assert.deepEqual(
+        [...harness.manager.layerEntities.get(LAYER)].sort(),
+        ['cube-1', 'ours-1', 'theirs-1']
+    );
+    const merge = await harness.manager.readLayerCommit(result.commit);
+    assert.deepEqual(merge.parents, [ours.hash, theirs.hash]);
+    assert.equal(harness.manager.getLayerHistory(LAYER).branches.main, result.commit,
+        'the merge lands on the branch that was checked out');
+});
+
+test('a merge replaces the world through the signed authoritative path', async () => {
+    const harness = createHarness();
+    await harness.manager.layerHistory.load();
+    harness.addEntity(makeEntity('cube-1'));
+    await harness.manager.commitLayer(LAYER, { message: 'base' });
+    await harness.manager.createLayerBranch(LAYER, 'side');
+    harness.addEntity(makeEntity('ours-1', 'core:sphere'));
+    await harness.manager.commitLayer(LAYER, { message: 'ours' });
+    await harness.manager.checkoutLayerHistory(LAYER, 'side', { force: true });
+    harness.addEntity(makeEntity('theirs-1', 'core:sphere'));
+    const theirs = await harness.manager.commitLayer(LAYER, { message: 'theirs' });
+    await harness.manager.checkoutLayerHistory(LAYER, 'main', { force: true });
+
+    harness.signedBroadcasts.length = 0;
+    await harness.manager.mergeLayerCommit(LAYER, theirs.hash);
+
+    const replacement = harness.signedBroadcasts
+        .find((entry) => entry.type === 'world-snapshot-replaced');
+    assert.ok(replacement, 'visitors must be told the whole world changed');
+    assert.deepEqual(
+        replacement.payload.snapshot.entities.map((entity) => entity.id).sort(),
+        ['cube-1', 'ours-1', 'theirs-1']
+    );
+});
+
+test('a conflicted merge stops and says what is contested', async () => {
+    const harness = createHarness();
+    await harness.manager.layerHistory.load();
+    const cube = harness.addEntity(makeEntity('cube-1', 'core:cube', { name: 'Pedestal' }));
+    await harness.manager.commitLayer(LAYER, { message: 'base' });
+    await harness.manager.createLayerBranch(LAYER, 'side');
+
+    cube.position.x = 5;
+    await harness.manager.commitLayer(LAYER, { message: 'ours' });
+    await harness.manager.checkoutLayerHistory(LAYER, 'side', { force: true });
+    harness.entities.get('cube-1').position.x = 9;
+    const theirs = await harness.manager.commitLayer(LAYER, { message: 'theirs' });
+    await harness.manager.checkoutLayerHistory(LAYER, 'main', { force: true });
+
+    const stopped = await harness.manager.mergeLayerCommit(LAYER, theirs.hash);
+    assert.equal(stopped.ok, false);
+    assert.equal(stopped.reason, 'conflicts');
+    assert.equal(stopped.conflicts[0].id, 'cube-1');
+    assert.equal(stopped.names['cube-1'], 'Pedestal');
+    assert.equal(harness.entities.get('cube-1').position.x, 5, 'nothing was applied');
+
+    const resolved = await harness.manager.mergeLayerCommit(LAYER, theirs.hash, {
+        resolutions: { 'cube-1': 'theirs' }
+    });
+    assert.equal(resolved.ok, true);
+    assert.equal(harness.entities.get('cube-1').position.x, 9);
+});
+
+test('a merge refuses over uncommitted work rather than absorbing it silently', async () => {
+    const harness = createHarness();
+    await harness.manager.layerHistory.load();
+    harness.addEntity(makeEntity('cube-1'));
+    await harness.manager.commitLayer(LAYER, { message: 'base' });
+    await harness.manager.createLayerBranch(LAYER, 'side');
+    harness.addEntity(makeEntity('theirs-1', 'core:sphere'));
+    const theirs = await harness.manager.commitLayer(LAYER, { message: 'theirs' });
+    await harness.manager.checkoutLayerHistory(LAYER, 'side', { force: true });
+
+    harness.entities.get('cube-1').position.y = 12;
+    const refused = await harness.manager.mergeLayerCommit(LAYER, theirs.hash);
+    assert.equal(refused.ok, false);
+    assert.equal(refused.reason, 'uncommitted-changes');
+});
+
+test('a commit already in the layer is not merged again', async () => {
+    const harness = createHarness();
+    await harness.manager.layerHistory.load();
+    const cube = harness.addEntity(makeEntity('cube-1'));
+    const first = await harness.manager.commitLayer(LAYER, { message: 'one' });
+    cube.position.x = 2;
+    await harness.manager.commitLayer(LAYER, { message: 'two' });
+
+    const result = await harness.manager.mergeLayerCommit(LAYER, first.hash);
+    assert.equal(result.ok, false);
+    assert.equal(result.reason, 'already-merged');
+});
+
+// --- review of an imported proposal -----------------------------------------
+
+test('an imported package becomes a reviewable proposal that GC will not collect', async () => {
+    const author = createHarness();
+    await author.manager.layerHistory.load();
+    author.addEntity(makeEntity('cube-1', 'core:cube', { name: 'Their idea' }));
+    const proposal = await author.manager.commitLayer(LAYER, { message: 'a proposal' });
+    const envelope = await author.manager.exportLayerHistoryPackage(LAYER, { label: 'Proposal' });
+
+    const { receiver } = await importIntoFreshProfile(envelope, { currentUserKey: OWNER_KEY });
+    const incoming = receiver.manager.listIncomingHistory();
+    assert.equal(incoming.length, 1);
+    assert.equal(incoming[0].head, proposal.hash);
+    assert.equal(incoming[0].label, 'Proposal');
+
+    assert.ok(receiver.manager.layerHistory.retainedHashes().has(proposal.hash),
+        'a proposal must survive blob GC long enough to be reviewed');
+
+    await receiver.manager.discardIncomingHistory(proposal.hash);
+    assert.deepEqual(receiver.manager.listIncomingHistory(), []);
+    assert.equal(receiver.manager.layerHistory.retainedHashes().has(proposal.hash), false,
+        'and become collectible once it is discarded');
+});
+
+test('a proposal merges into the layer that shares its history', async () => {
+    const harness = createHarness();
+    await harness.manager.layerHistory.load();
+    harness.addEntity(makeEntity('cube-1'));
+    await harness.manager.commitLayer(LAYER, { message: 'shared base' });
+
+    // Their side: a package built from a branch that added an object.
+    await harness.manager.createLayerBranch(LAYER, 'proposal');
+    await harness.manager.checkoutLayerHistory(LAYER, 'proposal', { force: true });
+    harness.addEntity(makeEntity('gift-1', 'core:sphere'));
+    const theirs = await harness.manager.commitLayer(LAYER, { message: 'a gift' });
+    const envelope = await harness.manager.exportLayerHistoryPackage(LAYER, {
+        head: theirs.hash,
+        label: 'A gift'
+    });
+
+    // Our side moves on independently.
+    await harness.manager.checkoutLayerHistory(LAYER, 'main', { force: true });
+    harness.addEntity(makeEntity('ours-1', 'core:sphere'));
+    await harness.manager.commitLayer(LAYER, { message: 'meanwhile' });
+    await harness.manager.layerHistory.deleteBranch(LAYER, 'proposal');
+
+    await harness.manager.importLayerHistoryPackage(JSON.parse(JSON.stringify(envelope)));
+    const merged = await harness.manager.mergeLayerCommit(LAYER, theirs.hash);
+
+    assert.equal(merged.ok, true);
+    assert.deepEqual(
+        [...harness.manager.layerEntities.get(LAYER)].sort(),
+        ['cube-1', 'gift-1', 'ours-1']
+    );
+});
+
+test('merging into a remapped fork translates the incoming IDs into its own space', async () => {
+    const harness = createHarness();
+    await harness.manager.layerHistory.load();
+    harness.addEntity(makeEntity('cube-1', 'core:cube', { name: 'Shared' }));
+    const upstream = await harness.manager.commitLayer(LAYER, { message: 'shared base' });
+
+    // The source layer stays loaded, so the fork has to rename every ID.
+    const forkId = await harness.manager.forkLayer(LAYER, { name: 'Fork' });
+    const remap = harness.manager.getLayerHistory(forkId).remap;
+    assert.ok(remap['cube-1'], 'this fork only exists because the IDs collided');
+
+    // Upstream moves on.
+    harness.entities.get('cube-1').position.x = 7;
+    const theirs = await harness.manager.commitLayer(LAYER, { message: 'upstream moved it' });
+
+    // Merge upstream's commit into the fork.
+    harness.manager.activeLayer = forkId;
+    harness.manager.context = { type: 'personal', owner: OWNER_KEY, targetLayer: forkId };
+    const merged = await harness.manager.mergeLayerCommit(forkId, theirs.hash);
+
+    assert.equal(merged.ok, true, `merge failed: ${merged.reason}`);
+    assert.equal(merged.base, upstream.hash,
+        'the fork\'s recorded upstream stands in as the base');
+    const localId = remap['cube-1'];
+    assert.equal(harness.entities.get(localId).position.x, 7,
+        'their change arrived on the object this layer calls its own');
+    assert.equal(harness.entities.has('cube-1'), true, 'and the upstream object is untouched');
 });
 
 // --- history window presentation -------------------------------------------

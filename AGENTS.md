@@ -479,11 +479,11 @@ owner-authoritative: only the active personal-layer owner with
 Personal layers keep a durable commit history: a content-addressed DAG of
 entity/tree/commit objects in the existing blob store, with per-identity refs in
 `layer_history_<key16>.json`. See
-[`docs/LAYER_SOURCE_CONTROL.md`](./docs/LAYER_SOURCE_CONTROL.md) — phases 1-3
+[`docs/LAYER_SOURCE_CONTROL.md`](./docs/LAYER_SOURCE_CONTROL.md) — phases 1-4
 (commits, attribution, browsing, semantic diffs, selective apply, per-object and
 per-component revert, whole-world revert, branches, forks, signed portable
-packages) are implemented; merge/review and Prefab parity are still design.
-Invariants that must not be relaxed:
+packages, three-way merge and proposal review) are implemented; Prefab parity is
+still design. Invariants that must not be relaxed:
 
 - `spaces/LayerHistory.js` decides which bytes are hashed. It canonicalizes the
   **complete persisted authored payload**; `_entityPropertyPatch` is a
@@ -516,6 +516,11 @@ Invariants that must not be relaxed:
 - A fork keeps entity IDs and remaps only actual collisions (against loaded
   *and* persisted layers), persisting the substitution table — IDs are the
   lineage merge matches on.
+- A merge treats both sides deleting as agreement and delete-versus-modify as a
+  conflict; it merges space components and layer metadata too, not only entity
+  hashes; and unresolved conflicts stop it rather than defaulting to a side.
+  An imported package is recorded as an `incoming` ref, which is both the
+  review queue and the retention root that keeps GC off an unreviewed proposal.
 - Packages carry two different signatures and they are not interchangeable:
   per-commit signatures over each commit's own hash prove **authorship** and
   are verified against the key the commit names; the envelope signature proves
@@ -1368,6 +1373,7 @@ Choose tests based on the changed surface, and report what was not exercised.
 | Layer history/commits | `npm run test:spaces` and `npm run test:storage`; canonical round trip, unchanged-object dedupe, owner-only commit/revert, visitor attribution, signed replacement on revert, and blob GC retaining every reachable history object |
 | Layer history diff/apply | `npm run test:spaces`; component matching by stable id, live-direction diffs, selective apply as per-object signed deltas, complete authored payload on restore, and per-component revert leaving the rest of the object alone |
 | Layer branches/forks/packages | `npm run test:spaces`; checkout extending the branch it checked out, detached-head representation, refusal over uncommitted work, forks keeping IDs and persisting only real remaps, and package import refusing a bad object hash or a commit signature that does not match its named author |
+| Layer merge/review | `npm run test:spaces`; both-sides-deleted as agreement, delete-versus-modify as a conflict, component and metadata conflicts, deterministic merge base, two-parent merge commits through the signed replacement path, ID translation into a remapped fork, and incoming proposals surviving GC until discarded |
 | Cameras/animation/timelines | `npm run test:cinematics`; activate/consent, blend, scrub/restore, reverse/loop/seek, missing-target fallback |
 | Navigation/AI | `npm run test:navigation` and `npm run test:physics`; rebuild/cancel, path invalidation, agent budgets, authority fail-closed |
 | Audio/rendering/World UI | `npm run test:rendering`; accessibility fallbacks, renderer/audio budgets, focus/navigation, dependency reload and cleanup |

@@ -1,10 +1,10 @@
 # Layer & Prefab Source Control
 
-Status: **Phases 1-3 implemented; phases 4-5 are design**. Personal layers have
-a durable, browsable commit history with semantic diffs, selective apply,
-per-object/per-component revert, branches, ID-preserving forks, and portable
-signed packages. Merge/review and Prefab parity remain designed but unbuilt,
-and are marked as such below.
+Status: **Phases 1-4 implemented; phase 5 is design**. Personal layers have a
+durable, browsable commit history with semantic diffs, selective apply,
+per-object/per-component revert, branches, ID-preserving forks, portable signed
+packages, and three-way merge with explicit conflicts. Prefab parity remains
+designed but unbuilt, and is marked as such below.
 
 Tracking issue: [#251](https://github.com/TheCuriousNerd/grid/issues/251). The
 original investigation lives in the closed draft PR #200.
@@ -85,14 +85,16 @@ Per identity, in `layer_history_<key16>.json`:
   layers: { "<layerId>": { head, branch, detached, branches: { main: hash },
                            upstream: { ownerPublicKey, layerId, commit } | null,
                            remap: { "<originalId>": "<localId>" } | null } },
+  incoming: [{ head, label, importedAt, sourceOwnerPublicKey, sourceLayerId }],
   retain: [{ hash }, ...],
   signatures: { "<commitHash>": "<authorSignatureHex>" } }
 ```
 
 The symbolic current branch is persisted, and a detached head is represented
 explicitly (`detached: true`, `branch: null`) rather than inferred from a
-missing field. `upstream` and `remap` are fork lineage; `signatures` is the
-authorship proof described under packages below.
+missing field. `upstream` and `remap` are fork lineage; `incoming` is the
+imported-proposal review queue, which is also a retention root; `signatures` is
+the authorship proof described under packages below.
 
 `retain` is the retention root, and it is why history survives blob GC. Blob GC
 harvests sha256-shaped `hash` fields from persisted documents — on this client
@@ -122,6 +124,8 @@ full walk, which is what lets unreachable objects become collectible again.
 | Checkout | `spaces.api.checkoutLayerHistory(layerId, branchOrCommit, { force })`, `layer checkout` |
 | Fork | `spaces.api.forkLayer(sourceLayerId, { commit, name })`, `layer fork`, the window's Fork |
 | Package | `spaces.api.exportLayerHistoryPackage/importLayerHistoryPackage(File)`, `layer package`, the window's Package…/Import… |
+| Merge | `spaces.api.prepareLayerMerge(layerId, hash)` then `mergeLayerCommit(layerId, hash, { resolutions })`, `layer merge`, the window's Merge |
+| Review queue | `spaces.api.listIncomingHistory/discardIncomingHistory`, `layer incoming`, the window's Imported history section |
 
 Committing is owner-only and identity scoped: only the owner of a personal
 layer records its history. The Plaza, visited layers, and network layers are
@@ -213,6 +217,48 @@ not survive being stripped from canonical history anyway. Assets past the byte
 budget are named but not embedded, and import reports them as missing rather
 than pretending they arrived.
 
+### Merge and review (Phase 4)
+
+A tree already reduces a world to `{ layerInfo, components, entities: { id:
+hash } }`, so a three-way merge is hash comparison per entity rather than JSON
+reconciliation. The rules are the ordinary ones; the cases worth naming are the
+ones that go wrong quietly:
+
+- Same on both sides → take it. **Both sides deleting is agreement**, not a
+  conflict.
+- Changed on one side only → take that side. Deleting counts as changing, so a
+  delete versus an untouched object removes it.
+- Changed differently on both → conflict. **Delete-versus-modify is a
+  conflict**, not a silent deletion — one side's work would vanish.
+
+Space-level components and layer metadata get the same treatment as their own
+conflicts. Merging only entity hashes would quietly drop a lighting change or a
+rename.
+
+The **merge base** is the commit both sides descend from, chosen by smallest
+combined distance with the hash as a tie-break so a criss-cross history picks
+the same base every time. When the histories are disjoint — exactly what
+happens when colliding IDs forced a fork to write its own root commit — the
+`upstream.commit` the fork recorded stands in, provided it really is an
+ancestor of the incoming side. Merging across a remapped fork also translates
+the base and incoming trees into the fork's ID space first, rewriting the
+incoming entity objects' own `id` fields and internal references; the rewritten
+objects are cached during a preview and only written when a merge commits, so
+previewing leaves nothing behind.
+
+Merging is owner-authoritative like every other whole-world change: the merged
+world goes out through the signed replacement path, and the merge commit keeps
+**both parents**. It refuses over uncommitted work rather than absorbing it, and
+**unresolved conflicts stop the merge** — a merge that silently picked a side
+would be the one mistake nobody can see in the result. Resolutions are per
+conflict (`ours` / `theirs`), and taking only part of a proposal through the
+phase 2 checkboxes is an equally valid answer.
+
+An imported package is recorded as an **incoming ref**. That does two things:
+it keeps blob GC from collecting a proposal before anyone reviews it, and it is
+the list the review UI reads. Discarding a proposal drops the ref and lets its
+objects become collectible.
+
 ### Correctness properties this implementation holds to
 
 - **One atomic capture.** The snapshot, world revision, and attribution set are
@@ -265,11 +311,6 @@ a reload both come back pointing at the same layer.
 The phases below are unchanged design from #251. They are listed here so the
 gap between this document and the runtime stays explicit.
 
-**Phase 4 — merge and review.** Merge-base, three-way merge across entities,
-space-level components, and mutable tree metadata (not only entity hashes),
-explicit conflict handling, and packaged-proposal review where only the layer
-owner applies to the live layer.
-
 **Phase 5 — Prefab parity.** Prefabs already have revisions, author keys, a
 20-snapshot history ring, variant base revisions, and linked-instance source
 revisions. Parity means commit-backed definition history with a
@@ -288,6 +329,7 @@ and retention policy first.
 |---|---|
 | `src/modules/core/spaces/LayerHistory.js` | Canonical form, hashing, object shapes, tree comparison |
 | `src/modules/core/spaces/LayerHistoryDiff.js` | Semantic object/component/property diffs (pure) |
+| `src/modules/core/spaces/LayerHistoryMerge.js` | Three-way merge and conflict resolution (pure) |
 | `src/modules/core/spaces/LayerHistoryPackage.js` | Portable package format, manifest, and structural validation |
 | `src/modules/core/spaces/LayerHistoryStore.js` | Blob-backed object store, refs document, commit writer, diffs, materialize, retention |
 | `src/modules/core/spaces/SpaceManager.js` | Attribution, commit/revert operations, the authoritative snapshot path |
