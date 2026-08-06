@@ -198,7 +198,7 @@ test('chat message authors expose standard user context menus', () => {
         ['View Profile', 'Customize Avatar']);
 });
 
-test('chat toggle uses temporary widget visibility while the chat window is on the desktop', () => {
+test('chat launcher stays visible while the chat window is open and retitles itself', () => {
     const windows = new Set();
     const panel = new ChatPanel({
         modules: {
@@ -206,32 +206,35 @@ test('chat toggle uses temporary widget visibility while the chat window is on t
         }
     });
     const badge = { hidden: false, textContent: '' };
+    const attributes = new Map();
     panel.toggleButton = {
         hidden: false,
+        title: '',
+        setAttribute(name, value) { attributes.set(name, value); },
         querySelector: () => badge
-    };
-    const temporaryVisibility = [];
-    panel._toggleWidget = {
-        setTemporarilyVisible(visible) { temporaryVisibility.push(visible); }
     };
     const chatWindow = { kind: 'chat', entityId: null };
 
     panel._syncToggle();
     assert.equal(panel.toggleButton.hidden, false);
-    assert.deepEqual(temporaryVisibility, [true]);
+    assert.equal(panel.toggleButton.title, 'Open chat');
 
     windows.add(chatWindow);
     panel._syncToggle();
-    assert.equal(panel.toggleButton.hidden, false, 'the manager controls the grouped launcher shell');
-    assert.deepEqual(temporaryVisibility, [true, false]);
+    assert.equal(panel.toggleButton.hidden, false,
+        'the launcher outlives the window it opened');
+    assert.equal(panel.toggleButton.title, 'Show chat');
+    assert.equal(attributes.get('aria-label'), 'Show chat');
 
     chatWindow.entityId = 'chat-anchor';
     panel._syncToggle();
-    assert.deepEqual(temporaryVisibility, [true, false, true]);
+    assert.equal(panel.toggleButton.hidden, false);
+    assert.equal(panel.toggleButton.title, 'Bring chat back to the desktop');
 
     windows.delete(chatWindow);
     panel._syncToggle();
-    assert.deepEqual(temporaryVisibility, [true, false, true, true]);
+    assert.equal(panel.toggleButton.hidden, false);
+    assert.equal(panel.toggleButton.title, 'Open chat');
 });
 
 test('chat launcher retracts a placed chat window back to the desktop', async () => {
@@ -251,6 +254,8 @@ test('chat launcher retracts a placed chat window back to the desktop', async ()
     const badge = { hidden: false, textContent: '' };
     panel.toggleButton = {
         hidden: false,
+        title: '',
+        setAttribute() {},
         querySelector: () => badge
     };
     let activated = 0;
@@ -269,16 +274,17 @@ test('chat launcher retracts a placed chat window back to the desktop', async ()
     const opened = panel.open();
     assert.equal(opened, chatWindow);
     assert.equal(retracted, 1);
-    assert.equal(panel.toggleButton.hidden, true,
-        'the launcher stays hidden while the placed window is retracting');
+    assert.equal(panel.toggleButton.hidden, false,
+        'the launcher stays put while the placed window is retracting');
 
     await Promise.resolve();
     await Promise.resolve();
     assert.equal(chatWindow.entityId, null);
     assert.equal(activated, 1);
     assert.equal(focused, 1);
-    assert.equal(panel.toggleButton.hidden, true,
-        'the launcher remains hidden once chat is usable on the desktop');
+    assert.equal(panel.toggleButton.hidden, false,
+        'the launcher remains once chat is usable on the desktop');
+    assert.equal(panel.toggleButton.title, 'Show chat');
 });
 
 test('crypto signatures verify the original envelope and reject tampering', async () => {

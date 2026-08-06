@@ -215,6 +215,13 @@ launchers use this shared circular-control behavior. Their visibility and
 positions are managed in the same place as every other widget rather than by
 feature-specific screen coordinates.
 
+A launcher stays on screen while the window it opens is open. Only the user
+turns a widget off; one that removes itself as soon as it works leaves a hole in
+its corner row and drops any group it leads, and it takes away the control that
+raises a buried window or restores a minimized one. The chat launcher retitles
+itself instead — "Open chat", "Show chat", or "Bring chat back to the desktop"
+while chat is placed in the world — so the tooltip names what a click will do.
+
 A `cornerSlot` default is right for a control that ships visible, because the
 slot it names is the slot it keeps. It is the wrong default for a family of
 controls that ship hidden: a slot is reserved by every instance that holds it,
