@@ -128,7 +128,8 @@ npm run test:desktops   # OS screen/window sharing and RustDesk launch boundary
 npm run test:code-ide   # Code IDE add-on
 npm run build           # Browser bundle in dist/, including PDF runtime assets
 npm run preview         # Preview dist/; run the backend separately for full features
-npm run build:mac       # macOS package in dist-electron/
+npm run build:mac       # macOS package in dist-electron/; needs notarization credentials
+npm run build:mac:local # Signed, unnotarized local test build (not distributable)
 npm run build:win       # Windows installer + portable builds (x64 + 32-bit) in dist-electron/
 npm run build:all       # macOS, then Windows
 ```
@@ -939,9 +940,11 @@ automatic: a git checkout follows **commits**, a packaged install follows
 Cutting an auto-updatable release requires: bump package.json `version`, then
 `npm run publish:mac` / `publish:win` with `GH_TOKEN` set (electron-builder
 uploads the artifacts AND the `latest*.yml` feed files the updater reads — a
-hand-made release without those yml files is invisible to it). The NSIS
-Windows target and the mac zip target exist for the updater; dmg and portable
-remain for manual installs.
+hand-made release without those yml files is invisible to it). `publish:mac`
+also requires Apple notarization credentials in the environment — so does plain
+`build:mac`, which refuses to run without them; see macOS signing below. The
+NSIS Windows target and the mac zip target exist for the updater; dmg and
+portable remain for manual installs.
 
 While the repository is PRIVATE, the publish config carries `private: true`
 (baked into `app-update.yml`) and every updating machine needs a GitHub token
@@ -967,11 +970,31 @@ macOS signing: `mac.hardenedRuntime` is on with
 V8, audio-input for voice — a signed build without that entitlement silently
 loses the microphone even though unsigned dev builds worked) and a
 `NSMicrophoneUsageDescription`. With the Developer ID certificate in the
-keychain, electron-builder signs automatically; setting `APPLE_ID`,
-`APPLE_APP_SPECIFIC_PASSWORD`, and `APPLE_TEAM_ID` in the publish
-environment additionally notarizes, which Gatekeeper requires for
-distribution. Signing is also what makes macOS in-place updates possible at
-all — Squirrel.Mac refuses unsigned builds at install time.
+keychain, electron-builder signs automatically. Notarization is not optional:
+`mac.notarize` is `true` in the build config, and both `npm run build:mac` and
+`npm run publish:mac` go through `scripts/build-mac.mjs`, which exits 1 before
+building unless the environment carries one COMPLETE credential set:
+
+- `APPLE_API_KEY` + `APPLE_API_KEY_ID` + `APPLE_API_ISSUER` (App Store Connect
+  API key), or
+- `APPLE_ID` + `APPLE_APP_SPECIFIC_PASSWORD` + `APPLE_TEAM_ID`, or
+- `APPLE_KEYCHAIN_PROFILE` (created with `xcrun notarytool store-credentials`).
+
+Supply those from the shell/CI environment only; never commit credential values
+to this repository. After packaging, the script verifies `codesign --verify
+--deep --strict` always, plus `spctl -a -vv -t exec` and `xcrun stapler
+validate` for release builds, so a build whose notarization silently failed
+fails the command instead of shipping.
+
+`npm run build:mac:local` is the escape hatch when you have the certificate but
+no notarization credentials: it signs, passes `-c.mac.notarize=false`, and skips
+the Gatekeeper/stapler checks. Its output is a local test artifact only —
+Gatekeeper's quarantine blocks an unnotarized build on other machines — so
+never distribute it or publish it as a release. (`npm run build:mac:unsigned`
+goes further and skips signing entirely, for packaging smoke tests.)
+
+Signing is also what makes macOS in-place updates possible at all —
+Squirrel.Mac refuses unsigned builds at install time.
 
 Blob hashes are lowercase SHA-256 and uploads are verified. Serve blobs relative to `BLOB_DIR`; absolute `sendFile` paths can fail when a checkout lives under a dotted directory.
 
