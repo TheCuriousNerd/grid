@@ -80,7 +80,6 @@ export class ChatPanel {
         this.views = new Set();
         this._sources = new Set();
         this._draggedTabId = null;
-        this._toggleWidget = null;
         this._toggleDrag = null;
         this._toggleDragListeners = null;
         this._suppressToggleClick = false;
@@ -147,7 +146,6 @@ export class ChatPanel {
         this._detachToggleDragListeners();
         this._disposeToggleKind?.();
         this._disposeToggleKind = null;
-        this._toggleWidget = null;
         this.toggleButton?.remove();
         this.toggleButton = null;
         this.views.clear();
@@ -202,7 +200,6 @@ export class ChatPanel {
                 }],
                 onDestroy: () => {
                     this._detachToggleDragListeners();
-                    this._toggleWidget = null;
                     this.toggleButton = null;
                 }
             }),
@@ -218,7 +215,7 @@ export class ChatPanel {
         // Rebuilt against this instance's builder, not removed: preserveGroups
         // keeps a group the bubble leads from being dissolved by the rebuild.
         this.widgetManager.remove?.(CHAT_TOGGLE_WIDGET_ID, { preserveGroups: true });
-        this._toggleWidget = this.widgetManager.create({
+        this.widgetManager.create({
             id: CHAT_TOGGLE_WIDGET_ID,
             kind: CHAT_TOGGLE_WIDGET_KIND,
             params: {}
@@ -379,11 +376,10 @@ export class ChatPanel {
         this._ensureDefaultTab();
         const existing = this._findWindow();
         if (existing?.entityId) {
-            // The launcher is visible while chat lives in the world. Make it
-            // useful by retracting that singleton surface back to the desktop
-            // instead of focusing a composer that may be off-camera.
+            // Chat lives in the world. Make the launcher useful by retracting
+            // that singleton surface back to the desktop instead of focusing a
+            // composer that may be off-camera.
             const restoring = existing.toggle3D();
-            this._setToggleTemporarilyVisible(false);
             void Promise.resolve(restoring).finally(() => {
                 const desktop = this._findWindow();
                 if (desktop && !desktop.entityId) {
@@ -1197,21 +1193,22 @@ export class ChatPanel {
 
     _syncToggle() {
         if (!this.toggleButton) return;
+        // The launcher stays put whatever chat is doing. A widget the user
+        // turned on is theirs to place, and one that disappears the moment it
+        // works leaves a hole in its corner row and drops any group it leads.
         const chatWindow = this._findWindow();
-        this._setToggleTemporarilyVisible(!chatWindow || !!chatWindow.entityId);
+        const label = !chatWindow
+            ? 'Open chat'
+            : chatWindow.entityId
+                ? 'Bring chat back to the desktop'
+                : 'Show chat';
+        this.toggleButton.title = label;
+        this.toggleButton.setAttribute?.('aria-label', label);
         const count = [...this.unread.values()].reduce((sum, value) => sum + value, 0);
         const badge = this.toggleButton.querySelector('.chat-unread');
         if (!badge) return;
         badge.hidden = count === 0;
         badge.textContent = count > 99 ? '99+' : String(count);
-    }
-
-    _setToggleTemporarilyVisible(visible) {
-        if (this._toggleWidget?.setTemporarilyVisible) {
-            this._toggleWidget.setTemporarilyVisible(visible);
-        } else if (this.toggleButton) {
-            this.toggleButton.hidden = !visible;
-        }
     }
 
     _injectStyles() {
