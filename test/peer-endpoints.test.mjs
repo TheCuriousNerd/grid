@@ -146,6 +146,71 @@ test('classifies IPv6 ranges', () => {
     assert.equal(classifyPeerAddress('::ffff:8.8.8.8'), 'public');
 });
 
+// Classifying IPv6 by string prefix is what let `[0:0:0:0:0:ffff:127.0.0.1]`
+// through as a public address: it is loopback, but it does not START with
+// `::ffff:`. Every spelling of the same address must classify identically,
+// so these cases are grouped by the address they actually denote.
+test('every spelling of an IPv4-mapped IPv6 address classifies as its IPv4 address', () => {
+    for (const loopback of [
+        '::ffff:127.0.0.1',
+        '0:0:0:0:0:ffff:127.0.0.1',
+        '0000:0000:0000:0000:0000:ffff:127.0.0.1',
+        '::ffff:7f00:1',
+        '0:0:0:0:0:ffff:7f00:1',
+        '::FFFF:127.0.0.1'
+    ]) {
+        assert.equal(classifyPeerAddress(loopback), 'loopback', `${loopback} is loopback`);
+    }
+    for (const priv of [
+        '::ffff:10.0.0.1',
+        '0:0:0:0:0:ffff:10.0.0.1',
+        '::ffff:0a00:1',
+        '::ffff:192.168.1.1',
+        '::ffff:169.254.169.254'
+    ]) {
+        assert.equal(classifyPeerAddress(priv), 'private', `${priv} is private`);
+    }
+    for (const pub of ['::ffff:8.8.8.8', '0:0:0:0:0:ffff:8.8.8.8', '::ffff:0808:808']) {
+        assert.equal(classifyPeerAddress(pub), 'public', `${pub} is public`);
+    }
+    assert.equal(classifyPeerAddress('::ffff:203.0.113.20'), 'special');
+});
+
+test('IPv6 special ranges classify regardless of zero compression or padding', () => {
+    const cases = [
+        ['::1', 'loopback'], ['0:0:0:0:0:0:0:1', 'loopback'], ['0000:0000:0000:0000:0000:0000:0000:0001', 'loopback'],
+        ['::', 'special'], ['0:0:0:0:0:0:0:0', 'special'],
+        ['::127.0.0.1', 'special'], ['::8.8.8.8', 'special'],
+        ['2001:db8::1', 'special'], ['2001:0db8::1', 'special'], ['2001:0db8:0000::1', 'special'],
+        ['2002::1', 'special'], ['2002:0808:0808::1', 'special'],
+        ['64:ff9b::808:808', 'special'], ['0064:ff9b::1', 'special'],
+        ['2001::1', 'special'], ['2001:0000:4136:e378::1', 'special'],
+        ['2001:20::1', 'special'], ['2001:2f::1', 'special'],
+        ['fe80::1', 'private'], ['fe80:0:0:0:0:0:0:1', 'private'], ['feb0::1', 'private'],
+        ['fc00::1', 'private'], ['fd7a:115c:a1e0::1', 'private'], ['fdff::1', 'private'],
+        ['ff02::1', 'special'], ['ff00::1', 'special'],
+        ['2606:4700::1111', 'public'], ['2001:4860:4860::8888', 'public'],
+        ['2001:db9::1', 'public']
+    ];
+    for (const [address, expected] of cases) {
+        assert.equal(classifyPeerAddress(address), expected, `${address} should be ${expected}`);
+    }
+});
+
+test('a mapped-loopback literal is refused end to end, not merely classified', async () => {
+    for (const input of [
+        '[0:0:0:0:0:ffff:127.0.0.1]:4312',
+        '[::ffff:127.0.0.1]:4312',
+        '[0:0:0:0:0:ffff:7f00:1]:4312'
+    ]) {
+        const resolved = await resolvePeerEndpoint(parsePeerEndpoint(input), {
+            lookup: async () => { throw new Error('must not resolve'); }
+        });
+        assert.equal(resolved.mode, 'private',
+            `${input} must not be dialable as a public endpoint`);
+    }
+});
+
 test('resolvePeerEndpoint routes IP literals without DNS', async () => {
     const priv = await resolvePeerEndpoint(parsePeerEndpoint('192.168.1.20:312'), {
         lookup: async () => { throw new Error('must not resolve'); }
