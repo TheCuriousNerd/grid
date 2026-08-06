@@ -9,6 +9,8 @@ import {
 } from '../entities/Entity.js';
 import { normalizeObjectMutationAccess } from '../permissions/PermissionManager.js';
 import { SPACE_COMPONENTS_ATTRIBUTION_ID, isHistoryHash } from './LayerHistory.js';
+import { describeSerializedEntity } from './LayerHistoryDiff.js';
+import { resolveMerge, threeWayMergeTrees } from './LayerHistoryMerge.js';
 import { PACKAGE_MAX_BYTES } from './LayerHistoryPackage.js';
 import { LayerHistoryStore } from './LayerHistoryStore.js';
 import {
@@ -2506,12 +2508,202 @@ export class SpaceManager {
 
     async importLayerHistoryPackage(rawPackage) {
         const result = await this.layerHistory.importPackage(rawPackage);
+        // Recorded as a ref, which both keeps blob GC from collecting a
+        // proposal before it is reviewed and gives the review UI its list.
+        await this.layerHistory.recordIncoming({
+            head: result.head,
+            label: result.manifest.label,
+            importedAt: Date.now(),
+            sourceOwnerPublicKey: result.manifest.sourceOwnerPublicKey,
+            sourceLayerId: result.manifest.sourceLayerId
+        });
         this.grid.modules.emit('layer-history:package-imported', {
             head: result.head,
             commits: result.commits.length,
             missingAssets: result.missingAssets.length
         });
         return result;
+    }
+
+    // --- Merging -------------------------------------------------------------
+    /**
+     * Work out how a commit would merge into a layer, without changing
+     * anything.
+     *
+     * Resolving the merge base is two steps because a fork can be disjoint
+     * from what it forked: the DAG is asked first, and when the two histories
+     * share no commit — which is exactly what happens when colliding IDs
+     * forced the fork to write its own root — the upstream commit it recorded
+     * stands in, provided it really is an ancestor of the incoming side.
+     */
+    async prepareLayerMerge(layerId, theirCommitHash) {
+        const refs = this.layerHistory.getLayerRefs(layerId);
+        if (!refs?.head) return { ok: false, reason: 'no-history' };
+        if (refs.head === theirCommitHash) return { ok: false, reason: 'already-merged' };
+
+        const theirs = await this.layerHistory.readCommit(theirCommitHash);
+        if (!theirs) return { ok: false, reason: 'unknown-commit' };
+        if (await this.layerHistory.isAncestor(theirCommitHash, refs.head)) {
+            return { ok: false, reason: 'already-merged' };
+        }
+
+        let baseHash = await this.layerHistory.findMergeBase(refs.head, theirCommitHash);
+        if (!baseHash && refs.upstream?.commit
+            && await this.layerHistory.isAncestor(refs.upstream.commit, theirCommitHash)) {
+            baseHash = refs.upstream.commit;
+        }
+
+        const ourCommit = await this.layerHistory.readCommit(refs.head);
+        const ourTree = await this.layerHistory.readObject(ourCommit.tree);
+        const baseCommit = baseHash ? await this.layerHistory.readCommit(baseHash) : null;
+        const rawBaseTree = baseCommit
+            ? await this.layerHistory.readObject(baseCommit.tree)
+            : null;
+        const rawTheirTree = await this.layerHistory.readObject(theirs.tree);
+        if (!ourTree || !rawTheirTree) return { ok: false, reason: 'unreadable-tree' };
+
+        // Their commits speak the original ID space; a remapped fork speaks its
+        // own. Translate both the base and their side into ours so the merge
+        // matches objects rather than names.
+        const remap = refs.remap;
+        const translatedTheirs = await this.layerHistory.translateTree(rawTheirTree, remap);
+        const translatedBase = rawBaseTree
+            ? await this.layerHistory.translateTree(rawBaseTree, remap)
+            : { tree: null, pendingWrites: [] };
+
+        const merged = threeWayMergeTrees(
+            translatedBase.tree, ourTree, translatedTheirs.tree
+        );
+        return {
+            ok: true,
+            layerId,
+            base: baseHash,
+            ourHead: refs.head,
+            theirHead: theirCommitHash,
+            merged,
+            conflicts: merged.conflicts,
+            names: await this._describeMergeIds(merged.conflicts, ourTree, translatedTheirs.tree),
+            pendingWrites: [...translatedBase.pendingWrites, ...translatedTheirs.pendingWrites]
+        };
+    }
+
+    // Display names for conflicting objects, read from whichever side still
+    // has the object — a delete conflict has one side that does not.
+    async _describeMergeIds(conflicts, ourTree, theirTree) {
+        const names = {};
+        for (const conflict of conflicts) {
+            const hash = ourTree?.entities?.[conflict.id] || theirTree?.entities?.[conflict.id];
+            if (!hash) continue;
+            const object = await this.layerHistory.readObject(hash);
+            if (object) names[conflict.id] = describeSerializedEntity(object).name;
+        }
+        return names;
+    }
+
+    /**
+     * Merge a commit into the layer and record it.
+     *
+     * Owner-authoritative, like every other whole-world change: the merged
+     * world goes out through the same signed replacement path, and the merge
+     * commit keeps both parents so the lineage stays honest about what was
+     * combined. Unresolved conflicts stop the merge rather than defaulting to
+     * a side.
+     */
+    mergeLayerCommit(layerId, theirCommitHash, options = {}) {
+        if (!this._acceptingWorldSaveOperations) return Promise.resolve(null);
+        return this._queueWorldRestore(
+            () => this._mergeLayerCommitNow(layerId, theirCommitHash, options)
+        );
+    }
+
+    async _mergeLayerCommitNow(layerId, theirCommitHash, { resolutions = {}, message = '' } = {}) {
+        if (!this.canRevertLayerToCommit(layerId)) {
+            console.warn('[Spaces] Only the active layer owner can merge into it');
+            return { ok: false, reason: 'not-permitted' };
+        }
+        if (await this.hasUncommittedLayerChanges(layerId)) {
+            return { ok: false, reason: 'uncommitted-changes' };
+        }
+
+        const prepared = await this.prepareLayerMerge(layerId, theirCommitHash);
+        if (!prepared.ok) return prepared;
+
+        const resolved = resolveMerge(prepared.merged, resolutions);
+        if (!resolved.resolved) {
+            return {
+                ok: false,
+                reason: 'conflicts',
+                conflicts: resolved.unresolved,
+                names: prepared.names,
+                base: prepared.base
+            };
+        }
+
+        const merged = {
+            entities: resolved.entities,
+            components: resolved.components,
+            layerInfo: resolved.layerInfo
+        };
+        const snapshot = await this._materializeMergedTree(merged);
+        if (!snapshot) return { ok: false, reason: 'unreadable-tree' };
+
+        const collisions = this._historyIdCollisions(snapshot.entities, layerId);
+        if (collisions.length > 0) return { ok: false, reason: 'id-collision' };
+
+        const normalized = this._normalizeWorldSnapshot(snapshot, layerId);
+        if (!normalized) return { ok: false, reason: 'malformed-merge' };
+        if (!await this._applyAuthoritativeSnapshot(normalized, layerId, 'layer-history-merge')) {
+            return { ok: false, reason: 'restore-failed' };
+        }
+
+        const { included, authors } = this._snapshotPendingAuthors(layerId);
+        const result = await this.layerHistory.commitMerge({
+            layerId,
+            ourHead: prepared.ourHead,
+            theirHead: prepared.theirHead,
+            merged,
+            pendingWrites: prepared.pendingWrites,
+            authorPublicKey: this.layerInfo.get(layerId)?.owner || null,
+            worldRevision: this._getWorldRevision(this.layerInfo.get(layerId)?.owner, layerId),
+            authors,
+            message: message || `Merged ${theirCommitHash.slice(0, 8)}`
+        });
+        this._clearIncludedAuthors(layerId, included);
+
+        this.grid.modules.emit('layer-history:merged', {
+            layerId,
+            commit: result.hash,
+            theirCommit: theirCommitHash,
+            base: prepared.base
+        });
+        return { ok: true, commit: result.hash, base: prepared.base };
+    }
+
+    // A merged tree names blobs, not payloads; turn it back into a snapshot the
+    // authoritative restore path can apply.
+    async _materializeMergedTree(merged) {
+        const entities = [];
+        for (const id of Object.keys(merged.entities).sort()) {
+            const object = await this.layerHistory.readObject(merged.entities[id]);
+            if (!object || object.id !== id) return null;
+            entities.push({ id: object.id, type: object.type, data: object.data ?? {} });
+        }
+        return {
+            version: WORLD_SNAPSHOT_VERSION,
+            components: Array.isArray(merged.components) ? merged.components : [],
+            entities
+        };
+    }
+
+    // --- Incoming proposals --------------------------------------------------
+    listIncomingHistory() {
+        return this.layerHistory.listIncoming();
+    }
+
+    async discardIncomingHistory(head) {
+        const dropped = await this.layerHistory.discardIncoming(head);
+        if (dropped) this.grid.modules.emit('layer-history:incoming-changed', { head });
+        return dropped;
     }
 
     // --- Applying part of a commit -----------------------------------------

@@ -2,11 +2,25 @@ import {
     formatDiffValue,
     summarizeObjectDiff
 } from '../spaces/LayerHistoryDiff.js';
+import { describeConflict } from '../spaces/LayerHistoryMerge.js';
 import {
     LAYER_HISTORY_PACKAGE_EXTENSION,
     LAYER_HISTORY_PACKAGE_MIME,
     packageFilename
 } from '../spaces/LayerHistoryPackage.js';
+
+// Every reason mergeLayerCommit can decline, said in words a person can act on.
+const MERGE_FAILURES = Object.freeze({
+    'not-permitted': 'Only this layer\'s owner, standing in it, can merge',
+    'uncommitted-changes': 'Commit this layer\'s current changes before merging',
+    'already-merged': 'This history is already part of the layer',
+    'unknown-commit': 'That commit is not readable here',
+    'unreadable-tree': 'Part of that history is missing',
+    'no-history': 'This layer has no history to merge into',
+    'id-collision': 'Some of those objects are loaded in another layer',
+    'malformed-merge': 'The merged world was not valid',
+    'restore-failed': 'The merged world could not be applied'
+});
 
 /**
  * LayerHistoryWindow - the managed 'layer-history' window.
@@ -90,6 +104,8 @@ export class LayerHistoryWindow {
             'layer-history:branches-changed',
             'layer-history:forked',
             'layer-history:package-imported',
+            'layer-history:incoming-changed',
+            'layer-history:merged',
             'world:replaced',
             'world-save:created',
             'layer:renamed',
@@ -176,6 +192,9 @@ export class LayerHistoryWindow {
 
         const refs = api.getLayerHistory?.(layerId) || {};
         root.appendChild(this._buildHeader(root, layerId, refs));
+
+        const incoming = refs.canRevert ? (api.listIncomingHistory?.() || []) : [];
+        if (incoming.length) root.appendChild(this._buildIncoming(root, layerId, incoming));
 
         const list = document.createElement('div');
         list.className = 'glh-list';
@@ -479,6 +498,123 @@ export class LayerHistoryWindow {
         }, { once: true });
         document.body.appendChild(input);
         input.click();
+    }
+
+    /**
+     * Imported packages waiting for review.
+     *
+     * Merge is offered here rather than on the commit list because that is
+     * what an incoming proposal is for: someone else's work, arriving from
+     * outside this layer's own chain. Authority does not move — the merge
+     * still goes through the owner-authoritative path — so this is a review
+     * queue, not a write channel.
+     */
+    _buildIncoming(root, layerId, incoming) {
+        const section = document.createElement('div');
+        section.className = 'glh-incoming';
+
+        const heading = document.createElement('div');
+        heading.className = 'glh-meta';
+        heading.textContent = `Imported history · ${incoming.length}`;
+        section.appendChild(heading);
+
+        for (const entry of incoming) {
+            const row = document.createElement('div');
+            row.className = 'glh-incoming-row';
+
+            const label = document.createElement('div');
+            label.className = 'glh-object-name';
+            label.textContent = entry.label || shortHash(entry.head);
+            const from = document.createElement('div');
+            from.className = 'glh-commit-sub';
+            from.textContent = `${this._displayName(entry.sourceOwnerPublicKey)} · ${shortHash(entry.head)}`;
+            row.append(label, from);
+
+            const actions = document.createElement('div');
+            actions.className = 'glh-commit-actions';
+            actions.append(
+                this._smallButton('Review', () => {
+                    root.dataset.expandedCommit = entry.head;
+                    root._glhSelected = new Set();
+                    this._render(root);
+                }),
+                this._smallButton('Merge', () => this._merge(root, layerId, entry.head)),
+                this._smallButton('Discard', async () => {
+                    await this.spaces?.api?.discardIncomingHistory?.(entry.head);
+                    this._refreshAll();
+                })
+            );
+            row.appendChild(actions);
+
+            const status = document.createElement('div');
+            status.className = 'glh-status';
+            status.dataset.mergeStatus = entry.head;
+            row.appendChild(status);
+
+            // Reviewing a proposal is the same live-direction diff a commit
+            // gets, with the same checkboxes: taking part of someone's work is
+            // as valid an answer as merging all of it.
+            if (root.dataset.expandedCommit === entry.head) {
+                const detail = document.createElement('div');
+                detail.className = 'glh-diff';
+                const loading = document.createElement('div');
+                loading.className = 'glh-empty';
+                loading.textContent = 'Comparing…';
+                detail.appendChild(loading);
+                row.appendChild(detail);
+                void this._fillDiff(
+                    root, detail, layerId,
+                    { canRevert: true },
+                    { hash: entry.head },
+                    this._generation
+                );
+            }
+            section.appendChild(row);
+        }
+        return section;
+    }
+
+    async _merge(root, layerId, theirCommit) {
+        const api = this.spaces?.api;
+        const status = root.querySelector('.glh-status');
+        const setStatus = (text) => {
+            const target = [...root.querySelectorAll('.glh-status')]
+                .find((node) => node.dataset.mergeStatus === theirCommit) || status;
+            if (target) target.textContent = text;
+        };
+
+        setStatus('Merging…');
+        let result = await api?.mergeLayerCommit?.(layerId, theirCommit, {});
+        if (result?.reason === 'conflicts') {
+            const resolutions = this._askConflictResolutions(result);
+            if (!resolutions) {
+                setStatus(`${result.conflicts.length} conflict(s) — not merged`);
+                return;
+            }
+            result = await api?.mergeLayerCommit?.(layerId, theirCommit, { resolutions });
+        }
+
+        if (!result?.ok) {
+            setStatus(MERGE_FAILURES[result?.reason] || 'Could not merge this history');
+            return;
+        }
+        this._notify(`Merged ${shortHash(theirCommit)}`);
+        this._refreshAll();
+    }
+
+    // One prompt per conflict, because picking a side per object is the whole
+    // decision — a single "take theirs" would throw away work silently.
+    _askConflictResolutions(result) {
+        const resolutions = {};
+        for (const conflict of result.conflicts) {
+            const answer = globalThis.confirm?.(
+                `${describeConflict(conflict, result.names)}\n\n`
+                + 'OK keeps their version; Cancel keeps yours.'
+            );
+            if (answer === undefined) return null;
+            resolutions[conflict.id] = answer ? 'theirs' : 'ours';
+        }
+        return resolutions;
     }
 
     _buildCommitRow(root, layerId, refs, commit, now) {
@@ -922,6 +1058,16 @@ export class LayerHistoryWindow {
             .glh-empty { padding: 10px 4px; color: #8fa0b4; font-size: 12px; }
             .glh-error { color: #ff9b9b; }
             .glh-btn.tiny { padding: 2px 7px; font-size: 11px; }
+            .glh-incoming {
+                display: flex;
+                flex-direction: column;
+                gap: 6px;
+                padding: 8px 10px;
+                border-radius: 5px;
+                border: 1px solid rgba(103, 216, 239, 0.28);
+                background: rgba(16, 34, 48, 0.55);
+            }
+            .glh-incoming-row { display: flex; flex-direction: column; gap: 2px; }
             .glh-branch-bar {
                 display: flex;
                 flex-wrap: wrap;

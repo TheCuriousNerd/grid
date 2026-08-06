@@ -30,6 +30,20 @@ const DEFAULT_BRANCH = 'main';
 const BRANCH_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,63}$/;
 const MESSAGE_MAX_LENGTH = 512;
 const OBJECT_CACHE_LIMIT = 512;
+const INCOMING_LIMIT = 32;
+
+// Deep exact-id substitution, the same rule the world-snapshot remap uses:
+// entity ids appear as values, and as keys in id-keyed maps.
+function remapObjectIds(value, idMap) {
+    if (typeof value === 'string') return idMap.get(value) || value;
+    if (Array.isArray(value)) return value.map((entry) => remapObjectIds(entry, idMap));
+    if (!value || typeof value !== 'object') return value;
+    const result = {};
+    for (const [key, child] of Object.entries(value)) {
+        result[idMap.get(key) || key] = remapObjectIds(child, idMap);
+    }
+    return result;
+}
 
 // Base64 without pulling in a dependency, and without blowing the argument
 // limit on a large asset the way String.fromCharCode(...bytes) would.
@@ -99,7 +113,7 @@ export class LayerHistoryStore {
     }
 
     _emptyRefs() {
-        return { version: REFS_FILE_VERSION, layers: {} };
+        return { version: REFS_FILE_VERSION, layers: {}, incoming: [] };
     }
 
     _crypto() {
@@ -190,6 +204,21 @@ export class LayerHistoryStore {
             const normalized = this._normalizeLayerEntry(entry);
             if (normalized) refs.layers[layerId] = normalized;
         }
+        for (const entry of Array.isArray(stored.incoming) ? stored.incoming : []) {
+            if (!isHistoryHash(entry?.head)) continue;
+            refs.incoming.push({
+                head: entry.head,
+                label: String(entry.label || '').slice(0, 80),
+                importedAt: Number.isSafeInteger(entry.importedAt) ? entry.importedAt : 0,
+                sourceOwnerPublicKey: typeof entry.sourceOwnerPublicKey === 'string'
+                    ? entry.sourceOwnerPublicKey
+                    : null,
+                sourceLayerId: Number.isSafeInteger(entry.sourceLayerId)
+                    ? entry.sourceLayerId
+                    : null
+            });
+        }
+        refs.incoming = refs.incoming.slice(0, INCOMING_LIMIT);
         return refs;
     }
 
@@ -519,6 +548,7 @@ export class LayerHistoryStore {
             version: REFS_FILE_VERSION,
             historyVersion: LAYER_HISTORY_VERSION,
             layers: this.refs.layers,
+            incoming: this.refs.incoming || [],
             // `{ hash }` records, because blob GC — on this client and on the
             // server, which unions every persisted document before deleting
             // anything — retains exactly the sha256-shaped `hash` fields it
@@ -823,6 +853,224 @@ export class LayerHistoryStore {
                 upstream: this._normalizeUpstream(upstream),
                 remap: this._normalizeRemap(remap)
             }));
+        });
+    }
+
+    // --- merging ----------------------------------------------------------
+
+    // Ancestors of a commit with their distance from it, so a merge base can
+    // be chosen deterministically rather than by whichever parent came first.
+    async _ancestorDistances(commitHash, { limit = 2000 } = {}) {
+        const distances = new Map();
+        const queue = [[commitHash, 0]];
+        while (queue.length > 0 && distances.size < limit) {
+            const [hash, distance] = queue.shift();
+            if (!isHistoryHash(hash)) continue;
+            const known = distances.get(hash);
+            if (known !== undefined && known <= distance) continue;
+            distances.set(hash, distance);
+            const commit = await this.readObject(hash);
+            for (const parent of Array.isArray(commit?.parents) ? commit.parents : []) {
+                queue.push([parent, distance + 1]);
+            }
+        }
+        return distances;
+    }
+
+    /**
+     * The commit both sides descend from.
+     *
+     * Chosen by smallest combined distance, with the hash as a tie-break, so a
+     * criss-cross history that genuinely has several candidates still picks
+     * the same one every time. Returns null when the two histories are
+     * disjoint — a fork that had to write its own root commit is exactly that
+     * case, and the caller falls back to the upstream lineage it recorded.
+     */
+    async findMergeBase(ourHead, theirHead) {
+        const ours = await this._ancestorDistances(ourHead);
+        const theirs = await this._ancestorDistances(theirHead);
+
+        let best = null;
+        for (const [hash, distance] of ours) {
+            const otherDistance = theirs.get(hash);
+            if (otherDistance === undefined) continue;
+            const score = distance + otherDistance;
+            if (!best || score < best.score || (score === best.score && hash < best.hash)) {
+                best = { hash, score };
+            }
+        }
+        return best?.hash || null;
+    }
+
+    async isAncestor(candidate, descendant) {
+        if (!isHistoryHash(candidate) || !isHistoryHash(descendant)) return false;
+        return (await this._ancestorDistances(descendant)).has(candidate);
+    }
+
+    /**
+     * Rewrite a tree into this layer's ID space.
+     *
+     * A fork that had to remap colliding IDs holds the same objects under
+     * different names. Merging across that boundary means rewriting the
+     * incoming entity objects — their own `id` field and any internal
+     * references — which changes their hashes, so new objects are produced.
+     * They are cached rather than written: a merge preview must not leave
+     * anything behind, and the commit path writes what it keeps.
+     */
+    async translateTree(tree, remap) {
+        if (!remap || !Object.keys(remap).length) return { tree, pendingWrites: [] };
+        const idMap = new Map(Object.entries(remap));
+        const entities = {};
+        const pendingWrites = [];
+
+        for (const [id, hash] of Object.entries(tree?.entities || {})) {
+            const localId = idMap.get(id) || id;
+            const object = await this.readObject(hash);
+            if (!object) throw new Error(`Object ${hash} is missing or unreadable`);
+            if (localId === id) {
+                entities[id] = hash;
+                continue;
+            }
+            const translated = remapObjectIds(object, idMap);
+            translated.id = localId;
+            const encoded = await encodeHistoryObject(translated);
+            this._cacheObject(encoded.hash, translated);
+            entities[localId] = encoded.hash;
+            if (!this._storedObjects.has(encoded.hash)) {
+                pendingWrites.push({ ...encoded, value: translated });
+            }
+        }
+
+        return {
+            tree: treeObject({
+                layerInfo: tree?.layerInfo || null,
+                components: remapObjectIds(tree?.components ?? [], idMap),
+                entities
+            }),
+            pendingWrites
+        };
+    }
+
+    /**
+     * Record a merge: a commit with two parents whose tree is the merged one.
+     *
+     * The merged tree names entity blobs both sides already stored, so nothing
+     * about the objects themselves is new — only the tree that selects them,
+     * and any entities an ID-space translation had to rewrite.
+     */
+    commitMerge(options) {
+        return this._queueRefMutation(() => this._commitMergeNow(options));
+    }
+
+    async _commitMergeNow({
+        layerId,
+        ourHead,
+        theirHead,
+        merged,
+        pendingWrites = [],
+        authorPublicKey = null,
+        message = '',
+        worldRevision = 0,
+        authors = {},
+        committedAt = Date.now()
+    }) {
+        const tree = treeObject({
+            layerInfo: merged.layerInfo,
+            components: merged.components,
+            entities: merged.entities
+        });
+        const treeEncoded = await encodeHistoryObject(tree);
+        const commit = commitObject({
+            parents: [ourHead, theirHead],
+            tree: treeEncoded.hash,
+            authorPublicKey,
+            committedAt,
+            message: String(message || '').slice(0, MESSAGE_MAX_LENGTH),
+            worldRevision: Number.isSafeInteger(worldRevision) ? worldRevision : 0,
+            authors: this._normalizeAuthors(authors)
+        });
+        const commitEncoded = await encodeHistoryObject(commit);
+
+        for (const entry of pendingWrites) await this._storeEncoded(entry);
+        await this._storeEncoded({ ...treeEncoded, value: tree });
+        await this._storeEncoded({ ...commitEncoded, value: commit });
+
+        const signature = await this._signCommit(commitEncoded.hash, authorPublicKey);
+        if (signature) this._signatures.set(commitEncoded.hash, signature);
+
+        const applied = await this._mutateRefs(layerId, (current) => {
+            if (!current) return null;
+            const branches = { ...current.branches };
+            if (!current.detached && current.branch) branches[current.branch] = commitEncoded.hash;
+            return { ...current, head: commitEncoded.hash, branches };
+        });
+        if (!applied) {
+            this._signatures.delete(commitEncoded.hash);
+            throw new Error('Could not advance this layer to the merge commit');
+        }
+
+        return { hash: commitEncoded.hash, commit, tree: treeEncoded.hash };
+    }
+
+    // --- incoming proposals -----------------------------------------------
+
+    // An imported package's head, recorded as a ref. Two reasons, and both
+    // matter: it keeps the imported objects reachable so blob GC cannot
+    // collect a proposal before it is reviewed, and it is the list the review
+    // UI reads.
+    recordIncoming(entry) {
+        return this._queueRefMutation(async () => {
+            const incoming = (this.refs.incoming || [])
+                .filter((existing) => existing.head !== entry.head);
+            incoming.unshift({
+                head: entry.head,
+                label: String(entry.label || '').slice(0, 80),
+                importedAt: Number.isSafeInteger(entry.importedAt) ? entry.importedAt : 0,
+                sourceOwnerPublicKey: entry.sourceOwnerPublicKey || null,
+                sourceLayerId: Number.isSafeInteger(entry.sourceLayerId)
+                    ? entry.sourceLayerId
+                    : null
+            });
+            const previous = this.refs.incoming;
+            const previousRetain = this._retain;
+            this.refs.incoming = incoming.slice(0, INCOMING_LIMIT);
+            try {
+                this._retain = await this._collectReachable();
+                await this._persistRefs();
+            } catch (error) {
+                this.refs.incoming = previous;
+                this._retain = previousRetain;
+                throw error;
+            }
+            return true;
+        });
+    }
+
+    listIncoming() {
+        return (this.refs.incoming || []).map((entry) => ({ ...entry }));
+    }
+
+    discardIncoming(head) {
+        return this._queueRefMutation(async () => {
+            const incoming = (this.refs.incoming || []).filter((entry) => entry.head !== head);
+            if (incoming.length === (this.refs.incoming || []).length) return false;
+            const previous = this.refs.incoming;
+            const previousRetain = this._retain;
+            const previousSignatures = this._signatures;
+            this.refs.incoming = incoming;
+            try {
+                this._retain = await this._collectReachable();
+                this._signatures = new Map(
+                    [...previousSignatures].filter(([hash]) => this._retain.has(hash))
+                );
+                await this._persistRefs();
+            } catch (error) {
+                this.refs.incoming = previous;
+                this._retain = previousRetain;
+                this._signatures = previousSignatures;
+                throw error;
+            }
+            return true;
         });
     }
 
@@ -1136,6 +1384,12 @@ export class LayerHistoryStore {
             for (const hash of Object.values(entry?.branches || {})) {
                 if (isHistoryHash(hash)) pending.push(hash);
             }
+        }
+
+        // An imported proposal is a ref too: without this, blob GC would
+        // collect a package the moment it landed and before it was reviewed.
+        for (const entry of this.refs.incoming || []) {
+            if (isHistoryHash(entry?.head)) pending.push(entry.head);
         }
 
         const visited = new Set();
