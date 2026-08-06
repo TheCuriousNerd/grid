@@ -115,6 +115,7 @@
                 "dmg",
                 "zip"
             ],
+            "artifactName": "Grid-Zero-${version}-${arch}-mac.${ext}",
             "icon": "logo.png",
             "forceCodeSigning": true,
             "hardenedRuntime": true,
@@ -144,6 +145,15 @@
                 }
             ],
             "icon": "logo.png"
+        },
+        "dmg": {
+            "artifactName": "Grid-Zero-${version}-${arch}.${ext}"
+        },
+        "nsis": {
+            "artifactName": "Grid-Zero-Setup-${version}.${ext}"
+        },
+        "portable": {
+            "artifactName": "Grid-Zero-${version}.${ext}"
         }
     }
 }
