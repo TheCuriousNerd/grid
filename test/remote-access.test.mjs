@@ -902,7 +902,7 @@ test('the mobile access switch relaxes the guards at runtime and persists', {
             githubToken: null,
             // Written alongside, and still off: enabling Mobile access must
             // never enable the Internet-facing listener as a side effect.
-            publicMesh: { enabled: false, port: 4312, certPath: null, keyPath: null, proxy: false }
+            publicMesh: { enabled: false, port: 4312, certPath: null, keyPath: null }
         });
         if (process.platform !== 'win32') {
             const mode = (await fs.stat(path.join(dataDir, 'app_settings.json'))).mode & 0o777;

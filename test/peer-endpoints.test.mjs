@@ -187,6 +187,7 @@ test('IPv6 special ranges classify regardless of zero compression or padding', (
         ['2001::1', 'special'], ['2001:0000:4136:e378::1', 'special'],
         ['2001:20::1', 'special'], ['2001:2f::1', 'special'],
         ['fe80::1', 'private'], ['fe80:0:0:0:0:0:0:1', 'private'], ['feb0::1', 'private'],
+        ['fec0::1', 'private'], ['feff::1', 'private'],
         ['fc00::1', 'private'], ['fd7a:115c:a1e0::1', 'private'], ['fdff::1', 'private'],
         ['ff02::1', 'special'], ['ff00::1', 'special'],
         ['2606:4700::1111', 'public'], ['2001:4860:4860::8888', 'public'],

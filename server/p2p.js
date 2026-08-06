@@ -439,11 +439,24 @@ export class P2PManager extends EventEmitter {
     // path never sees these; by the time a socket reaches here both sides
     // have proved possession of their identity keys, so it joins the same
     // peer table (heartbeat, queueing, relay) as any LAN link.
-    adoptAuthenticatedPeer(ws, { machineId, port, address, publicTransport = true } = {}) {
-        this._handlePeerSocket(ws, address, port, machineId);
-        const record = this.peers.get(`${machineId}:${port}`);
-        if (record) record.publicTransport = publicTransport;
-        return `${machineId}:${port}`;
+    //
+    // The peer id comes from the PROVEN server key, not from the machine id
+    // the peer claimed. A machine id is self-asserted and only charset
+    // checked, so keying on it would let a public peer name itself after a
+    // LAN peer and take over that peer's entry — inheriting its targeted
+    // routes and displacing its socket on the next flap. The key the
+    // handshake actually proved cannot be borrowed that way.
+    adoptAuthenticatedPeer(ws, { serverPublicKey, machineId, port, address, publicTransport = true } = {}) {
+        const peerId = publicTransport && serverPublicKey
+            ? `public:${serverPublicKey.slice(2, 34)}`
+            : `${machineId}:${port}`;
+        this._handlePeerSocket(ws, address, port, machineId, { peerId });
+        const record = this.peers.get(peerId);
+        if (record) {
+            record.publicTransport = publicTransport;
+            record.serverPublicKey = serverPublicKey ?? null;
+        }
+        return peerId;
     }
 
     // Track a public server for the prune sweep's redial. Keyed by identity
@@ -535,8 +548,10 @@ export class P2PManager extends EventEmitter {
         return true;
     }
 
-    _handlePeerSocket(ws, address, port, remoteMachineId) {
-        const peerId = `${remoteMachineId}:${port}`; // Unique ID for this peer connection
+    // `overridePeerId` is how an authenticated public link keys itself by its
+    // proven identity instead of a self-asserted machine id.
+    _handlePeerSocket(ws, address, port, remoteMachineId, { peerId: overridePeerId = null } = {}) {
+        const peerId = overridePeerId || `${remoteMachineId}:${port}`;
 
         // Both sides may now dial (see the `force` path in _connectToPeer), so
         // two sockets can race for one peer. An established link always wins:

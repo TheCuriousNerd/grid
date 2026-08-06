@@ -48,6 +48,9 @@ const INVITE_CAP = 32;
 // A rotation chain a client must verify link by link is an amplification
 // vector if unbounded.
 export const MAX_ROTATION_CHAIN = 8;
+// Inbound admissions are explicit, so this list stays small in practice; the
+// cap is a runaway guard, not a product limit.
+const MAX_ALLOWED_SERVERS = 256;
 
 const IDENTITY_DIR_NAME = 'server_identity';
 const IDENTITY_FILE = 'identity.json';
@@ -250,7 +253,7 @@ export class ServerIdentityService {
         this.ownership = { record: null, revocation: null, pendingTransfer: null, rotations: [], archive: [] };
         this.challenges = new Map(); // challenge hex -> expiresAt
         this.invites = []; // { tokenHash, createdAt, expiresAt }
-        this.trust = { blockedOwners: [], blockedServers: [] };
+        this.trust = { blockedOwners: [], blockedServers: [], allowedServers: [] };
     }
 
     static async load(dataDir, options = {}) {
@@ -296,7 +299,11 @@ export class ServerIdentityService {
                 blockedOwners: Array.isArray(trust.blockedOwners)
                     ? trust.blockedOwners.filter(isPublicKeyHex) : [],
                 blockedServers: Array.isArray(trust.blockedServers)
-                    ? trust.blockedServers.filter(isPublicKeyHex) : []
+                    ? trust.blockedServers.filter(isPublicKeyHex) : [],
+                allowedServers: Array.isArray(trust.allowedServers)
+                    ? trust.allowedServers.filter(
+                        (entry) => isPublicKeyHex(entry?.serverPublicKey)).slice(0, MAX_ALLOWED_SERVERS)
+                    : []
             };
         }
     }
@@ -691,6 +698,43 @@ export class ServerIdentityService {
 
     // ----- machine trust (listener-side blocks) ---------------------------
 
+    // Servers this machine will admit INBOUND. Outbound connections apply the
+    // connecting profile's trust policy with a user in the loop; an inbound
+    // connection has no user to ask, so completing the handshake cannot be
+    // sufficient on its own — otherwise anyone who can reach the port joins
+    // the mesh with full peer powers. A key lands here when this machine
+    // deliberately trusts that server outbound, or when the peer redeems a
+    // pairing invite the operator issued.
+    allowServer(serverPublicKey, { label = null } = {}) {
+        if (!isPublicKeyHex(serverPublicKey)) {
+            throw new ServerIdentityError('Invalid server key');
+        }
+        if (this.trust.allowedServers.some((entry) => entry.serverPublicKey === serverPublicKey)) {
+            return this.trust.allowedServers;
+        }
+        this.trust.allowedServers = [
+            { serverPublicKey, label, allowedAt: Date.now() },
+            ...this.trust.allowedServers
+        ].slice(0, MAX_ALLOWED_SERVERS);
+        this._writeFile(TRUST_FILE, { version: 1, ...this.trust });
+        return this.trust.allowedServers;
+    }
+
+    disallowServer(serverPublicKey) {
+        const before = this.trust.allowedServers.length;
+        this.trust.allowedServers = this.trust.allowedServers.filter(
+            (entry) => entry.serverPublicKey !== serverPublicKey);
+        if (this.trust.allowedServers.length !== before) {
+            this._writeFile(TRUST_FILE, { version: 1, ...this.trust });
+        }
+        return this.trust.allowedServers;
+    }
+
+    isServerAllowed(serverPublicKey) {
+        return this.trust.allowedServers.some(
+            (entry) => entry.serverPublicKey === serverPublicKey);
+    }
+
     setBlockedKeys({ blockedOwners, blockedServers }) {
         if (blockedOwners !== undefined) {
             if (!Array.isArray(blockedOwners) || blockedOwners.length > 1000
@@ -744,7 +788,8 @@ export class ServerIdentityService {
             pendingTransfer: this.ownership.pendingTransfer,
             rotations: this.ownership.rotations.length,
             blockedOwners: this.trust.blockedOwners.length,
-            blockedServers: this.trust.blockedServers.length
+            blockedServers: this.trust.blockedServers.length,
+            allowedServers: this.trust.allowedServers.length
         };
     }
 }

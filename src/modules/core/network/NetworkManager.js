@@ -270,6 +270,14 @@ export class NetworkManager {
         // Load trusted public servers
         await this._loadTrustedServers();
 
+        // Keep the machine-level listener's block list in step with this
+        // profile's, so blocking someone also stops their server calling in.
+        // Registered through grid.modules.on so a hot reload owns it.
+        this.grid.modules?.on?.('friends:changed', () => {
+            void this.syncBlockedServerOwners();
+        });
+        void this.syncBlockedServerOwners();
+
         // Load blocked peers
         await this._loadBlockedPeers();
 
@@ -1634,6 +1642,29 @@ export class NetworkManager {
         return await this._postLocalApi('/api/server-identity/invite', {}, {
             failure: 'Could not create a pairing invite'
         });
+    }
+
+    // Push this profile's blocked identities down to the listener.
+    //
+    // Blocking is a profile-level decision, but the public listener runs at
+    // the machine level and accepts connections whether or not anyone is
+    // looking. Without this the listening side of a block does nothing: a
+    // blocked owner's server could still open an inbound link, which is
+    // exactly what a user who blocked them would not expect. Failures are
+    // swallowed — a server too old for the route, or a profile that never
+    // blocked anyone, must not break connecting.
+    async syncBlockedServerOwners() {
+        const blocked = this.users?.api?.getBlockedUsers?.() || [];
+        const keys = blocked.filter((key) => /^04[0-9a-f]{128}$/i.test(String(key || '')));
+        if (keys.length === 0 && !this._pushedBlockedOwners) return null;
+        this._pushedBlockedOwners = true;
+        try {
+            return await this._postLocalApi('/api/server-identity/trust', {
+                blockedOwners: keys.map((key) => key.toLowerCase())
+            }, { failure: 'Could not update the server block list' });
+        } catch {
+            return null;
+        }
     }
 
     async setPublicMeshSettings(settings) {

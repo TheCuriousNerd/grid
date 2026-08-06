@@ -591,7 +591,7 @@ async function startServerLocked(
         // The explicit opt-in for the public mesh listener. Disabled by
         // default; GRID_PUBLIC_P2P* environment variables override it for
         // one session without persisting.
-        publicMesh: { enabled: false, port: 4312, certPath: null, keyPath: null, proxy: false }
+        publicMesh: { enabled: false, port: 4312, certPath: null, keyPath: null }
     };
     const normalizePublicMeshSettings = (value) => {
         if (!value || typeof value !== 'object') return null;
@@ -606,8 +606,7 @@ async function startServerLocked(
             enabled: value.enabled === true,
             port,
             certPath: asPath(value.certPath),
-            keyPath: asPath(value.keyPath),
-            proxy: value.proxy === true
+            keyPath: asPath(value.keyPath)
         };
     };
     // A GitHub token is a single secret-shaped line; anything else (objects,
@@ -676,8 +675,7 @@ async function startServerLocked(
                 enabled: true,
                 port: Number.isInteger(port) && port >= 1 && port <= 65535 ? port : 4312,
                 certPath: process.env.GRID_PUBLIC_P2P_CERT || null,
-                keyPath: process.env.GRID_PUBLIC_P2P_KEY || null,
-                proxy: process.env.GRID_PUBLIC_P2P_PROXY === 'true'
+                keyPath: process.env.GRID_PUBLIC_P2P_KEY || null
             };
         }
         return { ...appSettings.publicMesh };
@@ -1285,7 +1283,7 @@ async function startServerLocked(
         if (hasPublicMesh) {
             nextPublicMesh = normalizePublicMeshSettings(req.body.publicMesh);
             if (!nextPublicMesh) {
-                return res.status(400).json({ error: 'publicMesh must carry enabled, a valid port, optional certPath/keyPath, and proxy' });
+                return res.status(400).json({ error: 'publicMesh must carry enabled, a valid port, and optional certPath/keyPath' });
             }
         }
         // Unlike the pure switches above, the listener is applied BEFORE the
@@ -4546,9 +4544,25 @@ async function startServerLocked(
         if (addonHost.handleUpgrade(request, socket, head)) return;
         const isP2P = request.headers['x-grid-p2p'] === 'true';
 
-        // Mesh links come from LAN peers and carry a header no browser can
-        // set, so they are gated by that header alone and keep their existing
-        // reach. Everything else is a renderer socket and belongs to this
+        // Mesh links on THIS port carry a header no browser can set, and that
+        // header is their whole admission — there is no cryptography on this
+        // path. That is acceptable only because the peers it serves are
+        // private by construction: LAN discovery, Tailscale (CGNAT/ULA), and
+        // the direct-connection path, which refuses anything but a private
+        // address. So the address is checked here too.
+        //
+        // Without this, an Internet host could join the server mesh with one
+        // header and no proof — and since exposing a Grid server is now a
+        // documented thing to do, that port is reachable. Public peers have
+        // their own listener, which authenticates them cryptographically
+        // before they reach P2PManager; they never arrive here.
+        const peerAddress = request.socket.remoteAddress;
+        if (isP2P && !isLoopbackAddress(peerAddress) && !isPrivateNetworkAddress(peerAddress)) {
+            socket.destroy();
+            return;
+        }
+
+        // Everything else is a renderer socket and belongs to this
         // machine: a page on the public web (or on the LAN) must not be able
         // to upgrade here, get a welcome frame, and then ride `broadcast` and
         // `broadcastToMesh`.

@@ -11,7 +11,6 @@ import {
     PUBLIC_MESH_PROTOCOL_VERSIONS,
     PublicMeshError,
     PublicMeshManager,
-    TLS_BINDING_PROXY,
     canonicalTranscript
 } from '../server/public-mesh.js';
 import {
@@ -103,6 +102,12 @@ async function createMesh(t, { machineId, port, claimOwner = null } = {}) {
     return { mesh, identity, p2p, dir };
 }
 
+// Inbound admission requires an invite or a prior decision to trust that
+// server, so a test that expects a connection to succeed has to say which.
+function allowInbound(listener, dialer) {
+    listener.identity.allowServer(dialer.identity.publicKeyHex, { label: 'test' });
+}
+
 function openRawSocket(port, headers = {}) {
     return new WebSocket(`wss://127.0.0.1:${port}${PUBLIC_MESH_PATH}`, {
         rejectUnauthorized: false,
@@ -128,6 +133,7 @@ test('an authenticated dial admits the socket and reports the owner', async (t) 
     const listener = await createMesh(t, { machineId: 'srv-a', port: 3121, claimOwner: alice });
     const dialer = await createMesh(t, { machineId: 'srv-b', port: 3122 });
     const { port } = await listener.mesh.configure({ enabled: true, port: 0 });
+    allowInbound(listener, dialer);
 
     const result = await dialer.mesh.connect(`127.0.0.1:${port}`, { allowPrivate: true });
     assert.ok(result.pending, 'a fresh server is held for the renderer trust decision');
@@ -152,6 +158,7 @@ test('declining a pending connection closes it without joining the mesh', async 
     const dialer = await createMesh(t, { machineId: 'srv-b', port: 3122 });
     const { port } = await listener.mesh.configure({ enabled: true, port: 0 });
 
+    allowInbound(listener, dialer);
     const result = await dialer.mesh.connect(`127.0.0.1:${port}`, { allowPrivate: true });
     assert.equal(result.summary.claimState, 'unclaimed');
     const outcome = dialer.mesh.complete(result.pending, false);
@@ -328,6 +335,7 @@ test('a blocked owner or server is refused at the listener', async (t) => {
     const dialer = await createMesh(t, { machineId: 'srv-b', port: 3122, claimOwner: alice });
     const { port } = await listener.mesh.configure({ enabled: true, port: 0 });
 
+    allowInbound(listener, dialer);
     listener.identity.setBlockedKeys({ blockedOwners: [alice.publicKey] });
     await assert.rejects(
         dialer.mesh.connect(`127.0.0.1:${port}`, { allowPrivate: true }),
@@ -367,6 +375,7 @@ test('a wrong invite fingerprint aborts before admission', async (t) => {
     const dialer = await createMesh(t, { machineId: 'srv-b', port: 3122 });
     const { port } = await listener.mesh.configure({ enabled: true, port: 0 });
 
+    allowInbound(listener, dialer);
     await assert.rejects(
         dialer.mesh.connect(`127.0.0.1:${port}`, {
             allowPrivate: true,
@@ -382,6 +391,7 @@ test('an unexpected server identity key aborts the redial path', async (t) => {
     const dialer = await createMesh(t, { machineId: 'srv-b', port: 3122 });
     const { port } = await listener.mesh.configure({ enabled: true, port: 0 });
 
+    allowInbound(listener, dialer);
     await assert.rejects(
         dialer.mesh.connect(`127.0.0.1:${port}`, {
             allowPrivate: true,
@@ -410,12 +420,134 @@ test('duplicate links from one server key are refused', async (t) => {
     const dialer = await createMesh(t, { machineId: 'srv-b', port: 3122 });
     const { port } = await listener.mesh.configure({ enabled: true, port: 0 });
 
+    allowInbound(listener, dialer);
     const first = await dialer.mesh.connect(`127.0.0.1:${port}`, { allowPrivate: true });
     dialer.mesh.complete(first.pending, true);
     await assert.rejects(
         dialer.mesh.connect(`127.0.0.1:${port}`, { allowPrivate: true }),
         (error) => error instanceof PublicMeshError
     );
+});
+
+// Completing the handshake proves WHO is calling, not that this machine
+// wants to talk to them — and on an inbound connection there is no user to
+// ask. Without this gate anyone who can reach the port joins the mesh.
+test('an unsolicited inbound connection is refused', async (t) => {
+    const listener = await createMesh(t, { machineId: 'srv-a', port: 3121 });
+    const stranger = await createMesh(t, { machineId: 'srv-x', port: 3199 });
+    const { port } = await listener.mesh.configure({ enabled: true, port: 0 });
+
+    await assert.rejects(
+        stranger.mesh.connect(`127.0.0.1:${port}`, { allowPrivate: true }),
+        (error) => error instanceof PublicMeshError
+            && /does not accept unsolicited connections/.test(error.message)
+    );
+    assert.equal(listener.p2p.adopted.length, 0);
+    assert.equal(listener.mesh.authenticatedByKey.size, 0);
+});
+
+test('redeeming an invite also authorizes the peer to call back', async (t) => {
+    const listener = await createMesh(t, { machineId: 'srv-a', port: 3121 });
+    const dialer = await createMesh(t, { machineId: 'srv-b', port: 3122 });
+    const { port } = await listener.mesh.configure({ enabled: true, port: 0 });
+    const invite = listener.identity.createInvite();
+
+    assert.equal(listener.identity.isServerAllowed(dialer.identity.publicKeyHex), false);
+    const paired = await dialer.mesh.connect(`127.0.0.1:${port}`, {
+        allowPrivate: true, inviteToken: invite.token
+    });
+    dialer.mesh.complete(paired.pending, true);
+    assert.equal(listener.identity.isServerAllowed(dialer.identity.publicKeyHex), true,
+        'a paired peer must be able to re-establish a dropped link');
+
+    // Which means a later connection needs no second invite.
+    listener.mesh.dropAuthenticatedPeers('test');
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    const again = await dialer.mesh.connect(`127.0.0.1:${port}`, { allowPrivate: true });
+    assert.ok(again.pending || again.connected);
+});
+
+test('trusting a server outbound authorizes it to call back', async (t) => {
+    const listener = await createMesh(t, { machineId: 'srv-a', port: 3121 });
+    const dialer = await createMesh(t, { machineId: 'srv-b', port: 3122 });
+    const { port: listenerPort } = await listener.mesh.configure({ enabled: true, port: 0 });
+    const { port: dialerPort } = await dialer.mesh.configure({ enabled: true, port: 0 });
+    allowInbound(listener, dialer);
+
+    // The dialer accepts the listener outbound...
+    const result = await dialer.mesh.connect(`127.0.0.1:${listenerPort}`, { allowPrivate: true });
+    dialer.mesh.complete(result.pending, true);
+    // ...which is what lets the listener reach the dialer later.
+    assert.equal(dialer.identity.isServerAllowed(listener.identity.publicKeyHex), true);
+
+    // Drop the live link first: one link per server key, so the reverse dial
+    // would otherwise be refused as a duplicate rather than by the gate.
+    listener.mesh.dropAuthenticatedPeers('test');
+    dialer.mesh.dropAuthenticatedPeers('test');
+    await new Promise((resolve) => setTimeout(resolve, 50));
+
+    const back = await listener.mesh.connect(`127.0.0.1:${dialerPort}`, { allowPrivate: true });
+    assert.ok(back.pending, 'the previously trusted peer is admitted for a trust decision');
+});
+
+test('a redial refuses a server whose owner changed', async (t) => {
+    const alice = await createProfile();
+    const listener = await createMesh(t, { machineId: 'srv-a', port: 3121, claimOwner: alice });
+    const dialer = await createMesh(t, { machineId: 'srv-b', port: 3122 });
+    const { port } = await listener.mesh.configure({ enabled: true, port: 0 });
+    allowInbound(listener, dialer);
+
+    // An automatic redial that finds a different owner must refuse rather
+    // than silently reconnect — the user never saw this ownership.
+    await assert.rejects(
+        dialer.mesh.connect(`127.0.0.1:${port}`, {
+            allowPrivate: true,
+            autoAdmit: true,
+            expectedServerKey: listener.identity.publicKeyHex,
+            expectedOwner: `04${'9'.repeat(128)}`
+        }),
+        (error) => error.status === 409 && /owner has changed/.test(error.message)
+    );
+    assert.equal(dialer.p2p.adopted.length, 0);
+
+    // A rolled-back generation is refused the same way.
+    await assert.rejects(
+        dialer.mesh.connect(`127.0.0.1:${port}`, {
+            allowPrivate: true,
+            autoAdmit: true,
+            expectedServerKey: listener.identity.publicKeyHex,
+            expectedOwner: alice.publicKey,
+            expectedGeneration: 5
+        }),
+        (error) => error.status === 409 && /older ownership claim/.test(error.message)
+    );
+
+    // The matching owner and generation still reconnect.
+    const ok = await dialer.mesh.connect(`127.0.0.1:${port}`, {
+        allowPrivate: true,
+        autoAdmit: true,
+        expectedServerKey: listener.identity.publicKeyHex,
+        expectedOwner: alice.publicKey,
+        expectedGeneration: 1
+    });
+    assert.equal(ok.connected, true);
+});
+
+test('an authenticated public peer is keyed by its proven identity', async (t) => {
+    const listener = await createMesh(t, { machineId: 'srv-a', port: 3121 });
+    const dialer = await createMesh(t, { machineId: 'srv-b', port: 3122 });
+    const { port } = await listener.mesh.configure({ enabled: true, port: 0 });
+    allowInbound(listener, dialer);
+
+    const result = await dialer.mesh.connect(`127.0.0.1:${port}`, { allowPrivate: true });
+    dialer.mesh.complete(result.pending, true);
+
+    // The machine id a peer sends is self-asserted, so it must not be what
+    // the peer table keys on — otherwise a public peer could name itself
+    // after a LAN peer and take over its entry.
+    const adopted = dialer.p2p.adopted[0].info;
+    assert.equal(adopted.serverPublicKey, listener.identity.publicKeyHex);
+    assert.equal(adopted.publicTransport, true);
 });
 
 test('private and unroutable endpoints are refused on the public path', async (t) => {
@@ -508,20 +640,89 @@ test('the listener stops cleanly and stops answering', async (t) => {
     );
 });
 
-test('a proxy-fronted listener declares no certificate binding', async (t) => {
+// The listener MUST hold its own certificate. If it could not attest one,
+// the transcript would carry no channel binding, and an attacker who
+// terminated TLS in the middle could relay the real server's signature
+// verbatim: it would sign the victim's nonce and key, which the attacker
+// forwards unchanged. Both sides would complete the handshake around the
+// attacker. That is why there is no proxy-terminated mode, and why a
+// listener that presents no fingerprint is refused rather than trusted.
+test('the listener always attests a real certificate', async (t) => {
     const listener = await createMesh(t, { machineId: 'srv-a', port: 3121 });
-    const status = await listener.mesh.configure({ enabled: true, port: 0, proxy: true });
-    assert.equal(status.proxy, true);
-    assert.equal(status.tlsFingerprint, null,
-        `a proxy-terminated listener binds ${TLS_BINDING_PROXY} instead of a certificate`);
+    const status = await listener.mesh.configure({ enabled: true, port: 0 });
+    assert.match(status.tlsFingerprint, /^[0-9a-f]{64}$/);
+    assert.equal(status.proxy, undefined, 'proxy-terminated TLS is not a supported mode');
 
-    // Raw-IP dialing at a proxy listener has no channel binding at all, so
-    // the dialer must refuse rather than trust the application proof alone.
+    // A dialer must refuse a listener that omits the fingerprint, since that
+    // is exactly the shape a relay would present.
     const dialer = await createMesh(t, { machineId: 'srv-b', port: 3122 });
+    const original = listener.mesh.listenerFingerprint;
+    listener.mesh.listenerFingerprint = null;
+    allowInbound(listener, dialer);
     await assert.rejects(
         dialer.mesh.connect(`127.0.0.1:${status.port}`, { allowPrivate: true }),
         (error) => error instanceof PublicMeshError
+            && /did not attest its TLS certificate/.test(error.message)
     );
+    listener.mesh.listenerFingerprint = original;
+    assert.equal(dialer.p2p.adopted.length, 0);
+});
+
+test('a relayed transcript signature cannot authenticate a man in the middle', async (t) => {
+    const listener = await createMesh(t, { machineId: 'srv-a', port: 3121 });
+    const relay = await createMesh(t, { machineId: 'srv-m', port: 3199 });
+    const { port } = await listener.mesh.configure({ enabled: true, port: 0 });
+    allowInbound(listener, relay);
+
+    // The relay opens its own connection and captures the real server's
+    // signature over a transcript naming a victim's nonce and key.
+    const victimNonce = crypto.randomBytes(32).toString('hex');
+    const victimKey = relay.identity.publicKeyHex;
+    const ws = openRawSocket(port);
+    await once(ws, 'open');
+    ws.send(JSON.stringify({
+        type: 'hello',
+        versions: PUBLIC_MESH_PROTOCOL_VERSIONS,
+        nonce: victimNonce,
+        serverPublicKey: victimKey,
+        machineId: 'srv-m',
+        port: 3199
+    }));
+    const [raw] = await once(ws, 'message');
+    const hello = JSON.parse(raw.toString());
+    ws.close();
+
+    // The captured signature is over the LISTENER's certificate fingerprint.
+    // A victim reaching a relay observes the RELAY's certificate, so the
+    // transcript it builds differs and the signature does not verify.
+    const asVictimWouldBuild = canonicalTranscript({
+        v: hello.v,
+        clientNonce: victimNonce,
+        serverNonce: hello.nonce,
+        clientKey: victimKey,
+        serverKey: listener.identity.publicKeyHex,
+        tlsBinding: 'a'.repeat(64) // whatever certificate the relay serves
+    });
+    const { verifySignedObject } = await import('../server/server-identity.js');
+    assert.equal(
+        await verifySignedObject(listener.identity.publicKeyHex, asVictimWouldBuild, hello.signature),
+        false,
+        'a signature bound to the real certificate must not verify under another one'
+    );
+
+    // And it does verify under the real fingerprint, proving the test is
+    // exercising the binding rather than a malformed transcript.
+    const genuine = canonicalTranscript({
+        v: hello.v,
+        clientNonce: victimNonce,
+        serverNonce: hello.nonce,
+        clientKey: victimKey,
+        serverKey: listener.identity.publicKeyHex,
+        tlsBinding: hello.tlsFingerprint
+    });
+    assert.equal(
+        await verifySignedObject(listener.identity.publicKeyHex, genuine, hello.signature),
+        true);
 });
 
 test('blocks applied after admission drop the live link', async (t) => {
@@ -530,6 +731,7 @@ test('blocks applied after admission drop the live link', async (t) => {
     const dialer = await createMesh(t, { machineId: 'srv-b', port: 3122, claimOwner: alice });
     const { port } = await listener.mesh.configure({ enabled: true, port: 0 });
 
+    allowInbound(listener, dialer);
     const result = await dialer.mesh.connect(`127.0.0.1:${port}`, { allowPrivate: true });
     dialer.mesh.complete(result.pending, true);
     assert.equal(listener.mesh.authenticatedByKey.size, 1);
