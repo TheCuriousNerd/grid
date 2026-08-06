@@ -604,6 +604,7 @@ export class WidgetManager {
                 label: widget.label,
                 description: widget.description,
                 configurable: widget.configurable,
+                circular: this._isCircularControl(widget),
                 placement: widget.placement,
                 order: widget.order,
                 visible: widget.visible,
@@ -1095,6 +1096,77 @@ export class WidgetManager {
         return Object.prototype.hasOwnProperty.call(this.layout, id);
     }
 
+    /**
+     * Forget every saved widget choice and come back up on the shipped
+     * defaults — the screen a profile would have had if nobody had arranged it.
+     *
+     * Defaults are resolved by `create()` against an empty saved layout, and
+     * only there, so this is a teardown and a rebuild rather than a patch.
+     * Rebuilding in creation order is what makes it come back the same: a
+     * member built before its lead still finds it, and a corner slot is only
+     * stepped over when something is genuinely already in it.
+     *
+     * Returns and emits three id lists, because a reset does not reach every
+     * widget the same way. `restored` came back on its defaults. `skipped` had
+     * no kind to rebuild from — an inline widget — and is still on screen
+     * where it was. `failed` is a builder that declined or threw on the way
+     * back up; its descriptor is queued, and it is off screen until something
+     * rebuilds it. Reporting them apart is the point: "reset" over a screen
+     * that visibly did not fully move is a lie either way.
+     */
+    resetLayout() {
+        const rebuildable = [];
+        const skipped = [];
+        for (const widget of this.widgets.values()) {
+            if (widget.kind && this.kinds.has(widget.kind)) {
+                rebuildable.push({
+                    id: widget.id,
+                    kind: widget.kind,
+                    params: widget.params,
+                    owner: widget.owner
+                });
+            } else {
+                skipped.push(widget);
+            }
+        }
+
+        // preserveGroups: the groups being torn down here are the ones this
+        // is about to rebuild. Letting each removal ungroup its members would
+        // be work done against a layout that is discarded a moment later.
+        for (const { id } of rebuildable) {
+            const widget = this.widgets.get(id);
+            if (widget) this._destroy(widget, { notify: false, preserveGroups: true });
+        }
+
+        this.layout = {};
+        this.grid.modules.get('core.storage')?.api?.set?.(WIDGET_LAYOUT_KEY, this.layout);
+        // A skipped widget is still on screen, so its entry has to be written
+        // back rather than dropped with the rest. Storage describes the screen;
+        // clearing an entry for something still sitting there would move it on
+        // the next restart, which is not what leaving it in place means.
+        for (const widget of skipped) this._persist(widget);
+
+        const restored = [];
+        const failed = [];
+        for (const descriptor of rebuildable) {
+            if (this.create(descriptor)) {
+                restored.push(descriptor.id);
+                continue;
+            }
+            // A builder can decline or throw for reasons that have nothing to
+            // do with layout — a module mid-reload, hardware that went away.
+            // The descriptor goes back on the pending queue, which is the same
+            // road an instance takes when its kind is registered later, so the
+            // owner's next registration brings it back on its own.
+            this.pendingWidgets.push(descriptor);
+            failed.push(descriptor.id);
+        }
+
+        const result = { restored, skipped: skipped.map((widget) => widget.id), failed };
+        this.grid.modules.emit?.('widget:layout-reset', result);
+        return result;
+    }
+
     _applyDescriptor(widget, descriptor) {
         // Persisted layout wins across full restarts. The captured descriptor
         // supplies the same fields when storage is unavailable during reload.
@@ -1161,10 +1233,18 @@ export class WidgetManager {
         if (widget.el.parentElement !== region) region.appendChild(widget.el);
     }
 
-    _isGroupable(widget) {
-        return !!widget && widget._options.groupable !== false
-            && widget._options.chrome === 'bare'
+    /**
+     * A circular control: no chrome of its own, docked by the corner model.
+     * This is what the launchers, chat bubble and microphone have in common,
+     * and what tells them apart from the panel widgets in Settings.
+     */
+    _isCircularControl(widget) {
+        return !!widget && widget._options.chrome === 'bare'
             && !!widget._options.cornerSnapping;
+    }
+
+    _isGroupable(widget) {
+        return this._isCircularControl(widget) && widget._options.groupable !== false;
     }
 
     _ensureGroupPosition(widget) {

@@ -92,6 +92,7 @@ removeWidget(id)
 setWidgetVisible(id, visible)
 toggleWidget(id)
 setWidgetPlacement(id, placement, order)
+resetWidgetLayout()                      // { restored, skipped, failed } id lists
 setWidgetPosition(id, x, y)
 setWidgetMovementLocked(id, locked)
 groupWidgets(sourceId, targetId)
@@ -232,22 +233,56 @@ Only the placement of a new window is chosen this way — a window the user has
 moved keeps its own coordinates.
 
 A `cornerSlot` default is right for a control that ships visible, because the
-slot it names is the slot it keeps. It is the wrong default for a family of
-controls that ship hidden: a slot is reserved by every instance that holds it,
-on screen or not, so a set of mostly-hidden launchers would leave the ones the
-user turns on separated by the gaps of the ones they did not. Give those a
+slot it names is the slot it keeps. It is the wrong default for a control that
+ships hidden: a slot is reserved by every instance that holds it, on screen or
+not, so a family of mostly-hidden launchers would leave the ones the user turns
+on separated by the gaps of the ones they did not. Give those a
 `defaultPlacement` region instead, where only visible widgets take up room, and
 keep `cornerSnapping` so any of them still docks into the corner model once
-dragged. `WindowLauncherWidgets` is the worked example.
+dragged.
+
+Defaults must not collide. Every circle that ships visible with a slot claims
+one index across the whole application — Chat, push-to-talk, Flatland,
+Feedback, and each window launcher — so a new one has to take a free index
+rather than a plausible-looking one. A default that lands on a taken slot is
+not an error; `create()` walks outward to the next open index, which quietly
+moves a control somewhere nobody chose. The full list of shipped slots is in
+[Window launchers](#window-launchers) below.
+
+A widget that ships as part of a group names `groupLeadId` instead of a slot.
+The two are exclusive: a member's own slot is honoured first and immediately
+takes it back out of the group. Members are positioned by their lead, so they
+reserve nothing.
 
 ## Window launchers
 
 `WindowLauncherWidgets` (`src/modules/core/ui/WindowLauncherWidgets.js`) is a
 round button for each of Grid's windows — Cyberdeck, Objects, Inventory,
 Network, Space Map, Web Browser, Help, Party, Friends, Console — plus one for
-Screen Share. Every one of them starts hidden and is turned on individually
-from Cyberdeck → Settings → Widgets, or hidden again from its right-click menu.
-Their shared home is the `top-left` region, in the order listed above.
+Screen Share. All eleven ship visible, docked, and partly grouped, and any of
+them can be hidden from its right-click menu or from Cyberdeck → Settings →
+Widgets and turned back on there.
+
+This is the arrangement they and the other circular controls start in:
+
+| Slot | Control |
+| --- | --- |
+| bottom-right, base | Chat |
+| bottom-right, vertical 1 | Push-to-talk |
+| bottom-right, vertical 2 | Inventory — leads Objects |
+| bottom-right, vertical 3 | Flatland — leads WebXR |
+| bottom-right, vertical 4 | Feedback |
+| bottom-right, horizontal 1 | Friends — leads Party |
+| bottom-right, horizontal 2 | Space Map |
+| bottom-right, horizontal 3 | Cyberdeck — leads Network and Web Browser |
+| top-right, base | Help |
+| top-right, vertical 1 | Screen Share |
+| bottom-left, base | Console, or the mobile keyboard where that is shown |
+
+Each launcher names its own starting position in `WINDOW_LAUNCHERS`: `slot` for
+a corner slot, or `groupUnder` for the launcher it stacks behind. Saved layout
+always wins over both, so an existing profile keeps whatever it was left in and
+only a screen nobody has arranged gets the table above.
 
 A launcher does not call its window's own toggle. It fires the same input
 action the window's keybind fires, through `core.input.api.triggerAction()`,
@@ -258,8 +293,9 @@ unavailable rather than looking live and doing nothing. Screen Share is the
 exception: it opens a new share rather than toggling one window, so it calls
 `core.desktops.api.openShare()` and reports a refusal as a notification.
 
-Adding a window to the rail is one entry in `WINDOW_LAUNCHERS` — a key, label,
-icon token, and the input action it fires.
+Adding a window is one entry in `WINDOW_LAUNCHERS` — a key, label, icon token,
+the input action it fires, and either the free corner slot it starts in or the
+launcher it starts grouped under.
 
 ## Circular widget groups
 
@@ -303,7 +339,33 @@ under `widgetLayout:v1`.
 Saved state wins over kind defaults and creation overrides. Removing an
 instance leaves this preference intact so recreating the same id restores its
 layout. Configurable live widgets appear automatically in
-Cyberdeck → Settings → Widgets.
+Cyberdeck → Settings → Widgets, in two lists: **Circle Buttons**, where each
+group lead is followed by the buttons stacked behind it, and **Panels** for
+everything with its own title bar. `listWidgets()` reports `circular` and
+`groupLeadId` so a pane can rebuild that shape without reaching into the
+manager.
+
+`resetWidgetLayout()` — Settings → Widgets → **Reset to Defaults** — discards
+the saved layout and comes back up on the shipped defaults. Because defaults
+are only ever resolved in `create()` against an empty saved layout, this
+destroys and rebuilds each instance in creation order rather than patching it.
+
+It returns, and emits as `widget:layout-reset`, three id lists, because a reset
+does not reach every widget the same way:
+
+| List | What happened | Where it is |
+| --- | --- | --- |
+| `restored` | Rebuilt against its kind's defaults. | Its default slot or group. |
+| `skipped` | Created inline, so no descriptor to rebuild from. | Still on screen, unmoved — and its saved entry is written back rather than cleared with the rest, so a restart does not move it either. |
+| `failed` | Its builder declined or threw on the way back up. | Off screen; the descriptor is queued in `pendingWidgets`, so the owner's next `registerKind` brings it back. |
+
+Report the last two apart. They look different on screen — one is still sitting
+there, the other is gone — and a flat "reset" over a screen that visibly did
+not fully move claims more than happened.
+
+The Cyberdeck listens for the event to re-render the pane: visibility,
+grouping, and placement all move at once, so the in-place checkbox sync is not
+enough.
 
 ## Ownership and hot reload
 

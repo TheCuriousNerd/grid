@@ -833,32 +833,53 @@ export function wouldStrandProtectedAction(input, code, action) {
 
 // --- Widgets ---
 
+/**
+ * Order the circular launchers by label, with each group's members folded in
+ * directly under their lead. Only the grouping is taken from the screen; the
+ * order is alphabetical on purpose, because a settings list is read by name,
+ * and ordering by corner slot would reshuffle the whole pane every time a
+ * button was dragged somewhere else.
+ *
+ * A member whose lead is not in this list — an unconfigurable one, or one
+ * whose module is unloaded — is listed on its own rather than dropped.
+ */
+function orderCircularWidgets(circles) {
+    const byId = new Map(circles.map((widget) => [widget.id, widget]));
+    const byLabel = (a, b) => a.label.localeCompare(b.label);
+    const membersByLead = new Map();
+    const leads = [];
+
+    for (const widget of circles) {
+        const lead = widget.groupLeadId ? byId.get(widget.groupLeadId) : null;
+        if (!lead || lead === widget) {
+            leads.push(widget);
+            continue;
+        }
+        if (!membersByLead.has(lead.id)) membersByLead.set(lead.id, []);
+        membersByLead.get(lead.id).push(widget);
+    }
+
+    return leads.sort(byLabel).flatMap((lead) => [
+        { widget: lead, lead: null },
+        ...(membersByLead.get(lead.id) || []).sort(byLabel)
+            .map((member) => ({ widget: member, lead }))
+    ]);
+}
+
 /** Visibility and screen placement for every configurable managed widget. */
 export function createWidgetsPane(grid) {
     const pane = document.createElement('div');
     pane.className = 'cyb-settings-pane';
 
-    const section = document.createElement('div');
-    section.className = 'cyb-settings-section';
-    const heading = document.createElement('div');
-    heading.className = 'cyb-settings-heading';
-    heading.textContent = 'Screen Widgets';
-    section.appendChild(heading);
-
     const ui = grid.modules.get('core.ui')?.api;
-    const widgets = (ui?.listWidgets?.() || [])
-        .filter((widget) => widget.configurable)
-        .sort((a, b) => a.label.localeCompare(b.label));
+    const widgets = (ui?.listWidgets?.() || []).filter((widget) => widget.configurable);
 
-    if (!widgets.length) {
-        const empty = document.createElement('div');
-        empty.className = 'cyb-mod-empty';
-        empty.textContent = 'No configurable widgets are available.';
-        section.appendChild(empty);
-    }
-
-    for (const widget of widgets) {
-        const row = settingRow(widget.label, widget.description || 'Managed screen widget');
+    const addRow = (section, widget, lead = null) => {
+        const description = lead
+            ? `Stacked behind ${lead.label}. ${widget.description || ''}`.trim()
+            : (widget.description || 'Managed screen widget');
+        const row = settingRow(widget.label, description);
+        if (lead) row.classList.add('cyb-settings-row--grouped');
 
         const placement = document.createElement('select');
         placement.className = 'cyb-settings-select';
@@ -890,9 +911,87 @@ export function createWidgetsPane(grid) {
 
         row.append(placement, box);
         section.appendChild(row);
+    };
+
+    const addSection = (title, description) => {
+        const section = document.createElement('div');
+        section.className = 'cyb-settings-section';
+        const heading = document.createElement('div');
+        heading.className = 'cyb-settings-heading';
+        heading.textContent = title;
+        section.appendChild(heading);
+        const desc = document.createElement('div');
+        desc.className = 'cyb-settings-description';
+        desc.textContent = description;
+        section.appendChild(desc);
+        pane.appendChild(section);
+        return section;
+    };
+
+    if (!widgets.length) {
+        const section = addSection('Screen Widgets', 'Visibility and placement for managed widgets.');
+        const empty = document.createElement('div');
+        empty.className = 'cyb-mod-empty';
+        empty.textContent = 'No configurable widgets are available.';
+        section.appendChild(empty);
     }
 
-    pane.appendChild(section);
+    // Two lists rather than one alphabet: the circular launchers behave as a
+    // family — same size, same corner model, stackable into each other — and
+    // reading them next to a minimap row taught nothing about either.
+    const circles = orderCircularWidgets(widgets.filter((widget) => widget.circular));
+    if (circles.length) {
+        const section = addSection(
+            'Circle Buttons',
+            'Round launchers docked around the screen corners. '
+            + 'Indented buttons are stacked behind the one above them.'
+        );
+        for (const { widget, lead } of circles) addRow(section, widget, lead);
+    }
+
+    const panels = widgets.filter((widget) => !widget.circular)
+        .sort((a, b) => a.label.localeCompare(b.label));
+    if (panels.length) {
+        const section = addSection(
+            'Panels',
+            'Widgets with their own title bar, docked into one of the six screen regions.'
+        );
+        for (const widget of panels) addRow(section, widget);
+    }
+
+    if (widgets.length && typeof ui?.resetWidgetLayout === 'function') {
+        const section = addSection(
+            'Layout',
+            'Positions, groups, and visibility are saved per profile as you arrange them.'
+        );
+        const row = settingRow(
+            'Reset widget layout',
+            'Puts every widget back where Grid ships it and discards your arrangement.'
+        );
+        const reset = document.createElement('button');
+        reset.type = 'button';
+        reset.className = 'cyb-btn cyb-btn-small cyb-widget-reset';
+        reset.textContent = 'Reset to Defaults';
+        reset.addEventListener('click', () => {
+            const { restored, skipped, failed } = ui.resetWidgetLayout();
+            // Two different kinds of not-reset, and they look different on
+            // screen: a skipped widget is still sitting where it was, while a
+            // failed one is gone until its owner rebuilds it. A flat "reset"
+            // would claim more than the screen shows in either case.
+            const notes = [
+                skipped?.length ? `${skipped.length} left in place` : null,
+                failed?.length ? `${failed.length} unavailable` : null
+            ].filter(Boolean);
+            grid.modules.get('core.ui')?.api?.showNotification?.(
+                notes.length
+                    ? `Widget layout reset (${restored.length} restored, ${notes.join(', ')})`
+                    : 'Widget layout reset to defaults',
+                2500
+            );
+        });
+        row.appendChild(reset);
+        section.appendChild(row);
+    }
 
     const hint = document.createElement('div');
     hint.className = 'cyb-hint';
@@ -1187,6 +1286,13 @@ export function ensureSettingsStyles() {
             border:1px solid transparent;
         }
         .cyb-settings-row-text { min-width:0;flex:1; }
+        /* A button stacked behind another reads as one: indented under its
+           lead, and dimmer, because that is how it sits on screen. */
+        .cyb-settings-row--grouped {
+            margin-left:18px;background:rgba(0,0,0,0.18);
+            border-left:2px solid rgba(255,255,255,0.12);
+            border-top-left-radius:0;border-bottom-left-radius:0;
+        }
         .cyb-settings-description {
             font-size:11px;line-height:1.45;color:rgba(255,255,255,0.55);margin-top:2px;
         }
@@ -1319,6 +1425,7 @@ export function ensureSettingsStyles() {
 
         .cyb-keybind-list { display:flex;flex-direction:column;gap:6px; }
         .cyb-keybind-reset { align-self:flex-start; }
+        .cyb-widget-reset { flex:0 0 auto; }
         .cyb-keybind-item {
             display:flex;align-items:center;gap:10px;padding:7px 10px;
             background:rgba(0,0,0,0.3);border-radius:8px;
