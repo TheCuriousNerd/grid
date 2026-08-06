@@ -1,13 +1,20 @@
 import {
     LAYER_HISTORY_VERSION,
+    canonicalize,
     collectAssetHashes,
     commitObject,
     compareTrees,
     encodeHistoryObject,
     entityObject,
+    hashCanonicalText,
     isHistoryHash,
     treeObject
 } from './LayerHistory.js';
+import {
+    PACKAGE_MAX_ASSET_BYTES,
+    normalizePackage,
+    packageManifest
+} from './LayerHistoryPackage.js';
 import {
     describeSerializedEntity,
     diffEntityObjects,
@@ -23,6 +30,30 @@ const DEFAULT_BRANCH = 'main';
 const BRANCH_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,63}$/;
 const MESSAGE_MAX_LENGTH = 512;
 const OBJECT_CACHE_LIMIT = 512;
+
+// Base64 without pulling in a dependency, and without blowing the argument
+// limit on a large asset the way String.fromCharCode(...bytes) would.
+function base64FromBytes(bytes) {
+    if (typeof Buffer !== 'undefined') return Buffer.from(bytes).toString('base64');
+    let binary = '';
+    const CHUNK = 0x8000;
+    for (let index = 0; index < bytes.length; index += CHUNK) {
+        binary += String.fromCharCode(...bytes.subarray(index, index + CHUNK));
+    }
+    return btoa(binary);
+}
+
+function bytesFromBase64(text) {
+    try {
+        if (typeof Buffer !== 'undefined') return new Uint8Array(Buffer.from(text, 'base64'));
+        const binary = atob(text);
+        const bytes = new Uint8Array(binary.length);
+        for (let index = 0; index < binary.length; index++) bytes[index] = binary.charCodeAt(index);
+        return bytes;
+    } catch {
+        return null;
+    }
+}
 
 /**
  * Content-addressed commit DAG for personal layers, stored in the existing blob
@@ -58,6 +89,10 @@ export class LayerHistoryStore {
         // rather than treat every history object as an orphan.
         this.unreadable = false;
         this._retain = new Set();
+        // commitHash -> the author's signature over that hash. Authorship has
+        // to be provable offline, and a commit cannot contain its own
+        // signature without changing the hash the signature covers.
+        this._signatures = new Map();
         this._writeQueue = Promise.resolve();
         this._objectCache = new Map();
         this._storedObjects = new Set();
@@ -65,6 +100,10 @@ export class LayerHistoryStore {
 
     _emptyRefs() {
         return { version: REFS_FILE_VERSION, layers: {} };
+    }
+
+    _crypto() {
+        return this.grid.modules.get('core.crypto')?.api || null;
     }
 
     _storage() {
@@ -86,6 +125,7 @@ export class LayerHistoryStore {
             loaded: this.loaded,
             unreadable: this.unreadable,
             retain: this._retain,
+            signatures: this._signatures,
             storedObjects: this._storedObjects
         };
     }
@@ -96,6 +136,9 @@ export class LayerHistoryStore {
         this.loaded = state.loaded === true;
         this.unreadable = state.unreadable === true;
         this._retain = state.retain instanceof Set ? new Set(state.retain) : new Set();
+        this._signatures = state.signatures instanceof Map
+            ? new Map(state.signatures)
+            : new Map();
         this._storedObjects = state.storedObjects instanceof Set
             ? new Set(state.storedObjects)
             : new Set();
@@ -116,6 +159,13 @@ export class LayerHistoryStore {
                 (Array.isArray(stored?.retain) ? stored.retain : [])
                     .map((entry) => String(entry?.hash || '').toLowerCase())
                     .filter((hash) => isHistoryHash(hash))
+            );
+            this._signatures = new Map(
+                Object.entries(stored?.signatures || {})
+                    .filter(([hash, signature]) => isHistoryHash(hash)
+                        && typeof signature === 'string'
+                        && /^[0-9a-f]+$/i.test(signature))
+                    .map(([hash, signature]) => [hash, signature.toLowerCase()])
             );
             this.loaded = true;
             this.unreadable = false;
@@ -155,11 +205,42 @@ export class LayerHistoryStore {
         // reader never has to guess whether `branch` is stale or absent.
         const detached = entry.detached === true || typeof entry.branch !== 'string';
         const branch = detached ? null : entry.branch;
+        const lineage = {
+            upstream: this._normalizeUpstream(entry.upstream),
+            remap: this._normalizeRemap(entry.remap)
+        };
         if (!detached && !BRANCH_NAME_RE.test(branch)) {
-            return { head, branch: null, detached: true, branches };
+            return { head, branch: null, detached: true, branches, ...lineage };
         }
         if (!detached && !branches[branch]) branches[branch] = head;
-        return { head, branch, detached, branches };
+        return { head, branch, detached, branches, ...lineage };
+    }
+
+    // Where a forked layer came from. Kept so a later merge can find the
+    // common ancestor rather than guessing from names.
+    _normalizeUpstream(value) {
+        if (!value || typeof value !== 'object') return null;
+        const ownerPublicKey = typeof value.ownerPublicKey === 'string' && value.ownerPublicKey
+            ? value.ownerPublicKey
+            : null;
+        if (!ownerPublicKey) return null;
+        return {
+            ownerPublicKey,
+            layerId: Number.isSafeInteger(value.layerId) ? value.layerId : null,
+            commit: isHistoryHash(value.commit) ? value.commit : null
+        };
+    }
+
+    // Original entity id -> the id this layer had to give it. Only actual live
+    // collisions are ever remapped, and the table is what lets a merge
+    // translate back into the ID space both sides share.
+    _normalizeRemap(value) {
+        if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+        const remap = {};
+        for (const [from, to] of Object.entries(value)) {
+            if (typeof from === 'string' && from && typeof to === 'string' && to) remap[from] = to;
+        }
+        return Object.keys(remap).length ? remap : null;
     }
 
     getLayerRefs(layerId) {
@@ -169,7 +250,9 @@ export class LayerHistoryStore {
             head: entry.head,
             branch: entry.branch,
             detached: entry.detached === true,
-            branches: { ...entry.branches }
+            branches: { ...entry.branches },
+            upstream: entry.upstream ? { ...entry.upstream } : null,
+            remap: entry.remap ? { ...entry.remap } : null
         };
     }
 
@@ -347,13 +430,17 @@ export class LayerHistoryStore {
             head: commitEncoded.hash,
             branch,
             detached: previous?.detached === true,
-            branches
+            branches,
+            upstream: previousEntry?.upstream || null,
+            remap: previousEntry?.remap || null
         };
         this._retain = new Set(previousRetain);
         this._retain.add(commitEncoded.hash);
         this._retain.add(treeEncoded.hash);
         for (const hash of Object.values(entities)) this._retain.add(hash);
         for (const hash of assetHashes) this._retain.add(hash);
+        const signature = await this._signCommit(commitEncoded.hash, authorPublicKey);
+        if (signature) this._signatures.set(commitEncoded.hash, signature);
 
         try {
             await this._persistRefs();
@@ -361,6 +448,7 @@ export class LayerHistoryStore {
             if (previousEntry) this.refs.layers[layerId] = previousEntry;
             else delete this.refs.layers[layerId];
             this._retain = previousRetain;
+            this._signatures.delete(commitEncoded.hash);
             throw error;
         }
 
@@ -372,6 +460,44 @@ export class LayerHistoryStore {
             tree: treeEncoded.hash,
             changes: compareTrees(parentTree, tree)
         };
+    }
+
+    // The author's signature over the commit's own hash. Not stored inside the
+    // commit: a signature over bytes cannot live in those bytes. Signing is
+    // best effort locally — an identity-less runtime still gets history — but
+    // an unsigned commit cannot be packaged, because nothing would prove who
+    // wrote it.
+    async _signCommit(commitHash, authorPublicKey) {
+        const crypto = this._crypto();
+        if (!crypto?.sign || !authorPublicKey) return null;
+        try {
+            const signed = await crypto.sign(commitHash);
+            if (signed?.signer !== authorPublicKey || typeof signed.signature !== 'string') {
+                return null;
+            }
+            return signed.signature.toLowerCase();
+        } catch (error) {
+            console.warn('[Spaces] Could not sign a layer history commit:', error);
+            return null;
+        }
+    }
+
+    async verifyCommitSignature(commitHash, signature, authorPublicKey) {
+        const crypto = this._crypto();
+        if (!crypto?.verify || !signature || !authorPublicKey) return false;
+        try {
+            return await crypto.verify({
+                data: commitHash,
+                signature,
+                signer: authorPublicKey
+            }) === true;
+        } catch {
+            return false;
+        }
+    }
+
+    getCommitSignature(commitHash) {
+        return this._signatures.get(commitHash) || null;
     }
 
     _normalizeAuthors(authors) {
@@ -397,7 +523,8 @@ export class LayerHistoryStore {
             // server, which unions every persisted document before deleting
             // anything — retains exactly the sha256-shaped `hash` fields it
             // finds in stored JSON.
-            retain: [...this._retain].sort().map((hash) => ({ hash }))
+            retain: [...this._retain].sort().map((hash) => ({ hash })),
+            signatures: Object.fromEntries([...this._signatures].sort())
         };
         const result = await storage.saveFile(this.filename(), payload);
         if (result?.error) throw new Error(result.error);
@@ -568,24 +695,434 @@ export class LayerHistoryStore {
         };
     }
 
+    // --- branches ---------------------------------------------------------
+
+    static isValidBranchName(name) {
+        return typeof name === 'string' && BRANCH_NAME_RE.test(name);
+    }
+
+    // Every ref mutation goes through the same write queue as commits, so a
+    // branch move can never interleave with a commit's ref advance.
+    _queueRefMutation(work) {
+        const run = async () => {
+            if (!this.loaded && !this.unreadable) await this.load();
+            if (this.unreadable) {
+                throw new Error('Layer history could not be read; refusing to overwrite it');
+            }
+            return await work();
+        };
+        const pending = this._writeQueue.then(run, run);
+        this._writeQueue = pending.then(() => {}, () => {});
+        return pending;
+    }
+
+    async _mutateRefs(layerId, mutate) {
+        const previousEntry = this.refs.layers[layerId];
+        const previousRetain = this._retain;
+        const previousSignatures = this._signatures;
+        const next = mutate(previousEntry ? { ...previousEntry } : null);
+        if (!next) return false;
+
+        this.refs.layers[layerId] = next;
+        try {
+            // A ref that no longer points at a commit is what makes objects
+            // collectible, so retention is recomputed rather than only added to.
+            this._retain = await this._collectReachable();
+            this._signatures = new Map(
+                [...previousSignatures].filter(([hash]) => this._retain.has(hash))
+            );
+            await this._persistRefs();
+        } catch (error) {
+            if (previousEntry) this.refs.layers[layerId] = previousEntry;
+            else delete this.refs.layers[layerId];
+            this._retain = previousRetain;
+            this._signatures = previousSignatures;
+            throw error;
+        }
+        return true;
+    }
+
+    createBranch(layerId, name, fromCommit = null) {
+        return this._queueRefMutation(async () => {
+            if (!LayerHistoryStore.isValidBranchName(name)) {
+                throw new Error(`'${name}' is not a valid branch name`);
+            }
+            const entry = this.getLayerRefs(layerId);
+            if (!entry?.head) throw new Error('This layer has no history to branch from');
+            if (entry.branches[name]) throw new Error(`Branch '${name}' already exists`);
+
+            const target = fromCommit || entry.head;
+            if (!await this.readCommit(target)) {
+                throw new Error(`Commit ${target} is missing or unreadable`);
+            }
+            return await this._mutateRefs(layerId, (current) => ({
+                ...current,
+                branches: { ...current.branches, [name]: target }
+            }));
+        });
+    }
+
+    deleteBranch(layerId, name) {
+        return this._queueRefMutation(async () => {
+            const entry = this.getLayerRefs(layerId);
+            if (!entry?.branches?.[name]) return false;
+            if (entry.branch === name) {
+                throw new Error(`Branch '${name}' is checked out`);
+            }
+            return await this._mutateRefs(layerId, (current) => {
+                const branches = { ...current.branches };
+                delete branches[name];
+                return { ...current, branches };
+            });
+        });
+    }
+
+    // Move head. The world itself is replaced by the caller through the
+    // authoritative restore path; this only records where the layer now is.
+    setHead(layerId, { commit, branch = null }) {
+        return this._queueRefMutation(async () => {
+            if (!isHistoryHash(commit)) throw new Error('A commit hash is required');
+            if (branch !== null && !LayerHistoryStore.isValidBranchName(branch)) {
+                throw new Error(`'${branch}' is not a valid branch name`);
+            }
+            return await this._mutateRefs(layerId, (current) => {
+                if (!current) return null;
+                const branches = { ...current.branches };
+                if (branch) branches[branch] = commit;
+                return { ...current, head: commit, branch, detached: branch === null, branches };
+            });
+        });
+    }
+
+    // Record where a layer came from, for a fork that had to write its own
+    // root commit because some IDs collided and had to be remapped.
+    setLineage(layerId, { upstream = null, remap = null }) {
+        return this._queueRefMutation(async () => await this._mutateRefs(layerId, (current) => (
+            current
+                ? {
+                    ...current,
+                    upstream: this._normalizeUpstream(upstream),
+                    remap: this._normalizeRemap(remap)
+                }
+                : null
+        )));
+    }
+
+    // Start a layer's history at an existing commit — the fork case. The
+    // upstream record and the remap table are the lineage a later merge needs.
+    adoptHistory(layerId, { commit, branch = DEFAULT_BRANCH, upstream = null, remap = null }) {
+        return this._queueRefMutation(async () => {
+            if (!await this.readCommit(commit)) {
+                throw new Error(`Commit ${commit} is missing or unreadable`);
+            }
+            return await this._mutateRefs(layerId, () => ({
+                head: commit,
+                branch,
+                detached: false,
+                branches: { [branch]: commit },
+                upstream: this._normalizeUpstream(upstream),
+                remap: this._normalizeRemap(remap)
+            }));
+        });
+    }
+
+    // --- packaging --------------------------------------------------------
+
+    // Every object a set of commits reaches, as canonical text keyed by hash,
+    // plus the asset hashes those objects reference.
+    async _collectPackageObjects(commitHashes) {
+        const objects = {};
+        const assets = new Set();
+        for (const commitHash of commitHashes) {
+            const commitText = await this._readObjectText(commitHash);
+            const commit = await this.readObject(commitHash);
+            if (!commitText || !commit) throw new Error(`Commit ${commitHash} is unreadable`);
+            objects[commitHash] = commitText;
+
+            const treeText = await this._readObjectText(commit.tree);
+            const tree = await this.readObject(commit.tree);
+            if (!treeText || !tree) throw new Error(`Tree ${commit.tree} is unreadable`);
+            objects[commit.tree] = treeText;
+            collectAssetHashes(tree.components ?? [], assets);
+
+            for (const entityHash of Object.values(tree.entities || {})) {
+                if (objects[entityHash]) continue;
+                const entityText = await this._readObjectText(entityHash);
+                const entity = await this.readObject(entityHash);
+                if (!entityText || !entity) throw new Error(`Object ${entityHash} is unreadable`);
+                objects[entityHash] = entityText;
+                collectAssetHashes(entity, assets);
+            }
+        }
+        return { objects, assets };
+    }
+
+    // Canonical bytes for a stored object. Re-encoding the parsed value is
+    // exact by construction: canonical form is a fixed point.
+    async _readObjectText(hash) {
+        const value = await this.readObject(hash);
+        return value === null ? null : canonicalize(value);
+    }
+
+    /**
+     * The commits between an exclusive base and an inclusive tip, following
+     * first parents. Without a base this is the whole chain.
+     */
+    async commitRange(head, baseCommit = null, { limit = 500 } = {}) {
+        const range = [];
+        const seen = new Set();
+        let hash = head;
+        while (hash && !seen.has(hash) && range.length < limit) {
+            if (baseCommit && hash === baseCommit) break;
+            seen.add(hash);
+            const commit = await this.readObject(hash);
+            if (!commit) break;
+            range.push(hash);
+            hash = Array.isArray(commit.parents) ? commit.parents[0] : null;
+        }
+        return range;
+    }
+
+    /**
+     * Build a portable package for a commit range.
+     *
+     * Refuses to export a commit whose author signature is missing: without it
+     * the receiver has a content hash and a name, which together prove nothing
+     * about who wrote the commit.
+     */
+    async exportPackage({
+        layerId = null,
+        head,
+        baseCommit = null,
+        label = '',
+        exportedAt = Date.now(),
+        embedAssets = true,
+        maxAssetBytes = PACKAGE_MAX_ASSET_BYTES,
+        ownerPublicKey = null
+    }) {
+        const commits = await this.commitRange(head, baseCommit);
+        if (!commits.length) throw new Error('There is nothing to package');
+
+        const { objects, assets } = await this._collectPackageObjects(commits);
+
+        const signatures = {};
+        for (const commitHash of commits) {
+            const signature = this._signatures.get(commitHash);
+            if (!signature) {
+                throw new Error(
+                    `Commit ${commitHash.slice(0, 8)} is unsigned and cannot be packaged`
+                );
+            }
+            signatures[commitHash] = signature;
+        }
+
+        const packagedAssets = [];
+        let embeddedBytes = 0;
+        const storage = this._storage();
+        for (const hash of [...assets].sort()) {
+            let bytes = null;
+            let size = null;
+            if (embedAssets && storage?.loadBlob) {
+                try {
+                    const blob = await storage.loadBlob(hash);
+                    if (blob) {
+                        const buffer = new Uint8Array(await blob.arrayBuffer());
+                        size = buffer.byteLength;
+                        // Base64 grows by a third; budget against the encoded
+                        // size, which is what actually lands in the file.
+                        if (embeddedBytes + Math.ceil(size * 4 / 3) <= maxAssetBytes) {
+                            bytes = base64FromBytes(buffer);
+                            embeddedBytes += bytes.length;
+                        }
+                    }
+                } catch (error) {
+                    console.warn(`[Spaces] Could not embed asset ${hash}:`, error);
+                }
+            }
+            packagedAssets.push({ hash, bytes, size });
+        }
+
+        const manifest = packageManifest({
+            head,
+            commits,
+            baseCommit,
+            sourceOwnerPublicKey: ownerPublicKey,
+            sourceLayerId: layerId,
+            exportedAt,
+            label
+        });
+
+        let envelopeSignature = null;
+        const crypto = this._crypto();
+        if (crypto?.sign) {
+            try {
+                const signed = await crypto.sign(manifest);
+                if (signed?.signature && signed.signer) {
+                    envelopeSignature = { signature: signed.signature, signer: signed.signer };
+                }
+            } catch (error) {
+                console.warn('[Spaces] Could not sign the history package envelope:', error);
+            }
+        }
+
+        return {
+            manifest,
+            objects,
+            signatures,
+            assets: packagedAssets,
+            envelopeSignature
+        };
+    }
+
+    /**
+     * Verify and store a package's objects.
+     *
+     * Three checks, in order, all fail-closed:
+     *   1. Every object's bytes hash to the key it is filed under, so nothing
+     *      can be smuggled in under an innocent hash.
+     *   2. Every commit carries a signature by the key the commit itself names
+     *      as its author. This is the authorship proof; the envelope signature
+     *      only says who sent the file.
+     *   3. The manifest's commit list matches what the objects actually
+     *      contain, so the file cannot understate what it carries.
+     *
+     * Nothing is written until all of them pass.
+     */
+    async importPackage(rawPackage) {
+        const parsed = normalizePackage(rawPackage);
+        if (!parsed) throw new Error('This is not a valid layer history package');
+
+        for (const [hash, text] of Object.entries(parsed.objects)) {
+            if (await hashCanonicalText(text) !== hash) {
+                throw new Error(`Package object ${hash.slice(0, 8)} does not match its hash`);
+            }
+        }
+
+        const commits = new Map();
+        for (const commitHash of parsed.manifest.commits) {
+            const text = parsed.objects[commitHash];
+            if (!text) throw new Error(`Package is missing commit ${commitHash.slice(0, 8)}`);
+            let commit;
+            try {
+                commit = JSON.parse(text);
+            } catch {
+                throw new Error(`Package commit ${commitHash.slice(0, 8)} is malformed`);
+            }
+            if (!isHistoryHash(commit?.tree) || !parsed.objects[commit.tree]) {
+                throw new Error(`Package commit ${commitHash.slice(0, 8)} is missing its tree`);
+            }
+            const signature = parsed.signatures[commitHash];
+            const verified = await this.verifyCommitSignature(
+                commitHash, signature, commit.authorPublicKey
+            );
+            if (!verified) {
+                throw new Error(
+                    `Commit ${commitHash.slice(0, 8)} is not signed by the author it names`
+                );
+            }
+            commits.set(commitHash, commit);
+        }
+
+        const tree = await this._verifyPackageTrees(parsed, commits);
+
+        // Everything checked out; now write.
+        for (const [hash, text] of Object.entries(parsed.objects)) {
+            await this._storeEncoded({ hash, text, value: JSON.parse(text) });
+        }
+        for (const [hash, signature] of Object.entries(parsed.signatures)) {
+            this._signatures.set(hash, signature);
+        }
+
+        const missingAssets = [];
+        for (const asset of parsed.assets) {
+            if (!asset.bytes) {
+                missingAssets.push(asset.hash);
+                continue;
+            }
+            const stored = await this._storeAssetBytes(asset);
+            if (!stored) missingAssets.push(asset.hash);
+        }
+
+        return {
+            manifest: parsed.manifest,
+            head: parsed.manifest.head,
+            commits: [...commits.keys()],
+            objectCount: Object.keys(parsed.objects).length,
+            entityCount: Object.keys(tree?.entities || {}).length,
+            missingAssets,
+            envelopeSignature: parsed.envelopeSignature
+        };
+    }
+
+    async _verifyPackageTrees(parsed, commits) {
+        let headTree = null;
+        for (const [commitHash, commit] of commits) {
+            let tree;
+            try {
+                tree = JSON.parse(parsed.objects[commit.tree]);
+            } catch {
+                throw new Error(`Package tree for ${commitHash.slice(0, 8)} is malformed`);
+            }
+            for (const entityHash of Object.values(tree?.entities || {})) {
+                if (!parsed.objects[entityHash]) {
+                    throw new Error(
+                        `Package is missing object ${String(entityHash).slice(0, 8)}`
+                    );
+                }
+            }
+            if (commitHash === parsed.manifest.head) headTree = tree;
+        }
+        return headTree;
+    }
+
+    // Bytes go through the ordinary blob upload, which verifies them against
+    // the hash they claim. A package cannot introduce bytes that lie about
+    // what they are, so no package-specific transfer capability is needed.
+    async _storeAssetBytes(asset) {
+        const storage = this._storage();
+        if (!storage?.saveBlob) return false;
+        try {
+            if (await storage.hasBlob?.(asset.hash)) return true;
+            const bytes = bytesFromBase64(asset.bytes);
+            if (!bytes) return false;
+            const saved = await storage.saveBlob(
+                asset.hash,
+                new Blob([bytes], { type: 'application/octet-stream' }),
+                { name: asset.hash }
+            );
+            return saved !== false;
+        } catch (error) {
+            console.warn(`[Spaces] Could not store packaged asset ${asset.hash}:`, error);
+            return false;
+        }
+    }
+
     // --- retention --------------------------------------------------------
 
     // Forget one layer's history (layer deletion). Everything only that layer
     // referenced becomes collectible; anything another layer shares stays.
-    async dropLayer(layerId) {
-        if (!this.refs.layers?.[layerId]) return false;
-        const previousEntry = this.refs.layers[layerId];
-        const previousRetain = this._retain;
-        delete this.refs.layers[layerId];
-        try {
-            this._retain = await this._collectReachable();
-            await this._persistRefs();
-        } catch (error) {
-            this.refs.layers[layerId] = previousEntry;
-            this._retain = previousRetain;
-            throw error;
-        }
-        return true;
+    dropLayer(layerId) {
+        if (!this.refs.layers?.[layerId]) return Promise.resolve(false);
+        return this._queueRefMutation(async () => {
+            const previousEntry = this.refs.layers[layerId];
+            if (!previousEntry) return false;
+            const previousRetain = this._retain;
+            const previousSignatures = this._signatures;
+            delete this.refs.layers[layerId];
+            try {
+                this._retain = await this._collectReachable();
+                this._signatures = new Map(
+                    [...previousSignatures].filter(([hash]) => this._retain.has(hash))
+                );
+                await this._persistRefs();
+            } catch (error) {
+                this.refs.layers[layerId] = previousEntry;
+                this._retain = previousRetain;
+                this._signatures = previousSignatures;
+                throw error;
+            }
+            return true;
+        });
     }
 
     // Full reachability walk: refs -> commits -> trees -> entity blobs ->
