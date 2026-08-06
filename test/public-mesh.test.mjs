@@ -435,6 +435,52 @@ test('private and unroutable endpoints are refused on the public path', async (t
     }
 });
 
+// The raw-IP path deliberately accepts a self-signed certificate and leans on
+// the Grid identity proof instead. The DNS path must NOT inherit that
+// leniency: a hostname is exactly the case a public CA can vouch for, and
+// accepting an untrusted certificate there would hand a network attacker the
+// TLS layer before the application handshake ever runs.
+// Driven at _openTlsSocket rather than through connect(), because the
+// resolver correctly refuses to point a DNS name at a private address — so
+// the only way to reach this branch with a real listener is to hand it the
+// pinned endpoint directly. The property under test is the TLS branch, not
+// the resolver: a DNS endpoint must validate against the public trust store.
+test('a DNS endpoint requires a publicly trusted certificate', async (t) => {
+    const listener = await createMesh(t, { machineId: 'srv-a', port: 3121 });
+    const dialer = await createMesh(t, { machineId: 'srv-b', port: 3122 });
+    const { port } = await listener.mesh.configure({ enabled: true, port: 0 });
+
+    const dnsEndpoint = {
+        input: `grid.example.com:${port}`,
+        kind: 'dns',
+        hostname: 'grid.example.com',
+        port,
+        explicitPort: true,
+        display: `grid.example.com:${port}`,
+        mode: 'public',
+        addresses: ['127.0.0.1'],
+        pinnedAddress: '127.0.0.1'
+    };
+    await assert.rejects(
+        dialer.mesh._openTlsSocket(dnsEndpoint),
+        (error) => {
+            assert.ok(error instanceof PublicMeshError);
+            assert.match(error.message, /certificate|TLS/i);
+            return true;
+        },
+        'a self-signed certificate must not satisfy a DNS endpoint'
+    );
+    assert.equal(listener.mesh.authenticatedByKey.size, 0);
+
+    // The same listener and the same certificate ARE acceptable for a raw-IP
+    // endpoint, where the Grid identity proof carries authentication instead.
+    const ipEndpoint = { ...dnsEndpoint, kind: 'ipv4', hostname: '127.0.0.1', display: `127.0.0.1:${port}` };
+    const opened = await dialer.mesh._openTlsSocket(ipEndpoint);
+    assert.equal(opened.webpki, false);
+    assert.match(opened.observedTlsFingerprint, /^[0-9a-f]{64}$/);
+    opened.ws.close();
+});
+
 test('a DNS endpoint whose answers are not all public never dials', async (t) => {
     const dialer = await createMesh(t, { machineId: 'srv-b', port: 3122 });
     await assert.rejects(
