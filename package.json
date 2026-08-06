@@ -1,7 +1,7 @@
 {
     "name": "grid",
     "private": true,
-    "version": "0.0.4",
+    "version": "0.0.5",
     "type": "module",
     "main": "electron/main.js",
     "description": "Grid Zero",
