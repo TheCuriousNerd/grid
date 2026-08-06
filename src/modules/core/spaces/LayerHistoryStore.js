@@ -8,6 +8,12 @@ import {
     isHistoryHash,
     treeObject
 } from './LayerHistory.js';
+import {
+    describeSerializedEntity,
+    diffEntityObjects,
+    diffLayerInfo,
+    diffSpaceComponents
+} from './LayerHistoryDiff.js';
 
 // Per-identity refs document. Blob bytes are shared by every profile on this
 // origin; refs are not.
@@ -226,6 +232,45 @@ export class LayerHistoryStore {
     // --- commits ----------------------------------------------------------
 
     /**
+     * Hash a world snapshot into a tree without writing anything.
+     *
+     * A commit needs this to know what to store; a diff of the live world
+     * against a commit needs the same tree and must not have the side effect
+     * of recording one.
+     */
+    async buildTree(snapshot, layerInfo = null) {
+        const entities = {};
+        const assetHashes = new Set();
+        const pendingWrites = [];
+        for (const serialized of snapshot?.entities || []) {
+            if (!serialized?.id) continue;
+            const object = entityObject(serialized);
+            const { text, hash } = await encodeHistoryObject(object);
+            entities[serialized.id] = hash;
+            collectAssetHashes(object, assetHashes);
+            // Cached, not stored. A diff of the live world against a commit
+            // reads objects out of the tree it just built, and those bytes are
+            // only in the blob store if some commit already contained them.
+            this._cacheObject(hash, object);
+            if (!this._storedObjects.has(hash)) pendingWrites.push({ text, hash, value: object });
+        }
+        collectAssetHashes(snapshot?.components ?? [], assetHashes);
+
+        const tree = treeObject({
+            layerInfo,
+            components: snapshot?.components ?? [],
+            entities
+        });
+        return {
+            tree,
+            treeEncoded: await encodeHistoryObject(tree),
+            entities,
+            assetHashes,
+            pendingWrites
+        };
+    }
+
+    /**
      * Record one commit for a layer.
      *
      * `snapshot`, `worldRevision`, and `authors` must already be a single
@@ -260,25 +305,8 @@ export class LayerHistoryStore {
             throw new Error('Layer history could not be read; refusing to overwrite it');
         }
 
-        const entities = {};
-        const assetHashes = new Set();
-        const pendingWrites = [];
-        for (const serialized of snapshot?.entities || []) {
-            if (!serialized?.id) continue;
-            const object = entityObject(serialized);
-            const { text, hash } = await encodeHistoryObject(object);
-            entities[serialized.id] = hash;
-            collectAssetHashes(object, assetHashes);
-            if (!this._storedObjects.has(hash)) pendingWrites.push({ text, hash, value: object });
-        }
-        collectAssetHashes(snapshot?.components ?? [], assetHashes);
-
-        const tree = treeObject({
-            layerInfo,
-            components: snapshot?.components ?? [],
-            entities
-        });
-        const treeEncoded = await encodeHistoryObject(tree);
+        const { tree, treeEncoded, entities, assetHashes, pendingWrites } =
+            await this.buildTree(snapshot, layerInfo);
 
         const previous = this.getLayerRefs(layerId);
         const parentCommit = previous?.head ? await this.readObject(previous.head) : null;
@@ -415,6 +443,98 @@ export class LayerHistoryStore {
         const parentCommit = parentHash ? await this.readObject(parentHash) : null;
         const parentTree = parentCommit?.tree ? await this.readObject(parentCommit.tree) : null;
         return compareTrees(parentTree, tree);
+    }
+
+    // The stored form of one object at one commit, or null when that commit
+    // did not contain it.
+    async readEntityAt(commitHash, entityId) {
+        const commit = await this.readCommit(commitHash);
+        const tree = commit ? await this.readObject(commit.tree) : null;
+        const hash = tree?.entities?.[entityId];
+        return hash ? await this.readObject(hash) : null;
+    }
+
+    /**
+     * Semantic diff between two trees: what changed about each object, not
+     * which bytes differ. Only the entity blobs whose hashes differ are read,
+     * so the cost is proportional to the change, not to the world.
+     */
+    async diffTrees(baseTree, nextTree) {
+        const changes = compareTrees(baseTree, nextTree);
+        const objects = [];
+
+        for (const id of changes.added) {
+            const after = await this.readObject(nextTree?.entities?.[id]);
+            if (!after) continue;
+            objects.push({ ...describeSerializedEntity(after), status: 'added', changes: [] });
+        }
+        for (const id of changes.removed) {
+            const before = await this.readObject(baseTree?.entities?.[id]);
+            if (!before) continue;
+            objects.push({ ...describeSerializedEntity(before), status: 'removed', changes: [] });
+        }
+        for (const id of changes.changed) {
+            const before = await this.readObject(baseTree?.entities?.[id]);
+            const after = await this.readObject(nextTree?.entities?.[id]);
+            if (!before || !after) continue;
+            objects.push({
+                ...describeSerializedEntity(after),
+                status: 'changed',
+                changes: diffEntityObjects(before, after)
+            });
+        }
+
+        objects.sort((a, b) => (a.name || '').localeCompare(b.name || '') || a.id.localeCompare(b.id));
+        return {
+            objects,
+            spaceComponents: changes.componentsChanged
+                ? diffSpaceComponents(baseTree?.components, nextTree?.components)
+                : [],
+            layerInfo: changes.layerInfoChanged
+                ? diffLayerInfo(baseTree?.layerInfo, nextTree?.layerInfo)
+                : []
+        };
+    }
+
+    // What one commit introduced, relative to its first parent.
+    async diffCommit(commitHash, baseHash = undefined) {
+        const commit = await this.readCommit(commitHash);
+        if (!commit) return null;
+        const nextTree = await this.readObject(commit.tree);
+        if (!nextTree) return null;
+
+        const parentHash = baseHash === undefined
+            ? (Array.isArray(commit.parents) ? commit.parents[0] : null)
+            : baseHash;
+        const parentCommit = parentHash ? await this.readCommit(parentHash) : null;
+        const baseTree = parentCommit ? await this.readObject(parentCommit.tree) : null;
+
+        return {
+            base: parentCommit?.hash || null,
+            commit: commitHash,
+            ...(await this.diffTrees(baseTree, nextTree))
+        };
+    }
+
+    /**
+     * What applying a commit to the world described by `snapshot` would do.
+     *
+     * Read in that direction on purpose: `added` are objects the commit would
+     * bring back, `removed` are ones it would delete, `changed` are ones it
+     * would overwrite. That is the wording a review checkbox needs.
+     */
+    async diffSnapshotToCommit(snapshot, layerInfo, commitHash) {
+        const commit = await this.readCommit(commitHash);
+        if (!commit) return null;
+        const nextTree = await this.readObject(commit.tree);
+        if (!nextTree) return null;
+        const { tree: liveTree } = await this.buildTree(snapshot, layerInfo);
+
+        return {
+            base: null,
+            commit: commitHash,
+            ...(await this.diffTrees(liveTree, nextTree))
+        };
     }
 
     /**

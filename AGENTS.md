@@ -479,10 +479,11 @@ owner-authoritative: only the active personal-layer owner with
 Personal layers keep a durable commit history: a content-addressed DAG of
 entity/tree/commit objects in the existing blob store, with per-identity refs in
 `layer_history_<key16>.json`. See
-[`docs/LAYER_SOURCE_CONTROL.md`](./docs/LAYER_SOURCE_CONTROL.md) — phase 1
-(commits, attribution, browsing, whole-world revert) is implemented; diff, fork,
-branch, merge, packaging, and Prefab parity are still design. Invariants that
-must not be relaxed:
+[`docs/LAYER_SOURCE_CONTROL.md`](./docs/LAYER_SOURCE_CONTROL.md) — phases 1-2
+(commits, attribution, browsing, semantic diffs, selective apply, per-object and
+per-component revert, whole-world revert) are implemented; fork, branch, merge,
+packaging, and Prefab parity are still design. Invariants that must not be
+relaxed:
 
 - `spaces/LayerHistory.js` decides which bytes are hashed. It canonicalizes the
   **complete persisted authored payload**; `_entityPropertyPatch` is a
@@ -501,6 +502,10 @@ must not be relaxed:
   and refuses when a committed object is live in another layer instead of
   remapping its ID — remapping would destroy the lineage that later fork/merge
   work depends on.
+- Applying part of a commit is per-object: each object goes out as an ordinary
+  signed `layer-entity` delta, never as a whole-world replacement, and is
+  *replaced* (remove + spawn with the stored record) rather than
+  property-patched, so the complete authored payload comes back.
 - The refs document's `retain` list is the GC root, because blob GC harvests
   `hash` fields from persisted documents and nothing else references a history
   object. `core.spaces` also contributes a `files:gc-keep` handler that returns
@@ -1349,6 +1354,7 @@ Choose tests based on the changed surface, and report what was not exercised.
 | Prefabs | `npm run test:prefabs`; detached/linked/nested/variant placement, explicit references, limits, atomic rollback/reconciliation, undo, legacy projection, and recursive asset retention |
 | Portable world saves/layers | `npm run test:spaces`; `.grid-save` version/size/preview rejection, independent import, owner-only atomic restore, and active/visible/background layer-runtime boundaries |
 | Layer history/commits | `npm run test:spaces` and `npm run test:storage`; canonical round trip, unchanged-object dedupe, owner-only commit/revert, visitor attribution, signed replacement on revert, and blob GC retaining every reachable history object |
+| Layer history diff/apply | `npm run test:spaces`; component matching by stable id, live-direction diffs, selective apply as per-object signed deltas, complete authored payload on restore, and per-component revert leaving the rest of the object alone |
 | Cameras/animation/timelines | `npm run test:cinematics`; activate/consent, blend, scrub/restore, reverse/loop/seek, missing-target fallback |
 | Navigation/AI | `npm run test:navigation` and `npm run test:physics`; rebuild/cancel, path invalidation, agent budgets, authority fail-closed |
 | Audio/rendering/World UI | `npm run test:rendering`; accessibility fallbacks, renderer/audio budgets, focus/navigation, dependency reload and cleanup |

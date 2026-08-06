@@ -1,3 +1,8 @@
+import {
+    formatDiffValue,
+    summarizeObjectDiff
+} from '../spaces/LayerHistoryDiff.js';
+
 /**
  * LayerHistoryWindow - the managed 'layer-history' window.
  *
@@ -74,6 +79,8 @@ export class LayerHistoryWindow {
         for (const event of [
             'layer-history:committed',
             'layer-history:restored',
+            'layer-history:objects-applied',
+            'layer-history:component-restored',
             'world:replaced',
             'world-save:created',
             'layer:renamed',
@@ -344,10 +351,252 @@ export class LayerHistoryWindow {
         row.appendChild(changes);
         void this._fillChangeSummary(changes, commit.hash, this._generation);
 
+        const expanded = root.dataset.expandedCommit === commit.hash;
+        const actions = document.createElement('div');
+        actions.className = 'glh-commit-actions';
+
+        const details = document.createElement('button');
+        details.className = 'glh-btn';
+        details.type = 'button';
+        details.textContent = expanded ? 'Hide changes' : 'Show changes';
+        details.setAttribute('aria-expanded', expanded ? 'true' : 'false');
+        details.onclick = () => {
+            root.dataset.expandedCommit = expanded ? '' : commit.hash;
+            root._glhSelected = new Set();
+            this._render(root);
+        };
+        actions.appendChild(details);
+
         if (refs.canRevert && commit.hash !== refs.head) {
-            row.appendChild(this._buildRevertButton(layerId, commit));
+            actions.appendChild(this._buildRevertButton(layerId, commit));
+        }
+        row.appendChild(actions);
+
+        if (expanded) {
+            const detail = document.createElement('div');
+            detail.className = 'glh-diff';
+            const loading = document.createElement('div');
+            loading.className = 'glh-empty';
+            loading.textContent = 'Comparing…';
+            detail.appendChild(loading);
+            row.appendChild(detail);
+            void this._fillDiff(root, detail, layerId, refs, commit, this._generation);
         }
         return row;
+    }
+
+    /**
+     * The diff for one commit, in the direction the reader is acting in.
+     *
+     * A layer owner who can apply sees it against the live world — "these
+     * objects would come back, this one would be deleted" — because that is
+     * what the checkboxes will do. Anyone else sees what the commit itself
+     * introduced relative to its parent.
+     */
+    async _fillDiff(root, target, layerId, refs, commit, generation) {
+        const api = this.spaces?.api;
+        const live = refs.canRevert === true;
+        let diff = null;
+        try {
+            diff = live
+                ? await api?.diffLayerAgainstCommit?.(layerId, commit.hash)
+                : await api?.diffLayerCommit?.(commit.hash);
+        } catch (error) {
+            console.warn('[UI] Could not diff a layer commit:', error);
+        }
+        if (this._destroyed || generation !== this._generation || !target.isConnected) return;
+
+        target.innerHTML = '';
+        if (!diff) {
+            const error = document.createElement('div');
+            error.className = 'glh-empty glh-error';
+            error.textContent = 'Could not compare this commit.';
+            target.appendChild(error);
+            return;
+        }
+
+        const caption = document.createElement('div');
+        caption.className = 'glh-diff-caption';
+        caption.textContent = live
+            ? 'Compared with the layer as it is now — applying makes it match.'
+            : 'Compared with the previous commit.';
+        target.appendChild(caption);
+
+        if (!diff.objects.length && !diff.spaceComponents.length && !diff.layerInfo.length) {
+            const empty = document.createElement('div');
+            empty.className = 'glh-empty';
+            empty.textContent = live ? 'The layer already matches this commit.' : 'No object changes.';
+            target.appendChild(empty);
+            return;
+        }
+
+        for (const object of diff.objects) {
+            target.appendChild(this._buildObjectRow(root, layerId, commit, object, live));
+        }
+        for (const change of diff.spaceComponents) {
+            const row = document.createElement('div');
+            row.className = 'glh-diff-row';
+            row.textContent = `Space · ${change.label}`;
+            target.appendChild(row);
+        }
+        for (const change of diff.layerInfo) {
+            const row = document.createElement('div');
+            row.className = 'glh-diff-row';
+            row.textContent = `Layer ${change.key}: ${formatDiffValue(change.before)} → ${formatDiffValue(change.after)}`;
+            target.appendChild(row);
+        }
+
+        if (live) target.appendChild(this._buildApplyBar(root, layerId, commit, diff));
+    }
+
+    _buildObjectRow(root, layerId, commit, object, live) {
+        const row = document.createElement('div');
+        row.className = `glh-object ${object.status}`;
+
+        const head = document.createElement('div');
+        head.className = 'glh-object-head';
+
+        if (live) {
+            const check = document.createElement('input');
+            check.type = 'checkbox';
+            check.className = 'glh-check';
+            check.setAttribute('aria-label', `Apply ${object.name}`);
+            check.checked = root._glhSelected?.has(object.id) === true;
+            check.onchange = () => {
+                if (!root._glhSelected) root._glhSelected = new Set();
+                if (check.checked) root._glhSelected.add(object.id);
+                else root._glhSelected.delete(object.id);
+                const apply = root.querySelector('.glh-apply');
+                if (apply) apply.disabled = root._glhSelected.size === 0;
+            };
+            head.appendChild(check);
+        }
+
+        const name = document.createElement('span');
+        name.className = 'glh-object-name';
+        name.textContent = object.name;
+        const status = document.createElement('span');
+        status.className = `glh-badge ${object.status}`;
+        status.textContent = live
+            ? { added: 'restores', removed: 'deletes', changed: 'overwrites' }[object.status]
+            : object.status;
+        head.append(name, status);
+        row.appendChild(head);
+
+        const summary = document.createElement('div');
+        summary.className = 'glh-object-summary';
+        summary.textContent = summarizeObjectDiff(object);
+        row.appendChild(summary);
+
+        for (const change of object.changes) {
+            row.appendChild(this._buildChangeRow(layerId, commit, object, change, live));
+        }
+        return row;
+    }
+
+    _buildChangeRow(layerId, commit, object, change, live) {
+        const row = document.createElement('div');
+        row.className = 'glh-change';
+
+        const label = document.createElement('span');
+        label.className = 'glh-change-label';
+        label.textContent = change.label || change.kind;
+        row.appendChild(label);
+
+        if (change.kind === 'transform' || change.kind === 'property' || change.kind === 'type') {
+            const value = document.createElement('span');
+            value.className = 'glh-change-value';
+            value.textContent = `${formatDiffValue(change.before)} → ${formatDiffValue(change.after)}`;
+            row.appendChild(value);
+        }
+
+        for (const property of change.properties || []) {
+            const detail = document.createElement('div');
+            detail.className = 'glh-change-detail';
+            detail.textContent =
+                `${property.path}: ${formatDiffValue(property.before)} → ${formatDiffValue(property.after)}`;
+            row.appendChild(detail);
+        }
+        if (change.omittedProperties > 0) {
+            const more = document.createElement('div');
+            more.className = 'glh-change-detail';
+            more.textContent = `+${change.omittedProperties} more`;
+            row.appendChild(more);
+        }
+
+        // Only a component has an identity precise enough to revert on its
+        // own; a bare property change is reverted with its whole object.
+        if (live && change.componentId && object.status === 'changed') {
+            const revert = document.createElement('button');
+            revert.className = 'glh-btn tiny';
+            revert.type = 'button';
+            revert.textContent = 'Revert component';
+            revert.onclick = async () => {
+                revert.disabled = true;
+                revert.textContent = 'Reverting…';
+                try {
+                    const ok = await this.spaces?.api?.restoreLayerObjectComponent?.(
+                        layerId, commit.hash, object.id, change.componentId
+                    );
+                    if (!ok) this._notify('Could not revert that component');
+                } catch (error) {
+                    console.warn('[UI] Component revert failed:', error);
+                    this._notify('Could not revert that component');
+                } finally {
+                    this._refreshAll();
+                }
+            };
+            row.appendChild(revert);
+        }
+        return row;
+    }
+
+    _buildApplyBar(root, layerId, commit, diff) {
+        const bar = document.createElement('div');
+        bar.className = 'glh-apply-bar';
+
+        const all = document.createElement('button');
+        all.className = 'glh-btn tiny';
+        all.type = 'button';
+        all.textContent = 'Select all';
+        all.onclick = () => {
+            root._glhSelected = new Set(diff.objects.map((object) => object.id));
+            this._render(root);
+        };
+
+        const apply = document.createElement('button');
+        apply.className = 'glh-btn primary glh-apply';
+        apply.type = 'button';
+        apply.textContent = 'Apply selected';
+        apply.disabled = !root._glhSelected?.size;
+        apply.onclick = async () => {
+            const ids = [...(root._glhSelected || [])];
+            if (!ids.length) return;
+            apply.disabled = true;
+            apply.textContent = 'Applying…';
+            try {
+                const result = await this.spaces?.api?.applyLayerCommitObjects?.(
+                    layerId, commit.hash, ids
+                );
+                if (!result) this._notify('Could not apply the selected objects');
+                else if (result.failed.length) {
+                    this._notify(`${result.failed.length} object(s) could not be applied`);
+                }
+            } catch (error) {
+                console.warn('[UI] Selective apply failed:', error);
+                this._notify('Could not apply the selected objects');
+            } finally {
+                root._glhSelected = new Set();
+                this._refreshAll();
+            }
+        };
+
+        bar.append(all, apply);
+        return bar;
+    }
+
+    _notify(message) {
+        this.grid.modules.get('core.ui')?.api?.showNotification?.(message);
     }
 
     async _fillChangeSummary(target, commitHash, generation) {
@@ -362,9 +611,6 @@ export class LayerHistoryWindow {
     }
 
     _buildRevertButton(layerId, commit) {
-        const actions = document.createElement('div');
-        actions.className = 'glh-commit-actions';
-
         const revert = document.createElement('button');
         revert.className = 'glh-btn';
         revert.type = 'button';
@@ -387,23 +633,16 @@ export class LayerHistoryWindow {
             revert.textContent = 'Reverting…';
             try {
                 const ok = await this.spaces?.api?.revertLayerToCommit?.(layerId, commit.hash);
-                if (!ok) {
-                    this.grid.modules.get('core.ui')?.api?.showNotification?.(
-                        'Could not revert this layer'
-                    );
-                }
+                if (!ok) this._notify('Could not revert this layer');
             } catch (error) {
                 console.warn('[UI] Layer revert failed:', error);
-                this.grid.modules.get('core.ui')?.api?.showNotification?.(
-                    'Could not revert this layer'
-                );
+                this._notify('Could not revert this layer');
             } finally {
                 this._refreshAll();
             }
         };
 
-        actions.appendChild(revert);
-        return actions;
+        return revert;
     }
 
     _injectStyles() {
@@ -506,6 +745,55 @@ export class LayerHistoryWindow {
             }
             .glh-empty { padding: 10px 4px; color: #8fa0b4; font-size: 12px; }
             .glh-error { color: #ff9b9b; }
+            .glh-btn.tiny { padding: 2px 7px; font-size: 11px; }
+            .glh-diff {
+                margin-top: 6px;
+                padding-top: 6px;
+                border-top: 1px solid rgba(120, 160, 200, 0.18);
+                display: flex;
+                flex-direction: column;
+                gap: 4px;
+            }
+            .glh-diff-caption { font-size: 11px; color: #8fa0b4; }
+            .glh-diff-row { font-size: 11px; color: #93a4b8; padding-left: 4px; }
+            .glh-object {
+                padding: 5px 6px;
+                border-radius: 4px;
+                border-left: 2px solid rgba(120, 160, 200, 0.35);
+                background: rgba(10, 18, 28, 0.5);
+            }
+            .glh-object.added { border-left-color: rgba(94, 230, 168, 0.7); }
+            .glh-object.removed { border-left-color: rgba(255, 140, 140, 0.7); }
+            .glh-object-head { display: flex; align-items: center; gap: 6px; }
+            .glh-object-name { color: #eaf2ff; font-size: 12px; overflow-wrap: anywhere; }
+            .glh-object-summary { font-size: 11px; color: #93a4b8; margin-top: 2px; }
+            .glh-badge.added { background: rgba(94, 230, 168, 0.16); color: #8ff0c2; }
+            .glh-badge.removed { background: rgba(255, 140, 140, 0.16); color: #ffb3b3; }
+            .glh-check { accent-color: #67d8ef; flex: 0 0 auto; }
+            .glh-change {
+                margin: 3px 0 0 12px;
+                font-size: 11px;
+                color: #a9b8c9;
+                display: flex;
+                flex-wrap: wrap;
+                align-items: center;
+                gap: 6px;
+            }
+            .glh-change-label { color: #d7dee6; }
+            .glh-change-value { font-family: monospace; color: #8fa0b4; }
+            .glh-change-detail {
+                flex: 1 1 100%;
+                margin-left: 10px;
+                font-family: monospace;
+                color: #7f93a8;
+            }
+            .glh-apply-bar {
+                display: flex;
+                gap: 6px;
+                justify-content: flex-end;
+                padding-top: 6px;
+                border-top: 1px solid rgba(120, 160, 200, 0.18);
+            }
         `;
         document.head.appendChild(style);
     }

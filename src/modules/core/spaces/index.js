@@ -39,6 +39,37 @@ function formatCommitTime(value) {
     return Number.isFinite(value) ? new Date(value).toLocaleString() : 'unknown time';
 }
 
+// Commits are addressed by hash prefix on the console, the way the history
+// listing prints them. An ambiguous prefix is an error rather than a guess.
+async function resolveCommit(api, layerId, value) {
+    const prefix = String(value || '').trim().toLowerCase();
+    if (!/^[0-9a-f]{4,64}$/.test(prefix)) {
+        throw new Error(`'${value}' is not a commit hash.`);
+    }
+    const commits = await api.listLayerCommits?.(layerId, { limit: 200 }) || [];
+    const matches = commits.filter((entry) => entry.hash.startsWith(prefix));
+    if (matches.length === 0) {
+        throw new Error(`No commit starting with '${prefix}' in layer ${layerId}.`);
+    }
+    if (matches.length > 1) {
+        throw new Error(`'${prefix}' matches ${matches.length} commits; use more characters.`);
+    }
+    return matches[0];
+}
+
+function describeChange(change) {
+    if (change.kind === 'transform') return change.label;
+    if (change.kind === 'component-changed') {
+        const properties = (change.properties || [])
+            .map((entry) => entry.path)
+            .slice(0, 3)
+            .join(', ');
+        return properties ? `${change.label} (${properties})` : change.label;
+    }
+    if (change.kind === 'property') return `${change.key} changed`;
+    return change.label || change.kind;
+}
+
 function userLabel(grid, publicKey) {
     const record = collectUserRecords(grid)
         .find((candidate) => candidate.publicKey === publicKey);
@@ -272,32 +303,82 @@ export function registerSpaceConsoleCommands(module, ctx = null) {
                     log(`Committed ${result.hash.slice(0, 8)} to layer ${layerId} (${counts}).`, 'success');
                     break;
                 }
+                case 'diff': {
+                    const layerId = parseLayerId(args[1], { required: false });
+                    requireLayer(api, layerId);
+                    if (!args[2]) throw new Error('Usage: layer diff [id] <commit> [base|--live]');
+                    const commit = await resolveCommit(api, layerId, args[2]);
+                    const live = args[3] === '--live';
+                    const base = live || !args[3]
+                        ? undefined
+                        : (await resolveCommit(api, layerId, args[3])).hash;
+                    const diff = live
+                        ? await api.diffLayerAgainstCommit?.(layerId, commit.hash)
+                        : await api.diffLayerCommit?.(commit.hash, base);
+                    if (!diff) throw new Error(`Could not read commit ${commit.hash.slice(0, 8)}.`);
+
+                    log(live
+                        ? `Applying ${commit.hash.slice(0, 8)} to layer ${layerId} would:`
+                        : `Changes in ${commit.hash.slice(0, 8)} (${commit.message || 'no message'}):`);
+                    if (!diff.objects.length && !diff.spaceComponents.length && !diff.layerInfo.length) {
+                        log('  no changes', 'muted');
+                    }
+                    for (const object of diff.objects) {
+                        const marker = { added: '+', removed: '-', changed: '~' }[object.status] || '~';
+                        log(`  ${marker} ${object.name} (${object.type})`,
+                            object.status === 'removed' ? 'error' : 'success');
+                        for (const change of object.changes) {
+                            log(`      ${describeChange(change)}`, 'muted');
+                        }
+                    }
+                    for (const change of diff.spaceComponents) {
+                        log(`  ~ space: ${describeChange(change)}`, 'muted');
+                    }
+                    for (const change of diff.layerInfo) {
+                        log(`  ~ layer ${change.key}: ${change.before} -> ${change.after}`, 'muted');
+                    }
+                    break;
+                }
+                case 'apply': {
+                    const layerId = parseLayerId(args[1]);
+                    requireLayer(api, layerId);
+                    const commit = await resolveCommit(api, layerId, args[2]);
+                    const ids = args.slice(3).filter((value) => value !== '--yes');
+                    if (!ids.length) {
+                        throw new Error('Usage: layer apply <id> <commit> <objectId...> --yes');
+                    }
+                    if (args.at(-1) !== '--yes') {
+                        throw new Error(
+                            `Applying ${commit.hash.slice(0, 8)} changes ${ids.length} object(s). `
+                            + `Re-run with --yes`
+                        );
+                    }
+                    const result = await api.applyLayerCommitObjects?.(layerId, commit.hash, ids);
+                    if (!result) {
+                        throw new Error(`Could not apply to layer ${layerId}. Only its owner, standing in it, may.`);
+                    }
+                    log(
+                        `Applied ${result.applied.length}, removed ${result.removed.length}, `
+                        + `failed ${result.failed.length}.`,
+                        result.failed.length ? 'error' : 'success'
+                    );
+                    break;
+                }
                 case 'revert': {
                     const layerId = parseLayerId(args[1]);
                     const layer = requireLayer(api, layerId);
-                    const commitHash = String(args[2] || '').trim().toLowerCase();
-                    if (!/^[0-9a-f]{8,64}$/.test(commitHash)) {
-                        throw new Error('Usage: layer revert <id> <commit> --yes');
-                    }
-                    const commits = await api.listLayerCommits?.(layerId, { limit: 200 }) || [];
-                    const match = commits.filter((entry) => entry.hash.startsWith(commitHash));
-                    if (match.length === 0) {
-                        throw new Error(`No commit starting with '${commitHash}' in layer ${layerId}.`);
-                    }
-                    if (match.length > 1) {
-                        throw new Error(`'${commitHash}' matches ${match.length} commits; use more characters.`);
-                    }
+                    const commit = await resolveCommit(api, layerId, args[2]);
                     if (args[3] !== '--yes') {
                         throw new Error(
-                            `Reverting '${layer.name}' replaces its objects with ${match[0].hash.slice(0, 8)}. `
-                            + `Re-run: layer revert ${layerId} ${commitHash} --yes`
+                            `Reverting '${layer.name}' replaces its objects with ${commit.hash.slice(0, 8)}. `
+                            + `Re-run: layer revert ${layerId} ${args[2]} --yes`
                         );
                     }
-                    const reverted = await api.revertLayerToCommit?.(layerId, match[0].hash);
+                    const reverted = await api.revertLayerToCommit?.(layerId, commit.hash);
                     if (reverted !== true) {
                         throw new Error(`Could not revert layer ${layerId}. Only its owner, standing in it, may.`);
                     }
-                    log(`Reverted layer ${layerId} to ${match[0].hash.slice(0, 8)}; history moved forward.`, 'success');
+                    log(`Reverted layer ${layerId} to ${commit.hash.slice(0, 8)}; history moved forward.`, 'success');
                     break;
                 }
                 default:
@@ -308,7 +389,7 @@ export function registerSpaceConsoleCommands(module, ctx = null) {
         }
     }, 'List and manage your personal layers, including their commit history.', {
         owner,
-        usage: 'layer list | switch <id> | create [name] | rename <id> <name> | history [id] | commit [id] [message] | clear <id> --yes | delete <id> --yes | revert <id> <commit> --yes',
+        usage: 'layer list | switch <id> | create [name] | rename <id> <name> | history [id] | commit [id] [message] | diff [id] <commit> [base|--live] | clear <id> --yes | delete <id> --yes | apply <id> <commit> <objectId...> --yes | revert <id> <commit> --yes',
         examples: [
             'layer list',
             'layer create "Workshop"',
@@ -418,6 +499,10 @@ export default {
         this.api.readLayerCommit = this.api.readLayerCommit.bind(this);
         this.api.summarizeLayerCommit = this.api.summarizeLayerCommit.bind(this);
         this.api.revertLayerToCommit = this.api.revertLayerToCommit.bind(this);
+        this.api.diffLayerCommit = this.api.diffLayerCommit.bind(this);
+        this.api.diffLayerAgainstCommit = this.api.diffLayerAgainstCommit.bind(this);
+        this.api.applyLayerCommitObjects = this.api.applyLayerCommitObjects.bind(this);
+        this.api.restoreLayerObjectComponent = this.api.restoreLayerObjectComponent.bind(this);
         this.api.enterUserLayer = this.api.enterUserLayer.bind(this);
         this.api.kickVisitor = this.api.kickVisitor.bind(this);
         this.api.revalidateVisitors = this.api.revalidateVisitors.bind(this);
@@ -711,6 +796,26 @@ export default {
 
         async revertLayerToCommit(layerId, commitHash) {
             return await this.manager.revertLayerToCommit(layerId, commitHash);
+        },
+
+        // Semantic per-object/per-component changes, for review rather than
+        // for replay. Pass a base to compare two arbitrary commits.
+        async diffLayerCommit(commitHash, baseHash) {
+            return await this.manager.diffLayerCommit(commitHash, baseHash);
+        },
+
+        async diffLayerAgainstCommit(layerId, commitHash) {
+            return await this.manager.diffLayerAgainstCommit(layerId, commitHash);
+        },
+
+        async applyLayerCommitObjects(layerId, commitHash, entityIds) {
+            return await this.manager.applyLayerCommitObjects(layerId, commitHash, entityIds);
+        },
+
+        async restoreLayerObjectComponent(layerId, commitHash, entityId, componentId) {
+            return await this.manager.restoreLayerObjectComponent(
+                layerId, commitHash, entityId, componentId
+            );
         },
 
         // Enter another user's layer
