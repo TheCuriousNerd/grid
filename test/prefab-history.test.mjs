@@ -1,0 +1,516 @@
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import test from 'node:test';
+
+import { cloneComponentInstances } from '../src/modules/core/components/ComponentRegistry.js';
+import {
+    PrefabManager,
+    normalizePrefabDefinition
+} from '../src/modules/core/inventory/ObjectTemplateManager.js';
+import {
+    PREFAB_HISTORY_RECORD_TYPE,
+    diffPrefabDefinitions,
+    mergePrefabDefinitions,
+    prefabHistoryRecord
+} from '../src/modules/core/inventory/PrefabHistory.js';
+import { PrefabHistoryManager } from '../src/modules/core/inventory/PrefabHistoryManager.js';
+
+const OWNER_KEY = 'owner-key-1234567890';
+const OTHER_KEY = 'other-key-0987654321';
+const ASSET_HASH = 'a'.repeat(64);
+
+function fakeSignature(key, data) {
+    return createHash('sha256').update(`${key}|${JSON.stringify(data)}`).digest('hex');
+}
+
+function sourceEntity(overrides = {}) {
+    return {
+        id: 'object-1',
+        type: 'core:cube',
+        position: { x: 0, y: 0, z: 0 },
+        rotation: { x: 0, y: 0, z: 0 },
+        scale: { x: 1, y: 1, z: 1 },
+        data: {
+            id: 'object-1',
+            name: 'Lamp',
+            components: [{
+                id: 'light',
+                type: 'point-light',
+                version: 1,
+                enabled: true,
+                properties: { intensity: 1 }
+            }]
+        },
+        ...overrides
+    };
+}
+
+function createHarness({ currentUserKey = OWNER_KEY } = {}) {
+    const modules = new Map();
+    const documents = new Map();
+    const blobs = new Map();
+    const emitted = [];
+    const hooks = new Map();
+
+    const grid = {
+        modules: {
+            get: (id) => modules.get(id) || null,
+            emit: (name, payload) => emitted.push({ name, payload }),
+            on() {},
+            off() {}
+        },
+        hooks: {
+            register(name, handler) {
+                if (!hooks.has(name)) hooks.set(name, new Set());
+                hooks.get(name).add(handler);
+                return () => hooks.get(name)?.delete(handler);
+            },
+            async filter(name, value) {
+                let current = value;
+                for (const handler of hooks.get(name) || []) {
+                    const result = await handler(current);
+                    if (result === null) return null;
+                    if (result !== undefined) current = result;
+                }
+                return current;
+            }
+        }
+    };
+
+    modules.set('core.users', {
+        api: { getCurrentUser: () => ({ publicKey: currentUserKey }) }
+    });
+    modules.set('core.storage', {
+        api: {
+            readFile: async (name) => (documents.has(name)
+                ? structuredClone(documents.get(name))
+                : null),
+            saveFile: async (name, value) => {
+                documents.set(name, structuredClone(value));
+                return { success: true };
+            },
+            saveBlob: async (hash, blob) => {
+                blobs.set(hash, await blob.text());
+                return true;
+            },
+            loadBlob: async (hash) => (blobs.has(hash) ? new Blob([blobs.get(hash)]) : null)
+        }
+    });
+    modules.set('core.crypto', {
+        api: {
+            sign: async (data) => ({
+                data,
+                signature: fakeSignature(currentUserKey, data),
+                signer: currentUserKey
+            }),
+            verify: async (signed) =>
+                signed?.signature === fakeSignature(signed?.signer, signed?.data)
+        }
+    });
+    modules.set('core.files', {
+        api: {
+            hasBlobFor: async () => true,
+            prepareManifestForCurrentSpace: async (data) => structuredClone(data)
+        }
+    });
+    modules.set('core.components', {
+        api: {
+            cloneComponents: (components) => cloneComponentInstances(components),
+            listDefinitions: () => []
+        }
+    });
+    modules.set('core.entities', {
+        api: { getTypes: () => ['core:cube'], get: () => null, getAll: () => [] }
+    });
+    modules.set('core.spaces', { api: { getActiveEntityIds: () => new Set() } });
+    modules.set('core.ui', { api: { showNotification() {} } });
+
+    return { grid, modules, documents, blobs, emitted, hooks };
+}
+
+async function createManager(harness = createHarness()) {
+    const manager = new PrefabManager(harness.grid);
+    await manager.init();
+    const history = new PrefabHistoryManager(harness.grid, manager);
+    await history.init();
+    manager.history = history;
+    return { harness, manager, history };
+}
+
+function definitionWithNodes(nodes, extra = {}) {
+    return {
+        version: 2,
+        id: 'prefab-1',
+        name: 'Rig',
+        createdAt: 1,
+        updatedAt: 1,
+        revision: 1,
+        authorPublicKey: OWNER_KEY,
+        rootNodeId: nodes[0].id,
+        nodes,
+        nestedPrefabs: [],
+        externalTargets: [],
+        ...extra
+    };
+}
+
+// The shape normalizePrefabDefinition actually keeps: a node's readable name
+// lives in its authored `data`, not beside it.
+function node(id, { name = id, ...overrides } = {}) {
+    return {
+        id,
+        type: 'core:cube',
+        parentNodeId: null,
+        transform: {
+            position: { x: 0, y: 0, z: 0 },
+            rotation: { x: 0, y: 0, z: 0 },
+            scale: { x: 1, y: 1, z: 1 }
+        },
+        data: { name, components: [] },
+        ...overrides
+    };
+}
+
+// A lone object is captured in the version-1 legacy shape; the graph shape
+// appears once a definition is revised. Promote so the ring and node-level
+// operations are exercised against a real version-2 definition.
+async function promoteToGraph(manager, definitionId, name = 'Promoted') {
+    await manager.reviseDefinition(definitionId, [
+        { nodeId: 'node-1', path: ['data', 'name'], value: name }
+    ]);
+    return manager.get(definitionId);
+}
+
+// --- the committed record ---------------------------------------------------
+
+test('a Prefab commit records the definition without its ring or its picture', () => {
+    const record = prefabHistoryRecord(definitionWithNodes([node('root')], {
+        revisionHistory: [{ revision: 1, snapshot: {} }],
+        thumbnail: { dataUrl: 'data:image/webp;base64,AAAA', width: 4, height: 4 }
+    }));
+
+    assert.equal(record.type, PREFAB_HISTORY_RECORD_TYPE);
+    assert.equal(record.id, 'prefab-1');
+    assert.equal(record.data.revisionHistory, undefined,
+        'the ring inside a commit would put every earlier revision in every commit');
+    assert.equal(record.data.thumbnail, undefined,
+        'an encoded image per revision multiplies fast, and it is presentation');
+    assert.equal(record.data.rootNodeId, 'root');
+});
+
+// --- definition diff and merge ----------------------------------------------
+
+test('a definition diff names the nodes that changed', () => {
+    const before = definitionWithNodes([node('root'), node('lamp', { parentNodeId: 'root' })]);
+    const after = definitionWithNodes([
+        node('root'),
+        node('lamp', { parentNodeId: 'root', name: 'Bright lamp' }),
+        node('base', { parentNodeId: 'root' })
+    ]);
+
+    const diff = diffPrefabDefinitions(before, after);
+    const byStatus = Object.fromEntries(diff.nodes.map((entry) => [entry.status, entry]));
+    assert.equal(byStatus.added.id, 'base');
+    assert.equal(byStatus.changed.id, 'lamp');
+    assert.ok(byStatus.changed.changes.some((change) => change.path === 'data.name'));
+});
+
+test('a variant merge takes each side\'s node changes and keeps the graph order', () => {
+    const base = definitionWithNodes([
+        node('root'), node('lamp', { parentNodeId: 'root' }), node('base', { parentNodeId: 'root' })
+    ]);
+    const ours = definitionWithNodes([
+        node('root'), node('lamp', { parentNodeId: 'root', name: 'Our lamp' }),
+        node('base', { parentNodeId: 'root' })
+    ]);
+    const theirs = definitionWithNodes([
+        node('root'), node('lamp', { parentNodeId: 'root' }),
+        node('base', { parentNodeId: 'root', name: 'Their base' }),
+        node('shade', { parentNodeId: 'root' })
+    ]);
+
+    const merged = mergePrefabDefinitions(base, ours, theirs);
+    assert.equal(merged.ok, true);
+    assert.deepEqual(merged.definition.nodes.map((entry) => entry.id),
+        ['root', 'lamp', 'base', 'shade'],
+        'a Prefab graph is parent-first, so order is authored data');
+    assert.equal(merged.definition.nodes[1].data.name, 'Our lamp');
+    assert.equal(merged.definition.nodes[2].data.name, 'Their base');
+    assert.ok(normalizePrefabDefinition(merged.definition),
+        'the merged graph is still a legal Prefab');
+});
+
+test('a node edited on both sides conflicts and is not resolved silently', () => {
+    const base = definitionWithNodes([node('root'), node('lamp', { parentNodeId: 'root' })]);
+    const ours = definitionWithNodes([
+        node('root'), node('lamp', { parentNodeId: 'root', name: 'Ours' })
+    ]);
+    const theirs = definitionWithNodes([
+        node('root'), node('lamp', { parentNodeId: 'root', name: 'Theirs' })
+    ]);
+
+    const stopped = mergePrefabDefinitions(base, ours, theirs);
+    assert.equal(stopped.ok, false);
+    assert.deepEqual(stopped.conflicts.map((conflict) => conflict.id), ['lamp']);
+    assert.equal(stopped.names.lamp, 'Ours');
+
+    const resolved = mergePrefabDefinitions(base, ours, theirs, { lamp: 'theirs' });
+    assert.equal(resolved.ok, true);
+    assert.equal(resolved.definition.nodes[1].data.name, 'Theirs');
+});
+
+// --- recording --------------------------------------------------------------
+
+test('every Prefab revision records a commit while the ring keeps being written', async () => {
+    const { manager, history } = await createManager();
+    const created = await manager.createFromEntity(sourceEntity());
+
+    let commits = await history.listCommits(created.id);
+    assert.equal(commits.length, 1);
+    assert.equal(commits[0].message, 'Created');
+
+    await manager.rename(created.id, 'Desk lamp');
+    commits = await history.listCommits(created.id);
+    assert.equal(commits.length, 2);
+    assert.equal(commits[0].message, 'Renamed');
+    assert.equal(commits[0].parents[0], commits[1].hash);
+
+    const stored = await history.definitionAt(commits[0].hash);
+    assert.equal(stored.name, 'Desk lamp');
+
+    await promoteToGraph(manager, created.id);
+    assert.ok(Array.isArray(manager.get(created.id).revisionHistory),
+        'the twenty-snapshot ring stays, as the rollback projection');
+    assert.equal((await history.listCommits(created.id)).length, 3);
+});
+
+test('a Prefab commit is signed by the author it names', async () => {
+    const { manager, history } = await createManager();
+    const created = await manager.createFromEntity(sourceEntity());
+    const commits = await history.listCommits(created.id);
+
+    const signature = history.store.getCommitSignature(commits[0].hash);
+    assert.ok(signature);
+    assert.equal(
+        await history.store.verifyCommitSignature(
+            commits[0].hash, signature, commits[0].authorPublicKey
+        ),
+        true
+    );
+});
+
+test('an unchanged definition does not record a second commit', async () => {
+    const { manager, history } = await createManager();
+    const created = await manager.createFromEntity(sourceEntity());
+    await manager.rename(created.id, created.name);
+
+    assert.equal((await history.listCommits(created.id)).length, 1);
+});
+
+// --- revert -----------------------------------------------------------------
+
+test('reverting a Prefab restores an older definition and moves its history forward',
+    async () => {
+        const { manager, history } = await createManager();
+        const created = await manager.createFromEntity(sourceEntity());
+        const first = (await history.listCommits(created.id))[0];
+        await manager.rename(created.id, 'Renamed once');
+        await manager.rename(created.id, 'Renamed twice');
+
+        assert.equal(await history.revert(created.id, first.hash), true);
+        assert.equal(manager.get(created.id).name, 'Lamp');
+
+        const commits = await history.listCommits(created.id);
+        assert.equal(commits.length, 4, 'the revert is recorded, not a rewind');
+        assert.ok(commits[0].message.startsWith('Reverted to '));
+    });
+
+test('a Prefab revision stays readable past the twenty-snapshot ring', async () => {
+    const { manager, history } = await createManager();
+    const created = await manager.createFromEntity(sourceEntity());
+    await promoteToGraph(manager, created.id, 'Lamp');
+    const early = (await history.listCommits(created.id)).at(-1);
+
+    // Each revision pushes the previous one into the ring, which holds twenty.
+    for (let index = 0; index < 25; index++) {
+        await manager.reviseDefinition(created.id, [
+            { nodeId: 'node-1', path: ['data', 'name'], value: `Name ${index}` }
+        ]);
+    }
+
+    assert.equal(manager.get(created.id).revisionHistory.length, 20,
+        'the ring is still capped, as the compatibility projection');
+    const restored = await history.definitionAt(early.hash);
+    assert.equal(restored.name, 'Lamp', 'durable history remembers what the ring dropped');
+
+    const diff = await history.diffRevisions(created.id, 2);
+    assert.equal(diff.from.revision, 2);
+    assert.ok(diff.nodes.some((entry) => entry.id === 'node-1'));
+});
+
+// --- variants ---------------------------------------------------------------
+
+test('a variant merges its base\'s newer revisions instead of being re-created', async () => {
+    const { manager, history } = await createManager();
+    const created = await manager.createFromEntity(sourceEntity());
+    const base = await promoteToGraph(manager, created.id, 'Lamp');
+    const variant = await manager.createVariant(base.id, 'Tall lamp');
+
+    const stale = await history.mergeFromBase(variant.id);
+    assert.equal(stale.ok, false);
+    assert.equal(stale.reason, 'already-current');
+
+    // A revision is what moves the base past the point the variant pinned.
+    await manager.reviseDefinition(base.id, [
+        { nodeId: 'node-1', path: ['data', 'name'], value: 'Lamp mk2' }
+    ]);
+    const merged = await history.mergeFromBase(variant.id);
+
+    assert.equal(merged.ok, true, `merge failed: ${merged.reason}`);
+    assert.equal(merged.baseRevision, manager.get(base.id).revision);
+    assert.equal(manager.get(variant.id).variant.baseRevision, manager.get(base.id).revision,
+        'the variant now points at the base revision it was merged with');
+});
+
+test('an override the base itself changed is a conflict, not a silent overwrite', async () => {
+    const { manager, history } = await createManager();
+    const created = await manager.createFromEntity(sourceEntity());
+    const base = await promoteToGraph(manager, created.id, 'Lamp');
+    const variant = await manager.createVariant(base.id, 'Tall lamp', [
+        { nodeId: 'node-1', path: ['data', 'name'], value: 'Variant name' }
+    ]);
+
+    // The base changes the very field the variant overrides.
+    await manager.reviseDefinition(base.id, [
+        { nodeId: 'node-1', path: ['data', 'name'], value: 'Base renamed' }
+    ]);
+
+    const stopped = await history.mergeFromBase(variant.id);
+    assert.equal(stopped.ok, false);
+    assert.equal(stopped.reason, 'conflicts');
+    assert.equal(stopped.conflicts[0].kind, 'base-changed');
+
+    const resolved = await history.mergeFromBase(variant.id, {
+        resolutions: { [stopped.conflicts[0].id]: 'theirs' }
+    });
+    assert.equal(resolved.ok, true);
+    assert.equal(resolved.droppedOverrides, 1,
+        'taking the base\'s value drops the override that would have hidden it');
+    assert.deepEqual(manager.get(variant.id).variant.overrides, []);
+});
+
+test('merging from a base is refused for a definition that is not a variant', async () => {
+    const { manager, history } = await createManager();
+    const created = await manager.createFromEntity(sourceEntity());
+    assert.deepEqual(await history.mergeFromBase(created.id), {
+        ok: false, reason: 'not-a-variant'
+    });
+});
+
+// --- publish and pull -------------------------------------------------------
+
+test('a published Prefab arrives with verifiable authorship and can be adopted', async () => {
+    const author = await createManager();
+    const created = await author.manager.createFromEntity(sourceEntity());
+    await promoteToGraph(author.manager, created.id);
+    await author.manager.rename(created.id, 'Published lamp');
+    const envelope = await author.history.exportPackage(created.id);
+
+    const receiver = await createManager(createHarness({ currentUserKey: OTHER_KEY }));
+    const imported = await receiver.history.importPackage(
+        JSON.parse(JSON.stringify(envelope))
+    );
+    assert.equal(imported.commits.length, 3);
+    assert.deepEqual(
+        receiver.history.listIncoming().map((entry) => entry.head),
+        [imported.head]
+    );
+
+    const adopted = await receiver.history.adoptImported(imported.head);
+    assert.equal(adopted.ok, true);
+    const local = receiver.manager.get(adopted.definitionId);
+    assert.equal(local.name, 'Published lamp');
+    assert.equal(local.authorPublicKey, OWNER_KEY,
+        'an imported Prefab stays read-only against its author');
+    assert.equal(receiver.history.getRefs(local.id).upstream.commit, imported.head);
+});
+
+test('an editable copy of a published Prefab is a fork that keeps its lineage', async () => {
+    const author = await createManager();
+    const created = await author.manager.createFromEntity(sourceEntity());
+    await promoteToGraph(author.manager, created.id);
+    const envelope = await author.history.exportPackage(created.id);
+
+    const receiver = await createManager(createHarness({ currentUserKey: OTHER_KEY }));
+    const imported = await receiver.history.importPackage(
+        JSON.parse(JSON.stringify(envelope))
+    );
+    const adopted = await receiver.history.adoptImported(imported.head, { editable: true });
+
+    assert.equal(adopted.ok, true);
+    const copy = receiver.manager.get(adopted.definitionId);
+    assert.notEqual(copy.id, created.id, 'a fork gets its own identity');
+    assert.equal(copy.authorPublicKey, OTHER_KEY, 'and this profile may edit it');
+    assert.equal(receiver.history.getRefs(copy.id).upstream.commit, imported.head,
+        'so a later upstream revision can still be merged in');
+});
+
+test('a package whose commit signature does not match its author is refused', async () => {
+    const author = await createManager();
+    const created = await author.manager.createFromEntity(sourceEntity());
+    await promoteToGraph(author.manager, created.id);
+    const envelope = await author.history.exportPackage(created.id);
+    envelope.signatures[envelope.manifest.head] = 'ab'.repeat(32);
+
+    const receiver = await createManager(createHarness({ currentUserKey: OTHER_KEY }));
+    await assert.rejects(
+        () => receiver.history.importPackage(envelope),
+        /not signed by the author it names/
+    );
+});
+
+// --- retention --------------------------------------------------------------
+
+test('Prefab history keeps its own objects and assets from blob GC', async () => {
+    const harness = createHarness();
+    const { manager, history } = await createManager(harness);
+    const source = sourceEntity();
+    source.data.components[0].properties.asset = { hash: ASSET_HASH };
+    const created = await manager.createFromEntity(source);
+
+    // The same contributor core.inventory registers at load.
+    harness.grid.hooks.register('files:gc-keep', (keep) => {
+        if (!history.loaded || history.unreadable) return null;
+        history.collectHashes(keep);
+    });
+
+    const keep = await harness.grid.hooks.filter('files:gc-keep', new Set());
+    const head = history.getRefs(created.id).head;
+    assert.ok(keep.has(head), 'the commit itself');
+    assert.ok(keep.has(ASSET_HASH), 'and the assets its definition references');
+
+    history.store.unreadable = true;
+    assert.equal(await harness.grid.hooks.filter('files:gc-keep', new Set()), null,
+        'history that could not be read must veto GC, not read as absent');
+    history.store.unreadable = false;
+
+    await manager.remove(created.id);
+    assert.equal(history.collectHashes(new Set()).has(head), false,
+        'a deleted Prefab\'s history becomes collectible');
+});
+
+test('Prefab history survives a core.inventory hot reload without re-reading storage',
+    async () => {
+        const harness = createHarness();
+        const { manager, history } = await createManager(harness);
+        const created = await manager.createFromEntity(sourceEntity());
+        const head = history.getRefs(created.id).head;
+
+        const carried = history.captureState();
+        harness.documents.clear();
+
+        const replacement = new PrefabHistoryManager(harness.grid, manager);
+        await replacement.init(carried);
+        assert.equal(replacement.getRefs(created.id).head, head);
+        assert.equal(replacement.unreadable, false);
+    });

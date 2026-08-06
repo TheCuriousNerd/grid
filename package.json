@@ -44,7 +44,7 @@
         "test:camera": "node --test test/camera-fov.test.mjs test/third-person-camera.test.mjs test/flatland-camera.test.mjs",
         "test:profiles": "node --test test/profile-manager.test.mjs test/profile-gate.test.mjs test/launch-options.test.mjs test/signed-chat.test.mjs test/party-manager.test.mjs",
         "test:users": "node --test test/known-peers.test.mjs test/user-settings.test.mjs test/friends-window.test.mjs",
-        "test:prefabs": "node --test test/object-templates.test.mjs",
+        "test:prefabs": "node --test test/object-templates.test.mjs test/prefab-history.test.mjs",
         "test:templates": "node --test test/object-templates.test.mjs",
         "test:modules": "node --test test/module-manager.test.mjs test/module-scanner.test.mjs test/module-scanner-hardening.test.mjs test/hello-grid-module.test.mjs",
         "test:update": "GRID_DISABLE_P2P=true node --test test/update-service.test.mjs test/release-updater.test.mjs",
