@@ -129,11 +129,17 @@ export class ConsoleManager {
             activeTabId: this.activeTabId,
             nextEntryId: this.nextEntryId,
             nextTabId: this.nextTabId,
+            // 'mod reload core.console' captures state mid-command. The
+            // replacement inherits the depth so the rest of that command's
+            // output is still attributed to it; the frames holding the depth
+            // live on this instance and release it forward from executeCommand.
+            commandDepth: this._commandDepth,
             desktopOpen: !!this._findWindow({ desktopOnly: true })
         };
     }
 
     dispose() {
+        this._disposed = true;
         this.restoreConsole();
 
         const input = this.grid.modules.get('core.input');
@@ -165,6 +171,13 @@ export class ConsoleManager {
                 source: entry.source === 'command' ? 'command' : null,
                 timestamp: Number.isFinite(entry.timestamp) ? entry.timestamp : Date.now()
             }));
+
+        // Clamped: a corrupted carry-over must not pin every later log as
+        // command output, and the depth is released by the disposed instance.
+        const carriedDepth = Number.isFinite(previousState?.commandDepth)
+            ? previousState.commandDepth
+            : 0;
+        this._commandDepth = Math.min(Math.max(0, Math.trunc(carriedDepth)), 8);
 
         const highestEntryId = this.entries.reduce((max, entry) => Math.max(max, entry.id), 0);
         this.nextEntryId = Math.max(previousState?.nextEntryId || 1, highestEntryId + 1);
@@ -1101,8 +1114,10 @@ export class ConsoleManager {
         });
 
         // A command reply is already marked by its accent gutter, so repeating
-        // LOG down every row of a listing is noise. Warnings and errors keep
-        // their badge because severity still matters inside command output.
+        // an informational badge down every row of a listing is noise — that
+        // covers INFO and DEBUG too, since a help listing renders its category
+        // headings at info level. Warnings and errors keep their badge because
+        // severity still matters inside command output.
         const mutedBadge = isCommand
             && entry.level !== COMMAND_FILTER
             && !['warn', 'error'].includes(entry.level);
@@ -1144,7 +1159,12 @@ export class ConsoleManager {
     }
 
     // `source` is normally inferred: anything logged while a command runs —
-    // including console.* a command triggers indirectly — is its output.
+    // including console.* a command triggers indirectly — is its output. The
+    // window spans the command's awaits, because a command's own result
+    // usually lands after one; a browser has no async context to narrow it
+    // with, so unrelated traffic arriving mid-await is attributed too. That
+    // stays safe only because the command filter is additive: an entry it
+    // over-claims is still shown by its own level.
     log(message, color = null, level = 'log', source = undefined) {
         level = LEVELS[level] ? level : 'log';
         const resolvedSource = source === undefined
@@ -1841,7 +1861,15 @@ export class ConsoleManager {
                 this.log(`Error executing '${resolved.name}': ${e.message}`, '#ff7272', 'error');
             }
         } finally {
-            this._commandDepth--;
+            this._commandDepth = Math.max(0, this._commandDepth - 1);
+            // A command can reload core.console out from under itself. This
+            // frame's depth was carried into the replacement by captureState,
+            // so release it there — the same live-manager lookup 'mod' uses to
+            // report through whichever manager survived.
+            if (this._disposed) {
+                const live = this.grid?.modules?.get('core.console')?.manager;
+                if (live && live !== this && live._commandDepth > 0) live._commandDepth--;
+            }
         }
     }
 }

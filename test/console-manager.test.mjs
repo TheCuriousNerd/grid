@@ -548,6 +548,56 @@ test('nested commands and console interception keep their command attribution', 
     assert.equal(manager.entries.at(-1).source, null);
 });
 
+test('a command that reloads the console hands its attribution to the replacement', async () => {
+    let live = null;
+    const grid = {
+        modules: {
+            get: (id) => (id === 'core.console' ? { manager: live } : null)
+        }
+    };
+    const manager = new ConsoleManager(grid);
+    manager._restoreState();
+    live = manager;
+
+    // Mirrors 'mod reload core.console': the command swaps the manager out
+    // from under itself, then reports through whichever one is live.
+    let replacement = null;
+    manager.registerCommand('selfreload', async () => {
+        await Promise.resolve();
+        const state = manager.captureState();
+        manager.dispose();
+        replacement = new ConsoleManager(grid);
+        replacement._restoreState(state);
+        live = replacement;
+        live.log('Reloaded core.console', null, 'log');
+    }, 'Reload the console');
+
+    // dispose() reaches for the injected stylesheet; this suite has no DOM.
+    const previousDocument = globalThis.document;
+    globalThis.document = { getElementById: () => null };
+    try {
+        await manager.executeCommand('selfreload');
+    } finally {
+        globalThis.document = previousDocument;
+    }
+
+    assert.equal(replacement.entries.at(-1).message, 'Reloaded core.console');
+    assert.equal(replacement.entries.at(-1).source, 'command');
+
+    // The disposed instance released the depth it handed over, so ambient
+    // output logged after the command is not attributed to it.
+    assert.equal(replacement._commandDepth, 0);
+    replacement.log('ambient after reload');
+    assert.equal(replacement.entries.at(-1).source, null);
+});
+
+test('a carried command depth is clamped against corrupted state', () => {
+    assert.equal(createManager({ commandDepth: 999 })._commandDepth, 8);
+    assert.equal(createManager({ commandDepth: -3 })._commandDepth, 0);
+    assert.equal(createManager({ commandDepth: 'lots' })._commandDepth, 0);
+    assert.equal(createManager()._commandDepth, 0);
+});
+
 test('command attribution survives a hot-reload state snapshot', () => {
     const manager = createManager();
     manager.log('> echo hi', null, 'command', 'command');

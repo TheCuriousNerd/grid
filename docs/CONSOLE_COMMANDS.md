@@ -18,9 +18,17 @@ tab keeps its own selection, and hidden output is still captured.
   **None** leaves a clean command transcript behind. Switch it off and command
   output is filtered by its own log type like any other line.
 
-Command output is drawn with an accent gutter, and its `LOG` badges are dropped
-so multi-line replies such as `help` read as a block; `WARN` and `ERROR` badges
-are kept.
+Command output is drawn with an accent gutter, and its informational badges
+(`LOG`, `INFO`, `DEBUG`) are dropped so multi-line replies such as `help` read
+as a block; `WARN` and `ERROR` badges are kept, because severity still matters
+inside command output.
+
+Attribution follows the command for as long as it runs, including across an
+`await`. That is what keeps the result of a slow `mod install` or `update apply`
+in the transcript, and it also picks up module output the command caused. The
+trade is that unrelated log traffic arriving during a long await is attributed
+too; because the command filter only ever *adds* visibility, such a line is
+still shown by its own log type and never disappears.
 
 ## Built-in commands
 
