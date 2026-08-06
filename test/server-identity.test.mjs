@@ -525,6 +525,70 @@ test('block lists persist and are queryable', async (t) => {
     assert.equal(reloaded.isOwnerBlocked(owner.publicKey), true);
 });
 
+// Every signed object in Grid shares one envelope and one canonicalization,
+// so the `type` field is the only thing separating protocols. These assert
+// that separation actually holds — a signature harvested from one protocol
+// must be worthless in another.
+test('a signature from one protocol does not verify in another', async (t) => {
+    const service = await ServerIdentityService.load(tempDir(t), { machineId: 'm1' });
+    const owner = await createProfile();
+    const now = Date.now();
+
+    // The renderer's existing identify proof, signed by the same key.
+    const identify = {
+        type: 'identify',
+        challenge: 'a'.repeat(64),
+        at: now,
+        payload: { publicKey: owner.publicKey }
+    };
+    const identifySignature = await owner.sign(identify);
+    const claim = buildClaim(service, owner, { now });
+    assert.equal(await verifySignedObject(owner.publicKey, claim, identifySignature), false);
+
+    // And the reverse: a claim signature offered as an identify proof.
+    const claimSignature = await owner.sign(claim);
+    assert.equal(await verifySignedObject(owner.publicKey, identify, claimSignature), false);
+
+    // A request proof for one action does not authorize another.
+    const revokeProof = await requestProof(service, owner, 'revoke', { x: 1 });
+    assert.equal(
+        await verifySignedObject(owner.publicKey,
+            { ...revokeProof.data, action: 'rotate' }, revokeProof.signature),
+        false);
+});
+
+test('a tampered or self-countersigned claim never verifies', async (t) => {
+    const service = await ServerIdentityService.load(tempDir(t), { machineId: 'm1' });
+    const owner = await createProfile();
+    const impostor = await createProfile();
+    const record = await claimServer(service, owner);
+
+    for (const [label, mutated] of [
+        ['owner swapped', { ...record.claim, ownerPublicKey: impostor.publicKey }],
+        ['generation bumped', { ...record.claim, generation: 99 }],
+        ['validity extended', { ...record.claim, validUntil: record.claim.validUntil + 86_400_000 }],
+        ['server key swapped', { ...record.claim, serverPublicKey: impostor.publicKey }]
+    ]) {
+        const verdict = await verifyClaimRecord({ ...record, claim: mutated },
+            { expectedServerKey: service.publicKeyHex });
+        assert.equal(verdict.valid, false, `${label} must invalidate the claim`);
+    }
+
+    // A claim the owner countersigned for themselves — no server key involved.
+    const selfSigned = {
+        claim: record.claim,
+        ownerSignature: record.ownerSignature,
+        serverSignature: await owner.sign({
+            type: 'grid-server-ownership-countersign-v1',
+            claim: record.claim,
+            ownerSignature: record.ownerSignature
+        })
+    };
+    const verdict = await verifyClaimRecord(selfSigned, { expectedServerKey: service.publicKeyHex });
+    assert.equal(verdict.valid, false);
+    assert.equal(verdict.reason, 'bad-server-signature');
+});
+
 test('signs and verifies with the profile wire formats', async (t) => {
     const service = await ServerIdentityService.load(tempDir(t), { machineId: 'm1' });
     const payload = { type: 'test', n: 1 };
