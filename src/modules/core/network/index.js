@@ -1,6 +1,10 @@
 import { NetworkManager } from './NetworkManager.js';
 import { RoomChatManager } from './RoomChatManager.js';
 import { resolveUserTarget } from '../console/CommandUtils.js';
+import {
+    SERVER_IDENTITY_SETTINGS_STYLES,
+    ServerIdentitySettings
+} from '../ui/ServerIdentitySettings.js';
 
 const CONSOLE_COLORS = {
     info: '#67d8ef',
@@ -231,6 +235,7 @@ export function registerNetworkConsoleCommands(module, ctx = null) {
 export default {
     async onLoad(grid, ctx) {
         this.grid = grid;
+        this.ctx = ctx;
         console.log('core.network loading...');
 
         this.manager = new NetworkManager(grid);
@@ -306,6 +311,36 @@ export default {
         }
         await this.chat.init();
         this.api.chat = this.chat.getPublicAPI();
+    },
+
+    // core.ui loads after core.network, so the Cyberdeck contribution waits
+    // for onReady. Server identity is machine-wide rather than per profile,
+    // which is why it renders in System rather than Module Settings.
+    onReady(grid) {
+        const scoped = grid || this.grid;
+        const ui = scoped.modules.get('core.ui');
+        if (!ui?.api?.registerSettingsSection) return;
+
+        if (typeof document !== 'undefined' && !document.getElementById('grid-server-identity-styles')) {
+            const style = document.createElement('style');
+            style.id = 'grid-server-identity-styles';
+            style.textContent = SERVER_IDENTITY_SETTINGS_STYLES;
+            document.head.appendChild(style);
+            this.ctx?.use?.(() => style.remove());
+        }
+
+        this.ctx?.use?.(ui.api.registerSettingsSection({
+            id: 'core.network:server-identity',
+            label: 'This Grid server',
+            description: 'Server identity, profile ownership, and public connections',
+            icon: 'grid:network',
+            order: 360,
+            system: true,
+            render: (container) => {
+                const view = new ServerIdentitySettings(scoped);
+                return view.render(container);
+            }
+        }, { owner: scoped.moduleId }));
     },
 
     // Closes the socket without triggering auto-reconnect and stops
@@ -526,6 +561,70 @@ export default {
 
         async connectDirectPeer(address) {
             return await this.manager.connectDirectPeer(address);
+        },
+
+        // Public (Internet-facing) peer connections. The dial and the mutual
+        // signed handshake happen in the backend; this returns either a
+        // completed connection or a trust decision the UI must resolve.
+        async connectPublicPeer(address, options = {}) {
+            return await this.manager.connectPublicPeer(address, options);
+        },
+
+        async completePublicConnection(pending, accept, options = {}) {
+            return await this.manager.completePublicConnection(pending, accept, options);
+        },
+
+        evaluatePublicServer(summary, options = {}) {
+            return this.manager.evaluatePublicServer(summary, options);
+        },
+
+        getTrustedServers() {
+            return this.manager.getTrustedServers();
+        },
+
+        getTrustedServer(serverPublicKey) {
+            return this.manager.getTrustedServer(serverPublicKey);
+        },
+
+        async forgetTrustedServer(serverPublicKey) {
+            return await this.manager.forgetTrustedServer(serverPublicKey);
+        },
+
+        // Machine-local server identity and ownership.
+        async getServerIdentity() {
+            return await this.manager.getServerIdentity();
+        },
+
+        async claimServer(options = {}) {
+            return await this.manager.claimServer(options);
+        },
+
+        async revokeServerClaim() {
+            return await this.manager.revokeServerClaim();
+        },
+
+        async transferServerOwnership(toOwnerPublicKey) {
+            return await this.manager.transferServerOwnership(toOwnerPublicKey);
+        },
+
+        async acceptServerOwnership(options = {}) {
+            return await this.manager.acceptServerOwnership(options);
+        },
+
+        async rotateServerIdentity() {
+            return await this.manager.rotateServerIdentity();
+        },
+
+        async resetServerIdentity() {
+            return await this.manager.resetServerIdentity();
+        },
+
+        async createPairingInvite() {
+            return await this.manager.createPairingInvite();
+        },
+
+        async setPublicMeshSettings(settings) {
+            return await this.manager.setPublicMeshSettings(settings);
         },
 
         getConnectionHealth() {

@@ -1,0 +1,400 @@
+# Public Peer Connections
+
+Status: **current runtime** for everything described under "What ships"; the
+"Not in this version" section is explicitly out of scope.
+
+Grid can connect to an explicitly exposed Grid server over the public Internet,
+by raw IPv4/IPv6 address or DNS hostname. This document is the protocol ADR and
+threat model for that path, and the operator guide for exposing a server.
+
+The LAN/Tailscale direct connection added in PR #296 is unchanged and is still
+the path a private address takes. This feature is deliberately **not** "remove
+the private-address restriction": an Internet-facing listener needs a different
+trust model, and that model is what most of this document describes.
+
+## The one-paragraph version
+
+A Grid server has a stable ECDSA P-256 identity key, separate from its opaque
+machine ID and from any TLS key. Exactly one local profile can sign a durable
+claim that it owns that server; the server countersigns the claim. When you
+connect to `grid.example.com:4312`, the two servers exchange nonces and sign a
+transcript that binds both nonces, both identity keys, the negotiated protocol
+version, and the TLS certificate — then Grid checks whether the claim's owner
+key is in *your* friends list. A verified server is a server you can reach. It
+is not a permission: private layers, inventory, files, and administrative
+operations are still decided by space permissions and signed, space-bound file
+capabilities.
+
+## Trust model
+
+### What the connecting user is asking
+
+"Is the machine at this address the one my friend said it would be?" Nothing
+more. The answer is one of six states, computed in
+`src/modules/core/network/PublicServerTrust.js`:
+
+| State | Meaning | Behavior |
+|---|---|---|
+| `verified-friend` | Valid claim, owner key is a current friend | Connects without a prompt |
+| `previously-trusted` | Server identity is pinned from an earlier accepted connection | Connects without a prompt |
+| `unclaimed` | No claim, an expired claim, or a claim by a non-friend | Requires explicit fingerprint confirmation, or a pairing invite |
+| `ownership-changed` | A pinned server changed owner, dropped its owner, or presented an older generation | Hard stop; forget the saved server first |
+| `invalid-claim` | A claim whose signatures do not verify | Refused |
+| `blocked` | The owner is on this profile's block list | Refused |
+
+A hard stop closes the authenticated socket immediately rather than parking it,
+so no amount of clicking reaches a server the policy refused.
+
+### Attacker model
+
+The design assumes an attacker who can do all of the following, and must still
+fail:
+
+- **Control DNS.** They point `grid.example.com` at their own machine. They
+  cannot produce the server identity key's signature over the transcript, so
+  the handshake fails before any mesh traffic.
+- **Control the network path (TLS interception).** For a DNS endpoint, WebPKI
+  validation fails. For a raw-IP endpoint — where a self-signed certificate is
+  allowed — the transcript binds the certificate the dialer actually saw, and
+  the real server's signature covers the certificate it actually presented. A
+  substituted certificate produces a mismatch and the dial aborts.
+- **Replay a captured handshake.** Both nonces are fresh per attempt and are
+  inside the signed transcript, so a signature from one session does not
+  verify in another.
+- **Forge the mesh header.** `x-grid-p2p` grants nothing on the public
+  listener. A socket is a pending, unauthenticated socket until the mutual
+  signed handshake completes, and it never reaches roster or message handling
+  before then.
+- **Replay an old ownership claim.** Claims carry a generation and a validity
+  window. A pinned server presenting a *lower* generation than the one you
+  trusted is treated as a rollback and hard-stops.
+- **Run a server and claim to be your friend.** Producing a claim naming your
+  friend's public key requires your friend's profile private key, which lives
+  in their encrypted vault. Countersigning it requires the server's identity
+  private key. Neither is obtainable from any public surface.
+- **Reach Grid's other APIs through the exposed port.** The public listener is
+  a separate HTTP(S) server with three routes. The renderer bundle, storage
+  API, profile documents, app settings, update routes, feedback routes, and
+  server-identity routes do not exist on it.
+
+What the design does **not** defend against, stated plainly:
+
+- An attacker who has your friend's unlocked profile private key can mint
+  claims naming them. Profile vault security is the boundary there.
+- An attacker who has root on the exposed machine has the server identity key
+  and is that server.
+- Traffic analysis. Connecting to a public server reveals your IP address to
+  its operator, exactly as any network connection does.
+- Availability. Exposing a port exposes it to scanning and connection floods;
+  the rate limits below bound the damage, they do not eliminate it.
+
+### What verified ownership does not authorize
+
+This is the load-bearing product boundary and it must not erode:
+
+- It does **not** grant access to private layers. `core.permissions` and
+  `core.spaces` decide that, unchanged.
+- It does **not** grant access to files. File bytes still require the owner's
+  signed, space-bound capability, or the re-seeding rule, both unchanged.
+- It does **not** grant inventory, profile, storage, update, feedback, or
+  administrative access. Those APIs are not on the public listener at all.
+- It does **not** make the owner a friend, a party member, or colocated.
+
+A verified public connection establishes **reachability**: two servers can now
+relay mesh messages for the clients attached to them, subject to every
+authorization check that already existed.
+
+## Protocol
+
+### Server identity
+
+`server/server-identity.js`. An ECDSA P-256 keypair in
+`<data-dir>/server_identity/identity.json`, written with mode `0600` inside a
+`0700` directory. The private key is imported non-extractable and sign-only, so
+nothing downstream can re-export it. A corrupt or malformed key file raises at
+boot rather than silently minting a new identity, because a new identity is
+invisible to every peer that pinned the old one.
+
+The existing `.machine_id` remains, and remains a routing label only. It
+appears in peer IDs and mesh message IDs; it proves nothing.
+
+### Ownership claim
+
+```json
+{
+  "type": "grid-server-ownership-v1",
+  "serverPublicKey": "<130-hex uncompressed P-256 point>",
+  "ownerPublicKey": "<the profile's identity key>",
+  "generation": 1,
+  "issuedAt": 1785859200000,
+  "validUntil": 1793635200000
+}
+```
+
+The profile signs the canonical JSON of exactly those fields, in that order;
+the server countersigns `{ type, claim, ownerSignature }`. Both signatures use
+the same wire formats as every other Grid signature — 130-hex public keys,
+128-hex IEEE-P1363 signatures, SHA-256 over `JSON.stringify` — so the same
+verification code shape works on both sides.
+
+Ownership is **not** bound to an address or hostname. A server that moves,
+changes DNS name, or moves behind a proxy keeps its identity; an address that
+changes hands does not inherit trust.
+
+### Claim workflow
+
+Every mutation is machine-local *and* challenge-bound *and* signature-verified.
+The renderer never sends a private key; it sends signed artifacts.
+
+1. The renderer requests a single-use challenge
+   (`POST /api/server-identity/challenge`).
+2. It signs a request proof over
+   `{ type: 'grid-server-ownership-request-v1', action, challenge, at, body }`,
+   where `body` carries a hash of the durable record being submitted.
+3. It submits the durable record plus the request proof.
+4. The backend consumes the challenge (single use), checks freshness, checks
+   that the proof signer is the profile the record names, checks that the
+   proof's body hash covers the submitted record, then verifies both.
+5. The server countersigns and persists.
+
+Durable records are signed **without** the challenge, because remote peers must
+verify them without ever seeing it. The challenge binds the *request*; the
+signatures bind the *record*.
+
+### Handshake
+
+`server/public-mesh.js`. Over TLS, at `/grid-public-mesh`:
+
+1. Dialer → `hello` with its supported versions, a fresh 32-byte nonce, its
+   server public key, machine ID, and port.
+2. Listener → `hello` with the negotiated version, its own fresh nonce, its
+   server public key, its TLS certificate fingerprint (or `null` behind a
+   proxy), its public identity document, and its signature over the transcript.
+3. Dialer verifies the channel binding, then the signature, then the ownership
+   claim, then signs the same transcript and sends `join` with its own identity
+   (and a pairing token, if redeeming one).
+4. Listener verifies the dialer's signature, applies its block lists and any
+   invite, and replies `welcome`.
+5. Only then does either side call `P2PManager.adoptAuthenticatedPeer`.
+
+The transcript is:
+
+```json
+{
+  "type": "grid-public-mesh-transcript-v1",
+  "v": 1, "clientNonce": "...", "serverNonce": "...",
+  "clientKey": "...", "serverKey": "...", "tlsBinding": "..."
+}
+```
+
+`tlsBinding` is the SHA-256 of the listener's leaf certificate, or the literal
+`proxy-webpki` when TLS terminates at a reverse proxy. **A raw-IP endpoint
+whose listener declares `proxy-webpki` is refused**: there would be no channel
+binding at all, since neither WebPKI nor a certificate attestation applies.
+Connect to proxy-fronted servers by DNS name.
+
+### TLS rules
+
+- Public connections are `wss://` only. There is no fallback to `ws://`, at any
+  point, for any reason.
+- DNS endpoints use ordinary WebPKI validation, against the **hostname**, while
+  the TCP connection goes to the **pinned resolved address**.
+- Raw-IP endpoints accept a self-signed certificate at the TLS layer and then
+  require the Grid identity proof plus certificate binding. That is the trade:
+  no CA can vouch for an IP you typed, so Grid's own identity layer does it.
+- The listener enforces TLS 1.2 or later.
+
+### DNS handling
+
+`server/peer-endpoints.js` resolves every A/AAAA answer server-side and
+classifies each one. For the public path **every** answer must be public:
+
+- An all-private answer set gets a pointed error telling you to use the private
+  IP path instead (this is where Tailscale MagicDNS names land).
+- A *mixed* public/private answer set is refused outright — that is the DNS
+  rebinding shape.
+- Loopback, unspecified, link-local (including the cloud metadata address),
+  multicast, broadcast, documentation (TEST-NET-1/2/3, `2001:db8::/32`),
+  benchmarking, 6to4, NAT64, and reserved ranges are never dialable.
+
+The dial then uses the single pinned address, so a name cannot resolve
+differently between the check and the connection. Retries re-resolve and
+re-validate rather than reusing a stale pin.
+
+The parser rejects URL schemes, userinfo, paths, queries, fragments,
+whitespace, IPv6 zone identifiers, IPv4 obfuscation (`0x7f.1`), and
+unbracketed IPv6-with-port — the last because `2001:db8::20:4312` is itself a
+valid address and guessing would connect to the wrong machine.
+
+### Admission controls
+
+- 10-second handshake timeout, per stage.
+- 64 KiB cap on handshake messages; 8 MiB on mesh payloads, matching the LAN
+  mesh.
+- Explicit close codes: `4400` protocol error, `4401` authentication failed,
+  `4403` refused, `4408` timeout, `4409` duplicate, `4413` too large, `4429`
+  rate limited. The close reason is surfaced to the connecting user, because
+  otherwise every refusal reads as an indistinguishable dropped connection.
+- Per-IP: 12 connection attempts per minute, 4 concurrent pending handshakes.
+- Per-process: 64 authenticated public peers, 16 pending admissions.
+- One live link per server identity key; a duplicate is refused rather than
+  replacing a working link.
+- 300 messages/second per authenticated public socket after admission.
+- A held connection expires after 90 seconds if the user never resolves it.
+
+## Ownership lifecycle
+
+| Event | Behavior |
+|---|---|
+| **Claim** | Only one profile owns a server. A second profile claiming an owned server is refused with 409. |
+| **Refresh** | The owner re-signs at the same generation; claims are bounded-validity and refresh on demand. |
+| **Transfer** | The current owner signs a transfer to a named profile; the recipient accepts with a fresh claim at generation + 1. A third party cannot accept. |
+| **Revoke** | The owner signs a revocation. The server stops publishing the claim and advertises as revoked. |
+| **Key rotation** | The old key signs the handover, forming a chain a pinned client can follow link by link (max 8 links). The pre-rotation claim named the old key, so it is withdrawn and the owner immediately signs a fresh one. |
+| **Destructive recovery** | Requires an explicit confirmation phrase, replaces the identity key, discards every claim and the rotation chain, and disconnects every authenticated peer. Peers must see a brand-new, untrusted server — nothing chains old to new. |
+| **Owner profile deleted** | No other local profile is promoted. The server keeps advertising the claim until it expires; recovery is the way out. |
+| **Friend removed** | The claim stays cryptographically valid but loses friend-verified status. A pinned server stays connectable; an unpinned one now needs confirmation. |
+| **Owner blocked** | New connections are refused and live links are dropped on both the connecting and the listening side. |
+
+## Pairing invites
+
+For a server that has no claim, or whose owner is not your friend:
+
+```text
+grid://connect?host=203.0.113.20&port=4312&key=<fingerprint>&token=<one-time-token>
+```
+
+The receiver stores only `sha256(token)`; the plaintext token exists in exactly
+one HTTP response and is never persisted. Invites are single-use, expire after
+15 minutes, and are capped at 32 outstanding. The `key` parameter is checked
+against the server's real fingerprint before admission, so an invite pasted for
+the wrong host fails rather than pairing you with whoever answered.
+
+Address history and trust records are stored separately: forgetting an address
+does not revoke trust, and revoking trust does not silently keep the address.
+
+## Exposing a server (operator guide)
+
+### Enable the listener
+
+Cyberdeck → System → **This Grid server** → *Accept public Grid connections*,
+or for a headless install:
+
+```text
+GRID_PUBLIC_P2P=true
+GRID_PUBLIC_P2P_PORT=4312
+GRID_PUBLIC_P2P_CERT=/path/to/fullchain.pem
+GRID_PUBLIC_P2P_KEY=/path/to/privkey.pem
+GRID_PUBLIC_P2P_PROXY=true      # TLS terminates at your reverse proxy
+```
+
+Environment variables force the listener on for that session without
+persisting; the app setting is machine-wide and survives restart. Without an
+explicit certificate, Grid generates a self-signed one — usable only for
+raw-IP connections, because the identity handshake carries the authentication
+there.
+
+Claim the server from the same Settings section so friends see
+*"Verified server owned by …"* rather than an unrecognized fingerprint prompt.
+
+### Reachability
+
+There is **no NAT traversal in this version**. One of these has to be true:
+
+- **Global IPv6** on the machine, with the firewall allowing inbound TCP on
+  your chosen port. Peers connect to `[2001:db8::20]:4312`.
+- **Router port forwarding** of a public IPv4 port to the machine's port.
+- **A TLS reverse proxy** on a host that is already reachable.
+
+DNS is optional but recommended: an `A` record for IPv4 and an `AAAA` record
+for IPv6, both pointing at the exposed address. A DNS endpoint gets ordinary
+WebPKI validation, which is strictly better than a fingerprint you have to
+compare by hand.
+
+### Caddy
+
+```text
+grid.example.com:4312 {
+	reverse_proxy 127.0.0.1:4312
+}
+```
+
+Caddy obtains and renews the certificate itself. Run Grid with
+`GRID_PUBLIC_P2P_PROXY=true` so the listener binds loopback and declares the
+proxy binding.
+
+### nginx
+
+```nginx
+server {
+    listen 4312 ssl;
+    listen [::]:4312 ssl;
+    server_name grid.example.com;
+
+    ssl_certificate     /etc/letsencrypt/live/grid.example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/grid.example.com/privkey.pem;
+    ssl_protocols       TLSv1.2 TLSv1.3;
+
+    location /grid-public-mesh {
+        proxy_pass http://127.0.0.1:4312;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_read_timeout 3600s;
+    }
+
+    location /api/public/identity { proxy_pass http://127.0.0.1:4312; }
+    location /healthz            { proxy_pass http://127.0.0.1:4312; }
+}
+```
+
+The proxy must support WebSocket upgrades and should not buffer them.
+
+### Certificate renewal
+
+Grid reads the certificate when the listener starts. After a renewal, re-apply
+the setting (toggle it off and on in Settings, or restart Grid) so the new
+certificate is loaded. A proxy that reloads its own certificate needs nothing
+from Grid, which is one more reason to prefer the proxy shape.
+
+### Diagnostics
+
+| Symptom | Likely cause |
+|---|---|
+| "Timed out connecting to …" | Port not forwarded, or a firewall dropping inbound |
+| "… refused the connection" | Nothing listening on that port |
+| "The TLS certificate does not match …" | Certificate is for a different name than the one you dialed |
+| "TLS interception detected …" | Something between you and the server substituted its certificate |
+| "… does not resolve to a public address" | Mixed or private DNS answers (rebinding defense) |
+| "… sits behind a TLS proxy; connect to it by DNS name" | Raw-IP dial at a proxy-terminated listener |
+| "This server is already owned by another profile" | Transfer or reset ownership first |
+
+## Not in this version
+
+Stated so nothing here implies otherwise:
+
+- No UPnP, NAT-PMP, hole punching, or any other automatic NAT traversal.
+- No relay service. If neither side is reachable, they do not connect.
+- No multi-owner servers, and no organization or group ownership.
+- No certificate hot-reload on renewal.
+- No public discovery or directory. Every public connection is one a user
+  typed or pasted.
+
+## Where the code lives
+
+| Concern | File |
+|---|---|
+| Endpoint parsing, DNS resolution/validation, address classification | `server/peer-endpoints.js` |
+| Server identity key, ownership claims, transfers, revocation, rotation, recovery, invites | `server/server-identity.js` |
+| Public TLS listener, handshake, admission, redial | `server/public-mesh.js` |
+| Routes and app-settings wiring | `server/server.js` |
+| Peer table adoption of authenticated sockets | `server/p2p.js` |
+| Trust policy, pins, invite parsing | `src/modules/core/network/PublicServerTrust.js` |
+| Client flow, ownership signing helpers | `src/modules/core/network/NetworkManager.js` |
+| Connections tab, confirmation, saved servers | `src/modules/core/ui/NetworkPanel.js` |
+| Cyberdeck → System → This Grid server | `src/modules/core/ui/ServerIdentitySettings.js` |
+
+Tests: `npm run test:public-peers` covers parsing/DNS, the claim lifecycle, the
+handshake and its rejections, listener isolation, and the HTTP routes.
+`npm run test:network` and `npm run test:remote` cover the LAN and origin-guard
+regressions this feature must not break.

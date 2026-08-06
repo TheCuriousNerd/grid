@@ -803,8 +803,13 @@ test('the mobile access switch relaxes the guards at runtime and persists', {
         // The machine's own renderer flips it, live.
         const enabled = await putSettings(port, true, localOrigin);
         assert.equal(enabled.status, 200);
-        assert.deepEqual(JSON.parse(enabled.body),
-            { mobileAccess: true, githubTokenConfigured: false });
+        const enabledState = JSON.parse(enabled.body);
+        assert.equal(enabledState.mobileAccess, true);
+        assert.equal(enabledState.githubTokenConfigured, false);
+        // Mobile access is a LAN/tailnet decision and must never imply the
+        // separate Internet-facing listener.
+        assert.equal(enabledState.publicMesh.enabled, false);
+        assert.equal(enabledState.publicMesh.listener?.enabled ?? false, false);
 
         // A proxied phone now works end to end with zero configuration…
         const app = await request(port, '/index.html', phoneGet);
@@ -892,7 +897,13 @@ test('the mobile access switch relaxes the guards at runtime and persists', {
         const persisted = JSON.parse(
             await fs.readFile(path.join(dataDir, 'app_settings.json'), 'utf8')
         );
-        assert.deepEqual(persisted, { mobileAccess: true, githubToken: null });
+        assert.deepEqual(persisted, {
+            mobileAccess: true,
+            githubToken: null,
+            // Written alongside, and still off: enabling Mobile access must
+            // never enable the Internet-facing listener as a side effect.
+            publicMesh: { enabled: false, port: 4312, certPath: null, keyPath: null, proxy: false }
+        });
         if (process.platform !== 'win32') {
             const mode = (await fs.stat(path.join(dataDir, 'app_settings.json'))).mode & 0o777;
             assert.equal(mode, 0o600,

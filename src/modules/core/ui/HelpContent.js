@@ -1189,7 +1189,8 @@ const BUILT_IN_HELP_PAGES = [
                 <li><strong>Status</strong> shows connection state, latency, jitter, packet loss, peers, and
                     reconnect status.</li>
                 <li><strong>Connections</strong> can link directly to a Grid server at a LAN or Tailscale IP
-                    address when broadcast discovery cannot reach it.</li>
+                    address when broadcast discovery cannot reach it, and to an explicitly exposed server on
+                    the public Internet by hostname or public IP.</li>
                 <li>Ping a peer, enter one of their available layers, or retry a failed connection.</li>
                 <li>Open <strong>Diagnostics</strong> for the full picture.</li>
             </ul>
@@ -1230,6 +1231,23 @@ const BUILT_IN_HELP_PAGES = [
             wrap an IPv6 address in brackets when specifying its port, such as <code>[fd7a::8]:312</code>.
             Grid verifies that the address is another private-network Grid server before joining it to the mesh,
             and keeps retrying that direct link for the rest of the session.</p>
+            <h3>Connecting over the Internet</h3>
+            <p>The same box accepts a hostname or a public IP — <code>grid.example.com</code>,
+            <code>203.0.113.20:4312</code>, <code>[2001:db8::20]:4312</code>. Those never use the plain local
+            path: Grid connects over TLS only, and both servers sign a challenge proving which machine is on
+            the other end before anything joins the mesh.</p>
+            <p>What you see next depends on who owns that server. A server whose owner is in your friends list
+            connects straight away as <strong>Verified server owned by …</strong>. One you have connected to
+            before is <strong>Previously trusted</strong>. Anything else shows its fingerprint and waits for
+            you to confirm it — or accepts a one-time <code>grid://connect?…</code> invite its operator sends
+            you. If a server you saved changes owner, Grid stops and asks you to forget the saved server
+            first, rather than quietly connecting to someone new at a name you trusted.</p>
+            <p>Reaching a verified server does not give it or its owner access to your private layers, files,
+            or inventory. Layer permissions and file sharing still decide those exactly as they did before.</p>
+            <p>To let others reach <em>your</em> Grid, open Cyberdeck → System → <strong>This Grid server</strong>,
+            claim it with your profile, and turn on <strong>Accept public Grid connections</strong>. You also
+            need the port reachable from outside — global IPv6, a forwarded router port, or a TLS reverse
+            proxy. Grid does not punch through NAT for you.</p>
             <p>Both steps need to arrive, so a peer that never appears is usually a firewall dropping
             <em>incoming</em> connections on one machine. The symptom is one-sided or total: you may see them
             while they cannot see you, or neither of you appears to the other. Grid retries and, if the machine

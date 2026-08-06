@@ -46,6 +46,9 @@ export class P2PManager extends EventEmitter {
         this.dataDir = dataDir;
         this.peers = new Map(); // Map<peerId, { ws, machineId, address, port, queue }>
         this.knownServers = new Map(); // "ip:port" -> { lastSeen, info }
+        // Set by PublicMeshManager: redials `publicEndpoint` records through
+        // the authenticated TLS path instead of _connectToPeer.
+        this.publicDialer = null;
         // Mesh messages carry a _meshId; remembering recently seen ids lets us
         // drop echoes (self-connections, misbehaving/old servers that re-relay)
         // so a broadcast can't circulate the mesh forever.
@@ -296,6 +299,18 @@ export class P2PManager extends EventEmitter {
             return;
         }
 
+        // Public-mesh routes never re-dial through the plaintext LAN path:
+        // they were admitted by the authenticated TLS handshake and must be
+        // re-established the same way. The public dialer throttles itself.
+        if (record.publicEndpoint) {
+            if (!record.redialing) {
+                record.redialing = true;
+                console.log(`[P2P] Public mesh link to ${peerId} is down, retrying over TLS`);
+            }
+            this.publicDialer?.(record);
+            return;
+        }
+
         // Only one side of a pair dials (see _connectToPeer), so the other
         // normally just waits. But if that side cannot reach us at all, waiting
         // never ends — so after a grace period, dial anyway.
@@ -418,6 +433,37 @@ export class P2PManager extends EventEmitter {
             address,
             direct: true
         });
+    }
+
+    // Register a socket the public mesh already authenticated. The header
+    // path never sees these; by the time a socket reaches here both sides
+    // have proved possession of their identity keys, so it joins the same
+    // peer table (heartbeat, queueing, relay) as any LAN link.
+    adoptAuthenticatedPeer(ws, { machineId, port, address, publicTransport = true } = {}) {
+        this._handlePeerSocket(ws, address, port, machineId);
+        const record = this.peers.get(`${machineId}:${port}`);
+        if (record) record.publicTransport = publicTransport;
+        return `${machineId}:${port}`;
+    }
+
+    // Track a public server for the prune sweep's redial. Keyed by identity
+    // rather than address because DNS endpoints re-resolve on every retry.
+    rememberPublicServer({ machineId, port, serverPublicKey }, input) {
+        this.knownServers.set(`public:${serverPublicKey.slice(0, 32)}`, {
+            lastSeen: Date.now(),
+            info: { machineId, serverPort: port },
+            address: null,
+            direct: true,
+            publicEndpoint: { serverPublicKey, input, lastAttemptAt: Date.now() }
+        });
+    }
+
+    forgetPublicServer(serverPublicKey) {
+        for (const [key, record] of this.knownServers) {
+            if (record.publicEndpoint?.serverPublicKey === serverPublicKey) {
+                this.knownServers.delete(key);
+            }
+        }
     }
 
     _connectToPeer(address, port, remoteMachineId, { force = false } = {}) {
