@@ -34,6 +34,20 @@ const WINDOW_BODY_VERTICAL_PADDING = ELECTRON_GUEST_RESIZE_CLEARANCE + 1;
 const WINDOW_CORNER_RESIZE_HANDLE_REACH =
     WINDOW_EDGE_RESIZE_HANDLE_SIZE + ELECTRON_GUEST_RESIZE_CLEARANCE;
 const PLACED_WINDOW_HEADER_GAP = 8;
+// A minimized box is a click target first and a draggable second, so a press
+// only becomes a drag once it has clearly outrun a click.
+const MINIMIZED_DRAG_THRESHOLD = 4;
+// The box geometry the stylesheet below is written from. Dragging measures the
+// live element and only falls back to these, but the parked-box clamp and the
+// bottom-row band have to agree with the sheet either way.
+const MINIMIZED_BOX_WIDTH = 220;
+const MINIMIZED_BOX_HEIGHT = 36;
+const MINIMIZED_DOCK_INSET = 12;
+// How far above the bottom edge a dragged box still counts as "on the bottom
+// bar" and lands back in the shared row. Deep enough that letting go anywhere
+// near the row docks, shallow enough that the rest of the screen is free
+// placement. Grows with the row when boxes wrap onto several lines.
+const MINIMIZED_DOCK_BAND = 96;
 const PLACED_WINDOW_OCCLUSION_INTERVAL_SECONDS = 0.25;
 const PLACED_WINDOW_OCCLUSION_EPSILON = 0.001;
 const PLACED_WINDOW_OCCLUSION_ALPHA_EPSILON = 0.01;
@@ -237,6 +251,8 @@ function projectedWindowBounds(position, rect, camera) {
  * core:window entity — synced like any other entity, so other users see it
  * (as a titled placeholder panel). Minimized desktop windows become compact
  * standalone boxes along the bottom edge; there is deliberately no taskbar.
+ * Those boxes are draggable: within the bottom row they reorder, and dragged
+ * out of it they park anywhere on screen and stay there across restores.
  * The placing user keeps the live window, anchored to the entity; dragging
  * its title bar then moves the entity through the normal entity-drag tools.
  */
@@ -328,8 +344,14 @@ export class WindowManager {
 
         // Invisible flex layout for minimized-window boxes. It is created
         // lazily and removed again when the final box is restored or closed,
-        // so the UI never gains a visible taskbar/background strip.
+        // so the UI never gains a visible taskbar/background strip. Boxes the
+        // user dragged off the bottom edge stay in it as fixed-position
+        // children, out of the flex flow but under the same lifetime.
         this.minimizedDock = null;
+        // The in-flight minimized-box drag: { win, cancel }. Only one pointer
+        // gesture can own a box at a time, and closing that window (or tearing
+        // the manager down) has to end the gesture with it.
+        this.minimizedDrag = null;
         this.styleEl = null;
         this.maximizeWindowsEdgeToEdge = DEFAULT_MAXIMIZE_WINDOWS_EDGE_TO_EDGE;
         this.maximizeWindowSettingRevision = 0;
@@ -404,6 +426,10 @@ export class WindowManager {
                     this._applyMaximizedRect(win);
                     continue;
                 }
+                // A box parked away from the bottom bar is positioned in
+                // viewport coordinates, so a shrinking viewport can strand it
+                // off-screen exactly like an unclamped window.
+                if (win.minimized) this._clampFreeMinimizedBox(win);
                 this._clampDesktopWindow(win);
             }
         };
@@ -455,6 +481,7 @@ export class WindowManager {
     destroy() {
         this._destroyed = true;
 
+        this.minimizedDrag?.cancel();
         this._bindPlacedWindowFallbackCanvas(null);
 
         for (const surface of [...this.worldSurfaces]) surface.destroy();
@@ -2222,6 +2249,15 @@ export class WindowManager {
             prev2D: null,
             minimized: false,
             minimizedEl: null,
+            // Where this window's minimized box sits when the user dragged it
+            // off the bottom bar: viewport {x, y}, or null while it belongs to
+            // the shared row. Remembered across restore/minimize cycles, since
+            // a box that was deliberately parked somewhere should come back
+            // there rather than silently rejoining the row.
+            minimizedFreePosition: null,
+            // Set when a press on the box turned into a drag, so the click
+            // that follows the release does not also restore or close it.
+            minimizedDragMoved: false,
             // The native CSS corner has no JS gesture end. A ResizeObserver
             // plus a trailing debounce commits that path; explicit edge grips
             // commit on release through the same size boundary.
@@ -2883,7 +2919,8 @@ export class WindowManager {
             .grid-window[data-grid-window-edge-to-edge="true"] {
                 border-radius: 0 !important;
             }
-            .grid-window-resize-shield {
+            .grid-window-resize-shield,
+            .grid-window-drag-shield {
                 position: fixed;
                 inset: 0;
                 z-index: 2147483647;
@@ -2941,9 +2978,9 @@ export class WindowManager {
             .grid-window-move-3d { touch-action: none; }
             .grid-window-minimized-dock {
                 position: fixed;
-                left: 12px;
-                right: 12px;
-                bottom: 12px;
+                left: ${MINIMIZED_DOCK_INSET}px;
+                right: ${MINIMIZED_DOCK_INSET}px;
+                bottom: ${MINIMIZED_DOCK_INSET}px;
                 display: flex;
                 flex-wrap: wrap;
                 align-items: flex-end;
@@ -2954,10 +2991,10 @@ export class WindowManager {
             .grid-window-minimized {
                 box-sizing: border-box;
                 display: flex;
-                flex: 0 1 220px;
+                flex: 0 1 ${MINIMIZED_BOX_WIDTH}px;
                 min-width: 140px;
-                max-width: 220px;
-                height: 36px;
+                max-width: ${MINIMIZED_BOX_WIDTH}px;
+                height: ${MINIMIZED_BOX_HEIGHT}px;
                 overflow: hidden;
                 pointer-events: auto;
                 color: #eee;
@@ -2966,11 +3003,38 @@ export class WindowManager {
                 border-radius: 6px;
                 box-shadow: 0 4px 16px rgba(0, 0, 0, 0.5);
                 font: 13px system-ui, sans-serif;
+                user-select: none;
             }
             .grid-window-minimized:hover,
             .grid-window-minimized:focus-within {
                 border-color: #777;
                 background: rgba(30, 30, 43, 0.98);
+            }
+            /* Fixed positioning is what takes a parked box out of the row's
+               flex flow, so the boxes still docked close the gap behind it. */
+            .grid-window-minimized--free {
+                position: fixed;
+                width: ${MINIMIZED_BOX_WIDTH}px;
+                max-width: none;
+            }
+            .grid-window-minimized--dragging {
+                z-index: 1;
+                border-color: #8ab4ff;
+                box-shadow: 0 10px 28px rgba(0, 0, 0, 0.6);
+                cursor: grabbing;
+                opacity: 0.92;
+            }
+            .grid-window-minimized--dragging * { cursor: grabbing; }
+            /* The gap a dragged box would drop into. Sized from the box it
+               stands in for, so the row does not reflow under the cursor. */
+            .grid-window-minimized-slot {
+                box-sizing: border-box;
+                flex: 0 0 auto;
+                height: ${MINIMIZED_BOX_HEIGHT}px;
+                border: 1px dashed #6b7280;
+                border-radius: 6px;
+                background: rgba(255, 255, 255, 0.04);
+                pointer-events: none;
             }
             .grid-window-minimized-restore,
             .grid-window-minimized-close {
@@ -3061,13 +3125,30 @@ export class WindowManager {
         closeBtn.title = `Close ${win.title}`;
         closeBtn.setAttribute('aria-label', `Close ${win.title}`);
 
-        restoreBtn.addEventListener('click', () => this._restoreMinimized(win));
-        closeBtn.addEventListener('click', () => this._close(win));
+        // Both controls sit inside the drag surface, so the click that ends a
+        // drag must not also act on the box it just moved.
+        restoreBtn.addEventListener('click', (event) => {
+            if (this._consumeMinimizedDragClick(win, event)) return;
+            this._restoreMinimized(win);
+        });
+        closeBtn.addEventListener('click', (event) => {
+            if (this._consumeMinimizedDragClick(win, event)) return;
+            this._close(win);
+        });
         item.append(restoreBtn, closeBtn);
+        // The whole box is the drag handle — a box is too small to spend part
+        // of it on a grip, and the label is the obvious thing to grab.
+        item.addEventListener('mousedown', (event) => {
+            this._beginMinimizedDrag(win, event);
+        });
         this._ensureMinimizedDock().appendChild(item);
 
         win.minimized = true;
         win.minimizedEl = item;
+        win.minimizedDragMoved = false;
+        // A box the user parked away from the bottom bar earlier returns
+        // there; one that never left the row joins its end.
+        this._applyFreeMinimizedPosition(win);
         win.el.hidden = true;
         this._notifyVisibilityChange(win, false);
         restoreBtn.focus();
@@ -3085,14 +3166,271 @@ export class WindowManager {
     }
 
     _removeMinimizedEntry(win) {
+        // Losing the element mid-gesture would strand the drag's listeners and
+        // its drop gap, so the gesture ends first — on the box that still
+        // exists — and commits wherever it had reached.
+        if (this.minimizedDrag?.win === win) this.minimizedDrag.cancel();
         win.minimizedEl?.remove();
         win.minimizedEl = null;
         win.minimized = false;
+        win.minimizedDragMoved = false;
 
         if (this.minimizedDock && !this.minimizedDock.children.length) {
             this.minimizedDock.remove();
             this.minimizedDock = null;
         }
+    }
+
+    // True once for the click that a completed drag leaves behind: the press
+    // and the release both land on the box, so the browser reports a click the
+    // user never meant. Any other press clears the flag, so a gesture that
+    // never produced a click cannot swallow a later one.
+    _consumeMinimizedDragClick(win, event) {
+        if (!win?.minimizedDragMoved) return false;
+        win.minimizedDragMoved = false;
+        // Keyboard and programmatic activation report detail === 0 and do not
+        // belong to the pointer gesture that armed this suppression.
+        return event?.detail !== 0;
+    }
+
+    _isFreeMinimizedBox(node) {
+        return node?.classList?.contains?.('grid-window-minimized--free') === true;
+    }
+
+    // Park a minimized box at a viewport position, or (with null) hand it back
+    // to the bottom row's flex flow.
+    _applyFreeMinimizedPosition(win, position = win?.minimizedFreePosition) {
+        const item = win?.minimizedEl;
+        if (!item) return false;
+
+        if (!position || !Number.isFinite(Number(position.x)) || !Number.isFinite(Number(position.y))) {
+            win.minimizedFreePosition = null;
+            item.classList.remove('grid-window-minimized--free');
+            item.style.left = '';
+            item.style.top = '';
+            item.style.width = '';
+            return true;
+        }
+
+        win.minimizedFreePosition = { x: Number(position.x), y: Number(position.y) };
+        item.classList.add('grid-window-minimized--free');
+        this._clampFreeMinimizedBox(win);
+        return true;
+    }
+
+    _clampFreeMinimizedBox(win) {
+        const item = win?.minimizedEl;
+        const position = win?.minimizedFreePosition;
+        if (!item || !position) return false;
+
+        const rect = item.getBoundingClientRect?.();
+        const clamped = clampDesktopWindowPosition({
+            x: position.x,
+            y: position.y,
+            width: Number(rect?.width) > 0 ? Number(rect.width) : MINIMIZED_BOX_WIDTH,
+            height: Number(rect?.height) > 0 ? Number(rect.height) : MINIMIZED_BOX_HEIGHT,
+            margin: MINIMIZED_DOCK_INSET
+        });
+        win.minimizedFreePosition = { x: clamped.x, y: clamped.y };
+        item.style.left = `${clamped.x}px`;
+        item.style.top = `${clamped.y}px`;
+        return true;
+    }
+
+    // The band along the bottom edge that still counts as the shared row.
+    // Release inside it and the box docks; release anywhere else and it stays
+    // where it was dropped.
+    _isOverMinimizedDock(y) {
+        const viewportHeight = Number(window.innerHeight);
+        if (!(viewportHeight > 0)) return false;
+
+        let bandTop = viewportHeight - MINIMIZED_DOCK_BAND;
+        const rect = this.minimizedDock?.getBoundingClientRect?.();
+        // Docked boxes wrap onto more lines than the default band is deep, and
+        // every one of those lines is part of the row.
+        if (Number(rect?.height) > 0 && Number.isFinite(Number(rect?.top))) {
+            bandTop = Math.min(bandTop, Number(rect.top) - MINIMIZED_DOCK_INSET);
+        }
+        return Number(y) >= bandTop;
+    }
+
+    // Which docked box a drop at (x, y) would land in front of, or null for
+    // the end of the row. Reading order, so a wrapped row resolves the same way
+    // a single line does: the first box whose right half the cursor has not yet
+    // reached, on a line the cursor has not yet passed.
+    _minimizedInsertionAnchor(win, x, y) {
+        const candidates = [];
+        for (const child of this.minimizedDock?.children || []) {
+            // Only boxes still in the row are landmarks. The drop gap is not a
+            // candidate for its own position, and a parked box holds no place
+            // in the flow to land in front of.
+            if (child.classList?.contains?.('grid-window-minimized') !== true) continue;
+            if (child === win?.minimizedEl || this._isFreeMinimizedBox(child)) continue;
+            const rect = child.getBoundingClientRect?.();
+            if (!rect) continue;
+            candidates.push({ child, rect });
+        }
+
+        // Resolve one flex line at a time. Passing the right edge of a
+        // non-final line lands before the first item on the following line,
+        // rather than appending after the entire wrapped dock.
+        for (let start = 0; start < candidates.length;) {
+            const rowTop = Number(candidates[start].rect.top);
+            let end = start;
+            while (end + 1 < candidates.length
+                && Math.abs(Number(candidates[end + 1].rect.top) - rowTop) < 1) {
+                end++;
+            }
+            const rowBottom = Math.max(...candidates
+                .slice(start, end + 1)
+                .map(({ rect }) => Number(rect.bottom)));
+            if (Number(y) < rowBottom) {
+                for (let index = start; index <= end; index++) {
+                    const { child, rect } = candidates[index];
+                    if (Number(x) < Number(rect.left) + Number(rect.width) / 2) return child;
+                }
+                return candidates[end + 1]?.child || null;
+            }
+            start = end + 1;
+        }
+        return null;
+    }
+
+    // Drag a minimized box: reorder it within the bottom row, or pull it out
+    // of the row and park it anywhere on screen. Mouse events rather than
+    // pointer events, matching the title-bar drag this mirrors.
+    _beginMinimizedDrag(win, event) {
+        const item = win?.minimizedEl;
+        const dock = this.minimizedDock;
+        if (!item || !dock || !win.minimized || event?.button !== 0) return false;
+
+        // Any fresh press disarms the previous drag's click suppression —
+        // including a press this method goes on to decline. A drag released
+        // off the box (past the viewport edge, say) never produces the click it
+        // armed, and that stale flag would otherwise eat this gesture's.
+        this.minimizedDrag?.cancel();
+        win.minimizedDragMoved = false;
+
+        // A press on the close button is a close, not a grab; the box would
+        // otherwise slide out from under the control being aimed at.
+        if (item.querySelector?.('.grid-window-minimized-close')?.contains?.(event.target)) {
+            return false;
+        }
+
+        const rect = item.getBoundingClientRect?.();
+        const startX = Number(event.clientX) || 0;
+        const startY = Number(event.clientY) || 0;
+        // Keep the box under the part of it that was grabbed, and keep its
+        // measured width: a row box may be narrower than its 220px basis, and
+        // resizing it as it lifts out reads as a glitch.
+        const width = Number(rect?.width) > 0 ? Number(rect.width) : MINIMIZED_BOX_WIDTH;
+        const grabX = rect ? startX - Number(rect.left) : width / 2;
+        const grabY = rect ? startY - Number(rect.top) : MINIMIZED_BOX_HEIGHT / 2;
+
+        let dragging = false;
+        let slot = null;
+        let shield = null;
+
+        const removeSlot = () => {
+            slot?.remove();
+            slot = null;
+        };
+
+        // The in-flow sibling that follows a node, skipping the dragged box —
+        // it is fixed-positioned while dragging, so it no longer holds a place
+        // in the row even though it is still a child of the dock.
+        const nextDockedSibling = (node) => {
+            let next = node?.nextSibling || null;
+            while (next === item) next = next.nextSibling || null;
+            return next;
+        };
+
+        const syncSlot = (x, y) => {
+            if (!this._isOverMinimizedDock(y)) {
+                removeSlot();
+                return;
+            }
+            if (!slot) {
+                slot = document.createElement('div');
+                slot.className = 'grid-window-minimized-slot';
+                slot.style.width = `${width}px`;
+            }
+            const anchor = this._minimizedInsertionAnchor(win, x, y);
+            if (slot.parentNode === dock && nextDockedSibling(slot) === anchor) return;
+            if (anchor) dock.insertBefore(slot, anchor);
+            else dock.appendChild(slot);
+        };
+
+        const move = (ev) => {
+            const x = Number(ev.clientX) || 0;
+            const y = Number(ev.clientY) || 0;
+            if (!dragging) {
+                if (Math.abs(x - startX) < MINIMIZED_DRAG_THRESHOLD
+                    && Math.abs(y - startY) < MINIMIZED_DRAG_THRESHOLD) return;
+                dragging = true;
+                win.minimizedDragMoved = true;
+                item.classList.add('grid-window-minimized--free');
+                item.classList.add('grid-window-minimized--dragging');
+                item.style.width = `${width}px`;
+                // A browser guest anywhere along the path would otherwise take
+                // the rest of the motion, exactly as it does for an edge
+                // resize. A transparent top-level shield owns this gesture
+                // until it ends.
+                shield = document.createElement('div');
+                shield.className = 'grid-window-drag-shield';
+                shield.style.cursor = 'grabbing';
+                shield.addEventListener('mousemove', move);
+                shield.addEventListener('mouseup', finish);
+                document.body.appendChild(shield);
+            }
+            ev.preventDefault?.();
+            ev.stopPropagation?.();
+            item.style.left = `${x - grabX}px`;
+            item.style.top = `${y - grabY}px`;
+            syncSlot(x, y);
+        };
+
+        const cleanup = () => {
+            window.removeEventListener('mousemove', move);
+            window.removeEventListener('mouseup', finish);
+            window.removeEventListener('blur', finish);
+            shield?.removeEventListener?.('mousemove', move);
+            shield?.removeEventListener?.('mouseup', finish);
+            shield?.remove();
+            shield = null;
+            if (this.minimizedDrag?.win === win) this.minimizedDrag = null;
+        };
+
+        // Also the cancel path (window closed or manager torn down mid-drag):
+        // the box commits wherever the gesture had already put it, which is
+        // what the user was looking at.
+        const finish = () => {
+            cleanup();
+            if (!dragging) return;
+            // The shield's own release bubbles on to the window listener, and
+            // a cancel can arrive on top of either; the gesture ends once.
+            dragging = false;
+            item.classList.remove('grid-window-minimized--dragging');
+            if (slot?.parentNode === dock) {
+                dock.insertBefore(item, slot);
+                removeSlot();
+                this._applyFreeMinimizedPosition(win, null);
+                return;
+            }
+            removeSlot();
+            this._applyFreeMinimizedPosition(win, {
+                x: Number.parseFloat(item.style.left),
+                y: Number.parseFloat(item.style.top)
+            });
+        };
+
+        window.addEventListener('mousemove', move);
+        window.addEventListener('mouseup', finish);
+        // A release outside the app never comes back as a mouseup here, and an
+        // abandoned gesture must not leave its shield over the whole UI.
+        window.addEventListener('blur', finish);
+        this.minimizedDrag = { win, cancel: finish };
+        return true;
     }
 
     _close(win) {
