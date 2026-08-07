@@ -1028,7 +1028,7 @@ export class ObjectsMenu {
             }
             .objects-menu-row {
                 display: grid;
-                grid-template-columns: 20px 16px 22px minmax(0, 1fr) auto 22px;
+                grid-template-columns: 20px 20px 16px 22px minmax(0, 1fr) auto 22px;
                 align-items: center;
                 gap: 5px;
                 min-height: 43px;
