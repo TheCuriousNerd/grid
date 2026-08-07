@@ -1572,3 +1572,60 @@ in addition to the ordinary panel empirical contracts at the top of this guide.
   cancels multi-account passkey sign-ins outright. macOS Touch ID passkeys
   stay env-gated (`GRID_WEBAUTHN_KEYCHAIN_GROUP`) until a signed build's
   `keychain-access-groups` entitlement carries the same group.
+- Bookmarks and a browser Settings page were added to both browsing surfaces.
+  They are profile-local records alongside history, home and per-site zoom
+  (`core.browser:bookmarks:v1`, `core.browser:settings:v1`), never replicated,
+  never placed in the world and never reachable from a shared browser — a
+  shared window is public and temporary, so its star and bookmarks bar are
+  hidden outright. Preserve: settings are read once per panel and refreshed
+  through `onBrowserRecordsChanged`, because the toolbar syncs on every
+  main-process state push and must not read storage there; every settings field
+  is one of a fixed set, so a corrupted record can only fall back to a default;
+  the search engine is passed INTO `resolveBrowserInput` rather than read by
+  `urls.js`, which would make `urls.js` and `store.js` a cycle; a search
+  template's `%s` is filled with a FUNCTION replacement, because `$&` inside an
+  encoded query is a `String.replace` substitution pattern; the bookmark cap
+  refuses the next bookmark instead of evicting the oldest, since unlike history
+  every entry was kept deliberately; and the desktop window keeps its OWN
+  bookmarks, settings and search choice in its own `grid-external-browser:`
+  scope, mirroring rather than sharing the panel's — its cookie jar is separate
+  too. The desktop window resolves a SEARCH itself (so its engine choice
+  applies) and passes anything address-shaped through unchanged for
+  `electron/browser-urls.js` to resolve authoritatively; `createTab` there
+  requires a real web address, which is why a blank new tab is a panel-only
+  setting.
+
+  Two things about zoom moved with the Settings default, and both are
+  load-bearing:
+
+  - `rememberHostZoom` no longer deletes a host at level 0. That sentinel was
+    correct while a missing entry meant "leave the guest alone"; a default zoom
+    makes it mean "use the default", so deleting would leave 100% as the one
+    level a site could never be pinned at. The map does not grow from passive
+    browsing — the only writers are an explicit zoom gesture and the wheel
+    handler below.
+  - A zoom level set while a document is LOADING is discarded. Measured on
+    Electron 43: the default arrived on `did-navigate` and the page still came
+    up at 100%, because Chromium re-initializes a guest's zoom from the session
+    as the page comes up, while the same level set on an idle page sticks. So
+    the panel asserts the level when the address changes AND again when loading
+    finishes, and never on the pushes in between — main's command handler ends
+    in `pushState`, so a continuous re-assert would re-enter through the state
+    channel. Ctrl/Cmd+wheel is applied by main and only reported back, so a
+    level that arrives on an idle page with no navigation is read as the user's
+    own gesture and remembered, which is what makes the wheel as durable as the
+    ⋯ menu's control.
+
+  A bookmark stores the guest's FULL address, which the state channel does not
+  carry: `statePathFor` reduces every push to origin+pathname because that is
+  where single-use tokens live and those pushes feed history, the session and
+  placed tabs. So the panel asks for it explicitly with the `current-url`
+  command — an early return alongside `open-window`, which already hands the
+  same value back for the same reason — once per navigation, and falls back to
+  the reduced address if that cannot be answered. `pushState` also carries a
+  `navigation` counter, bumped on `did-navigate`/`did-navigate-in-page` and
+  containing no part of the address: without it two pages that differ only in
+  their query (one video and the next) are indistinguishable to the renderer,
+  and the star would describe the wrong one. Do not widen the reduction in
+  `statePathFor` to solve this — the explicit, user-initiated read is the
+  boundary.

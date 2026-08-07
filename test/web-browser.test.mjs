@@ -6,7 +6,28 @@ import {
     sanitizeBrowserUrl
 } from '../electron/browser-urls.js';
 import webBrowser, {
+    BOOKMARKS_BAR_MODES,
+    CUSTOM_SEARCH_ENGINE_ID,
+    DEFAULT_BROWSER_SETTINGS,
+    MAX_BOOKMARKS,
     MAX_PANEL_TABS,
+    PANEL_BOOKMARKS_KEY,
+    PANEL_SETTINGS_KEY,
+    SEARCH_ENGINES,
+    addBookmark,
+    buildSearchUrl,
+    clearBookmarks,
+    isBookmarked,
+    moveBookmark,
+    onBrowserRecordsChanged,
+    readBookmarks,
+    readBrowserSettings,
+    readSearchUrl,
+    removeBookmark,
+    renameBookmark,
+    searchUrlForEngine,
+    writeBookmarks,
+    writeBrowserSettings,
     PANEL_HISTORY_KEY,
     PANEL_HOME_KEY,
     PANEL_PLACED_TABS_KEY,
@@ -575,11 +596,13 @@ test('panel zoom is stored per host, profile-scoped, and bounded', () => {
     // Port and scheme do not create a second entry.
     assert.equal(readHostZoom(hostOfPanelUrl('http://example.com:9000/x'), grid), 2);
 
-    // 100% is the default, so it is REMOVED rather than stored — otherwise the
-    // map grows one entry per site the user ever visited and left alone.
+    // 100% is stored like any other level. It used to be removed as "the
+    // default", which stopped meaning that once Settings could set a default
+    // zoom: a missing entry now means "use that default", so deleting would
+    // make 100% the one level a site could never be pinned at.
     assert.equal(rememberHostZoom('example.com', 0, grid), true);
-    assert.equal(readHostZoom('example.com', grid), null);
-    assert.deepEqual(documents.get(PANEL_ZOOM_KEY), {});
+    assert.equal(readHostZoom('example.com', grid), 0);
+    assert.deepEqual(documents.get(PANEL_ZOOM_KEY), { 'example.com': 0 });
 
     // Bounded: this is user-driven growth in localStorage.
     for (let index = 0; index < 260; index++) {
@@ -1025,6 +1048,9 @@ function createPanelBridge({ createFails = false, deferCreate = false } = {}) {
                     if (bridge.popOutFails) throw new Error('Too many browser windows are open');
                     return { poppedOut: true, id: 7, url: payload?.url || 'https://example.com/' };
                 }
+                if (action === 'current-url') {
+                    return { url: bridge.currentUrl };
+                }
                 if (action === 'open-window') {
                     if (bridge.openWindowFails) throw new Error('Too many browser windows are open');
                     if (bridge.openWindowReturnsEmpty) return { openedWindow: false };
@@ -1049,6 +1075,9 @@ function createPanelBridge({ createFails = false, deferCreate = false } = {}) {
             }
         },
         calls,
+        // What main answers 'current-url' with: the full address, as opposed to
+        // the origin+pathname the state channel carries.
+        currentUrl: null,
         popOutFails: false,
         openWindowFails: false,
         openWindowReturnsEmpty: false,
@@ -1342,7 +1371,7 @@ test('the panel address bar searches text submitted with Enter or Go', async (t)
     });
 
     address.value = 'giant otters';
-    const go = content.find((node) => node.textContent === 'Go');
+    const go = content.find((node) => node.title === 'Go');
     await go.fire('click');
     assert.deepEqual(bridge.calls.commands.at(-1), {
         surfaceId: 'surface-1',
@@ -1757,7 +1786,7 @@ test('find on page reaches the main-process search that had no UI at all', async
     await settle();
     bridge.push('surface-1', { url: 'https://example.com/' });
 
-    const findRow = content.children[0].children[2];
+    const findRow = content.find((node) => node.placeholder === 'Find on page').parentNode;
     assert.equal(findRow.style.display, 'none', 'closed until asked for');
     await (await browserMenuItem(content, 'Find on page')).fire('click');
     assert.equal(findRow.style.display, 'flex');
@@ -2093,4 +2122,633 @@ test('a full-screen page leaves the title bar alone, so the window still moves',
     assert.equal(content.style.position, '');
     assert.equal(content.style.height, '100%', 'and it fills the body again');
     await content._gridBrowserPanel.release();
+});
+
+// ---------------------------------------------------------------------------
+// Bookmarks and browser settings
+// ---------------------------------------------------------------------------
+
+test('bookmarks are one entry per address, ordered by hand, and kept private', () => {
+    const { grid, documents } = createStorageGrid();
+    globalThis.grid = grid;
+    assert.deepEqual(readBookmarks(grid), []);
+
+    assert.equal(addBookmark({ url: 'example.com/one', title: 'One' }, grid), true);
+    assert.equal(addBookmark({ url: 'https://b.example/two', title: 'Two' }, grid), true);
+    // New bookmarks go to the END, so the bar grows rightward.
+    assert.deepEqual(readBookmarks(grid).map((entry) => entry.url),
+        ['https://example.com/one', 'https://b.example/two']);
+    assert.equal(documents.get(PANEL_BOOKMARKS_KEY).version, 1);
+    assert.equal(isBookmarked('https://example.com/one', grid), true);
+    assert.equal(isBookmarked('https://example.com/other', grid), false);
+
+    // Bookmarking the same address again is not a second entry, and never
+    // overwrites a name the user typed with the page's own title.
+    renameBookmark('https://example.com/one', 'My name', grid);
+    assert.equal(addBookmark({ url: 'https://example.com/one', title: 'Page title' }, grid), false);
+    assert.equal(readBookmarks(grid).length, 2);
+    assert.equal(readBookmarks(grid)[0].title, 'My name');
+    // A title does fill in an entry that never had one.
+    addBookmark({ url: 'https://c.example/', title: '' }, grid);
+    assert.equal(addBookmark({ url: 'https://c.example/', title: 'Arrived later' }, grid), true);
+    assert.equal(readBookmarks(grid)[2].title, 'Arrived later');
+
+    // Reordering is what the bar reads.
+    assert.equal(moveBookmark('https://c.example/', -2, grid), true);
+    assert.deepEqual(readBookmarks(grid).map((entry) => entry.url),
+        ['https://c.example/', 'https://example.com/one', 'https://b.example/two']);
+    assert.equal(moveBookmark('https://c.example/', -1, grid), false, 'already leftmost');
+    assert.equal(moveBookmark('https://nothing.example/', 1, grid), false);
+
+    // An empty name goes back to showing the host, and a long one is bounded.
+    renameBookmark('https://c.example/', '   ', grid);
+    assert.equal(readBookmarks(grid)[0].title, '');
+    renameBookmark('https://c.example/', 'x'.repeat(5000), grid);
+    assert.equal(readBookmarks(grid)[0].title.length, 300);
+
+    assert.equal(removeBookmark('https://c.example/', grid), true);
+    assert.equal(removeBookmark('https://c.example/', grid), false);
+    assert.equal(readBookmarks(grid).length, 2);
+
+    // Nothing that is not a web address can ever become a bookmark.
+    for (const hostile of ['javascript:alert(1)', 'file:///etc/passwd', '', '   ', null, 42]) {
+        assert.equal(addBookmark({ url: hostile }, grid), false, String(hostile));
+    }
+    // A record hand-edited to hold duplicates or junk reads as neither.
+    documents.set(PANEL_BOOKMARKS_KEY, {
+        version: 1,
+        entries: [
+            { url: 'https://dupe.example/' },
+            { url: 'https://dupe.example/' },
+            { url: 'file:///etc/passwd' },
+            'not an object'
+        ]
+    });
+    assert.deepEqual(readBookmarks(grid).map((entry) => entry.url), ['https://dupe.example/']);
+    // A record from another version is ignored rather than half-read.
+    documents.set(PANEL_BOOKMARKS_KEY, { version: 99, entries: [{ url: 'https://evil.example/' }] });
+    assert.deepEqual(readBookmarks(grid), []);
+
+    clearBookmarks(grid);
+    assert.equal(documents.has(PANEL_BOOKMARKS_KEY), false);
+    delete globalThis.grid;
+});
+
+test('the bookmark cap refuses the next one rather than dropping an old one', () => {
+    const { grid } = createStorageGrid();
+    for (let index = 0; index < MAX_BOOKMARKS; index += 1) {
+        assert.equal(addBookmark({ url: `https://n${index}.example/` }, grid), true);
+    }
+    assert.equal(readBookmarks(grid).length, MAX_BOOKMARKS);
+    assert.equal(addBookmark({ url: 'https://over.example/' }, grid), false);
+    // The first bookmark — the one furthest left on the bar — is still there.
+    assert.equal(readBookmarks(grid)[0].url, 'https://n0.example/');
+    assert.equal(isBookmarked('https://over.example/', grid), false);
+});
+
+test('settings read complete, reject unknown values, and merge one field at a time', () => {
+    const { grid, documents } = createStorageGrid();
+    assert.deepEqual(readBrowserSettings(grid), { ...DEFAULT_BROWSER_SETTINGS });
+
+    writeBrowserSettings({ startup: 'home', saveHistory: false }, grid);
+    assert.equal(readBrowserSettings(grid).startup, 'home');
+    assert.equal(readBrowserSettings(grid).saveHistory, false);
+    // Everything not named keeps its value.
+    assert.equal(readBrowserSettings(grid).bookmarksBar, DEFAULT_BROWSER_SETTINGS.bookmarksBar);
+    writeBrowserSettings({ bookmarksBar: BOOKMARKS_BAR_MODES[1] }, grid);
+    assert.equal(readBrowserSettings(grid).startup, 'home', 'the earlier choice survives');
+
+    // A hand-edited or corrupted record can only ever fall back to a default.
+    documents.set(PANEL_SETTINGS_KEY, {
+        version: 1,
+        startup: 'whatever',
+        newTab: 7,
+        searchEngine: 'evil',
+        searchUrl: 'javascript:alert(1)',
+        bookmarksBar: null,
+        defaultZoom: 'lots',
+        saveHistory: 'yes'
+    });
+    assert.deepEqual(readBrowserSettings(grid), { ...DEFAULT_BROWSER_SETTINGS });
+    documents.set(PANEL_SETTINGS_KEY, { version: 99, startup: 'home' });
+    assert.deepEqual(readBrowserSettings(grid), { ...DEFAULT_BROWSER_SETTINGS });
+
+    // Zoom is clamped to the same range the panel's own controls use.
+    writeBrowserSettings({ defaultZoom: 999 }, grid);
+    assert.equal(readBrowserSettings(grid).defaultZoom, PANEL_MAX_ZOOM_LEVEL);
+    writeBrowserSettings({ defaultZoom: -999 }, grid);
+    assert.equal(readBrowserSettings(grid).defaultZoom, PANEL_MIN_ZOOM_LEVEL);
+});
+
+test('the chosen search engine decides what a non-address becomes', () => {
+    const { grid } = createStorageGrid();
+    // Built-in engines, and the default when nothing is chosen.
+    assert.equal(readSearchUrl(grid), DEFAULT_SEARCH_URL);
+    writeBrowserSettings({ searchEngine: 'google' }, grid);
+    assert.equal(readSearchUrl(grid), searchUrlForEngine('google'));
+    assert.ok(SEARCH_ENGINES.every((engine) => normalizeWebUrl(engine.searchUrl)));
+
+    // A custom address may say where the words go, or take them at the end.
+    writeBrowserSettings({
+        searchEngine: CUSTOM_SEARCH_ENGINE_ID,
+        searchUrl: 'https://search.example/find?q=%s&safe=1'
+    }, grid);
+    assert.equal(
+        resolveBrowserInput('grid spatial', { searchUrl: readSearchUrl(grid) }),
+        'https://search.example/find?q=grid%20spatial&safe=1'
+    );
+    // `$&` in a query is a substitution pattern to String.replace: the address
+    // must carry the words, not the pattern's expansion.
+    assert.equal(
+        buildSearchUrl('a$&b', 'https://search.example/?q=%s'),
+        'https://search.example/?q=a%24%26b'
+    );
+    assert.equal(
+        buildSearchUrl('a$&b', 'https://search.example/?q='),
+        'https://search.example/?q=a%24%26b'
+    );
+
+    // An unusable custom address falls back rather than leaving the address bar
+    // unable to search at all.
+    writeBrowserSettings({ searchEngine: CUSTOM_SEARCH_ENGINE_ID, searchUrl: 'javascript:x' }, grid);
+    assert.equal(readSearchUrl(grid), DEFAULT_SEARCH_URL);
+
+    // An address is never turned into a search whatever the engine is.
+    assert.equal(
+        resolveBrowserInput('example.com/page', { searchUrl: searchUrlForEngine('bing') }),
+        'https://example.com/page'
+    );
+    assert.equal(resolveBrowserInput('bing.com', { searchUrl: 'https://x.example/?q=' }),
+        'https://bing.com/');
+});
+
+test('a bookmark write reaches every panel through the store notification', () => {
+    const { grid } = createStorageGrid();
+    globalThis.grid = grid;
+    const seen = [];
+    const stop = onBrowserRecordsChanged((key) => seen.push(key));
+    addBookmark({ url: 'https://one.example/' }, grid);
+    writeBrowserSettings({ bookmarksBar: 'never' }, grid);
+    assert.deepEqual(seen, [PANEL_BOOKMARKS_KEY, PANEL_SETTINGS_KEY]);
+    stop();
+    addBookmark({ url: 'https://two.example/' }, grid);
+    assert.equal(seen.length, 2, 'a released panel stops hearing about writes');
+    delete globalThis.grid;
+});
+
+test('the star bookmarks the page it is next to, and the bar shows it', async (t) => {
+    const { grid } = createStorageGrid();
+    globalThis.grid = grid;
+    t.after(() => { delete globalThis.grid; });
+    const doc = createPanelDocument();
+    const bridge = createPanelBridge();
+    const content = buildBrowserGuestContent({ url: 'https://example.com/' }, doc, bridge);
+    await settle();
+
+    const star = content.find((node) => node.getAttribute('aria-label')?.startsWith('Bookmark this page'));
+    assert.ok(star, 'the toolbar has a star');
+    // Nothing is bookmarked, so the bar shows its own hint rather than nothing.
+    const bar = content.find((node) => node.getAttribute('aria-label') === 'Bookmarks');
+    assert.equal(bar.style.display, 'flex');
+    assert.ok(bar.children.some((child) => /Bookmark a page/.test(child.textContent)));
+
+    bridge.push('surface-1', { url: 'https://example.com/', title: 'Example' });
+    await star.fire('click');
+    assert.deepEqual(readBookmarks(grid).map((entry) => entry.url), ['https://example.com/']);
+    assert.equal(readBookmarks(grid)[0].title, 'Example');
+    assert.equal(star.getAttribute('aria-pressed'), 'true');
+
+    // The chip is on the bar, and clicking it navigates the tab it belongs to.
+    const chip = bar.children.find((child) => child.textContent === 'Example');
+    assert.ok(chip, 'the bookmark is on the bar');
+    await chip.fire('click');
+    assert.deepEqual(bridge.calls.commands.at(-1), {
+        surfaceId: 'surface-1',
+        action: 'navigate',
+        payload: { url: 'https://example.com/' }
+    });
+
+    // A second press is the way back out.
+    await star.fire('click');
+    assert.deepEqual(readBookmarks(grid), []);
+    assert.equal(star.getAttribute('aria-pressed'), 'false');
+});
+
+test('the bookmarks bar follows the setting, and never appears in a shared browser', async (t) => {
+    const { grid } = createStorageGrid();
+    globalThis.grid = grid;
+    t.after(() => { delete globalThis.grid; });
+    addBookmark({ url: 'https://kept.example/', title: 'Kept' }, grid);
+
+    const bridge = createPanelBridge();
+    const content = buildBrowserGuestContent({ url: 'https://example.com/' },
+        createPanelDocument(), bridge);
+    await settle();
+    const bar = content.find((node) => node.getAttribute('aria-label') === 'Bookmarks');
+    assert.equal(bar.style.display, 'flex');
+
+    // 'never' hides it in the panels that are already open, not only the next.
+    writeBrowserSettings({ bookmarksBar: 'never' }, grid);
+    assert.equal(bar.style.display, 'none');
+
+    // 'home' shows it on a blank tab and on the home page, and hides it
+    // elsewhere.
+    writeBrowserSettings({ bookmarksBar: 'home' }, grid);
+    bridge.push('surface-1', { url: 'https://example.com/' });
+    assert.equal(bar.style.display, 'none', 'an ordinary page');
+    bridge.push('surface-1', { url: DEFAULT_START_URL });
+    assert.equal(bar.style.display, 'flex', 'the home page');
+
+    writeBrowserSettings({ bookmarksBar: 'always' }, grid);
+    const shared = buildBrowserGuestContent({}, createPanelDocument(), bridge, {
+        shared: true,
+        shareId: 'share-1',
+        shareGeneration: 1
+    });
+    await settle();
+    const sharedBar = shared.find((node) => node.getAttribute('aria-label') === 'Bookmarks');
+    assert.equal(sharedBar.style.display, 'none',
+        'a shared browser is public and temporary, so it has no bookmarks');
+    const sharedStar = shared.find(
+        (node) => node.getAttribute('aria-label')?.startsWith('Bookmark this page')
+    );
+    assert.equal(sharedStar.style.display, 'none');
+});
+
+test('settings opened from the ⋯ menu change what the panel does', async (t) => {
+    const { grid } = createStorageGrid();
+    globalThis.grid = grid;
+    t.after(() => { delete globalThis.grid; });
+    const doc = createPanelDocument();
+    const bridge = createPanelBridge();
+    const content = buildBrowserGuestContent({ url: 'https://example.com/' }, doc, bridge);
+    await settle();
+
+    await (await browserMenuItem(content, 'Settings')).fire('click');
+    const section = (heading) => content.find((node) => node.textContent === heading)?.parentNode;
+    assert.ok(section('On startup'), 'the settings page is open');
+    assert.ok(section('Search'));
+    assert.ok(section('Bookmarks bar'));
+
+    // Choosing an engine is what a search then uses.
+    const google = section('Search').find((node) => node.textContent === 'Google');
+    await google.fire('click');
+    assert.equal(readBrowserSettings(grid).searchEngine, 'google');
+    const address = content.find((node) => node.placeholder === 'Search or enter a web address');
+    address.value = 'spatial computing';
+    await address.fire('keydown', { key: 'Enter' });
+    assert.equal(
+        bridge.calls.commands.at(-1).payload.url,
+        'https://www.google.com/search?q=spatial%20computing'
+    );
+
+    // Turning history off stops new pages being recorded.
+    await (await browserMenuItem(content, 'Settings')).fire('click');
+    await section('History and data').find((node) => node.textContent === 'Do not save history')
+        .fire('click');
+    assert.equal(readBrowserSettings(grid).saveHistory, false);
+    bridge.push('surface-1', { url: 'https://unrecorded.example/', title: 'Quiet' });
+    await settle();
+    assert.equal(readBrowsingHistory(grid).some((entry) => /unrecorded/.test(entry.url)), false);
+});
+
+test('a new tab follows the new-tab setting, and startup follows its own', async (t) => {
+    const { grid } = createStorageGrid();
+    globalThis.grid = grid;
+    t.after(() => { delete globalThis.grid; });
+    writeHomeUrl('https://home.example/', grid);
+    writeBrowserSettings({ newTab: 'blank' }, grid);
+
+    const bridge = createPanelBridge();
+    const content = buildBrowserGuestContent({ url: 'https://example.com/' },
+        createPanelDocument(), bridge);
+    await settle();
+    await content.find((node) => node.getAttribute('aria-label') === 'New tab').fire('click');
+    await settle();
+    assert.deepEqual(bridge.calls.created.at(-1), { url: null, persist: true },
+        'a blank new tab opens on an empty address bar');
+
+    writeBrowserSettings({ newTab: 'home' }, grid);
+    await content.find((node) => node.getAttribute('aria-label') === 'New tab').fire('click');
+    await settle();
+    assert.deepEqual(bridge.calls.created.at(-1), { url: 'https://home.example/', persist: true });
+});
+
+test('startup set to the home page opens there without publishing it', async (t) => {
+    const { grid: storage } = createStorageGrid();
+    const bridge = createPanelBridge();
+    globalThis.grid = storage;
+    globalThis.document = createPanelDocument();
+    globalThis.gridDesktop = bridge;
+    t.after(() => {
+        delete globalThis.grid;
+        delete globalThis.document;
+        delete globalThis.gridDesktop;
+    });
+    writeHomeUrl('https://home.example/', storage);
+    writePanelSession({ tabs: ['https://old.example/'], activeIndex: 0 }, storage);
+
+    const { grid, ctx, state } = createFakeGrid();
+    await webBrowser.onLoad(grid, ctx);
+    t.after(() => webBrowser.onUnload(grid, { reloading: false }));
+
+    // Restoring is the default and stays the behavior that shipped before there
+    // was a setting: no address, so the panel carries on from the stored tabs.
+    await webBrowser.api.open(null, { mode: 'panel' });
+    await settle();
+    assert.deepEqual(state.windows.at(-1).params, {});
+    assert.equal(bridge.calls.created.at(-1).url, 'https://old.example/');
+
+    writeBrowserSettings({ startup: 'home' }, storage);
+    await webBrowser.api.open(null, { mode: 'panel' });
+    await settle();
+    assert.equal(bridge.calls.created.at(-1).url, 'https://home.example/',
+        'the panel opens on the home page');
+    // ...and `params` stays empty. Params are what a PUBLIC placement writes
+    // onto a replicated, persisted anchor, so a home page there would publish
+    // it to every peer in the space for a panel nobody typed an address into.
+    assert.deepEqual(state.windows.at(-1).params, {});
+
+    // An explicit address is still an explicit address, and is what params are
+    // for — that is the address the user asked to browse.
+    await webBrowser.api.open('https://asked.example/', { mode: 'panel' });
+    await settle();
+    assert.deepEqual(state.windows.at(-1).params, { url: 'https://asked.example/' });
+});
+
+test('a site can be pinned at 100% even when the default zoom is not', async (t) => {
+    const { grid } = createStorageGrid();
+    globalThis.grid = grid;
+    t.after(() => { delete globalThis.grid; });
+    writeBrowserSettings({ defaultZoom: 1 }, grid);
+
+    const bridge = createPanelBridge();
+    const content = buildBrowserGuestContent({ url: 'https://site.example/' },
+        createPanelDocument(), bridge);
+    await settle();
+    // A site with no level of its own gets the default.
+    bridge.push('surface-1', { url: 'https://site.example/', zoom: 0 });
+    assert.deepEqual(bridge.calls.commands.at(-1),
+        { surfaceId: 'surface-1', action: 'set-zoom', payload: { level: 1 } });
+
+    // Resetting this one site to 100% has to STICK. It used to be stored as
+    // "no entry", which the default then overrode on the next visit.
+    await (await browserMenuItem(content, 'Reset zoom')).fire('click');
+    assert.equal(readHostZoom('site.example', grid), 0);
+
+    const second = buildBrowserGuestContent({ url: 'https://site.example/' },
+        createPanelDocument(), createPanelBridge());
+    await settle();
+    const later = createPanelBridge();
+    const third = buildBrowserGuestContent({ url: 'https://site.example/' },
+        createPanelDocument(), later);
+    await settle();
+    later.push('surface-1', { url: 'https://site.example/', zoom: 0 });
+    assert.equal(
+        later.calls.commands.filter((call) => call.action === 'set-zoom').length,
+        0,
+        'the site stays at the level it was pinned to'
+    );
+    await second._gridBrowserPanel?.release?.();
+    await content._gridBrowserPanel?.release?.();
+    await third._gridBrowserPanel?.release?.();
+});
+
+test('a bookmark write that would not fit is refused, never trimmed', () => {
+    const { grid } = createStorageGrid();
+    // Roughly 4 KiB per entry, so ~130 of them reach the record's byte bound.
+    const padding = 'a'.repeat(3900);
+    let stored = 0;
+    for (let index = 0; index < 200; index += 1) {
+        if (!addBookmark({ url: `https://example.com/${index}/${padding}` }, grid)) break;
+        stored += 1;
+    }
+    assert.ok(stored > 0 && stored < 200, 'the byte bound is what stopped it');
+    assert.equal(readBookmarks(grid).length, stored);
+    // The refusal is honest: nothing claims to have been added.
+    assert.equal(addBookmark({ url: `https://example.com/over/${padding}` }, grid), false);
+    assert.equal(isBookmarked(`https://example.com/over/${padding}`, grid), false);
+    assert.equal(readBookmarks(grid).length, stored);
+    // And an UNRELATED edit on a record at its bound does not eat whatever sat
+    // at the end of the bar — the write either fits whole or is refused whole.
+    const last = readBookmarks(grid).at(-1).url;
+    const first = readBookmarks(grid)[0].url;
+    renameBookmark(first, 'T'.repeat(300), grid);
+    assert.equal(readBookmarks(grid).length, stored, 'no bookmark was dropped to make room');
+    assert.equal(readBookmarks(grid).at(-1).url, last);
+    // A write that genuinely cannot fit changes nothing at all.
+    assert.equal(
+        writeBookmarks([...readBookmarks(grid), { url: `https://example.com/x/${padding}` }], grid),
+        false
+    );
+    assert.equal(readBookmarks(grid).length, stored);
+    assert.equal(readBookmarks(grid).at(-1).url, last);
+});
+
+test('a search address never runs past the bound the sanitizer enforces', () => {
+    // encodeURIComponent leaves an apostrophe raw; URL serialization escapes it
+    // to %27, so a budget counted before serialization undercounts.
+    for (const query of ["a".repeat(16357) + "'", "it's ".repeat(3300), '🦦 '.repeat(16384)]) {
+        const built = buildSearchUrl(query);
+        assert.ok(built, 'a long query is truncated, never dropped');
+        assert.ok(built.length <= 16384, `${built.length} for ${query.slice(0, 12)}…`);
+        // The renderer and the Electron sanitizer must agree, or the address
+        // the renderer resolves is the one main then refuses.
+        assert.equal(resolveBrowserInput(query), resolveElectronBrowserInput(query));
+    }
+});
+
+test('the bookmarks bar recognizes a home page that carries a query', async (t) => {
+    const { grid } = createStorageGrid();
+    globalThis.grid = grid;
+    t.after(() => { delete globalThis.grid; });
+    addBookmark({ url: 'https://kept.example/', title: 'Kept' }, grid);
+    writeHomeUrl('https://www.google.com/?hl=en', grid);
+    writeBrowserSettings({ bookmarksBar: 'home' }, grid);
+
+    const bridge = createPanelBridge();
+    const content = buildBrowserGuestContent({}, createPanelDocument(), bridge);
+    await settle();
+    const bar = content.find((node) => node.getAttribute('aria-label') === 'Bookmarks');
+    assert.equal(bar.style.display, 'flex', 'a tab with no address yet');
+
+    // Main reduces every address to origin+pathname before the renderer sees
+    // it, so the stored home has to be reduced the same way to compare.
+    bridge.push('surface-1', { url: 'https://www.google.com/' });
+    assert.equal(bar.style.display, 'flex', 'the home page');
+    bridge.push('surface-1', { url: 'https://elsewhere.example/' });
+    assert.equal(bar.style.display, 'none');
+});
+
+test('half-typed text in an overlay survives a record change under the cursor', async (t) => {
+    const { grid } = createStorageGrid();
+    globalThis.grid = grid;
+    t.after(() => { delete globalThis.grid; });
+    addBookmark({ url: 'https://alpha.example/', title: 'Alpha' }, grid);
+
+    const bridge = createPanelBridge();
+    const content = buildBrowserGuestContent({ url: 'https://example.com/' },
+        createPanelDocument(), bridge);
+    await settle();
+    bridge.push('surface-1', { url: 'https://example.com/', title: 'Example' });
+
+    // Settings: type an address, then touch another setting before saving.
+    await (await browserMenuItem(content, 'Settings')).fire('click');
+    const homeField = () => content.find((node) => node.getAttribute('aria-label') === 'Home page address');
+    homeField().value = 'https://intranet.example/start';
+    await homeField().fire('input');
+    const newTabs = content.find((node) => node.textContent === 'New tabs').parentNode;
+    await newTabs.find((node) => node.textContent === 'Blank page').fire('click');
+    assert.equal(homeField().value, 'https://intranet.example/start',
+        'the typed address is still there after the page rebuilt');
+    await homeField().fire('keydown', { key: 'Enter' });
+    assert.equal(readHomeUrl(grid), 'https://intranet.example/start');
+
+    // Text that is not an address is a typo, not a request to forget the home
+    // page that is already set.
+    homeField().value = 'not an address';
+    await homeField().fire('input');
+    await homeField().fire('keydown', { key: 'Enter' });
+    assert.equal(readHomeUrl(grid), 'https://intranet.example/start');
+    assert.ok(content.find((node) => /not a web address/.test(node.textContent || '')));
+
+    // A bookmark rename in progress survives another panel bookmarking a page.
+    await (await browserMenuItem(content, 'Bookmarks')).fire('click');
+    await content.find((node) => node.title === 'Rename this bookmark').fire('click');
+    const nameField = () => content.find((node) => node.getAttribute('aria-label') === 'Bookmark name');
+    nameField().value = 'My reading list';
+    await nameField().fire('input');
+    addBookmark({ url: 'https://from-another-panel.example/' }, grid);
+    assert.equal(nameField().value, 'My reading list');
+    await nameField().fire('keydown', { key: 'Enter' });
+    assert.equal(readBookmarks(grid)[0].title, 'My reading list');
+
+    // Leaving the overlay abandons the draft, as closing a dialog does.
+    await (await browserMenuItem(content, 'Settings')).fire('click');
+    homeField().value = 'https://discarded.example/';
+    await homeField().fire('input');
+    await content.button('Close settings').fire('click');
+    await (await browserMenuItem(content, 'Settings')).fire('click');
+    assert.equal(homeField().value, 'https://intranet.example/start');
+});
+
+test('zoom is re-asserted after a navigation, and a wheel zoom is remembered', async (t) => {
+    const { grid } = createStorageGrid();
+    globalThis.grid = grid;
+    t.after(() => { delete globalThis.grid; });
+    writeBrowserSettings({ defaultZoom: 1 }, grid);
+
+    const bridge = createPanelBridge();
+    const content = buildBrowserGuestContent({ url: 'https://redirects.example/' },
+        createPanelDocument(), bridge);
+    await settle();
+    const zooms = () => bridge.calls.commands.filter((call) => call.action === 'set-zoom');
+
+    bridge.push('surface-1', { url: 'https://redirects.example/', zoom: 0, loading: true });
+    assert.deepEqual(zooms().at(-1).payload, { level: 1 }, 'a new site gets the default');
+
+    // Measured on Electron 43: a level set while the document is loading is
+    // discarded — Chromium re-initializes a guest's zoom from the session as the
+    // page comes up — so the page reports 100% again once it has settled and the
+    // level has to be put back, or the setting silently does nothing.
+    bridge.push('surface-1', { url: 'https://redirects.example/', zoom: 0, loading: false });
+    assert.deepEqual(zooms().at(-1).payload, { level: 1 }, 'and again once it has loaded');
+
+    // A redirect WITHIN the same host is still a navigation.
+    bridge.push('surface-1', { url: 'https://redirects.example/en-US/', zoom: 0 });
+    assert.deepEqual(zooms().at(-1).payload, { level: 1 }, 'and keeps it across a redirect');
+
+    // Ctrl/Cmd+wheel is applied by the main process and only reported here, so a
+    // level that arrives on an idle page without a navigation is the user's own
+    // gesture.
+    bridge.push('surface-1', { url: 'https://redirects.example/en-US/', zoom: 1 });
+    const before = zooms().length;
+    bridge.push('surface-1', { url: 'https://redirects.example/en-US/', zoom: 2 });
+    assert.equal(zooms().length, before, 'their gesture is not fought');
+    assert.equal(readHostZoom('redirects.example', grid), 2, 'it is remembered');
+
+    // And the next navigation puts THAT back rather than the default.
+    bridge.push('surface-1', { url: 'https://redirects.example/next', zoom: 0 });
+    assert.deepEqual(zooms().at(-1).payload, { level: 2 });
+
+    // An incognito tab reads the profile's levels but never writes one.
+    const secret = createPanelBridge();
+    const incognito = buildBrowserGuestContent({ persist: false }, createPanelDocument(), secret);
+    await settle();
+    secret.push('surface-1', { url: 'https://private.example/', zoom: 0 });
+    secret.push('surface-1', { url: 'https://private.example/', zoom: 0 });
+    secret.push('surface-1', { url: 'https://private.example/', zoom: 3 });
+    assert.equal(readHostZoom('private.example', grid), null);
+    await incognito._gridBrowserPanel?.release?.();
+    await content._gridBrowserPanel?.release?.();
+});
+
+test('a bookmark keeps the address the page is actually at, query and all', async (t) => {
+    const { grid } = createStorageGrid();
+    globalThis.grid = grid;
+    t.after(() => { delete globalThis.grid; });
+    const bridge = createPanelBridge();
+    // Main reduces the address it pushes to origin+pathname, because query and
+    // fragment are where single-use tokens live. For a page whose identity IS
+    // its query, that is the wrong destination to keep.
+    bridge.currentUrl = 'https://youtube.com/watch?v=abc123';
+    const content = buildBrowserGuestContent({ url: 'https://youtube.com/watch?v=abc123' },
+        createPanelDocument(), bridge);
+    await settle();
+    bridge.push('surface-1', { url: 'https://youtube.com/watch', title: 'A video', navigation: 1 });
+    await settle();
+
+    const star = content.find(
+        (node) => node.getAttribute('aria-label')?.startsWith('Bookmark this page')
+    );
+    await star.fire('click');
+    assert.deepEqual(readBookmarks(grid).map((entry) => entry.url),
+        ['https://youtube.com/watch?v=abc123']);
+
+    // And the star describes THIS video, not every page under /watch. The next
+    // video differs only in its query, which the state channel strips — so
+    // main's navigation counter is the only thing that says the page moved.
+    bridge.currentUrl = 'https://youtube.com/watch?v=different';
+    bridge.push('surface-1', { url: 'https://youtube.com/watch', title: 'Another', navigation: 2 });
+    await settle();
+    assert.equal(star.getAttribute('aria-pressed'), 'false');
+    bridge.currentUrl = 'https://youtube.com/watch?v=abc123';
+    bridge.push('surface-1', { url: 'https://youtube.com/watch', title: 'A video', navigation: 3 });
+    await settle();
+    assert.equal(star.getAttribute('aria-pressed'), 'true');
+
+    // A main process that cannot answer leaves the reduced address as the
+    // fallback rather than leaving the star unusable.
+    const offline = createPanelBridge();
+    offline.currentUrl = null;
+    const plain = buildBrowserGuestContent({ url: 'https://example.com/page' },
+        createPanelDocument(), offline);
+    await settle();
+    offline.push('surface-1', { url: 'https://example.com/page', navigation: 1 });
+    await settle();
+    await plain.find((node) => node.getAttribute('aria-label')?.startsWith('Bookmark this page'))
+        .fire('click');
+    assert.ok(readBookmarks(grid).some((entry) => entry.url === 'https://example.com/page'));
+});
+
+test('a bookmark list is only cleared on purpose, never by a bad caller', () => {
+    const { grid, documents } = createStorageGrid();
+    addBookmark({ url: 'https://kept.example/' }, grid);
+
+    // Junk in must not take the list with it.
+    for (const hostile of [null, undefined, 'nope', 42, { url: 'x' }]) {
+        assert.equal(writeBookmarks(hostile, grid), false, String(hostile));
+        assert.equal(readBookmarks(grid).length, 1);
+    }
+    // A list whose every entry is unusable is a caller with a bug, not a
+    // request to forget everything.
+    assert.equal(writeBookmarks([{ url: 'javascript:alert(1)' }, 'nonsense'], grid), false);
+    assert.equal(readBookmarks(grid).length, 1);
+
+    // Clearing on purpose still works, both ways.
+    assert.equal(writeBookmarks([], grid), true);
+    assert.equal(documents.has(PANEL_BOOKMARKS_KEY), false);
+    addBookmark({ url: 'https://kept.example/' }, grid);
+    clearBookmarks(grid);
+    assert.deepEqual(readBookmarks(grid), []);
 });
