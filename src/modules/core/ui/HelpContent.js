@@ -551,7 +551,10 @@ const BUILT_IN_HELP_PAGES = [
                 <li><strong>Move</strong> — drag the title bar.</li>
                 <li><strong>Resize</strong> — drag the bottom-right corner.</li>
                 <li><strong>Minimize</strong> — click <strong>−</strong> to put a desktop window in the dock
-                    along the bottom of the screen. Click its title in the dock to restore it.</li>
+                    along the bottom of the screen. Click its title in the dock to restore it. Drag a minimized
+                    box along the bottom to reorder it, or drag it off the bottom to park it anywhere on the
+                    screen — it stays where you put it, and returns there the next time you minimize that
+                    window. Drag it back to the bottom to rejoin the row.</li>
                 <li><strong>Close</strong> — click <strong>✕</strong> in the title bar.</li>
                 <li><strong>Place into the world</strong> — click the <strong>cube icon</strong> in the title
                     bar. A public placement shares its stable kind and serializable params: peers with that kind's
