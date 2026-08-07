@@ -4,6 +4,7 @@ import {
     TRUST_STATES,
     buildServerPin,
     evaluateServerTrust,
+    findServerPin,
     isAutomaticTrustState,
     isHardStopTrustState,
     updateServerPin
@@ -1441,7 +1442,11 @@ export class NetworkManager {
             blockedKeys,
             peerNames,
             invited,
-            pin: this.getTrustedServer(summary?.serverPublicKey)
+            // Resolved through any rotation the handshake verified: a pin is
+            // keyed by the identity that was current when it was made, so a
+            // server that has since rotated would otherwise read as
+            // unrecognized despite months of trust.
+            pin: findServerPin(this.trustedServers, summary)
         });
     }
 
@@ -1478,13 +1483,21 @@ export class NetworkManager {
     }
 
     async _rememberTrustedServer(summary, { address = null, label = null } = {}) {
-        const existing = this.getTrustedServer(summary.serverPublicKey);
+        const existing = findServerPin(this.trustedServers, summary);
         const pin = existing
-            ? updateServerPin(existing, summary, { address })
+            ? {
+                // A rotation moves the pin onto the key the server presents
+                // now, so the old entry does not linger as a second record of
+                // the same server.
+                ...updateServerPin(existing, summary, { address }),
+                serverPublicKey: summary.serverPublicKey
+            }
             : buildServerPin(summary, { address, label });
+        const previousKey = existing?.serverPublicKey ?? null;
         this.trustedServers = [
             pin,
-            ...this.trustedServers.filter((entry) => entry.serverPublicKey !== pin.serverPublicKey)
+            ...this.trustedServers.filter((entry) => entry.serverPublicKey !== pin.serverPublicKey
+                && entry.serverPublicKey !== previousKey)
         ].slice(0, 50);
         await this._saveTrustedServers();
         this._emit('trusted-servers-changed', { serverPublicKey: pin.serverPublicKey, removed: false });

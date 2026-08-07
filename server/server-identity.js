@@ -224,11 +224,36 @@ export async function verifyRotationChain(fromKey, toKey, rotations) {
     return current === toKey;
 }
 
-function readJsonFile(filePath) {
+// Reading a state file has two failure modes that must not be confused:
+// the file is absent (first run — create it), or the file is there and
+// unreadable (corruption — do NOT treat it as absent). Collapsing both to
+// `null` is how a truncated identity.json would silently mint a brand-new
+// server key and strand every peer that had pinned the old one.
+//
+// `required: true` therefore throws on an existing-but-unparseable file.
+// Callers whose state is recoverable (a lost claim can be re-signed, a lost
+// invite re-issued) pass it as false and continue with defaults, because
+// refusing to boot over a damaged invites file would be the worse failure.
+function readJsonFile(filePath, { required = false } = {}) {
+    if (!fs.existsSync(filePath)) return null;
+    let raw;
     try {
-        if (!fs.existsSync(filePath)) return null;
-        return JSON.parse(fs.readFileSync(filePath, 'utf-8'));
-    } catch {
+        raw = fs.readFileSync(filePath, 'utf-8');
+    } catch (error) {
+        if (required) throw new Error(`Could not read ${filePath}: ${error.message}`);
+        return null;
+    }
+    try {
+        return JSON.parse(raw);
+    } catch (error) {
+        if (required) {
+            throw new Error(
+                `Corrupt server state file: ${filePath} (${error.message}). `
+                + 'Restore it from a backup, or delete it to start a NEW server identity '
+                + 'that every peer will have to trust again.'
+            );
+        }
+        console.warn(`[Identity] Ignoring unreadable ${path.basename(filePath)}: ${error.message}`);
         return null;
     }
 }
@@ -266,7 +291,7 @@ export class ServerIdentityService {
         fs.mkdirSync(this.dir, { recursive: true, mode: 0o700 });
         try { fs.chmodSync(this.dir, 0o700); } catch { /* best effort on exotic filesystems */ }
 
-        const stored = readJsonFile(path.join(this.dir, IDENTITY_FILE));
+        const stored = readJsonFile(path.join(this.dir, IDENTITY_FILE), { required: true });
         if (stored?.publicKeyHex && stored?.privateKeyJwk && isPublicKeyHex(stored.publicKeyHex)) {
             try {
                 await this._importIdentity(stored);

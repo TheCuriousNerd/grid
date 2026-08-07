@@ -214,6 +214,43 @@ export function evaluateServerTrust(summary, context = {}) {
 // identity travels into it — never a token, never a private key, and the
 // address is kept separately as history so a moved server is still the same
 // server.
+// Find this profile's pin for a server, following any rotation the handshake
+// verified.
+//
+// A pin is keyed by the identity key that was current when it was made. When
+// a server rotates, the summary presents the NEW key plus the signed links
+// proving the old key authorised it — so a lookup by the new key alone misses
+// the pin and reports a server the user has trusted for months as
+// unrecognized. The rotation chain is exactly what exists to prevent that.
+export function findServerPin(pins, summary) {
+    if (!Array.isArray(pins) || !summary?.serverPublicKey) return null;
+    const direct = pins.find((pin) => pin.serverPublicKey === summary.serverPublicKey);
+    if (direct) return direct;
+
+    // Walk the verified links backwards: any pin whose key is a link's old
+    // key, where that link leads (possibly through further links) to the key
+    // presented now.
+    const rotations = Array.isArray(summary.rotations) ? summary.rotations : [];
+    if (rotations.length === 0) return null;
+    const byOldKey = new Map();
+    for (const link of rotations) {
+        if (link?.oldServerPublicKey && link?.newServerPublicKey) {
+            byOldKey.set(link.oldServerPublicKey, link.newServerPublicKey);
+        }
+    }
+    for (const pin of pins) {
+        let key = pin.serverPublicKey;
+        // Bounded by the chain length; a cycle cannot outrun it.
+        for (let step = 0; step < byOldKey.size + 1; step += 1) {
+            const next = byOldKey.get(key);
+            if (!next) break;
+            if (next === summary.serverPublicKey) return pin;
+            key = next;
+        }
+    }
+    return null;
+}
+
 export function buildServerPin(summary, { address = null, label = null, now = Date.now() } = {}) {
     return {
         serverPublicKey: summary.serverPublicKey,
@@ -264,8 +301,12 @@ export function looksPrivateLiteral(address) {
     const host = bracketed ? bracketed[1] : raw.replace(/:\d+$/, '');
     const ipv4 = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
     if (ipv4) {
-        const [a, b] = ipv4.slice(1).map(Number);
-        if (a > 255 || b > 255) return false;
+        const octets = ipv4.slice(1).map(Number);
+        // Every octet, not just the two the range checks read: `192.168.999.9`
+        // is not an address at all, and calling it private would route it to
+        // the LAN path to fail there with an unrelated message.
+        if (octets.some((octet) => octet > 255)) return false;
+        const [a, b] = octets;
         return a === 127 || a === 10
             || (a === 172 && b >= 16 && b <= 31)
             || (a === 192 && b === 168)
@@ -288,9 +329,12 @@ export function parsePairingInvite(text) {
     let params;
     try {
         const url = new URL(raw);
-        if (url.hostname !== 'connect' && url.pathname && url.pathname !== '' && url.pathname !== '/') {
-            return null;
-        }
+        // Both checks are unconditional. Guarding the path check behind the
+        // hostname check meant `grid://connect/anything?host=…` was accepted,
+        // because a matching host skipped the path test entirely — which is
+        // the opposite of the "no path" rule this parser claims.
+        if (url.hostname !== 'connect') return null;
+        if (url.pathname && url.pathname !== '' && url.pathname !== '/') return null;
         params = url.searchParams;
     } catch {
         return null;

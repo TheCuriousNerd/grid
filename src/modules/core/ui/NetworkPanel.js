@@ -645,7 +645,13 @@ export class NetworkPanel {
                     this._setDirectConnectionResult(result, `Connecting to ${address}…`, 'pending');
                 }
                 try {
-                    const attempt = await this.net.connectPublicPeer?.(address);
+                    // Pin the saved identity: if that address now answers as a
+                    // different server, the backend rejects it outright rather
+                    // than parking an authenticated socket waiting for a
+                    // confirmation this click path did not ask for.
+                    const attempt = await this.net.connectPublicPeer?.(address, {
+                        fingerprint: server.fingerprint || null
+                    });
                     // Reuse the same presentation as the address form: a
                     // reconnect can still need confirmation, or hit an
                     // ownership-change hard stop, and both were invisible
