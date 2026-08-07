@@ -2178,13 +2178,16 @@ export class WorldInteractions {
 
         const inventoryApi = this.grid.modules.get('core.inventory')?.api;
         if (this._isInventoryDroppable(entity) && inventoryApi?.captureEntities) {
+            const canCapture = typeof inventoryApi.canCaptureEntity === 'function'
+                ? inventoryApi.canCaptureEntity(entity, { keep: true })
+                : canDuplicate;
             items.push({
-                label: 'Store in Inventory',
+                label: 'Copy to Inventory',
                 icon: 'grid:backpack',
                 // Foreign entities can't be stored while visiting — the
                 // owner's later denial couldn't claw the copy back.
-                disabled: !canModify || !(inventoryApi.canCaptureEntity?.(entity) ?? true),
-                action: () => this._storeInInventory([entity])
+                disabled: !canCapture,
+                action: () => this._copyToInventory([entity])
             });
         }
 
@@ -2991,36 +2994,41 @@ export class WorldInteractions {
         ];
 
         const invApi = this.grid.modules.get('core.inventory')?.api;
+        const hasCaptureCheck = typeof invApi?.canCaptureEntity === 'function';
         const storable = targets.filter((t) => this._isInventoryDroppable(t) &&
-            (invApi?.canCaptureEntity?.(t) ?? true));
+            (!hasCaptureCheck || invApi.canCaptureEntity(t, { keep: true })));
         if (storable.length && invApi?.captureEntities) {
             items.splice(items.length - 2, 0, {
-                label: `Store ${storable.length} in Inventory`,
+                label: `Copy ${storable.length} to Inventory`,
                 icon: 'grid:backpack',
-                disabled: !canModify,
-                action: () => this._storeInInventory(storable)
+                disabled: hasCaptureCheck ? false : !canDuplicate,
+                action: () => this._copyToInventory(storable)
             });
         }
 
         ui.api.showContextMenu(screenX, screenY, items, { entityId: entity.id });
     }
 
-    // Move supported entities into the inventory (context menu path; the
-    // drag path goes through _handleDomDrop → the inventory window).
-    async _storeInInventory(entityList) {
+    // Copy supported entities into the inventory, leaving the world objects
+    // where they are. A menu click carries no Alt modifier to invert with, so
+    // this action is always the non-destructive one; moving an object in is
+    // the drag gesture's job (and the Inventory "Copy items in and out"
+    // setting decides which way a plain drag goes).
+    async _copyToInventory(entityList) {
         const inventory = this.grid.modules.get('core.inventory');
         const ids = entityList.filter((e) => this._isInventoryDroppable(e)).map((e) => e.id);
         if (!ids.length || !inventory?.api?.captureEntities) return;
 
-        const result = await inventory.api.captureEntities(ids);
+        const result = await inventory.api.captureEntities(ids, [], { keep: true });
         if (result?.undo) {
             this.history.push({
-                label: 'store in inventory',
+                label: 'copy to inventory',
                 undo: result.undo,
                 redo: result.redo
             });
         }
-        this._clearSelection();
+        // The sources survive, so the selection they were acted on through
+        // still describes something and is left alone.
     }
 
     // Set every selected object's axis value to the right-clicked one's.
