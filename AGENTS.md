@@ -222,6 +222,9 @@ server/server.js                    Express storage/static API + WebSocket route
 server/update.js                    Self-update service: git fast-forward + release checks
 server/addons.js                    Generic lazy server-addon discovery and WS routing
 server/p2p.js                       UDP discovery and inter-server mesh
+server/peer-endpoints.js            Endpoint parsing, DNS resolution/validation, address classes
+server/server-identity.js           Server identity key, profile ownership claims, invites
+server/public-mesh.js               Opt-in public TLS listener and authenticated mesh handshake
 vite.config.js                      Build config and PDF runtime asset copying
 public/modules/hello-grid.js        Working external-module example
 public/modules/*/addon.json         Optional self-contained client/server add-on manifests

@@ -531,7 +531,12 @@ test('saved servers list their identity and can be forgotten', async (t) => {
     const rows = root.querySelectorAll('.gn-trusted-list .gn-peer-item');
     assert.equal(rows.length, 1);
     assert.equal(rows[0].querySelector('.gn-peer-name').textContent, 'grid.example.com:4312');
-    assert.match(rows[0].querySelector('.gn-peer-machine').textContent, /^owner 0411111111…111111 · EEEE-EEEE/);
+    // The fingerprint leads and is never truncated: owner-plus-fingerprint
+    // overflows this row, and the ellipsis used to land mid-fingerprint —
+    // clipping the one value a user would actually compare.
+    assert.equal(rows[0].querySelector('.gn-peer-machine').textContent, 'EEEE-EEEE-EEEE-EEEE-EEEE');
+    assert.match(rows[0].querySelector('.gn-peer-machine').title, /Owner 0411111111…111111/);
+    assert.match(rows[0].querySelector('.gn-peer-machine').title, /Seen at grid\.example\.com:4312/);
     assert.equal(root.querySelector('.gn-trusted-section .gn-section-count').textContent, '1');
 
     await rows[0].querySelector('.gn-trusted-forget').onclick();

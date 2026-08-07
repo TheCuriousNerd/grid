@@ -232,6 +232,26 @@ export function registerNetworkConsoleCommands(module, ctx = null) {
     return true;
 }
 
+// Bind every api method to the module object.
+//
+// Each api method reaches the module's own state (`this.manager`,
+// `this.chat`), but a caller invokes them as `network.api.foo()`, where
+// `this` is the api object — which has neither. So they must be bound, and
+// this does it by iteration rather than from a hand-maintained list.
+//
+// The list is what made this worth extracting: it had to be extended for
+// every new method and silently did not have to be. Seventeen methods were
+// added across two features without being added to it, and each one threw
+// the moment anything called it through `core.network.api`. It went unseen
+// because the Network panel holds the NetworkManager directly and never
+// goes through the api, while the Cyberdeck settings surface does.
+export function bindNetworkApi(module) {
+    for (const [name, value] of Object.entries(module.api)) {
+        if (typeof value === 'function') module.api[name] = value.bind(module);
+    }
+    return module.api;
+}
+
 export default {
     async onLoad(grid, ctx) {
         this.grid = grid;
@@ -254,49 +274,9 @@ export default {
 
         await this.manager.init();
 
-        // Bind all API methods BEFORE initializing ChatManager
-        // This ensures ChatManager can properly attach event listeners
-        this.api.toggle = this.api.toggle.bind(this);
-        this.api.getPeers = this.api.getPeers.bind(this);
-        this.api.getConnectionStatus = this.api.getConnectionStatus.bind(this);
-        this.api.pingPeer = this.api.pingPeer.bind(this);
-        this.api.getDiscoverable = this.api.getDiscoverable.bind(this);
-        this.api.setDiscoverable = this.api.setDiscoverable.bind(this);
-        this.api.getClientId = this.api.getClientId.bind(this);
-        this.api.on = this.api.on.bind(this);
-        this.api.off = this.api.off.bind(this);
-        this.api.sendMessage = this.api.sendMessage.bind(this);
-        this.api.sendSignedToPeer = this.api.sendSignedToPeer.bind(this);
-        this.api.sendSignedToPublicKey = this.api.sendSignedToPublicKey.bind(this);
-        this.api.broadcast = this.api.broadcast.bind(this);
-        this.api.sendSigned = this.api.sendSigned.bind(this);
-        this.api.broadcastSigned = this.api.broadcastSigned.bind(this);
-        this.api.getVerifiedPeers = this.api.getVerifiedPeers.bind(this);
-        this.api.isPeerVerified = this.api.isPeerVerified.bind(this);
-        this.api.sendFriendEvent = this.api.sendFriendEvent.bind(this);
-        this.api.getPeerByPublicKey = this.api.getPeerByPublicKey.bind(this);
-        this.api.getPeerById = this.api.getPeerById.bind(this);
-        this.api.disconnectPeer = this.api.disconnectPeer.bind(this);
-        this.api.getRecentConnections = this.api.getRecentConnections.bind(this);
-        this.api.buildPeerContextMenu = this.api.buildPeerContextMenu.bind(this);
-        this.api.getChatManager = this.api.getChatManager.bind(this);
-        this.api.getCollabChatManager = this.api.getCollabChatManager.bind(this);
-        this.api.sendToPublicKey = this.api.sendToPublicKey.bind(this);
-        this.api.getMetrics = this.api.getMetrics.bind(this);
-        this.api.getDiagnostics = this.api.getDiagnostics.bind(this);
-        this.api.getConnectionInfo = this.api.getConnectionInfo.bind(this);
-        this.api.getLatencyStats = this.api.getLatencyStats.bind(this);
-        this.api.getTrafficStats = this.api.getTrafficStats.bind(this);
-        this.api.resetTraffic = this.api.resetTraffic.bind(this);
-        this.api.probeNow = this.api.probeNow.bind(this);
-        this.api.clearDiagnosticsLog = this.api.clearDiagnosticsLog.bind(this);
-        this.api.getNetworkTime = this.api.getNetworkTime.bind(this);
-        this.api.getNetworkClockId = this.api.getNetworkClockId.bind(this);
-        this.api.getClockDiagnostics = this.api.getClockDiagnostics.bind(this);
-        this.api.retryConnection = this.api.retryConnection.bind(this);
-        this.api.getConnectionHealth = this.api.getConnectionHealth.bind(this);
-        this.api.getPeerQuality = this.api.getPeerQuality.bind(this);
-        this.api.openDiagnostics = this.api.openDiagnostics.bind(this);
+        // Bind the api surface BEFORE initializing ChatManager, so chat can
+        // attach its listeners through the bound surface.
+        bindNetworkApi(this);
 
         registerNetworkConsoleCommands(this, ctx);
 
@@ -621,6 +601,10 @@ export default {
 
         async createPairingInvite() {
             return await this.manager.createPairingInvite();
+        },
+
+        async refreshOwnedServerClaim(options = {}) {
+            return await this.manager.refreshOwnedServerClaim(options);
         },
 
         async setPublicMeshSettings(settings) {

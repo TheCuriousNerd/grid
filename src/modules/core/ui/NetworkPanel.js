@@ -559,8 +559,20 @@ export class NetworkPanel {
         }
     }
 
+    // Friend display names for owner keys, so a saved server reads as
+    // "owned by Ada" rather than a hex prefix nobody recognises.
+    _friendNamesByKey() {
+        const names = Object.create(null);
+        const friends = this.grid?.modules?.get?.('core.users')?.api?.getFriends?.() || [];
+        for (const friend of friends) {
+            if (friend?.publicKey && friend?.name) names[friend.publicKey] = friend.name;
+        }
+        return names;
+    }
+
     _renderTrustedServersInto(list, countElement) {
         const servers = this.net.getTrustedServers?.() || [];
+        const friendNames = this._friendNamesByKey();
         list.innerHTML = '';
         if (countElement) countElement.textContent = servers.length ? String(servers.length) : '';
 
@@ -582,11 +594,28 @@ export class NetworkPanel {
             const name = document.createElement('div');
             name.className = 'gn-peer-name';
             name.textContent = server.label || server.addresses?.[0] || formatFingerprint(server.fingerprint);
+            // The fingerprint identifies the server and is what a user would
+            // compare, so it leads. Owner and fingerprint together overflow
+            // this row and the ellipsis lands mid-fingerprint, which is worse
+            // than useless — so the owner is a friend's NAME when we know one,
+            // and the full detail goes in the tooltip either way.
+            const owner = server.ownerPublicKey
+                ? (friendNames[server.ownerPublicKey] || null)
+                : null;
             const meta = document.createElement('div');
             meta.className = 'gn-peer-machine';
-            meta.textContent = server.ownerPublicKey
-                ? `owner ${formatOwnerKey(server.ownerPublicKey)} · ${formatFingerprint(server.fingerprint)}`
-                : `unclaimed · ${formatFingerprint(server.fingerprint)}`;
+            meta.textContent = owner
+                ? `${formatFingerprint(server.fingerprint)} · ${owner}`
+                : (server.ownerPublicKey
+                    ? formatFingerprint(server.fingerprint)
+                    : `${formatFingerprint(server.fingerprint)} · unclaimed`);
+            meta.title = [
+                `Server ${formatFingerprint(server.fingerprint)}`,
+                server.ownerPublicKey
+                    ? `Owner ${owner ? `${owner} (${formatOwnerKey(server.ownerPublicKey)})` : formatOwnerKey(server.ownerPublicKey)}`
+                    : 'Unclaimed',
+                server.addresses?.length ? `Seen at ${server.addresses.join(', ')}` : null
+            ].filter(Boolean).join('\n');
             info.append(name, meta);
 
             const reconnect = document.createElement('button');
@@ -596,12 +625,42 @@ export class NetworkPanel {
             reconnect.title = 'Connect to this saved server again';
             reconnect.onclick = async () => {
                 const address = server.addresses?.[0];
-                if (!address) return;
+                // A pin remembers identity, not necessarily a reachable
+                // address — say so rather than doing nothing on click.
+                const root = list.closest?.('.gn-net-root') || null;
+                const result = root?.querySelector?.('.gn-direct-result') || null;
+                const confirmation = root?.querySelector?.('.gn-server-confirm') || null;
+                if (!address) {
+                    if (result) {
+                        this._setDirectConnectionResult(
+                            result,
+                            'No address is saved for that server; enter one above.',
+                            'error'
+                        );
+                    }
+                    return;
+                }
                 reconnect.disabled = true;
+                if (result) {
+                    this._setDirectConnectionResult(result, `Connecting to ${address}…`, 'pending');
+                }
                 try {
-                    await this.net.connectPublicPeer?.(address);
+                    const attempt = await this.net.connectPublicPeer?.(address);
+                    // Reuse the same presentation as the address form: a
+                    // reconnect can still need confirmation, or hit an
+                    // ownership-change hard stop, and both were invisible
+                    // when this only logged to the console.
+                    if (attempt && result && confirmation) {
+                        this._presentPublicConnection(attempt, { result, confirmation, address });
+                    }
                 } catch (error) {
-                    console.warn('[Network] Saved server connection failed:', error?.message);
+                    if (result) {
+                        this._setDirectConnectionResult(
+                            result,
+                            error?.message || 'Could not connect to that server.',
+                            'error'
+                        );
+                    }
                 } finally {
                     reconnect.disabled = false;
                 }
