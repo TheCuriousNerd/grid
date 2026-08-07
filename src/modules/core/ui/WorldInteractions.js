@@ -22,6 +22,13 @@ import {
 } from './SelectionAppearance.js';
 import { shouldConfirmObjectDelete } from './DeletionPreferences.js';
 import {
+    collectGeometryStats,
+    formatApproximateBytes,
+    formatGeometryCount,
+    formatWorldSize,
+    hasGeometryStats
+} from './GeometryStats.js';
+import {
     keyboardEventTargetsEditableUI,
     keyboardEventTargetsInteractiveUI
 } from '../input/InputController.js';
@@ -3609,6 +3616,33 @@ export class WorldInteractions {
             }
             content.appendChild(intro);
 
+            // Combined geometry cost of the selection. Rendered here rather
+            // than per object because that is the number a user checks before
+            // duplicating or importing a group.
+            const totals = targets.reduce((sum, target) => {
+                const stats = collectGeometryStats(target.mesh);
+                sum.triangles += stats.triangles;
+                sum.vertices += stats.vertices;
+                sum.meshes += stats.meshes;
+                sum.objects += stats.objects;
+                sum.truncated ||= stats.truncated;
+                return sum;
+            }, { triangles: 0, vertices: 0, meshes: 0, objects: 0, truncated: false });
+            if (totals.objects > 0) {
+                const geometry = document.createElement('div');
+                geometry.textContent =
+                    `${totals.truncated ? '≈ ' : ''}${formatGeometryCount(totals.triangles)} triangles · ` +
+                    `${formatGeometryCount(totals.vertices)} vertices · ` +
+                    `${formatGeometryCount(totals.meshes)} mesh${totals.meshes === 1 ? '' : 'es'}`;
+                if (totals.truncated) {
+                    geometry.title = 'Approximate partial count: at least one object exceeded the geometry scan limit';
+                }
+                geometry.style.cssText =
+                    'padding:8px 10px;border-radius:6px;background:rgba(255,255,255,.035);' +
+                    'border:1px solid rgba(255,255,255,.09);color:#cbd5e1;font-size:11px;';
+                content.appendChild(geometry);
+            }
+
             if (!shared.length) {
                 const empty = document.createElement('div');
                 empty.textContent = 'These objects do not share any editable toggles.';
@@ -5253,7 +5287,7 @@ export class WorldInteractions {
         this._buildInfoPreview(entity, pane);
 
         // Values passed as functions are re-read every refresh tick.
-        const row = (label, value, { mono = false, copy = false } = {}) => {
+        const row = (label, value, { mono = false, copy = false, target = pane } = {}) => {
             const read = typeof value === 'function' ? value : () => value;
             const current = read();
             if (current === null || current === undefined || current === '') return;
@@ -5273,7 +5307,7 @@ export class WorldInteractions {
             }
             if (copy) this._makeCopyable(v, read);
             r.append(l, v);
-            pane.appendChild(r);
+            target.appendChild(r);
         };
 
         // Name: editable in place (like Get Info) for named objects.
@@ -5313,6 +5347,8 @@ export class WorldInteractions {
         if (isFile && data.hash) {
             row('SHA-256', data.hash, { mono: true, copy: true });
         }
+
+        this._buildGeometryInfo(entity, pane, row, updaters);
 
         // Primary actions. Files get a type-appropriate in-space action
         // (play media, view documents/images in a window) plus an explicit
@@ -5381,6 +5417,84 @@ export class WorldInteractions {
         }, 500);
 
         return pane;
+    }
+
+    /**
+     * Geometry summary for the Info tab: what the object is actually made of,
+     * read from its live Three.js graph rather than from anything the author
+     * declared. A model preview parses asynchronously and components add and
+     * remove meshes at runtime, so the section re-renders itself whenever one
+     * of the displayed values changes.
+     */
+    _buildGeometryInfo(entity, pane, row, updaters) {
+        if (!entity?.mesh) return;
+
+        const section = document.createElement('div');
+        pane.appendChild(section);
+
+        const describe = () => {
+            const stats = collectGeometryStats(entity.mesh);
+            if (!hasGeometryStats(stats)) return { stats, rows: [] };
+            // A walk that hit its node budget has counted part of the object.
+            const partial = stats.truncated ? '≈' : '';
+            const textureBytes = formatApproximateBytes(stats.textureBytes);
+            const rows = [
+                ['Triangles', `${partial}${formatGeometryCount(stats.triangles)}`],
+                ['Vertices', `${partial}${formatGeometryCount(stats.vertices)}`],
+                ['Meshes', stats.instancedCopies > 0
+                    ? `${formatGeometryCount(stats.meshes)}` +
+                      ` (+${formatGeometryCount(stats.instancedCopies)} instanced)`
+                    : formatGeometryCount(stats.meshes)],
+                ['Materials', formatGeometryCount(stats.materials)]
+            ];
+            if (stats.textures > 0) {
+                rows.push(['Textures', textureBytes
+                    ? `${formatGeometryCount(stats.textures)} (~${textureBytes})`
+                    : formatGeometryCount(stats.textures)]);
+            }
+            if (stats.bones > 0) rows.push(['Bones', formatGeometryCount(stats.bones)]);
+            if (stats.morphTargets > 0) {
+                rows.push(['Morphs', formatGeometryCount(stats.morphTargets)]);
+            }
+            rows.push(['Bounds', formatWorldSize(stats.size)]);
+            return { stats, rows };
+        };
+
+        // Rendering is keyed on the displayed text, so an object whose graph
+        // is rebuilt into the same numbers does not churn the DOM.
+        let shown = null;
+        const render = () => {
+            const { stats, rows } = describe();
+            const signature = JSON.stringify(rows);
+            if (signature === shown) return;
+            shown = signature;
+            section.replaceChildren();
+            if (!rows.length) return;
+
+            const heading = document.createElement('div');
+            heading.textContent = 'Geometry';
+            heading.style.cssText =
+                'margin:12px 0 6px;padding-top:9px;border-top:1px solid #333;color:#888;' +
+                'font-size:10px;letter-spacing:.08em;text-transform:uppercase;';
+            section.appendChild(heading);
+            for (const [label, value] of rows) row(label, value, { target: section });
+
+            if (!stats.truncated) return;
+            const note = document.createElement('div');
+            note.textContent = 'Partial count — this object is too large to measure in full.';
+            note.style.cssText = 'color:#fbbf24;font-size:10px;line-height:1.4;';
+            section.appendChild(note);
+        };
+        render();
+
+        // The Info tick is 500 ms and meant for cheap reads; walking the graph
+        // runs at half that rate, which is still prompt for a model that
+        // finishes loading while the tab is open.
+        let tick = 0;
+        updaters.push(() => {
+            if (++tick % 2) return;
+            render();
+        });
     }
 
     // Preview at the top of the Info tab: the actual image for image files
