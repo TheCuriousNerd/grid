@@ -819,6 +819,11 @@ const BUILT_IN_HELP_PAGES = [
                     tab lets an object owner choose layer inheritance, owner-only editing, layer Editors, or
                     specific collaborators; the layer owner always retains moderation. Components remain in
                     their own tab, and <strong>Get Info</strong> shows identity and ownership details.</li>
+                <li>The <strong>Info</strong> tab also reports what an object is made of: triangle and vertex
+                    counts, meshes, materials, textures and their approximate memory, bones and morph targets
+                    where a model has them, and its world size in metres. The counts come from what is
+                    currently drawn, so a model that is still loading reports its placeholder until the real
+                    geometry arrives. Multi-Properties totals the same counts across the selection.</li>
                 <li>Properties keeps the original fixed-speed X/Y <strong>Spinner</strong> and adds separate
                     <strong>Rotate X</strong>, <strong>Rotate Y</strong> and <strong>Rotate Z</strong> toggles
                     sharing one slider and numeric speed in degrees per second. Ambient rotation is visual: it
