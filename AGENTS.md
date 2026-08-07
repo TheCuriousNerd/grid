@@ -510,6 +510,13 @@ Invariants that must not be relaxed:
   `hash` fields from persisted documents and nothing else references a history
   object. `core.spaces` also contributes a `files:gc-keep` handler that returns
   `null` — vetoing the whole pass — when the refs document could not be read.
+- `core.storage.api.readFile` returns null for BOTH an absent document and a
+  read that failed. Any caller that rewrites the whole document it read must use
+  `readFileResult` and check `ok`; history does, because a failed read taken as
+  "no history yet" would put a new root over every layer's refs.
+- A bounded cache is never the only copy of an object. A live tree and an
+  ID-space translation both name objects no commit contains; whoever built them
+  passes them to the reader, because the object cache is a FIFO that evicts.
 - Checkout moves head; revert records a forward commit. Committing after
   checking out a branch must extend that branch, and checkout refuses over
   uncommitted work unless explicitly forced.
@@ -532,8 +539,15 @@ Invariants that must not be relaxed:
   per-commit signatures over each commit's own hash prove **authorship** and
   are verified against the key the commit names; the envelope signature proves
   only **who sent the file**. An unsigned commit cannot be exported. Import is
-  fail-closed on all three checks (object hashes, commit signatures, manifest
-  agreement) and never touches a world.
+  fail-closed and never touches a world. Only manifest commits are
+  signature-checked, so import also refuses any object outside the closure those
+  commits reach — an unlisted commit object would otherwise be stored unverified
+  and, because merge-base selection follows `parents`, could put a chosen tree
+  in front of a merge. Signatures are taken only for verified commits and never
+  overwrite one already held.
+- A package range follows every parent, not just the first, and names the
+  ancestors it stops at. The receiver records those as `shallow` so its
+  fail-closed retention walk can tell an incremental package from a corrupt one.
 
 ## Managed Windows and UI
 

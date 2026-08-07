@@ -2066,19 +2066,28 @@ export class SpaceManager {
         if (awaitRestore) await this._worldRestoreQueue.catch(() => {});
         if (!this._acceptingWorldSaveOperations) return null;
 
-        // One atomic capture: snapshot, revision, and attribution are read
-        // synchronously, before any hashing or storage await can let the world
-        // move underneath them.
+        // One atomic capture: snapshot, metadata, revision, and attribution are
+        // read synchronously, before any hashing or storage await can let the
+        // world move underneath them. The metadata is cloned because
+        // renameLayer and the space load/clear paths mutate the live record in
+        // place, and the tree reads its name and space only after the hashing.
         const current = this._snapshotLayer(layerId);
         const snapshot = {
             version: WORLD_SNAPSHOT_VERSION,
             components: this._cloneComponentRecords(current.components, []),
             entities: this._cloneJSON(current.entities || [])
         };
-        const layerInfo = this.layerInfo.get(layerId) || current.layerInfo || null;
+        const layerInfo = this._cloneJSON(this.layerInfo.get(layerId) || current.layerInfo || null);
         const ownerPublicKey = layerInfo?.owner || null;
         const worldRevision = this._getWorldRevision(ownerPublicKey, layerId);
         const { included, authors } = this._snapshotPendingAuthors(layerId);
+
+        // The ownership check above ran before the restore queue was awaited,
+        // and deleteLayer can finish in that gap. Re-check here, where nothing
+        // can interleave between the answer and the store enqueueing the
+        // write — otherwise a deleted layer gets refs back, and layer ids are
+        // reused, so the next layer to take this number would inherit them.
+        if (!this.canCommitLayerHistory(layerId)) return null;
 
         const result = await this.layerHistory.commit({
             layerId,
@@ -2118,17 +2127,26 @@ export class SpaceManager {
         return collisions;
     }
 
-    revertLayerToCommit(layerId, commitHash) {
+    revertLayerToCommit(layerId, commitHash, options = {}) {
         if (!this._acceptingWorldSaveOperations) return Promise.resolve(false);
-        return this._queueWorldRestore(() => this._revertLayerToCommitNow(layerId, commitHash));
+        return this._queueWorldRestore(
+            () => this._revertLayerToCommitNow(layerId, commitHash, options)
+        );
     }
 
     // git-revert semantics: the world moves back, history moves forward. The
     // reverted state is recorded as a new commit whose parent is the current
     // head, so nothing in the recorded past is rewritten or lost.
-    async _revertLayerToCommitNow(layerId, commitHash) {
+    async _revertLayerToCommitNow(layerId, commitHash, { force = false } = {}) {
         if (!this.canRevertLayerToCommit(layerId)) {
             console.warn('[Spaces] Only the active layer owner can revert it to a commit');
+            return false;
+        }
+        // Reverting replaces the world exactly as checking out does, so it owes
+        // the user the same protection: the forward commit it records captures
+        // the reverted state, which is no help to work that was never recorded.
+        if (!force && await this.hasUncommittedLayerChanges(layerId)) {
+            console.warn('[Spaces] Refusing to revert over uncommitted changes');
             return false;
         }
 
@@ -2515,7 +2533,8 @@ export class SpaceManager {
             label: result.manifest.label,
             importedAt: Date.now(),
             sourceOwnerPublicKey: result.manifest.sourceOwnerPublicKey,
-            sourceLayerId: result.manifest.sourceLayerId
+            sourceLayerId: result.manifest.sourceLayerId,
+            boundaries: result.boundaries
         });
         this.grid.modules.emit('layer-history:package-imported', {
             head: result.head,
@@ -2554,13 +2573,18 @@ export class SpaceManager {
         }
 
         const ourCommit = await this.layerHistory.readCommit(refs.head);
-        const ourTree = await this.layerHistory.readObject(ourCommit.tree);
+        const ourTree = ourCommit ? await this.layerHistory.readObject(ourCommit.tree) : null;
         const baseCommit = baseHash ? await this.layerHistory.readCommit(baseHash) : null;
         const rawBaseTree = baseCommit
             ? await this.layerHistory.readObject(baseCommit.tree)
             : null;
         const rawTheirTree = await this.layerHistory.readObject(theirs.tree);
         if (!ourTree || !rawTheirTree) return { ok: false, reason: 'unreadable-tree' };
+        // A base that was chosen but cannot be read is not the same as no base
+        // at all. Merging against null makes everything either side deleted
+        // look untouched on the other, so the deletion silently loses and the
+        // object comes back — the opposite of the rule this merge states.
+        if (baseHash && !rawBaseTree) return { ok: false, reason: 'unreadable-base' };
 
         // Their commits speak the original ID space; a remapped fork speaks its
         // own. Translate both the base and their side into ours so the merge
@@ -2644,7 +2668,7 @@ export class SpaceManager {
             components: resolved.components,
             layerInfo: resolved.layerInfo
         };
-        const snapshot = await this._materializeMergedTree(merged);
+        const snapshot = await this._materializeMergedTree(merged, prepared.pendingWrites);
         if (!snapshot) return { ok: false, reason: 'unreadable-tree' };
 
         const collisions = this._historyIdCollisions(snapshot.entities, layerId);
@@ -2680,11 +2704,15 @@ export class SpaceManager {
     }
 
     // A merged tree names blobs, not payloads; turn it back into a snapshot the
-    // authoritative restore path can apply.
-    async _materializeMergedTree(merged) {
+    // authoritative restore path can apply. Entities an ID-space translation
+    // rewrote are not in the blob store yet — the merge writes them only if it
+    // commits — so they are read from the prepared batch instead.
+    async _materializeMergedTree(merged, pendingWrites = []) {
+        const translated = new Map((pendingWrites || []).map((entry) => [entry.hash, entry.value]));
         const entities = [];
         for (const id of Object.keys(merged.entities).sort()) {
-            const object = await this.layerHistory.readObject(merged.entities[id]);
+            const hash = merged.entities[id];
+            const object = translated.get(hash) || await this.layerHistory.readObject(hash);
             if (!object || object.id !== id) return null;
             entities.push({ id: object.id, type: object.type, data: object.data ?? {} });
         }

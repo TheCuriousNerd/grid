@@ -127,8 +127,17 @@ function createHarness({
             return { success: true };
         },
         async readFile(filename) {
-            if (readFileFails) throw new Error('storage offline');
-            return documents.has(filename) ? clone(documents.get(filename)) : null;
+            return (await storageApi.readFileResult(filename)).content;
+        },
+        // Real storage reports a transport failure as ok:false with null
+        // content; it does not throw, and an absent document looks the same
+        // apart from the flag.
+        async readFileResult(filename) {
+            if (readFileFails) return { ok: false, content: null };
+            return {
+                ok: true,
+                content: documents.has(filename) ? clone(documents.get(filename)) : null
+            };
         },
         async saveBlob(hash, blob) {
             blobWrites++;
@@ -137,6 +146,9 @@ function createHarness({
         },
         async loadBlob(hash) {
             return blobs.has(hash) ? new Blob([blobs.get(hash)]) : null;
+        },
+        async hasBlob(hash) {
+            return blobs.has(hash);
         }
     };
 
@@ -214,6 +226,7 @@ function createHarness({
                 forkLayer: (id, options) => manager.forkLayer(id, options),
                 exportLayerHistoryPackage: (id, options) =>
                     manager.exportLayerHistoryPackage(id, options),
+                listIncomingHistory: () => manager.listIncomingHistory(),
                 importLayerHistoryPackageFile: (file) =>
                     manager.importLayerHistoryPackageFile(file)
             }
@@ -429,6 +442,53 @@ test('unchanged objects deduplicate: a second commit writes only what changed', 
     assert.deepEqual(second.changes.added, []);
 });
 
+test('deduplication survives a restart: the store asks for retained objects', async () => {
+    const harness = createHarness();
+    await harness.manager.layerHistory.load();
+    const moved = harness.addEntity(makeEntity('cube-1'));
+    harness.addEntity(makeEntity('cube-2'));
+    harness.addEntity(makeEntity('cube-3'));
+    await harness.manager.commitLayer(LAYER, { message: 'one' });
+
+    // A restart, not a hot reload: nothing is adopted, so the store reads the
+    // refs document back and has written nothing itself.
+    harness.manager.layerHistory = new LayerHistoryStore(harness.grid);
+    await harness.manager.layerHistory.load();
+    const afterRestart = harness.blobWriteCount();
+
+    moved.position.x = 5;
+    const second = await harness.manager.commitLayer(LAYER, { message: 'moved one' });
+
+    assert.equal(second.committed, true);
+    assert.equal(harness.blobWriteCount() - afterRestart, 3,
+        'a restart must not re-upload every object the layer already stored');
+    assert.deepEqual(second.changes.changed, ['cube-1']);
+});
+
+test('a retained object whose bytes are gone is written again, not assumed present', async () => {
+    const harness = createHarness();
+    await harness.manager.layerHistory.load();
+    const moved = harness.addEntity(makeEntity('cube-1'));
+    harness.addEntity(makeEntity('cube-2'));
+    await harness.manager.commitLayer(LAYER, { message: 'one' });
+
+    const tree = await harness.manager.layerHistory.readObject(
+        (await harness.manager.layerHistory.readObject(
+            harness.manager.getLayerHistory(LAYER).head
+        )).tree
+    );
+    const collected = tree.entities['cube-2'];
+    harness.blobs.delete(collected);
+
+    harness.manager.layerHistory = new LayerHistoryStore(harness.grid);
+    await harness.manager.layerHistory.load();
+    moved.position.x = 5;
+    await harness.manager.commitLayer(LAYER, { message: 'moved one' });
+
+    assert.ok(harness.blobs.has(collected),
+        'retention is not proof of storage, so a missing object must be rewritten');
+});
+
 test('the refs document carries the reachable closure as GC-visible hash records', async () => {
     const harness = createHarness();
     await harness.manager.layerHistory.load();
@@ -453,6 +513,32 @@ test('a commit records the world revision it corresponds to', async () => {
 
     const result = await harness.manager.commitLayer(LAYER, { message: 'revision' });
     assert.equal(result.commit.worldRevision, 7);
+});
+
+test('a rename during the write lands in the next commit, not the one in flight', async () => {
+    const harness = createHarness();
+    const store = harness.manager.layerHistory;
+    await store.load();
+    harness.addEntity(makeEntity('cube-1'));
+
+    // The store hashes every entity before the tree reads the layer's name, so
+    // renaming from here is renaming after the capture — the same window a
+    // real rename lands in while storage is awaiting.
+    const storeCommit = store.commit.bind(store);
+    store.commit = (options) => {
+        harness.manager.renameLayer(LAYER, 'Renamed mid-commit');
+        return storeCommit(options);
+    };
+    const first = await harness.manager.commitLayer(LAYER, { message: 'in flight' });
+    store.commit = storeCommit;
+
+    const tree = await store.readObject(first.tree);
+    assert.equal(tree.layerInfo.name, 'Workshop',
+        'a commit must carry the metadata its snapshot was captured with');
+
+    const second = await harness.manager.commitLayer(LAYER, { message: 'the rename' });
+    assert.equal(second.committed, true, 'the rename is still uncommitted work');
+    assert.equal((await store.readObject(second.tree)).layerInfo.name, 'Renamed mid-commit');
 });
 
 // --- attribution ------------------------------------------------------------
@@ -646,6 +732,35 @@ test('the GC keep hook contributes history objects and vetoes an unreadable read
         'history that could not be read must veto GC, not read as absent');
 });
 
+test('a refs read that storage could not answer is unreadable, not empty', async () => {
+    const harness = createHarness();
+    await harness.manager.layerHistory.load();
+    harness.addEntity(makeEntity('cube-1'));
+    const first = await harness.manager.commitLayer(LAYER, { message: 'one cube' });
+    const before = harness.historyDocument();
+
+    // A later session over a backend that is not answering: the document is
+    // there, the read is not, and storage says so with ok:false instead of
+    // throwing.
+    const reloaded = new LayerHistoryStore(harness.grid);
+    harness.failReads(true);
+    assert.equal(await reloaded.load(), false);
+    assert.equal(reloaded.unreadable, true);
+    assert.equal(reloaded.getLayerRefs(LAYER), null);
+
+    await assert.rejects(() => reloaded.commit({
+        layerId: LAYER,
+        snapshot: { version: 1, components: [], entities: [{ id: 'cube-2', type: 'core:cube' }] },
+        authorPublicKey: OWNER_KEY,
+        message: 'two cubes'
+    }), /refusing to overwrite/);
+
+    harness.failReads(false);
+    assert.deepEqual(harness.historyDocument(), before,
+        'committing over a refs document that was never read orphans every earlier commit');
+    assert.equal(harness.historyDocument().layers[LAYER].head, first.hash);
+});
+
 test('dropping a layer releases only the objects nothing else references', async () => {
     const harness = createHarness();
     await harness.manager.layerHistory.load();
@@ -667,6 +782,41 @@ test('dropping a layer releases only the objects nothing else references', async
     assert.ok(retained.has(other.hash), 'the surviving layer\'s commit stays reachable');
     const otherTree = (await harness.manager.readLayerCommit(other.hash)).tree;
     assert.ok(retained.has(otherTree));
+});
+
+test('deleting a layer while its first commit is in flight leaves no history behind', async () => {
+    const harness = createHarness();
+    await harness.manager.layerHistory.load();
+    harness.addEntity(makeEntity('cube-1'));
+    harness.manager.layerInfo.set(3, {
+        id: 3, name: 'Scratch', owner: OWNER_KEY, spaceId: 'home', created: 1
+    });
+    harness.manager.layerEntities.set(3, new Set(['cube-1']));
+
+    // Hold the commit inside its uploads, which is where a layer with no
+    // history yet still has no refs entry to find.
+    const storage = harness.grid.modules.get('core.storage').api;
+    const saveBlob = storage.saveBlob;
+    let uploadStarted;
+    const uploading = new Promise((resolve) => { uploadStarted = resolve; });
+    storage.saveBlob = async (...args) => {
+        uploadStarted();
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        return saveBlob.apply(storage, args);
+    };
+
+    const committing = harness.manager.commitLayer(3, { message: 'in flight' });
+    await uploading;
+    assert.equal(await harness.manager.deleteLayer(3), true);
+    await committing;
+
+    assert.equal(harness.manager.layerHistory.hasHistory(3), false,
+        'a commit that lands after the deletion must not resurrect the layer\'s refs');
+    assert.equal(harness.manager.getLayerHistory(3).head, null);
+    assert.deepEqual(harness.historyDocument()?.refs?.layers ?? {}, {},
+        'a reused layer id must not inherit the deleted layer\'s commits');
+    assert.deepEqual([...harness.manager.layerHistory.retainedHashes()], [],
+        'nothing may stay pinned for a layer that no longer exists');
 });
 
 test('layer history survives a core.spaces hot reload without re-reading storage', async () => {
@@ -1744,6 +1894,130 @@ test('a visitor sees the commit-to-parent diff and no apply controls', async (t)
     assert.ok(body.allText.includes('Compared with the previous commit'));
 });
 
+test('a commit whose tree object is missing reads as unavailable, not unchanged', async (t) => {
+    const owner = createHarness();
+    await owner.manager.layerHistory.load();
+    owner.addEntity(makeEntity('cube-1', 'core:cube', { name: 'Pedestal' }));
+    const commit = await owner.manager.commitLayer(LAYER, { message: 'one' });
+    const treeHash = (await owner.manager.layerHistory.readCommit(commit.hash)).tree;
+
+    // Refs that arrived ahead of every object behind them — an interrupted
+    // transfer, or a tree the blob store never kept. The row still renders,
+    // because listing commits reads commit objects and no trees.
+    const reader = createHarness();
+    reader.manager.layerHistory.adoptState(owner.manager.layerHistory.captureState());
+    for (const [hash, text] of owner.blobs) {
+        if (hash !== treeHash) reader.blobs.set(hash, text);
+    }
+
+    const { body } = await openHistoryWindowBody(t, reader);
+    const changes = body.querySelector('.glh-commit-changes');
+    assert.ok(changes, 'the commit still gets a summary line');
+    assert.equal(changes.textContent, 'Changes unavailable',
+        'a summary that could not be read must not claim the commit changed nothing');
+});
+
+test('every open history window reads its own history, not only the newest one', async (t) => {
+    const harness = createHarness();
+    await harness.manager.layerHistory.load();
+    harness.addEntity(makeEntity('cube-1', 'core:cube', { name: 'Pedestal' }));
+    await harness.manager.commitLayer(LAYER, { message: 'pedestal placed' });
+
+    // A desktop window and a copy placed in the world, rendered by one manager
+    // in a single synchronous pass.
+    const roots = installFakeDOM(t);
+    const win = new LayerHistoryWindow(harness.grid, { registerKind() {}, windows: [] });
+    win.init();
+    const bodies = [
+        win._buildOptions({ layerId: LAYER }).content,
+        win._buildOptions({ layerId: LAYER }).content
+    ];
+    for (const body of bodies) {
+        body.rootConnected = true;
+        roots.add(body);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 10));
+
+    for (const body of bodies) {
+        assert.ok(body.allText.includes('pedestal placed'),
+            'opening a second window must not strand the first on its placeholder');
+    }
+
+    win._refreshAll();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    for (const body of bodies) {
+        assert.ok(body.allText.includes('pedestal placed'),
+            'and a refresh that re-renders both must leave both readable');
+        assert.equal(body.allText.includes('Reading history'), false);
+    }
+});
+
+test('reviewing an incoming proposal compares it against the layer', async (t) => {
+    const author = createHarness();
+    await author.manager.layerHistory.load();
+    author.addEntity(makeEntity('cube-1', 'core:cube', { name: 'Their idea' }));
+    await author.manager.commitLayer(LAYER, { message: 'a proposal' });
+    const envelope = await author.manager.exportLayerHistoryPackage(LAYER, { label: 'Proposal' });
+
+    const { receiver } = await importIntoFreshProfile(envelope, { currentUserKey: OWNER_KEY });
+    const { body } = await openHistoryWindowBody(t, receiver);
+
+    const row = body.querySelector('.glh-incoming-row');
+    assert.ok(row, 'an imported proposal is offered for review');
+    row.querySelectorAll('.glh-btn').find((button) => button.textContent === 'Review').click();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+
+    const detail = body.querySelector('.glh-diff');
+    assert.ok(detail, 'reviewing opens a diff pane');
+    assert.equal(detail.allText.includes('Comparing…'), false,
+        'the review of a proposal must resolve even with a single window open');
+    assert.ok(detail.allText.includes('Compared with the layer as it is now'));
+});
+
+test('renaming a layer retitles the open history window, not only its body', async (t) => {
+    const harness = createHarness();
+    await harness.manager.layerHistory.load();
+    harness.addEntity(makeEntity('cube-1'));
+    await harness.manager.commitLayer(LAYER, { message: 'one' });
+
+    const roots = installFakeDOM(t);
+    const windows = [];
+    let body = null;
+    const windowManager = {
+        windows,
+        registerKind() {},
+        create(options) {
+            body = options.content;
+            body.rootConnected = true;
+            roots.add(body);
+            const created = {
+                kind: options.kind,
+                params: options.params,
+                title: options.title,
+                setTitle(next) {
+                    this.title = next;
+                    return true;
+                }
+            };
+            windows.push(created);
+            return created;
+        }
+    };
+
+    const history = new LayerHistoryWindow(harness.grid, windowManager);
+    history.init();
+    const win = history.open(LAYER);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(win.title, 'History · Workshop');
+
+    harness.manager.renameLayer(LAYER, 'Studio');
+    await new Promise((resolve) => setTimeout(resolve, 10));
+
+    assert.ok(body.allText.includes('Studio'), 'the body header follows the rename');
+    assert.equal(win.title, 'History · Studio',
+        'and so must the title bar, which is stamped once and only moves through setTitle');
+});
+
 test('the history window summarizes only the change kinds a commit actually has', () => {
     assert.equal(summarizeChanges({ added: ['a'], removed: [], changed: ['b', 'c'] }),
         '1 added, 2 changed');
@@ -1758,4 +2032,189 @@ test('commit times read as relative until they are a day old', () => {
     assert.equal(formatCommitTime(now - 5 * 60_000, now), '5m ago');
     assert.equal(formatCommitTime(now - 3 * 3_600_000, now), '3h ago');
     assert.equal(formatCommitTime(undefined, now), 'unknown time');
+});
+
+// --- package trust boundary -------------------------------------------------
+// A package is an untrusted file. These cover the ways a hostile one could
+// otherwise get something believed without being signed for.
+
+test('a commit the manifest does not name is refused, however well-formed', async () => {
+    const author = createHarness();
+    await author.manager.layerHistory.load();
+    author.addEntity(makeEntity('cube-1'));
+    await author.manager.commitLayer(LAYER, { message: 'honest' });
+    const envelope = await author.manager.exportLayerHistoryPackage(LAYER);
+
+    // A commit object claiming someone else's authorship, shipped alongside the
+    // signed one but left out of the manifest so nothing checks its signature.
+    const forged = canonicalize({
+        version: 1,
+        parents: [],
+        tree: Object.keys(envelope.objects).find((hash) => hash !== envelope.manifest.head),
+        authorPublicKey: OWNER_KEY,
+        committedAt: 1,
+        message: 'Owner did this',
+        worldRevision: 1,
+        authors: {}
+    });
+    envelope.objects[await hashCanonicalText(forged)] = forged;
+
+    await assert.rejects(
+        () => importIntoFreshProfile(envelope),
+        /which no signed commit reaches/
+    );
+});
+
+test('a package cannot replace a signature the importer already holds', async () => {
+    const harness = createHarness();
+    await harness.manager.layerHistory.load();
+    harness.addEntity(makeEntity('cube-1'));
+    const mine = await harness.manager.commitLayer(LAYER, { message: 'mine' });
+    const ours = harness.manager.layerHistory.getCommitSignature(mine.hash);
+
+    // A package that arrives naming my commit with a signature I did not make.
+    const envelope = await harness.manager.exportLayerHistoryPackage(LAYER);
+    envelope.signatures[mine.hash] = 'ab'.repeat(32);
+
+    await assert.rejects(
+        () => harness.manager.importLayerHistoryPackage(envelope),
+        /not signed by the author it names/
+    );
+    assert.equal(harness.manager.layerHistory.getCommitSignature(mine.hash), ours,
+        'a rejected package must not have moved my own signature');
+});
+
+test('an incremental package imports, with its absent ancestor recorded as a boundary', async () => {
+    const author = createHarness();
+    await author.manager.layerHistory.load();
+    const cube = author.addEntity(makeEntity('cube-1'));
+    const first = await author.manager.commitLayer(LAYER, { message: 'one' });
+    cube.position.x = 4;
+    const second = await author.manager.commitLayer(LAYER, { message: 'two' });
+
+    // "Everything since the commit you already have" — the documented
+    // `layer package <id> <base>` form.
+    const envelope = await author.manager.exportLayerHistoryPackage(LAYER, {
+        baseCommit: first.hash
+    });
+    assert.deepEqual(envelope.manifest.commits, [second.hash]);
+    assert.deepEqual(envelope.manifest.boundaries, [first.hash],
+        'the receiver has to be told which ancestor is absent by design');
+
+    const { receiver, result } = await importIntoFreshProfile(envelope);
+    assert.deepEqual(result.commits, [second.hash]);
+    assert.ok(receiver.manager.layerHistory.retainedHashes().has(second.hash),
+        'the proposal is retained rather than left orphaned by a failed walk');
+});
+
+test('a package whose head is a merge commit carries both sides', async () => {
+    const harness = createHarness();
+    await harness.manager.layerHistory.load();
+    harness.addEntity(makeEntity('cube-1'));
+    await harness.manager.commitLayer(LAYER, { message: 'base' });
+    await harness.manager.createLayerBranch(LAYER, 'side');
+    harness.addEntity(makeEntity('ours-1', 'core:sphere'));
+    await harness.manager.commitLayer(LAYER, { message: 'ours' });
+    await harness.manager.checkoutLayerHistory(LAYER, 'side', { force: true });
+    harness.addEntity(makeEntity('theirs-1', 'core:sphere'));
+    const theirs = await harness.manager.commitLayer(LAYER, { message: 'theirs' });
+    await harness.manager.checkoutLayerHistory(LAYER, 'main', { force: true });
+    const merged = await harness.manager.mergeLayerCommit(LAYER, theirs.hash);
+
+    const envelope = await harness.manager.exportLayerHistoryPackage(LAYER);
+    assert.ok(envelope.manifest.commits.includes(theirs.hash),
+        'a merge commit\'s second side is history too, not a spine to skip');
+
+    const { result } = await importIntoFreshProfile(envelope);
+    assert.equal(result.head, merged.commit);
+    assert.equal(result.commits.length, envelope.manifest.commits.length);
+});
+
+test('an unreadable commit ends a package with an error, not a shorter range', async () => {
+    const harness = createHarness();
+    await harness.manager.layerHistory.load();
+    const cube = harness.addEntity(makeEntity('cube-1'));
+    const first = await harness.manager.commitLayer(LAYER, { message: 'one' });
+    cube.position.x = 3;
+    await harness.manager.commitLayer(LAYER, { message: 'two' });
+
+    harness.blobs.delete(first.hash);
+    harness.manager.layerHistory._objectCache.delete(first.hash);
+
+    await assert.rejects(
+        () => harness.manager.exportLayerHistoryPackage(LAYER),
+        /missing or unreadable/
+    );
+});
+
+// --- large layers -----------------------------------------------------------
+
+test('a live diff still reports a changed object past the object cache', async () => {
+    const harness = createHarness();
+    await harness.manager.layerHistory.load();
+    // Comfortably past OBJECT_CACHE_LIMIT, so a cache-backed read would evict
+    // the entities it needs before the comparison reaches them.
+    for (let index = 0; index < 700; index++) {
+        harness.addEntity(makeEntity(`cube-${String(index).padStart(4, '0')}`));
+    }
+    const first = await harness.manager.commitLayer(LAYER, { message: 'many' });
+
+    harness.entities.get('cube-0000').position.x = 9;
+
+    const diff = await harness.manager.diffLayerAgainstCommit(LAYER, first.hash);
+    const changed = diff.objects.filter((object) => object.status === 'changed');
+    assert.deepEqual(changed.map((object) => object.id), ['cube-0000'],
+        'the one object that differs must survive a bounded cache');
+});
+
+// --- merge and revert safety ------------------------------------------------
+
+test('a merge whose shared base cannot be read is refused, not turned into a union', async () => {
+    const harness = createHarness();
+    await harness.manager.layerHistory.load();
+    harness.addEntity(makeEntity('cube-1'));
+    harness.addEntity(makeEntity('cube-2', 'core:sphere'));
+    const base = await harness.manager.commitLayer(LAYER, { message: 'base' });
+
+    await harness.manager.createLayerBranch(LAYER, 'side');
+    // We delete an object; they leave it alone.
+    harness.entities.delete('cube-2');
+    harness.manager.layerEntities.get(LAYER).delete('cube-2');
+    await harness.manager.commitLayer(LAYER, { message: 'ours' });
+
+    await harness.manager.checkoutLayerHistory(LAYER, 'side', { force: true });
+    harness.entities.get('cube-1').position.x = 5;
+    const theirs = await harness.manager.commitLayer(LAYER, { message: 'theirs' });
+    await harness.manager.checkoutLayerHistory(LAYER, 'main', { force: true });
+
+    harness.blobs.delete(base.hash);
+    harness.manager.layerHistory._objectCache.delete(base.hash);
+
+    const result = await harness.manager.mergeLayerCommit(LAYER, theirs.hash);
+    assert.equal(result.ok, false);
+    assert.equal(result.reason, 'unreadable-base');
+    assert.equal(harness.entities.has('cube-2'), false,
+        'merging against a missing base would have quietly brought the deletion back');
+});
+
+test('reverting refuses to discard uncommitted work unless forced', async () => {
+    const harness = createHarness();
+    await harness.manager.layerHistory.load();
+    const cube = harness.addEntity(makeEntity('cube-1'));
+    const first = await harness.manager.commitLayer(LAYER, { message: 'one' });
+    cube.position.x = 3;
+    await harness.manager.commitLayer(LAYER, { message: 'two' });
+
+    // Work that exists only in the live world. The forward commit a revert
+    // records captures the reverted state, so this is the one thing a revert
+    // cannot give back.
+    cube.position.z = 42;
+    assert.equal(await harness.manager.revertLayerToCommit(LAYER, first.hash), false);
+    assert.equal(harness.entities.get('cube-1').position.z, 42);
+
+    assert.equal(
+        await harness.manager.revertLayerToCommit(LAYER, first.hash, { force: true }),
+        true
+    );
+    assert.equal(harness.entities.get('cube-1').position.x, 0);
 });

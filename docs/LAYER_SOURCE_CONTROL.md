@@ -88,6 +88,7 @@ Per identity, in `layer_history_<key16>.json`:
                            upstream: { ownerPublicKey, layerId, commit } | null,
                            remap: { "<originalId>": "<localId>" } | null } },
   incoming: [{ head, label, importedAt, sourceOwnerPublicKey, sourceLayerId }],
+  shallow: ["<commitHash>", ...],
   retain: [{ hash }, ...],
   signatures: { "<commitHash>": "<authorSignatureHex>" } }
 ```
@@ -95,8 +96,11 @@ Per identity, in `layer_history_<key16>.json`:
 The symbolic current branch is persisted, and a detached head is represented
 explicitly (`detached: true`, `branch: null`) rather than inferred from a
 missing field. `upstream` and `remap` are fork lineage; `incoming` is the
-imported-proposal review queue, which is also a retention root; `signatures` is
-the authorship proof described under packages below.
+imported-proposal review queue, which is also a retention root; `shallow` names
+ancestors an incremental package deliberately left out, so the retention walk
+stops there instead of reading their absence as corruption — plain strings, not
+`{ hash }` records, precisely so blob GC does not try to keep them alive; and
+`signatures` is the authorship proof described under packages below.
 
 `retain` is the retention root, and it is why history survives blob GC. Blob GC
 harvests sha256-shaped `hash` fields from persisted documents — on this client
@@ -121,7 +125,7 @@ full walk, which is what lets unreachable objects become collectible again.
 | Semantic diff | `spaces.api.diffLayerCommit(hash, base?)` and `diffLayerAgainstCommit(layerId, hash)`, `layer diff`, the window's Show changes |
 | Apply selected | `spaces.api.applyLayerCommitObjects(layerId, hash, ids)`, `layer apply`, the window's checkboxes |
 | Revert one component | `spaces.api.restoreLayerObjectComponent(layerId, hash, entityId, componentId)`, the window's Revert component |
-| Revert whole world | `spaces.api.revertLayerToCommit(layerId, hash)`, `layer revert <id> <commit> --yes` |
+| Revert whole world | `spaces.api.revertLayerToCommit(layerId, hash, { force })`, `layer revert <id> <commit> --yes [--force]` |
 | Branches | `spaces.api.listLayerBranches/createLayerBranch/deleteLayerBranch`, `layer branch`, the window's picker |
 | Checkout | `spaces.api.checkoutLayerHistory(layerId, branchOrCommit, { force })`, `layer checkout` |
 | Fork | `spaces.api.forkLayer(sourceLayerId, { commit, name })`, `layer fork`, the window's Fork |
@@ -169,6 +173,11 @@ Selective apply and component revert each record their own forward commit, and
 refuse an object that is currently loaded in another layer rather than
 duplicating an ID.
 
+Reverting the whole world refuses over uncommitted changes unless forced, for
+the same reason checkout does: the forward commit a revert records captures the
+*reverted* state, so work that was never recorded has nothing to come back
+from.
+
 ### Branches, forks, and packages (Phase 3)
 
 **Branches** are named refs on the same DAG. Checkout *moves head* rather than
@@ -207,10 +216,34 @@ conflating them is the mistake the format is shaped to avoid:
   file, over the exact commit set it carries. It says nothing about authorship.
 
 Import verifies, in order and fail-closed: every object's bytes hash to the key
-it is filed under; every commit is signed by the author it names; the manifest
-matches what the objects actually contain. Nothing is written until all three
-pass, and importing never touches a world — it makes the commits *readable* so
-the owner can diff and apply what they want, with authority unchanged.
+it is filed under; every commit the manifest names is signed by the author that
+commit names; and **nothing else rides along** — an object outside the closure
+those commits reach is refused. That last check is what makes the authorship
+proof real. Only manifest commits are signature-checked, so an unlisted commit
+object stored alongside them would be believed without one, and because
+`_ancestorDistances` follows `parents`, it would also be eligible as a merge
+base — a base with chosen content makes your own edits look unchanged, so the
+attacker's values win with no conflict raised.
+
+A package also cannot replace a signature the importer already holds. Signatures
+are taken only for the commits just verified, and never over one already
+recorded: overwriting your own commit's signature with a forged one would make
+every later export of yours unimportable by anyone, permanently, with no path to
+re-sign.
+
+Nothing is written until every check passes, and importing never touches a world
+— it makes the commits *readable* so the owner can diff and apply what they
+want, with authority unchanged.
+
+A range stops at the ancestors it deliberately leaves out, and the manifest
+names them. Without that, a receiver's retention walk — which fails closed on a
+missing object, exactly as it should — cannot tell an incremental package from a
+corrupt one, and the two most natural sharing flows (`layer package <id> <base>`
+and a package whose head is a merge commit) both failed *after* their objects
+were written. Those boundaries are recorded with the import, so the walk stops
+there instead. A range also follows **every** parent, not just the first: a merge
+commit's second side is real history, and shipping only the first-parent spine
+would name trees whose entity blobs never travelled.
 
 Assets are embedded as bytes rather than as a capability: Grid's blob upload
 path already verifies bytes against the hash they claim, so an embedded asset
@@ -247,6 +280,11 @@ the base and incoming trees into the fork's ID space first, rewriting the
 incoming entity objects' own `id` fields and internal references; the rewritten
 objects are cached during a preview and only written when a merge commits, so
 previewing leaves nothing behind.
+
+A base that was chosen but cannot be read is refused rather than treated as no
+base at all: merging against nothing makes anything either side deleted look
+untouched on the other, so the deletion loses and the object silently comes back
+— the exact inverse of the rule above.
 
 Merging is owner-authoritative like every other whole-world change: the merged
 world goes out through the signed replacement path, and the merge commit keeps

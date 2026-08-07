@@ -6,6 +6,10 @@ import { PartyManager } from './PartyManager.js';
 import { collectUserRecords, resolveUserTarget } from '../console/CommandUtils.js';
 import { describeConflict } from './LayerHistoryMerge.js';
 
+// One usage string: the default-case error and the registered help must not
+// drift apart as subcommands are added.
+const LAYER_COMMAND_USAGE = 'layer list | switch <id> | create [name] | rename <id> <name> | history [id] | commit [id] [message] | diff [id] <commit> [base|--live] | branch [id] [name] [from|--delete] | checkout <id> <branch|commit> [--force] | fork [id] [commit] [--name <name>] | package [id] [base] | incoming | merge <id> <commit> [--ours|--theirs] | clear <id> --yes | delete <id> --yes | apply <id> <commit> <objectId...> --yes | revert <id> <commit> --yes [--force]';
+
 const CONSOLE_COLORS = {
     info: '#67d8ef',
     success: '#5ee6a8',
@@ -526,7 +530,14 @@ export function registerSpaceConsoleCommands(module, ctx = null) {
                             + `Re-run: layer revert ${layerId} ${args[2]} --yes`
                         );
                     }
-                    const reverted = await api.revertLayerToCommit?.(layerId, commit.hash);
+                    const force = args.includes('--force');
+                    if (!force && await api.hasUncommittedLayerChanges?.(layerId)) {
+                        throw new Error(
+                            'This layer has changes that are not committed. Commit them first, '
+                            + 'or re-run with --force to discard them.'
+                        );
+                    }
+                    const reverted = await api.revertLayerToCommit?.(layerId, commit.hash, { force });
                     if (reverted !== true) {
                         throw new Error(`Could not revert layer ${layerId}. Only its owner, standing in it, may.`);
                     }
@@ -534,14 +545,14 @@ export function registerSpaceConsoleCommands(module, ctx = null) {
                     break;
                 }
                 default:
-                    throw new Error('Usage: layer list | switch <id> | create [name] | rename <id> <name> | history [id] | commit [id] [message] | clear <id> --yes | delete <id> --yes | revert <id> <commit> --yes');
+                    throw new Error(`Usage: ${LAYER_COMMAND_USAGE}`);
             }
         } catch (error) {
             log(`layer: ${error.message}`, 'error');
         }
     }, 'List and manage your personal layers, including their commit history.', {
         owner,
-        usage: 'layer list | switch <id> | create [name] | rename <id> <name> | history [id] | commit [id] [message] | diff [id] <commit> [base|--live] | branch [id] [name] [from|--delete] | checkout <id> <branch|commit> [--force] | fork [id] [commit] [--name <name>] | package [id] [base] | incoming | merge <id> <commit> [--ours|--theirs] | clear <id> --yes | delete <id> --yes | apply <id> <commit> <objectId...> --yes | revert <id> <commit> --yes',
+        usage: LAYER_COMMAND_USAGE,
         examples: [
             'layer list',
             'layer create "Workshop"',
@@ -960,8 +971,8 @@ export default {
             return await this.manager.summarizeLayerCommit(commitHash);
         },
 
-        async revertLayerToCommit(layerId, commitHash) {
-            return await this.manager.revertLayerToCommit(layerId, commitHash);
+        async revertLayerToCommit(layerId, commitHash, options = {}) {
+            return await this.manager.revertLayerToCommit(layerId, commitHash, options);
         },
 
         // Semantic per-object/per-component changes, for review rather than
