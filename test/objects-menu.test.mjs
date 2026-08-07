@@ -3048,6 +3048,10 @@ test('component range-number and direction controls keep linked authored values'
         sizeSchema,
         [component]
     );
+    assert.equal(sizeField.tagName, 'DIV',
+        'property-row whitespace is not a label that activates the first control');
+    assert.equal(sizeField.getAttribute('role'), 'group');
+    assert.equal(sizeField.getAttribute('aria-label'), 'Size');
     const rangeControl = sizeField.children[1];
     assert.equal(rangeControl.className, 'ce-range-number');
     rangeControl.children[0].value = '125';
