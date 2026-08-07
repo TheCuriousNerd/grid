@@ -239,7 +239,7 @@ export class ChatPanel {
             {
                 owner: this.grid.moduleId || 'core.ui',
                 label: 'Chat button',
-                description: 'Round launcher for chat. Drag it freely or snap it into a corner row or column.',
+                description: 'Round launcher that opens and closes chat. Drag it freely or snap it into a corner row or column.',
                 defaultPlacement: 'bottom-right',
                 defaultVisible: true,
                 configurable: true
@@ -277,7 +277,7 @@ export class ChatPanel {
                 event.stopPropagation();
                 return;
             }
-            this.open();
+            this.toggle();
         });
         return this.toggleButton;
     }
@@ -455,6 +455,18 @@ export class ChatPanel {
         return win;
     }
 
+    // The circle is a door, not a one-way switch: the same click that opened
+    // chat closes it again, like every other launcher and its key. Only the
+    // desktop copy is closed — a window the user placed into the world is
+    // retracted rather than deleted, and a minimized one comes back up.
+    toggle() {
+        const existing = this._findWindow();
+        if (!existing || existing.entityId || existing.minimized) return this.open();
+        existing.close();
+        this._syncToggle();
+        return null;
+    }
+
     openDM(publicKey, title = null) {
         return this.open({ type: 'dm', publicKey, title });
     }
@@ -486,6 +498,9 @@ export class ChatPanel {
             minWidth: 360,
             minHeight: 260,
             onPlacementChange: () => this._syncToggle(),
+            // Minimizing is the other way the button's next click changes
+            // meaning, and it is the only signal that reports it.
+            onVisibilityChange: () => this._syncToggle(),
             onDispose: () => {
                 this.views.delete(root);
                 this._persistState();
@@ -1249,7 +1264,9 @@ export class ChatPanel {
             ? 'Open chat'
             : chatWindow.entityId
                 ? 'Bring chat back to the desktop'
-                : 'Show chat';
+                : chatWindow.minimized
+                    ? 'Show chat'
+                    : 'Close chat';
         this.toggleButton.title = label;
         this.toggleButton.setAttribute?.('aria-label', label);
         const count = [...this.unread.values()].reduce((sum, value) => sum + value, 0);
