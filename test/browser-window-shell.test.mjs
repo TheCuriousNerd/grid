@@ -56,7 +56,20 @@ test('desktop browser shell exposes the panel feature set and valid chrome code'
         'Open home page in a new tab',
         'Mute tab',
         'Close other tabs',
-        'Close tabs to the right'
+        'Close tabs to the right',
+        'Bookmarks',
+        'Manage bookmarks',
+        'Bookmark this page',
+        'Hide the bookmarks bar',
+        'Browser settings',
+        'On startup',
+        'Home page',
+        'Search',
+        'Bookmarks bar',
+        'Page zoom',
+        'History and data',
+        'Save history',
+        'Remove all bookmarks'
     ]) {
         assert.match(html, new RegExp(visibleCapability), visibleCapability);
     }
@@ -64,7 +77,18 @@ test('desktop browser shell exposes the panel feature set and valid chrome code'
     assert.match(html, /slider\.max = '100'/);
     assert.match(html, /slider\.value = '0'/);
     assert.match(html, /bridge\.onPageActivated\(\(\) => closeDrawer\(\)\)/);
-    assert.match(html, /restoreRequested \? readJson\('session'/);
+    // Restoring is still the default and still lazy, but a window whose
+    // settings say "open the home page" opens THIS window's home page instead
+    // of reopening the old tab strip.
+    assert.match(html, /!state\.restoreRequested\s*\?\s*\{\}/);
+    assert.match(html, /readSettings\(\)\.startup === 'restore'\s*\?\s*readJson\('session', \{\}\)\s*:\s*\{ tabs: \[\{ url: homeUrl\(\) \}\], activeIndex: 0 \}/);
+    // A search goes to the engine this window is set to; an address is passed
+    // through untouched for the main process's own resolver to decide on.
+    assert.match(html, /if \(looksLikeAddress\(trimmed\)\) \{\s*call\('navigate', \{ url: trimmed \}\)/);
+    assert.match(html, /template\.replace\('%s', \(\) => encoded\)/);
+    // Bookmarks never leave this window's own profile-scoped storage.
+    assert.match(html, /scopeKey\('bookmarks'\)/);
+    assert.match(html, /writeJson\('settings'/);
     assert.match(
         html,
         /if \(!ordinary\.length\) \{\s*localStorage\.removeItem\(scopeKey\('session'\)\)/

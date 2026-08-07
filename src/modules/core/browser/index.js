@@ -23,6 +23,7 @@
 // because this module's own path is the import other code and the tests use.
 
 import { buildBrowserGuestContent as buildGuestContent } from './panel.js';
+import { setGridIcon } from '../ui/icons/GridIcon.js';
 import {
     SharedBrowserManager,
     createSharedBrowserDescriptor
@@ -31,71 +32,117 @@ import {
     parseSharedBrowserParams
 } from '../../../../electron/browser-sharing-policy.js';
 import {
+    BOOKMARKS_BAR_MODES,
+    DEFAULT_BROWSER_SETTINGS,
+    MAX_BOOKMARKS,
     MAX_PANEL_TABS,
+    NEW_TAB_MODES,
+    PANEL_BOOKMARKS_KEY,
     PANEL_HISTORY_KEY,
     PANEL_HOME_KEY,
     PANEL_MAX_ZOOM_LEVEL,
     PANEL_MIN_ZOOM_LEVEL,
     PANEL_PLACED_TABS_KEY,
     PANEL_SESSION_KEY,
+    PANEL_SETTINGS_KEY,
     PANEL_ZOOM_KEY,
     PANEL_ZOOM_STEP,
+    STARTUP_MODES,
+    addBookmark,
     clampPanelZoom,
+    clearBookmarks,
     clearBrowsingHistory,
     forgetPlacedTabs,
     formatZoomPercent,
+    isBookmarked,
+    moveBookmark,
+    onBrowserRecordsChanged,
+    readBookmarks,
+    readBrowserSettings,
     readBrowsingHistory,
     readHomeUrl,
     readHostZoom,
     readPanelSession,
     readPlacedTabs,
+    readSearchUrl,
     recordBrowsingHistory,
     rememberHostZoom,
+    removeBookmark,
+    renameBookmark,
+    writeBookmarks,
+    writeBrowserSettings,
     writeHomeUrl,
     writePanelSession,
     writePlacedTabs
 } from './store.js';
 import {
+    CUSTOM_SEARCH_ENGINE_ID,
     DEFAULT_SEARCH_URL,
     DEFAULT_START_URL,
-    hostOfPanelUrl,
-    isLoopbackWebUrl,
-    isSignInFlowUrl,
-    labelForUrl,
-    normalizeWebUrl,
-    resolveBrowserInput
-} from './urls.js';
-
-export {
-    DEFAULT_SEARCH_URL,
-    DEFAULT_START_URL,
-    MAX_PANEL_TABS,
-    PANEL_HISTORY_KEY,
-    PANEL_HOME_KEY,
-    PANEL_MAX_ZOOM_LEVEL,
-    PANEL_MIN_ZOOM_LEVEL,
-    PANEL_PLACED_TABS_KEY,
-    PANEL_SESSION_KEY,
-    PANEL_ZOOM_KEY,
-    PANEL_ZOOM_STEP,
-    buildGuestContent as buildBrowserGuestContent,
-    clampPanelZoom,
-    clearBrowsingHistory,
-    forgetPlacedTabs,
-    formatZoomPercent,
+    SEARCH_ENGINES,
+    buildSearchUrl,
     hostOfPanelUrl,
     isLoopbackWebUrl,
     isSignInFlowUrl,
     labelForUrl,
     normalizeWebUrl,
     resolveBrowserInput,
+    searchUrlForEngine
+} from './urls.js';
+
+export {
+    BOOKMARKS_BAR_MODES,
+    CUSTOM_SEARCH_ENGINE_ID,
+    DEFAULT_BROWSER_SETTINGS,
+    DEFAULT_SEARCH_URL,
+    DEFAULT_START_URL,
+    MAX_BOOKMARKS,
+    MAX_PANEL_TABS,
+    NEW_TAB_MODES,
+    PANEL_BOOKMARKS_KEY,
+    PANEL_HISTORY_KEY,
+    PANEL_HOME_KEY,
+    PANEL_MAX_ZOOM_LEVEL,
+    PANEL_MIN_ZOOM_LEVEL,
+    PANEL_PLACED_TABS_KEY,
+    PANEL_SESSION_KEY,
+    PANEL_SETTINGS_KEY,
+    PANEL_ZOOM_KEY,
+    PANEL_ZOOM_STEP,
+    SEARCH_ENGINES,
+    STARTUP_MODES,
+    addBookmark,
+    buildGuestContent as buildBrowserGuestContent,
+    buildSearchUrl,
+    clampPanelZoom,
+    clearBookmarks,
+    clearBrowsingHistory,
+    forgetPlacedTabs,
+    formatZoomPercent,
+    hostOfPanelUrl,
+    isBookmarked,
+    isLoopbackWebUrl,
+    isSignInFlowUrl,
+    labelForUrl,
+    moveBookmark,
+    normalizeWebUrl,
+    onBrowserRecordsChanged,
+    resolveBrowserInput,
+    readBookmarks,
+    readBrowserSettings,
     readBrowsingHistory,
     readHomeUrl,
     readHostZoom,
     readPanelSession,
     readPlacedTabs,
+    readSearchUrl,
     recordBrowsingHistory,
     rememberHostZoom,
+    removeBookmark,
+    renameBookmark,
+    searchUrlForEngine,
+    writeBookmarks,
+    writeBrowserSettings,
     writeHomeUrl,
     writePanelSession,
     writePlacedTabs
@@ -149,10 +196,17 @@ function buildPanelShell(doc) {
     address.style.cssText = 'flex:1;min-width:0;padding:5px 10px;border:1px solid #2a3138;' +
         'border-radius:12px;background:#0d1116;color:#e8eef5;font-size:12px;outline:none;';
 
+    // The same arrow the guest-backed panel uses, so the two paths do not offer
+    // visibly different chrome for the same action.
     const go = doc.createElement('button');
-    go.textContent = 'Go';
-    go.style.cssText = 'flex:none;padding:5px 12px;border:1px solid #2a3138;border-radius:6px;' +
-        'background:#1f252d;color:#cfd8e3;cursor:pointer;';
+    go.type = 'button';
+    go.title = 'Go';
+    go.setAttribute('aria-label', 'Go');
+    // The document is passed explicitly: this shell is built for a document the
+    // caller hands in, which is not always the global one.
+    setGridIcon(go, 'arrowRight', { size: 16, document: doc });
+    go.style.cssText = 'flex:none;width:28px;padding:5px 0;border:1px solid #2a3138;' +
+        'border-radius:6px;background:#1f252d;color:#cfd8e3;cursor:pointer;line-height:1;';
 
     bar.appendChild(address);
     bar.appendChild(go);
@@ -203,7 +257,9 @@ export function buildBrowserPanelContent(params = {}, doc = globalThis.document,
 
     const navigate = (value) => {
         const directUrl = normalizeWebUrl(value);
-        const url = resolveBrowserInput(value);
+        // The fallback has no Settings page of its own, but the profile's chosen
+        // search engine is the profile's, so an address bar here uses it too.
+        const url = resolveBrowserInput(value, { searchUrl: readSearchUrl() });
         if (!url) return;
         if (url !== directUrl) {
             address.value = value.trim();
@@ -617,7 +673,9 @@ export default {
             section: 'Create & Organize',
             order: 170,
             keywords: ['browser', 'web', 'internet', 'url', 'browse', 'full screen', 'tabs',
-                'history', 'home page', 'find', 'incognito', 'sign in', 'passkey'],
+                'history', 'home page', 'find', 'incognito', 'sign in', 'passkey',
+                'bookmark', 'bookmarks', 'bookmarks bar', 'settings', 'search engine',
+                'start page', 'new tab', 'zoom'],
             related: ['console', 'windows'],
             html: `
                 <p>Press <strong>B</strong> to open a browser panel, or run
@@ -688,11 +746,43 @@ export default {
                 is not yet available through Linux/Wayland's PipeWire portal.</p>
                 <p><strong>Home.</strong> <strong>⌂</strong> goes to your home page.
                 Right-click it to set the current page as home, open home in a new
-                tab, or go back to the default.</p>
+                tab, or go back to the default. Settings has the same controls, plus
+                a box to type an address into.</p>
+                <p><strong>Bookmarks.</strong> The <strong>☆</strong> beside the
+                address keeps the page you are on; it turns gold once the page is
+                bookmarked, and clicking it again removes it. Bookmarks appear on
+                the <strong>bookmarks bar</strong> directly under the address bar:
+                click one to open it in this tab, middle-click for a new tab, or
+                right-click for open/rename/remove and a quick way to hide the bar.
+                Right-click <strong>☆</strong> — or the bar's empty space — for the
+                same options plus <strong>Manage bookmarks…</strong>, which lists
+                every bookmark with buttons to rename one, remove it, or move it
+                left and right along the bar. A panel keeps up to
+                ${MAX_BOOKMARKS} bookmarks, and one address is one bookmark however
+                many times you star it. Settings decides whether the bar is always
+                shown, shown only on a blank tab and your home page, or never
+                shown. Bookmarks are kept for your profile on this machine only —
+                like history, they are never placed in the world, saved into a
+                space or sent to a peer, and a shared browser has no bookmarks at
+                all.</p>
                 <p><strong>The ⋯ menu</strong> on the toolbar's right holds
                 everything that is not navigation: a new browser window, a new
-                incognito tab, find on page, history, zoom, moving the current tab
-                to a desktop browser window, and clearing browsing data.</p>
+                incognito tab, find on page, history, bookmarks, zoom, settings,
+                moving the current tab to a desktop browser window, and clearing
+                browsing data.</p>
+                <p><strong>Settings</strong> (⋯ menu) opens inside the panel and
+                covers the whole browser rather than any one tab. It sets what a
+                panel opened with no address does — reopen the pages you had, or
+                start on the home page — your home page, whether a new tab opens
+                the home page or a blank one, which search engine the address bar
+                sends words to (DuckDuckGo, Google, Bing, Startpage, or an address
+                of your own with <code>%s</code> where the words belong), when the
+                bookmarks bar is shown, the zoom a site gets before you set one for
+                it, and whether pages you visit are added to History at all.
+                Underneath are the ways to clear history, remove every bookmark,
+                and clear browsing data. Every one of these belongs to your profile
+                on this machine, and changing one applies to the browser panels you
+                already have open.</p>
                 <p><strong>Back and forward</strong> step through the pages a tab
                 has visited; <strong>right-click</strong> either arrow for a list
                 of them, so going back several pages is one choice rather than
@@ -702,10 +792,11 @@ export default {
                 Escape closes it. A find belongs to its tab.</p>
                 <p><strong>History</strong> (⋯ menu) lists the pages you
                 have visited in a panel, newest first; click one to open it, or
-                Clear to forget them. History, your home page and per-site zoom are
-                kept for your profile on this machine only — they are never placed
-                in the world, saved into a space or sent to a peer. Incognito
-                tabs never write to it.</p>
+                Clear to forget them. History, bookmarks, your home page, your
+                settings and per-site zoom are kept for your profile on this
+                machine only — they are never placed in the world, saved into a
+                space or sent to a peer. Incognito tabs never write to it, and
+                Settings can turn the whole record off.</p>
                 <p><strong>B hides the panel rather than closing it</strong>, so its
                 pages stay loaded exactly as you left them — scroll position,
                 half-typed text and all. Press B again to bring it back. Closing it
@@ -779,8 +870,11 @@ export default {
                 browser window with an isolated cookie session, separate both from
                 Grid and from the panel's. The desktop window has the same tab
                 strip, lazy tab restore, incognito tabs, per-tab mute, home page,
-                history, find, centered zoom scrubber, clearing controls, hardware
-                permissions and link/new-window choices as the in-Grid browser.
+                history, bookmarks and bookmarks bar, settings, find, centered zoom
+                scrubber, clearing controls, hardware permissions and
+                link/new-window choices as the in-Grid browser. Its bookmarks,
+                history and settings are its own: the desktop window keeps a
+                separate record, because its cookie jar is separate too.
                 Links that request another browsing context stay in that window as
                 a new tab; use the page context menu or ⋯ menu when you explicitly
                 want another desktop window. A tab can be moved back into a Grid
@@ -891,8 +985,23 @@ export default {
                 }
                 const params = url ? { url } : {};
                 // Asked for nothing in particular: carry on from the pages the
-                // last panel had open.
-                const session = url ? null : readPanelSession();
+                // last panel had open, unless Settings says a panel should
+                // always start on the home page instead.
+                //
+                // The home page is handed over as a RESTORED TAB, never as
+                // `params`. Params are what a public placement serializes onto
+                // a replicated, persisted anchor, so putting it there would
+                // publish the profile's home page to every peer in the space —
+                // and into the saved space file — for a panel the user never
+                // typed an address into. Open tabs are deliberately not params
+                // for exactly this reason (see store.js).
+                let session = null;
+                if (!url) {
+                    const settings = readBrowserSettings();
+                    session = settings.startup === 'restore'
+                        ? readPanelSession()
+                        : { tabs: [readHomeUrl() || DEFAULT_START_URL], activeIndex: 0 };
+                }
                 const content = buildBrowserPanelContent(params, globalThis.document, {
                     restoreTabs: session?.tabs,
                     restoreActiveIndex: session?.activeIndex,
