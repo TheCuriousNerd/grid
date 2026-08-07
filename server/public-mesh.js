@@ -1047,11 +1047,10 @@ export class PublicMeshManager {
         // re-establish it from its own side.
         this.identity.allowServer(result.summary.serverPublicKey, { label: result.remote.machineId });
         this.sessionTrust.set(result.summary.serverPublicKey, endpoint.input);
-        this.p2p.rememberPublicServer({
-            machineId: result.remote.machineId,
-            port: result.remote.port,
-            serverPublicKey: result.summary.serverPublicKey
-        }, endpoint.input);
+        // _admit already recorded this route, with the ownership a redial
+        // has to re-check. Recording it again here without that ownership
+        // would overwrite the good record with a blank one, and the redial
+        // check would then compare against nothing and admit anything.
         return {
             connected: true,
             peerId: `${result.remote.machineId}:${result.remote.port}`,

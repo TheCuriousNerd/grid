@@ -33,6 +33,12 @@ const MAX_MESH_PAYLOAD_BYTES = 8 * 1024 * 1024;
 const CONTENT_DEDUP_TTL = 3000;
 const DIRECT_CONNECT_TIMEOUT_MS = 5000;
 
+// One derivation of a public peer's table key, so the sweep and the
+// admission path cannot drift apart.
+export function publicPeerId(serverPublicKey) {
+    return `public:${String(serverPublicKey).slice(2, 34)}`;
+}
+
 export function formatPeerWebSocketUrl(address, port) {
     const host = isIP(address) === 6 ? `[${address}]` : address;
     return `ws://${host}:${port}`;
@@ -290,7 +296,12 @@ export class P2PManager extends EventEmitter {
         const { machineId, serverPort } = record.info || {};
         if (!machineId || !serverPort) return;
 
-        const peerId = `${machineId}:${serverPort}`;
+        // An authenticated public link is keyed by its proven identity, not
+        // by machineId:port, so it has to be looked up under that key — check
+        // the wrong one and every healthy public link looks dead, and the
+        // sweep opens a TLS connection every interval only to have it refused
+        // as a duplicate.
+        const peerId = record.publicEndpoint?.peerId || `${machineId}:${serverPort}`;
         const existing = this.peers.get(peerId);
         if (existing && (existing.ws.readyState === WebSocket.OPEN
             || existing.ws.readyState === WebSocket.CONNECTING)) {
@@ -448,7 +459,7 @@ export class P2PManager extends EventEmitter {
     // handshake actually proved cannot be borrowed that way.
     adoptAuthenticatedPeer(ws, { serverPublicKey, machineId, port, address, publicTransport = true } = {}) {
         const peerId = publicTransport && serverPublicKey
-            ? `public:${serverPublicKey.slice(2, 34)}`
+            ? publicPeerId(serverPublicKey)
             : `${machineId}:${port}`;
         this._handlePeerSocket(ws, address, port, machineId, { peerId });
         const record = this.peers.get(peerId);
@@ -461,13 +472,25 @@ export class P2PManager extends EventEmitter {
 
     // Track a public server for the prune sweep's redial. Keyed by identity
     // rather than address because DNS endpoints re-resolve on every retry.
-    rememberPublicServer({ machineId, port, serverPublicKey }, input) {
+    // The ownership recorded here is what a later redial must find
+    // unchanged. Dropping it would make the redial's ownership check pass
+    // vacuously — it would compare against undefined and admit anything.
+    rememberPublicServer({ machineId, port, serverPublicKey, ownerPublicKey = null, generation = null }, input) {
         this.knownServers.set(`public:${serverPublicKey.slice(0, 32)}`, {
             lastSeen: Date.now(),
             info: { machineId, serverPort: port },
             address: null,
             direct: true,
-            publicEndpoint: { serverPublicKey, input, lastAttemptAt: Date.now() }
+            publicEndpoint: {
+                serverPublicKey,
+                // The peer-table key this route's socket lives under, so the
+                // prune sweep can tell a healthy link from a dead one.
+                peerId: publicPeerId(serverPublicKey),
+                ownerPublicKey,
+                generation,
+                input,
+                lastAttemptAt: Date.now()
+            }
         });
     }
 

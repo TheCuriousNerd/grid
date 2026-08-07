@@ -7,6 +7,8 @@ import test from 'node:test';
 import { webcrypto } from 'node:crypto';
 import crypto from 'node:crypto';
 
+import { WebSocket } from 'ws';
+
 import { startServer } from '../server/server.js';
 import { sha256Hex } from '../server/server-identity.js';
 
@@ -404,6 +406,81 @@ test('the public-connect completion route validates its token shape', async (t) 
         accept: true
     });
     assert.equal(unknown.status, 410);
+});
+
+// A mesh peer can put any JSON on the wire. Only the frame types a Grid
+// server legitimately originates may be fanned out to local renderers —
+// `identify-challenge` is the sharp case, because a renderer receiving one
+// re-signs against the attacker's challenge and the server then drops that
+// client's verified status.
+test('only legitimate mesh frame types reach local renderer clients', async (t) => {
+    const { serverA, serverB } = await startPair(t, { machineA: 'fan-a', machineB: 'fan-b' });
+
+    // Link the two servers over the ordinary LAN path so a real mesh socket
+    // exists, then inject frames from B and watch what a renderer on A sees.
+    const linked = await post(serverA.port, '/api/network/connections', {
+        address: `127.0.0.1:${serverB.port}`
+    });
+    assert.equal(linked.status, 200);
+    const p2pA = serverA.getP2P();
+    await waitFor(() => p2pA.peers.size === 1, 'mesh link did not form');
+
+    const received = [];
+    const ws = new WebSocket(`ws://127.0.0.1:${serverA.port}`);
+    t.after(() => { try { ws.terminate(); } catch { /* already closed */ } });
+    // Attach before awaiting open: the server sends its identify challenge
+    // immediately, and a handler added after the open event can miss it.
+    ws.on('message', (data) => {
+        try { received.push(JSON.parse(data.toString())); } catch { /* ignore */ }
+    });
+    await new Promise((resolve, reject) => {
+        ws.once('open', resolve);
+        ws.once('error', reject);
+    });
+    // Identify so the socket is eligible for fan-out at all.
+    const challengeFrame = await waitFor(
+        () => received.find((frame) => frame.type === 'identify-challenge'),
+        'no identify challenge');
+    const profile = await createProfile();
+    const payload = { name: 'Fan', publicKey: profile.publicKey, discoverable: true };
+    const proofData = {
+        type: 'identify',
+        challenge: challengeFrame.payload.challenge,
+        at: Date.now(),
+        payload
+    };
+    ws.send(JSON.stringify({
+        type: 'identify',
+        payload,
+        proof: {
+            data: proofData,
+            signature: await profile.sign(proofData),
+            signer: profile.publicKey
+        }
+    }));
+    await waitFor(() => received.some((frame) => frame.type === 'welcome'), 'no welcome');
+    const before = received.length;
+
+    // Inject from the far server, straight onto the mesh socket.
+    const p2pB = serverB.getP2P();
+    for (const type of ['identify-challenge', 'welcome', 'invented-type', 'latency-pong']) {
+        p2pB.broadcastToMesh({ type, payload: { challenge: 'a'.repeat(64) } });
+    }
+    // And one legitimate frame, so the test cannot pass by the link being dead.
+    p2pB.broadcastToMesh({ type: 'broadcast', from: 'fan-b', data: { hello: true } });
+
+    await waitFor(
+        () => received.slice(before).some((frame) => frame.type === 'broadcast'),
+        'the legitimate mesh frame never arrived, so the negative assertions prove nothing');
+
+    const injected = received.slice(before).map((frame) => frame.type);
+    // Close before the servers do: wss.close() waits for its clients, so a
+    // renderer socket left open here stalls the whole suite's teardown.
+    ws.terminate();
+    for (const type of ['identify-challenge', 'welcome', 'invented-type', 'latency-pong']) {
+        assert.ok(!injected.includes(type),
+            `a mesh peer must not be able to deliver a ${type} frame to a renderer`);
+    }
 });
 
 test('the LAN direct-connection path still works unchanged', async (t) => {

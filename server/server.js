@@ -40,6 +40,11 @@ const IDENTIFY_CHALLENGE_BYTES = 32;
 // checked against a challenge we know. The signed `at` stamp bounds how long a
 // captured proof stays replayable instead. Generous enough to absorb clock
 // skew between two machines that never agreed on a clock.
+// Mesh frames a Grid server legitimately originates, and therefore the only
+// types that may be fanned out to local renderer clients. A peer can put any
+// JSON on the wire; a renderer must not be asked to act on frame types no
+// server ever sends.
+const MESH_FANOUT_TYPES = new Set(['peer-joined', 'peer-left', 'broadcast']);
 const RELAYED_PROOF_MAX_AGE_MS = 5 * 60_000;
 
 function isHexBytes(value, byteLength) {
@@ -4824,6 +4829,24 @@ async function startServerLocked(
                             } else if (msg.type === 'peer-left' && msg.payload?.id) {
                                 remotePeers.delete(msg.payload.id);
                             }
+
+                            // Only frame types a Grid server legitimately puts
+                            // on the mesh reach local renderers. Without this
+                            // allow-list, ANY type a peer invents is fanned
+                            // out verbatim — and a renderer acts on some of
+                            // them. `identify-challenge` is the sharp example:
+                            // a client receiving one re-signs against the
+                            // attacker's challenge, and the server then drops
+                            // that client's verified status and re-announces
+                            // the downgrade to the whole mesh. One frame
+                            // would strip key verification from every local
+                            // user.
+                            //
+                            // The legitimate set is exactly these three:
+                            // targeted `direct-message`/`ping` return earlier,
+                            // and every server-originated mesh frame is a
+                            // peer-joined, a peer-left, or a broadcast.
+                            if (!MESH_FANOUT_TYPES.has(msg.type)) return;
 
                             // Broadcast to LOCAL clients only
                             connectionBroadcast(msg, null, true);
