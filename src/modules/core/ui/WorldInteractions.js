@@ -2178,13 +2178,15 @@ export class WorldInteractions {
 
         const inventoryApi = this.grid.modules.get('core.inventory')?.api;
         if (this._isInventoryDroppable(entity) && inventoryApi?.captureEntities) {
+            const canCapture = typeof inventoryApi.canCaptureEntity === 'function'
+                ? inventoryApi.canCaptureEntity(entity, { keep: true })
+                : canDuplicate;
             items.push({
                 label: 'Copy to Inventory',
                 icon: 'grid:backpack',
                 // Foreign entities can't be stored while visiting — the
                 // owner's later denial couldn't claw the copy back.
-                disabled: !canDuplicate ||
-                    !(inventoryApi.canCaptureEntity?.(entity, { keep: true }) ?? true),
+                disabled: !canCapture,
                 action: () => this._copyToInventory([entity])
             });
         }
@@ -2992,13 +2994,14 @@ export class WorldInteractions {
         ];
 
         const invApi = this.grid.modules.get('core.inventory')?.api;
+        const hasCaptureCheck = typeof invApi?.canCaptureEntity === 'function';
         const storable = targets.filter((t) => this._isInventoryDroppable(t) &&
-            (invApi?.canCaptureEntity?.(t, { keep: true }) ?? true));
+            (!hasCaptureCheck || invApi.canCaptureEntity(t, { keep: true })));
         if (storable.length && invApi?.captureEntities) {
             items.splice(items.length - 2, 0, {
                 label: `Copy ${storable.length} to Inventory`,
                 icon: 'grid:backpack',
-                disabled: !canDuplicate,
+                disabled: hasCaptureCheck ? false : !canDuplicate,
                 action: () => this._copyToInventory(storable)
             });
         }
