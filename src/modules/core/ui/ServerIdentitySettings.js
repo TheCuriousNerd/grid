@@ -83,18 +83,18 @@ export class ServerIdentitySettings {
         return row;
     }
 
-    _button(text, { primary = false, danger = false, onClick } = {}) {
+    _button(text, { primary = false, danger = false, onClick, preserveStatus = false } = {}) {
         const button = document.createElement('button');
         button.type = 'button';
         button.className = `gsi-button${primary ? ' primary' : ''}${danger ? ' danger' : ''}`;
         button.textContent = text;
-        button.onclick = () => this._run(button, onClick);
+        button.onclick = () => this._run(button, onClick, { preserveStatus });
         return button;
     }
 
     // One action at a time, and every failure lands in the status line rather
     // than a thrown promise nobody sees.
-    async _run(button, action) {
+    async _run(button, action, { preserveStatus = false } = {}) {
         if (this.busy || typeof action !== 'function') return;
         this.busy = true;
         const previous = button.textContent;
@@ -102,8 +102,14 @@ export class ServerIdentitySettings {
         button.textContent = 'Working…';
         try {
             await action();
-            this._setStatus('', null);
-            await this.refresh();
+            // An action that rendered something into the status line keeps it.
+            // Clearing and re-rendering here destroyed the pairing invite the
+            // instant it appeared — and the token is shown once, never stored
+            // in plaintext, and single-use, so it was unrecoverable.
+            if (!preserveStatus) {
+                this._setStatus('', null);
+                await this.refresh();
+            }
         } catch (error) {
             this._setStatus(error?.message || 'That did not work.', 'error');
         } finally {
@@ -192,13 +198,7 @@ export class ServerIdentitySettings {
             actions.appendChild(this._button('Renew claim', {
                 onClick: () => this.network.claimServer()
             }));
-            actions.appendChild(this._button('Create pairing invite', {
-                primary: true,
-                onClick: async () => {
-                    const invite = await this.network.createPairingInvite();
-                    this._showInvite(invite);
-                }
-            }));
+
             actions.appendChild(this._button('Transfer ownership…', {
                 onClick: async () => {
                     const key = globalThis.prompt?.(
@@ -232,6 +232,18 @@ export class ServerIdentitySettings {
             section.appendChild(note);
         }
 
+        // Available whether or not this profile owns the server: an invite is
+        // how ANY inbound connection is admitted, and an unclaimed server
+        // needs one just as much as a claimed one.
+        actions.appendChild(this._button('Create pairing invite', {
+            primary: !owner,
+            preserveStatus: true,
+            onClick: async () => {
+                const invite = await this.network.createPairingInvite();
+                this._showInvite(invite);
+            }
+        }));
+
         actions.appendChild(this._button('Reset server identity…', {
             danger: true,
             onClick: async () => {
@@ -258,7 +270,10 @@ export class ServerIdentitySettings {
         if (!this._status || !invite?.token) return;
         // The token is shown once and never persisted in plaintext anywhere,
         // so it has to be copyable from here.
-        const link = `grid://connect?host=<this server's address>&port=4312`
+        const port = this.state?.publicMesh?.port
+            || this.state?.publicMeshSettings?.port
+            || 4312;
+        const link = `grid://connect?host=<this server's address>&port=${port}`
             + `&key=${invite.fingerprint}&token=${invite.token}`;
         this._status.textContent = '';
         this._status.className = 'gsi-status';
@@ -316,8 +331,13 @@ export class ServerIdentitySettings {
 
         if (listener?.enabled) {
             section.appendChild(this._row('Listening on', `port ${listener.port}`));
-            section.appendChild(this._row('Transport',
-                listener.proxy ? 'behind a TLS reverse proxy' : 'direct TLS'));
+            // TLS always terminates here — there is no proxy-terminated mode
+            // — so show the certificate instead of a transport that can only
+            // have one value.
+            if (listener.tlsFingerprint) {
+                section.appendChild(this._row('Certificate',
+                    formatFingerprint(listener.tlsFingerprint), { mono: true }));
+            }
             section.appendChild(this._row('Connected servers', String(listener.authenticatedPeers ?? 0)));
         }
 
@@ -341,8 +361,7 @@ export class ServerIdentitySettings {
                 enabled: toggle.checked,
                 port: Number(port.value) || 4312,
                 certPath: settings.certPath ?? null,
-                keyPath: settings.keyPath ?? null,
-                proxy: settings.proxy === true
+                keyPath: settings.keyPath ?? null
             })
         });
         apply.disabled = this.state.publicMeshEnvForced === true;

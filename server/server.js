@@ -1071,8 +1071,20 @@ async function startServerLocked(
     )));
     app.post('/api/server-identity/trust', identityMutation('Could not update the block lists', async (req) => {
         const trust = serverIdentity.setBlockedKeys(req.body || {});
+        // Forgetting a server has to withdraw its standing permission to call
+        // in, not just the renderer's own pin — otherwise "forget" leaves the
+        // server able to reconnect inbound forever.
+        const disallow = req.body?.disallowServers;
+        if (disallow !== undefined) {
+            if (!Array.isArray(disallow) || disallow.length > 1000) {
+                const error = new Error('disallowServers must be an array of server keys');
+                error.status = 400;
+                throw error;
+            }
+            for (const key of disallow) serverIdentity.disallowServer(key);
+        }
         publicMesh?.enforceBlocks();
-        return { trust };
+        return { trust: serverIdentity.trust };
     }));
 
     // Authenticated public connections. The handshake and its verification

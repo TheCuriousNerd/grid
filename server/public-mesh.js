@@ -381,7 +381,11 @@ export class PublicMeshManager {
     // always holds the certificate, because attesting it is the handshake's
     // only channel binding (see the header comment).
     async configure({ enabled = false, port = 4312, certPath = null, keyPath = null } = {}) {
+        if (this._stopped) return this.status();
         await this.stopListener();
+        // Re-check after the await: stop() can run while this is suspended,
+        // and binding a fresh listening socket afterwards would outlive the
+        // shutdown that was supposed to have closed everything.
         if (!enabled || this._stopped) return this.status();
 
         if (!isValidPort(port) && port !== 0) {
@@ -419,6 +423,13 @@ export class PublicMeshManager {
                 resolve();
             });
         });
+
+        if (this._stopped) {
+            // Shutdown landed while the certificate was being read or
+            // generated. Close what was just bound rather than publishing it.
+            await new Promise((resolve) => { try { server.close(() => resolve()); } catch { resolve(); } });
+            return this.status();
+        }
 
         this.listener = server;
         this.listenerWss = wss;

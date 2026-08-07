@@ -9,6 +9,14 @@ import {
     updateServerPin
 } from './PublicServerTrust.js';
 
+// An ownership claim has a bounded validity, so a server this profile owns
+// would silently stop being friend-verified the day its claim lapsed — every
+// friend would start seeing an unrecognized-server fingerprint prompt for a
+// server that never changed. The owner re-signs on unlock while there is
+// still comfortable margin, which is the only moment the signing key is
+// reliably available.
+const CLAIM_REFRESH_WINDOW_MS = 14 * 24 * 60 * 60 * 1000;
+
 const IDENTIFY_FALLBACK_MS = 750;
 // Servers relay this connection's identity proof to the rest of the mesh, and
 // a relayed proof expires. Re-sign well inside that window so a long-lived
@@ -278,6 +286,9 @@ export class NetworkManager {
         });
         void this.syncBlockedServerOwners();
 
+        // Re-sign this profile's own server claim if it is near expiry.
+        void this.refreshOwnedServerClaim();
+
         // Load blocked peers
         await this._loadBlockedPeers();
 
@@ -399,6 +410,12 @@ export class NetworkManager {
     }
 
     destroy() {
+        // Rule 6: a dead instance must not be able to mutate the replacement.
+        // The public-peer work starts multi-step network chains from init()
+        // (a claim renewal signs and POSTs twice), and a reload shortly after
+        // unlock would otherwise leave the old manager finishing them while
+        // the new one runs its own.
+        this._destroyed = true;
         this._acceptingMessages = false;
         this.panelUI?.destroy?.();
         this.panelUI = null;
@@ -1437,12 +1454,25 @@ export class NetworkManager {
         return this.trustedServers.find((entry) => entry.serverPublicKey === serverPublicKey) || null;
     }
 
+    // Forgetting a server is the "revoke trust" action, and trust runs in both
+    // directions: the profile's pin decides whether WE reconnect without
+    // asking, and the machine's allow-list decides whether THEY may call in.
+    // Clearing only the pin would leave a forgotten server able to reconnect
+    // inbound indefinitely.
     async forgetTrustedServer(serverPublicKey) {
         const before = this.trustedServers.length;
         this.trustedServers = this.trustedServers.filter(
             (entry) => entry.serverPublicKey !== serverPublicKey);
         if (this.trustedServers.length === before) return false;
         await this._saveTrustedServers();
+        try {
+            await this._postLocalApi('/api/server-identity/trust', {
+                disallowServers: [serverPublicKey]
+            }, { failure: 'Could not withdraw that server\'s access' });
+        } catch {
+            // A renderer that is not the host machine cannot change machine
+            // state; its own pin is still gone, which is what it controls.
+        }
         this._emit('trusted-servers-changed', { serverPublicKey, removed: true });
         return true;
     }
@@ -1653,11 +1683,65 @@ export class NetworkManager {
     // exactly what a user who blocked them would not expect. Failures are
     // swallowed — a server too old for the route, or a profile that never
     // blocked anyone, must not break connecting.
+    // Renew this profile's own server claim when it is close to lapsing.
+    //
+    // Only the owning profile can sign one, and its key is only in memory
+    // while that profile is unlocked — so unlock is the moment to do it.
+    // Everything here fails quietly on purpose: a profile that owns no
+    // server, a renderer that is not on the host machine, and a standalone
+    // page all reach this and none of them has anything to renew.
+    async refreshOwnedServerClaim({ now = Date.now() } = {}) {
+        const ownerPublicKey = this.crypto?.api?.getPublicKey?.();
+        if (!ownerPublicKey) return null;
+
+        let identity;
+        try {
+            identity = await this.getServerIdentity();
+        } catch {
+            return null;
+        }
+        if (this._destroyed) return null;
+        const claim = identity?.claim?.claim;
+        if (!claim || claim.ownerPublicKey !== ownerPublicKey) return null;
+
+        // Renew inside the last stretch of the window, or a third of the
+        // window for claims issued with a short validity — whichever is
+        // longer, so a short-lived claim still gets renewed in good time
+        // rather than only in its final fortnight.
+        const validity = Number(claim.validUntil) - Number(claim.issuedAt);
+        const remaining = Number(claim.validUntil) - now;
+        if (!Number.isFinite(remaining)) return null;
+        const threshold = Math.max(
+            CLAIM_REFRESH_WINDOW_MS,
+            Number.isFinite(validity) && validity > 0 ? validity / 3 : 0
+        );
+        if (remaining > threshold) return null;
+
+        try {
+            const renewed = await this.claimServer();
+            if (this._destroyed) return renewed;
+            this._logDiagnostic('server-claim-refreshed', {
+                message: remaining <= 0
+                    ? 'Renewed this server\'s expired ownership claim'
+                    : 'Renewed this server\'s ownership claim before it expires'
+            });
+            return renewed;
+        } catch {
+            // A non-host renderer cannot sign for this machine, and should
+            // not nag about it.
+            return null;
+        }
+    }
+
     async syncBlockedServerOwners() {
+        if (this._destroyed) return null;
         const blocked = this.users?.api?.getBlockedUsers?.() || [];
         const keys = blocked.filter((key) => /^04[0-9a-f]{128}$/i.test(String(key || '')));
-        if (keys.length === 0 && !this._pushedBlockedOwners) return null;
-        this._pushedBlockedOwners = true;
+        // Always push, including an empty list. Skipping the empty case meant
+        // that unblocking someone after a restart never reached the server:
+        // the block list is durable there, but the "have we pushed yet" flag
+        // lives on this instance, so a fresh manager would decide it had
+        // nothing to say and leave a stale block in place forever.
         try {
             return await this._postLocalApi('/api/server-identity/trust', {
                 blockedOwners: keys.map((key) => key.toLowerCase())

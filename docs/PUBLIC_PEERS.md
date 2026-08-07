@@ -1,7 +1,7 @@
 # Public Peer Connections
 
-Status: **current runtime** for everything described under "What ships"; the
-"Not in this version" section is explicitly out of scope.
+Status: **current runtime**, except for the "Not in this version" section,
+which is explicitly out of scope.
 
 Grid can connect to an explicitly exposed Grid server over the public Internet,
 by raw IPv4/IPv6 address or DNS hostname. This document is the protocol ADR and
@@ -187,8 +187,9 @@ signatures bind the *record*.
 1. Dialer → `hello` with its supported versions, a fresh 32-byte nonce, its
    server public key, machine ID, and port.
 2. Listener → `hello` with the negotiated version, its own fresh nonce, its
-   server public key, its TLS certificate fingerprint (or `null` behind a
-   proxy), its public identity document, and its signature over the transcript.
+   server public key, its TLS certificate fingerprint, its public identity
+   document, and its signature over the transcript. The fingerprint is always
+   present; a listener that cannot attest one is refused rather than trusted.
 3. Dialer verifies the channel binding, then the signature, then the ownership
    claim, then signs the same transcript and sends `join` with its own identity
    (and a pairing token, if redeeming one).
@@ -249,7 +250,9 @@ valid address and guessing would connect to the wrong machine.
 
 ### Admission controls
 
-- 10-second handshake timeout, per stage.
+- 10-second handshake timeout for the whole exchange, shared across its
+  stages rather than reset at each one, so a peer cannot hold a socket open
+  by answering each step just before its own deadline.
 - 64 KiB cap on handshake messages; 8 MiB on mesh payloads, matching the LAN
   mesh.
 - Explicit close codes: `4400` protocol error, `4401` authentication failed,
@@ -273,7 +276,7 @@ valid address and guessing would connect to the wrong machine.
 | Event | Behavior |
 |---|---|
 | **Claim** | Only one profile owns a server. A second profile claiming an owned server is refused with 409. |
-| **Refresh** | The owner re-signs at the same generation; claims are bounded-validity and refresh on demand. |
+| **Refresh** | The owner re-signs at the same generation. Claims have a bounded validity, so Grid renews this profile's own claim automatically when the profile unlocks and the claim is within the last third of its window (at least a fortnight out). Without that, a server would silently drop from friend-verified to unrecognized on a timer. "Renew claim" in Settings forces it early. |
 | **Transfer** | The current owner signs a transfer to a named profile; the recipient accepts with a fresh claim at generation + 1. A third party cannot accept. |
 | **Revoke** | The owner signs a revocation. The server stops publishing the claim and advertises as revoked. |
 | **Key rotation** | The old key signs the handover, forming a chain a pinned client can follow link by link (max 8 links). The pre-rotation claim named the old key, so it is withdrawn and the owner immediately signs a fresh one. |
