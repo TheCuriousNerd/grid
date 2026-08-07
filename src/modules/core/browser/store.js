@@ -379,9 +379,14 @@ export function readBookmarks(grid = globalThis.grid) {
 export function writeBookmarks(entries, grid = globalThis.grid) {
     const api = storage(grid);
     if (!api?.set) return false;
+    // Only an explicit empty LIST clears the record. Something that is not a
+    // list at all, or a list whose every entry turns out to be unusable, is a
+    // caller with a bug — and must not be able to erase a list the user built
+    // by hand. Clearing on purpose is clearBookmarks(), or writeBookmarks([]).
+    if (!Array.isArray(entries)) return false;
     const seen = new Set();
     const bounded = [];
-    for (const candidate of Array.isArray(entries) ? entries : []) {
+    for (const candidate of entries) {
         const bookmark = sanitizeBookmark(candidate);
         if (!bookmark || seen.has(bookmark.url)) continue;
         seen.add(bookmark.url);
@@ -389,6 +394,7 @@ export function writeBookmarks(entries, grid = globalThis.grid) {
         if (bounded.length >= MAX_BOOKMARKS) break;
     }
     if (bounded.length === 0) {
+        if (entries.length > 0) return false;
         api.remove?.(PANEL_BOOKMARKS_KEY);
         announce(PANEL_BOOKMARKS_KEY);
         return true;

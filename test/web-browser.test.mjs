@@ -1048,6 +1048,9 @@ function createPanelBridge({ createFails = false, deferCreate = false } = {}) {
                     if (bridge.popOutFails) throw new Error('Too many browser windows are open');
                     return { poppedOut: true, id: 7, url: payload?.url || 'https://example.com/' };
                 }
+                if (action === 'current-url') {
+                    return { url: bridge.currentUrl };
+                }
                 if (action === 'open-window') {
                     if (bridge.openWindowFails) throw new Error('Too many browser windows are open');
                     if (bridge.openWindowReturnsEmpty) return { openedWindow: false };
@@ -1072,6 +1075,9 @@ function createPanelBridge({ createFails = false, deferCreate = false } = {}) {
             }
         },
         calls,
+        // What main answers 'current-url' with: the full address, as opposed to
+        // the origin+pathname the state channel carries.
+        currentUrl: null,
         popOutFails: false,
         openWindowFails: false,
         openWindowReturnsEmpty: false,
@@ -2675,4 +2681,74 @@ test('zoom is re-asserted after a navigation, and a wheel zoom is remembered', a
     assert.equal(readHostZoom('private.example', grid), null);
     await incognito._gridBrowserPanel?.release?.();
     await content._gridBrowserPanel?.release?.();
+});
+
+test('a bookmark keeps the address the page is actually at, query and all', async (t) => {
+    const { grid } = createStorageGrid();
+    globalThis.grid = grid;
+    t.after(() => { delete globalThis.grid; });
+    const bridge = createPanelBridge();
+    // Main reduces the address it pushes to origin+pathname, because query and
+    // fragment are where single-use tokens live. For a page whose identity IS
+    // its query, that is the wrong destination to keep.
+    bridge.currentUrl = 'https://youtube.com/watch?v=abc123';
+    const content = buildBrowserGuestContent({ url: 'https://youtube.com/watch?v=abc123' },
+        createPanelDocument(), bridge);
+    await settle();
+    bridge.push('surface-1', { url: 'https://youtube.com/watch', title: 'A video', navigation: 1 });
+    await settle();
+
+    const star = content.find(
+        (node) => node.getAttribute('aria-label')?.startsWith('Bookmark this page')
+    );
+    await star.fire('click');
+    assert.deepEqual(readBookmarks(grid).map((entry) => entry.url),
+        ['https://youtube.com/watch?v=abc123']);
+
+    // And the star describes THIS video, not every page under /watch. The next
+    // video differs only in its query, which the state channel strips — so
+    // main's navigation counter is the only thing that says the page moved.
+    bridge.currentUrl = 'https://youtube.com/watch?v=different';
+    bridge.push('surface-1', { url: 'https://youtube.com/watch', title: 'Another', navigation: 2 });
+    await settle();
+    assert.equal(star.getAttribute('aria-pressed'), 'false');
+    bridge.currentUrl = 'https://youtube.com/watch?v=abc123';
+    bridge.push('surface-1', { url: 'https://youtube.com/watch', title: 'A video', navigation: 3 });
+    await settle();
+    assert.equal(star.getAttribute('aria-pressed'), 'true');
+
+    // A main process that cannot answer leaves the reduced address as the
+    // fallback rather than leaving the star unusable.
+    const offline = createPanelBridge();
+    offline.currentUrl = null;
+    const plain = buildBrowserGuestContent({ url: 'https://example.com/page' },
+        createPanelDocument(), offline);
+    await settle();
+    offline.push('surface-1', { url: 'https://example.com/page', navigation: 1 });
+    await settle();
+    await plain.find((node) => node.getAttribute('aria-label')?.startsWith('Bookmark this page'))
+        .fire('click');
+    assert.ok(readBookmarks(grid).some((entry) => entry.url === 'https://example.com/page'));
+});
+
+test('a bookmark list is only cleared on purpose, never by a bad caller', () => {
+    const { grid, documents } = createStorageGrid();
+    addBookmark({ url: 'https://kept.example/' }, grid);
+
+    // Junk in must not take the list with it.
+    for (const hostile of [null, undefined, 'nope', 42, { url: 'x' }]) {
+        assert.equal(writeBookmarks(hostile, grid), false, String(hostile));
+        assert.equal(readBookmarks(grid).length, 1);
+    }
+    // A list whose every entry is unusable is a caller with a bug, not a
+    // request to forget everything.
+    assert.equal(writeBookmarks([{ url: 'javascript:alert(1)' }, 'nonsense'], grid), false);
+    assert.equal(readBookmarks(grid).length, 1);
+
+    // Clearing on purpose still works, both ways.
+    assert.equal(writeBookmarks([], grid), true);
+    assert.equal(documents.has(PANEL_BOOKMARKS_KEY), false);
+    addBookmark({ url: 'https://kept.example/' }, grid);
+    clearBookmarks(grid);
+    assert.deepEqual(readBookmarks(grid), []);
 });

@@ -86,6 +86,17 @@ test('desktop browser shell exposes the panel feature set and valid chrome code'
     // through untouched for the main process's own resolver to decide on.
     assert.match(html, /if \(looksLikeAddress\(trimmed\)\) \{\s*call\('navigate', \{ url: trimmed \}\)/);
     assert.match(html, /template\.replace\('%s', \(\) => encoded\)/);
+    // A compact symbol still needs a name a tooltip and a screen reader can use.
+    assert.match(html, /action\('×', 'Remove this bookmark'/);
+    assert.match(html, /button\.setAttribute\('aria-label', label\)/);
+    // A level set while a document is loading is discarded on Electron 43, so
+    // this window asserts it again once the page settles, as the panel does.
+    assert.match(html, /const finishedLoading = zoomLoading\.get\(tab\.id\) === true && !loading/);
+    assert.match(html, /\} else if \(finishedLoading\) \{\s*assert\(\);/);
+    // A mistyped home page is a typo, not a request to forget the one already
+    // set.
+    assert.match(html, /if \(value\.trim\(\) && !typedWebUrl\(value\)\)/);
+    assert.match(html, /homeError = 'That is not a web address/);
     // Bookmarks never leave this window's own profile-scoped storage.
     assert.match(html, /scopeKey\('bookmarks'\)/);
     assert.match(html, /writeJson\('settings'/);
