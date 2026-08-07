@@ -533,6 +533,63 @@ test('a redial refuses a server whose owner changed', async (t) => {
     assert.equal(ok.connected, true);
 });
 
+// The redial ownership check is only real if the ownership actually survives
+// into the record the redial reads. An earlier version threaded it through
+// _admit but dropped it in rememberPublicServer, so every redial compared
+// against undefined and admitted anything — the check existed and did
+// nothing. This drives the recorded path rather than passing the expectation
+// in by hand.
+test('a redial reads the ownership recorded at admission', async (t) => {
+    const alice = await createProfile();
+    const listener = await createMesh(t, { machineId: 'srv-a', port: 3121, claimOwner: alice });
+    const dialer = await createMesh(t, { machineId: 'srv-b', port: 3122 });
+    const { port } = await listener.mesh.configure({ enabled: true, port: 0 });
+    allowInbound(listener, dialer);
+
+    const result = await dialer.mesh.connect(`127.0.0.1:${port}`, { allowPrivate: true });
+    dialer.mesh.complete(result.pending, true);
+
+    assert.equal(dialer.p2p.remembered.length, 1);
+    const recorded = dialer.p2p.remembered[0].info;
+    assert.equal(recorded.serverPublicKey, listener.identity.publicKeyHex);
+    assert.equal(recorded.ownerPublicKey, alice.publicKey,
+        'the redial has nothing to compare against unless the owner is recorded');
+    assert.equal(recorded.generation, 1);
+});
+
+// Keying public peers by identity means the prune sweep has to look them up
+// under that key too. Checking machineId:port instead makes every healthy
+// public link look dead, and the sweep then opens a TLS connection every
+// interval only to have it refused as a duplicate.
+test('the prune sweep leaves a healthy public link alone', async (t) => {
+    const { P2PManager, publicPeerId } = await import('../server/p2p.js');
+    const p2p = new P2PManager('srv-b', 3122, null);
+    t.after(() => p2p.stop());
+
+    const serverKey = `04${'c'.repeat(128)}`;
+    p2p.rememberPublicServer(
+        { machineId: 'srv-a', port: 3121, serverPublicKey: serverKey, ownerPublicKey: null, generation: 1 },
+        '203.0.113.20:4312');
+
+    // A live socket under the key the admission path actually uses.
+    p2p.peers.set(publicPeerId(serverKey), {
+        ws: { readyState: 1 },
+        machineId: 'srv-a',
+        port: 3121,
+        queue: []
+    });
+
+    let redials = 0;
+    p2p.publicDialer = () => { redials += 1; };
+    for (const record of p2p.knownServers.values()) p2p._redialIfLinkLost(record);
+    assert.equal(redials, 0, 'a healthy public link must not be redialed');
+
+    // And a dead one still is.
+    p2p.peers.delete(publicPeerId(serverKey));
+    for (const record of p2p.knownServers.values()) p2p._redialIfLinkLost(record);
+    assert.equal(redials, 1);
+});
+
 test('an authenticated public peer is keyed by its proven identity', async (t) => {
     const listener = await createMesh(t, { machineId: 'srv-a', port: 3121 });
     const dialer = await createMesh(t, { machineId: 'srv-b', port: 3122 });
