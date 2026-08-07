@@ -1158,12 +1158,15 @@ export class ObjectsMenu {
             }
             .objects-menu-marquee { ${LIST_MARQUEE_CSS} }
             .objects-menu-row-lock,
-            .objects-menu-row-lock-spacer {
+            .objects-menu-row-lock-spacer,
+            .objects-menu-row-visibility,
+            .objects-menu-row-visibility-spacer {
                 width: 20px;
                 height: 22px;
                 box-sizing: border-box;
             }
-            .objects-menu-row-lock {
+            .objects-menu-row-lock,
+            .objects-menu-row-visibility {
                 display: inline-flex;
                 align-items: center;
                 justify-content: center;
@@ -1177,11 +1180,20 @@ export class ObjectsMenu {
                 transition: opacity 100ms ease, color 100ms ease,
                     background 100ms ease, border-color 100ms ease;
             }
-            .objects-menu-row-lock svg { width: 13px; height: 13px; pointer-events: none; }
+            .objects-menu-row-lock svg,
+            .objects-menu-row-visibility svg {
+                width: 13px;
+                height: 13px;
+                pointer-events: none;
+            }
             .objects-menu-row:hover .objects-menu-row-lock,
-            .objects-menu-row-lock:focus-visible { opacity: 0.92; }
+            .objects-menu-row:hover .objects-menu-row-visibility,
+            .objects-menu-row-lock:focus-visible,
+            .objects-menu-row-visibility:focus-visible { opacity: 0.92; }
             .objects-menu-row-lock:hover,
-            .objects-menu-row-lock:focus-visible {
+            .objects-menu-row-lock:focus-visible,
+            .objects-menu-row-visibility:hover,
+            .objects-menu-row-visibility:focus-visible {
                 border-color: rgba(255,255,255,0.14);
                 background: rgba(255,255,255,0.08);
                 color: #f2f2f7;
@@ -1193,7 +1205,16 @@ export class ObjectsMenu {
                 color: #f8cf6a;
                 opacity: 1;
             }
-            .objects-menu-row-lock:disabled {
+            /* Hidden objects stay legible in the list, so the crossed-out eye is
+               the only signal that they are not in the world right now. */
+            .objects-menu-row-visibility[aria-pressed="true"] {
+                border-color: rgba(96,165,250,0.28);
+                background: rgba(59,130,246,0.14);
+                color: #bfdbfe;
+                opacity: 1;
+            }
+            .objects-menu-row-lock:disabled,
+            .objects-menu-row-visibility:disabled {
                 cursor: not-allowed;
                 opacity: 0.28;
             }
@@ -2425,6 +2446,9 @@ export class ObjectsMenu {
         if (element.classList?.contains('objects-menu-row-action')) {
             return { entityId: row.dataset.entityId, control: 'action' };
         }
+        if (element.classList?.contains('objects-menu-row-visibility')) {
+            return { entityId: row.dataset.entityId, control: 'visibility' };
+        }
         if (element.classList?.contains('objects-menu-row-lock')) {
             return { entityId: row.dataset.entityId, control: 'movement-lock' };
         }
@@ -2446,6 +2470,8 @@ export class ObjectsMenu {
         let target = row;
         if (descriptor.control === 'action') {
             target = row.querySelector('.objects-menu-row-action');
+        } else if (descriptor.control === 'visibility') {
+            target = row.querySelector('.objects-menu-row-visibility');
         } else if (descriptor.control === 'movement-lock') {
             target = row.querySelector('.objects-menu-row-lock');
         } else if (descriptor.control === 'expander') {
@@ -2598,6 +2624,32 @@ export class ObjectsMenu {
         const pos = document.createElement('span');
         pos.className = 'objects-menu-position';
         this._updatePositionReadout(pos, entity);
+
+        const visibilityToggleable = this._isVisibilityToggleableEntity(entity);
+        const visibility = visibilityToggleable
+            ? document.createElement('button')
+            : document.createElement('span');
+        visibility.className = visibilityToggleable
+            ? 'objects-menu-row-visibility'
+            : 'objects-menu-row-visibility-spacer';
+        if (visibilityToggleable) {
+            visibility.type = 'button';
+            this._updateVisibilityButton(visibility, entity);
+            visibility.addEventListener('click', (event) => {
+                event.preventDefault();
+                event.stopPropagation();
+                const interactions = this._worldInteractions();
+                const next = entity.data?.visible === false;
+                if (!interactions?._setSharedToggleForEntities?.(
+                    [entity.id], 'visible', next)) return;
+                this._syncVisibilityButtons(entity);
+            });
+            visibility.addEventListener('pointerdown', (event) => event.stopPropagation());
+            visibility.addEventListener('dragstart', (event) => {
+                event.preventDefault();
+                event.stopPropagation();
+            });
+        }
 
         const movementLockable = this._isMovementLockableEntity(entity);
         const movementLock = movementLockable
@@ -2802,7 +2854,7 @@ export class ObjectsMenu {
             });
         }
 
-        row.append(movementLock, expander, icon, main, pos, action);
+        row.append(visibility, movementLock, expander, icon, main, pos, action);
         this._applyMediaIndicator(row, entity, media);
         return row;
     }
@@ -2854,6 +2906,56 @@ export class ObjectsMenu {
 
     _worldInteractions() {
         return this.grid.modules.get('core.ui')?.worldInteractions || null;
+    }
+
+    // The shared `visible` toggle only applies to entities that have something
+    // in the scene to hide, so meshless and list-only rows keep a spacer.
+    _isVisibilityToggleableEntity(entity) {
+        return !!entity?.id
+            && !!entity.data
+            && !!entity.mesh
+            && entity.type !== 'core:avatar'
+            && entity.data.listOnly !== true;
+    }
+
+    _canToggleVisibility(entity) {
+        if (!this._isVisibilityToggleableEntity(entity)) return false;
+        const interactions = this._worldInteractions();
+        if (!interactions?._setSharedToggleForEntities) return false;
+        return interactions._canLocally
+            ? interactions._canLocally(
+                'entity:modify', entity.data?.owner, entity.data?.mutationAccess)
+            : true;
+    }
+
+    _updateVisibilityButton(button, entity) {
+        const hidden = entity.data?.visible === false;
+        const canToggle = this._canToggleVisibility(entity);
+        const name = getEntityLabel(entity);
+        const action = hidden ? 'Show' : 'Hide';
+        const hiddenValue = String(hidden);
+        const ariaLabel = `${action} ${name}`;
+        const title = canToggle
+            ? `${action} ${name} without removing it from the space`
+            : `${name} is ${hidden ? 'hidden' : 'visible'}; you do not have permission to change it`;
+        if (button.dataset.hidden !== hiddenValue) {
+            button.dataset.hidden = hiddenValue;
+            button.setAttribute('aria-pressed', hiddenValue);
+            setGridIcon(button, hidden ? 'visibilityOff' : 'visibility', { size: 16 });
+        }
+        if (button.getAttribute('aria-label') !== ariaLabel) {
+            button.setAttribute('aria-label', ariaLabel);
+        }
+        if (button.title !== title) button.title = title;
+        button.disabled = !canToggle;
+    }
+
+    _syncVisibilityButtons(entity) {
+        for (const row of document.querySelectorAll('.objects-menu-row')) {
+            if (String(row.dataset.entityId) !== String(entity.id)) continue;
+            const button = row.querySelector('.objects-menu-row-visibility');
+            if (button) this._updateVisibilityButton(button, entity);
+        }
     }
 
     _isMovementLockableEntity(entity) {
