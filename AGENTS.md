@@ -1615,3 +1615,17 @@ in addition to the ordinary panel empirical contracts at the top of this guide.
     level that arrives on an idle page with no navigation is read as the user's
     own gesture and remembered, which is what makes the wheel as durable as the
     ⋯ menu's control.
+
+  A bookmark stores the guest's FULL address, which the state channel does not
+  carry: `statePathFor` reduces every push to origin+pathname because that is
+  where single-use tokens live and those pushes feed history, the session and
+  placed tabs. So the panel asks for it explicitly with the `current-url`
+  command — an early return alongside `open-window`, which already hands the
+  same value back for the same reason — once per navigation, and falls back to
+  the reduced address if that cannot be answered. `pushState` also carries a
+  `navigation` counter, bumped on `did-navigate`/`did-navigate-in-page` and
+  containing no part of the address: without it two pages that differ only in
+  their query (one video and the next) are indistinguishable to the renderer,
+  and the star would describe the wrong one. Do not widen the reduction in
+  `statePathFor` to solve this — the explicit, user-initiated read is the
+  boundary.

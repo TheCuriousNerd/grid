@@ -819,6 +819,15 @@ export function buildBrowserGuestContent(
         if (tab.url && (tab.url !== previousUrl || titleArrived) && !tab.incognito) {
             rememberVisit({ url: tab.url, title: tab.title });
         }
+        // A navigation makes the full address the star acts on stale. Main's
+        // counter is what catches the case the address alone cannot: one video
+        // to the next differs only in a query, which the state channel strips.
+        const navigation = Number.isFinite(state.navigation) ? state.navigation : null;
+        if (tab.url !== previousUrl || (navigation !== null && navigation !== tab.navigation)) {
+            tab.navigation = navigation;
+            tab.fullUrl = null;
+            refreshFullUrl(tab);
+        }
         if (tab.url !== previousUrl) persistSession();
 
         const isActive = tab.id === panel.activeId;
@@ -938,6 +947,11 @@ export function buildBrowserGuestContent(
             canGoBack: false,
             canGoForward: false,
             zoom: 0,
+            // The address main reports is reduced to origin+pathname, so the
+            // full one is fetched per navigation for the star to act on. Null
+            // until it arrives, or when there is nothing to fetch.
+            fullUrl: null,
+            navigation: null,
             zoomHost: null,
             // The level this tab's host is meant to be at, as opposed to the
             // level the guest currently reports.
@@ -1324,7 +1338,34 @@ export function buildBrowserGuestContent(
     // ------------------------------------------------------------ bookmarks
     // A page is bookmarked by its exact address, which is what makes the star a
     // toggle: the same page reached twice is the same entry.
-    const bookmarkableUrl = () => (sharedMode ? null : normalizeWebUrl(activeTab()?.url));
+    //
+    // The address that reaches the renderer through the state channel is
+    // deliberately reduced to origin+pathname, which is the wrong destination
+    // for any page whose identity is in its query — a video, a search, a deep
+    // link. So the full one is asked for once per navigation and used here,
+    // falling back to what state reported if that request could not be
+    // answered.
+    const bookmarkableUrl = () => {
+        if (sharedMode) return null;
+        const tab = activeTab();
+        return normalizeWebUrl(tab?.fullUrl) || normalizeWebUrl(tab?.url);
+    };
+
+    const refreshFullUrl = (tab) => {
+        if (sharedMode || !tab?.surfaceId || !tab.url) return;
+        const askedAt = tab.navigation;
+        const askedFor = tab.url;
+        bridge.browserPanel.command(tab.surfaceId, 'current-url').then((result) => {
+            // The page may have moved on while this was in flight, in which
+            // case a later request owns the answer.
+            if (tab.navigation !== askedAt || tab.url !== askedFor) return;
+            tab.fullUrl = normalizeWebUrl(result?.url) || null;
+            if (tab.id === panel.activeId) syncBookmarkChrome();
+        }).catch(() => {
+            // Main reports its own failures through the state channel; the
+            // reduced address stands in until the next navigation.
+        });
+    };
 
     const toggleBookmark = () => {
         const tab = activeTab();
@@ -1560,7 +1601,10 @@ export function buildBrowserGuestContent(
         const visible = bookmarksBarVisible();
         const entries = visible ? bookmarks : [];
         const signature = visible
-            ? entries.map((entry) => `${entry.url} ${entry.title}`).join('\n')
+            // \u0000 escaped rather than literal: it cannot occur in an address
+            // or a title, which is what makes it a safe separator, but a raw NUL
+            // byte in source trips editors and diff tooling.
+            ? entries.map((entry) => `${entry.url}\u0000${entry.title}`).join('\n')
             : null;
         bookmarksBar.style.display = visible ? 'flex' : 'none';
         if (!visible || signature === bookmarksSignature) {

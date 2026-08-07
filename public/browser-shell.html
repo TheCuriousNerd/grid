@@ -370,6 +370,15 @@
     let drawerKind = null;
     let lastReportedHeight = 0;
     const appliedZoomHost = new Map();
+    // What level each tab's host is meant to be at, and what it was last seen
+    // doing, so the level can be asserted again after a load — see syncZoom.
+    const zoomIntent = new Map();
+    const zoomLoading = new Map();
+    const zoomUrl = new Map();
+    // Half-typed text in the settings fields, so a rebuild caused by another
+    // setting being touched does not throw it away.
+    const drafts = new Map();
+    let homeError = '';
 
     const safeUrl = (value) => {
         if (typeof value !== 'string' || value.length > MAX_URL) return null;
@@ -669,6 +678,10 @@
         bridge.command('chrome-height', { height }).catch(() => {});
     });
     const closeDrawer = () => {
+        if (drawerKind === 'settings') {
+            drafts.clear();
+            homeError = '';
+        }
         drawerKind = null;
         drawer.style.display = 'none';
         drawer.replaceChildren();
@@ -931,23 +944,29 @@
                 closeDrawer();
                 call('navigate', { url: entry.url });
             });
-            const action = (label, enabled, run) => {
+            // The symbol is what is drawn; the label is what a tooltip and a
+            // screen reader get, because "×" tells neither anything.
+            const action = (symbol, label, enabled, run) => {
                 const button = document.createElement('button');
                 button.type = 'button';
                 button.className = 'icon';
-                button.textContent = label;
+                button.textContent = symbol;
                 button.title = label;
+                button.setAttribute('aria-label', label);
                 button.disabled = !enabled;
                 if (enabled) button.addEventListener('click', run);
                 return button;
             };
             row.append(
                 open,
-                action('↑', index > 0, () => { moveBookmark(entry.url, -1); rebuildBookmarks(); }),
-                action('↓', index < entries.length - 1,
+                action('↑', 'Move left on the bar', index > 0,
+                    () => { moveBookmark(entry.url, -1); rebuildBookmarks(); }),
+                action('↓', 'Move right on the bar', index < entries.length - 1,
                     () => { moveBookmark(entry.url, 1); rebuildBookmarks(); }),
-                action('✎', true, () => { renamingBookmark = entry.url; rebuildBookmarks(); }),
-                action('×', true, () => { removeBookmark(entry.url); rebuildBookmarks(); })
+                action('✎', 'Rename this bookmark', true,
+                    () => { renamingBookmark = entry.url; rebuildBookmarks(); }),
+                action('×', 'Remove this bookmark', true,
+                    () => { removeBookmark(entry.url); rebuildBookmarks(); })
             );
             root.appendChild(row);
         }
@@ -1037,16 +1056,21 @@
     };
     // Committed on Enter or its own button, never on every keystroke: a partial
     // address written to storage would be applied as if it were finished.
-    const fieldRow = ({ value, placeholder, label, commitLabel, onCommit, extras = [] }) => {
+    const fieldRow = ({ key, value, placeholder, label, commitLabel, onCommit, extras = [] }) => {
         const row = document.createElement('div');
         row.className = 'field';
         const input = document.createElement('input');
         input.type = 'text';
         input.spellcheck = false;
-        input.value = value || '';
+        input.value = drafts.has(key) ? drafts.get(key) : (value || '');
         input.placeholder = placeholder;
         input.setAttribute('aria-label', label);
-        const commit = () => onCommit(input.value);
+        input.addEventListener('input', () => drafts.set(key, input.value));
+        const commit = () => {
+            const typed = input.value;
+            drafts.delete(key);
+            onCommit(typed);
+        };
         input.addEventListener('keydown', (event) => {
             if (event.key === 'Enter') commit();
         });
@@ -1081,14 +1105,26 @@
         ));
         root.appendChild(settingBlock(
             'Home page',
-            custom ? 'Where Home goes, and what a new tab opens.'
-                : `Where Home goes. Not set, so the default (${DEFAULT_HOME}) is used.`,
+            homeError || (custom ? 'Where Home goes, and what a new tab opens.'
+                : `Where Home goes. Not set, so the default (${DEFAULT_HOME}) is used.`),
             fieldRow({
+                key: 'home',
                 value: custom || '',
                 placeholder: DEFAULT_HOME,
                 label: 'Home page address',
                 commitLabel: 'Save',
                 onCommit: (value) => {
+                    // An empty box means "back to the default". Text that is
+                    // not an address is a typo, not a request to forget the
+                    // home page that is already set, so it is reported and the
+                    // stored one is kept.
+                    if (value.trim() && !typedWebUrl(value)) {
+                        drafts.set('home', value);
+                        homeError = 'That is not a web address — try example.com';
+                        rebuildSettings();
+                        return;
+                    }
+                    homeError = '';
                     setHomeUrl(value.trim() ? value : null);
                     rebuildSettings();
                 },
@@ -1123,6 +1159,7 @@
                 ? 'Mark where the words belong with %s, or leave it off and they are added at the end.'
                 : 'No custom address yet, so searches still go to DuckDuckGo.';
             search.append(note, fieldRow({
+                key: 'search',
                 value: settings.searchUrl,
                 placeholder: 'https://example.com/search?q=%s',
                 label: 'Custom search address',
@@ -1259,6 +1296,7 @@
         // main's round trip, so its baseline and readout must already reflect
         // the level this gesture chose.
         tab.zoom = next;
+        zoomIntent.set(tab.id, next);
         call('set-zoom', { level: next });
     };
 
@@ -1422,6 +1460,43 @@
         renderBookmarksBar();
     };
 
+    // A site's own remembered level wins; a site with none gets the default from
+    // Settings, which is 100% until it is changed.
+    //
+    // Asserted when the address changes and again once loading finishes, never
+    // on the pushes in between. Measured on Electron 43: a level set while a
+    // document is loading is discarded — Chromium re-initializes a guest's zoom
+    // from the session as the page comes up — so a single assert during
+    // navigation leaves the page at 100%. The panel does the same.
+    const syncZoom = (tab) => {
+        const host = tabHost(tab);
+        if (!tab || !host) return;
+        const loading = tab.loading === true;
+        const finishedLoading = zoomLoading.get(tab.id) === true && !loading;
+        zoomLoading.set(tab.id, loading);
+        const navigated = zoomUrl.get(tab.id) !== tab.url;
+        zoomUrl.set(tab.id, tab.url);
+        const assert = () => {
+            const level = zoomIntent.get(tab.id);
+            if (!Number.isFinite(level) || level === tab.zoom) return;
+            bridge.command('set-zoom', { level }).catch(() => {});
+        };
+        if (navigated || appliedZoomHost.get(tab.id) !== host) {
+            appliedZoomHost.set(tab.id, host);
+            const stored = Number(readZoomMap()[host]);
+            zoomIntent.set(tab.id, Number.isFinite(stored) ? stored : readSettings().defaultZoom);
+            assert();
+        } else if (finishedLoading) {
+            assert();
+        } else if (!loading && Number.isFinite(zoomIntent.get(tab.id))
+            && tab.zoom !== zoomIntent.get(tab.id)) {
+            // An idle page reporting a different level is Ctrl/Cmd+wheel, which
+            // main applies itself and only reports back.
+            zoomIntent.set(tab.id, tab.zoom);
+            if (!tab.incognito) rememberZoom(host, tab.zoom);
+        }
+    };
+
     function apply(next) {
         if (!next) return;
         state = next;
@@ -1453,17 +1528,7 @@
         const tab = activeTab();
         recordVisit(tab);
         persistSession();
-        const host = tabHost(tab);
-        if (host && appliedZoomHost.get(tab.id) !== host) {
-            appliedZoomHost.set(tab.id, host);
-            // A site's own remembered level wins; a site with none gets the
-            // default from Settings, which is 100% until it is changed.
-            const stored = Number(readZoomMap()[host]);
-            const level = Number.isFinite(stored) ? stored : readSettings().defaultZoom;
-            if (level !== tab.zoom) {
-                bridge.command('set-zoom', { level }).catch(() => {});
-            }
-        }
+        syncZoom(tab);
         reportHeight();
     }
 
