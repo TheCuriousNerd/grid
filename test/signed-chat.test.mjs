@@ -223,8 +223,15 @@ test('chat launcher stays visible while the chat window is open and retitles its
     panel._syncToggle();
     assert.equal(panel.toggleButton.hidden, false,
         'the launcher outlives the window it opened');
-    assert.equal(panel.toggleButton.title, 'Show chat');
-    assert.equal(attributes.get('aria-label'), 'Show chat');
+    assert.equal(panel.toggleButton.title, 'Close chat',
+        'the button that opened chat says what its next click does');
+    assert.equal(attributes.get('aria-label'), 'Close chat');
+
+    chatWindow.minimized = true;
+    panel._syncToggle();
+    assert.equal(panel.toggleButton.title, 'Show chat',
+        'a minimized window comes back up rather than closing again');
+    chatWindow.minimized = false;
 
     chatWindow.entityId = 'chat-anchor';
     panel._syncToggle();
@@ -312,7 +319,58 @@ test('chat launcher retracts a placed chat window back to the desktop', async ()
     assert.equal(focused, 1);
     assert.equal(panel.toggleButton.hidden, false,
         'the launcher remains once chat is usable on the desktop');
-    assert.equal(panel.toggleButton.title, 'Show chat');
+    assert.equal(panel.toggleButton.title, 'Close chat');
+});
+
+test('the chat launcher closes the window it opened', () => {
+    const windows = new Set();
+    const created = [];
+    const windowManager = {
+        windows,
+        registerKind() { return () => {}; },
+        create(options) {
+            const win = { ...options, kind: options.kind, entityId: null, minimized: false };
+            win.close = () => { windows.delete(win); };
+            win.activate = () => { activated++; };
+            windows.add(win);
+            created.push(win);
+            return win;
+        }
+    };
+    const panel = new ChatPanel({
+        modules: {
+            get: (id) => id === 'core.ui' ? { windowManager } : null
+        }
+    });
+    panel._ensureDefaultTab = () => {};
+    panel._focusComposer = () => {};
+    panel._buildWindowOptions = () => ({ width: 560, height: 440 });
+    panel._widgetRects = () => [];
+    let activated = 0;
+
+    const previousWindow = globalThis.window;
+    globalThis.window = { innerWidth: 1280, innerHeight: 800 };
+    try {
+        const opened = panel.toggle();
+        assert.equal(created.length, 1, 'the first click opens chat');
+        assert.equal(windows.has(opened), true);
+
+        assert.equal(panel.toggle(), null, 'the second click closes it');
+        assert.equal(windows.size, 0);
+        assert.equal(created.length, 1, 'closing does not open a replacement');
+
+        panel.toggle();
+        assert.equal(created.length, 2, 'and the next click opens chat again');
+
+        created[1].minimized = true;
+        panel.toggle();
+        assert.equal(activated, 1, 'a minimized window is restored, not closed');
+        assert.equal(windows.size, 1);
+        assert.equal(created.length, 2);
+    } finally {
+        if (previousWindow === undefined) delete globalThis.window;
+        else globalThis.window = previousWindow;
+    }
 });
 
 test('crypto signatures verify the original envelope and reject tampering', async () => {
