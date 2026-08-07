@@ -96,6 +96,34 @@
         outline: none;
     }
     #address:focus { border-color: #3d7bd9; }
+    #bookmarks {
+        display: none;
+        align-items: center;
+        gap: 4px;
+        padding: 0 8px 6px;
+        overflow-x: auto;
+        scrollbar-width: none;
+    }
+    .bookmark {
+        flex: 0 1 auto;
+        max-width: 170px;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        padding: 3px 8px;
+        border: 1px solid #232a32;
+        border-radius: 6px;
+        background: #151a21;
+        color: #c3ccd8;
+        cursor: pointer;
+        font-size: 11px;
+    }
+    #bookmarks .hint { flex: none; padding: 3px 2px; color: #5d6875; font-size: 11px; }
+    #bookmarks .manage { flex: none; margin-left: auto; }
+    /* The toolbar icons are inverted images, so a gold star cannot be a color.
+       A held state on the button itself is how this sheet marks the active tab
+       too, so the star follows the same idiom. */
+    #star.on { border-color: #6b5a26; background: #3a3120; }
     #find {
         min-height: 38px;
         display: none;
@@ -175,6 +203,68 @@
     }
     .zoom-line { display: flex; align-items: center; gap: 7px; }
     .zoom-line input { flex: 1; min-width: 0; accent-color: #7aa2f7; cursor: ew-resize; }
+    .setting {
+        display: flex;
+        flex-direction: column;
+        gap: 5px;
+        padding: 9px 10px;
+        border-bottom: 1px solid #1d232b;
+    }
+    .setting strong { font-size: 12px; }
+    /* A lone button in a column section would otherwise span the window. */
+    .setting > button { align-self: flex-start; }
+    .choices, .field { display: flex; flex-wrap: wrap; gap: 4px; }
+    .choice {
+        padding: 4px 10px;
+        border: 1px solid #2a3138;
+        border-radius: 6px;
+        background: #1f252d;
+        color: #a9b4c2;
+        cursor: pointer;
+    }
+    .choice.on { border-color: #3d7bd9; background: #1b2a41; color: #e8eef5; }
+    .field input {
+        flex: 1 1 170px;
+        min-width: 0;
+        height: 26px;
+        padding: 0 8px;
+        border: 1px solid #2a3138;
+        border-radius: 6px;
+        background: #0d1116;
+        color: #e8eef5;
+    }
+    .field button, .bookmark-row button:not(:first-child) {
+        flex: none;
+        padding: 4px 10px;
+        border: 1px solid #2a3138;
+        border-radius: 6px;
+        background: #1f252d;
+        color: #cfd8e3;
+        cursor: pointer;
+    }
+    .bookmark-row { display: flex; gap: 5px; align-items: center; padding: 3px 6px; }
+    .bookmark-row > button:first-child {
+        flex: 1;
+        min-width: 0;
+        display: flex;
+        gap: 8px;
+        align-items: baseline;
+        padding: 4px 6px;
+        border: none;
+        border-radius: 6px;
+        background: transparent;
+        color: #e8eef5;
+        text-align: left;
+        cursor: pointer;
+    }
+    .bookmark-row > button:first-child span:first-child {
+        flex: 1;
+        min-width: 0;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+    }
+    .bookmark-row .icon { width: 26px; padding: 4px 0; }
     #message {
         display: none;
         padding: 6px 10px;
@@ -194,9 +284,11 @@
         <button class="nav" id="home" title="Home — right-click for options"><img class="shell-icon" src="/icons/grid/home.svg" alt=""></button>
         <input id="address" type="text" spellcheck="false" autocomplete="off"
                placeholder="Search or enter a web address">
+        <button class="nav" id="star" title="Bookmark this page"><img class="shell-icon" src="/icons/grid/star.svg" alt=""></button>
         <button class="nav" id="popin" title="Move this tab into a Grid browser panel"><img class="shell-icon" src="/icons/grid/placeInSpace.svg" alt=""></button>
         <button class="nav" id="menu" title="Browser menu"><img class="shell-icon" src="/icons/grid/menu.svg" alt=""></button>
     </div>
+    <div id="bookmarks"></div>
     <div id="find">
         <input id="find-input" type="text" spellcheck="false" placeholder="Find on page">
         <span id="find-count"></span>
@@ -227,6 +319,8 @@
     const reload = byId('reload');
     const home = byId('home');
     const address = byId('address');
+    const star = byId('star');
+    const bookmarksBar = byId('bookmarks');
     const popin = byId('popin');
     const menu = byId('menu');
     const findRow = byId('find');
@@ -239,9 +333,32 @@
     const message = byId('message');
 
     const DEFAULT_HOME = 'https://www.google.com/';
+    const DEFAULT_SEARCH = 'https://duckduckgo.com/?q=';
+    // Mirrors src/modules/core/browser/urls.js. A desktop window keeps its own
+    // record of everything — separate cookie jar, separate bookmarks — so this
+    // is a parallel implementation rather than a shared one, exactly as the
+    // home page, history and per-site zoom above already are.
+    const SEARCH_ENGINES = [
+        { id: 'duckduckgo', label: 'DuckDuckGo', searchUrl: DEFAULT_SEARCH },
+        { id: 'google', label: 'Google', searchUrl: 'https://www.google.com/search?q=' },
+        { id: 'bing', label: 'Bing', searchUrl: 'https://www.bing.com/search?q=' },
+        { id: 'startpage', label: 'Startpage', searchUrl: 'https://www.startpage.com/sp/search?query=' }
+    ];
+    const DEFAULT_SETTINGS = {
+        startup: 'restore',
+        searchEngine: 'duckduckgo',
+        searchUrl: '',
+        bookmarksBar: 'always',
+        defaultZoom: 0,
+        saveHistory: true
+    };
     const VERSION = 1;
     const MAX_HISTORY = 300;
+    const MAX_BOOKMARKS = 200;
     const MAX_URL = 4096;
+    // The address bar accepts what the main process accepts, which is larger
+    // than what this window persists.
+    const MAX_INPUT_URL = 16384;
     const ZOOM_BASE = 1.2;
     const MIN_ZOOM = Math.log(0.25) / Math.log(ZOOM_BASE);
     const MAX_ZOOM = Math.log(5) / Math.log(ZOOM_BASE);
@@ -253,6 +370,15 @@
     let drawerKind = null;
     let lastReportedHeight = 0;
     const appliedZoomHost = new Map();
+    // What level each tab's host is meant to be at, and what it was last seen
+    // doing, so the level can be asserted again after a load — see syncZoom.
+    const zoomIntent = new Map();
+    const zoomLoading = new Map();
+    const zoomUrl = new Map();
+    // Half-typed text in the settings fields, so a rebuild caused by another
+    // setting being touched does not throw it away.
+    const drafts = new Map();
+    let homeError = '';
 
     const safeUrl = (value) => {
         if (typeof value !== 'string' || value.length > MAX_URL) return null;
@@ -287,10 +413,24 @@
             ? 'Home — custom page (right-click for options)'
             : 'Home — right-click for options';
     };
+    // Scheme-less input is promoted to https://, the way the address bar and the
+    // main process both treat it. Returns null only for text that is not an
+    // address at all.
+    const typedWebUrl = (value) => {
+        const trimmed = String(value ?? '').trim();
+        if (!trimmed || /\s/.test(trimmed)) return null;
+        return safeUrl(trimmed)
+            || (/^[a-z][a-z0-9+.-]*:/i.test(trimmed) ? null : safeUrl(`https://${trimmed}`));
+    };
     const setHomeUrl = (url) => {
-        if (safeUrl(url)) writeJson('home', { url: safeUrl(url) });
+        const target = typedWebUrl(url);
+        if (target) writeJson('home', { url: target });
         else localStorage.removeItem(scopeKey('home'));
         syncHomeTitle();
+        // The bar can be set to show only on the home page, so which page that
+        // is decides whether it is on screen right now.
+        renderBookmarksBar();
+        reportHeight();
     };
     const readHistory = () => {
         const entries = readJson('history', {})?.entries;
@@ -303,6 +443,9 @@
     };
     const recordVisit = (tab) => {
         if (!tab || tab.incognito || !safeUrl(tab.url)) return;
+        // Turning history off stops new entries; what is stored stays until it
+        // is cleared, which is a separate decision.
+        if (!readSettings().saveHistory) return;
         const entries = readHistory();
         const index = entries.findIndex((entry) => entry.url === tab.url);
         const prior = index >= 0 ? entries.splice(index, 1)[0] : null;
@@ -315,6 +458,179 @@
         writeJson('history', { entries: entries.slice(0, MAX_HISTORY) });
     };
     const clearHistory = () => localStorage.removeItem(scopeKey('history'));
+
+    const readSettings = () => {
+        const stored = readJson('settings', {}) || {};
+        const engine = stored.searchEngine === 'custom'
+            || SEARCH_ENGINES.some((candidate) => candidate.id === stored.searchEngine);
+        return {
+            startup: stored.startup === 'home' ? 'home' : 'restore',
+            searchEngine: engine ? stored.searchEngine : DEFAULT_SETTINGS.searchEngine,
+            searchUrl: safeUrl(stored.searchUrl) || '',
+            bookmarksBar: ['always', 'home', 'never'].includes(stored.bookmarksBar)
+                ? stored.bookmarksBar
+                : DEFAULT_SETTINGS.bookmarksBar,
+            defaultZoom: Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, Number(stored.defaultZoom) || 0)),
+            saveHistory: stored.saveHistory !== false
+        };
+    };
+    const writeSettings = (patch) => {
+        writeJson('settings', { ...readSettings(), ...patch });
+        renderBookmarksBar();
+        reportHeight();
+    };
+    const searchUrl = () => {
+        const settings = readSettings();
+        if (settings.searchEngine === 'custom') return safeUrl(settings.searchUrl) || DEFAULT_SEARCH;
+        return SEARCH_ENGINES.find((engine) => engine.id === settings.searchEngine)?.searchUrl
+            || DEFAULT_SEARCH;
+    };
+
+    const readBookmarks = () => {
+        const entries = readJson('bookmarks', {})?.entries;
+        if (!Array.isArray(entries)) return [];
+        const seen = new Set();
+        const bookmarks = [];
+        for (const entry of entries) {
+            const url = safeUrl(entry?.url);
+            if (!url || seen.has(url)) continue;
+            seen.add(url);
+            bookmarks.push({
+                url,
+                title: typeof entry?.title === 'string' ? entry.title.slice(0, 300) : ''
+            });
+            if (bookmarks.length >= MAX_BOOKMARKS) break;
+        }
+        return bookmarks;
+    };
+    const writeBookmarks = (entries) => {
+        if (!entries.length) localStorage.removeItem(scopeKey('bookmarks'));
+        else writeJson('bookmarks', { entries: entries.slice(0, MAX_BOOKMARKS) });
+        renderBookmarksBar();
+        syncStar();
+        reportHeight();
+    };
+    const bookmarkFor = (url) => readBookmarks().find((entry) => entry.url === url) || null;
+    // New bookmarks go to the END, so the bar grows rightward and nothing the
+    // user already placed moves under their pointer.
+    const addBookmark = (tab) => {
+        const url = safeUrl(tab?.url);
+        if (!url) return;
+        const entries = readBookmarks();
+        if (entries.some((entry) => entry.url === url)) return;
+        if (entries.length >= MAX_BOOKMARKS) {
+            showMessage(`Bookmarks are full — ${MAX_BOOKMARKS} is the limit`);
+            return;
+        }
+        entries.push({ url, title: tab.title || '' });
+        writeBookmarks(entries);
+    };
+    const removeBookmark = (url) =>
+        writeBookmarks(readBookmarks().filter((entry) => entry.url !== url));
+    const renameBookmark = (url, title) => writeBookmarks(readBookmarks().map((entry) =>
+        (entry.url === url ? { ...entry, title: String(title || '').trim().slice(0, 300) } : entry)));
+    const moveBookmark = (url, delta) => {
+        const entries = readBookmarks();
+        const from = entries.findIndex((entry) => entry.url === url);
+        const to = Math.min(entries.length - 1, Math.max(0, from + delta));
+        if (from === -1 || to === from) return;
+        entries.splice(to, 0, entries.splice(from, 1)[0]);
+        writeBookmarks(entries);
+    };
+    const toggleBookmark = () => {
+        const tab = activeTab();
+        const url = safeUrl(tab?.url);
+        if (!url) return;
+        if (bookmarkFor(url)) removeBookmark(url);
+        else addBookmark(tab);
+    };
+
+    // Mirrors resolveBrowserInput in electron/browser-urls.js. The engine choice
+    // lives in this window, so a SEARCH has to become an address on this side;
+    // anything that names an address is passed through untouched for the main
+    // process's own authoritative resolver to decide on.
+    const parseWebUrl = (value) => {
+        if (typeof value !== 'string') return null;
+        try {
+            const url = new URL(value);
+            const web = url.protocol === 'http:' || url.protocol === 'https:';
+            return web && url.hostname ? url : null;
+        } catch {
+            return null;
+        }
+    };
+    const looksLikeAddress = (input) => {
+        const trimmed = input.trim();
+        // The cap applies to what was TYPED, before https:// is prefixed —
+        // which is where sanitizeBrowserUrl in electron/browser-urls.js applies
+        // it, and these two have to agree or the shell searches for an address
+        // main would have opened.
+        if (!trimmed || trimmed.length > MAX_INPUT_URL) return false;
+        let candidate = trimmed;
+        const explicitWebScheme = /^https?:\/\//i.test(trimmed);
+        if (!explicitWebScheme) {
+            if (/^[a-z][a-z0-9+.-]*:/i.test(candidate) && !/^[^:/?#\s]+:\d/.test(candidate)) {
+                return false;
+            }
+            if (/\s/.test(candidate)) return false;
+            candidate = `https://${candidate}`;
+        }
+        const parsed = parseWebUrl(candidate);
+        if (!parsed) return false;
+        const hostPortShorthand = /^[^/?#@\s]+:\d+(?:[/?#]|$)/.test(trimmed);
+        const schemeLessUserInfo = !explicitWebScheme
+            && trimmed.split(/[/?#]/, 1)[0].includes('@');
+        const ipv6Literal = /^\[[0-9a-f:.]+\](?::\d+)?(?:[/?#]|$)/i.test(trimmed);
+        const recognizableHost = parsed.hostname === 'localhost'
+            || parsed.hostname.endsWith('.localhost')
+            || parsed.hostname.includes('.');
+        return explicitWebScheme || hostPortShorthand
+            || (!schemeLessUserInfo && (recognizableHost || ipv6Literal));
+    };
+    const buildSearch = (query) => {
+        const template = parseWebUrl(searchUrl()) ? searchUrl() : DEFAULT_SEARCH;
+        const slot = template.indexOf('%s');
+        const room = MAX_INPUT_URL - (slot === -1 ? template.length : template.length - 2);
+        const characters = [...query];
+        const encodeUpTo = (count) => {
+            let remaining = room;
+            let encoded = '';
+            for (const character of characters.slice(0, count)) {
+                const part = encodeURIComponent(character);
+                if (part.length > remaining) break;
+                encoded += part;
+                remaining -= part.length;
+            }
+            return encoded;
+        };
+        // encodeURIComponent leaves a few characters raw that URL serialization
+        // then escapes — an apostrophe becomes %27 — so the budget can
+        // undercount and the finished address run past the bound main accepts.
+        let count = characters.length;
+        while (count > 0) {
+            const encoded = encodeUpTo(count);
+            if (!encoded) return null;
+            // A function replacement: `$&` and friends inside an encoded query
+            // are substitution patterns to String.replace.
+            const built = slot === -1
+                ? `${template}${encoded}`
+                : template.replace('%s', () => encoded);
+            const parsed = parseWebUrl(built);
+            if (!parsed) return null;
+            if (parsed.href.length <= MAX_INPUT_URL) return parsed.href;
+            count = Math.floor(count * (MAX_INPUT_URL / parsed.href.length));
+        }
+        return null;
+    };
+    const navigateInput = (value) => {
+        const trimmed = value.trim();
+        if (!trimmed) return;
+        if (looksLikeAddress(trimmed)) {
+            call('navigate', { url: trimmed });
+            return;
+        }
+        call('navigate', { url: buildSearch(trimmed) || trimmed });
+    };
     const readZoomMap = () => {
         const map = readJson('zoom', {})?.hosts;
         return map && typeof map === 'object' && !Array.isArray(map) ? map : {};
@@ -322,8 +638,10 @@
     const rememberZoom = (host, level) => {
         if (!host) return;
         const map = { ...readZoomMap() };
-        if (level === 0) delete map[host];
-        else map[host] = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, Number(level) || 0));
+        // 0 (100%) is stored like any other level. Settings can set a default
+        // zoom, so a missing entry means "use the default" — deleting here
+        // would make 100% the one level a site could never be pinned at.
+        map[host] = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, Number(level) || 0));
         const hosts = Object.keys(map);
         for (const stale of hosts.slice(0, Math.max(0, hosts.length - 200))) delete map[stale];
         writeJson('zoom', { hosts: map });
@@ -360,6 +678,10 @@
         bridge.command('chrome-height', { height }).catch(() => {});
     });
     const closeDrawer = () => {
+        if (drawerKind === 'settings') {
+            drafts.clear();
+            homeError = '';
+        }
         drawerKind = null;
         drawer.style.display = 'none';
         drawer.replaceChildren();
@@ -369,8 +691,11 @@
         if (drawerKind === kind) return closeDrawer();
         drawerKind = kind;
         drawer.replaceChildren();
-        build(drawer);
+        // Shown before it is filled: a builder may focus a field it just made —
+        // the bookmark rename row does — and focus does not move into a
+        // display:none subtree.
         drawer.style.display = 'block';
+        build(drawer);
         reportHeight();
     };
     const menuButton = (label, run, { enabled = true, divider = false } = {}) => {
@@ -385,17 +710,27 @@
         });
         return button;
     };
-    const drawerHeader = (title, onClear = null) => {
+    // A header button that ACTS ON the drawer it is in, unlike menuButton, which
+    // closes the drawer before running — that close is what made "Add page" and
+    // "Clear" look like they did nothing but dismiss the list.
+    const headerButton = (label, run, { enabled = true } = {}) => {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'menu-row';
+        button.style.width = 'auto';
+        button.textContent = label;
+        button.disabled = !enabled;
+        if (enabled) button.addEventListener('click', run);
+        return button;
+    };
+    const drawerHeader = (title, onClear = null, extras = []) => {
         const header = document.createElement('div');
         header.className = 'drawer-header';
         const strong = document.createElement('strong');
         strong.textContent = title;
         header.appendChild(strong);
-        if (onClear) {
-            const clear = menuButton('Clear', onClear);
-            clear.style.width = 'auto';
-            header.appendChild(clear);
-        }
+        for (const extra of extras) header.appendChild(extra);
+        if (onClear) header.appendChild(headerButton('Clear', onClear));
         const close = menuButton('×', closeDrawer);
         close.style.width = '30px';
         header.appendChild(close);
@@ -482,6 +817,415 @@
         tabsNode.appendChild(plus);
     };
 
+    const bookmarksBarVisible = () => {
+        const mode = readSettings().bookmarksBar;
+        if (mode === 'never') return false;
+        if (mode === 'always') return true;
+        // 'home': a tab sitting on the home page, which is when a bookmark is
+        // what you are reaching for.
+        return (activeTab()?.url || '') === homeUrl();
+    };
+
+    const renderBookmarksBar = () => {
+        const visible = bookmarksBarVisible();
+        bookmarksBar.style.display = visible ? 'flex' : 'none';
+        bookmarksBar.replaceChildren();
+        if (!visible) return;
+        const entries = readBookmarks();
+        for (const entry of entries) {
+            const chip = document.createElement('button');
+            chip.type = 'button';
+            chip.className = 'bookmark';
+            chip.textContent = entry.title || labelForTab(entry);
+            chip.title = `${entry.url}\nRight-click for bookmark options`;
+            chip.addEventListener('click', () => call('navigate', { url: entry.url }));
+            chip.addEventListener('auxclick', (event) => {
+                if (event.button !== 1) return;
+                event.preventDefault();
+                call('new-tab', { url: entry.url });
+            });
+            chip.addEventListener('contextmenu', (event) => {
+                event.preventDefault();
+                event.stopPropagation();
+                openBookmarkMenu(entry);
+            });
+            bookmarksBar.appendChild(chip);
+        }
+        if (!entries.length) {
+            const hint = document.createElement('span');
+            hint.className = 'hint';
+            hint.textContent = 'Bookmark a page with the star to keep it here';
+            bookmarksBar.appendChild(hint);
+        }
+        const manage = document.createElement('button');
+        manage.type = 'button';
+        manage.className = 'bookmark manage';
+        manage.textContent = 'Manage';
+        manage.title = 'Manage bookmarks';
+        manage.addEventListener('click', () => openBookmarks());
+        bookmarksBar.appendChild(manage);
+    };
+
+    const syncStar = () => {
+        const url = safeUrl(activeTab()?.url);
+        const marked = !!url && !!bookmarkFor(url);
+        star.disabled = !url;
+        star.classList.toggle('on', marked);
+        star.title = !url
+            ? 'Bookmark this page — this tab has no address yet'
+            : marked
+                ? 'Remove this bookmark — right-click for bookmark options'
+                : 'Bookmark this page — right-click for bookmark options';
+        star.setAttribute('aria-pressed', String(marked));
+    };
+
+    // Which bookmark row is open for renaming, so a rebuild caused by another
+    // edit does not silently drop the row the user is typing into.
+    let renamingBookmark = null;
+    const buildBookmarks = (root) => {
+        const entries = readBookmarks();
+        const tab = activeTab();
+        const canAdd = !!safeUrl(tab?.url) && !bookmarkFor(safeUrl(tab?.url));
+        const add = headerButton('Add page', () => {
+            addBookmark(tab);
+            rebuildBookmarks();
+        }, { enabled: canAdd });
+        root.appendChild(drawerHeader('Bookmarks', entries.length
+            ? () => { writeBookmarks([]); rebuildBookmarks(); }
+            : null, [add]));
+        if (!entries.length) {
+            const empty = document.createElement('p');
+            empty.className = 'muted';
+            empty.style.padding = '0 10px';
+            empty.textContent = 'No bookmarks yet. Use the star next to the address to keep a page.';
+            root.appendChild(empty);
+        }
+        for (const [index, entry] of entries.entries()) {
+            const row = document.createElement('div');
+            row.className = 'bookmark-row';
+            if (renamingBookmark === entry.url) {
+                const input = document.createElement('input');
+                input.type = 'text';
+                input.value = entry.title || '';
+                input.placeholder = labelForTab(entry);
+                input.setAttribute('aria-label', 'Bookmark name');
+                input.style.flex = '1';
+                const commit = () => {
+                    renameBookmark(entry.url, input.value);
+                    renamingBookmark = null;
+                    rebuildBookmarks();
+                };
+                input.addEventListener('keydown', (event) => {
+                    if (event.key === 'Enter') commit();
+                    if (event.key === 'Escape') {
+                        renamingBookmark = null;
+                        rebuildBookmarks();
+                    }
+                });
+                const save = document.createElement('button');
+                save.type = 'button';
+                save.textContent = 'Save';
+                save.addEventListener('click', commit);
+                row.append(input, save);
+                root.appendChild(row);
+                input.focus();
+                continue;
+            }
+            const open = document.createElement('button');
+            open.type = 'button';
+            open.title = entry.url;
+            const title = document.createElement('span');
+            title.textContent = entry.title || labelForTab(entry);
+            const host = document.createElement('span');
+            host.className = 'muted';
+            try { host.textContent = new URL(entry.url).hostname; } catch { host.textContent = ''; }
+            open.append(title, host);
+            open.addEventListener('click', () => {
+                closeDrawer();
+                call('navigate', { url: entry.url });
+            });
+            // The symbol is what is drawn; the label is what a tooltip and a
+            // screen reader get, because "×" tells neither anything.
+            const action = (symbol, label, enabled, run) => {
+                const button = document.createElement('button');
+                button.type = 'button';
+                button.className = 'icon';
+                button.textContent = symbol;
+                button.title = label;
+                button.setAttribute('aria-label', label);
+                button.disabled = !enabled;
+                if (enabled) button.addEventListener('click', run);
+                return button;
+            };
+            row.append(
+                open,
+                action('↑', 'Move left on the bar', index > 0,
+                    () => { moveBookmark(entry.url, -1); rebuildBookmarks(); }),
+                action('↓', 'Move right on the bar', index < entries.length - 1,
+                    () => { moveBookmark(entry.url, 1); rebuildBookmarks(); }),
+                action('✎', 'Rename this bookmark', true,
+                    () => { renamingBookmark = entry.url; rebuildBookmarks(); }),
+                action('×', 'Remove this bookmark', true,
+                    () => { removeBookmark(entry.url); rebuildBookmarks(); })
+            );
+            root.appendChild(row);
+        }
+    };
+    const rebuildBookmarks = () => {
+        if (drawerKind !== 'bookmarks') return;
+        drawer.replaceChildren();
+        buildBookmarks(drawer);
+        reportHeight();
+    };
+    const openBookmarks = (renameUrl = null) => {
+        renamingBookmark = renameUrl;
+        // Always a fresh open: openDrawer() treats a repeat of the same kind as
+        // a toggle, and reaching this from a bookmark's own menu must not close
+        // the list the user just asked for.
+        drawerKind = null;
+        openDrawer('bookmarks', buildBookmarks);
+    };
+
+    const openBookmarkMenu = (entry) => {
+        // Forced open: openDrawer treats a repeat of the same kind as a toggle,
+        // so right-clicking a second bookmark would otherwise close the first
+        // one's menu instead of showing this one's.
+        drawerKind = null;
+        openDrawer('bookmark', (root) => {
+            root.append(
+            drawerHeader('Bookmark options'),
+            menuButton('Open', () => call('navigate', { url: entry.url })),
+            menuButton('Open in a new tab', () => call('new-tab', { url: entry.url }),
+                { enabled: (state?.tabs?.length || 0) < (state?.maxTabs || 8) }),
+            menuButton('Rename…', () => openBookmarks(entry.url), { divider: true }),
+            menuButton('Remove', () => removeBookmark(entry.url)),
+            menuButton('Manage bookmarks…', () => openBookmarks(), { divider: true }),
+            menuButton('Hide the bookmarks bar', () => writeSettings({ bookmarksBar: 'never' }))
+            );
+        });
+    };
+
+    const openStarMenu = () => openDrawer('star', (root) => {
+        const tab = activeTab();
+        const url = safeUrl(tab?.url);
+        const marked = !!url && !!bookmarkFor(url);
+        const mode = readSettings().bookmarksBar;
+        root.append(
+            drawerHeader('Bookmark options'),
+            menuButton(marked ? 'Remove this bookmark' : 'Bookmark this page',
+                toggleBookmark, { enabled: !!url }),
+            menuButton('Rename this bookmark…', () => openBookmarks(url), { enabled: marked }),
+            menuButton('Manage bookmarks…', () => openBookmarks(), { divider: true }),
+            menuButton(mode === 'never' ? 'Show the bookmarks bar' : 'Hide the bookmarks bar',
+                () => writeSettings({ bookmarksBar: mode === 'never' ? 'always' : 'never' })),
+            menuButton('Browser settings…', openSettings, { divider: true })
+        );
+    });
+
+    const settingBlock = (heading, note, ...controls) => {
+        const block = document.createElement('div');
+        block.className = 'setting';
+        const title = document.createElement('strong');
+        title.textContent = heading;
+        const description = document.createElement('span');
+        description.className = 'muted';
+        description.textContent = note;
+        block.append(title, description, ...controls);
+        return block;
+    };
+    const choiceRow = (choices, current, onPick) => {
+        const row = document.createElement('div');
+        row.className = 'choices';
+        row.setAttribute('role', 'group');
+        for (const choice of choices) {
+            const button = document.createElement('button');
+            const active = choice.value === current;
+            button.type = 'button';
+            button.className = `choice${active ? ' on' : ''}`;
+            button.textContent = choice.label;
+            button.title = choice.title || choice.label;
+            button.setAttribute('aria-pressed', String(active));
+            button.addEventListener('click', () => {
+                if (active) return;
+                onPick(choice.value);
+                rebuildSettings();
+            });
+            row.appendChild(button);
+        }
+        return row;
+    };
+    // Committed on Enter or its own button, never on every keystroke: a partial
+    // address written to storage would be applied as if it were finished.
+    const fieldRow = ({ key, value, placeholder, label, commitLabel, onCommit, extras = [] }) => {
+        const row = document.createElement('div');
+        row.className = 'field';
+        const input = document.createElement('input');
+        input.type = 'text';
+        input.spellcheck = false;
+        input.value = drafts.has(key) ? drafts.get(key) : (value || '');
+        input.placeholder = placeholder;
+        input.setAttribute('aria-label', label);
+        input.addEventListener('input', () => drafts.set(key, input.value));
+        const commit = () => {
+            const typed = input.value;
+            drafts.delete(key);
+            onCommit(typed);
+        };
+        input.addEventListener('keydown', (event) => {
+            if (event.key === 'Enter') commit();
+        });
+        const save = document.createElement('button');
+        save.type = 'button';
+        save.textContent = commitLabel;
+        save.title = label;
+        save.addEventListener('click', commit);
+        row.append(input, save, ...extras);
+        return row;
+    };
+    const smallButton = (label, title, run) => {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.textContent = label;
+        button.title = title;
+        button.addEventListener('click', run);
+        return button;
+    };
+
+    const buildSettings = (root) => {
+        const settings = readSettings();
+        const custom = safeUrl(readJson('home', {})?.url);
+        root.appendChild(drawerHeader('Browser settings'));
+        root.appendChild(settingBlock(
+            'On startup',
+            'What this window shows when it opens with no address.',
+            choiceRow([
+                { value: 'restore', label: 'Reopen my tabs', title: 'Come back to the tabs this window had open' },
+                { value: 'home', label: 'Open the home page', title: 'Start on the home page every time' }
+            ], settings.startup, (value) => writeSettings({ startup: value }))
+        ));
+        root.appendChild(settingBlock(
+            'Home page',
+            homeError || (custom ? 'Where Home goes, and what a new tab opens.'
+                : `Where Home goes. Not set, so the default (${DEFAULT_HOME}) is used.`),
+            fieldRow({
+                key: 'home',
+                value: custom || '',
+                placeholder: DEFAULT_HOME,
+                label: 'Home page address',
+                commitLabel: 'Save',
+                onCommit: (value) => {
+                    // An empty box means "back to the default". Text that is
+                    // not an address is a typo, not a request to forget the
+                    // home page that is already set, so it is reported and the
+                    // stored one is kept.
+                    if (value.trim() && !typedWebUrl(value)) {
+                        drafts.set('home', value);
+                        homeError = 'That is not a web address — try example.com';
+                        rebuildSettings();
+                        return;
+                    }
+                    homeError = '';
+                    setHomeUrl(value.trim() ? value : null);
+                    rebuildSettings();
+                },
+                extras: [
+                    smallButton('Use current page', 'Make the page in this tab the home page', () => {
+                        setHomeUrl(activeTab()?.url);
+                        rebuildSettings();
+                    }),
+                    smallButton('Default', 'Go back to the default home page', () => {
+                        setHomeUrl(null);
+                        rebuildSettings();
+                    })
+                ]
+            })
+        ));
+        const search = settingBlock(
+            'Search',
+            'Where the address bar sends anything that is not an address.',
+            choiceRow([
+                ...SEARCH_ENGINES.map((engine) => ({
+                    value: engine.id,
+                    label: engine.label,
+                    title: engine.searchUrl
+                })),
+                { value: 'custom', label: 'Custom', title: 'Use a search address of your own' }
+            ], settings.searchEngine, (value) => writeSettings({ searchEngine: value }))
+        );
+        if (settings.searchEngine === 'custom') {
+            const note = document.createElement('span');
+            note.className = 'muted';
+            note.textContent = settings.searchUrl
+                ? 'Mark where the words belong with %s, or leave it off and they are added at the end.'
+                : 'No custom address yet, so searches still go to DuckDuckGo.';
+            search.append(note, fieldRow({
+                key: 'search',
+                value: settings.searchUrl,
+                placeholder: 'https://example.com/search?q=%s',
+                label: 'Custom search address',
+                commitLabel: 'Save',
+                onCommit: (value) => {
+                    writeSettings({ searchUrl: safeUrl(value) || '' });
+                    rebuildSettings();
+                }
+            }));
+        }
+        root.appendChild(search);
+        root.appendChild(settingBlock(
+            'Bookmarks bar',
+            'The row of bookmarks under the address bar.',
+            choiceRow([
+                { value: 'always', label: 'Always', title: 'Always show the bar' },
+                { value: 'home', label: 'Only on the home page', title: 'Show it on the home page only' },
+                { value: 'never', label: 'Never', title: 'Never show the bar' }
+            ], settings.bookmarksBar, (value) => writeSettings({ bookmarksBar: value })),
+            smallButton('Manage bookmarks…', 'Open the bookmarks list', () => openBookmarks())
+        ));
+        root.appendChild(settingBlock(
+            'Page zoom',
+            'The zoom a site gets before you set one for it yourself.',
+            choiceRow([-2, -1, 0, 1, 2, 3].map((level) => ({
+                value: level,
+                label: `${formatZoom(level)}%`,
+                title: `Show new sites at ${formatZoom(level)}%`
+            })), settings.defaultZoom, (value) => writeSettings({ defaultZoom: value }))
+        ));
+        const data = document.createElement('div');
+        data.className = 'field';
+        data.append(
+            smallButton('Clear history', 'Forget the pages listed in History', () => {
+                clearHistory();
+                rebuildSettings();
+            }),
+            smallButton('Remove all bookmarks', 'Delete every bookmark', () => {
+                writeBookmarks([]);
+                rebuildSettings();
+            }),
+            smallButton('Clear browsing data…', 'Sign out of every site in this window',
+                openClearConfirm)
+        );
+        root.appendChild(settingBlock(
+            'History and data',
+            'This window keeps its own history, bookmarks, home page and settings, ' +
+            'separate from Grid browser panels and from other browser windows.',
+            choiceRow([
+                { value: true, label: 'Save history', title: 'Add pages you visit to History' },
+                { value: false, label: 'Do not save history', title: 'Stop adding pages to History' }
+            ], settings.saveHistory, (value) => writeSettings({ saveHistory: value })),
+            data
+        ));
+    };
+    const rebuildSettings = () => {
+        if (drawerKind !== 'settings') return;
+        drawer.replaceChildren();
+        buildSettings(drawer);
+        reportHeight();
+    };
+    const openSettings = () => {
+        drawerKind = null;
+        openDrawer('settings', buildSettings);
+    };
+
     const openTabMenu = (tab, index) => openDrawer('tab', (root) => {
         root.append(
             drawerHeader('Tab options'),
@@ -552,6 +1296,7 @@
         // main's round trip, so its baseline and readout must already reflect
         // the level this gesture chose.
         tab.zoom = next;
+        zoomIntent.set(tab.id, next);
         call('set-zoom', { level: next });
     };
 
@@ -620,10 +1365,12 @@
                 () => call('new-incognito-tab', { url: homeUrl() }),
                 { enabled: state.tabs.length < state.maxTabs }),
             menuButton('Find on page', () => toggleFind(true), { divider: true }),
-            menuButton('History', openHistory)
+            menuButton('History', openHistory),
+            menuButton('Bookmarks', () => openBookmarks())
         );
         root.appendChild(zoomControl());
         root.append(
+            menuButton('Settings', openSettings, { divider: true }),
             menuButton('Move current tab to a Grid panel',
                 () => call('pop-in'), { divider: true }),
             menuButton('Clear browsing data…', openClearConfirm, { divider: true })
@@ -707,6 +1454,47 @@
             : ''));
         syncFind();
         syncHomeTitle();
+        // The star describes the address above it, and the bar can be set to
+        // appear only on some pages, so both belong to this sync.
+        syncStar();
+        renderBookmarksBar();
+    };
+
+    // A site's own remembered level wins; a site with none gets the default from
+    // Settings, which is 100% until it is changed.
+    //
+    // Asserted when the address changes and again once loading finishes, never
+    // on the pushes in between. Measured on Electron 43: a level set while a
+    // document is loading is discarded — Chromium re-initializes a guest's zoom
+    // from the session as the page comes up — so a single assert during
+    // navigation leaves the page at 100%. The panel does the same.
+    const syncZoom = (tab) => {
+        const host = tabHost(tab);
+        if (!tab || !host) return;
+        const loading = tab.loading === true;
+        const finishedLoading = zoomLoading.get(tab.id) === true && !loading;
+        zoomLoading.set(tab.id, loading);
+        const navigated = zoomUrl.get(tab.id) !== tab.url;
+        zoomUrl.set(tab.id, tab.url);
+        const assert = () => {
+            const level = zoomIntent.get(tab.id);
+            if (!Number.isFinite(level) || level === tab.zoom) return;
+            bridge.command('set-zoom', { level }).catch(() => {});
+        };
+        if (navigated || appliedZoomHost.get(tab.id) !== host) {
+            appliedZoomHost.set(tab.id, host);
+            const stored = Number(readZoomMap()[host]);
+            zoomIntent.set(tab.id, Number.isFinite(stored) ? stored : readSettings().defaultZoom);
+            assert();
+        } else if (finishedLoading) {
+            assert();
+        } else if (!loading && Number.isFinite(zoomIntent.get(tab.id))
+            && tab.zoom !== zoomIntent.get(tab.id)) {
+            // An idle page reporting a different level is Ctrl/Cmd+wheel, which
+            // main applies itself and only reports back.
+            zoomIntent.set(tab.id, tab.zoom);
+            if (!tab.incognito) rememberZoom(host, tab.zoom);
+        }
     };
 
     function apply(next) {
@@ -714,7 +1502,14 @@
         state = next;
         if (!state.initialized && !initializing) {
             initializing = true;
-            const saved = state.restoreRequested ? readJson('session', {}) : {};
+            // Restoring is the default; "open the home page" opens THIS
+            // window's home page rather than whatever address it was spawned
+            // with, which is the Grid panel's home.
+            const saved = !state.restoreRequested
+                ? {}
+                : readSettings().startup === 'restore'
+                    ? readJson('session', {})
+                    : { tabs: [{ url: homeUrl() }], activeIndex: 0 };
             const tabs = Array.isArray(saved?.tabs) ? saved.tabs : [];
             bridge.command('initialize', {
                 tabs,
@@ -733,14 +1528,7 @@
         const tab = activeTab();
         recordVisit(tab);
         persistSession();
-        const host = tabHost(tab);
-        if (host && appliedZoomHost.get(tab.id) !== host) {
-            appliedZoomHost.set(tab.id, host);
-            const stored = Number(readZoomMap()[host]);
-            if (Number.isFinite(stored) && stored !== tab.zoom) {
-                bridge.command('set-zoom', { level: stored }).catch(() => {});
-            }
-        }
+        syncZoom(tab);
         reportHeight();
     }
 
@@ -775,8 +1563,17 @@
     });
     address.addEventListener('keydown', (event) => {
         if (event.key !== 'Enter') return;
-        call('navigate', { url: address.value });
+        navigateInput(address.value);
         address.blur();
+    });
+    star.addEventListener('click', toggleBookmark);
+    star.addEventListener('contextmenu', (event) => {
+        event.preventDefault();
+        openStarMenu();
+    });
+    bookmarksBar.addEventListener('contextmenu', (event) => {
+        event.preventDefault();
+        openStarMenu();
     });
     popin.addEventListener('click', () => call('pop-in'));
     menu.addEventListener('click', openBrowserMenu);
