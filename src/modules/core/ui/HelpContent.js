@@ -755,7 +755,7 @@ const BUILT_IN_HELP_PAGES = [
             'box select', 'marquee', 'multi-select', 'hierarchy', 'go to', 'transform', 'gizmo', 'snap',
             'undo', 'redo', 'duplicate', 'align', 'distribute', 'properties', 'tag', 'search', 'sort',
             'file filter', 'manual order', 'reorder', 'media', 'playing', 'playback', 'audio', 'video',
-            'lock', 'movement lock', 'drag lock', 'prefab', 'template', 'spinner', 'rotate',
+            'lock', 'movement lock', 'drag lock', 'hide', 'show', 'visibility', 'prefab', 'template', 'spinner', 'rotate',
             'rotate x', 'rotate y', 'rotate z', 'rotation speed',
             'access', 'permission', 'owner', 'collaborator'],
         html: `
@@ -792,6 +792,10 @@ const BUILT_IN_HELP_PAGES = [
             <p>Right-click an object or another user's hierarchy row, press <kbd>ENTER</kbd> on it, or use its
             ⋮ button to open the same actions available in the world. <strong>Go To</strong> moves the camera
             to a useful view of the chosen object or person.</p>
+            <p>Each object row starts with an eye and a padlock. The eye hides or shows that object without
+            removing it from the space, and the padlock locks or unlocks its drag movement; both are undoable
+            and match the same controls at the top of its Properties window. Rows you may not modify show the
+            current state but stay disabled.</p>
             <h3>Selecting &amp; duplicating</h3>
             <ul>
                 <li><strong>Move directly</strong> — left-drag an object. Use the mouse wheel while carrying it
