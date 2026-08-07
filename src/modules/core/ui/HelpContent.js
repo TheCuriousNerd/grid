@@ -998,9 +998,11 @@ const BUILT_IN_HELP_PAGES = [
                 <li>Hold <kbd>ALT</kbd> while dropping to <strong>move</strong> the world object into
                     Inventory instead.</li>
                 <li>Or <strong>right-click</strong> a file or folder and choose
-                    <strong>Store in Inventory</strong> to move it (works on multi-selections too).</li>
+                    <strong>Copy to Inventory</strong> — the world object stays exactly where it is
+                    (works on multi-selections too). The menu always copies; <kbd>ALT</kbd>-drag when
+                    you want the object to leave the world.</li>
                 <li>Folders keep their entire contents, and <kbd>Ctrl</kbd>/<kbd>Cmd</kbd>+<kbd>Z</kbd>
-                    undoes a store.</li>
+                    undoes a store or a copy.</li>
             </ul>
             <h3>Taking things out</h3>
             <ul>

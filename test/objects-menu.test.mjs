@@ -1321,6 +1321,126 @@ test('supported objects expose the preferred Save as Prefab action', async (t) =
     assert.deepEqual(liveCalls, [object.id]);
 });
 
+test('the right-click inventory action copies and leaves the world object in place', async (t) => {
+    const file = makeEntity('note-file', 'core:file', { name: 'notes.txt' });
+    const harness = createHarness(t, { entities: [file], activeIds: [file.id] });
+    harness.modulesById.get('core.entities').api.get = (id) => id === file.id ? file : null;
+    const captures = [];
+    harness.modulesById.set('core.inventory', {
+        api: {
+            canCaptureEntity: () => true,
+            captureEntities: async (ids, path, opts) => {
+                captures.push({ ids, path, opts });
+                return { captured: ids.length, undo: async () => {}, redo: async () => {} };
+            }
+        }
+    });
+    const interactions = new WorldInteractions(harness.grid, harness.windowManager);
+    interactions.selection.set(file.id, { entity: file, helper: null });
+    let cleared = 0;
+    interactions._clearSelection = () => { cleared++; };
+
+    interactions._onEntityRightClick({
+        entityId: file.id,
+        screenX: 20,
+        screenY: 30,
+        source: 'world'
+    });
+    const menu = harness.contextMenus.at(-1).items;
+    assert.equal(menu.find((item) => item.label === 'Store in Inventory'), undefined,
+        'the menu no longer offers the move that emptied the spot');
+    const copy = menu.find((item) => item.label === 'Copy to Inventory');
+    assert.ok(copy);
+    assert.equal(copy.disabled, false);
+
+    await copy.action();
+    assert.deepEqual(captures, [{ ids: [file.id], path: [], opts: { keep: true } }]);
+    assert.equal(interactions.history.undoStack.at(-1).label, 'copy to inventory');
+    assert.equal(cleared, 0,
+        'the source object survives a copy, so its selection still means something');
+});
+
+test('a copy into Inventory needs duplicate authority, not just modify', (t) => {
+    const file = makeEntity('shared-file', 'core:file', { name: 'shared.txt' });
+    const harness = createHarness(t, { entities: [file], activeIds: [file.id] });
+    harness.modulesById.get('core.entities').api.get = (id) => id === file.id ? file : null;
+    const capturable = [];
+    harness.modulesById.set('core.inventory', {
+        api: {
+            canCaptureEntity: (entity, opts) => {
+                capturable.push(opts);
+                return true;
+            },
+            captureEntities: async () => null
+        }
+    });
+    // A viewer who owns the object may modify it but may not duplicate it.
+    let allowDuplicate = false;
+    harness.modulesById.set('core.permissions', {
+        api: { can: (action) => action !== 'entity:duplicate' || allowDuplicate }
+    });
+    const interactions = new WorldInteractions(harness.grid, harness.windowManager);
+    const openCopyItem = () => {
+        interactions._onEntityRightClick({
+            entityId: file.id,
+            screenX: 20,
+            screenY: 30,
+            source: 'world'
+        });
+        return harness.contextMenus.at(-1).items
+            .find((item) => item.label === 'Copy to Inventory');
+    };
+
+    assert.equal(openCopyItem().disabled, true);
+
+    allowDuplicate = true;
+    assert.equal(openCopyItem().disabled, false);
+    assert.deepEqual(capturable.at(-1), { keep: true },
+        'the inventory is asked about copy authority, not move authority');
+});
+
+test('a multi-selection copies every storable object into Inventory at once', async (t) => {
+    const first = makeEntity('first-file', 'core:file', { name: 'a.txt' });
+    const second = makeEntity('second-file', 'core:file', { name: 'b.txt' });
+    const cube = makeEntity('plain-cube', 'core:cube', { name: 'Cube' });
+    const harness = createHarness(t, {
+        entities: [first, second, cube],
+        activeIds: [first.id, second.id, cube.id]
+    });
+    harness.modulesById.get('core.entities').api.get = (id) =>
+        harness.state.entities.find((entity) => entity.id === id) || null;
+    const captures = [];
+    harness.modulesById.set('core.inventory', {
+        api: {
+            canCaptureEntity: () => true,
+            captureEntities: async (ids, path, opts) => {
+                captures.push({ ids, path, opts });
+                return { captured: ids.length, undo: async () => {}, redo: async () => {} };
+            }
+        }
+    });
+    const interactions = new WorldInteractions(harness.grid, harness.windowManager);
+    for (const entity of [first, second, cube]) {
+        interactions.selection.set(entity.id, { entity, helper: null });
+    }
+
+    interactions._onEntityRightClick({
+        entityId: first.id,
+        screenX: 20,
+        screenY: 30,
+        source: 'world'
+    });
+    const copy = harness.contextMenus.at(-1).items
+        .find((item) => item.label === 'Copy 2 to Inventory');
+    assert.ok(copy, 'the count names only the objects the inventory can hold');
+    await copy.action();
+    assert.deepEqual(captures, [{
+        ids: [first.id, second.id],
+        path: [],
+        opts: { keep: true }
+    }]);
+});
+
 test('Properties windows stay pinned per object and reuse only the same object', (t) => {
     const first = makeEntity('radio', 'core:cube', { name: 'Old Radio' });
     const second = makeEntity('lamp', 'core:sphere', { name: 'Desk Lamp' });
