@@ -1800,6 +1800,24 @@ test('multi-selection context menu opens an undoable shared-toggle inspector', a
     assert.equal(win.activateCount, 1);
 });
 
+test('multi-selection geometry includes point-only objects and marks partial totals', (t) => {
+    const object = makeEntity('large-points', 'core:cube', { name: 'Large Points' });
+    const geometry = new THREE.BufferGeometry();
+    geometry.setAttribute('position', new THREE.BufferAttribute(new Float32Array(12), 3));
+    const points = new THREE.Points(geometry, new THREE.PointsMaterial());
+    object.mesh = {
+        children: [points, ...Array.from({ length: 20000 }, () => ({ children: [] }))]
+    };
+    const harness = createHarness(t, { entities: [object], activeIds: [object.id] });
+    harness.modulesById.get('core.entities').api.get = (id) => id === object.id ? object : null;
+    const interactions = new WorldInteractions(harness.grid, harness.windowManager);
+
+    const options = interactions._buildMultiPropertiesOptions([object.id]);
+    const summary = options.content.children[1];
+    assert.match(summary.textContent, /^≈ 0 triangles · 4 vertices · 0 meshes$/);
+    assert.match(summary.title, /partial count/);
+});
+
 test('multi-selection undo syncs defaults for originally implicit toggles', async (t) => {
     const first = makeEntity('implicit-first', 'core:cube');
     const second = makeEntity('implicit-second', 'core:sphere');

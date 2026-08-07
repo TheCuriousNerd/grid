@@ -101,11 +101,20 @@ test('multiplies instanced meshes by their live instance count', () => {
 
 test('honours an authored draw range', () => {
     const geometry = new THREE.BoxGeometry();
-    geometry.setDrawRange(0, 6);
+    geometry.setDrawRange(30, 30);
     const stats = collectGeometryStats(
         new THREE.Mesh(geometry, new THREE.MeshBasicMaterial()));
 
     assert.equal(stats.triangles, 2);
+    assert.equal(stats.vertices, 6);
+
+    const pointsGeometry = new THREE.BufferGeometry();
+    pointsGeometry.setAttribute('position',
+        new THREE.BufferAttribute(new Float32Array(15), 3));
+    pointsGeometry.setDrawRange(3, 1);
+    const points = collectGeometryStats(
+        new THREE.Points(pointsGeometry, new THREE.PointsMaterial()));
+    assert.equal(points.vertices, 1);
 });
 
 test('lines and points contribute vertices but no triangles', () => {
@@ -136,6 +145,28 @@ test('counts each texture once and estimates its footprint', () => {
     assert.equal(stats.textures, 2);
     // 256 * 256 * 4 bytes, plus a third for the mip chain, twice over.
     assert.equal(stats.textureBytes, 2 * Math.round((256 * 256 * 4 * 4) / 3));
+});
+
+test('scans a shared material for textures only once', () => {
+    const material = new THREE.MeshStandardMaterial();
+    let reads = 0;
+    Object.defineProperty(material, 'reviewMap', {
+        configurable: true,
+        enumerable: true,
+        get() {
+            reads++;
+            return null;
+        }
+    });
+    const root = new THREE.Group();
+    root.add(
+        new THREE.Mesh(new THREE.BoxGeometry(), material),
+        new THREE.Mesh(new THREE.BoxGeometry(), material),
+        new THREE.Mesh(new THREE.BoxGeometry(), material)
+    );
+
+    collectGeometryStats(root);
+    assert.equal(reads, 1);
 });
 
 test('shader material uniforms are searched for textures', () => {
@@ -190,6 +221,24 @@ test('bounds are world space and exclude chrome', () => {
     assert.equal(Math.round(stats.size.y), 2);
     assert.equal(Math.round(stats.size.z), 2);
     assert.equal(formatWorldSize(stats.size), '2 × 2 × 2 m');
+});
+
+test('bounds refresh after a live position buffer changes', () => {
+    const geometry = new THREE.BufferGeometry();
+    const position = new THREE.BufferAttribute(new Float32Array([
+        0, 0, 0,
+        0, 0, 0,
+        0, 0, 0
+    ]), 3);
+    geometry.setAttribute('position', position);
+    const points = new THREE.Points(geometry, new THREE.PointsMaterial());
+
+    assert.equal(collectGeometryStats(points).size.x, 0);
+    position.setXYZ(1, 4, 0, 0);
+    position.setXYZ(2, -2, 0, 0);
+    position.needsUpdate = true;
+
+    assert.equal(collectGeometryStats(points).size.x, 6);
 });
 
 test('a graph past the node budget reports a partial count', () => {
