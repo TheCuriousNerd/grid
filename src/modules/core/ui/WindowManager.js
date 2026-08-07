@@ -3127,12 +3127,12 @@ export class WindowManager {
 
         // Both controls sit inside the drag surface, so the click that ends a
         // drag must not also act on the box it just moved.
-        restoreBtn.addEventListener('click', () => {
-            if (this._consumeMinimizedDragClick(win)) return;
+        restoreBtn.addEventListener('click', (event) => {
+            if (this._consumeMinimizedDragClick(win, event)) return;
             this._restoreMinimized(win);
         });
-        closeBtn.addEventListener('click', () => {
-            if (this._consumeMinimizedDragClick(win)) return;
+        closeBtn.addEventListener('click', (event) => {
+            if (this._consumeMinimizedDragClick(win, event)) return;
             this._close(win);
         });
         item.append(restoreBtn, closeBtn);
@@ -3185,10 +3185,12 @@ export class WindowManager {
     // and the release both land on the box, so the browser reports a click the
     // user never meant. Any other press clears the flag, so a gesture that
     // never produced a click cannot swallow a later one.
-    _consumeMinimizedDragClick(win) {
+    _consumeMinimizedDragClick(win, event) {
         if (!win?.minimizedDragMoved) return false;
         win.minimizedDragMoved = false;
-        return true;
+        // Keyboard and programmatic activation report detail === 0 and do not
+        // belong to the pointer gesture that armed this suppression.
+        return event?.detail !== 0;
     }
 
     _isFreeMinimizedBox(node) {
@@ -3257,6 +3259,7 @@ export class WindowManager {
     // a single line does: the first box whose right half the cursor has not yet
     // reached, on a line the cursor has not yet passed.
     _minimizedInsertionAnchor(win, x, y) {
+        const candidates = [];
         for (const child of this.minimizedDock?.children || []) {
             // Only boxes still in the row are landmarks. The drop gap is not a
             // candidate for its own position, and a parked box holds no place
@@ -3265,7 +3268,30 @@ export class WindowManager {
             if (child === win?.minimizedEl || this._isFreeMinimizedBox(child)) continue;
             const rect = child.getBoundingClientRect?.();
             if (!rect) continue;
-            if (Number(y) < rect.bottom && Number(x) < rect.left + rect.width / 2) return child;
+            candidates.push({ child, rect });
+        }
+
+        // Resolve one flex line at a time. Passing the right edge of a
+        // non-final line lands before the first item on the following line,
+        // rather than appending after the entire wrapped dock.
+        for (let start = 0; start < candidates.length;) {
+            const rowTop = Number(candidates[start].rect.top);
+            let end = start;
+            while (end + 1 < candidates.length
+                && Math.abs(Number(candidates[end + 1].rect.top) - rowTop) < 1) {
+                end++;
+            }
+            const rowBottom = Math.max(...candidates
+                .slice(start, end + 1)
+                .map(({ rect }) => Number(rect.bottom)));
+            if (Number(y) < rowBottom) {
+                for (let index = start; index <= end; index++) {
+                    const { child, rect } = candidates[index];
+                    if (Number(x) < Number(rect.left) + Number(rect.width) / 2) return child;
+                }
+                return candidates[end + 1]?.child || null;
+            }
+            start = end + 1;
         }
         return null;
     }
@@ -3358,6 +3384,7 @@ export class WindowManager {
                 document.body.appendChild(shield);
             }
             ev.preventDefault?.();
+            ev.stopPropagation?.();
             item.style.left = `${x - grabX}px`;
             item.style.top = `${y - grabY}px`;
             syncSlot(x, y);
