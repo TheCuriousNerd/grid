@@ -1467,6 +1467,76 @@ test('dragging a minimized box within the bottom row reorders it', (t) => {
     assert.equal(third.minimized, false, 'the next click still restores');
 });
 
+test('a wrapped minimized row drops at the end of the line under the pointer', (t) => {
+    const { manager } = createHarness(t);
+    const windows = ['First', 'Second', 'Third', 'Fourth', 'Dragged']
+        .map((title) => manager.create({ title }));
+    for (const win of windows) win.minimize();
+    const rects = [
+        { left: 12, top: 620 },
+        { left: 240, top: 620 },
+        { left: 12, top: 664 },
+        { left: 240, top: 664 },
+        { left: 12, top: 708 }
+    ];
+    for (let index = 0; index < windows.length; index++) {
+        const rect = rects[index];
+        windows[index].minimizedEl.getBoundingClientRect = () => ({
+            ...rect,
+            right: rect.left + 220,
+            bottom: rect.top + 36,
+            width: 220,
+            height: 36
+        });
+    }
+
+    assert.equal(
+        manager._minimizedInsertionAnchor(windows.at(-1), 1000, 638),
+        windows[2].minimizedEl,
+        'the first item on the next flex line anchors an end-of-line drop'
+    );
+});
+
+test('the minimized drag shield stops its mousemove before it reaches window', (t) => {
+    const { document, manager } = createHarness(t);
+    const win = manager.create({ title: 'Shielded' });
+    win.minimize();
+    layoutMinimizedRow(manager);
+    const events = captureWindowListeners();
+
+    win.minimizedEl.dispatch('mousedown', mouseAt(100, 690, {
+        target: win.minimizedEl.children[0]
+    }));
+    events.dispatch('mousemove', mouseAt(400, 300));
+    const shield = document.body.children
+        .find((child) => child.className === 'grid-window-drag-shield');
+    let stops = 0;
+    shield.dispatch('mousemove', mouseAt(420, 280, {
+        stopPropagation() { stops++; }
+    }));
+
+    assert.equal(stops, 1);
+    events.dispatch('mouseup', mouseAt(420, 280));
+});
+
+test('keyboard activation is never consumed by stale drag-click suppression', (t) => {
+    const { manager } = createHarness(t);
+    const win = manager.create({ title: 'Keyboard' });
+    win.minimize();
+    layoutMinimizedRow(manager);
+    const events = captureWindowListeners();
+
+    win.minimizedEl.dispatch('mousedown', mouseAt(100, 690, {
+        target: win.minimizedEl.children[0]
+    }));
+    events.dispatch('mousemove', mouseAt(400, 300));
+    events.dispatch('mouseup', mouseAt(400, 300));
+    assert.equal(win.minimizedDragMoved, true);
+
+    win.minimizedEl.children[0].dispatch('click', { detail: 0 });
+    assert.equal(win.minimized, false);
+});
+
 test('a minimized box dragged off the bottom bar stays where it was dropped', (t) => {
     const { manager } = createHarness(t);
     const win = manager.create({ title: 'Parked' });
