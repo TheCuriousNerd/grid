@@ -277,7 +277,8 @@ export class PrefabHistoryManager {
             label: result.manifest.label,
             importedAt: Date.now(),
             sourceOwnerPublicKey: result.manifest.sourceOwnerPublicKey,
-            sourceLayerId: null
+            sourceLayerId: null,
+            boundaries: result.boundaries
         });
         this.grid.modules.emit('prefabs:history-imported', {
             head: result.head,
@@ -326,26 +327,23 @@ export class PrefabHistoryManager {
 
         this.templates.templates.push(normalized);
         await this.templates._changed();
-        await this.store.adoptHistory(normalized.id, {
-            commit: commitHash,
-            upstream: {
-                ownerPublicKey: commit?.authorPublicKey || null,
-                layerId: null,
-                commit: commitHash
-            }
-        }).catch(async (error) => {
-            // A fork's content differs from the published commit, so it needs
-            // its own root rather than adopting one that does not describe it.
-            if (!editable) throw error;
+        const upstream = {
+            ownerPublicKey: commit?.authorPublicKey || null,
+            layerId: null,
+            commit: commitHash
+        };
+        if (editable) {
+            // A fork carries a different id and a different author, so the
+            // published commit does not describe it. Adopting that commit as
+            // this Prefab's head would present someone else's history as the
+            // fork's own — and reverting to it would restore their definition
+            // over ours. It gets its own root, with the lineage recorded beside
+            // it so upstream revisions can still be merged in.
             await this.record(normalized, `Copied from ${commitHash.slice(0, 8)}`);
-            await this.store.setLineage(normalized.id, {
-                upstream: {
-                    ownerPublicKey: commit?.authorPublicKey || null,
-                    layerId: null,
-                    commit: commitHash
-                }
-            });
-        });
+            await this.store.setLineage(normalized.id, { upstream });
+        } else {
+            await this.store.adoptHistory(normalized.id, { commit: commitHash, upstream });
+        }
 
         this.grid.modules.emit('prefabs:changed', {});
         return { ok: true, definitionId: normalized.id, editable };

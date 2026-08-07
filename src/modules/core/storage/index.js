@@ -27,6 +27,7 @@ export default {
         this.api.clear = this.api.clear.bind(this);
         this.api.saveFile = this.api.saveFile.bind(this);
         this.api.readFile = this.api.readFile.bind(this);
+        this.api.readFileResult = this.api.readFileResult.bind(this);
         // Backward-compatible aliases used by some modules.
         this.api.save = this.api.save.bind(this);
         this.api.load = this.api.load.bind(this);
@@ -165,6 +166,10 @@ export default {
 
         async readFile(filename) {
             return await this.manager.readFile(filename);
+        },
+
+        async readFileResult(filename) {
+            return await this.manager.readFileResult(filename);
         },
 
         // Backward-compatible aliases

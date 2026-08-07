@@ -19,6 +19,7 @@ const MERGE_FAILURES = Object.freeze({
     'no-history': 'This layer has no history to merge into',
     'id-collision': 'Some of those objects are loaded in another layer',
     'malformed-merge': 'The merged world was not valid',
+    'unreadable-base': 'The commit both sides share could not be read',
     'restore-failed': 'The merged world could not be applied'
 });
 
@@ -79,7 +80,6 @@ export class LayerHistoryWindow {
         this.grid = grid;
         this.windowManager = windowManager;
         this._destroyed = false;
-        this._generation = 0;
         this._refresh = null;
     }
 
@@ -155,9 +155,8 @@ export class LayerHistoryWindow {
         content.dataset.layerId = String(layerId);
         this._render(content);
 
-        const name = this.spaces?.api?.getLayerInfo?.(layerId)?.name || `Layer ${layerId}`;
         return {
-            title: `History · ${name}`,
+            title: this._windowTitle(layerId),
             content,
             width: 520,
             height: 520,
@@ -165,9 +164,21 @@ export class LayerHistoryWindow {
         };
     }
 
+    _windowTitle(layerId) {
+        const name = this.spaces?.api?.getLayerInfo?.(layerId)?.name || `Layer ${layerId}`;
+        return `History · ${name}`;
+    }
+
     _refreshAll() {
         if (this._destroyed) return;
         for (const body of document.querySelectorAll(`.${BODY_CLASS}`)) this._render(body);
+        // Re-rendering a body cannot reach the title bar: it is stamped from
+        // the builder's options once, so a rename only lands through setTitle.
+        for (const win of [...(this.windowManager?.windows || [])]) {
+            if (win.kind !== LAYER_HISTORY_WINDOW_KIND) continue;
+            const layerId = Number.isSafeInteger(win.params?.layerId) ? win.params.layerId : 0;
+            win.setTitle?.(this._windowTitle(layerId));
+        }
     }
 
     _displayName(publicKey) {
@@ -181,6 +192,11 @@ export class LayerHistoryWindow {
         const api = this.spaces?.api;
         const layerId = Number(root.dataset.layerId);
         root.innerHTML = '';
+
+        // Counted per body rather than per manager: _refreshAll() re-renders
+        // every open window in one synchronous pass, and a shared counter would
+        // leave all but the last one waiting on a read it had just invalidated.
+        const generation = (root._glhGeneration = (root._glhGeneration || 0) + 1);
 
         if (!api?.listLayerCommits) {
             const error = document.createElement('div');
@@ -204,7 +220,6 @@ export class LayerHistoryWindow {
         list.appendChild(loading);
         root.appendChild(list);
 
-        const generation = ++this._generation;
         void this._fillCommits(root, list, layerId, refs, generation);
     }
 
@@ -223,7 +238,7 @@ export class LayerHistoryWindow {
 
         // A read that finished after a newer render started belongs to a world
         // that no longer exists on screen.
-        if (this._destroyed || generation !== this._generation || !root.isConnected) return;
+        if (this._destroyed || generation !== root._glhGeneration || !root.isConnected) return;
 
         list.innerHTML = '';
         if (failed) {
@@ -566,7 +581,7 @@ export class LayerHistoryWindow {
                     root, detail, layerId,
                     { canRevert: true },
                     { hash: entry.head },
-                    this._generation
+                    root._glhGeneration
                 );
             }
             section.appendChild(row);
@@ -584,14 +599,24 @@ export class LayerHistoryWindow {
         };
 
         setStatus('Merging…');
-        let result = await api?.mergeLayerCommit?.(layerId, theirCommit, {});
-        if (result?.reason === 'conflicts') {
-            const resolutions = this._askConflictResolutions(result);
-            if (!resolutions) {
-                setStatus(`${result.conflicts.length} conflict(s) — not merged`);
-                return;
+        let result = null;
+        try {
+            result = await api?.mergeLayerCommit?.(layerId, theirCommit, {});
+            if (result?.reason === 'conflicts') {
+                const resolutions = this._askConflictResolutions(result);
+                if (!resolutions) {
+                    setStatus(`${result.conflicts.length} conflict(s) — not merged`);
+                    return;
+                }
+                result = await api?.mergeLayerCommit?.(layerId, theirCommit, { resolutions });
             }
-            result = await api?.mergeLayerCommit?.(layerId, theirCommit, { resolutions });
+        } catch (error) {
+            // A merge can reject rather than resolve — a failed refs write, for
+            // one. Without this the row sits on "Merging…" until the window is
+            // reopened, which reads as a merge still in progress.
+            console.warn('[UI] Layer merge failed:', error);
+            setStatus('Could not merge this history');
+            return;
         }
 
         if (!result?.ok) {
@@ -661,7 +686,7 @@ export class LayerHistoryWindow {
         changes.className = 'glh-commit-changes';
         changes.textContent = '';
         row.appendChild(changes);
-        void this._fillChangeSummary(changes, commit.hash, this._generation);
+        void this._fillChangeSummary(root, changes, commit.hash, root._glhGeneration);
 
         const expanded = root.dataset.expandedCommit === commit.hash;
         const actions = document.createElement('div');
@@ -692,7 +717,7 @@ export class LayerHistoryWindow {
             loading.textContent = 'Comparing…';
             detail.appendChild(loading);
             row.appendChild(detail);
-            void this._fillDiff(root, detail, layerId, refs, commit, this._generation);
+            void this._fillDiff(root, detail, layerId, refs, commit, root._glhGeneration);
         }
         return row;
     }
@@ -716,7 +741,7 @@ export class LayerHistoryWindow {
         } catch (error) {
             console.warn('[UI] Could not diff a layer commit:', error);
         }
-        if (this._destroyed || generation !== this._generation || !target.isConnected) return;
+        if (this._destroyed || generation !== root._glhGeneration || !target.isConnected) return;
 
         target.innerHTML = '';
         if (!diff) {
@@ -911,14 +936,24 @@ export class LayerHistoryWindow {
         this.grid.modules.get('core.ui')?.api?.showNotification?.(message);
     }
 
-    async _fillChangeSummary(target, commitHash, generation) {
+    // A summary that could not be read is not a commit that changed nothing.
+    // Listing commits never reads a tree, so a commit whose tree object is
+    // missing still gets a row; the store reports that as null rather than
+    // throwing, and calling it "no object changes" would state the opposite of
+    // what happened.
+    async _fillChangeSummary(root, target, commitHash, generation) {
         let summary = null;
         try {
             summary = await this.spaces?.api?.summarizeLayerCommit?.(commitHash);
-        } catch {
+        } catch (error) {
+            console.warn('[UI] Could not summarize a layer commit:', error);
+        }
+        if (this._destroyed || generation !== root._glhGeneration || !target.isConnected) return;
+        if (!summary) {
+            target.className = 'glh-commit-changes glh-error';
+            target.textContent = 'Changes unavailable';
             return;
         }
-        if (this._destroyed || generation !== this._generation || !target.isConnected) return;
         target.textContent = summarizeChanges(summary) || 'no object changes';
     }
 
@@ -944,7 +979,19 @@ export class LayerHistoryWindow {
             revert.disabled = true;
             revert.textContent = 'Reverting…';
             try {
-                const ok = await this.spaces?.api?.revertLayerToCommit?.(layerId, commit.hash);
+                const api = this.spaces?.api;
+                let force = false;
+                if (await api?.hasUncommittedLayerChanges?.(layerId)) {
+                    force = globalThis.confirm?.(
+                        'This layer has changes that are not committed. '
+                        + 'Reverting discards them. Continue?'
+                    ) === true;
+                    if (!force) {
+                        revert.textContent = 'Revert';
+                        return;
+                    }
+                }
+                const ok = await api?.revertLayerToCommit?.(layerId, commit.hash, { force });
                 if (!ok) this._notify('Could not revert this layer');
             } catch (error) {
                 console.warn('[UI] Layer revert failed:', error);

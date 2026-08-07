@@ -58,6 +58,7 @@ export function packageManifest({
     head,
     commits = [],
     baseCommit = null,
+    boundaries = [],
     sourceOwnerPublicKey = null,
     sourceLayerId = null,
     exportedAt = 0,
@@ -69,6 +70,10 @@ export function packageManifest({
         head,
         baseCommit,
         commits: [...commits].sort(),
+        // Ancestors the range deliberately stops at. A receiver has to be told
+        // which parents are absent by design; without that, its retention walk
+        // cannot tell an incremental package from a corrupt one.
+        boundaries: [...boundaries].sort(),
         sourceOwnerPublicKey,
         sourceLayerId,
         exportedAt,
@@ -88,6 +93,8 @@ export function normalizePackage(value) {
     if (!manifest.commits.every((hash) => isHistoryHash(hash))) return null;
     if (!manifest.commits.includes(manifest.head)) return null;
     if (manifest.baseCommit !== null && !isHistoryHash(manifest.baseCommit)) return null;
+    const boundaries = Array.isArray(manifest.boundaries) ? manifest.boundaries : [];
+    if (!boundaries.every((hash) => isHistoryHash(hash))) return null;
 
     const objects = {};
     if (!isRecord(value.objects)) return null;
@@ -135,6 +142,7 @@ export function normalizePackage(value) {
         manifest: {
             ...manifest,
             commits: [...manifest.commits].sort(),
+            boundaries: [...boundaries].sort(),
             label: String(manifest.label || '').slice(0, 80)
         },
         objects,

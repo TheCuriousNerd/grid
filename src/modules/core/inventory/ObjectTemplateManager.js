@@ -710,12 +710,17 @@ export class ObjectTemplateManager {
         // Compatibility event for installed modules built against the original
         // Object Template API. Emit exactly once for each mutation.
         this.grid.modules.emit('templates:changed', {});
+        // Snapshot before the save awaits: `changed` is the live library
+        // object, and a second un-awaited edit landing during the write would
+        // otherwise be recorded as part of this revision — leaving the
+        // revision it belongs to with no commit at all.
+        const recorded = changed?.id ? cloneJSON(changed) : null;
         await this._save();
         // Durable history, recorded after the definition reaches its final
         // state and after it is saved. The twenty-snapshot ring is written by
         // recordPrefabRevision as before and remains the rollback projection.
-        if (changed?.id && this.history) {
-            await this.history.record(changed, message);
+        if (recorded && this.history) {
+            await this.history.record(recorded, message);
         }
     }
 
@@ -1432,8 +1437,14 @@ export class ObjectTemplateManager {
         this.templates.splice(index, 1);
         await this._changed();
         // Forgetting the refs is what lets a deleted Prefab's history objects
-        // become collectible; anything another definition shares stays.
-        await this.history?.drop?.(id);
+        // become collectible; anything another definition shares stays. The
+        // Prefab is already gone by now, so a refs write that fails is a
+        // retention leak to log, not a deletion to report as failed.
+        try {
+            await this.history?.drop?.(id);
+        } catch (error) {
+            console.warn(`[Prefabs] Could not drop ${id} history:`, error);
+        }
         return true;
     }
 
@@ -2295,18 +2306,26 @@ export class ObjectTemplateManager {
             await this.reconcileDefinitionInstances(definitionId, { overridesByInstance });
         }
         const afterById = new Map([...beforeById.keys()].map((id) => [id, cloneJSON(this.get(id))]));
-        const restoreDefinitions = async (snapshots) => {
+        const restoreDefinitions = async (snapshots, message) => {
             for (const [id, snapshot] of snapshots) {
                 const index = this.templates.findIndex((item) => item.id === id);
                 if (index >= 0) this.templates[index] = normalizePrefabDefinition(snapshot);
             }
             await this._changed();
+            // Undo moves a definition's revision counter backwards, so without
+            // its own commit the durable head would still describe the state
+            // that was just undone, and the next unrelated edit's diff would
+            // claim these changes as its own.
+            for (const id of snapshots.keys()) {
+                const restored = this.get(id);
+                if (restored) await this.history?.record?.(restored, message);
+            }
             for (const id of snapshots.keys()) await this.reconcileDefinitionInstances(id);
         };
         this.grid.modules.get('core.ui')?.api?.registerUndo?.({
             label: 'apply prefab override',
-            undo: () => restoreDefinitions(beforeById),
-            redo: () => restoreDefinitions(afterById)
+            undo: () => restoreDefinitions(beforeById, 'Undid instance overrides'),
+            redo: () => restoreDefinitions(afterById, 'Reapplied instance overrides')
         });
         return true;
     }

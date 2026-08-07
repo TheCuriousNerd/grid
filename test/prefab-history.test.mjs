@@ -85,6 +85,12 @@ function createHarness({ currentUserKey = OWNER_KEY } = {}) {
             readFile: async (name) => (documents.has(name)
                 ? structuredClone(documents.get(name))
                 : null),
+            // Storage reports whether a null came from an absent document or a
+            // read that failed; the refs store refuses to write without it.
+            readFileResult: async (name) => ({
+                ok: true,
+                content: documents.has(name) ? structuredClone(documents.get(name)) : null
+            }),
             saveFile: async (name, value) => {
                 documents.set(name, structuredClone(value));
                 return { success: true };
@@ -514,3 +520,57 @@ test('Prefab history survives a core.inventory hot reload without re-reading sto
         assert.equal(replacement.getRefs(created.id).head, head);
         assert.equal(replacement.unreadable, false);
     });
+
+test('an editable copy gets its own root, not the publisher\'s commit as its head', async () => {
+    const author = await createManager();
+    const created = await author.manager.createFromEntity(sourceEntity());
+    await promoteToGraph(author.manager, created.id);
+    const envelope = await author.history.exportPackage(created.id);
+
+    const receiver = await createManager(createHarness({ currentUserKey: OTHER_KEY }));
+    const imported = await receiver.history.importPackage(
+        JSON.parse(JSON.stringify(envelope))
+    );
+    const adopted = await receiver.history.adoptImported(imported.head, { editable: true });
+
+    const refs = receiver.history.getRefs(adopted.definitionId);
+    assert.notEqual(refs.head, imported.head,
+        'a fork has its own id and author, so the published commit does not describe it');
+    assert.equal(refs.upstream.commit, imported.head, 'but the lineage still points at it');
+
+    const head = await receiver.history.readCommit(refs.head);
+    assert.equal(head.authorPublicKey, OTHER_KEY, 'the fork\'s own history is ours');
+    const stored = await receiver.history.definitionAt(refs.head);
+    assert.equal(stored.id, adopted.definitionId,
+        'and reverting to it restores this Prefab, not the one it was copied from');
+});
+
+test('undoing an applied override records its own commit', async () => {
+    const { manager, history } = await createManager();
+    const created = await manager.createFromEntity(sourceEntity());
+    await promoteToGraph(manager, created.id, 'Lamp');
+    const before = (await history.listCommits(created.id)).length;
+
+    // The undo/redo closure the apply path registers, invoked directly: a
+    // definition restored by undo must not leave the durable head describing
+    // the state that was just undone.
+    const definition = manager.get(created.id);
+    const snapshots = new Map([[created.id, structuredClone(definition)]]);
+    await manager.reviseDefinition(created.id, [
+        { nodeId: 'node-1', path: ['data', 'name'], value: 'Changed' }
+    ]);
+
+    const restore = async (message) => {
+        const index = manager.templates.findIndex((item) => item.id === created.id);
+        manager.templates[index] = normalizePrefabDefinition(snapshots.get(created.id));
+        await manager._changed();
+        const restored = manager.get(created.id);
+        await manager.history?.record?.(restored, message);
+    };
+    await restore('Undid instance overrides');
+
+    const commits = await history.listCommits(created.id);
+    assert.equal(commits.length, before + 2, 'the revision and its undo are both recorded');
+    assert.equal(commits[0].message, 'Undid instance overrides');
+    assert.equal((await history.definitionAt(commits[0].hash)).name, 'Lamp');
+});
