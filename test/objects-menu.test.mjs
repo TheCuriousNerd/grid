@@ -5016,11 +5016,14 @@ test('object rows expose a leading movement padlock that uses the shared commit 
     const firstLock = firstRow.querySelector('.objects-menu-row-lock');
     const secondLock = second.querySelector('.objects-menu-row-lock');
 
-    assert.equal(firstRow.children[0], firstLock,
-        'the padlock is the first row control');
-    assert.equal(firstRow.children[1].className, 'objects-menu-row-expander-spacer',
+    assert.equal(
+        firstRow.children[0].classList.contains('objects-menu-row-visibility'), true,
+        'the eye sits left of the padlock');
+    assert.equal(firstRow.children[1], firstLock,
+        'the padlock follows the eye');
+    assert.equal(firstRow.children[2].className, 'objects-menu-row-expander-spacer',
         'a disclosure slot follows the padlock for stable row alignment');
-    assert.equal(firstRow.children[2].classList.contains('objects-menu-row-icon'), true,
+    assert.equal(firstRow.children[3].classList.contains('objects-menu-row-icon'), true,
         'the type icon follows the disclosure slot');
     assert.equal(firstLock.dataset.locked, 'false');
     assert.equal(firstLock.getAttribute('aria-pressed'), 'false');
@@ -5079,6 +5082,112 @@ test('movement padlocks expose state without bypassing modify permissions', (t) 
 
     lock.dispatch('click');
     assert.equal(object.data.movementLocked, true);
+    assert.equal(commits, 0);
+});
+
+test('object rows hide and show through an eye left of the padlock', async (t) => {
+    const object = makeEntity('hide-from-list', 'core:cube', {
+        name: 'Hide from list',
+        owner: 'local-user'
+    });
+    const meshless = makeEntity('meshless-row', 'core:cube', { name: 'Meshless' });
+    delete meshless.mesh;
+    const harness = createHarness(t, {
+        entities: [object, meshless],
+        activeIds: [object.id, meshless.id]
+    });
+    harness.modulesById.get('core.entities').api.get = (id) =>
+        harness.state.entities.find((entity) => entity.id === id) || null;
+    const commits = [];
+    harness.modulesById.get('core.spaces').api.commitEntityTransform = (id) => {
+        commits.push(id);
+    };
+    const interactions = new WorldInteractions(harness.grid, harness.windowManager);
+    harness.modulesById.get('core.ui').worldInteractions = interactions;
+
+    const first = harness.menu._buildOptions().content;
+    const second = harness.menu._buildOptions().content;
+    harness.document.body.append(first, second);
+    const rowFor = (root, id) => root.querySelectorAll('.objects-menu-row')
+        .find((row) => row.dataset.entityId === id);
+    const objectRow = rowFor(first, object.id);
+    const firstEye = objectRow.querySelector('.objects-menu-row-visibility');
+    const secondEye = rowFor(second, object.id)
+        .querySelector('.objects-menu-row-visibility');
+
+    assert.equal(objectRow.children[0], firstEye,
+        'the eye is the first row control');
+    assert.equal(objectRow.children[1].classList.contains('objects-menu-row-lock'), true,
+        'the padlock sits immediately right of the eye');
+    assert.equal(
+        rowFor(first, meshless.id).children[0].className,
+        'objects-menu-row-visibility-spacer',
+        'rows with nothing in the scene keep the slot without a control'
+    );
+    assert.equal(firstEye.dataset.hidden, 'false');
+    assert.equal(firstEye.getAttribute('aria-pressed'), 'false');
+    assert.equal(firstEye.getAttribute('aria-label'), 'Hide Hide from list');
+
+    firstEye.dispatch('click');
+    assert.equal(object.data.visible, false);
+    assert.equal(object.mesh.visible, false, 'the mesh follows the authored flag');
+    assert.deepEqual(commits, [object.id]);
+    assert.equal(firstEye.dataset.hidden, 'true');
+    assert.equal(secondEye.dataset.hidden, 'true',
+        'desktop and placed copies update together');
+    assert.equal(firstEye.getAttribute('aria-label'), 'Show Hide from list');
+    assert.equal(interactions.history.undoStack.length, 1,
+        'hiding from the list is undoable like every other shared toggle');
+
+    await interactions.history.undo();
+    assert.equal(object.data.visible, undefined,
+        'undo restores the implicit default rather than writing it out');
+    assert.equal(object.mesh.visible, true);
+
+    firstEye.focus();
+    harness.grid.modules.emit('entity:changed', {
+        id: object.id,
+        entity: object,
+        reason: 'remote-transform'
+    });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    const refreshedEye = rowFor(first, object.id)
+        .querySelector('.objects-menu-row-visibility');
+    assert.notEqual(refreshedEye, firstEye);
+    assert.equal(refreshedEye.dataset.hidden, 'false');
+    assert.equal(harness.document.activeElement, refreshedEye,
+        'a peer-driven refresh preserves focus on the eye');
+});
+
+test('visibility eyes expose state without bypassing modify permissions', (t) => {
+    const object = makeEntity('read-only-visibility', 'core:cube', {
+        name: 'Read-only visibility',
+        owner: 'remote-user',
+        visible: false
+    });
+    object.data.visible = false;
+    const harness = createHarness(t, {
+        entities: [object],
+        activeIds: [object.id]
+    });
+    let commits = 0;
+    harness.modulesById.get('core.spaces').api.commitEntityTransform = () => { commits++; };
+    harness.modulesById.set('core.permissions', {
+        api: { can: () => false }
+    });
+    const interactions = new WorldInteractions(harness.grid, harness.windowManager);
+    harness.modulesById.get('core.ui').worldInteractions = interactions;
+
+    const root = harness.menu._buildOptions().content;
+    harness.document.body.appendChild(root);
+    const eye = root.querySelector('.objects-menu-row-visibility');
+    assert.equal(eye.dataset.hidden, 'true');
+    assert.equal(eye.disabled, true);
+    assert.match(eye.title, /do not have permission/);
+
+    eye.dispatch('click');
+    assert.equal(object.data.visible, false);
     assert.equal(commits, 0);
 });
 
