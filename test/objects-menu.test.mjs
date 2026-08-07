@@ -5115,6 +5115,11 @@ test('object rows hide and show through an eye left of the padlock', async (t) =
     const secondEye = rowFor(second, object.id)
         .querySelector('.objects-menu-row-visibility');
 
+    assert.match(
+        harness.document.getElementById('objects-menu-styles').textContent,
+        /grid-template-columns:\s*20px 20px 16px 22px minmax\(0, 1fr\) auto 22px/,
+        'the new leading eye has its own grid track'
+    );
     assert.equal(objectRow.children[0], firstEye,
         'the eye is the first row control');
     assert.equal(objectRow.children[1].classList.contains('objects-menu-row-lock'), true,
