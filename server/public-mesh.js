@@ -440,11 +440,29 @@ export class PublicMeshManager {
 
     async stopListener() {
         const server = this.listener;
+        const wss = this.listenerWss;
         this.listener = null;
         this.listenerWss = null;
         this.listenerFingerprint = null;
         this.listenerConfig = { enabled: false, port: null };
         if (!server) return;
+
+        // A socket that upgraded but has not finished the handshake is in
+        // neither pendingAdmissions nor authenticatedByKey, and an upgraded
+        // socket is no longer tracked by the HTTP server — so neither
+        // stop()'s sweeps nor closeAllConnections() reach it, and it would
+        // outlive this call until its own handshake timeout. The WebSocket
+        // server is the only thing that still knows about it.
+        if (wss) {
+            for (const client of wss.clients) {
+                try { client.terminate(); } catch { /* already gone */ }
+            }
+            await new Promise((resolve) => {
+                try { wss.close(() => resolve()); } catch { resolve(); }
+                setTimeout(resolve, 500).unref?.();
+            });
+        }
+
         await new Promise((resolve) => {
             try { server.close(() => resolve()); } catch { resolve(); }
             // Close cannot finish while sockets hold the server open.

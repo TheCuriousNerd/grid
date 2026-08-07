@@ -882,6 +882,7 @@ async function startServerLocked(
     let machineId = null;
     let p2pManager = null;
     let serverIdentity = null;
+    let serverIdentityError = null;
     let publicMesh = null;
     app.get('/api/network/identity', (req, res) => {
         if (!directPeerIdentityRequestAllowed(req)) {
@@ -1014,7 +1015,11 @@ async function startServerLocked(
             return res.status(403).json({ error: 'Local Grid access only' });
         }
         if (!serverIdentity) {
-            return res.status(503).json({ error: 'Server identity is unavailable' });
+            return res.status(503).json({
+                error: serverIdentityError
+                    ? `Server identity is unavailable: ${serverIdentityError}`
+                    : 'Server identity is unavailable'
+            });
         }
         res.set('Cache-Control', 'no-store');
         return res.json({
@@ -4461,7 +4466,14 @@ async function startServerLocked(
         serverIdentity = await ServerIdentityService.load(DATA_DIR, { machineId });
         console.log(`[Identity] Server identity ${serverIdentity.fingerprint.slice(0, 16)}…`);
     } catch (error) {
+        // The LAN server keeps running: a damaged identity file is no reason
+        // to take away local Grid. But a silently degraded server is its own
+        // failure — public peers simply cannot connect and nothing says why —
+        // so the reason is kept and reported through /api/server-identity
+        // rather than living only in a startup log line.
+        serverIdentityError = error.message;
         console.error(`[Identity] Server identity unavailable: ${error.message}`);
+        console.error('[Identity] Ownership and public peer connections are disabled until this is resolved.');
     }
 
     let shuttingDown = false;

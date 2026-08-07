@@ -114,6 +114,62 @@ test('a corrupt key file fails loudly instead of minting a new identity', async 
     assert.ok(service.publicKeyHex);
 });
 
+// The difference between "no identity file" and "an identity file I cannot
+// read" is the difference between a first run and a catastrophe: treating a
+// truncated file as absent mints a brand-new server key and strands every
+// peer that pinned the old one. Nothing recovers from that, so it must abort.
+test('a corrupt identity file aborts instead of minting a new identity', async (t) => {
+    const dir = tempDir(t);
+    const first = await ServerIdentityService.load(dir, { machineId: 'm1' });
+    const original = first.publicKeyHex;
+    const keyFile = path.join(dir, 'server_identity', 'identity.json');
+
+    for (const damage of [
+        '',                                   // truncated to nothing
+        '{"publicKeyHex": "04aaa',            // truncated mid-write
+        'not json at all',
+        '\u0000\u0000\u0000'
+    ]) {
+        fs.writeFileSync(keyFile, damage);
+        await assert.rejects(
+            ServerIdentityService.load(dir, { machineId: 'm1' }),
+            (error) => {
+                assert.match(error.message, /Corrupt server state file|Malformed server identity/);
+                return true;
+            },
+            `writing ${JSON.stringify(damage.slice(0, 12))} must abort, not regenerate`
+        );
+        // And the file is left alone for the operator to restore.
+        assert.equal(fs.readFileSync(keyFile, 'utf-8'), damage);
+    }
+
+    // A genuinely absent file is still a first run, which is the distinction
+    // the whole fix rests on.
+    fs.rmSync(keyFile);
+    const fresh = await ServerIdentityService.load(dir, { machineId: 'm1' });
+    assert.notEqual(fresh.publicKeyHex, original,
+        'a missing file legitimately starts a new identity');
+});
+
+test('recoverable state files degrade instead of aborting', async (t) => {
+    const dir = tempDir(t);
+    const service = await ServerIdentityService.load(dir, { machineId: 'm1' });
+    const owner = await createProfile();
+    await claimServer(service, owner);
+    const identityKey = service.publicKeyHex;
+
+    // A damaged claim, invite, or trust file is recoverable — re-claim,
+    // re-issue, re-block — so refusing to boot over one would be the worse
+    // failure. The identity itself is the only unrecoverable file.
+    for (const name of ['ownership.json', 'invites.json', 'trust.json']) {
+        fs.writeFileSync(path.join(dir, 'server_identity', name), '{ broken');
+    }
+    const reloaded = await ServerIdentityService.load(dir, { machineId: 'm1' });
+    assert.equal(reloaded.publicKeyHex, identityKey, 'the identity survives');
+    assert.equal(reloaded.activeClaim, null, 'the unreadable claim is dropped, not guessed');
+    assert.equal(reloaded.describe().claimState, 'unclaimed');
+});
+
 test('claims a server for a profile and verifies as a remote peer would', async (t) => {
     const service = await ServerIdentityService.load(tempDir(t), { machineId: 'm1' });
     const owner = await createProfile();

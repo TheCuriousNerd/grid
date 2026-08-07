@@ -3,11 +3,13 @@ import test from 'node:test';
 
 import {
     TRUST_STATES,
+    findServerPin,
     buildServerPin,
     evaluateServerTrust,
     formatFingerprint,
     formatOwnerKey,
     isAutomaticTrustState,
+    looksPrivateLiteral,
     isHardStopTrustState,
     parsePairingInvite,
     updateServerPin
@@ -293,4 +295,123 @@ test('parses well-formed pairing invites and rejects malformed ones', () => {
     assert.equal(parsePairingInvite('grid://connect?host=a&token=has spaces and more'), null);
     assert.equal(parsePairingInvite(''), null);
     assert.equal(parsePairingInvite(null), null);
+});
+
+// A pin is keyed by the identity that was current when it was made. After a
+// rotation the server presents a NEW key plus the signed links proving the
+// old one authorised it — so a lookup by the new key alone would report a
+// server the user has trusted for months as unrecognized, which is exactly
+// what the rotation chain exists to prevent.
+test('a pin is found through a verified rotation chain', () => {
+    const OLD = `04${'a'.repeat(128)}`;
+    const MID = `04${'b'.repeat(128)}`;
+    const NEW = `04${'c'.repeat(128)}`;
+    const pin = buildServerPin({ ...summary(), serverPublicKey: OLD });
+
+    // Direct hit still works.
+    assert.equal(findServerPin([pin], { serverPublicKey: OLD }), pin);
+
+    // One rotation.
+    assert.equal(
+        findServerPin([pin], {
+            serverPublicKey: MID,
+            rotations: [{ oldServerPublicKey: OLD, newServerPublicKey: MID }]
+        }),
+        pin);
+
+    // Two rotations, pin at the very start.
+    assert.equal(
+        findServerPin([pin], {
+            serverPublicKey: NEW,
+            rotations: [
+                { oldServerPublicKey: OLD, newServerPublicKey: MID },
+                { oldServerPublicKey: MID, newServerPublicKey: NEW }
+            ]
+        }),
+        pin);
+
+    // A pin mid-chain resolves too.
+    const midPin = buildServerPin({ ...summary(), serverPublicKey: MID });
+    assert.equal(
+        findServerPin([midPin], {
+            serverPublicKey: NEW,
+            rotations: [
+                { oldServerPublicKey: OLD, newServerPublicKey: MID },
+                { oldServerPublicKey: MID, newServerPublicKey: NEW }
+            ]
+        }),
+        midPin);
+});
+
+test('an unrelated key is never resolved by a rotation chain', () => {
+    const OLD = `04${'a'.repeat(128)}`;
+    const NEW = `04${'c'.repeat(128)}`;
+    const STRANGER = `04${'d'.repeat(128)}`;
+    const pin = buildServerPin({ ...summary(), serverPublicKey: STRANGER });
+    assert.equal(
+        findServerPin([pin], {
+            serverPublicKey: NEW,
+            rotations: [{ oldServerPublicKey: OLD, newServerPublicKey: NEW }]
+        }),
+        null);
+
+    // No chain, no match, and malformed input is simply a miss.
+    assert.equal(findServerPin([pin], { serverPublicKey: NEW }), null);
+    assert.equal(findServerPin([pin], { serverPublicKey: NEW, rotations: 'nope' }), null);
+    assert.equal(findServerPin(null, { serverPublicKey: NEW }), null);
+    assert.equal(findServerPin([pin], null), null);
+});
+
+test('a cyclic rotation chain terminates instead of hanging', () => {
+    const A = `04${'a'.repeat(128)}`;
+    const B = `04${'b'.repeat(128)}`;
+    const pin = buildServerPin({ ...summary(), serverPublicKey: A });
+    // A -> B -> A. Nothing leads to the presented key, so this must simply
+    // return null rather than loop.
+    assert.equal(
+        findServerPin([pin], {
+            serverPublicKey: `04${'f'.repeat(128)}`,
+            rotations: [
+                { oldServerPublicKey: A, newServerPublicKey: B },
+                { oldServerPublicKey: B, newServerPublicKey: A }
+            ]
+        }),
+        null);
+});
+
+test('looksPrivateLiteral routes only genuine private literals to the LAN path', () => {
+    for (const address of [
+        '127.0.0.1', '10.0.0.1', '192.168.1.1', '172.16.0.1', '172.31.255.255',
+        '100.64.0.1', '169.254.1.1', '[::1]', '[fd7a:115c::1]', '[fe80::1]',
+        '192.168.1.1:312', '[fd00::1]:4312'
+    ]) {
+        assert.equal(looksPrivateLiteral(address), true, `${address} is private`);
+    }
+    for (const address of [
+        '8.8.8.8', '172.32.0.1', '100.128.0.1', 'grid.example.com',
+        '[2606:4700::1111]', 'grid.example.com:4312',
+        // Not addresses at all: calling these private would send them down the
+        // LAN path to fail with an unrelated message.
+        '192.168.999.999', '10.0.0.256', '999.999.999.999', '192.168.1'
+    ]) {
+        assert.equal(looksPrivateLiteral(address), false, `${address} is not a private literal`);
+    }
+});
+
+test('pairing invites accept exactly one shape and reject paths', () => {
+    const key = 'a'.repeat(64);
+    assert.ok(parsePairingInvite(`grid://connect?host=203.0.113.20&key=${key}`));
+
+    // Anything but the exact `grid://connect?` prefix is refused. The literal
+    // prefix check is the real gate here — the hostname/path checks inside
+    // are belt and braces for anyone who loosens it later.
+    for (const link of [
+        `grid://connect/anything?host=203.0.113.20&key=${key}`,
+        `grid://connect/?host=203.0.113.20&key=${key}`,
+        'grid://elsewhere?host=203.0.113.20',
+        'grid://connect#host=203.0.113.20',
+        'GRID://connect?host=203.0.113.20'
+    ]) {
+        assert.equal(parsePairingInvite(link), null, `${link} must be refused`);
+    }
 });
