@@ -81,11 +81,28 @@ class FakeElement {
         this.append(...nodes);
     }
 
+    insertBefore(node, reference) {
+        if (node === reference) return node;
+        if (!reference) return this.appendChild(node);
+        const index = this.children.indexOf(reference);
+        if (index < 0) return this.appendChild(node);
+        if (node.parentNode) node.parentNode.removeChild(node);
+        this.children.splice(this.children.indexOf(reference), 0, node);
+        node.parentNode = this;
+        return node;
+    }
+
     removeChild(node) {
         const index = this.children.indexOf(node);
         if (index >= 0) this.children.splice(index, 1);
         node.parentNode = null;
         return node;
+    }
+
+    get nextSibling() {
+        const siblings = this.parentNode?.children;
+        if (!siblings) return null;
+        return siblings[siblings.indexOf(this) + 1] || null;
     }
 
     remove() {
@@ -1339,6 +1356,276 @@ test('minimized boxes share layout and each close button closes only its window'
     second.minimizedEl.children[1].dispatch('click');
     assert.equal(manager.windows.size, 0);
     assert.equal(manager.minimizedDock, null);
+});
+
+// The bottom row is laid out by flex in a real browser. These tests stand in
+// for that layout: every docked box (and the drop gap, which borrows a box's
+// width) takes its place in reading order from the dock's left inset, so the
+// rects the drag reads answer the same way the browser's would.
+function layoutMinimizedRow(manager, { top = 672, height = 36, inset = 12, gap = 8 } = {}) {
+    const rectFor = (node) => {
+        let left = inset;
+        for (const child of manager.minimizedDock?.children || []) {
+            if (child.classList.contains('grid-window-minimized--free')) continue;
+            const width = Number.parseFloat(child.style.width) || 220;
+            if (child === node) {
+                return { left, right: left + width, width, top, bottom: top + height, height };
+            }
+            left += width + gap;
+        }
+        return null;
+    };
+    manager.minimizedDock.getBoundingClientRect = () => ({
+        left: inset, right: 1280 - inset, width: 1280 - inset * 2, top, bottom: top + height, height
+    });
+    for (const child of manager.minimizedDock.children) {
+        child.getBoundingClientRect = () => rectFor(child);
+    }
+    return rectFor;
+}
+
+function captureWindowListeners() {
+    const listeners = new Map();
+    window.addEventListener = (type, listener) => {
+        if (!listeners.has(type)) listeners.set(type, new Set());
+        listeners.get(type).add(listener);
+    };
+    window.removeEventListener = (type, listener) => listeners.get(type)?.delete(listener);
+    return {
+        count: (type) => listeners.get(type)?.size || 0,
+        dispatch: (type, event) => {
+            for (const listener of [...(listeners.get(type) || [])]) listener(event);
+        }
+    };
+}
+
+function mouseAt(clientX, clientY, overrides = {}) {
+    return {
+        button: 0,
+        clientX,
+        clientY,
+        preventDefault() {},
+        stopPropagation() {},
+        ...overrides
+    };
+}
+
+const minimizedTitles = (manager) => manager.minimizedDock.children
+    .filter((child) => child.classList.contains('grid-window-minimized'))
+    .map((child) => child.children[0].textContent);
+
+test('dragging a minimized box within the bottom row reorders it', (t) => {
+    const { document, manager } = createHarness(t);
+    const windows = ['First', 'Second', 'Third'].map((title) => manager.create({ title }));
+    for (const win of windows) win.minimize();
+    layoutMinimizedRow(manager);
+    const events = captureWindowListeners();
+
+    const third = windows[2];
+    // Grabbed 10px into the third box, which starts at 12 + 2 * (220 + 8).
+    third.minimizedEl.dispatch('mousedown', mouseAt(478, 690, {
+        target: third.minimizedEl.children[0]
+    }));
+    events.dispatch('mousemove', mouseAt(480, 690));
+    assert.equal(third.minimizedEl.classList.contains('grid-window-minimized--dragging'), false,
+        'a press that has not outrun a click must not become a drag');
+
+    events.dispatch('mousemove', mouseAt(100, 688));
+    assert.equal(third.minimizedEl.classList.contains('grid-window-minimized--dragging'), true);
+    assert.equal(third.minimizedEl.style.left, '90px', 'the box keeps the point that was grabbed');
+    assert.equal(
+        document.body.children.filter((c) => c.className === 'grid-window-drag-shield').length,
+        1,
+        'a top-level shield owns the rest of the gesture, so no browser guest can take it'
+    );
+    const slot = manager.minimizedDock.children
+        .find((child) => child.className === 'grid-window-minimized-slot');
+    assert.ok(slot, 'a gap shows where the box would land');
+    assert.equal(manager.minimizedDock.children.indexOf(slot), 0);
+    assert.equal(slot.style.width, '220px');
+
+    events.dispatch('mouseup', mouseAt(100, 688));
+
+    assert.deepEqual(minimizedTitles(manager), ['Third', 'First', 'Second']);
+    assert.equal(manager.minimizedDock.children.length, 3, 'the drop gap is cleaned up');
+    assert.equal(
+        document.body.children.some((c) => c.className === 'grid-window-drag-shield'),
+        false,
+        'and the shield goes with the gesture'
+    );
+    assert.equal(third.minimizedEl.classList.contains('grid-window-minimized--free'), false);
+    assert.equal(third.minimizedEl.style.left, '', 'a re-docked box is positioned by the row again');
+    assert.equal(third.minimized, true, 'a reorder must not restore the window');
+    assert.equal(events.count('mousemove'), 0);
+    assert.equal(events.count('mouseup'), 0);
+
+    // The browser reports a click after the release, because press and release
+    // both landed on the box. That click is the drag's, not the user's.
+    third.minimizedEl.children[0].dispatch('click');
+    assert.equal(third.minimized, true);
+    third.minimizedEl.children[0].dispatch('click');
+    assert.equal(third.minimized, false, 'the next click still restores');
+});
+
+test('a minimized box dragged off the bottom bar stays where it was dropped', (t) => {
+    const { manager } = createHarness(t);
+    const win = manager.create({ title: 'Parked' });
+    win.minimize();
+    layoutMinimizedRow(manager);
+    const events = captureWindowListeners();
+
+    win.minimizedEl.dispatch('mousedown', mouseAt(100, 690, {
+        target: win.minimizedEl.children[0]
+    }));
+    events.dispatch('mousemove', mouseAt(400, 300));
+    assert.equal(
+        manager.minimizedDock.children.some((c) => c.className === 'grid-window-minimized-slot'),
+        false,
+        'no drop gap is held open while the box is away from the row'
+    );
+    events.dispatch('mouseup', mouseAt(400, 300));
+
+    assert.equal(win.minimizedEl.classList.contains('grid-window-minimized--free'), true);
+    assert.equal(win.minimizedEl.classList.contains('grid-window-minimized--dragging'), false);
+    assert.deepEqual(win.minimizedFreePosition, { x: 312, y: 282 });
+    assert.equal(win.minimizedEl.style.left, '312px');
+    assert.equal(win.minimizedEl.style.top, '282px');
+    assert.equal(win.minimized, true);
+
+    // Restoring and minimizing again returns the box to where it was parked
+    // rather than silently rejoining the row.
+    win.restore();
+    win.minimize();
+    assert.equal(win.minimizedEl.classList.contains('grid-window-minimized--free'), true);
+    assert.equal(win.minimizedEl.style.left, '312px');
+    assert.equal(win.minimizedEl.style.top, '282px');
+
+    // A viewport that shrinks past the box clamps it back into view, exactly
+    // as it does for an ordinary desktop window.
+    window.innerHeight = 200;
+    manager._onResize();
+    assert.equal(win.minimizedEl.style.top, '152px');
+    window.innerHeight = 720;
+
+    win.close();
+    assert.equal(manager.minimizedDock, null, 'a parked box is still the dock’s last child');
+});
+
+test('a parked minimized box dragged back onto the bottom bar rejoins the row', (t) => {
+    const { manager } = createHarness(t);
+    const first = manager.create({ title: 'First' });
+    const parked = manager.create({ title: 'Parked' });
+    first.minimize();
+    parked.minimize();
+    layoutMinimizedRow(manager);
+    const events = captureWindowListeners();
+
+    parked.minimizedEl.dispatch('mousedown', mouseAt(250, 690, {
+        target: parked.minimizedEl.children[0]
+    }));
+    events.dispatch('mousemove', mouseAt(600, 200));
+    events.dispatch('mouseup', mouseAt(600, 200));
+    assert.equal(parked.minimizedFreePosition?.x, 590);
+
+    parked.minimizedEl.dispatch('mousedown', mouseAt(600, 210, {
+        target: parked.minimizedEl.children[0]
+    }));
+    // Released over the row, ahead of the box that stayed docked.
+    events.dispatch('mousemove', mouseAt(60, 700));
+    events.dispatch('mouseup', mouseAt(60, 700));
+
+    assert.equal(parked.minimizedFreePosition, null);
+    assert.equal(parked.minimizedEl.classList.contains('grid-window-minimized--free'), false);
+    assert.equal(parked.minimizedEl.style.left, '');
+    assert.equal(parked.minimizedEl.style.width, '');
+    assert.deepEqual(minimizedTitles(manager), ['Parked', 'First']);
+    assert.equal(manager.minimizedDock.children.length, 2);
+});
+
+test('a minimized box press that belongs to its close button never becomes a drag', (t) => {
+    const { manager } = createHarness(t);
+    const win = manager.create({ title: 'Closable' });
+    win.minimize();
+    layoutMinimizedRow(manager);
+    const events = captureWindowListeners();
+    const [restoreBtn, closeBtn] = win.minimizedEl.children;
+
+    win.minimizedEl.dispatch('mousedown', mouseAt(220, 690, { target: closeBtn.children[0] }));
+    assert.equal(events.count('mousemove'), 0, 'the close control owns its own press');
+
+    // A drag released off the box never produces the click it armed. The next
+    // press has to disarm it, or that stale suppression eats a real close.
+    win.minimizedEl.dispatch('mousedown', mouseAt(100, 690, { target: restoreBtn }));
+    events.dispatch('mousemove', mouseAt(400, 300));
+    events.dispatch('mouseup', mouseAt(400, 300));
+    assert.equal(win.minimizedDragMoved, true);
+    win.minimizedEl.dispatch('mousedown', mouseAt(500, 300, { target: closeBtn.children[0] }));
+    closeBtn.dispatch('click');
+    assert.equal(manager.windows.has(win), false, 'the close still closes its window');
+
+    const reopened = manager.create({ title: 'Clickable' });
+    reopened.minimize();
+    layoutMinimizedRow(manager);
+    const restoreAgain = reopened.minimizedEl.children[0];
+
+    reopened.minimizedEl.dispatch('mousedown', mouseAt(100, 690, { target: restoreAgain }));
+    assert.equal(events.count('mousemove'), 1);
+    events.dispatch('mouseup', mouseAt(100, 690));
+    assert.equal(events.count('mousemove'), 0);
+    assert.equal(reopened.minimizedEl.classList.contains('grid-window-minimized--free'), false,
+        'a press with no motion leaves the box in the row');
+
+    restoreAgain.dispatch('click');
+    assert.equal(reopened.minimized, false, 'and its click still restores the window');
+});
+
+test('a minimized-box drag abandoned outside the app ends where it was left', (t) => {
+    const { document, manager } = createHarness(t);
+    const win = manager.create({ title: 'Abandoned' });
+    win.minimize();
+    layoutMinimizedRow(manager);
+    const events = captureWindowListeners();
+
+    win.minimizedEl.dispatch('mousedown', mouseAt(100, 690, {
+        target: win.minimizedEl.children[0]
+    }));
+    events.dispatch('mousemove', mouseAt(520, 260));
+    events.dispatch('blur', {});
+
+    assert.deepEqual(win.minimizedFreePosition, { x: 432, y: 242 });
+    assert.equal(win.minimizedEl.classList.contains('grid-window-minimized--dragging'), false);
+    assert.equal(
+        document.body.children.some((c) => c.className === 'grid-window-drag-shield'),
+        false,
+        'an abandoned gesture must not leave a shield over the whole UI'
+    );
+    assert.equal(events.count('mousemove'), 0);
+    assert.equal(manager.minimizedDrag, null);
+});
+
+test('closing a window mid-drag ends the gesture with it', (t) => {
+    const { manager } = createHarness(t);
+    const first = manager.create({ title: 'First' });
+    const dragged = manager.create({ title: 'Dragged' });
+    first.minimize();
+    dragged.minimize();
+    layoutMinimizedRow(manager);
+    const events = captureWindowListeners();
+
+    dragged.minimizedEl.dispatch('mousedown', mouseAt(250, 690, {
+        target: dragged.minimizedEl.children[0]
+    }));
+    events.dispatch('mousemove', mouseAt(60, 700));
+    assert.ok(manager.minimizedDock.children.some((c) => c.className === 'grid-window-minimized-slot'));
+
+    dragged.close();
+
+    assert.equal(manager.windows.has(dragged), false);
+    assert.equal(manager.minimizedDrag, null);
+    assert.equal(events.count('mousemove'), 0, 'no listener outlives the box it moved');
+    assert.equal(events.count('mouseup'), 0);
+    assert.deepEqual(minimizedTitles(manager), ['First']);
+    assert.equal(manager.minimizedDock.children.length, 1, 'the drop gap goes with it');
 });
 
 test('activating an existing minimized window restores and raises it', (t) => {
