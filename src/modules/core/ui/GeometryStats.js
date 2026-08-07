@@ -33,18 +33,33 @@ function isPickProxy(materials) {
     return materials.length > 0 && materials.every((material) => material.visible === false);
 }
 
-function drawnElementCount(geometry) {
+function drawnElementRange(geometry) {
     const available = geometry.index
         ? geometry.index.count
         : (geometry.attributes?.position?.count || 0);
+    const requestedStart = Number(geometry.drawRange?.start);
+    const start = Math.min(available, Math.max(0,
+        Number.isFinite(requestedStart) ? Math.trunc(requestedStart) : 0));
     // drawRange defaults to Infinity, so a finite count is an authored limit.
-    const range = Number(geometry.drawRange?.count);
-    return Number.isFinite(range) ? Math.min(available, Math.max(0, range)) : available;
+    const requestedCount = Number(geometry.drawRange?.count);
+    const count = Number.isFinite(requestedCount)
+        ? Math.min(available - start, Math.max(0, Math.trunc(requestedCount)))
+        : available - start;
+    return { start, count };
 }
 
 function triangleCount(object, geometry) {
     if (!object.isMesh || !geometry) return 0;
-    return Math.floor(drawnElementCount(geometry) / 3);
+    return Math.floor(drawnElementRange(geometry).count / 3);
+}
+
+function vertexCount(geometry) {
+    const available = geometry.attributes?.position?.count || 0;
+    if (!available) return 0;
+    const drawn = drawnElementRange(geometry).count;
+    // Indexed meshes retain their authored vertex count for a full draw, but
+    // a bounded range cannot reference more vertices than the indices it draws.
+    return geometry.index ? Math.min(available, drawn) : drawn;
 }
 
 function collectTextures(material, into) {
@@ -85,13 +100,16 @@ export function estimateTextureBytes(texture) {
 }
 
 function expandBounds(target, scratch, object, geometry) {
+    // BufferAttribute updates do not invalidate a cached bounding box. These
+    // are live stats, so refresh it before reading either the geometry or an
+    // InstancedMesh bound derived from it.
+    if (geometry.attributes?.position) geometry.computeBoundingBox?.();
     if (object.isInstancedMesh) {
-        if (!object.boundingBox) object.computeBoundingBox?.();
+        object.computeBoundingBox?.();
         if (!object.boundingBox) return;
         scratch.copy(object.boundingBox);
     } else {
         if (!geometry.attributes?.position) return;
-        if (!geometry.boundingBox) geometry.computeBoundingBox?.();
         if (!geometry.boundingBox) return;
         scratch.copy(geometry.boundingBox);
     }
@@ -169,10 +187,11 @@ export function collectGeometryStats(root, { nodeBudget = GEOMETRY_STATS_NODE_BU
             if (object.isMesh) stats.meshes++;
             if (copies > 1) stats.instancedCopies += copies - 1;
             stats.triangles += triangleCount(object, geometry) * copies;
-            stats.vertices += (geometry.attributes?.position?.count || 0) * copies;
+            stats.vertices += vertexCount(geometry) * copies;
             stats.morphTargets += geometry.morphAttributes?.position?.length || 0;
             geometries.add(geometry);
             for (const material of objectMaterials) {
+                if (materials.has(material)) continue;
                 materials.add(material);
                 collectTextures(material, textures);
             }

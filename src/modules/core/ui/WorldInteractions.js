@@ -3616,14 +3616,19 @@ export class WorldInteractions {
                 sum.triangles += stats.triangles;
                 sum.vertices += stats.vertices;
                 sum.meshes += stats.meshes;
+                sum.objects += stats.objects;
+                sum.truncated ||= stats.truncated;
                 return sum;
-            }, { triangles: 0, vertices: 0, meshes: 0 });
-            if (totals.meshes > 0) {
+            }, { triangles: 0, vertices: 0, meshes: 0, objects: 0, truncated: false });
+            if (totals.objects > 0) {
                 const geometry = document.createElement('div');
                 geometry.textContent =
-                    `${formatGeometryCount(totals.triangles)} triangles · ` +
+                    `${totals.truncated ? '≈ ' : ''}${formatGeometryCount(totals.triangles)} triangles · ` +
                     `${formatGeometryCount(totals.vertices)} vertices · ` +
                     `${formatGeometryCount(totals.meshes)} mesh${totals.meshes === 1 ? '' : 'es'}`;
+                if (totals.truncated) {
+                    geometry.title = 'Approximate partial count: at least one object exceeded the geometry scan limit';
+                }
                 geometry.style.cssText =
                     'padding:8px 10px;border-radius:6px;background:rgba(255,255,255,.035);' +
                     'border:1px solid rgba(255,255,255,.09);color:#cbd5e1;font-size:11px;';
