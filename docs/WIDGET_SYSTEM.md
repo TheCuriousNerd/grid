@@ -219,9 +219,13 @@ feature-specific screen coordinates.
 A launcher stays on screen while the window it opens is open. Only the user
 turns a widget off; one that removes itself as soon as it works leaves a hole in
 its corner row and drops any group it leads, and it takes away the control that
-raises a buried window or restores a minimized one. The chat launcher retitles
-itself instead — "Open chat", "Show chat", or "Bring chat back to the desktop"
-while chat is placed in the world — so the tooltip names what a click will do.
+closes the window again or restores a minimized one. A launcher is a toggle, the
+same as the key that opens the same window: the second click closes what the
+first one opened. The chat launcher retitles itself for each of those states —
+"Open chat", "Close chat", "Show chat" while chat is minimized, or "Bring chat
+back to the desktop" while it is placed in the world — so the tooltip names what
+a click will do. Closing means the desktop copy only; a window placed into the
+world is retracted rather than deleted.
 
 The widget layer draws above desktop windows, so a launcher that stays put must
 not be opening a window underneath itself. Chat measures the visible widgets
