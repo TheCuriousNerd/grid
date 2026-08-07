@@ -1360,16 +1360,17 @@ test('the right-click inventory action copies and leaves the world object in pla
         'the source object survives a copy, so its selection still means something');
 });
 
-test('a copy into Inventory needs duplicate authority, not just modify', (t) => {
+test('the Inventory capture check owns copy authority when available', (t) => {
     const file = makeEntity('shared-file', 'core:file', { name: 'shared.txt' });
     const harness = createHarness(t, { entities: [file], activeIds: [file.id] });
     harness.modulesById.get('core.entities').api.get = (id) => id === file.id ? file : null;
     const capturable = [];
+    let allowCapture = true;
     harness.modulesById.set('core.inventory', {
         api: {
             canCaptureEntity: (entity, opts) => {
                 capturable.push(opts);
-                return true;
+                return allowCapture;
             },
             captureEntities: async () => null
         }
@@ -1391,12 +1392,43 @@ test('a copy into Inventory needs duplicate authority, not just modify', (t) => 
             .find((item) => item.label === 'Copy to Inventory');
     };
 
-    assert.equal(openCopyItem().disabled, true);
+    assert.equal(openCopyItem().disabled, false,
+        'the inventory may allow an owned item while visiting without layer spawn authority');
 
+    allowCapture = false;
     allowDuplicate = true;
-    assert.equal(openCopyItem().disabled, false);
+    assert.equal(openCopyItem().disabled, true,
+        'the inventory may reject a foreign item despite generic duplicate authority');
     assert.deepEqual(capturable.at(-1), { keep: true },
         'the inventory is asked about copy authority, not move authority');
+});
+
+test('the Inventory copy action falls back to duplicate authority without a capture check', (t) => {
+    const file = makeEntity('legacy-file', 'core:file', { name: 'legacy.txt' });
+    const harness = createHarness(t, { entities: [file], activeIds: [file.id] });
+    harness.modulesById.get('core.entities').api.get = (id) => id === file.id ? file : null;
+    harness.modulesById.set('core.inventory', {
+        api: { captureEntities: async () => null }
+    });
+    let allowDuplicate = false;
+    harness.modulesById.set('core.permissions', {
+        api: { can: (action) => action !== 'entity:duplicate' || allowDuplicate }
+    });
+    const interactions = new WorldInteractions(harness.grid, harness.windowManager);
+    const openCopyItem = () => {
+        interactions._onEntityRightClick({
+            entityId: file.id,
+            screenX: 20,
+            screenY: 30,
+            source: 'world'
+        });
+        return harness.contextMenus.at(-1).items
+            .find((item) => item.label === 'Copy to Inventory');
+    };
+
+    assert.equal(openCopyItem().disabled, true);
+    allowDuplicate = true;
+    assert.equal(openCopyItem().disabled, false);
 });
 
 test('a multi-selection copies every storable object into Inventory at once', async (t) => {
