@@ -4510,6 +4510,10 @@ test('Space Grid preserves legacy defaults, owns its floor texture, and updates 
     let activeOwner = null;
     let resolveCalls = 0;
     let textureDisposals = 0;
+    const floorMaterial = new THREE.MeshBasicMaterial({
+        transparent: true,
+        alphaTest: 0.001
+    });
     const texture = new THREE.Texture();
     texture.dispose = () => { textureDisposals++; };
     const scene = { api: {
@@ -4522,6 +4526,9 @@ test('Space Grid preserves legacy defaults, owns its floor texture, and updates 
             if (owner !== activeOwner) return false;
             activeOwner = null;
             return true;
+        },
+        getGridFloorMaterial(owner) {
+            return owner === activeOwner ? floorMaterial : null;
         }
     } };
     const context = {
@@ -4542,11 +4549,15 @@ test('Space Grid preserves legacy defaults, owns its floor texture, and updates 
         const runtime = new SpaceGridComponentRuntime(context);
         runtime._loadTexture = async () => texture;
         assert.equal(await runtime.start(), true);
-        assert.equal(applications.length, 2);
+        assert.equal(applications.length, 3,
+            'the decoded texture is reapplied after its opaque presentation layer installs');
         assert.equal(applications[0].value.texture, null,
             'lines and underlay apply while the texture resolves');
         assert.equal(applications[0].value.showBackground, true);
         assert.equal(applications[1].value.texture, texture);
+        assert.equal(applications[2].value.texture, texture);
+        assert.equal(floorMaterial.transparent, false);
+        assert.equal(floorMaterial.alphaTest, 0);
         assert.equal(texture.colorSpace, THREE.SRGBColorSpace);
         assert.equal(texture.wrapS, THREE.RepeatWrapping);
         assert.equal(texture.wrapT, THREE.RepeatWrapping);
@@ -4562,10 +4573,10 @@ test('Space Grid preserves legacy defaults, owns its floor texture, and updates 
         component.properties.showGrid = false;
         component.properties.backgroundColor = '#654321';
         assert.equal(await runtime.update(component, previous), true);
-        assert.equal(applications.length, 3);
-        assert.equal(applications[2].value.texture, texture);
-        assert.equal(applications[2].value.showGrid, false);
-        assert.equal(applications[2].value.backgroundColor, '#654321');
+        assert.equal(applications.length, 4);
+        assert.equal(applications[3].value.texture, texture);
+        assert.equal(applications[3].value.showGrid, false);
+        assert.equal(applications[3].value.backgroundColor, '#654321');
         assert.deepEqual(texture.repeat.toArray(), [4, 4]);
         assert.equal(texture.version, configuredTextureVersion,
             'ordinary retained-texture edits do not trigger an image upload');
@@ -4573,8 +4584,8 @@ test('Space Grid preserves legacy defaults, owns its floor texture, and updates 
         previous = JSON.stringify(component);
         component.properties.textureRepeat = 7;
         assert.equal(await runtime.update(component, previous), true);
-        assert.equal(applications.length, 4);
-        assert.equal(applications[3].value.texture, texture);
+        assert.equal(applications.length, 5);
+        assert.equal(applications[4].value.texture, texture);
         assert.deepEqual(texture.repeat.toArray(), [7, 7]);
         assert.equal(texture.version, configuredTextureVersion,
             'repeat is a texture-transform edit and does not trigger an image upload');
@@ -4587,6 +4598,7 @@ test('Space Grid preserves legacy defaults, owns its floor texture, and updates 
         assert.equal(textureDisposals, 1);
         assert.deepEqual(releases, ['floor-ref']);
     } finally {
+        floorMaterial.dispose();
         URL.createObjectURL = originalCreate;
         URL.revokeObjectURL = originalRevoke;
     }
@@ -4956,6 +4968,13 @@ test('Space Grid applies blend and depth without requiring authored GLSL or shad
             shader: floorShaderAsset({
                 vertexBody: '',
                 fragmentBody: '',
+                uniforms: [{
+                    name: 'uUnused',
+                    type: 'texture',
+                    default: {
+                        hash: 'e'.repeat(64), name: 'unused.png', mimeType: 'image/png'
+                    }
+                }],
                 blend: 'additive',
                 depth: false
             })
@@ -4963,9 +4982,13 @@ test('Space Grid applies blend and depth without requiring authored GLSL or shad
     };
     const material = harness.materials.texture;
     const inherited = material.onBeforeCompile;
-    const runtime = new SpaceGridComponentRuntime(
-        gridFloorContext(component, harness, { allowCustomShaders: false })
-    );
+    const context = gridFloorContext(component, harness, { allowCustomShaders: false });
+    let unusedTextureResolutions = 0;
+    context.resolveAsset = async () => {
+        unusedTextureResolutions++;
+        throw new Error('unused texture uniform should not resolve');
+    };
+    const runtime = new SpaceGridComponentRuntime(context);
     try {
         assert.equal(await runtime.start(), true);
         assert.equal(runtime.shaderBlocked, false,
@@ -4976,12 +4999,58 @@ test('Space Grid applies blend and depth without requiring authored GLSL or shad
         assert.equal(material.depthTest, false);
         assert.equal(material.depthWrite, false);
         assert.equal(harness.state.surfaceVisible, true);
+        assert.equal(unusedTextureResolutions, 0);
+        assert.equal(manager.getDiagnostics().assets.length, 0,
+            'presentation-only settings bypass the shader-asset compiler');
 
         const shader = floorSurfaceShader();
         material.onBeforeCompile(shader, null);
         assert.doesNotMatch(shader.fragmentShader, /outgoingLight \*=/);
     } finally {
         runtime.destroy();
+        manager.destroy();
+        harness.dispose();
+    }
+});
+
+test('Space Grid applies opaque presentation to a textured empty-body asset', async () => {
+    const manager = new ShaderAssetManager({
+        compiler: async (asset) => compileShaderAssetPlan(asset)
+    });
+    const harness = createGridFloorSceneHarness({ shaderManager: manager });
+    const definition = createSpaceGridComponentDefinition();
+    const component = {
+        id: 'space-grid-opaque-texture',
+        type: definition.type,
+        version: definition.version,
+        enabled: true,
+        properties: {
+            ...definition.defaultProperties,
+            texture: { hash: 'd'.repeat(64), name: 'floor.png', mimeType: 'image/png' },
+            shader: floorShaderAsset({ vertexBody: '', fragmentBody: '' })
+        }
+    };
+    const material = harness.materials.texture;
+    const runtime = new SpaceGridComponentRuntime(
+        gridFloorContext(component, harness, { allowCustomShaders: false })
+    );
+    const originalCreate = URL.createObjectURL;
+    const originalRevoke = URL.revokeObjectURL;
+    URL.createObjectURL = () => 'blob:opaque-floor';
+    URL.revokeObjectURL = () => {};
+    try {
+        runtime._loadTexture = async () => new THREE.Texture();
+        assert.equal(await runtime.start(), true);
+        assert.equal(material.transparent, false);
+        assert.equal(material.alphaTest, 0);
+        assert.equal(material.blending, THREE.NormalBlending);
+        assert.equal(harness.state.surfaceVisible, true);
+        assert.equal(manager.getDiagnostics().assets.length, 0,
+            'opaque texture presentation does not register an empty shader asset');
+    } finally {
+        runtime.destroy();
+        URL.createObjectURL = originalCreate;
+        URL.revokeObjectURL = originalRevoke;
         manager.destroy();
         harness.dispose();
     }
