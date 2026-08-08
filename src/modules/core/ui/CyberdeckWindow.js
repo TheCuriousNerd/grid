@@ -1015,9 +1015,10 @@ export class CyberdeckWindow {
             settingsTab: 'general',
             systemTab: 'core.update:updates'
         };
+        const options = this._buildOptions(params);
         return this.windowManager.create({
-            ...this._buildOptions(params),
-            x: Math.max(20, Math.round(window.innerWidth / 2 - 260)),
+            ...options,
+            x: Math.max(20, Math.round(window.innerWidth / 2 - options.width / 2)),
             y: 90,
             kind: 'cyberdeck',
             params
@@ -1065,7 +1066,7 @@ export class CyberdeckWindow {
             },
             // The default gives content-heavy panes useful working room while
             // the minimum still lets a user keep a compact deck.
-            width: 520,
+            width: 560,
             height: 560,
             minWidth: 340,
             minHeight: 360
