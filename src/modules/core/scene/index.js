@@ -1243,7 +1243,10 @@ function applySceneGridResources(sceneModule, value = {}) {
         textureMaterial.map = texture;
         textureMaterial.needsUpdate = true;
     }
-    sceneModule.gridFloorTexture.visible = !!texture;
+    // A floor shader draws on the same surface, so it keeps that surface
+    // rendered even when no image is assigned. Without the request the mesh
+    // would stay hidden and an image-less shader would have nothing to shade.
+    sceneModule.gridFloorTexture.visible = !!texture || value?.surface === true;
     return appearance;
 }
 
@@ -2795,6 +2798,16 @@ export default {
             applySceneGridResources(this, DEFAULT_SCENE_GRID);
             this._gridOwner = null;
             return true;
+        },
+
+        // Lends the floor surface material to whichever runtime currently owns
+        // the grid appearance, so an authored floor shader can install its own
+        // compile hook. The scene keeps ownership: the borrower restores the
+        // material and never disposes it.
+        getGridFloorMaterial(ownerToken) {
+            if (ownerToken === null || ownerToken === undefined
+                || this._gridOwner !== ownerToken) return null;
+            return this.gridFloorTexture?.material || null;
         },
 
         // Where the player "is" for presence, avatars, trigger volumes, and
