@@ -1,8 +1,10 @@
 import * as THREE from 'three';
 import {
-    countModelVertices,
+    applyModelAssetOpacity,
     createModelGeometryMesh,
     disposeModelAsset,
+    getModelAssetBounds,
+    getModelAssetComplexity,
     parseModelAsset,
     resolveModelPreviewLimit,
     resolveModelVertexLimit,
@@ -229,8 +231,8 @@ export class FileEntity extends Entity {
             this.data.showBezel = false;
         }
 
-        // 3D model files render the imported model itself once its bytes are
-        // parsed; data.showModel toggles model vs placeholder (Properties).
+        // 3D model and Gaussian-splat files render the imported asset itself
+        // once its bytes are parsed; data.showModel toggles it vs the placeholder.
         if (this.is3DModelFile()) {
             if (this.data.showModel === undefined) this.data.showModel = true;
             // Presence of this field opts into the new model-local axis
@@ -2028,35 +2030,38 @@ export class FileEntity extends Entity {
                 : files.api.getFileBlob(this.id);
             if (!blob || !this.modelGroup) return;
 
-            const model = await this._parseModelBlob(blob);
+            const vertexLimit = previewLimits(files).modelMaxVertices;
+            const model = await this._parseModelBlob(blob, vertexLimit);
             if (!model || !this.modelGroup) return;
             if (this._destroyed || generation !== (this._modelPreviewGeneration || 0)) {
                 this._disposeModelObject(model);
                 return;
             }
 
-            const vertexCount = countModelVertices(model);
-            const vertexLimit = previewLimits(files).modelMaxVertices;
-            if (vertexCount > vertexLimit) {
+            const complexity = getModelAssetComplexity(model);
+            if (complexity.total > vertexLimit) {
                 this._disposeModelObject(model);
-                console.warn(`[FileEntity] Skipping complex model preview (${vertexCount.toLocaleString()} vertices)`);
+                console.warn(
+                    `[FileEntity] Skipping complex model preview `
+                    + `(${complexity.total.toLocaleString()} ${complexity.unit})`
+                );
                 return;
             }
-            this._modelVertexCount = vertexCount;
+            this._modelVertexCount = complexity.total;
 
             // Normalize to icon scale: fit inside ~0.6 units, centered on the
             // group origin (users can scale up via Properties).
-            const box = new THREE.Box3().setFromObject(model);
+            const box = getModelAssetBounds(model);
             const size = box.getSize(new THREE.Vector3());
             const maxDim = Math.max(size.x, size.y, size.z);
             if (maxDim > 0) model.scale.setScalar(0.6 / maxDim);
-            box.setFromObject(model);
+            getModelAssetBounds(model, box);
             model.position.sub(box.getCenter(new THREE.Vector3()));
 
             // The model arrives after spawn-time entityId tagging ran, so
             // tag its meshes here or the scene raycaster won't see them.
             model.traverse((object) => {
-                if (object.isMesh && !object.userData.entityId) {
+                if (!object.userData.entityId) {
                     object.userData.entityId = this.id;
                 }
             });
@@ -2083,7 +2088,7 @@ export class FileEntity extends Entity {
                 unavailable: 0.3
             }[this.data.state] ?? 1);
         } catch (e) {
-            console.warn('[FileEntity] Failed to load 3D model preview:', e);
+            console.warn('[FileEntity] Failed to load 3D asset preview:', e);
         } finally {
             this._modelLoading = false;
         }
@@ -2124,10 +2129,11 @@ export class FileEntity extends Entity {
         return this._modelLoaded === true;
     }
 
-    async _parseModelBlob(blob) {
+    async _parseModelBlob(blob, maxSplats = undefined) {
         return await parseModelAsset(blob, {
             name: this.data.name,
-            mimeType: this.data.mimeType
+            mimeType: this.data.mimeType,
+            maxSplats
         });
     }
 
@@ -2262,7 +2268,7 @@ export class FileEntity extends Entity {
                 if (this.imagePlane && !this._previewLoaded) {
                     this._loadImagePreview();
                 }
-                // Same for 3D model files: parse the real model now.
+                // Same for model and Gaussian-splat files: parse the real asset now.
                 if (this.modelGroup && !this._modelLoaded) {
                     this._load3DModelPreview();
                 }
@@ -2311,6 +2317,12 @@ export class FileEntity extends Entity {
             opacityMultiplier: opacity,
             forceOpacity: true
         });
+        const authored = Number(this.data?.opacity);
+        applyModelAssetOpacity(
+            this.modelGroup,
+            (Number.isFinite(authored) ? THREE.MathUtils.clamp(authored, 0, 1) : 1)
+                * THREE.MathUtils.clamp(Number(opacity) || 0, 0, 1)
+        );
     }
 
     _setMeshGrayscale(grayscale) {

@@ -6,6 +6,7 @@ import CoreScene from '../src/modules/core/scene/index.js';
 import {
     buildCameraEffectFragmentShader,
     normalizeCameraEffectConfig,
+    PostProcessInputManager,
     PostProcessManager,
     ResolutionScaledShaderPass
 } from '../src/modules/core/scene/PostProcessManager.js';
@@ -425,6 +426,38 @@ test('scene-aware presets request bounded auxiliary inputs and pass scaling owns
     assert.equal(pass.target.width, 400);
     assert.equal(pass.target.height, 225);
     pass.dispose();
+});
+
+test('auxiliary passes exclude the shared splat renderer and restore it after failures', () => {
+    const scene = new THREE.Scene();
+    const excluded = new THREE.Object3D();
+    excluded.userData.gridPostProcessAuxiliaryExcluded = true;
+    scene.add(excluded);
+    const camera = new THREE.PerspectiveCamera();
+    const renderer = {
+        target: null,
+        seenVisible: [],
+        getRenderTarget() { return this.target; },
+        setRenderTarget(target) { this.target = target; },
+        clear() {},
+        render() {
+            this.seenVisible.push(excluded.visible);
+            throw new Error('synthetic auxiliary render failure');
+        }
+    };
+    const inputs = new PostProcessInputManager(renderer, scene, camera);
+    try {
+        inputs.setRequirements(['depth']);
+        assert.equal(inputs.render(), false);
+        assert.deepEqual(renderer.seenVisible, [false],
+            'the renderer-backed splat draw is not fed an override mesh material');
+        assert.equal(excluded.visible, true,
+            'the main composited color pass sees splats after the auxiliary failure');
+        assert.equal(scene.overrideMaterial, null);
+        assert.equal(renderer.target, null);
+    } finally {
+        inputs.destroy();
+    }
 });
 
 test('explicit color-pass fusion reduces draw calls without requiring custom-shader consent', () => {
