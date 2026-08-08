@@ -1370,6 +1370,10 @@ export async function ensureGaussianSplatRenderer(
         shared.name = 'grid-gaussian-splat-renderer';
         if (!shared.userData || typeof shared.userData !== 'object') shared.userData = {};
         shared.userData.gridPostProcessAuxiliaryExcluded = true;
+        // WindowManager raycasts the source SplatMesh nodes for DOM input
+        // occlusion. The shared full-screen renderer is only their draw pass
+        // and must never be mistaken for world geometry.
+        shared.userData.gridGaussianSplatRenderer = true;
         scene.add(shared);
         sceneModule.gaussianSplatRenderer = shared;
         return shared;
