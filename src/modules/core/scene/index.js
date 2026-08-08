@@ -27,6 +27,7 @@ import {
     endRendererInfoFrame,
     RENDER_QUALITY_SETTING,
     RenderQualityManager,
+    SHADOW_QUALITY_OPTIONS,
     SHADOW_QUALITY_SETTING
 } from './RenderQualityManager.js';
 
@@ -2163,8 +2164,20 @@ export default {
         getPerformanceStatus() {
             const quality = this.renderQualityManager?.getStatus?.();
             if (!quality) return null;
+            const appliedShadowQuality = this._appliedShadowQuality
+                || quality.effectiveShadowQuality;
+            const appliedShadowQualityLabel = SHADOW_QUALITY_OPTIONS.find(
+                ({ value }) => value === appliedShadowQuality
+            )?.label || quality.effectiveShadowQualityLabel;
             return {
                 ...quality,
+                desiredEffectiveShadowQuality: quality.effectiveShadowQuality,
+                desiredEffectiveShadowQualityLabel: quality.effectiveShadowQualityLabel,
+                effectiveShadowQuality: appliedShadowQuality,
+                effectiveShadowQualityLabel: appliedShadowQualityLabel,
+                shadowsEnabled: appliedShadowQuality !== 'off',
+                appliedShadowQuality,
+                appliedShadowQualityLabel,
                 appliedPixelRatio: this._appliedRenderPixelRatio,
                 pending: this._renderQualityPending === true,
                 xrPresenting: this.renderer?.xr?.isPresenting === true,
