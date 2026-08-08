@@ -976,7 +976,15 @@ test('a drag box over inventory tiles selects them and feeds the drag payload', 
     const list = harness.root._invList;
     list._rect = { left: 10, top: 100, right: 210, bottom: 300, width: 200, height: 200 };
     gridRects(tiles(harness.root));
+    let hitElementQueries = 0;
     for (const tile of tiles(harness.root)) {
+        const querySelectorAll = tile.querySelectorAll.bind(tile);
+        tile.querySelectorAll = (selector) => {
+            if (selector === '.ginv-preview, .ginv-name, .ginv-sub') {
+                hitElementQueries += 1;
+            }
+            return querySelectorAll(selector);
+        };
         const rect = tile.getBoundingClientRect();
         tile.querySelector('.ginv-preview')._rect = {
             left: rect.left + 4, top: rect.top + 4,
@@ -1017,6 +1025,8 @@ test('a drag box over inventory tiles selects them and feeds the drag payload', 
     });
     assert.deepEqual(selectedCids(harness.root), ['c0', 'c2'],
         'a narrow box down one column skips the neighbouring column');
+    assert.equal(hitElementQueries, 4,
+        'grid hit elements are queried once per tile, not on every pointer move');
     harness.browserWindow.emit('pointerup', { preventDefault() {} });
 
     const transferred = new Map();
@@ -1036,6 +1046,30 @@ test('a drag box over inventory tiles selects them and feeds the drag payload', 
     list.dispatch('pointerdown', { button: 0, clientX: 15, clientY: 105, target: list });
     harness.browserWindow.emit('pointerup', { preventDefault() {} });
     assert.deepEqual(selectedCids(harness.root), []);
+});
+
+test('inventory list view marquee keeps full-row vertical-band hit testing', (t) => {
+    const harness = createHarness(t, {
+        items: ['a', 'b', 'c'].map((name, i) => makeItem(`c${i}`, name))
+    });
+    harness.manager.prefs.view = 'list';
+    harness.window._renderInto(harness.root);
+
+    const list = harness.root._invList;
+    list._rect = { left: 10, top: 100, right: 310, bottom: 300, width: 300, height: 200 };
+    for (const [index, tile] of tiles(harness.root).entries()) {
+        const top = 110 + index * 44;
+        tile._rect = { left: 10, top, right: 310, bottom: top + 36, width: 300, height: 36 };
+    }
+
+    // Begin in the inter-row background at the far right. In list view the
+    // horizontal extent is irrelevant: crossing a row vertically selects it.
+    list.dispatch('pointerdown', { button: 0, clientX: 295, clientY: 105, target: list });
+    harness.browserWindow.emit('pointermove', {
+        clientX: 295, clientY: 170, preventDefault() {}
+    });
+    assert.deepEqual(selectedCids(harness.root), ['c0', 'c1']);
+    harness.browserWindow.emit('pointerup', { preventDefault() {} });
 });
 
 test('the inventory background menu offers Select All and Deselect All', (t) => {
