@@ -598,8 +598,12 @@ export function buildCameraEffectFragmentShader(config = {}) {
             // Placed CSS3D windows and opaque world surfaces show through
             // alpha-0 punch meshes. Camera effects may transform RGB or
             // sample neighboring pixels, but they never own that coverage
-            // channel.
-            gl_FragColor.a = originalColor.a;
+            // channel. Resample the source after the authored body so custom
+            // GLSL cannot mutate a saved local and falsify this guarantee.
+            gl_FragColor.a = texture2D(
+                tDiffuse,
+                clamp(vUv, vec2(0.0), vec2(1.0))
+            ).a;
         }
     `;
 }

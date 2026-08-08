@@ -170,14 +170,22 @@ test('camera effect normalization and shader wrapper expose the bounded fragment
     const shader = buildCameraEffectFragmentShader({
         preset: 'custom',
         intensity: 0.5,
-        fragmentBody: 'color.rgb = 1.0 - color.rgb;'
+        fragmentBody: `
+            color.rgb = 1.0 - color.rgb;
+            originalColor.a = 1.0;
+            uv = vec2(0.0);
+        `
     });
     assert.match(shader, /uniform sampler2D tDiffuse/);
     assert.match(shader, /uniform vec2 uResolution/);
     assert.match(shader, /color\.rgb = 1\.0 - color\.rgb/);
     assert.match(shader, /gl_FragColor = mix\(/);
-    assert.match(shader, /gl_FragColor\.a = originalColor\.a/,
-        'camera effects retain the alpha-0 holes used by placed CSS3D surfaces');
+    assert.match(shader,
+        /gl_FragColor\.a = texture2D\(\s*tDiffuse,\s*clamp\(vUv,[\s\S]*?\)\s*\)\.a/,
+        'coverage is resampled from the original UV after authored GLSL runs');
+    assert.ok(shader.lastIndexOf('gl_FragColor.a = texture2D(')
+        > shader.indexOf('originalColor.a = 1.0;'),
+        'an authored mutation cannot replace the final placed-DOM coverage');
     assert.match(shader, /texture2D\(tDiffuse, clamp\(vUv/);
 
     assert.doesNotThrow(() => normalizeCameraEffectConfig({

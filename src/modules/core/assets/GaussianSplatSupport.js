@@ -626,22 +626,23 @@ export async function createGaussianSplatRenderer(renderer, options = {}) {
     const { SparkRenderer } = await loadSpark();
     const { renderOrder = GAUSSIAN_SPLAT_RENDER_ORDER, ...sparkOptions } = options;
     const splatRenderer = new SparkRenderer({
-        renderer,
         // Preserve large-coordinate and HDR splats through the shared
         // accumulator instead of quantizing them to Spark's compact format.
         accumExtSplats: true,
         enable2DGS: true,
         enableLod: true,
+        ...sparkOptions,
         // Spark defaults to depth testing without writing. That leaves every
         // later transparent draw (particles, alpha media, labels) unable to
         // tell whether it is in front of or behind the radiance field. The
         // shared pass is rendered first and writes its surviving fragments so
         // those later draws use the same per-pixel Z contract as opaque scene
-        // geometry and placed-window punches.
+        // geometry and placed-window punches. Keep this contract after caller
+        // options so an incidental Spark tuning change cannot disable it.
+        renderer,
         transparent: true,
         depthTest: true,
-        depthWrite: true,
-        ...sparkOptions
+        depthWrite: true
     });
     splatRenderer.renderOrder = Number.isFinite(Number(renderOrder))
         ? Number(renderOrder)
