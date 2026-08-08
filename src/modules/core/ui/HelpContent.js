@@ -620,17 +620,21 @@ const BUILT_IN_HELP_PAGES = [
         title: 'Widgets & Screen Layout',
         blurb: 'Arrange persistent screen-space tools without turning them into windows.',
         keywords: ['widget', 'screen', 'layout', 'dock', 'drag', 'lock', 'minimap', 'fps',
+            'performance', 'triangles', 'draw calls', 'resolution', 'shadows',
             'network status', 'mobile keyboard', 'touch', 'settings', 'visibility', 'collapse'],
         html: `
-            <p><strong>Widgets</strong> are persistent screen-space tools such as the minimap, FPS counter,
-            mobile keyboard launcher, and network status. They stay out of the 3D world while keeping useful
-            status and actions close at hand.</p>
+            <p><strong>Widgets</strong> are persistent screen-space tools such as the minimap, performance
+            monitor, mobile keyboard launcher, and network status. They stay out of the 3D world while keeping
+            useful status and actions close at hand.</p>
             <h3>Arrange widgets</h3>
             <ul>
                 <li><strong>Drag the header</strong> to undock a widget and place it freely on screen.</li>
                 <li><strong>Right-click</strong> a draggable widget to lock or unlock its movement.</li>
                 <li>Open <strong><kbd>C</kbd> → Settings → Widgets</strong> to show or hide configurable
                     widgets and dock them at the top or bottom, aligned left, center, or right.</li>
+                <li>The <strong>Performance</strong> monitor reports FPS, frame time, draw calls, triangles,
+                    renderer assets, resolution scale, and the effective local shadow mode. Enable it while
+                    comparing a heavy object or view.</li>
                 <li>Use a widget's own header controls to collapse or dismiss it when those actions are available.</li>
             </ul>
             <h3>Minimap markers</h3>
@@ -696,8 +700,8 @@ const BUILT_IN_HELP_PAGES = [
                     part of your public presence, so other people in the space
                     see the same design.</li>
                 <li><strong>Settings</strong> — everything the <kbd>ESC</kbd> menu used to hold, in five
-                    sub-tabs. <strong>General</strong> covers mouse and touch controls, visual effects, selection colors,
-                    placement, inventory, object deletion, and which space Grid starts in.
+                    sub-tabs. <strong>General</strong> covers mouse and touch controls, rendering and shadow quality,
+                    visual effects, selection colors, placement, inventory, object deletion, and which space Grid starts in.
                     <strong>Keybinds</strong> is the keyboard layout. <strong>Hardware</strong> maps
                     every connected controller or adapter-backed peripheral, has a Sound section for
                     output levels, microphone, speakers, voice activation and push to talk, and has a
