@@ -613,7 +613,14 @@ export class InventoryManager {
                     }
                 } else if (op.snapshot && !entities.api.get(op.snapshot.id)) {
                     const entity = await entities.api.spawn(
-                        op.snapshot.type, JSON.parse(JSON.stringify(op.snapshot.data)));
+                        op.snapshot.type,
+                        JSON.parse(JSON.stringify(op.snapshot.data)),
+                        {
+                            allowUnavailableType: true,
+                            preserveSerializedData: true,
+                            requiredId: op.snapshot.id
+                        }
+                    );
                     if (entity && op.snapshot.children && typeof entity.setChildren === 'function') {
                         entity.setChildren(JSON.parse(JSON.stringify(op.snapshot.children)));
                     }
@@ -703,7 +710,11 @@ export class InventoryManager {
                         const entity = await live()?.api?.spawn?.(
                             snapshot.type,
                             JSON.parse(JSON.stringify(snapshot.data)),
-                            { requiredId: snapshot.id }
+                            {
+                                allowUnavailableType: true,
+                                preserveSerializedData: true,
+                                requiredId: snapshot.id
+                            }
                         );
                         if (!entity) {
                             for (const id of respawned) live()?.api?.remove?.(id);

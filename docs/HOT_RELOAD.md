@@ -397,7 +397,13 @@ Hook points wired into the core today:
   first registration wins; a different owner is refused with a warning
   unless it passes `replace: true`. Types are purged when their owner
   unloads. `registerType` returns an unregister function (feed it to
-  `ctx.use()`).
+  `ctx.use()`), and that disposer is token-aware so an old module instance
+  cannot remove its replacement's registration. Serialized live objects keep
+  their original type, ID, data, layer membership, and access metadata as
+  inert placeholders while the owner is disabled, unloaded, or unavailable;
+  they swap back to the registered implementation only after the provider has
+  completed loading. Provider construction failure leaves the safe placeholder
+  in place and keeps its component runtime paused.
 - **Console commands** (`console.api.registerCommand(name, cb, help, { owner })`):
   same first-wins rule, purged on owner unload.
 - **Help pages** (`ui.api.registerHelpPage(page, { owner })`): stable page ids,
