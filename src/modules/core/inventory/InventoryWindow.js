@@ -515,17 +515,17 @@ export class InventoryWindow {
                 font:inherit; width:100%; padding:1px 3px; text-align:inherit; user-select:text; }
             .ginv-local-summary { color:#777; font-size:11px; padding:5px 10px;
                 border-bottom:1px solid #2e2e3c; flex:0 0 auto; }
-            .ginv-local-list { flex:1 1 auto; min-height:0; overflow-y:auto; padding:6px 8px;
+            .ginv-local-list { flex:1 1 auto; min-height:0; overflow-y:auto; padding:8px;
                 scrollbar-width:thin; scrollbar-color:#555 transparent; outline:0;
                 user-select:none; align-content:start; }
             .ginv-local-list.ginv-grid { display:grid;
-                grid-template-columns:repeat(auto-fill, minmax(110px, 1fr)); gap:8px 5px; }
+                grid-template-columns:repeat(auto-fill, minmax(74px, 1fr)); gap:8px 4px; }
             /* As in the Inventory grid, the track is larger than the draggable
                card. Its transparent remainder is usable marquee-start space. */
             .ginv-local-list.ginv-grid > .ginv-local-file-slot { display:flex;
                 align-items:flex-start; justify-content:center; min-width:0; }
             .ginv-local-list.ginv-grid > .ginv-local-file-slot > .ginv-local-file {
-                box-sizing:border-box; flex:0 1 auto; width:110px; max-width:100%; }
+                box-sizing:border-box; flex:0 1 auto; min-width:72px; max-width:100%; }
             .ginv-local-list.ginv-rows > .ginv-local-file-slot { display:contents; }
             .ginv-local-list:focus-visible { outline:1px solid rgba(99,102,241,0.5);
                 outline-offset:-3px; }
@@ -535,13 +535,16 @@ export class InventoryWindow {
                 align-items:center; gap:7px; min-height:38px; padding:4px 6px; border-radius:6px;
                 border:1px solid transparent; cursor:grab; }
             .ginv-local-list.ginv-grid .ginv-local-file { display:flex; flex-direction:column;
-                justify-content:center; gap:4px; min-width:0; min-height:104px; padding:8px 6px;
+                justify-content:flex-start; gap:2px; min-width:0; padding:7px 3px 5px;
                 text-align:center; }
-            .ginv-local-list.ginv-grid .ginv-preview { width:84px; height:58px; }
-            .ginv-local-list.ginv-grid .ginv-icon { font-size:25px; }
+            .ginv-local-list.ginv-grid .ginv-preview { width:64px; height:46px; }
+            .ginv-local-list.ginv-grid .ginv-icon { font-size:22px; }
             .ginv-local-list.ginv-grid .ginv-local-main { width:100%; }
-            .ginv-local-list.ginv-grid .ginv-local-meta { justify-content:center; flex-wrap:wrap; }
-            .ginv-local-list.ginv-grid .ginv-local-hash { max-width:100%; }
+            .ginv-local-list.ginv-grid .ginv-local-name { line-height:1.25; white-space:normal;
+                display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical;
+                word-break:break-word; }
+            .ginv-local-list.ginv-grid .ginv-local-meta { display:none; }
+            .ginv-local-list.ginv-grid .ginv-local-size { color:#777; font-size:10px; }
             .ginv-local-file:active { cursor:grabbing; }
             .ginv-local-file:hover, .ginv-local-file:focus-visible {
                 background:rgba(99,102,241,0.15); border-color:rgba(99,102,241,0.35); outline:none; }
@@ -562,16 +565,17 @@ export class InventoryWindow {
                so cropping it to the tile would cut the object's edges off. */
             .gtemplate-thumb { width:100%; height:100%; object-fit:contain;
                 display:block; border-radius:5px; pointer-events:none; }
-            .gtemplate-list.ginv-grid .gtemplate-card { min-height:90px;
-                justify-content:center; padding-bottom:8px; }
+            .gtemplate-list.ginv-grid .gtemplate-card { justify-content:flex-start; }
             .gtemplate-list.ginv-rows .gtemplate-card { min-width:0; }
             .gtemplate-list.ginv-rows .gtemplate-details { flex:1 1 auto; min-width:0; }
             .gtemplate-list.ginv-rows .gtemplate-actions { display:flex; gap:4px; flex:0 0 auto; }
             .gtemplate-list.ginv-rows .gtemplate-actions .ginv-btn { margin-top:0 !important;
                 padding-inline:5px; }
             .gtemplate-list.ginv-grid .gtemplate-details { max-width:100%; min-width:0; }
-            .gtemplate-list.ginv-grid .gtemplate-actions { display:flex; flex-wrap:wrap;
-                justify-content:center; gap:4px; }
+            /* Icon view follows Inventory's compact file-browser tiles. The
+               direct actions remain in list view; double-click and the context
+               menu provide the same placement actions in the grid. */
+            .gtemplate-list.ginv-grid .gtemplate-actions { display:none; }
         `;
         document.head.appendChild(style);
     }
