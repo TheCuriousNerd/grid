@@ -8,11 +8,20 @@ import { PLYLoader } from 'three/examples/jsm/loaders/PLYLoader.js';
 import { STLLoader } from 'three/examples/jsm/loaders/STLLoader.js';
 import { MeshoptDecoder } from 'three/examples/jsm/libs/meshopt_decoder.module.js';
 import { clone as cloneSkeleton } from 'three/examples/jsm/utils/SkeletonUtils.js';
+import { VRMLoaderPlugin, VRMUtils } from '@pixiv/three-vrm';
 import { resolveModelNodePath } from './ModelGraph.js';
 import { describeSourceModelType } from '../files/FileTypeSupport.js';
 
-const MODEL_FORMATS = new Set(['glb', 'gltf', 'obj', 'stl', 'ply', 'fbx']);
+const MODEL_FORMATS = new Set(['glb', 'gltf', 'vrm', 'obj', 'stl', 'ply', 'fbx']);
 const MATERIAL_SURFACE_ORIGINAL = Symbol.for('grid.materialSurface.original');
+// File entities and component runtimes survive core.assets hot reloads. Keep
+// the private controller key stable so the replacement module can continue to
+// update and eventually dispose VRMs parsed by the previous module instance.
+const MODEL_ASSET_RUNTIME = Symbol.for('grid.modelAsset.runtime');
+const MAX_MODEL_RUNTIME_DELTA_SECONDS = 0.1;
+const GLB_MAGIC = 0x46546C67;
+const GLB_JSON_CHUNK = 0x4E4F534A;
+const VRM_GLTF_EXTENSIONS = new Set(['VRM', 'VRMC_vrm']);
 
 // Decoder assets are checked in under public/decoders/ so compressed
 // marketplace GLBs work offline; Vite serves public/ under BASE_URL, which
@@ -79,7 +88,17 @@ export function createModelGLTFLoader() {
     return new GLTFLoader()
         .setDRACOLoader(dracoLoader())
         .setKTX2Loader(ktx2Loader())
-        .setMeshoptDecoder(MeshoptDecoder);
+        .setMeshoptDecoder(MeshoptDecoder)
+        // VRM is a GLB-based avatar format. Registering the plugin here keeps
+        // MToon, VRM 0.x/1.0 metadata, humanoid bones, spring bones, and node
+        // constraints consistent across file previews, components, model
+        // graph tools, and the standalone viewer.
+        .register((parser) => new VRMLoaderPlugin(parser, {
+            // Grid currently animates authored/raw model bones. Copying the
+            // untouched normalized humanoid pose back every frame would erase
+            // an ordinary Three.js AnimationMixer pose on the same model.
+            autoUpdateHumanBones: false
+        }));
 }
 
 // Model parsers can expand a compact source file into substantially larger CPU
@@ -116,6 +135,11 @@ export function countModelVertices(model) {
 const MIME_FORMATS = new Map([
     ['model/gltf-binary', 'glb'],
     ['model/gltf+json', 'gltf'],
+    // There is no registered VRM media type; these exact aliases are accepted
+    // for producers that use one while .vrm itself remains the primary signal.
+    ['model/vrm', 'vrm'],
+    ['application/vrm', 'vrm'],
+    ['application/x-vrm', 'vrm'],
     ['model/obj', 'obj'],
     ['model/stl', 'stl'],
     ['model/ply', 'ply'],
@@ -142,14 +166,66 @@ export function resolveModelAssetFormat(blob, meta = {}) {
 
     const name = meta.name || meta.filename || blob?.name || '';
     const extension = extensionOf(name);
+    // VRMA is a separate animation-asset specification. It is also stored in
+    // a glTF binary container, so its filename must take precedence over a
+    // generic model/gltf-binary declaration.
+    if (extension === 'vrma') return null;
     if (MODEL_FORMATS.has(extension)) return extension;
 
     const mimeType = normalizeMimeType(meta.mimeType || meta.type || blob?.type);
     if (MIME_FORMATS.has(mimeType)) return MIME_FORMATS.get(mimeType);
     for (const format of MODEL_FORMATS) {
+        // Avoid treating model/vrml or model/vrma as VRM. VRML is a different
+        // format and VRMA is a separate animation asset specification.
+        if (format === 'vrm') continue;
         if (mimeType.includes(format)) return format;
     }
     return null;
+}
+
+function gltfDocumentHasVRMExtension(document) {
+    if (!document || typeof document !== 'object') return false;
+    if (Array.isArray(document.extensionsUsed)
+        && document.extensionsUsed.some((name) => VRM_GLTF_EXTENSIONS.has(name))) {
+        return true;
+    }
+    const extensions = document.extensions;
+    return !!extensions && typeof extensions === 'object'
+        && [...VRM_GLTF_EXTENSIONS].some((name) => Object.hasOwn(extensions, name));
+}
+
+/**
+ * Detect VRM content before AssetManager decides whether a model can use the
+ * shared clone cache. Producers often retain a .glb name or only provide the
+ * generic model/gltf-binary MIME type, neither of which identifies VRM.
+ */
+export async function isVRMModelAsset(blob, meta = {}) {
+    const format = resolveModelAssetFormat(blob, meta);
+    if (format === 'vrm') return true;
+    if ((format !== 'glb' && format !== 'gltf')
+        || !blob || typeof blob.arrayBuffer !== 'function') return false;
+
+    try {
+        if (format === 'gltf') {
+            return gltfDocumentHasVRMExtension(JSON.parse(await blob.text()));
+        }
+
+        const header = await blob.slice(0, 20).arrayBuffer();
+        if (header.byteLength < 20) return false;
+        const view = new DataView(header);
+        if (view.getUint32(0, true) !== GLB_MAGIC
+            || view.getUint32(4, true) !== 2
+            || view.getUint32(16, true) !== GLB_JSON_CHUNK) return false;
+        const jsonLength = view.getUint32(12, true);
+        if (jsonLength > blob.size - 20) return false;
+        const jsonBytes = await blob.slice(20, 20 + jsonLength).arrayBuffer();
+        const json = new TextDecoder().decode(jsonBytes).trim();
+        return gltfDocumentHasVRMExtension(JSON.parse(json));
+    } catch {
+        // The model parser owns malformed-file diagnostics. Detection only
+        // chooses the safe lease path and must not replace its useful error.
+        return false;
+    }
 }
 
 /**
@@ -204,16 +280,72 @@ export async function parseModelAsset(blob, meta = {}) {
         const gltf = await new Promise((resolve, reject) => {
             createModelGLTFLoader().load(url, resolve, undefined, reject);
         });
-        if (!gltf?.scene) throw new Error('The glTF asset did not contain a scene');
-        // GLTFLoader returns animation clips beside the scene. Preserve them
-        // on the Object3D root so cached templates, SkeletonUtils clones, file
-        // entities, and Model components all expose the same animation source.
-        gltf.scene.animations = Array.isArray(gltf.animations) ? gltf.animations : [];
-        markGltfMaterialConvention(gltf.scene);
-        return gltf.scene;
+        return prepareModelGLTF(gltf);
     } finally {
         URL.revokeObjectURL(url);
     }
+}
+
+/**
+ * Finish a GLTFLoader result for Grid's Object3D-based model contract.
+ *
+ * VRM controllers are deliberately kept on a non-enumerable symbol instead
+ * of scene.userData. Three.js JSON-clones userData in Object3D.clone(), while
+ * a VRM controller is cyclic and points at the exact bones it was parsed for.
+ */
+export function prepareModelGLTF(gltf) {
+    const scene = gltf?.scene;
+    if (!scene?.isObject3D) throw new Error('The glTF asset did not contain a scene');
+
+    const vrm = gltf?.userData?.vrm;
+    if (vrm && !scene[MODEL_ASSET_RUNTIME]) {
+        // VRM 0.x faces the opposite direction from VRM 1.0. Normalize once at
+        // import so both generations have the same local facing in Grid.
+        VRMUtils.rotateVRM0(vrm);
+        let disposed = false;
+        const runtime = {
+            type: 'vrm',
+            update(deltaTime) {
+                if (disposed) return false;
+                const numeric = Number(deltaTime);
+                const delta = Number.isFinite(numeric)
+                    ? Math.min(MAX_MODEL_RUNTIME_DELTA_SECONDS, Math.max(0, numeric))
+                    : 0;
+                vrm.update(delta);
+                return true;
+            },
+            dispose() {
+                disposed = true;
+            }
+        };
+        Object.defineProperty(scene, MODEL_ASSET_RUNTIME, {
+            value: runtime,
+            configurable: true
+        });
+    }
+
+    // GLTFLoader returns animation clips beside the scene. Preserve them on
+    // the Object3D root so file entities, components, and model tools expose
+    // the same animation source.
+    scene.animations = Array.isArray(gltf.animations) ? gltf.animations : [];
+    markGltfMaterialConvention(scene);
+    return scene;
+}
+
+export function hasModelAssetRuntime(model) {
+    return typeof model?.[MODEL_ASSET_RUNTIME]?.update === 'function';
+}
+
+export function updateModelAssetRuntime(model, deltaTime) {
+    return model?.[MODEL_ASSET_RUNTIME]?.update?.(deltaTime) === true;
+}
+
+function disposeModelAssetRuntime(model) {
+    const runtime = model?.[MODEL_ASSET_RUNTIME];
+    if (!runtime) return false;
+    runtime.dispose?.();
+    try { delete model[MODEL_ASSET_RUNTIME]; } catch { /* non-critical teardown */ }
+    return true;
 }
 
 // glTF keeps top-left-origin UVs: GLTFLoader marks flipY=false on textures it
@@ -356,6 +488,7 @@ export function unwrapMaterialSurfaceOverrides(model) {
  */
 export function disposeModelAssetInstance(model) {
     if (!model) return;
+    disposeModelAssetRuntime(model);
     unwrapMaterialSurfaceOverrides(model);
     const materials = new Set();
     const boneTextures = new Set();
@@ -410,6 +543,7 @@ function disposeTextureValue(value, textures, visited) {
  */
 export function disposeModelAsset(model) {
     if (!model) return;
+    disposeModelAssetRuntime(model);
     unwrapMaterialSurfaceOverrides(model);
     const geometries = new Set();
     const materials = new Set();

@@ -9,18 +9,69 @@ export const DEFAULT_SEARCH_URL = 'https://duckduckgo.com/?q=';
 // together. Also the budget a search query is encoded into below.
 const MAX_URL_LENGTH = 16384;
 
-function buildSearchUrl(query) {
-    // Fill the remaining URL budget one complete code point at a time so a
-    // long or heavily encoded query is truncated safely instead of ignored.
-    let remaining = MAX_URL_LENGTH - DEFAULT_SEARCH_URL.length;
-    let encoded = '';
-    for (const character of query) {
-        const part = encodeURIComponent(character);
-        if (part.length > remaining) break;
-        encoded += part;
-        remaining -= part.length;
+// The engines Settings offers by name. A search address is an ordinary http(s)
+// URL the query is appended to, so nothing here widens what the sanitizer above
+// accepts — an engine only decides WHICH address a non-address gets turned into.
+export const CUSTOM_SEARCH_ENGINE_ID = 'custom';
+export const SEARCH_ENGINES = Object.freeze([
+    { id: 'duckduckgo', label: 'DuckDuckGo', searchUrl: DEFAULT_SEARCH_URL },
+    { id: 'google', label: 'Google', searchUrl: 'https://www.google.com/search?q=' },
+    { id: 'bing', label: 'Bing', searchUrl: 'https://www.bing.com/search?q=' },
+    { id: 'startpage', label: 'Startpage', searchUrl: 'https://www.startpage.com/sp/search?query=' }
+].map((engine) => Object.freeze(engine)));
+
+/**
+ * The address searches go to. A custom address may mark where the query
+ * belongs with `%s`; without one the query is appended, which is what every
+ * built-in engine above relies on. An unusable custom address falls back to the
+ * default rather than leaving the address bar unable to search at all.
+ */
+export function searchUrlForEngine(id, customUrl = null) {
+    if (id === CUSTOM_SEARCH_ENGINE_ID) return normalizeWebUrl(customUrl) || DEFAULT_SEARCH_URL;
+    return SEARCH_ENGINES.find((engine) => engine.id === id)?.searchUrl || DEFAULT_SEARCH_URL;
+}
+
+export function buildSearchUrl(query, searchUrl = DEFAULT_SEARCH_URL) {
+    const template = normalizeWebUrl(searchUrl) || DEFAULT_SEARCH_URL;
+    // Only the first slot is filled, so the budget below is exact whatever the
+    // template looks like.
+    const slot = template.indexOf('%s');
+    const room = MAX_URL_LENGTH - (slot === -1 ? template.length : template.length - 2);
+    const characters = [...query];
+    // Fill the budget one complete code point at a time so a long or heavily
+    // encoded query is truncated safely instead of ignored.
+    const encodeUpTo = (count) => {
+        let remaining = room;
+        let encoded = '';
+        for (const character of characters.slice(0, count)) {
+            const part = encodeURIComponent(character);
+            if (part.length > remaining) break;
+            encoded += part;
+            remaining -= part.length;
+        }
+        return encoded;
+    };
+    // encodeURIComponent leaves a few characters raw that URL SERIALIZATION
+    // then percent-escapes — an apostrophe in a query becomes %27 — so the
+    // budget above can undercount and the finished address can run past the
+    // bound. Measuring the serialized result and shrinking is the only exact
+    // way; it converges in a handful of rounds and almost always in one.
+    let count = characters.length;
+    while (count > 0) {
+        const encoded = encodeUpTo(count);
+        if (!encoded) return null;
+        // A function replacement, because `$&` and friends in an encoded query
+        // are substitution patterns to String.replace and would corrupt the
+        // address.
+        const built = slot === -1
+            ? `${template}${encoded}`
+            : template.replace('%s', () => encoded);
+        const url = normalizeWebUrl(built);
+        if (!url) return null;
+        if (url.length <= MAX_URL_LENGTH) return url;
+        count = Math.floor(count * (MAX_URL_LENGTH / url.length));
     }
-    return encoded ? normalizeWebUrl(`${DEFAULT_SEARCH_URL}${encoded}`) : null;
+    return null;
 }
 
 // Mirrors electron/browser-urls.js sanitizeBrowserUrl. The Electron main
@@ -51,10 +102,11 @@ export function normalizeWebUrl(input) {
 
 // Resolve text submitted through the browser's address bar. Explicit web URLs,
 // recognizable hostnames, IP literals, localhost, and host:port shorthand
-// navigate directly. Everything else becomes a DuckDuckGo query, matching the
-// behavior users expect from a browser omnibox without weakening the URL
-// sanitizer used by persistence and privileged open paths.
-export function resolveBrowserInput(input) {
+// navigate directly. Everything else becomes a query for the configured search
+// engine (DuckDuckGo unless Settings says otherwise), matching the behavior
+// users expect from a browser omnibox without weakening the URL sanitizer used
+// by persistence and privileged open paths.
+export function resolveBrowserInput(input, { searchUrl = DEFAULT_SEARCH_URL } = {}) {
     if (typeof input !== 'string') return null;
     const trimmed = input.trim();
     if (!trimmed) return null;
@@ -82,7 +134,7 @@ export function resolveBrowserInput(input) {
         }
     }
 
-    return buildSearchUrl(trimmed);
+    return buildSearchUrl(trimmed, searchUrl);
 }
 
 // Is this address part of a sign-in flow rather than a page worth reopening?

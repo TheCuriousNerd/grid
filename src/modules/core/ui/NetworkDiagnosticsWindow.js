@@ -63,7 +63,16 @@ const EVENT_STYLES = Object.freeze({
     'peer-left': { group: 'peers', severity: 'info', label: 'Peer left' },
     'peer-disconnected': { group: 'peers', severity: 'warn', label: 'Peer disconnected' },
     'peer-blocked': { group: 'peers', severity: 'warn', label: 'Peer blocked' },
-    'peer-unblocked': { group: 'peers', severity: 'info', label: 'Peer unblocked' }
+    'peer-unblocked': { group: 'peers', severity: 'info', label: 'Peer unblocked' },
+    // Peer connections the user started by address. Without entries here
+    // these fall through to the unstyled 'other' group, which the Events
+    // pane's group filter cannot select — so the one thing a user debugging
+    // a failed connection would look for is the hardest thing to find.
+    'direct-connect': { group: 'connection', severity: 'good', label: 'Direct connection' },
+    'direct-connect-failed': { group: 'connection', severity: 'bad', label: 'Direct connection failed' },
+    'public-connect': { group: 'connection', severity: 'good', label: 'Public connection' },
+    'public-connect-refused': { group: 'connection', severity: 'bad', label: 'Public connection refused' },
+    'server-claim-refreshed': { group: 'connection', severity: 'info', label: 'Server claim renewed' }
 });
 
 const RENDER_THROTTLE_MS = 250;

@@ -115,6 +115,32 @@ function buildControlsPage(grid) {
     }
     el.appendChild(keyboard);
 
+    const devices = document.createElement('div');
+    const deviceHeading = document.createElement('h3');
+    deviceHeading.textContent = 'Controllers & Input Devices';
+    devices.appendChild(deviceHeading);
+    const connectedDevices = input?.api?.getDevices?.() || [];
+    if (connectedDevices.length === 0) {
+        const empty = document.createElement('p');
+        empty.textContent = 'No controller is active. Connect a gamepad and press a button, or use a '
+            + 'hardware adapter module for another peripheral.';
+        devices.appendChild(empty);
+    } else {
+        const list = document.createElement('ul');
+        for (const device of connectedDevices) {
+            const item = document.createElement('li');
+            item.textContent = `${device.name} — ${device.type}`;
+            list.appendChild(item);
+        }
+        devices.appendChild(list);
+    }
+    const deviceNote = document.createElement('p');
+    deviceNote.className = 'help-note';
+    deviceNote.textContent = 'Map every controller, accessibility control, or adapter-backed peripheral '
+        + 'in Cyberdeck → Settings → Hardware → Controllers & Input Devices.';
+    devices.appendChild(deviceNote);
+    el.appendChild(devices);
+
     const mouse = document.createElement('div');
     mouse.innerHTML = `
         <h3>Mouse</h3>
@@ -438,10 +464,12 @@ const BUILT_IN_HELP_PAGES = [
         id: 'controls',
         icon: 'grid:gamepad',
         title: 'Controls & Shortcuts',
-        blurb: 'Every key and mouse control, live from your current layout.',
-        keywords: ['keys', 'keyboard', 'mouse', 'shortcuts', 'hotkeys', 'bindings', 'wasd', 'arrow keys'],
+        blurb: 'Keyboard, mouse, touch, controllers, and peripherals from your live layout.',
+        keywords: ['keys', 'keyboard', 'mouse', 'touch', 'controller', 'gamepad', 'joystick', 'peripheral',
+            'shortcuts', 'hotkeys', 'bindings', 'wasd', 'arrow keys'],
         searchText: 'Keyboard and mouse controls. Move forward backward strafe left right walk jump gravity fly up down '
             + 'sprint rotate tilt camera arrow keys page up page down. '
+            + 'Controller gamepad joystick axes buttons multiple devices hardware peripheral HID MIDI serial accessibility. '
             + 'Profile menu space map objects menu inventory cyberdeck settings keybinds rebind widgets '
             + 'module settings friends list network panel console '
             + 'help window. Left click select interact, right drag look around, right click context menu, '
@@ -551,7 +579,10 @@ const BUILT_IN_HELP_PAGES = [
                 <li><strong>Move</strong> — drag the title bar.</li>
                 <li><strong>Resize</strong> — drag the bottom-right corner.</li>
                 <li><strong>Minimize</strong> — click <strong>−</strong> to put a desktop window in the dock
-                    along the bottom of the screen. Click its title in the dock to restore it.</li>
+                    along the bottom of the screen. Click its title in the dock to restore it. Drag a minimized
+                    box along the bottom to reorder it, or drag it off the bottom to park it anywhere on the
+                    screen — it stays where you put it, and returns there the next time you minimize that
+                    window. Drag it back to the bottom to rejoin the row.</li>
                 <li><strong>Close</strong> — click <strong>✕</strong> in the title bar.</li>
                 <li><strong>Place into the world</strong> — click the <strong>cube icon</strong> in the title
                     bar. A public placement shares its stable kind and serializable params: peers with that kind's
@@ -589,17 +620,21 @@ const BUILT_IN_HELP_PAGES = [
         title: 'Widgets & Screen Layout',
         blurb: 'Arrange persistent screen-space tools without turning them into windows.',
         keywords: ['widget', 'screen', 'layout', 'dock', 'drag', 'lock', 'minimap', 'fps',
+            'performance', 'triangles', 'draw calls', 'resolution', 'shadows',
             'network status', 'mobile keyboard', 'touch', 'settings', 'visibility', 'collapse'],
         html: `
-            <p><strong>Widgets</strong> are persistent screen-space tools such as the minimap, FPS counter,
-            mobile keyboard launcher, and network status. They stay out of the 3D world while keeping useful
-            status and actions close at hand.</p>
+            <p><strong>Widgets</strong> are persistent screen-space tools such as the minimap, performance
+            monitor, mobile keyboard launcher, and network status. They stay out of the 3D world while keeping
+            useful status and actions close at hand.</p>
             <h3>Arrange widgets</h3>
             <ul>
                 <li><strong>Drag the header</strong> to undock a widget and place it freely on screen.</li>
                 <li><strong>Right-click</strong> a draggable widget to lock or unlock its movement.</li>
                 <li>Open <strong><kbd>C</kbd> → Settings → Widgets</strong> to show or hide configurable
                     widgets and dock them at the top or bottom, aligned left, center, or right.</li>
+                <li>The <strong>Performance</strong> monitor reports FPS, frame time, draw calls, triangles,
+                    renderer assets, resolution scale, and the effective local shadow mode. Enable it while
+                    comparing a heavy object or view.</li>
                 <li>Use a widget's own header controls to collapse or dismiss it when those actions are available.</li>
             </ul>
             <h3>Minimap markers</h3>
@@ -665,11 +700,12 @@ const BUILT_IN_HELP_PAGES = [
                     part of your public presence, so other people in the space
                     see the same design.</li>
                 <li><strong>Settings</strong> — everything the <kbd>ESC</kbd> menu used to hold, in five
-                    sub-tabs. <strong>General</strong> covers mouse and touch controls, visual effects, selection colors,
-                    placement, inventory, object deletion, and which space Grid starts in.
-                    <strong>Keybinds</strong> is the key layout. <strong>Hardware</strong> has a
-                    Sound section for output levels, microphone, speakers, voice activation and
-                    push to talk, plus a Camera section for choosing and locally testing a camera.
+                    sub-tabs. <strong>General</strong> covers mouse and touch controls, rendering and shadow quality,
+                    visual effects, selection colors, placement, inventory, object deletion, and which space Grid starts in.
+                    <strong>Keybinds</strong> is the keyboard layout. <strong>Hardware</strong> maps
+                    every connected controller or adapter-backed peripheral, has a Sound section for
+                    output levels, microphone, speakers, voice activation and push to talk, and has a
+                    Camera section for choosing and locally testing a camera.
                     The round microphone button above the chat bubble does the same voice job on
                     screen, and right-clicking it switches modes or hides it.
                     <strong>Widgets</strong> shows, hides, and docks managed screen widgets.
@@ -752,7 +788,7 @@ const BUILT_IN_HELP_PAGES = [
             'box select', 'marquee', 'multi-select', 'hierarchy', 'go to', 'transform', 'gizmo', 'snap',
             'undo', 'redo', 'duplicate', 'align', 'distribute', 'properties', 'tag', 'search', 'sort',
             'file filter', 'manual order', 'reorder', 'media', 'playing', 'playback', 'audio', 'video',
-            'lock', 'movement lock', 'drag lock', 'prefab', 'template', 'spinner', 'rotate',
+            'lock', 'movement lock', 'drag lock', 'hide', 'show', 'visibility', 'prefab', 'template', 'spinner', 'rotate',
             'rotate x', 'rotate y', 'rotate z', 'rotation speed',
             'access', 'permission', 'owner', 'collaborator'],
         html: `
@@ -789,6 +825,10 @@ const BUILT_IN_HELP_PAGES = [
             <p>Right-click an object or another user's hierarchy row, press <kbd>ENTER</kbd> on it, or use its
             ⋮ button to open the same actions available in the world. <strong>Go To</strong> moves the camera
             to a useful view of the chosen object or person.</p>
+            <p>Each object row starts with an eye and a padlock. The eye hides or shows that object without
+            removing it from the space, and the padlock locks or unlocks its drag movement; both are undoable
+            and match the same controls at the top of its Properties window. Rows you may not modify show the
+            current state but stay disabled.</p>
             <h3>Selecting &amp; duplicating</h3>
             <ul>
                 <li><strong>Move directly</strong> — left-drag an object. Use the mouse wheel while carrying it
@@ -819,6 +859,11 @@ const BUILT_IN_HELP_PAGES = [
                     tab lets an object owner choose layer inheritance, owner-only editing, layer Editors, or
                     specific collaborators; the layer owner always retains moderation. Components remain in
                     their own tab, and <strong>Get Info</strong> shows identity and ownership details.</li>
+                <li>The <strong>Info</strong> tab also reports what an object is made of: triangle and vertex
+                    counts, meshes, materials, textures and their approximate memory, bones and morph targets
+                    where a model has them, and its world size in metres. The counts come from what is
+                    currently drawn, so a model that is still loading reports its placeholder until the real
+                    geometry arrives. Multi-Properties totals the same counts across the selection.</li>
                 <li>Properties keeps the original fixed-speed X/Y <strong>Spinner</strong> and adds separate
                     <strong>Rotate X</strong>, <strong>Rotate Y</strong> and <strong>Rotate Z</strong> toggles
                     sharing one slider and numeric speed in degrees per second. Ambient rotation is visual: it
@@ -828,7 +873,11 @@ const BUILT_IN_HELP_PAGES = [
             <p><kbd>Ctrl</kbd>/<kbd>Cmd</kbd>+<kbd>Z</kbd> undoes recent world edits.
             <kbd>Ctrl</kbd>/<kbd>Cmd</kbd>+<kbd>Shift</kbd>+<kbd>Z</kbd> or <kbd>Ctrl</kbd>+<kbd>Y</kbd> redoes
             them. The history keeps up to 100 edits, including transforms, renames, duplication, deletion,
-            and inventory moves.</p>
+            inventory moves in both directions, component changes, and the Properties settings — colour and
+            transparency, motion toggles and speed, media volume, playback speed and loop.</p>
+            <p>The chord works wherever you are in Grid, so an edit made in a panel is undoable without
+            clicking back to the world first. The exception is a text field or a browser panel: while the caret
+            is in one, <kbd>Ctrl</kbd>/<kbd>Cmd</kbd>+<kbd>Z</kbd> undoes your typing there instead.</p>
             <p class="help-note">In shared spaces, what you can spawn, move, clone, or delete depends on your
             layer role and the object's Access policy. Object Access controls editing, not secrecy: synchronized
             metadata and file bytes already held by a peer are not hidden or recalled.</p>
@@ -897,7 +946,7 @@ const BUILT_IN_HELP_PAGES = [
         blurb: 'Import, open, view, transfer, and customize files, media, and models.',
         keywords: ['file', 'folder', 'directory', 'drag', 'drop', 'upload', 'download', 'pdf', 'text',
             'image', 'gif', 'video', 'audio', 'media', 'play', 'loop', 'autoplay', 'bezel', 'model',
-            'glb', 'gltf', 'obj', 'stl', 'ply', 'fbx', 'double click', 'viewer', 'missing',
+            'glb', 'gltf', 'vrm', 'obj', 'stl', 'ply', 'fbx', 'double click', 'viewer', 'missing',
             'recover', 'reconnect', 'moved', 'find file'],
         html: `
             <h3>Bringing files in</h3>
@@ -929,7 +978,7 @@ const BUILT_IN_HELP_PAGES = [
             <strong>Spawn images and PDFs flat</strong> under
             <strong>Cyberdeck → Settings → General → Placement</strong>.</p>
             <p>Video autoplay makes one playback attempt when the object appears. Browser policy may block
-            unmuted autoplay; if that happens, press Play. Models support GLB/GLTF, OBJ, STL, PLY, and FBX,
+            unmuted autoplay; if that happens, press Play. Models support GLB/GLTF, VRM, OBJ, STL, PLY, and FBX,
             with source up-axis and show-model controls in Properties. The model viewer also has an Auto-spin toggle.</p>
             <h3>Where files live</h3>
             <p>Files are stored by the local Grid storage server on your machine. Nothing leaves your
@@ -998,9 +1047,12 @@ const BUILT_IN_HELP_PAGES = [
                 <li>Hold <kbd>ALT</kbd> while dropping to <strong>move</strong> the world object into
                     Inventory instead.</li>
                 <li>Or <strong>right-click</strong> a file or folder and choose
-                    <strong>Store in Inventory</strong> to move it (works on multi-selections too).</li>
+                    <strong>Copy to Inventory</strong> — the world object stays exactly where it is
+                    (works on multi-selections too). The menu always copies; dragging follows the
+                    <strong>Copy items in and out</strong> preference described below (with the default,
+                    hold <kbd>ALT</kbd> to move; with it off, drag normally to move).</li>
                 <li>Folders keep their entire contents, and <kbd>Ctrl</kbd>/<kbd>Cmd</kbd>+<kbd>Z</kbd>
-                    undoes a store.</li>
+                    undoes a store or a copy.</li>
             </ul>
             <h3>Taking things out</h3>
             <ul>
@@ -1189,7 +1241,8 @@ const BUILT_IN_HELP_PAGES = [
                 <li><strong>Status</strong> shows connection state, latency, jitter, packet loss, peers, and
                     reconnect status.</li>
                 <li><strong>Connections</strong> can link directly to a Grid server at a LAN or Tailscale IP
-                    address when broadcast discovery cannot reach it.</li>
+                    address when broadcast discovery cannot reach it, and to an explicitly exposed server on
+                    the public Internet by hostname or public IP.</li>
                 <li>Ping a peer, enter one of their available layers, or retry a failed connection.</li>
                 <li>Open <strong>Diagnostics</strong> for the full picture.</li>
             </ul>
@@ -1230,6 +1283,29 @@ const BUILT_IN_HELP_PAGES = [
             wrap an IPv6 address in brackets when specifying its port, such as <code>[fd7a::8]:312</code>.
             Grid verifies that the address is another private-network Grid server before joining it to the mesh,
             and keeps retrying that direct link for the rest of the session.</p>
+            <h3>Connecting over the Internet</h3>
+            <p>The same box accepts a hostname or a public IP — <code>grid.example.com</code>,
+            <code>203.0.113.20:4312</code>, <code>[2001:db8::20]:4312</code>. Those never use the plain local
+            path: Grid connects over TLS only, and both servers sign a challenge proving which machine is on
+            the other end before anything joins the mesh.</p>
+            <p>What you see next depends on who owns that server. A server whose owner is in your friends list
+            connects straight away as <strong>Verified server owned by …</strong>. One this Grid installation
+            trusted before is <strong>Previously trusted</strong>. Anything else shows its fingerprint and waits
+            for you to confirm it. A fingerprint-bound one-time <code>grid://connect?…</code> invite is already
+            explicit consent, so it connects and saves automatically after the remote identity matches. Saved
+            server trust and callback permission are machine-wide across local profiles. If a saved server changes
+            owner, Grid stops and asks you to revoke the saved trust first rather than quietly connecting to
+            someone new at a name you trusted.</p>
+            <p>Reaching a verified server does not give it or its owner access to your private layers, files,
+            or inventory. Layer permissions and file sharing still decide those exactly as they did before.</p>
+            <p>To let others reach <em>your</em> Grid, open Cyberdeck → System → <strong>This Grid server</strong>,
+            claim it with your profile, and turn on <strong>Accept public Grid connections</strong>. You also
+            need the port reachable from outside — global IPv6, a forwarded router port, or a proxy that
+            forwards TLS without decrypting it. Grid does not punch through NAT for you.</p>
+            <p>Turning that switch on does not open your Grid to strangers. Someone connecting in has to
+            either redeem a <strong>pairing invite</strong> you generated, or be a server you already
+            connected out to and trusted. Everyone else is refused, so an exposed port is not an open
+            door.</p>
             <p>Both steps need to arrive, so a peer that never appears is usually a firewall dropping
             <em>incoming</em> connections on one machine. The symptom is one-sided or total: you may see them
             while they cannot see you, or neither of you appears to the other. Grid retries and, if the machine
@@ -1357,7 +1433,7 @@ const BUILT_IN_HELP_PAGES = [
         title: 'Custom Keybindings',
         blurb: 'Rebinding any key, adding alternates, clearing keys, and resetting to defaults.',
         keywords: ['rebind', 'keybind', 'remap', 'shortcut', 'customize', 'change key', 'clear', 'unbind',
-            'remove', 'reset', 'defaults'],
+            'remove', 'reset', 'defaults', 'controller', 'gamepad', 'joystick', 'peripheral'],
         html: `
             <p>Every shortcut in Grid — including the <kbd>H</kbd> key that opens this window — can be
             changed, and any action you do not want a key for can be left unbound.</p>
@@ -1389,6 +1465,8 @@ const BUILT_IN_HELP_PAGES = [
                     tab.</li>
                 <li><strong>Reset to Defaults</strong> above the Keybinds list restores the original layout and
                     brings back every cleared key.</li>
+                <li>Controller buttons can target these same actions. Axes and buttons are mapped separately
+                    in <strong>Settings → Hardware → Controllers & Input Devices</strong>.</li>
             </ul>
             <p class="help-note">This help window is the action called <em>toggleHelp</em> in the Keybinds list.</p>
         `

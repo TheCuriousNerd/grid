@@ -948,7 +948,9 @@ export default {
         });
         grid.modules.on('settings:changed', ({ key } = {}) => {
             if (key === 'allowCustomShaders') {
-                this.runtime?.refreshTypes(['material-surface', 'shader-material']);
+                this.runtime?.refreshTypes([
+                    'material-surface', 'shader-material', 'space-grid'
+                ]);
             }
         });
         this._bindFileEvents();

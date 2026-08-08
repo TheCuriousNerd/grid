@@ -42,18 +42,41 @@
 const MAX_URL_LENGTH = 16384;
 export const DEFAULT_SEARCH_URL = 'https://duckduckgo.com/?q=';
 
+// Mirrors buildSearchUrl in src/modules/core/browser/urls.js, minus the
+// configurable engine — the renderer resolves a search against the engine the
+// user chose and hands this side a finished address, so what reaches here is
+// the fallback for callers that pass raw text.
 function buildSearchUrl(query) {
-    // Fill the remaining URL budget one complete code point at a time so a
-    // long or heavily encoded query is truncated safely instead of ignored.
-    let remaining = MAX_URL_LENGTH - DEFAULT_SEARCH_URL.length;
-    let encoded = '';
-    for (const character of query) {
-        const part = encodeURIComponent(character);
-        if (part.length > remaining) break;
-        encoded += part;
-        remaining -= part.length;
+    const room = MAX_URL_LENGTH - DEFAULT_SEARCH_URL.length;
+    const characters = [...query];
+    // Fill the budget one complete code point at a time so a long or heavily
+    // encoded query is truncated safely instead of ignored.
+    const encodeUpTo = (count) => {
+        let remaining = room;
+        let encoded = '';
+        for (const character of characters.slice(0, count)) {
+            const part = encodeURIComponent(character);
+            if (part.length > remaining) break;
+            encoded += part;
+            remaining -= part.length;
+        }
+        return encoded;
+    };
+    // encodeURIComponent leaves a few characters raw that URL SERIALIZATION
+    // then percent-escapes — an apostrophe in a query becomes %27 — so the
+    // budget above can undercount and the finished address can run past the
+    // bound. Measuring the serialized result and shrinking is the only exact
+    // way; it converges in a handful of rounds and almost always in one.
+    let count = characters.length;
+    while (count > 0) {
+        const encoded = encodeUpTo(count);
+        if (!encoded) return null;
+        const url = sanitizeBrowserUrl(`${DEFAULT_SEARCH_URL}${encoded}`);
+        if (!url) return null;
+        if (url.length <= MAX_URL_LENGTH) return url;
+        count = Math.floor(count * (MAX_URL_LENGTH / url.length));
     }
-    return encoded ? sanitizeBrowserUrl(`${DEFAULT_SEARCH_URL}${encoded}`) : null;
+    return null;
 }
 
 // Accept only web URLs. Scheme-less input ("example.com", "localhost:5173")

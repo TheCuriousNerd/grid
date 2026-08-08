@@ -5,7 +5,8 @@ import {
     disposeModelAsset,
     parseModelAsset,
     resolveModelPreviewLimit,
-    resolveModelVertexLimit
+    resolveModelVertexLimit,
+    updateModelAssetRuntime
 } from '../../assets/ModelAssetLoader.js';
 import { applyMediaElementVolume } from '../../../../core/mediaVolume.js';
 import {
@@ -17,6 +18,7 @@ import {
     applyModelOrientationToEntity,
     configureGifLoop,
     imageNeedsFrameUpdates,
+    is3DModelType,
     isGifType,
     isLoopableAnimationType,
     normalizeAnimationSpeed,
@@ -1967,10 +1969,7 @@ export class FileEntity extends Entity {
     }
 
     is3DModelFile() {
-        const mimeType = (this.data.mimeType || '').toLowerCase();
-        const name = (this.data.name || '').toLowerCase();
-        return ['glb', 'gltf', 'obj', 'stl', 'ply', 'fbx'].some((ext) =>
-            mimeType.includes(ext) || name.endsWith(`.${ext}`));
+        return is3DModelType(this.data.mimeType, this.data.name);
     }
 
     create3DModelMesh() {
@@ -2062,6 +2061,7 @@ export class FileEntity extends Entity {
                 }
             });
             this.modelGroup.add(model);
+            this._modelObject = model;
 
             // Invisible box over the model's bounds so clicks register
             // anywhere on the object, not just where thin geometry happens
@@ -2097,6 +2097,7 @@ export class FileEntity extends Entity {
         if (this.modelGroup) {
             for (const child of [...this.modelGroup.children]) this._disposeModelObject(child);
         }
+        this._modelObject = null;
         this._modelLoaded = false;
         this._modelVertexCount = 0;
     }
@@ -2394,6 +2395,9 @@ export class FileEntity extends Entity {
         // Rotate 3D model preview
         if (this.modelPreview) {
             this.modelPreview.rotation.y = (sharedElapsed * 0.5) % (Math.PI * 2);
+        }
+        if (this.modelGroup?.visible) {
+            updateModelAssetRuntime(this._modelObject, deltaTime);
         }
 
         // Media: keep the control bar and visualizer in sync with playback.

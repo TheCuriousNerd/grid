@@ -203,6 +203,20 @@ export const GRID_ICON_NODES = Object.freeze({
             }
         ]
     ],
+    "bookmarks": [
+        [
+            "path",
+            {
+                "d": "M15 10v11l-5 -3l-5 3v-11a3 3 0 0 1 3 -3h4a3 3 0 0 1 3 3"
+            }
+        ],
+        [
+            "path",
+            {
+                "d": "M11 3h5a3 3 0 0 1 3 3v11"
+            }
+        ]
+    ],
     "browser": [
         [
             "path",
@@ -2369,6 +2383,14 @@ export const GRID_ICON_NODES = Object.freeze({
             "path",
             {
                 "d": "M3 12a9 9 0 1 0 18 0a9 9 0 1 0 -18 0"
+            }
+        ]
+    ],
+    "star": [
+        [
+            "path",
+            {
+                "d": "M12 17.75l-6.172 3.245l1.179 -6.873l-5 -4.867l6.9 -1l3.086 -6.253l3.086 6.253l6.9 1l-5 4.867l1.179 6.873l-6.158 -3.245"
             }
         ]
     ],

@@ -248,6 +248,11 @@ test('recursive struct, list, map, optional, union, and conditional controls pre
 
     const nested = control.querySelector('.ce-schema-struct').querySelectorAll('input')
         .find((input) => input.type === 'number' && input.value === '2');
+    const nestedLabelId = nested.getAttribute('aria-labelledby');
+    assert.ok(nestedLabelId, 'nested leaf controls keep an accessible name');
+    const nestedLabel = control.querySelectorAll('.ce-field-label')
+        .find((label) => label.id === nestedLabelId);
+    assert.equal(nestedLabel?.textContent, 'Amount');
     nested.value = '9';
     nested.dispatch('change');
     assert.deepEqual(changes.at(-1).nested, {

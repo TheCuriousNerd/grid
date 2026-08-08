@@ -360,7 +360,7 @@ remapping flow described later in this section is not implemented.
 | `core.crypto` | Signing identity and verification |
 | `core.console` | In-world console and command registry |
 | `core.users` | Local profile plus friends/blocking state |
-| `core.input` | Rebindable keyboard and pointer input |
+| `core.input` | Rebindable keyboard, touch, multi-gamepad, and adapter-backed peripheral input ([details](./INPUT_DEVICES.md)) |
 | `core.scene` | Three.js scenes, cameras, renderers, post-processing |
 | `core.audio` | Shared listener and global/spatial audio |
 | `core.assets` | Cached model/texture/audio/media loading |

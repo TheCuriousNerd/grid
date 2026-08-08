@@ -33,6 +33,12 @@ const MAX_MESH_PAYLOAD_BYTES = 8 * 1024 * 1024;
 const CONTENT_DEDUP_TTL = 3000;
 const DIRECT_CONNECT_TIMEOUT_MS = 5000;
 
+// One derivation of a public peer's table key, so the sweep and the
+// admission path cannot drift apart.
+export function publicPeerId(serverPublicKey) {
+    return `public:${String(serverPublicKey).slice(2, 34)}`;
+}
+
 export function formatPeerWebSocketUrl(address, port) {
     const host = isIP(address) === 6 ? `[${address}]` : address;
     return `ws://${host}:${port}`;
@@ -46,6 +52,9 @@ export class P2PManager extends EventEmitter {
         this.dataDir = dataDir;
         this.peers = new Map(); // Map<peerId, { ws, machineId, address, port, queue }>
         this.knownServers = new Map(); // "ip:port" -> { lastSeen, info }
+        // Set by PublicMeshManager: redials `publicEndpoint` records through
+        // the authenticated TLS path instead of _connectToPeer.
+        this.publicDialer = null;
         // Mesh messages carry a _meshId; remembering recently seen ids lets us
         // drop echoes (self-connections, misbehaving/old servers that re-relay)
         // so a broadcast can't circulate the mesh forever.
@@ -287,12 +296,29 @@ export class P2PManager extends EventEmitter {
         const { machineId, serverPort } = record.info || {};
         if (!machineId || !serverPort) return;
 
-        const peerId = `${machineId}:${serverPort}`;
+        // An authenticated public link is keyed by its proven identity, not
+        // by machineId:port, so it has to be looked up under that key — check
+        // the wrong one and every healthy public link looks dead, and the
+        // sweep opens a TLS connection every interval only to have it refused
+        // as a duplicate.
+        const peerId = record.publicEndpoint?.peerId || `${machineId}:${serverPort}`;
         const existing = this.peers.get(peerId);
         if (existing && (existing.ws.readyState === WebSocket.OPEN
             || existing.ws.readyState === WebSocket.CONNECTING)) {
             record.redialing = false;
             record.downSince = null;
+            return;
+        }
+
+        // Public-mesh routes never re-dial through the plaintext LAN path:
+        // they were admitted by the authenticated TLS handshake and must be
+        // re-established the same way. The public dialer throttles itself.
+        if (record.publicEndpoint) {
+            if (!record.redialing) {
+                record.redialing = true;
+                console.log(`[P2P] Public mesh link to ${peerId} is down, retrying over TLS`);
+            }
+            this.publicDialer?.(record);
             return;
         }
 
@@ -420,6 +446,62 @@ export class P2PManager extends EventEmitter {
         });
     }
 
+    // Register a socket the public mesh already authenticated. The header
+    // path never sees these; by the time a socket reaches here both sides
+    // have proved possession of their identity keys, so it joins the same
+    // peer table (heartbeat, queueing, relay) as any LAN link.
+    //
+    // The peer id comes from the PROVEN server key, not from the machine id
+    // the peer claimed. A machine id is self-asserted and only charset
+    // checked, so keying on it would let a public peer name itself after a
+    // LAN peer and take over that peer's entry — inheriting its targeted
+    // routes and displacing its socket on the next flap. The key the
+    // handshake actually proved cannot be borrowed that way.
+    adoptAuthenticatedPeer(ws, { serverPublicKey, machineId, port, address, publicTransport = true } = {}) {
+        const peerId = publicTransport && serverPublicKey
+            ? publicPeerId(serverPublicKey)
+            : `${machineId}:${port}`;
+        this._handlePeerSocket(ws, address, port, machineId, { peerId });
+        const record = this.peers.get(peerId);
+        if (record) {
+            record.publicTransport = publicTransport;
+            record.serverPublicKey = serverPublicKey ?? null;
+        }
+        return peerId;
+    }
+
+    // Track a public server for the prune sweep's redial. Keyed by identity
+    // rather than address because DNS endpoints re-resolve on every retry.
+    // The ownership recorded here is what a later redial must find
+    // unchanged. Dropping it would make the redial's ownership check pass
+    // vacuously — it would compare against undefined and admit anything.
+    rememberPublicServer({ machineId, port, serverPublicKey, ownerPublicKey = null, generation = null }, input) {
+        this.knownServers.set(`public:${serverPublicKey.slice(0, 32)}`, {
+            lastSeen: Date.now(),
+            info: { machineId, serverPort: port },
+            address: null,
+            direct: true,
+            publicEndpoint: {
+                serverPublicKey,
+                // The peer-table key this route's socket lives under, so the
+                // prune sweep can tell a healthy link from a dead one.
+                peerId: publicPeerId(serverPublicKey),
+                ownerPublicKey,
+                generation,
+                input,
+                lastAttemptAt: Date.now()
+            }
+        });
+    }
+
+    forgetPublicServer(serverPublicKey) {
+        for (const [key, record] of this.knownServers) {
+            if (record.publicEndpoint?.serverPublicKey === serverPublicKey) {
+                this.knownServers.delete(key);
+            }
+        }
+    }
+
     _connectToPeer(address, port, remoteMachineId, { force = false } = {}) {
         // Deterministic Connection Strategy:
         // Only connect if remoteMachineId > localId OR (remoteMachineId == localId && remotePort > localPort)
@@ -489,8 +571,10 @@ export class P2PManager extends EventEmitter {
         return true;
     }
 
-    _handlePeerSocket(ws, address, port, remoteMachineId) {
-        const peerId = `${remoteMachineId}:${port}`; // Unique ID for this peer connection
+    // `overridePeerId` is how an authenticated public link keys itself by its
+    // proven identity instead of a self-asserted machine id.
+    _handlePeerSocket(ws, address, port, remoteMachineId, { peerId: overridePeerId = null } = {}) {
+        const peerId = overridePeerId || `${remoteMachineId}:${port}`;
 
         // Both sides may now dial (see the `force` path in _connectToPeer), so
         // two sockets can race for one peer. An established link always wins:
@@ -546,8 +630,15 @@ export class P2PManager extends EventEmitter {
                     : this._markSeen(`raw:${raw}`, CONTENT_DEDUP_TTL);
                 if (!fresh) return;
                 delete msg._meshId;
-                // Propagate to local clients
-                this.emit('message', msg, { peerId, machineId: remoteMachineId, fromPeer: true });
+                // Propagate with the authenticated server identity attached
+                // out-of-band. A public peer cannot overwrite this field in JSON.
+                this.emit('message', msg, {
+                    peerId,
+                    machineId: remoteMachineId,
+                    fromPeer: true,
+                    publicTransport: peerRecord.publicTransport === true,
+                    serverPublicKey: peerRecord.serverPublicKey ?? null
+                });
             } catch (e) {
                 console.error('[P2P] Error parsing message:', e);
             }
