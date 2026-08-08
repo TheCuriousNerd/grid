@@ -828,7 +828,11 @@ const BUILT_IN_HELP_PAGES = [
             <p><kbd>Ctrl</kbd>/<kbd>Cmd</kbd>+<kbd>Z</kbd> undoes recent world edits.
             <kbd>Ctrl</kbd>/<kbd>Cmd</kbd>+<kbd>Shift</kbd>+<kbd>Z</kbd> or <kbd>Ctrl</kbd>+<kbd>Y</kbd> redoes
             them. The history keeps up to 100 edits, including transforms, renames, duplication, deletion,
-            and inventory moves.</p>
+            inventory moves in both directions, component changes, and the Properties settings — colour and
+            transparency, motion toggles and speed, media volume, playback speed and loop.</p>
+            <p>The chord works wherever you are in Grid, so an edit made in a panel is undoable without
+            clicking back to the world first. The exception is a text field or a browser panel: while the caret
+            is in one, <kbd>Ctrl</kbd>/<kbd>Cmd</kbd>+<kbd>Z</kbd> undoes your typing there instead.</p>
             <p class="help-note">In shared spaces, what you can spawn, move, clone, or delete depends on your
             layer role and the object's Access policy. Object Access controls editing, not secrecy: synchronized
             metadata and file bytes already held by a peer are not hidden or recalled.</p>

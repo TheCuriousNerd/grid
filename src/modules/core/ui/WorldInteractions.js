@@ -22,6 +22,7 @@ import {
 } from './SelectionAppearance.js';
 import { shouldConfirmObjectDelete } from './DeletionPreferences.js';
 import {
+    keyboardEventOwnsNativeUndo,
     keyboardEventTargetsEditableUI,
     keyboardEventTargetsInteractiveUI
 } from '../input/InputController.js';
@@ -73,6 +74,40 @@ const DELETE_SELECTION_ACTION = 'deleteSelection';
 const PRESENTATION_MOTION_KEYS = new Set([
     'animate', 'rotate', 'rotateX', 'rotateZ', 'bob', 'rotationSpeed'
 ]);
+
+// Authored data properties the object properties pane writes directly, with the
+// value that means "unset". Undo needs the default stated: a space patch is
+// built from the keys present in entity.data, so restoring an object to never
+// having had a key would otherwise leave the persisted value behind.
+const AUTHORED_PROPERTY_DEFAULTS = Object.freeze({
+    animate: false,
+    animationSpeed: 1,
+    autoplay: false,
+    bob: false,
+    dblClickAction: 'none',
+    loopAnimation: false,
+    movementLocked: false,
+    opacity: 1,
+    playbackRate: 1,
+    rotate: false,
+    rotateX: false,
+    rotateZ: false,
+    rotationSpeed: DEFAULT_OBJECT_ROTATION_SPEED,
+    showBezel: false,
+    showModel: true,
+    showNameTag: true,
+    visible: true,
+    volume: 1,
+    wireframe: false
+});
+
+// Authored values are plain JSON (numbers, booleans, strings), but a snapshot
+// must not alias anything live if one ever stops being.
+function cloneAuthoredValue(value) {
+    return value && typeof value === 'object'
+        ? JSON.parse(JSON.stringify(value))
+        : value;
+}
 
 const GO_TO_MIN_DISTANCE = 2.25;
 const GO_TO_FRAME_PADDING = 1.15;
@@ -1091,19 +1126,26 @@ export class WorldInteractions {
     }
 
     _onGlobalKeyDown(event) {
-        if (keyboardEventTargetsInteractiveUI(event)) return;
         if (!(event.ctrlKey || event.metaKey)) return;
         // Not while mid-gesture — the gesture owns its own undo entry.
         if (this.moveState || this.dragState || this.rotateState || this.boxState) return;
 
         const key = event.key.toLowerCase();
-        if (key === 'z' && !event.shiftKey) {
+        // Undo and redo are the history's wherever the user is in Grid: the
+        // Component Editor, the properties pane and every other panel push onto
+        // this same stack, so requiring a click back to the canvas first would
+        // make those entries unreachable. Only a text caret or a browser guest
+        // keeps the chord, because both answer it with an undo of their own.
+        if (key === 'z' || key === 'y') {
+            if (keyboardEventOwnsNativeUndo(event)) return;
             event.preventDefault();
-            this.history.undo();
-        } else if ((key === 'z' && event.shiftKey) || key === 'y') {
-            event.preventDefault();
-            this.history.redo();
-        } else if (key === 'd') {
+            if (key === 'z' && !event.shiftKey) this.history.undo();
+            else this.history.redo();
+            return;
+        }
+
+        if (keyboardEventTargetsInteractiveUI(event)) return;
+        if (key === 'd') {
             event.preventDefault();
             this._duplicateSelection();
         }
@@ -3662,6 +3704,116 @@ export class WorldInteractions {
         };
     }
 
+    // --- Authored data properties ---
+    // The properties pane writes straight onto entity.data. History records the
+    // keys an edit touched, so undo can put them back the same way the pane
+    // wrote them: live value, folder-child metadata, runtime hook, commit.
+    _captureAuthoredProperties(entities, keys) {
+        return entities.map((entity) => ({
+            id: entity.id,
+            values: keys.map((key) => ({
+                key,
+                hasValue: Object.prototype.hasOwnProperty.call(entity.data || {}, key),
+                value: cloneAuthoredValue(entity.data?.[key])
+            }))
+        }));
+    }
+
+    _applyAuthoredProperties(snapshots) {
+        const entities = this.grid.modules.get('core.entities');
+        this._applyingSharedToggle = (this._applyingSharedToggle || 0) + 1;
+        try {
+            for (const snapshot of snapshots) {
+                const entity = entities?.api?.get?.(snapshot.id);
+                if (entity) this._writeAuthoredProperties(entity, snapshot.values);
+            }
+        } finally {
+            this._applyingSharedToggle--;
+        }
+        this._refreshAuthoredPropertyInspectors(
+            snapshots.map(({ id }) => id),
+            {
+                allTabs: snapshots.some(({ values }) =>
+                    values.some(({ key }) => key === 'visible'))
+            }
+        );
+    }
+
+    // Push one history entry for an authored-property edit. `before` comes from
+    // _captureAuthoredProperties ahead of the edit; the after state is read back
+    // from the entities now, and an edit that changed nothing is dropped.
+    _pushAuthoredPropertyUndo(label, before) {
+        const entities = this.grid.modules.get('core.entities');
+        const live = before
+            .map((snapshot) => entities?.api?.get?.(snapshot.id))
+            .filter(Boolean);
+        if (live.length !== before.length) return false;
+        const after = this._captureAuthoredProperties(
+            live, before[0]?.values.map(({ key }) => key) || []);
+        if (JSON.stringify(before) === JSON.stringify(after)) return false;
+        this.history.push({
+            label,
+            undo: () => this._applyAuthoredProperties(before),
+            redo: () => this._applyAuthoredProperties(after)
+        });
+        return true;
+    }
+
+    // Write a batch of authored keys onto one entity. Batched rather than
+    // per-key because a single edit can touch several (colour and alpha), and
+    // each key committed on its own would be a separate persist and broadcast.
+    _writeAuthoredProperties(entity, values, { reason = 'properties' } = {}) {
+        if (!entity?.data || !values.length) return;
+        let restartsPresentation = false;
+        for (const { key, hasValue, value } of values) {
+            if (hasValue) entity.data[key] = cloneAuthoredValue(value);
+            else delete entity.data[key];
+            if (PRESENTATION_MOTION_KEYS.has(key)) restartsPresentation = true;
+        }
+        if (restartsPresentation) {
+            entity.data[PRESENTATION_EPOCH_FIELD] = this._presentationEpochNow();
+        }
+
+        for (const { key } of values) this._applyAuthoredPropertyRuntime(entity, key);
+
+        // Expanded-folder children are transient. Store their authored value
+        // on the durable child metadata and commit the containing folder.
+        const entities = this.grid.modules.get('core.entities');
+        const parent = entity.data.parentDir
+            ? entities?.api?.get?.(entity.data.parentDir)
+            : null;
+        const meta = parent?.children?.find?.((child) => child.cid === entity.data.childId);
+        if (meta) {
+            for (const { key, hasValue, value } of values) {
+                if (hasValue) meta[key] = cloneAuthoredValue(value);
+                else delete meta[key];
+            }
+            if (restartsPresentation) {
+                meta[PRESENTATION_EPOCH_FIELD] = entity.data[PRESENTATION_EPOCH_FIELD];
+            }
+            parent._commitRoot?.();
+            this.grid.modules.emit?.('entity:changed', { id: entity.id, entity, reason });
+            return;
+        }
+
+        // A patch is built from the keys present in entity.data, so restoring
+        // "this object never had the key" needs the default stated explicitly
+        // or the persisted value outlives the undo.
+        let propertyOverrides;
+        for (const { key, hasValue, defaultValue } of values) {
+            if (hasValue) continue;
+            const fallback = defaultValue !== undefined
+                ? defaultValue
+                : AUTHORED_PROPERTY_DEFAULTS[key];
+            if (fallback === undefined) continue;
+            propertyOverrides ||= {};
+            propertyOverrides[key] = fallback;
+        }
+        this.grid.modules.get('core.spaces')?.api?.commitEntityTransform?.(entity.id, {
+            propertyOverrides
+        });
+    }
+
     _captureSharedToggleSnapshots(targets, key) {
         return targets.map((entity) => ({
             id: entity.id,
@@ -3700,7 +3852,7 @@ export class WorldInteractions {
             undo: () => this._applySharedToggleSnapshots(before),
             redo: () => this._applySharedToggleSnapshots(after)
         });
-        this._refreshSharedToggleInspectors(
+        this._refreshAuthoredPropertyInspectors(
             targets.map((entity) => entity.id),
             { allTabs: definition.key === 'visible' }
         );
@@ -3721,13 +3873,13 @@ export class WorldInteractions {
         } finally {
             this._applyingSharedToggle--;
         }
-        this._refreshSharedToggleInspectors(
+        this._refreshAuthoredPropertyInspectors(
             snapshots.map(({ id }) => id),
             { allTabs: snapshots.some(({ key }) => key === 'visible') }
         );
     }
 
-    _refreshSharedToggleInspectors(entityIds, { allTabs = false } = {}) {
+    _refreshAuthoredPropertyInspectors(entityIds, { allTabs = false } = {}) {
         const unique = [...new Set(entityIds.map(String))];
         for (const id of unique) {
             this._refreshPropertiesWindows(id, allTabs ? null : 'Properties');
@@ -3736,44 +3888,18 @@ export class WorldInteractions {
     }
 
     _writeSharedToggle(entity, definition, snapshot) {
-        if (!entity?.data) return;
-        if (snapshot.hasValue) entity.data[definition.key] = snapshot.value === true;
-        else delete entity.data[definition.key];
-        const restartsPresentation = PRESENTATION_MOTION_KEYS.has(definition.key);
-        if (restartsPresentation) {
-            entity.data[PRESENTATION_EPOCH_FIELD] = this._presentationEpochNow();
-        }
-
-        this._applySharedToggleRuntime(entity, definition.key);
-
-        // Expanded-folder children are transient. Store their authored value
-        // on the durable child metadata and commit the containing folder.
-        const entities = this.grid.modules.get('core.entities');
-        const parent = entity.data.parentDir
-            ? entities?.api?.get?.(entity.data.parentDir)
-            : null;
-        const meta = parent?.children?.find?.((child) => child.cid === entity.data.childId);
-        if (meta) {
-            if (snapshot.hasValue) meta[definition.key] = snapshot.value === true;
-            else delete meta[definition.key];
-            if (restartsPresentation) {
-                meta[PRESENTATION_EPOCH_FIELD] = entity.data[PRESENTATION_EPOCH_FIELD];
-            }
-            parent._commitRoot?.();
-            this.grid.modules.emit?.('entity:changed', {
-                id: entity.id,
-                entity,
-                reason: 'shared-properties'
-            });
-            return;
-        }
-
-        const propertyOverrides = snapshot.hasValue
-            ? undefined
-            : { [definition.key]: definition.defaultValue };
-        this.grid.modules.get('core.spaces')?.api?.commitEntityTransform?.(entity.id, {
-            propertyOverrides
-        });
+        this._writeAuthoredProperties(
+            entity,
+            [{
+                key: definition.key,
+                hasValue: snapshot.hasValue,
+                value: snapshot.value === true,
+                // Shared toggles carry their own default: the multi-select
+                // window offers keys the general table need not know about.
+                defaultValue: definition.defaultValue
+            }],
+            { reason: 'shared-properties' }
+        );
     }
 
     _presentationEpochNow() {
@@ -3793,7 +3919,7 @@ export class WorldInteractions {
             : Date.now();
     }
 
-    _applySharedToggleRuntime(entity, key) {
+    _applyAuthoredPropertyRuntime(entity, key) {
         const files = this.grid.modules.get('core.files');
         if (key === 'visible') {
             const applied = this.grid.modules.get('core.spaces')?.api
@@ -3818,7 +3944,52 @@ export class WorldInteractions {
         } else if (key === 'showBezel') {
             const applied = files?.api?.applyBezelVisibility?.(entity.id);
             if (!applied) entity.applyBezelVisibility?.();
+        } else if (key === 'color' || key === 'opacity') {
+            this._applyEntityAppearance(entity);
+        } else if (key === 'volume') {
+            entity.applyVolume?.();
+        } else if (key === 'playbackRate') {
+            const applied = files?.api?.applyPlaybackRate?.(entity.id);
+            if (!applied) entity.applyPlaybackRate?.();
+        } else if (key === 'animationSpeed') {
+            files?.api?.applyAnimationSpeed?.(entity.id);
         }
+        // Motion flags, rotation speed and the double-click action are read
+        // where they are used, so writing the data is all they need.
+    }
+
+    // Appearance is authored as data.color with an optional data.opacity, and
+    // mirrored onto every material in the mesh. It lives here rather than in
+    // the properties pane so history can re-apply it after the pane that made
+    // the edit is gone.
+    _applyEntityAppearance(entity) {
+        const stored = entity?.data?.color;
+        if (stored === undefined || stored === null) return;
+        const rgb = typeof stored === 'string'
+            ? splitSerializedColor(stored).rgb
+            : `#${((Number(stored) >>> 0) & 0xffffff).toString(16).padStart(6, '0')}`;
+        const hex = parseInt(rgb.slice(1), 16);
+        const rawOpacity = Number(entity.data.opacity);
+        const alpha = Number.isFinite(rawOpacity)
+            ? Math.min(1, Math.max(0, rawOpacity))
+            : 1;
+        entity.mesh?.traverse?.((object) => {
+            if (!object.isMesh) return;
+            const materials = Array.isArray(object.material)
+                ? object.material
+                : [object.material];
+            for (const material of materials) {
+                if (!material) continue;
+                material.color?.set(hex);
+                material.opacity = alpha;
+                if (alpha < 1 && material.transparent !== true) {
+                    material.transparent = true;
+                    material.needsUpdate = true;
+                }
+            }
+        });
+        entity._syncShadowCasting?.();
+        return { rgb, alpha };
     }
 
     // --- Properties window: transform, color, animation flag ---
@@ -4468,6 +4639,48 @@ export class WorldInteractions {
             for (const settle of [...pendingFieldEdits]) settle();
         };
 
+        // Every authored-property edit made here is one history entry, so the
+        // colour, motion and media settings undo like a move or a delete does.
+        // A control that commits in one step wraps its handler; sliders and the
+        // colour swatch preview continuously, so they open the snapshot at the
+        // first preview and close it when the control settles — a whole drag
+        // stays a single undo step. Settlement is registered with the pane's
+        // disposal path for the same reason the transform fields are: a pane
+        // removed mid-edit fires neither change nor blur.
+        const undoableProperty = (label, keys, apply) => {
+            const before = this._captureAuthoredProperties([entity], keys);
+            apply();
+            this._pushAuthoredPropertyUndo(label, before);
+        };
+        // `resolveAbsent` supplies the effective value for a key the object does
+        // not author yet, for settings that fall back to something visible (a
+        // material's own colour) rather than to nothing.
+        const livePropertyEdit = (label, keys, { resolveAbsent = null } = {}) => {
+            let before = null;
+            const settle = () => {
+                if (!before) return;
+                const snapshot = before;
+                before = null;
+                // Drop the registration first: pushing can refresh this window,
+                // which disposes the pane re-entrantly.
+                pendingFieldEdits.delete(settle);
+                this._pushAuthoredPropertyUndo(label, snapshot);
+            };
+            const open = () => {
+                if (before) return;
+                before = this._captureAuthoredProperties([entity], keys);
+                if (resolveAbsent) {
+                    for (const value of before[0].values) {
+                        if (value.hasValue) continue;
+                        value.hasValue = true;
+                        value.value = resolveAbsent(value.key);
+                    }
+                }
+                pendingFieldEdits.add(settle);
+            };
+            return { open, settle };
+        };
+
         const addRow = (labelText, ...controls) => {
             const row = document.createElement('div');
             row.style.cssText = 'display:flex;align-items:center;gap:4px;margin-bottom:8px;';
@@ -4644,30 +4857,27 @@ export class WorldInteractions {
                 if (document.activeElement !== alpha) alpha.value = String(percent);
                 if (document.activeElement !== alphaNumber) alphaNumber.value = String(percent);
             };
+            // Appearance is an optional override: an object that never had one
+            // still shows its material's colour. The history snapshot records
+            // those effective values rather than an absent key, so undoing back
+            // past the first colour edit restores what was on screen.
+            const appearanceEdit = livePropertyEdit('object color', ['color', 'opacity'], {
+                resolveAbsent: (key) => (key === 'color'
+                    ? (typeof entity.data.color === 'string' ? storedColor.rgb : (meshColor ?? 0))
+                    : initialOpacity)
+            });
+
             const applyAppearance = (rgb, opacity) => {
+                appearanceEdit.open();
                 const resolved = splitSerializedColor(serializeColor(rgb, opacity));
-                const hex = parseInt(resolved.rgb.slice(1), 16);
                 // Existing primitive snapshots use a numeric RGB value. Keep
                 // that shape (and preserve string-shaped custom entities) while
                 // storing alpha separately for backwards-compatible reloads.
                 entity.data.color = typeof entity.data.color === 'string'
                     ? resolved.rgb
-                    : hex;
+                    : parseInt(resolved.rgb.slice(1), 16);
                 entity.data.opacity = resolved.alpha;
-                entity.mesh?.traverse?.((o) => {
-                    if (!o.isMesh) return;
-                    const materials = Array.isArray(o.material) ? o.material : [o.material];
-                    for (const material of materials) {
-                        if (!material) continue;
-                        material.color?.set(hex);
-                        material.opacity = resolved.alpha;
-                        if (resolved.alpha < 1 && material.transparent !== true) {
-                            material.transparent = true;
-                            material.needsUpdate = true;
-                        }
-                    }
-                });
-                entity._syncShadowCasting?.();
+                this._applyEntityAppearance(entity);
                 syncAlpha(resolved.alpha);
             };
 
@@ -4698,21 +4908,31 @@ export class WorldInteractions {
                 cancelAnimationFrame(colorPoll);
                 colorPoll = null;
             };
+            // Persist, then close the history entry the preview opened. A whole
+            // swatch session or alpha drag settles once, as one undo step.
+            const settleAppearance = () => {
+                commitAppearance();
+                appearanceEdit.settle();
+            };
             color.addEventListener('focus', () => {
                 lastColorValue = color.value;
                 if (colorPoll === null) pollColor();
             });
-            color.addEventListener('blur', stopColorPoll);
+            color.addEventListener('blur', () => {
+                stopColorPoll();
+                appearanceEdit.settle();
+            });
 
             color.addEventListener('input', applyPickedColor);
             color.addEventListener('change', () => {
                 applyPickedColor();
                 stopColorPoll();
-                commitAppearance();
+                settleAppearance();
             });
             alpha.addEventListener('input', () =>
                 applyAppearance(color.value, Number(alpha.value) / 100));
-            alpha.addEventListener('change', commitAppearance);
+            alpha.addEventListener('change', settleAppearance);
+            alpha.addEventListener('blur', appearanceEdit.settle);
             alphaNumber.addEventListener('input', () => {
                 const value = Number(alphaNumber.value);
                 if (!Number.isFinite(value)) return;
@@ -4725,8 +4945,9 @@ export class WorldInteractions {
                     return;
                 }
                 applyAppearance(color.value, Math.min(100, Math.max(0, value)) / 100);
-                commitAppearance();
+                settleAppearance();
             });
+            alphaNumber.addEventListener('blur', appearanceEdit.settle);
             alphaNumber.addEventListener('keydown', (event) => {
                 if (event.key === 'Enter') alphaNumber.blur();
                 event.stopPropagation();
@@ -4776,13 +4997,19 @@ export class WorldInteractions {
             };
             syncReadout();
 
+            const volumeEdit = livePropertyEdit('volume', ['volume']);
             const setVolume = (pct) => {
+                volumeEdit.open();
                 entity.data.volume = Math.max(0, pct) / 100;
                 entity.applyVolume?.();
                 syncReadout();
             };
             volume.addEventListener('input', () => setVolume(parseFloat(volume.value)));
-            volume.addEventListener('change', () => commit());
+            volume.addEventListener('change', () => {
+                commit();
+                volumeEdit.settle();
+            });
+            volume.addEventListener('blur', volumeEdit.settle);
             readout.addEventListener('input', () => {
                 const pct = parseFloat(readout.value);
                 if (Number.isFinite(pct)) setVolume(pct);
@@ -4792,7 +5019,9 @@ export class WorldInteractions {
                 if (Number.isFinite(pct)) setVolume(pct);
                 else syncReadout();
                 commit();
+                volumeEdit.settle();
             });
+            readout.addEventListener('blur', volumeEdit.settle);
             readout.addEventListener('keydown', (e) => {
                 if (e.key === 'Enter') readout.blur();
                 e.stopPropagation(); // keep typing away from world hotkeys
@@ -4832,18 +5061,23 @@ export class WorldInteractions {
                     speed.value = String(Math.min(400, Math.max(25, pct)));
                 }
             };
+            const speedEdit = livePropertyEdit('playback speed', ['playbackRate']);
             const applySpeed = (pct) => {
+                speedEdit.open();
                 entity.data.playbackRate = Math.min(4, Math.max(0.1, pct / 100));
                 const applied = this.grid.modules.get('core.files')
                     ?.api?.applyPlaybackRate?.(entity.id);
                 if (!applied) entity.applyPlaybackRate?.();
                 syncSpeed();
             };
+            const commitSpeed = () => {
+                commitChildAwareProperty('playbackRate', entity.data.playbackRate, 1);
+                speedEdit.settle();
+            };
             syncSpeed();
             speed.addEventListener('input', () => applySpeed(Number(speed.value)));
-            speed.addEventListener('change', () => {
-                commitChildAwareProperty('playbackRate', entity.data.playbackRate, 1);
-            });
+            speed.addEventListener('change', commitSpeed);
+            speed.addEventListener('blur', speedEdit.settle);
             readout.addEventListener('input', () => {
                 const pct = Number(readout.value);
                 if (Number.isFinite(pct)) applySpeed(pct);
@@ -4855,8 +5089,9 @@ export class WorldInteractions {
                     return;
                 }
                 applySpeed(pct);
-                commitChildAwareProperty('playbackRate', entity.data.playbackRate, 1);
+                commitSpeed();
             });
+            readout.addEventListener('blur', speedEdit.settle);
             readout.addEventListener('keydown', (event) => {
                 if (event.key === 'Enter') readout.blur();
                 event.stopPropagation();
@@ -4901,18 +5136,23 @@ export class WorldInteractions {
                     speed.value = String(Math.min(400, Math.max(25, pct)));
                 }
             };
+            const speedEdit = livePropertyEdit('GIF speed', ['animationSpeed']);
             const applySpeed = (pct) => {
+                speedEdit.open();
                 entity.data.animationSpeed = normalizeAnimationSpeed(pct / 100);
                 this.grid.modules.get('core.files')
                     ?.api?.applyAnimationSpeed?.(entity.id);
                 syncSpeed();
             };
+            const commitSpeed = () => {
+                commitChildAwareProperty('animationSpeed', entity.data.animationSpeed, 1);
+                speedEdit.settle();
+            };
             syncSpeed();
 
             speed.addEventListener('input', () => applySpeed(parseFloat(speed.value)));
-            speed.addEventListener('change', () => {
-                commitChildAwareProperty('animationSpeed', entity.data.animationSpeed, 1);
-            });
+            speed.addEventListener('change', commitSpeed);
+            speed.addEventListener('blur', speedEdit.settle);
             readout.addEventListener('input', () => {
                 const pct = parseFloat(readout.value);
                 if (Number.isFinite(pct)) applySpeed(pct);
@@ -4924,8 +5164,9 @@ export class WorldInteractions {
                     return;
                 }
                 applySpeed(pct);
-                commitChildAwareProperty('animationSpeed', entity.data.animationSpeed, 1);
+                commitSpeed();
             });
+            readout.addEventListener('blur', speedEdit.settle);
             readout.addEventListener('keydown', (e) => {
                 if (e.key === 'Enter') readout.blur();
                 e.stopPropagation();
@@ -4947,11 +5188,13 @@ export class WorldInteractions {
             loopBox.style.cursor = 'pointer';
             loopBox.title = 'Continuously repeat this video or GIF animation';
             loopBox.addEventListener('change', () => {
-                entity.data.loopAnimation = loopBox.checked;
-                const applied = this.grid.modules.get('core.files')
-                    ?.api?.applyAnimationLoop?.(entity.id);
-                if (!applied) entity.applyAnimationLoop?.();
-                commitChildAwareProperty('loopAnimation', loopBox.checked, false);
+                undoableProperty('loop', ['loopAnimation'], () => {
+                    entity.data.loopAnimation = loopBox.checked;
+                    const applied = this.grid.modules.get('core.files')
+                        ?.api?.applyAnimationLoop?.(entity.id);
+                    if (!applied) entity.applyAnimationLoop?.();
+                    commitChildAwareProperty('loopAnimation', loopBox.checked, false);
+                });
             });
             addRow('Loop', loopBox);
         }
@@ -4983,10 +5226,13 @@ export class WorldInteractions {
             }
 
             autoplayBox.addEventListener('change', () => {
-                entity.data.autoplay = autoplayBox.checked;
-                const applied = this.grid.modules.get('core.files')?.api?.applyAutoplay?.(entity.id);
-                if (!applied) entity.applyAutoplay?.();
-                commitChildAwareProperty('autoplay', autoplayBox.checked, false);
+                undoableProperty('autoplay', ['autoplay'], () => {
+                    entity.data.autoplay = autoplayBox.checked;
+                    const applied = this.grid.modules.get('core.files')
+                        ?.api?.applyAutoplay?.(entity.id);
+                    if (!applied) entity.applyAutoplay?.();
+                    commitChildAwareProperty('autoplay', autoplayBox.checked, false);
+                });
             });
             addRow('Autoplay', autoplayBox, state);
         }
@@ -5001,11 +5247,13 @@ export class WorldInteractions {
             bezelBox.style.cursor = 'pointer';
             bezelBox.title = 'Show the frame around this image or video';
             bezelBox.addEventListener('change', () => {
-                entity.data.showBezel = bezelBox.checked;
-                const applied = this.grid.modules.get('core.files')
-                    ?.api?.applyBezelVisibility?.(entity.id);
-                if (!applied) entity.applyBezelVisibility?.();
-                commitChildAwareProperty('showBezel', bezelBox.checked, false);
+                undoableProperty('bezel', ['showBezel'], () => {
+                    entity.data.showBezel = bezelBox.checked;
+                    const applied = this.grid.modules.get('core.files')
+                        ?.api?.applyBezelVisibility?.(entity.id);
+                    if (!applied) entity.applyBezelVisibility?.();
+                    commitChildAwareProperty('showBezel', bezelBox.checked, false);
+                });
             });
             addRow('Bezel', bezelBox);
         }
@@ -5035,8 +5283,10 @@ export class WorldInteractions {
                 'flex:1;min-width:0;background:#222;color:#eee;border:1px solid #555;' +
                 'border-radius:3px;padding:2px 4px;font:inherit;cursor:pointer;';
             select.addEventListener('change', () => {
-                entity.data.dblClickAction = select.value;
-                commit();
+                undoableProperty('double-click action', ['dblClickAction'], () => {
+                    entity.data.dblClickAction = select.value;
+                    commit();
+                });
             });
             addRow('Dbl-click', select);
         }
@@ -5051,9 +5301,11 @@ export class WorldInteractions {
             modelBox.style.cursor = 'pointer';
             modelBox.title = 'Show the imported 3D model instead of the placeholder icon';
             modelBox.addEventListener('change', () => {
-                entity.data.showModel = modelBox.checked;
-                entity.applyModelVisibility?.();
-                commit();
+                undoableProperty('show model', ['showModel'], () => {
+                    entity.data.showModel = modelBox.checked;
+                    entity.applyModelVisibility?.();
+                    commit();
+                });
             });
             addRow('Show model', modelBox);
         }
@@ -5096,9 +5348,11 @@ export class WorldInteractions {
             wireBox.style.cursor = 'pointer';
             wireBox.title = 'Render the shape as a wireframe instead of a solid surface';
             wireBox.addEventListener('change', () => {
-                entity.data.wireframe = wireBox.checked;
-                entity.applyWireframe();
-                commit();
+                undoableProperty('wireframe', ['wireframe'], () => {
+                    entity.data.wireframe = wireBox.checked;
+                    entity.applyWireframe();
+                    commit();
+                });
             });
             addRow('Wireframe', wireBox);
         }
@@ -5113,8 +5367,10 @@ export class WorldInteractions {
             tagBox.style.cursor = 'pointer';
             tagBox.title = 'Show the floating name label under this object';
             tagBox.addEventListener('change', () => {
-                entity.data.showNameTag = tagBox.checked;
-                commit();
+                undoableProperty('name tag', ['showNameTag'], () => {
+                    entity.data.showNameTag = tagBox.checked;
+                    commit();
+                });
             });
             addRow('Name tag', tagBox);
         }
@@ -5127,7 +5383,11 @@ export class WorldInteractions {
         spinnerBox.style.cursor = 'pointer';
         spinnerBox.title = 'Original fixed-speed X and Y tumble';
         spinnerBox.addEventListener('change', () => {
-            commitChildAwareProperty('animate', spinnerBox.checked, false);
+            // The presentation epoch is deliberately not snapshotted: restoring a
+            // motion flag restarts the motion, exactly as setting it does.
+            undoableProperty('spinner', ['animate'], () => {
+                commitChildAwareProperty('animate', spinnerBox.checked, false);
+            });
         });
         addRow('Spinner', spinnerBox);
 
@@ -5143,7 +5403,9 @@ export class WorldInteractions {
             rotateBox.style.cursor = 'pointer';
             rotateBox.title = `Continuously rotate this object around its ${label} axis`;
             rotateBox.addEventListener('change', () => {
-                commitChildAwareProperty(flag, rotateBox.checked, false);
+                undoableProperty(`rotate ${label}`, [flag], () => {
+                    commitChildAwareProperty(flag, rotateBox.checked, false);
+                });
             });
             addRow(`Rotate ${label}`, rotateBox);
         }
@@ -5178,17 +5440,23 @@ export class WorldInteractions {
                 rotateSpeedNumber.value = String(Math.round(value * 100) / 100);
             }
         };
+        const rotateSpeedEdit = livePropertyEdit('rotate speed', ['rotationSpeed']);
         const applyRotateSpeed = (value) => {
+            rotateSpeedEdit.open();
             entity.data.rotationSpeed = normalizeObjectRotationSpeed(value);
             syncRotateSpeed();
         };
-        const commitRotateSpeed = () => commitChildAwareProperty(
-            'rotationSpeed',
-            normalizeObjectRotationSpeed(entity.data.rotationSpeed),
-            DEFAULT_OBJECT_ROTATION_SPEED
-        );
+        const commitRotateSpeed = () => {
+            commitChildAwareProperty(
+                'rotationSpeed',
+                normalizeObjectRotationSpeed(entity.data.rotationSpeed),
+                DEFAULT_OBJECT_ROTATION_SPEED
+            );
+            rotateSpeedEdit.settle();
+        };
         rotateSpeed.addEventListener('input', () => applyRotateSpeed(rotateSpeed.value));
         rotateSpeed.addEventListener('change', commitRotateSpeed);
+        rotateSpeed.addEventListener('blur', rotateSpeedEdit.settle);
         rotateSpeedNumber.addEventListener('input', () => {
             if (rotateSpeedNumber.value === '') return;
             applyRotateSpeed(rotateSpeedNumber.value);
@@ -5197,6 +5465,7 @@ export class WorldInteractions {
             applyRotateSpeed(rotateSpeedNumber.value || DEFAULT_OBJECT_ROTATION_SPEED);
             commitRotateSpeed();
         });
+        rotateSpeedNumber.addEventListener('blur', rotateSpeedEdit.settle);
         rotateSpeedNumber.addEventListener('keydown', (event) => {
             if (event.key === 'Enter') rotateSpeedNumber.blur();
             event.stopPropagation();
@@ -5215,12 +5484,14 @@ export class WorldInteractions {
         bobBox.style.cursor = 'pointer';
         bobBox.title = 'Hover this object up and down';
         bobBox.addEventListener('change', () => {
-            entity.data.bob = bobBox.checked;
-            // Settle back onto the exact position when turned off.
-            if (!bobBox.checked && entity.mesh) entity.mesh.position.copy(entity.position);
-            // Not routed through the child-aware commit: directories default bob
-            // on, so an explicit false is not the same as an absent value.
-            commit();
+            undoableProperty('bobbing', ['bob'], () => {
+                entity.data.bob = bobBox.checked;
+                // Settle back onto the exact position when turned off.
+                if (!bobBox.checked && entity.mesh) entity.mesh.position.copy(entity.position);
+                // Not routed through the child-aware commit: directories default bob
+                // on, so an explicit false is not the same as an absent value.
+                commit();
+            });
         });
         const bobRow = addRow('Bobbing', bobBox);
         bobRow.style.marginBottom = '0';

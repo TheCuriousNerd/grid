@@ -1014,15 +1014,17 @@ test('undo and redo chords are claimed before Z can move the player down', (t) =
     tree.append(treeItem);
     harness.document.body.append(tree);
 
+    // The tree has no undo of its own, and its own edits go on this same
+    // history, so swallowing the chord would only make them unreachable.
     const treeUndo = harness.window.dispatch('keydown', {
         code: 'KeyZ',
         key: 'z',
         metaKey: true,
         target: treeItem
     });
-    assert.equal(treeUndo.defaultPrevented, false,
-        'a focused Objects tree keeps ownership of Command+Z');
-    assert.equal(undos, 2, 'world undo does not run behind a focused Objects tree');
+    assert.equal(treeUndo.defaultPrevented, true,
+        'a focused Objects tree still reaches the world history with Command+Z');
+    assert.equal(undos, 3, 'world undo runs from inside Grid UI that has no undo of its own');
     assert.equal(controller.keys.down, false);
 
     let duplicates = 0;
@@ -1037,6 +1039,34 @@ test('undo and redo chords are claimed before Z can move the player down', (t) =
         'a focused Objects tree keeps ownership of Command+D');
     assert.equal(duplicates, 0, 'world duplication does not run behind a focused Objects tree');
     assert.equal(controller.keys.right, false);
+
+    // Clicking a panel button — adding a component, toggling one off — leaves
+    // that button focused. The edit it just made is on this history, so the
+    // chord has to reach it from there.
+    const panelButton = harness.document.createElement('button');
+    harness.document.body.append(panelButton);
+    const buttonUndo = harness.window.dispatch('keydown', {
+        code: 'KeyZ',
+        key: 'z',
+        metaKey: true,
+        target: panelButton
+    });
+    assert.equal(buttonUndo.defaultPrevented, true);
+    assert.equal(undos, 4, 'an edit made from a panel button stays undoable');
+
+    // A text caret is the exception: the field answers with its own text undo.
+    const textField = harness.document.createElement('input');
+    textField.type = 'text';
+    harness.document.body.append(textField);
+    const fieldUndo = harness.window.dispatch('keydown', {
+        code: 'KeyZ',
+        key: 'z',
+        metaKey: true,
+        target: textField
+    });
+    assert.equal(fieldUndo.defaultPrevented, false,
+        'a focused text field keeps Command+Z for its own text undo');
+    assert.equal(undos, 4);
 
     harness.window.dispatch('keydown', {
         code: 'KeyZ',
@@ -7162,6 +7192,85 @@ test('transform fields preview while they are edited and commit once', (t) => {
     assert.equal(commits.length, 1, 'the whole edit commits once');
     assert.equal(interactions.history.undoStack.length, 1,
         'a run of previews collapses into a single undo entry');
+});
+
+test('appearance edits collapse into one undo entry and restore the effective colour', async (t) => {
+    const object = makePropertyEditObject('appearance-cube');
+    const harness = createHarness(t, { entities: [object], activeIds: [object.id] });
+    harness.modulesById.get('core.entities').api.get = (id) =>
+        id === object.id ? object : null;
+    const commits = [];
+    harness.modulesById.get('core.spaces').api.commitEntityTransform = (id, options) => {
+        commits.push({ id, options });
+        return true;
+    };
+
+    const interactions = new WorldInteractions(harness.grid, harness.windowManager);
+    const pane = interactions._buildPropertiesPane(object);
+    const [, , alpha] = propertyRow(pane, 'Color').children;
+
+    for (const value of ['80', '60', '40']) {
+        alpha.value = value;
+        alpha.dispatch('input');
+    }
+    assert.equal(object.data.opacity, 0.4, 'each step previews on the object');
+    assert.equal(interactions.history.undoStack.length, 0, 'previewing records nothing');
+
+    alpha.dispatch('change');
+    assert.equal(interactions.history.undoStack.length, 1,
+        'a whole alpha drag is one undo entry');
+    assert.equal(interactions.history.undoStack.at(-1).label, 'object color');
+
+    // The object never authored an opacity, so the entry restores the value
+    // that was on screen — read off the material — rather than an absent key
+    // the space patch has no way to express.
+    await interactions.history.undo();
+    assert.equal(object.data.opacity, 1);
+    assert.equal(object.data.color, 0x00ff00);
+    assert.equal(object.mesh.material.opacity, 1, 'the material follows the restore');
+
+    await interactions.history.redo();
+    assert.equal(object.data.opacity, 0.4);
+    assert.equal(object.mesh.material.opacity, 0.4);
+});
+
+test('motion and media toggles are undoable, and undo drops a key the object never had', async (t) => {
+    const object = makePropertyEditObject('motion-cube');
+    const harness = createHarness(t, { entities: [object], activeIds: [object.id] });
+    harness.modulesById.get('core.entities').api.get = (id) =>
+        id === object.id ? object : null;
+    const commits = [];
+    harness.modulesById.get('core.spaces').api.commitEntityTransform = (id, options) => {
+        commits.push({ id, options });
+        return true;
+    };
+
+    const interactions = new WorldInteractions(harness.grid, harness.windowManager);
+    const pane = interactions._buildPropertiesPane(object);
+    const bobBox = propertyRow(pane, 'Bobbing').children[1];
+
+    assert.equal(Object.hasOwn(object.data, 'bob'), false);
+    bobBox.checked = true;
+    bobBox.dispatch('change');
+    assert.equal(object.data.bob, true);
+    assert.equal(interactions.history.undoStack.length, 1);
+    assert.equal(interactions.history.undoStack.at(-1).label, 'bobbing');
+
+    await interactions.history.undo();
+    assert.equal(Object.hasOwn(object.data, 'bob'), false,
+        'undo restores the object to never having authored the key');
+    assert.deepEqual(commits.at(-1).options?.propertyOverrides, { bob: false },
+        'and states the default so the persisted value does not outlive the undo');
+
+    await interactions.history.redo();
+    assert.equal(object.data.bob, true);
+
+    // A toggle that lands back on the value it started at is not an edit.
+    const entriesBefore = interactions.history.undoStack.length;
+    bobBox.checked = true;
+    bobBox.dispatch('change');
+    assert.equal(interactions.history.undoStack.length, entriesBefore,
+        'a change that alters nothing adds no history');
 });
 
 // A child whose parent actually resolves, so editing it really does suspend

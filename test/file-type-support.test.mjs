@@ -1595,3 +1595,111 @@ test('directories toggle only on double-click', () => {
     directory.onInteract({ type: 'dblclick' });
     assert.equal(toggleCount, 1);
 });
+
+// Placement is the inverse of storing an item, and storing was already
+// undoable. A drop that both spawns an object and empties an inventory slot
+// has to put back both halves.
+function makePlacementHarness() {
+    const entities = new Map();
+    const undoEntries = [];
+    let nextId = 0;
+    const modules = new Map([
+        ['core.entities', {
+            api: {
+                get: (id) => entities.get(id) || null,
+                remove: (id) => { entities.delete(id); },
+                spawn: async (type, data) => {
+                    const id = data?.id || `placed-${++nextId}`;
+                    const entity = {
+                        id,
+                        type,
+                        data: { ...data, id },
+                        position: new THREE.Vector3(
+                            data?.position?.x || 0, data?.position?.y || 0, data?.position?.z || 0),
+                        rotation: new THREE.Euler(),
+                        scale: new THREE.Vector3(1, 1, 1)
+                    };
+                    entities.set(id, entity);
+                    return entity;
+                }
+            }
+        }],
+        ['core.files', { api: { prepareManifestForCurrentSpace: async (meta) => meta } }],
+        ['core.permissions', { api: { can: () => true } }],
+        ['core.spaces', {
+            api: {
+                getActiveLayer: () => 0,
+                getContext: () => ({ type: 'personal' }),
+                commitEntityTransform: () => {}
+            }
+        }],
+        ['core.storage', { api: { saveFile: async () => true } }],
+        ['core.users', { api: { getCurrentUser: () => ({ publicKey: 'owner' }) } }],
+        ['core.ui', {
+            api: {
+                showNotification: () => {},
+                registerUndo: (entry) => { undoEntries.push(entry); return true; }
+            }
+        }]
+    ]);
+    const inventory = new InventoryManager({
+        modules: { get: (id) => modules.get(id), emit: () => {} }
+    });
+    return { inventory, entities, undoEntries };
+}
+
+test('placing inventory items in the world is one undo entry that restores both sides', async () => {
+    const { inventory, entities, undoEntries } = makePlacementHarness();
+
+    await inventory.addItems([
+        { cid: 'note-a', name: 'A.txt', hash: 'a'.repeat(64), mimeType: 'text/plain' },
+        { cid: 'note-b', name: 'B.txt', hash: 'b'.repeat(64), mimeType: 'text/plain' }
+    ], []);
+    assert.equal(inventory.items.length, 2);
+
+    const placed = await inventory.placeInWorld(['note-a', 'note-b'], [], { x: 0, y: 1, z: 0 });
+    assert.equal(placed.length, 2);
+    assert.equal(inventory.items.length, 0, 'the records left the inventory');
+    assert.equal(undoEntries.length, 1, 'a multi-item placement is one entry');
+    assert.equal(undoEntries[0].label, 'place 2 items in world');
+
+    const placedIds = placed.map((entity) => entity.id);
+    await undoEntries[0].undo();
+    assert.deepEqual(inventory.items.map((item) => item.cid), ['note-a', 'note-b'],
+        'undo puts the records back in their original order');
+    assert.equal(placedIds.some((id) => entities.has(id)), false,
+        'and takes the spawned objects back out of the world');
+
+    await undoEntries[0].redo();
+    assert.equal(inventory.items.length, 0);
+    assert.deepEqual(placed.map((entity) => entity.id).filter((id) => entities.has(id)), placedIds,
+        'redo respawns under the original ids, so later history entries still resolve');
+});
+
+test('a kept placement records only the world half, and local files never touch the catalog', async () => {
+    const { inventory, entities, undoEntries } = makePlacementHarness();
+
+    await inventory.addItems([
+        { cid: 'keeper', name: 'K.txt', hash: 'c'.repeat(64), mimeType: 'text/plain' }
+    ], []);
+    const [kept] = await inventory.placeInWorld(['keeper'], [], null, { keep: true });
+    assert.equal(inventory.items.length, 1, 'a copy-out leaves the item stored');
+    assert.equal(undoEntries.length, 1);
+
+    await undoEntries[0].undo();
+    assert.equal(entities.has(kept.id), false);
+    assert.equal(inventory.items.length, 1,
+        'undoing a copy-out must not duplicate the record it never removed');
+
+    const spawnedFiles = await inventory.placeLocalFilesInWorld([
+        { name: 'one.png', hash: 'd'.repeat(64), mimeType: 'image/png' },
+        { name: 'two.png', hash: 'e'.repeat(64), mimeType: 'image/png' }
+    ], { x: 0, y: 0, z: 0 });
+    assert.equal(spawnedFiles.length, 2);
+    assert.equal(undoEntries.length, 2, 'a multi-row catalog drag is one entry');
+    assert.equal(undoEntries[1].label, 'place 2 local files in world');
+
+    await undoEntries[1].undo();
+    assert.equal(spawnedFiles.some((entity) => entities.has(entity.id)), false);
+    assert.equal(inventory.items.length, 1, 'the catalog is not an inventory folder');
+});
