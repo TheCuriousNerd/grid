@@ -1,8 +1,10 @@
 import * as THREE from 'three';
 import {
     countModelVertices,
+    hasModelAssetRuntime,
     resolveModelPreviewLimit,
-    resolveModelVertexLimit
+    resolveModelVertexLimit,
+    updateModelAssetRuntime
 } from '../../assets/ModelAssetLoader.js';
 import { getModelOrientationCorrection } from '../../files/FileTypeSupport.js';
 import {
@@ -31,6 +33,11 @@ export class ModelComponentRuntime {
         this.hiddenMaterials = [];
         this.modelMaterialStates = [];
         this.destroyed = false;
+        this.needsUpdate = false;
+        // Humanoid constraints and spring bones consume both the pose from the
+        // ordinary Model Animation mixer and the final object transform from
+        // attachments/billboards, so update late but before pre-render tasks.
+        this.updatePriority = 90;
     }
 
     async start() {
@@ -81,6 +88,7 @@ export class ModelComponentRuntime {
         this.lease = lease;
         const model = lease?.model;
         if (!model) throw new Error('The selected asset did not contain a model');
+        this.needsUpdate = hasModelAssetRuntime(model);
         const vertexCount = countModelVertices(model);
         const vertexLimit = resolveModelVertexLimit(
             files?.api?.getPreviewLimits?.()?.modelMaxVertices);
@@ -162,6 +170,11 @@ export class ModelComponentRuntime {
         this.object.nameTag?.refreshBounds?.(this.object.mesh);
     }
 
+    updateFrame(deltaTime) {
+        if (!this.needsUpdate || !this.root?.visible) return;
+        updateModelAssetRuntime(this.lease?.model, deltaTime);
+    }
+
     _applyLocalTransform(component = this.context.getComponent()) {
         if (!this.root) return;
         const properties = component?.properties || {};
@@ -233,6 +246,7 @@ export class ModelComponentRuntime {
     }
 
     async _reset() {
+        this.needsUpdate = false;
         this.root?.removeFromParent?.();
         this.root = null;
         this.modelGroup = null;
@@ -293,7 +307,7 @@ export function createModelComponentDefinition() {
                 type: 'asset',
                 assetKind: 'model',
                 label: 'Model asset',
-                description: 'GLB/GLTF is preferred; OBJ, STL, PLY, and FBX are also supported.'
+                description: 'VRM and GLB/GLTF are preferred; OBJ, STL, PLY, and FBX are also supported.'
             },
             showModel: {
                 type: 'boolean',

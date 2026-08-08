@@ -110,6 +110,7 @@ npm run test:physics    # Spatial queries, fixed physics, controllers, component
 npm run test:navigation # Navigation mesh, agents, perception, behavior trees
 npm run test:input      # Input controller
 npm run test:remote     # Remote-origin and loopback access guards
+npm run test:public-peers # Endpoint parsing/DNS, server identity, public mesh handshake
 npm run test:standalone # In-browser (IndexedDB) storage backends and server detection
 npm run test:camera     # Camera FOV and third-person behavior
 npm run test:voice      # Voice transmission modes, devices, and levels
@@ -221,6 +222,9 @@ server/server.js                    Express storage/static API + WebSocket route
 server/update.js                    Self-update service: git fast-forward + release checks
 server/addons.js                    Generic lazy server-addon discovery and WS routing
 server/p2p.js                       UDP discovery and inter-server mesh
+server/peer-endpoints.js            Endpoint parsing, DNS resolution/validation, address classes
+server/server-identity.js           Server identity key, profile ownership claims, invites
+server/public-mesh.js               Opt-in public TLS listener and authenticated mesh handshake
 vite.config.js                      Build config and PDF runtime asset copying
 public/modules/hello-grid.js        Working external-module example
 public/modules/*/addon.json         Optional self-contained client/server add-on manifests
@@ -392,7 +396,25 @@ Important entity rules:
   edits someone else's layer. Do not bypass that boundary with raw registry
   mutations.
 - History closures must re-resolve entities by id so delete/respawn sequences remain undoable.
+- Inventory placement is the mirror of capture and is undoable in the same way.
+  `InventoryManager._registerGroupedPlacementUndo` owns both halves of the
+  entry: the spawned entities leave the world and, when the placement was not a
+  `keep` copy-out, the records go back to the folder they came from at their
+  original indices. A drop spanning several folders is still one entry, with a
+  group per path. Redo respawns from id-stable snapshots rather than re-running
+  `_spawnManifest`, so an entry recorded later against one of those objects
+  still resolves after a round trip.
 - Transform and property changes must persist/sync at the same commit boundary as the existing move, rotate, scale, rename, duplicate, and delete paths.
+- Authored data properties written straight onto `entity.data` (the object
+  Properties pane's colour, motion, and media settings) go through
+  `_captureAuthoredProperties` / `_pushAuthoredPropertyUndo` in
+  `WorldInteractions`, which snapshot only the keys an edit touches and restore
+  them the way the pane wrote them: live value, folder-child metadata, runtime
+  hook, one commit. A key the object never authored needs an entry in
+  `AUTHORED_PROPERTY_DEFAULTS`, because a space patch is built from the keys
+  present in `entity.data` and would otherwise outlive the undo. A control that
+  previews continuously opens its snapshot at the first preview and settles on
+  change or blur, so a whole drag stays one history entry.
 
 ### Creator and component runtime
 
@@ -900,7 +922,7 @@ time:
   Plaza content re-seeds under the same rule; forging a *manifest* to claim
   ownership of someone's hash remains strictly owner-signed.
 
-`FileEntity` supports images, video, audio, documents, code/text, archives, and GLB/GLTF/OBJ/STL/PLY/FBX models. Model parsing is asynchronous, so keep the placeholder and failure fallback valid. Media elements are lazy, and spatial audio uses the listener exposed by `core.audio`.
+`FileEntity` supports images, video, audio, documents, code/text, archives, and GLB/GLTF/VRM/OBJ/STL/PLY/FBX models. Model parsing is asynchronous, so keep the placeholder and failure fallback valid. Media elements are lazy, and spatial audio uses the listener exposed by `core.audio`.
 
 Text, JSON, and PDF files open in managed `file-viewer` windows through `WorldInteractions`. Images have an in-space visibility toggle; audio/video normally play on their entity with `MediaControls`.
 
@@ -1260,6 +1282,90 @@ The reverse proxy must preserve `Host`, support WebSocket upgrades, connect to
 Grid over loopback, and publish a private HTTPS origin. Extra trusted origins
 must be `https://`; plaintext entries are ignored.
 
+#### Public peer connections
+
+The direct-connection path from PR #296 stays private-address-only. Reaching a
+server over the Internet is a **separate** path with a separate listener and a
+separate trust model; see `docs/PUBLIC_PEERS.md`. The invariants:
+
+- **The public listener is not the renderer listener.** `server/public-mesh.js`
+  creates its own http(s) server exposing exactly three routes — the public
+  identity document, a health probe, and the mesh WebSocket upgrade. Never
+  mount the Express app, a storage route, `/api/app-settings`, update,
+  feedback, or a server-identity route on it. A test asserts each of those
+  404s there.
+- **Off by default, and Mobile access does not imply it.** The switch is
+  machine-wide app state (`publicMesh` in `app_settings.json`), written only
+  through the host-machine-guarded route; `GRID_PUBLIC_P2P*` forces it on for
+  one session without persisting. The listener is applied *before* the setting
+  persists, so an unreadable certificate fails the request instead of
+  persisting as enabled-but-broken.
+- **`x-grid-p2p` grants nothing publicly.** A public socket is pending until
+  the mutual signed handshake completes; only then does
+  `P2PManager.adoptAuthenticatedPeer` register it. The header remains the LAN
+  mesh's admission and that is unchanged.
+- **The transcript is the channel binding.** Both nonces, both server identity
+  keys, the negotiated version, and the TLS certificate fingerprint are signed
+  by both sides. A raw-IP endpoint at a proxy-terminated listener has no
+  binding available and is refused rather than trusted on the application
+  proof alone.
+- **TLS only, never a `ws://` fallback**, at any point in the public path,
+  and **TLS must terminate at Grid's own listener**. There is deliberately no
+  proxy-terminated mode: the certificate attestation IS the channel binding,
+  and a transcript without one can be relayed verbatim by a man in the middle
+  who holds a valid certificate for the name (DNS control is enough to get
+  one). Binding the hostname does not fix it — the attacker uses the same
+  hostname. A dialer refuses a listener that presents no fingerprint.
+  Operators front the port with a TLS **pass-through** proxy (nginx `stream` +
+  `ssl_preread`, HAProxy `mode tcp`), never a terminating one.
+- **Inbound admission is not implied by a completed handshake.** The handshake
+  proves who is calling; it says nothing about whether this machine wants to
+  talk to them, and inbound has no user to ask. An inbound peer must redeem a
+  pairing invite or already be a server this machine trusted outbound
+  (`allowedServers` in the identity service's trust file, populated by invite
+  redemption and by accepting an outbound connection). Without that gate,
+  opening the port hands the mesh to anyone who can reach it.
+- **Server identity is separate from `.machine_id`.** The machine id stays a
+  routing label. The identity key lives in `<data-dir>/server_identity/` at
+  mode 0600, is imported non-extractable/sign-only, and a corrupt key file
+  raises at boot rather than minting a new identity peers would not recognize.
+- **Ownership binds a profile to a server key, never to an address.** One
+  owner per server; claims carry a generation and validity window; every
+  mutation is machine-local, challenge-bound (single-use), and signature
+  verified, with the request proof's body hash covering the durable record.
+  Durable records are signed *without* the challenge because remote peers
+  verify them without seeing it.
+- **Verified ownership is reachability, not permission.** It grants no access
+  to layers, files, inventory, or administrative APIs; `core.permissions`,
+  `core.spaces`, and signed space-bound file capabilities remain authoritative.
+  Do not let a future change read the trust state as an authorization input.
+- **Ownership changes hard-stop.** A pinned server that changes owner, drops
+  its owner, or presents a lower generation is refused outright and its held
+  socket is closed — not offered with a confirmation. Rotation is the only
+  identity change a client follows, and only through links the retired key
+  signed.
+- **DNS answers are validated and pinned per attempt.** Every A/AAAA answer
+  must be public for the public path; a mixed public/private set is the
+  rebinding shape and is refused. The dial uses the pinned address while the
+  hostname carries SNI and WebPKI validation; retries re-resolve.
+- **Automatic redials re-check ownership.** A redial admits without asking
+  anyone, so it must re-apply what the user was asked the first time: a link
+  that returns with a different owner, or an older claim generation, is
+  refused rather than silently reconnected.
+- **An authenticated public peer is keyed by its proven identity key**, not by
+  the machine id it claims. A machine id is self-asserted and only charset
+  checked, so keying on it would let a public peer name itself after a LAN
+  peer and inherit that peer's targeted routes.
+- **The main port's mesh upgrade is private-address only.** That path has no
+  cryptography at all — the header is its whole admission — which is
+  acceptable only because LAN, Tailscale, and the direct-connect path are
+  private by construction. Public peers arrive at the dedicated listener and
+  authenticate before reaching `P2PManager`.
+- **Public mesh teardown is awaited** in `server.close()` alongside add-ons.
+  An unclosed listener or outbound TLS socket keeps the process alive after
+  close reports done. Tests that boot a server must close `wss` before
+  `server`, for the same reason the existing mesh tests do.
+
 The proxy's access policy is the remote authorization boundary.
 `GRID_TRUSTED_ORIGINS` is an origin allowlist, not a user login or secret, and a
 Grid profile password encrypts only that profile's local identity vault—not
@@ -1294,7 +1400,14 @@ Bindings are user-rebindable; register actions through `core.input` rather than 
   reachable as Ctrl/Cmd+Shift plus the same key; Escape hands the keyboard back.
   The forwarded set is fixed in the main process (`electron/browser-panel-policy.js`)
   and deliberately excludes held movement and world editing.
-- Ctrl/Cmd+Z: undo; Ctrl/Cmd+Shift+Z or Ctrl+Y: redo; Ctrl/Cmd+D: duplicate
+- Ctrl/Cmd+Z: undo; Ctrl/Cmd+Shift+Z or Ctrl+Y: redo; Ctrl/Cmd+D: duplicate.
+  Undo and redo reach the world history from anywhere in Grid's own UI, because
+  every panel pushes onto that one history and a panel that swallowed the chord
+  would make its own edits unreachable. The exception is a target that answers
+  the chord itself — a text caret or a browser guest — which is what
+  `keyboardEventOwnsNativeUndo` in `input/InputController.js` decides. The wider
+  `keyboardEventTargetsInteractiveUI` guard still applies to every other world
+  shortcut, so Ctrl/Cmd+D does not fire from a focused list or button.
 - Shift during transforms: snap; 1/2/3 during free transform: move/rotate/scale
 - Inside an item list (Objects, Inventory, Local Files, Prefabs): click selects,
   Ctrl/Cmd+click toggles, Shift+click extends a range, dragging empty list space
@@ -1372,6 +1485,7 @@ Choose tests based on the changed surface, and report what was not exercised.
 | Storage/reference/recovery | `npm run test:storage` and `npm run smoke:test`; document/blob/partial APIs plus native-token/search authority and cancellation |
 | Self-contained server add-on | `npm run test:addons`; exact-route/trusted-origin activation, bounded waiters, failure closure, socket separation, and awaited shutdown |
 | Standalone/static-host storage | `npm run test:standalone`; document/blob/partial parity against the server shapes, profile vault round-trip on the local transport, standalone preference/probe decisions, and the server-only surfaces standing down |
+| Public peer connections | `npm run test:public-peers`, plus `npm run test:network` and `npm run test:remote` for the LAN/origin regressions; verify endpoint parsing and DNS rebinding rejection, the claim lifecycle (claim, refresh, transfer, revoke, rotate, destructive recovery), a forged `x-grid-p2p` header and a replayed transcript both failing admission, the public listener 404ing every renderer/storage/admin route, invite single-use and expiry, and an ownership change hard-stopping instead of connecting |
 | Remote access/origin guards | `npm run test:remote`; confirm a LAN client is still refused the bundle, storage API, CA download, and WebSocket upgrade — including one forging an allowlisted `Host` — with Mobile access off; with it on, verify a trusted direct TLS handshake, HTTPS storage, `wss://`, stable CA across restart, and that a remote client still cannot write `/api/app-settings` |
 | Touch/input | `npm run test:input`; on a coarse-pointer viewport drive joystick, look, and edge altitude, and confirm release clears every held action; long-press an object and empty ground for both context menus; double-tap empty space into interact mode, drag an object and box-select, and swap modes mid-drag |
 | Module lifecycle/registry | `npm run test:modules`; reload self plus `core.network`, `core.ui`, `core.scene`, `core.entities`; unload and disable/enable |
@@ -1652,3 +1766,60 @@ in addition to the ordinary panel empirical contracts at the top of this guide.
   cancels multi-account passkey sign-ins outright. macOS Touch ID passkeys
   stay env-gated (`GRID_WEBAUTHN_KEYCHAIN_GROUP`) until a signed build's
   `keychain-access-groups` entitlement carries the same group.
+- Bookmarks and a browser Settings page were added to both browsing surfaces.
+  They are profile-local records alongside history, home and per-site zoom
+  (`core.browser:bookmarks:v1`, `core.browser:settings:v1`), never replicated,
+  never placed in the world and never reachable from a shared browser — a
+  shared window is public and temporary, so its star and bookmarks bar are
+  hidden outright. Preserve: settings are read once per panel and refreshed
+  through `onBrowserRecordsChanged`, because the toolbar syncs on every
+  main-process state push and must not read storage there; every settings field
+  is one of a fixed set, so a corrupted record can only fall back to a default;
+  the search engine is passed INTO `resolveBrowserInput` rather than read by
+  `urls.js`, which would make `urls.js` and `store.js` a cycle; a search
+  template's `%s` is filled with a FUNCTION replacement, because `$&` inside an
+  encoded query is a `String.replace` substitution pattern; the bookmark cap
+  refuses the next bookmark instead of evicting the oldest, since unlike history
+  every entry was kept deliberately; and the desktop window keeps its OWN
+  bookmarks, settings and search choice in its own `grid-external-browser:`
+  scope, mirroring rather than sharing the panel's — its cookie jar is separate
+  too. The desktop window resolves a SEARCH itself (so its engine choice
+  applies) and passes anything address-shaped through unchanged for
+  `electron/browser-urls.js` to resolve authoritatively; `createTab` there
+  requires a real web address, which is why a blank new tab is a panel-only
+  setting.
+
+  Two things about zoom moved with the Settings default, and both are
+  load-bearing:
+
+  - `rememberHostZoom` no longer deletes a host at level 0. That sentinel was
+    correct while a missing entry meant "leave the guest alone"; a default zoom
+    makes it mean "use the default", so deleting would leave 100% as the one
+    level a site could never be pinned at. The map does not grow from passive
+    browsing — the only writers are an explicit zoom gesture and the wheel
+    handler below.
+  - A zoom level set while a document is LOADING is discarded. Measured on
+    Electron 43: the default arrived on `did-navigate` and the page still came
+    up at 100%, because Chromium re-initializes a guest's zoom from the session
+    as the page comes up, while the same level set on an idle page sticks. So
+    the panel asserts the level when the address changes AND again when loading
+    finishes, and never on the pushes in between — main's command handler ends
+    in `pushState`, so a continuous re-assert would re-enter through the state
+    channel. Ctrl/Cmd+wheel is applied by main and only reported back, so a
+    level that arrives on an idle page with no navigation is read as the user's
+    own gesture and remembered, which is what makes the wheel as durable as the
+    ⋯ menu's control.
+
+  A bookmark stores the guest's FULL address, which the state channel does not
+  carry: `statePathFor` reduces every push to origin+pathname because that is
+  where single-use tokens live and those pushes feed history, the session and
+  placed tabs. So the panel asks for it explicitly with the `current-url`
+  command — an early return alongside `open-window`, which already hands the
+  same value back for the same reason — once per navigation, and falls back to
+  the reduced address if that cannot be answered. `pushState` also carries a
+  `navigation` counter, bumped on `did-navigate`/`did-navigate-in-page` and
+  containing no part of the address: without it two pages that differ only in
+  their query (one video and the next) are indistinguishable to the renderer,
+  and the star would describe the wrong one. Do not widen the reduction in
+  `statePathFor` to solve this — the explicit, user-initiated read is the
+  boundary.

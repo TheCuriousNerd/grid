@@ -7,7 +7,7 @@
  *              (controls, visual effects, selection colors, placement,
  *              inventory, deletion, startup space)
  *   keybinds — the key layout, one row per action
- *   hardware — sound levels/devices, voice transmission, and camera testing
+ *   hardware — controllers/peripherals, sound devices, voice, and camera testing
  *   widgets  — visibility and placement for managed screen widgets
  *   modules  — settings contributed by installed modules through
  *              core.ui's registerSettingsSection (sections flagged
@@ -48,6 +48,14 @@ import {
     DEFAULT_MAXIMIZE_WINDOWS_EDGE_TO_EDGE,
     MAXIMIZE_WINDOWS_EDGE_TO_EDGE_SETTING
 } from './WindowPreferences.js';
+import {
+    DEFAULT_RENDER_QUALITY,
+    DEFAULT_SHADOW_QUALITY,
+    RENDER_QUALITY_OPTIONS,
+    RENDER_QUALITY_SETTING,
+    SHADOW_QUALITY_OPTIONS,
+    SHADOW_QUALITY_SETTING
+} from '../scene/RenderQualityManager.js';
 
 // Two bindings may never be cleared away, because each one is the door to a
 // surface nothing else opens directly. The Cyberdeck holds this editor, so
@@ -231,6 +239,35 @@ async function fillGeneralPane(grid, pane, { notify, use }) {
         return box;
     };
 
+    const selectRow = (section, key, label, description, options, defaultValue) => {
+        const row = settingRow(label, description, 'label');
+        const select = document.createElement('select');
+        select.className = 'cyb-settings-select';
+        select.dataset.settingKey = key;
+        select.title = label;
+        select.setAttribute('aria-label', label);
+        for (const optionDefinition of options) {
+            const option = document.createElement('option');
+            option.value = optionDefinition.value;
+            option.textContent = optionDefinition.label;
+            select.appendChild(option);
+        }
+        select.value = options.some(({ value }) => value === settings[key])
+            ? settings[key]
+            : defaultValue;
+        select.addEventListener('change', async () => {
+            const value = options.some((option) => option.value === select.value)
+                ? select.value
+                : defaultValue;
+            select.value = value;
+            await write(key, value);
+            grid.modules.emit('settings:changed', { key, value });
+        });
+        row.append(select);
+        section.appendChild(row);
+        return select;
+    };
+
     const colorRow = (section, key, label, description, defaultValue) => {
         const row = settingRow(label, description, 'label');
         const picker = document.createElement('input');
@@ -322,6 +359,22 @@ async function fillGeneralPane(grid, pane, { notify, use }) {
     controls.appendChild(touchRow);
 
     const visualEffects = makeSection('Visual Effects');
+    selectRow(
+        visualEffects,
+        RENDER_QUALITY_SETTING,
+        'Rendering quality',
+        'Auto adjusts scene resolution after sustained frame-rate changes. Quality uses the display’s native scale; Balanced and Performance use progressively fewer pixels.',
+        RENDER_QUALITY_OPTIONS,
+        DEFAULT_RENDER_QUALITY
+    );
+    selectRow(
+        visualEffects,
+        SHADOW_QUALITY_SETTING,
+        'Shadow quality',
+        'Auto follows Rendering quality. This is a local display override and does not change which objects or lights the space author marked for shadows.',
+        SHADOW_QUALITY_OPTIONS,
+        DEFAULT_SHADOW_QUALITY
+    );
     toggleRow(
         visualEffects,
         'allowSpaceCameraEffects',
@@ -1405,6 +1458,32 @@ export function ensureSettingsStyles() {
         .cyb-hardware-group-heading {
             font-size:14px;font-weight:650;color:#fff;letter-spacing:0.01em;
         }
+        .cyb-input-device-list { display:flex;flex-direction:column;gap:10px; }
+        .cyb-input-device-card {
+            display:flex;flex-direction:column;gap:9px;padding:10px;
+            border:1px solid rgba(99,102,241,0.22);border-radius:9px;
+            background:rgba(9,11,18,0.45);
+        }
+        .cyb-input-device-header {
+            display:flex;align-items:flex-start;justify-content:space-between;gap:12px;
+        }
+        .cyb-input-device-identity { min-width:0; }
+        .cyb-input-device-name {
+            overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+            color:rgba(255,255,255,0.9);font-size:12px;font-weight:650;
+        }
+        .cyb-input-device-meta { margin-top:2px; }
+        .cyb-input-device-reset { flex:0 0 auto; }
+        .cyb-input-device-controls {
+            border-top:1px solid rgba(255,255,255,0.08);padding-top:7px;
+        }
+        .cyb-input-device-controls summary {
+            color:rgba(255,255,255,0.72);font-size:11px;font-weight:650;cursor:pointer;
+        }
+        .cyb-input-device-control { padding:6px 0 0; }
+        .cyb-input-device-control .cyb-settings-row-text { min-width:110px; }
+        .cyb-input-device-control .cyb-settings-select { max-width:58%; }
+        .cyb-input-device-scope { padding-top:2px; }
         .cyb-sound-slider { flex:0 0 auto;width:130px;max-width:45%;cursor:pointer;accent-color:#6366f1; }
         .cyb-sound-level {
             flex:0 0 auto;min-width:38px;text-align:right;font-size:11px;

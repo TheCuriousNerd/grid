@@ -17,6 +17,7 @@ export const GRID_ICON_SOURCES = Object.freeze({
     backpack: 'backpack',
     ban: 'ban',
     book: 'book-2',
+    bookmarks: 'bookmarks',
     browser: 'browser',
     bug: 'bug',
     camera: 'camera',
@@ -120,6 +121,7 @@ export const GRID_ICON_SOURCES = Object.freeze({
     sortDescending: 'sort-descending',
     sparkles: 'sparkles',
     sphere: 'sphere',
+    star: 'star',
     stop: 'player-stop',
     terminal: 'terminal-2',
     torus: 'rings',
@@ -162,6 +164,7 @@ export const GRID_ICON_GROUPS = Object.freeze([
             'arrowUp', 'arrowDown', 'arrowLeft', 'arrowRight',
             'chevronUp', 'chevronDown', 'chevronLeft', 'chevronRight',
             'chevronsLeft', 'chevronsRight', 'home', 'exit', 'externalLink', 'link',
+            'star', 'bookmarks',
             'menu', 'more', 'list', 'grid', 'search', 'sort', 'sortAscending', 'sortDescending',
             'focus', 'pointer', 'pin', 'expand', 'minimize'
         ]

@@ -6,8 +6,10 @@ import {
     isEditableKeyboardTarget,
     isInteractiveKeyboardTarget,
     isMobileKeyboardProxy,
+    keyboardEventOwnsNativeUndo,
     keyboardEventTargetsEditableUI,
-    keyboardEventTargetsInteractiveUI
+    keyboardEventTargetsInteractiveUI,
+    ownsNativeUndoTarget
 } from '../src/modules/core/input/InputController.js';
 import inputModule, { readSavedLayout } from '../src/modules/core/input/index.js';
 import { PartyHUD } from '../src/modules/core/ui/PartyHUD.js';
@@ -51,6 +53,7 @@ function target(tagName, options = {}) {
     const attributes = options.attributes || {};
     return {
         tagName,
+        type: options.type,
         isContentEditable: options.isContentEditable === true,
         href: options.href,
         getAttribute: (name) => name === 'href'
@@ -596,6 +599,79 @@ test('every core.input api method survives being called off the api object', asy
     assert.ok(Array.isArray(getBindings()));
 });
 
+test('adapter handles and device observers resolve the live input registry after reload', async (t) => {
+    const previousWindow = globalThis.window;
+    const previousDocument = globalThis.document;
+    globalThis.window = new FakeWindow();
+    globalThis.document = { activeElement: target('BODY'), addEventListener() {}, removeEventListener() {} };
+    const stored = new Map();
+    const listeners = new Map();
+    const grid = {
+        modules: {
+            get(id) {
+                if (id === 'core.input') return inputModule;
+                if (id === 'core.storage') {
+                    return { api: {
+                        get: (key, fallback) => stored.has(key) ? stored.get(key) : fallback,
+                        set: (key, value) => { stored.set(key, value); return true; }
+                    } };
+                }
+                return null;
+            },
+            on(event, callback) {
+                if (!listeners.has(event)) listeners.set(event, new Set());
+                listeners.get(event).add(callback);
+            },
+            off(event, callback) { listeners.get(event)?.delete(callback); },
+            emit() {}
+        }
+    };
+    t.after(async () => {
+        await inputModule.onUnload?.(grid, {});
+        if (previousWindow === undefined) delete globalThis.window;
+        else globalThis.window = previousWindow;
+        if (previousDocument === undefined) delete globalThis.document;
+        else globalThis.document = previousDocument;
+    });
+
+    await inputModule.onLoad(grid, {});
+    const events = [];
+    const observer = (event) => events.push(event.type);
+    const stopObserving = inputModule.api.onDeviceEvent(observer, { owner: 'ext.switches-a' });
+    const stopSecondObserver = inputModule.api.onDeviceEvent(observer, { owner: 'ext.switches-b' });
+    const handle = inputModule.api.registerDevice({
+        id: 'switch-board',
+        type: 'hid',
+        buttons: ['Help'],
+        defaultMapping: { buttons: ['toggleHelp'] }
+    }, { owner: 'ext.switches' });
+    let presses = 0;
+    inputModule.api.on('toggleHelp', () => { presses++; });
+    assert.equal(handle.update({ buttons: [{ pressed: true, value: 1 }] }), true);
+    assert.equal(presses, 1);
+    assert.equal(events.filter((event) => event === 'input').length, 2,
+        'the shared callback has two independent registrations');
+
+    const carried = inputModule.onUnload(grid, { reloading: true });
+    await inputModule.onLoad(grid, { previousState: carried });
+    assert.equal(inputModule.api.getDevices().length, 1);
+
+    assert.equal(handle.update({ buttons: [{ pressed: false, value: 0 }] }), true);
+    assert.equal(handle.update({ buttons: [{ pressed: true, value: 1 }] }), true);
+    assert.equal(presses, 2, 'the old handle updates the replacement registry');
+    assert.equal(stopObserving(), true, 'the old disposer removes the carried observer');
+    const eventCount = events.length;
+    handle.update({ buttons: [{ pressed: false, value: 0 }] });
+    assert.equal(events.length, eventCount + 1,
+        'disposing one registration keeps the other shared-callback observer live');
+    assert.equal(stopSecondObserver(), true);
+    const stoppedEventCount = events.length;
+    handle.update({ buttons: [{ pressed: true, value: 1 }] });
+    assert.equal(events.length, stoppedEventCount);
+    assert.equal(handle.dispose(), true);
+    assert.equal(inputModule.api.getDevices().length, 0);
+});
+
 test('saved keybind layouts read both the legacy map and the cleared-action format', () => {
     assert.equal(readSavedLayout(null), null);
     assert.equal(readSavedLayout('nope'), null);
@@ -678,6 +754,58 @@ test('input interaction guard recognizes native, contenteditable, and nested ARI
     assert.equal(keyboardEventTargetsInteractiveUI({ target: body }, { activeElement: body }), false);
     assert.equal(keyboardEventTargetsEditableUI({ target: body }, { activeElement: input }), true);
     assert.equal(keyboardEventTargetsEditableUI({ target: body }, { activeElement: button }), false);
+});
+
+test('only a text caret or a browser guest owns the undo chord', () => {
+    const body = target('BODY');
+
+    // These answer Ctrl+Z with a text undo of their own.
+    for (const element of [
+        target('TEXTAREA'),
+        target('INPUT'),
+        target('INPUT', { type: 'text' }),
+        target('INPUT', { type: 'number' }),
+        target('INPUT', { type: 'password' }),
+        target('DIV', { isContentEditable: true }),
+        target('WEBVIEW'),
+        target('DIV', { attributes: { 'data-grid-browser-host': 'grid-browser-1' } })
+    ]) {
+        assert.equal(ownsNativeUndoTarget(element), true,
+            `${element.tagName}${element.type ? `[${element.type}]` : ''}`);
+    }
+
+    // These do not, so the chord stays the world history's. Grid's own panels
+    // are built from them, which is what keeps a Component Editor or properties
+    // pane edit undoable without clicking back to the canvas first.
+    for (const element of [
+        body,
+        target('BUTTON'),
+        target('SELECT'),
+        target('INPUT', { type: 'checkbox' }),
+        target('INPUT', { type: 'range' }),
+        target('INPUT', { type: 'color' }),
+        target('A', { href: '/profile' }),
+        // A row inside the Objects tree: interactive, but with no undo of its
+        // own — the tree's edits go on the world history like everything else.
+        {
+            ...target('DIV'),
+            closest: (selector) => (selector.includes('role="tree"') ? { role: 'tree' } : null)
+        }
+    ]) {
+        assert.equal(ownsNativeUndoTarget(element), false,
+            `${element.tagName}${element.type ? `[${element.type}]` : ''}`);
+        // Every one of them still holds off the world's held-movement bindings.
+        assert.equal(
+            isInteractiveKeyboardTarget(element),
+            element !== body,
+            `${element.tagName} interactive`
+        );
+    }
+
+    const textField = target('INPUT', { type: 'text' });
+    assert.equal(keyboardEventOwnsNativeUndo({ target: body }, { activeElement: textField }), true);
+    assert.equal(keyboardEventOwnsNativeUndo({ target: textField }, { activeElement: body }), true);
+    assert.equal(keyboardEventOwnsNativeUndo({ target: body }, { activeElement: body }), false);
 });
 
 test('the mobile keyboard proxy feeds Grid bindings instead of suppressing them', (t) => {

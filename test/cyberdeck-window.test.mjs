@@ -68,6 +68,10 @@ import {
     MAXIMIZE_WINDOWS_EDGE_TO_EDGE_SETTING
 } from '../src/modules/core/ui/WindowPreferences.js';
 import {
+    RENDER_QUALITY_SETTING,
+    SHADOW_QUALITY_SETTING
+} from '../src/modules/core/scene/RenderQualityManager.js';
+import {
     MAX_ACTIONS_PER_OWNER,
     ModuleActionsRegistry
 } from '../src/modules/core/ui/ModuleActionsRegistry.js';
@@ -4173,6 +4177,9 @@ function settingsHarness(t, {
     cameraDeferred = false,
     voiceLoaded = true,
     touchControlsMode = 'auto',
+    inputDevices = [],
+    deviceMappings = {},
+    gamepadSupported = true,
     mobileAccess = null,
     mobileAccessPort = null,
     mobileAccessError = null
@@ -4234,6 +4241,8 @@ function settingsHarness(t, {
     let micOn = microphoneEnabled;
     let voiceUp = voiceLoaded;
     let currentTouchMode = touchControlsMode;
+    const currentDeviceMappings = new Map(Object.entries(deviceMappings)
+        .map(([id, profile]) => [id, structuredClone(profile)]));
     const emitVoice = (event) => {
         for (const cb of [...(voiceListeners.get(event) || [])]) cb({});
     };
@@ -4246,6 +4255,28 @@ function settingsHarness(t, {
             getBindings: () => bindings.map((binding) => ({ ...binding })),
             getActions: () => actions ?? [...new Set(bindings.map(({ action }) => action))],
             getTouchControls: () => ({ mode: currentTouchMode, active: currentTouchMode === 'on' }),
+            getDeviceSupport: () => ({ gamepad: gamepadSupported, adapters: true }),
+            getDevices: () => structuredClone(inputDevices),
+            getDeviceMapping: (deviceId) => {
+                const profile = currentDeviceMappings.get(deviceId);
+                return profile ? structuredClone(profile) : null;
+            },
+            setDeviceMapping(deviceId, mapping) {
+                const previous = currentDeviceMappings.get(deviceId);
+                if (!previous) return null;
+                const next = { ...previous, customized: true, mapping: structuredClone(mapping) };
+                currentDeviceMappings.set(deviceId, next);
+                record({ op: 'set-device-mapping', deviceId, mapping: structuredClone(mapping) });
+                return structuredClone(next);
+            },
+            resetDeviceMapping(deviceId) {
+                const previous = currentDeviceMappings.get(deviceId);
+                if (!previous) return null;
+                const next = { ...previous, customized: false };
+                currentDeviceMappings.set(deviceId, next);
+                record({ op: 'reset-device-mapping', deviceId });
+                return structuredClone(next);
+            },
             setTouchControls(mode) {
                 currentTouchMode = ['auto', 'on', 'off'].includes(mode) ? mode : 'auto';
                 record({ op: 'touch', mode: currentTouchMode });
@@ -4434,6 +4465,53 @@ test('Cyberdeck Settings persists custom shader consent and flat image/PDF place
         {
             event: 'settings:changed',
             payload: { key: 'spawnImagesAndPdfsFlat', value: true }
+        }
+    ]);
+});
+
+test('Cyberdeck General persists renderer and shadow quality independently', async (t) => {
+    const harness = settingsHarness(t, {
+        settings: {
+            [RENDER_QUALITY_SETTING]: 'balanced',
+            [SHADOW_QUALITY_SETTING]: 'low'
+        }
+    });
+    const pane = createGeneralPane(harness.grid);
+    await pane._ready;
+
+    const selects = pane.querySelectorAll('select');
+    const renderQuality = selects.find(
+        (select) => select.dataset.settingKey === RENDER_QUALITY_SETTING
+    );
+    const shadowQuality = selects.find(
+        (select) => select.dataset.settingKey === SHADOW_QUALITY_SETTING
+    );
+    assert.equal(renderQuality.value, 'balanced');
+    assert.equal(shadowQuality.value, 'low');
+    assert.deepEqual(renderQuality.querySelectorAll('option').map(({ textContent }) => textContent),
+        ['Auto', 'Quality', 'Balanced', 'Performance']);
+    assert.deepEqual(shadowQuality.querySelectorAll('option').map(({ textContent }) => textContent),
+        ['Auto', 'High', 'Medium', 'Low', 'Off']);
+
+    renderQuality.value = 'performance';
+    renderQuality.dispatch('change');
+    await flush();
+    shadowQuality.value = 'high';
+    shadowQuality.dispatch('change');
+    await flush();
+
+    assert.deepEqual(harness.writes, [
+        { key: RENDER_QUALITY_SETTING, value: 'performance' },
+        { key: SHADOW_QUALITY_SETTING, value: 'high' }
+    ]);
+    assert.deepEqual(harness.events, [
+        {
+            event: 'settings:changed',
+            payload: { key: RENDER_QUALITY_SETTING, value: 'performance' }
+        },
+        {
+            event: 'settings:changed',
+            payload: { key: SHADOW_QUALITY_SETTING, value: 'high' }
         }
     ]);
 });
@@ -5208,7 +5286,7 @@ test('Hardware offers cameras and stops its local preview when the pane closes',
 
     assert.deepEqual(
         pane.querySelectorAll('.cyb-hardware-group-heading').map((heading) => heading.textContent),
-        ['Sound', 'Camera']
+        ['Controllers & Input Devices', 'Sound', 'Camera']
     );
     const camera = pane.querySelectorAll('.cyb-sound-device')
         .find((select) => select.dataset.settingKey === CAMERA_INPUT_DEVICE_SETTING);
@@ -5230,6 +5308,105 @@ test('Hardware offers cameras and stops its local preview when the pane closes',
     pane._dispose();
     assert.equal(harness.cameraTracks[0].stopped, true);
     assert.equal(pane.querySelector('.cyb-hardware-camera-preview').hidden, true);
+});
+
+test('Hardware lists every controller and edits its axes and action buttons', async (t) => {
+    const device = {
+        id: 'gamepad:0',
+        hardwareId: 'Desk Controller',
+        name: 'Desk Controller',
+        type: 'gamepad',
+        mapping: 'standard',
+        mappingKey: 'gamepad:desk',
+        connected: true,
+        builtIn: true,
+        owner: null,
+        axes: [
+            { id: 'axis:0', label: 'Left stick horizontal' },
+            { id: 'axis:1', label: 'Left stick vertical' }
+        ],
+        buttons: [
+            { id: 'button:0', label: 'Bottom face button' },
+            { id: 'button:1', label: 'Right face button' }
+        ]
+    };
+    const profile = {
+        key: 'gamepad:desk',
+        customized: false,
+        mapping: {
+            version: 1,
+            axes: [
+                { target: 'move-x', invert: false, deadzone: 0.15 },
+                { target: 'move-y', invert: true, deadzone: 0.15 }
+            ],
+            buttons: ['up', 'down']
+        }
+    };
+    const harness = settingsHarness(t, {
+        inputDevices: [device],
+        deviceMappings: { 'gamepad:0': profile },
+        actions: ['up', 'down', 'toggleHelp']
+    });
+    const pane = createSoundPane(harness.grid, {
+        notify: (message) => harness.notifications.push(message)
+    });
+    await pane._ready;
+    await flush();
+
+    const card = pane.querySelector('.cyb-input-device-card');
+    assert.equal(card.dataset.deviceId, 'gamepad:0');
+    assert.equal(card.querySelector('.cyb-input-device-name').textContent, 'Desk Controller');
+    assert.match(card.querySelector('.cyb-input-device-meta').textContent, /standard layout/);
+    const axes = card.querySelectorAll('.cyb-input-device-axis');
+    assert.deepEqual(axes.map((select) => select.value), ['move-x:0', 'move-y:1']);
+    const buttons = card.querySelectorAll('.cyb-input-device-button');
+    assert.deepEqual(buttons.map((select) => select.value), ['up', 'down']);
+
+    harness.grid.modules.emit('module:loaded', { id: 'core.voice' });
+    assert.equal(pane.querySelector('.cyb-input-device-card'), card,
+        'unrelated module lifecycle events do not rebuild the mapping UI');
+    harness.grid.modules.emit('module:reloaded', { id: 'core.input' });
+    assert.notEqual(pane.querySelector('.cyb-input-device-card'), card,
+        'a core.input replacement refreshes the mapping UI');
+
+    const reloadedAxes = pane.querySelectorAll('.cyb-input-device-axis');
+    reloadedAxes[0].value = 'look-x:1';
+    reloadedAxes[0].dispatch('change');
+    assert.deepEqual(harness.bindingCalls.at(-1), {
+        op: 'set-device-mapping',
+        deviceId: 'gamepad:0',
+        mapping: {
+            version: 1,
+            axes: [
+                { target: 'look-x', invert: true, deadzone: 0.15 },
+                { target: 'move-y', invert: true, deadzone: 0.15 }
+            ],
+            buttons: ['up', 'down']
+        }
+    });
+
+    const remappedButton = pane.querySelectorAll('.cyb-input-device-button')[0];
+    remappedButton.value = 'toggleHelp';
+    remappedButton.dispatch('change');
+    assert.equal(harness.bindingCalls.at(-1).mapping.buttons[0], 'toggleHelp');
+
+    const reset = pane.querySelector('.cyb-input-device-reset');
+    assert.equal(reset.disabled, false);
+    reset.dispatch('click');
+    assert.deepEqual(harness.bindingCalls.at(-1), {
+        op: 'reset-device-mapping',
+        deviceId: 'gamepad:0'
+    });
+    assert.match(harness.notifications.at(-1), /mapping reset/);
+});
+
+test('Hardware explains gamepad availability before any device is exposed', async (t) => {
+    const unsupported = settingsHarness(t, { gamepadSupported: false });
+    const pane = createSoundPane(unsupported.grid);
+    await pane._ready;
+    await flush();
+    assert.match(pane.querySelector('.cyb-input-device-empty').textContent,
+        /cannot read browser gamepads/);
 });
 
 test('Hardware stops a camera stream that resolves after its pane closes', async (t) => {

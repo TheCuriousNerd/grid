@@ -414,6 +414,9 @@ function pushState(record, extra = {}) {
             // So the panel can show the current percentage and so the renderer
             // can tell an applied per-host zoom from one the user just set.
             zoom: live ? guest.getZoomLevel() : 0,
+            // Bumped on every navigation, including one that changes only the
+            // query. Carries no part of the address itself.
+            navigation: record.navigation || 0,
             findMatches: record.findMatches || 0,
             findActive: record.findActive || 0,
             // Surfaced rather than swallowed, so a page whose popups were
@@ -587,6 +590,12 @@ function wireGuest(record, guest) {
             if (event === 'did-navigate') record.lastError = null;
             if (!guest.isDestroyed()) record.currentUrl = guest.getURL() || record.currentUrl;
             if (event === 'did-navigate' || event === 'did-navigate-in-page') {
+                // The address the renderer is told about is reduced to
+                // origin+pathname, so two pages that differ only in their query
+                // — one video and the next — look identical to it. This counter
+                // is how it can tell that the page changed at all without being
+                // handed the part that was withheld.
+                record.navigation = (record.navigation || 0) + 1;
                 recordHistory(record, record.currentUrl);
             }
             pushState(record);
@@ -1238,6 +1247,17 @@ export function registerBrowserPanelIpc({
             } catch (error) {
                 throw new Error(error?.message || 'Could not open a browser window');
             }
+        }
+        // The full current address, for the one explicit user action that needs
+        // it. Routine state pushes stay reduced to origin+pathname
+        // (statePathFor) because that is where single-use tokens live and those
+        // pushes feed records the renderer keeps — history, the session, placed
+        // tabs. A bookmark is the user naming THIS page, and for a page whose
+        // identity is in its query (a video, a search, a deep link) the reduced
+        // form is simply the wrong destination. 'open-window' below already
+        // hands the same value back for the same reason.
+        if (payload.action === 'current-url') {
+            return { url: sanitizeBrowserUrl(record.currentUrl || '') || null };
         }
         if (payload.action === 'open-window') {
             const target = sanitizeBrowserUrl(record.currentUrl || '')

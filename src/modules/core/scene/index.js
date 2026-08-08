@@ -20,6 +20,16 @@ import {
     ShaderAssetManager,
     compileShaderAssetPlan
 } from './ShaderAssetManager.js';
+import {
+    beginRendererInfoFrame,
+    DEFAULT_RENDER_QUALITY,
+    DEFAULT_SHADOW_QUALITY,
+    endRendererInfoFrame,
+    RENDER_QUALITY_SETTING,
+    RenderQualityManager,
+    SHADOW_QUALITY_OPTIONS,
+    SHADOW_QUALITY_SETTING
+} from './RenderQualityManager.js';
 
 export const DEFAULT_CAMERA_FOV = 75;
 export const MIN_CAMERA_FOV = 30;
@@ -1243,7 +1253,10 @@ function applySceneGridResources(sceneModule, value = {}) {
         textureMaterial.map = texture;
         textureMaterial.needsUpdate = true;
     }
-    sceneModule.gridFloorTexture.visible = !!texture;
+    // A floor shader draws on the same surface, so it keeps that surface
+    // rendered even when no image is assigned. Without the request the mesh
+    // would stay hidden and an image-less shader would have nothing to shade.
+    sceneModule.gridFloorTexture.visible = !!texture || value?.surface === true;
     return appearance;
 }
 
@@ -1355,11 +1368,12 @@ export default {
         this.renderCamera = this.camera;
         this.renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
         this.renderer.domElement.classList.add('grid-scene-canvas');
+        const initialDevicePixelRatio = Number(window.devicePixelRatio) || 1;
 
-        // Setup. Filmic tone mapping and soft shadow maps are renderer
-        // defaults so a scene-module reload recreates them with the renderer.
+        // Bootstrap with safe renderer defaults. Viewer-local render quality
+        // replaces the pixel ratio and shadow mode after settings load below.
         this.renderer.setSize(window.innerWidth, window.innerHeight);
-        this.renderer.setPixelRatio(window.devicePixelRatio);
+        this.renderer.setPixelRatio(initialDevicePixelRatio);
         this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
         this.renderer.toneMappingExposure = DEFAULT_SCENE_ENVIRONMENT.exposure;
         this.renderer.shadowMap.enabled = true;
@@ -1378,7 +1392,7 @@ export default {
                 enabled: false,
                 width: window.innerWidth,
                 height: window.innerHeight,
-                pixelRatio: window.devicePixelRatio,
+                pixelRatio: initialDevicePixelRatio,
                 getSharedTimeSeconds: () => {
                     const shared = this.grid.modules.get('core.components')?.api
                         ?.getSharedPresentationTime?.();
@@ -1400,6 +1414,19 @@ export default {
         } catch { /* retain the safe default */ }
         this.postProcessManager.setAllowCustomShaders(allowCustomShaders);
         this.postProcessManager.setEnabled(allowSpaceCameraEffects);
+        this.renderQualityManager = new RenderQualityManager({
+            renderQuality: initialUserSettings?.[RENDER_QUALITY_SETTING]
+                || DEFAULT_RENDER_QUALITY,
+            shadowQuality: initialUserSettings?.[SHADOW_QUALITY_SETTING]
+                || DEFAULT_SHADOW_QUALITY,
+            devicePixelRatio: initialDevicePixelRatio,
+            previousState: ctx?.previousState?.renderQuality || null
+        });
+        this._lastRenderMetrics = null;
+        this._appliedRenderPixelRatio = null;
+        this._appliedShadowQuality = null;
+        this._renderQualityPending = false;
+        this._applyRenderQuality('initial');
         this.renderFeatureManager = new RenderFeatureManager();
         this.shaderAssetManager = new ShaderAssetManager({
             compiler: async (asset, context = {}) => {
@@ -1815,6 +1842,12 @@ export default {
             if (key === 'thirdPersonRotationOffset') {
                 this.api.setThirdPersonRotationOffset(value, { persist: false });
             }
+            if (key === RENDER_QUALITY_SETTING) {
+                this.api.setRenderQuality(value, { persist: false });
+            }
+            if (key === SHADOW_QUALITY_SETTING) {
+                this.api.setShadowQuality(value, { persist: false });
+            }
             if (key === 'allowSpaceCameraEffects') {
                 this.postProcessManager?.setEnabled?.(value !== false);
                 this.grid.modules.emit('camera:effects-enabled-changed', {
@@ -1833,6 +1866,12 @@ export default {
                     enabled: value === true
                 });
             }
+        });
+        grid.modules.on('webxr:session-started', () => {
+            this._renderQualityPending = true;
+        });
+        grid.modules.on('webxr:session-ended', () => {
+            this._applyRenderQuality('webxr-ended');
         });
         ctx.addDOMListener(document, 'pointerlockchange', () => {
             const locked = document.pointerLockElement === this.renderer.domElement;
@@ -1873,6 +1912,9 @@ export default {
     onUnload(grid, { reloading } = {}) {
         const retainedWalkColliders = reloading && this.walkColliders instanceof Map
             ? new Map(this.walkColliders)
+            : null;
+        const retainedRenderQuality = reloading
+            ? this.renderQualityManager?.getRetainedState?.() || null
             : null;
         this._walkDestroyed = true;
         this._destroyWalkPhysicsBridge?.();
@@ -1962,6 +2004,11 @@ export default {
         this._postProcessStackOwner = null;
         this._cameraEffectState = null;
         this._postProcessCompositeOwner = null;
+        this.renderQualityManager = null;
+        this._lastRenderMetrics = null;
+        this._appliedRenderPixelRatio = null;
+        this._appliedShadowQuality = null;
+        this._renderQualityPending = false;
         this.renderer?.dispose();
         // Give the GPU context back — browsers only allow a handful.
         this.renderer?.forceContextLoss?.();
@@ -2004,8 +2051,79 @@ export default {
                     ? this.walkVerticalVelocity
                     : 0,
                 walkColliders: retainedWalkColliders,
+                renderQuality: retainedRenderQuality
             };
         }
+    },
+
+    _markShadowMaterialsForUpdate() {
+        this.scene?.traverse?.((object) => {
+            const materials = Array.isArray(object?.material)
+                ? object.material
+                : [object?.material];
+            for (const material of materials) {
+                if (material) material.needsUpdate = true;
+            }
+        });
+    },
+
+    _applyRenderQuality(reason = 'update', { resize = false } = {}) {
+        const manager = this.renderQualityManager;
+        const renderer = this.renderer;
+        if (!manager || !renderer) return null;
+        const status = manager.getStatus();
+
+        // WebXR owns the framebuffer dimensions while presenting. Remember
+        // local setting/adaptive changes and apply them after Three releases
+        // the session rather than resizing the headset target underneath it.
+        if (renderer.xr?.isPresenting === true) {
+            this._renderQualityPending = true;
+            return {
+                ...status,
+                pending: true,
+                appliedPixelRatio: this._appliedRenderPixelRatio
+            };
+        }
+
+        const wasPending = this._renderQualityPending;
+        const pixelRatioChanged = this._appliedRenderPixelRatio !== status.pixelRatio;
+        if (resize || pixelRatioChanged || wasPending) {
+            renderer.setPixelRatio?.(status.pixelRatio);
+            renderer.setSize?.(window.innerWidth, window.innerHeight);
+            this.postProcessManager?.setSize?.(
+                window.innerWidth,
+                window.innerHeight,
+                status.pixelRatio
+            );
+            this._appliedRenderPixelRatio = status.pixelRatio;
+        }
+
+        const shadowMapTypes = {
+            high: THREE.PCFSoftShadowMap,
+            medium: THREE.PCFShadowMap,
+            low: THREE.BasicShadowMap,
+            off: THREE.BasicShadowMap
+        };
+        const shadowChanged = this._appliedShadowQuality !== status.effectiveShadowQuality;
+        if (shadowChanged && renderer.shadowMap) {
+            renderer.shadowMap.enabled = status.shadowsEnabled;
+            renderer.shadowMap.type = shadowMapTypes[status.effectiveShadowQuality]
+                ?? THREE.PCFShadowMap;
+            renderer.shadowMap.needsUpdate = true;
+            this._markShadowMaterialsForUpdate();
+            this._appliedShadowQuality = status.effectiveShadowQuality;
+        }
+
+        this._renderQualityPending = false;
+        this.grid?.modules?.emit?.('render:quality-changed', {
+            ...status,
+            reason
+        });
+        return {
+            ...status,
+            pending: false,
+            appliedPixelRatio: this._appliedRenderPixelRatio
+        };
     },
 
     _syncPostProcessPipeline() {
@@ -2041,6 +2159,58 @@ export default {
 
         getRenderCamera() {
             return this.renderCamera || this.navigationCamera || this.camera || null;
+        },
+
+        getPerformanceStatus() {
+            const quality = this.renderQualityManager?.getStatus?.();
+            if (!quality) return null;
+            const appliedShadowQuality = this._appliedShadowQuality
+                || quality.effectiveShadowQuality;
+            const appliedShadowQualityLabel = SHADOW_QUALITY_OPTIONS.find(
+                ({ value }) => value === appliedShadowQuality
+            )?.label || quality.effectiveShadowQualityLabel;
+            return {
+                ...quality,
+                desiredEffectiveShadowQuality: quality.effectiveShadowQuality,
+                desiredEffectiveShadowQualityLabel: quality.effectiveShadowQualityLabel,
+                effectiveShadowQuality: appliedShadowQuality,
+                effectiveShadowQualityLabel: appliedShadowQualityLabel,
+                shadowsEnabled: appliedShadowQuality !== 'off',
+                appliedShadowQuality,
+                appliedShadowQualityLabel,
+                appliedPixelRatio: this._appliedRenderPixelRatio,
+                pending: this._renderQualityPending === true,
+                xrPresenting: this.renderer?.xr?.isPresenting === true,
+                render: this._lastRenderMetrics ? { ...this._lastRenderMetrics } : null
+            };
+        },
+
+        setRenderQuality(value, { persist = true } = {}) {
+            const manager = this.renderQualityManager;
+            if (!manager) return null;
+            if (manager.setRenderQuality(value)) this._applyRenderQuality('render-quality');
+            const status = this.api.getPerformanceStatus();
+            if (persist && status) {
+                this.grid.modules.get('core.storage')?.api?.setUserSetting?.(
+                    RENDER_QUALITY_SETTING,
+                    status.renderQuality
+                );
+            }
+            return status;
+        },
+
+        setShadowQuality(value, { persist = true } = {}) {
+            const manager = this.renderQualityManager;
+            if (!manager) return null;
+            if (manager.setShadowQuality(value)) this._applyRenderQuality('shadow-quality');
+            const status = this.api.getPerformanceStatus();
+            if (persist && status) {
+                this.grid.modules.get('core.storage')?.api?.setUserSetting?.(
+                    SHADOW_QUALITY_SETTING,
+                    status.shadowQuality
+                );
+            }
+            return status;
         },
 
         // WindowManager uses this final pre-render seam so CSS3D surfaces and
@@ -2492,46 +2662,51 @@ export default {
             const render = (frame = null) => {
                 const camera = this.renderCamera || this.navigationCamera || this.camera;
                 if (!this.renderer || !this.scene || !camera) return;
-                this.flatlandPresentationManager?.applyAll?.();
-                // Placed-window punch meshes clear canvas pixels to alpha 0
-                // and belong only in the frame the user composites with the
-                // DOM underlay. Only the main render camera enables their
-                // layer; probes, minimap, and capture paths keep real pixels.
-                camera.layers?.enable?.(PLACED_WINDOW_PUNCH_LAYER);
-                const scheduledDelta = Number(frame?.delta);
-                const renderDelta = frame && Number.isFinite(scheduledDelta)
-                    ? scheduledDelta
-                    : deltaTime;
-                this.grid.modules.emit?.('scene:before-render', {
-                    scene: this.scene,
-                    renderer: this.renderer,
-                    camera,
-                    deltaTime: renderDelta
-                });
-                this.updateHover?.();
-                this.postProcessManager?.setCamera?.(camera);
-                const clear = this.cameraDirector?.getClearSettings?.() || { mode: 'space' };
-                const previousBackground = this.scene.background;
-                const previousColor = this.renderer.getClearColor?.(new THREE.Color())?.clone?.();
-                const previousAlpha = this.renderer.getClearAlpha?.();
-                if (clear.mode === 'color' || clear.mode === 'transparent') {
-                    this.scene.background = null;
-                    this.renderer.setClearColor?.(
-                        clear.color || '#000000',
-                        clear.mode === 'transparent' ? 0 : clear.alpha
-                    );
-                }
+                const rendererInfoFrame = beginRendererInfoFrame(this.renderer);
                 try {
-                    if (this.postProcessManager) this.postProcessManager.render(renderDelta);
-                    else this.renderer.render(this.scene, camera);
-                } finally {
+                    this.flatlandPresentationManager?.applyAll?.();
+                    // Placed-window punch meshes clear canvas pixels to alpha 0
+                    // and belong only in the frame the user composites with the
+                    // DOM underlay. Only the main render camera enables their
+                    // layer; probes, minimap, and capture paths keep real pixels.
+                    camera.layers?.enable?.(PLACED_WINDOW_PUNCH_LAYER);
+                    const scheduledDelta = Number(frame?.delta);
+                    const renderDelta = frame && Number.isFinite(scheduledDelta)
+                        ? scheduledDelta
+                        : deltaTime;
+                    this.grid.modules.emit?.('scene:before-render', {
+                        scene: this.scene,
+                        renderer: this.renderer,
+                        camera,
+                        deltaTime: renderDelta
+                    });
+                    this.updateHover?.();
+                    this.postProcessManager?.setCamera?.(camera);
+                    const clear = this.cameraDirector?.getClearSettings?.() || { mode: 'space' };
+                    const previousBackground = this.scene.background;
+                    const previousColor = this.renderer.getClearColor?.(new THREE.Color())?.clone?.();
+                    const previousAlpha = this.renderer.getClearAlpha?.();
                     if (clear.mode === 'color' || clear.mode === 'transparent') {
-                        this.scene.background = previousBackground;
-                        if (previousColor) this.renderer.setClearColor?.(
-                            previousColor,
-                            Number.isFinite(previousAlpha) ? previousAlpha : 1
+                        this.scene.background = null;
+                        this.renderer.setClearColor?.(
+                            clear.color || '#000000',
+                            clear.mode === 'transparent' ? 0 : clear.alpha
                         );
                     }
+                    try {
+                        if (this.postProcessManager) this.postProcessManager.render(renderDelta);
+                        else this.renderer.render(this.scene, camera);
+                    } finally {
+                        if (clear.mode === 'color' || clear.mode === 'transparent') {
+                            this.scene.background = previousBackground;
+                            if (previousColor) this.renderer.setClearColor?.(
+                                previousColor,
+                                Number.isFinite(previousAlpha) ? previousAlpha : 1
+                            );
+                        }
+                    }
+                } finally {
+                    this._lastRenderMetrics = endRendererInfoFrame(rendererInfoFrame);
                 }
             };
             // Component simulation runs at core.components' ordinary module
@@ -2795,6 +2970,16 @@ export default {
             applySceneGridResources(this, DEFAULT_SCENE_GRID);
             this._gridOwner = null;
             return true;
+        },
+
+        // Lends the floor surface material to whichever runtime currently owns
+        // the grid appearance, so an authored floor shader can install its own
+        // compile hook. The scene keeps ownership: the borrower restores the
+        // material and never disposes it.
+        getGridFloorMaterial(ownerToken) {
+            if (ownerToken === null || ownerToken === undefined
+                || this._gridOwner !== ownerToken) return null;
+            return this.gridFloorTexture?.material || null;
         },
 
         // Where the player "is" for presence, avatars, trigger volumes, and
@@ -3452,12 +3637,8 @@ export default {
             this.flatlandViewHeight,
             window.innerWidth / window.innerHeight
         );
-        this.renderer.setSize(window.innerWidth, window.innerHeight);
-        this.postProcessManager?.setSize?.(
-            window.innerWidth,
-            window.innerHeight,
-            window.devicePixelRatio
-        );
+        this.renderQualityManager?.setDevicePixelRatio?.(window.devicePixelRatio);
+        this._applyRenderQuality('resize', { resize: true });
     },
 
     onUpdate(deltaTime) {
@@ -3471,6 +3652,11 @@ export default {
     },
 
     onPostUpdate(deltaTime) {
+        const adaptiveChanged = this.renderQualityManager?.sampleFrame?.(deltaTime, {
+            suspended: document.visibilityState === 'hidden'
+                || this.renderer?.xr?.isPresenting === true
+        }) === true;
+        if (adaptiveChanged) this._applyRenderQuality('adaptive');
         this.api.renderFrame(deltaTime);
     },
 

@@ -4,7 +4,8 @@ import test from 'node:test';
 import {
     FPSCounter,
     FPS_WIDGET_ID,
-    FPS_WIDGET_KIND
+    FPS_WIDGET_KIND,
+    formatPerformanceCount
 } from '../src/modules/core/ui/FPSCounter.js';
 
 class FakeElement {
@@ -75,6 +76,20 @@ test('FPS widget is configurable, defaults off, and samples only while visible',
     const { document } = installFakeDOM(t);
     const moduleListeners = new Map();
     const animationFrames = [];
+    const performanceStatus = {
+        averageFrameMs: 16.9,
+        renderScale: 0.75,
+        pixelRatio: 1.5,
+        appliedPixelRatio: 1.5,
+        renderQualityLabel: 'Auto',
+        effectiveShadowQualityLabel: 'Medium',
+        render: {
+            calls: 321,
+            triangles: 2_400_000,
+            geometries: 42,
+            textures: 17
+        }
+    };
     const ctx = {
         requestAnimationFrame(callback) {
             animationFrames.push(callback);
@@ -84,6 +99,11 @@ test('FPS widget is configurable, defaults off, and samples only while visible',
     const grid = {
         moduleId: 'core.ui',
         modules: {
+            get(id) {
+                return id === 'core.scene'
+                    ? { api: { getPerformanceStatus: () => ({ ...performanceStatus }) } }
+                    : null;
+            },
             on(event, listener) {
                 if (!moduleListeners.has(event)) moduleListeners.set(event, []);
                 moduleListeners.get(event).push(listener);
@@ -131,8 +151,10 @@ test('FPS widget is configurable, defaults off, and samples only while visible',
     assert.equal(widgetManager.entry.options.defaultVisible, false);
     assert.equal(widgetManager.entry.options.configurable, true);
     assert.equal(widgetManager.entry.options.defaultPlacement, 'top-right');
+    assert.equal(widgetManager.entry.options.label, 'Performance monitor');
     assert.equal(widgetManager.removed, FPS_WIDGET_ID, 'restored DOM should be rebuilt from the live counter');
     assert.equal(widgetManager.widget.id, FPS_WIDGET_ID);
+    assert.equal(widgetManager.widget._definition.title, 'Performance');
     assert.equal(counter.valueEl.textContent, '—');
 
     assert.equal(animationFrames.length, 0, 'hidden widgets should not schedule frame sampling');
@@ -151,6 +173,13 @@ test('FPS widget is configurable, defaults off, and samples only while visible',
     assert.equal(counter.valueEl.textContent, '60');
     assert.equal(counter.valueEl.dataset.tone, 'high');
     assert.equal(counter.valueEl.getAttribute('aria-label'), '60 frames per second');
+    assert.equal(counter.metricEls.frame.textContent, '16.9 ms');
+    assert.equal(counter.metricEls.calls.textContent, '321');
+    assert.equal(counter.metricEls.triangles.textContent, '2.4M');
+    assert.equal(counter.metricEls.resolution.textContent, '75% · 1.50×');
+    assert.equal(counter.metricEls.resources.textContent, '42 geo · 17 tex');
+    assert.equal(counter.metricEls.quality.textContent, 'Auto · shadows medium');
+    assert.match(counter.detailsEl.getAttribute('aria-label'), /321 draw calls/);
 
     document.visibilityState = 'hidden';
     animationFrames.shift()?.(2000);
@@ -160,4 +189,11 @@ test('FPS widget is configurable, defaults off, and samples only while visible',
     counter.destroy();
     assert.equal(widgetManager.unregistered, true);
     assert.equal(document.getElementById('grid-fps-counter-styles'), null);
+});
+
+test('performance counts stay compact without hiding useful precision', () => {
+    assert.equal(formatPerformanceCount(999), '999');
+    assert.equal(formatPerformanceCount(1_250), '1.3K');
+    assert.equal(formatPerformanceCount(24_000), '24K');
+    assert.equal(formatPerformanceCount(2_400_000), '2.4M');
 });

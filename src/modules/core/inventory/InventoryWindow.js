@@ -476,7 +476,15 @@ export class InventoryWindow {
             .ginv-list::-webkit-scrollbar { width:8px; }
             .ginv-list::-webkit-scrollbar-thumb { background:#4a4a58; border-radius:4px; }
             .ginv-list.ginv-grid { display:grid; grid-template-columns:repeat(auto-fill, minmax(74px, 1fr));
-                gap:4px; }
+                gap:8px 4px; }
+            /* Keep the grid cell separate from the draggable/selectable tile.
+               CSS Grid stretches the cell to the tallest item in its row; the
+               transparent remainder is an intentional marquee-start gutter. */
+            .ginv-list.ginv-grid > .ginv-tile-slot { display:flex; align-items:flex-start;
+                justify-content:center; min-width:0; }
+            .ginv-list.ginv-grid > .ginv-tile-slot > .ginv-tile { box-sizing:border-box;
+                flex:0 1 auto; min-width:72px; max-width:100%; }
+            .ginv-list.ginv-rows > .ginv-tile-slot { display:contents; }
             .ginv-list.grid-entity-drop-hover, .ginv-list.ginv-drop-hover {
                 outline:2px dashed #6366f1; outline-offset:-3px;
                 background:rgba(99,102,241,0.08); }
@@ -664,13 +672,31 @@ export class InventoryWindow {
     _startTileMarquee(event, root) {
         const state = root._invState;
         if (!state) return;
+        const list = root._invList;
+        const gridView = list?.classList?.contains('ginv-grid');
+        // A tile's rendered content does not change during a marquee. Capture
+        // these nodes once so pointer moves only read their geometry rather
+        // than repeating selector queries across the whole Inventory.
+        const gridHitElements = gridView
+            ? new Map([...list.querySelectorAll('.ginv-tile')].map((tile) => [
+                tile,
+                tile.querySelectorAll('.ginv-preview, .ginv-name, .ginv-sub')
+            ]))
+            : null;
         this._beginMarquee(event, {
             // Grid view puts several tiles on one line, so the box has to be
             // a real rectangle rather than the band a row list can use.
-            axis: 'xy',
-            container: root._invList,
+            axis: gridView ? 'xy' : 'y',
+            container: list,
             itemSelector: '.ginv-tile',
             idOf: (tile) => tile.dataset?.cid ?? null,
+            // Match desktop file browsers: crossing empty card background is
+            // not enough. The marquee must touch a preview/icon or rendered
+            // label before the enclosing tile receives selected styling. Row
+            // view retains its conventional full-width vertical band.
+            hitElementsOf: gridView
+                ? (tile) => gridHitElements.get(tile) || []
+                : (tile) => [tile],
             baseIds: [...state.selection],
             onSelect: (ids) => this._applyTileSelection(root, ids, { keepAnchor: true }),
             onEmptyClick: () => this._applyTileSelection(root, [])
@@ -1580,7 +1606,13 @@ export class InventoryWindow {
         }
 
         for (const { meta, path } of records) {
-            list.appendChild(this._makeTile(meta, root, path, searching));
+            // The slot owns the grid track while the nested tile owns hover,
+            // selection, and native dragging. Empty track space therefore
+            // reaches the list's marquee handler instead of starting a drag.
+            const slot = document.createElement('div');
+            slot.className = 'ginv-tile-slot';
+            slot.appendChild(this._makeTile(meta, root, path, searching));
+            list.appendChild(slot);
         }
         this._renderSelectionCount(root);
     }

@@ -103,6 +103,7 @@ export class ListMarquee {
         className = 'grid-list-marquee',
         itemSelector,
         idOf = (element) => element?.dataset?.id ?? null,
+        hitElementsOf = (element) => [element],
         isSelectable = () => true,
         onSelect = () => {},
         onEmptyClick = null
@@ -112,6 +113,7 @@ export class ListMarquee {
         this.className = className;
         this.itemSelector = itemSelector;
         this.idOf = idOf;
+        this.hitElementsOf = hitElementsOf;
         this.isSelectable = isSelectable;
         this.onSelect = onSelect;
         this.onEmptyClick = onEmptyClick;
@@ -194,11 +196,26 @@ export class ListMarquee {
             const id = this.idOf(element);
             if (id === null || id === undefined) continue;
             if (!this.isSelectable(element, id)) continue;
-            const itemRect = element.getBoundingClientRect?.();
-            if (!itemRect) continue;
-            if (itemRect.bottom < box.top || itemRect.top > box.bottom) continue;
-            if (this.axis === 'xy'
-                && (itemRect.right < box.left || itemRect.left > box.right)) continue;
+            // A caller may narrow contact to meaningful descendants (for
+            // example an icon and its labels) while still selecting and
+            // highlighting the enclosing item.
+            const rawHitElements = this.hitElementsOf(element, id);
+            const hitElements = rawHitElements == null
+                ? []
+                : typeof rawHitElements[Symbol.iterator] === 'function'
+                    ? rawHitElements
+                    : [rawHitElements];
+            let intersects = false;
+            for (const hitElement of hitElements) {
+                const hitRect = hitElement?.getBoundingClientRect?.();
+                if (!hitRect) continue;
+                if (hitRect.bottom < box.top || hitRect.top > box.bottom) continue;
+                if (this.axis === 'xy'
+                    && (hitRect.right < box.left || hitRect.left > box.right)) continue;
+                intersects = true;
+                break;
+            }
+            if (!intersects) continue;
             hitIds.push(String(id));
         }
         this.onSelect(

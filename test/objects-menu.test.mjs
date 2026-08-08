@@ -41,6 +41,7 @@ import CoreScene, {
 } from '../src/modules/core/scene/index.js';
 import { PresenceManager } from '../src/modules/core/presence/PresenceManager.js';
 import { SpaceManager } from '../src/modules/core/spaces/SpaceManager.js';
+import { Entity } from '../src/modules/core/entities/Entity.js';
 import { FileEntity } from '../src/modules/core/files/entities/FileEntity.js';
 import { DirectoryEntity } from '../src/modules/core/files/entities/DirectoryEntity.js';
 import {
@@ -81,6 +82,8 @@ test('clipboard MIME names preserve supported media and document extensions', ()
     assert.equal(clipboardExtensionForMimeType('image/svg+xml'), 'svg');
     assert.equal(clipboardExtensionForMimeType('video/quicktime'), 'mov');
     assert.equal(clipboardExtensionForMimeType('model/gltf-binary'), 'glb');
+    assert.equal(clipboardExtensionForMimeType('model/vrm'), 'vrm');
+    assert.equal(clipboardExtensionForMimeType('application/vrm'), 'vrm');
     assert.equal(clipboardExtensionForMimeType('application/pdf'), 'pdf');
     assert.equal(clipboardExtensionForMimeType('application/octet-stream'), 'bin');
 });
@@ -1014,15 +1017,17 @@ test('undo and redo chords are claimed before Z can move the player down', (t) =
     tree.append(treeItem);
     harness.document.body.append(tree);
 
+    // The tree has no undo of its own, and its own edits go on this same
+    // history, so swallowing the chord would only make them unreachable.
     const treeUndo = harness.window.dispatch('keydown', {
         code: 'KeyZ',
         key: 'z',
         metaKey: true,
         target: treeItem
     });
-    assert.equal(treeUndo.defaultPrevented, false,
-        'a focused Objects tree keeps ownership of Command+Z');
-    assert.equal(undos, 2, 'world undo does not run behind a focused Objects tree');
+    assert.equal(treeUndo.defaultPrevented, true,
+        'a focused Objects tree still reaches the world history with Command+Z');
+    assert.equal(undos, 3, 'world undo runs from inside Grid UI that has no undo of its own');
     assert.equal(controller.keys.down, false);
 
     let duplicates = 0;
@@ -1037,6 +1042,34 @@ test('undo and redo chords are claimed before Z can move the player down', (t) =
         'a focused Objects tree keeps ownership of Command+D');
     assert.equal(duplicates, 0, 'world duplication does not run behind a focused Objects tree');
     assert.equal(controller.keys.right, false);
+
+    // Clicking a panel button — adding a component, toggling one off — leaves
+    // that button focused. The edit it just made is on this history, so the
+    // chord has to reach it from there.
+    const panelButton = harness.document.createElement('button');
+    harness.document.body.append(panelButton);
+    const buttonUndo = harness.window.dispatch('keydown', {
+        code: 'KeyZ',
+        key: 'z',
+        metaKey: true,
+        target: panelButton
+    });
+    assert.equal(buttonUndo.defaultPrevented, true);
+    assert.equal(undos, 4, 'an edit made from a panel button stays undoable');
+
+    // A text caret is the exception: the field answers with its own text undo.
+    const textField = harness.document.createElement('input');
+    textField.type = 'text';
+    harness.document.body.append(textField);
+    const fieldUndo = harness.window.dispatch('keydown', {
+        code: 'KeyZ',
+        key: 'z',
+        metaKey: true,
+        target: textField
+    });
+    assert.equal(fieldUndo.defaultPrevented, false,
+        'a focused text field keeps Command+Z for its own text undo');
+    assert.equal(undos, 4);
 
     harness.window.dispatch('keydown', {
         code: 'KeyZ',
@@ -1319,6 +1352,158 @@ test('supported objects expose the preferred Save as Prefab action', async (t) =
     await save.action();
     assert.deepEqual(staleCalls, []);
     assert.deepEqual(liveCalls, [object.id]);
+});
+
+test('the right-click inventory action copies and leaves the world object in place', async (t) => {
+    const file = makeEntity('note-file', 'core:file', { name: 'notes.txt' });
+    const harness = createHarness(t, { entities: [file], activeIds: [file.id] });
+    harness.modulesById.get('core.entities').api.get = (id) => id === file.id ? file : null;
+    const captures = [];
+    harness.modulesById.set('core.inventory', {
+        api: {
+            canCaptureEntity: () => true,
+            captureEntities: async (ids, path, opts) => {
+                captures.push({ ids, path, opts });
+                return { captured: ids.length, undo: async () => {}, redo: async () => {} };
+            }
+        }
+    });
+    const interactions = new WorldInteractions(harness.grid, harness.windowManager);
+    interactions.selection.set(file.id, { entity: file, helper: null });
+    let cleared = 0;
+    interactions._clearSelection = () => { cleared++; };
+
+    interactions._onEntityRightClick({
+        entityId: file.id,
+        screenX: 20,
+        screenY: 30,
+        source: 'world'
+    });
+    const menu = harness.contextMenus.at(-1).items;
+    assert.equal(menu.find((item) => item.label === 'Store in Inventory'), undefined,
+        'the menu no longer offers the move that emptied the spot');
+    const copy = menu.find((item) => item.label === 'Copy to Inventory');
+    assert.ok(copy);
+    assert.equal(copy.disabled, false);
+
+    await copy.action();
+    assert.deepEqual(captures, [{ ids: [file.id], path: [], opts: { keep: true } }]);
+    assert.equal(interactions.history.undoStack.at(-1).label, 'copy to inventory');
+    assert.equal(cleared, 0,
+        'the source object survives a copy, so its selection still means something');
+});
+
+test('the Inventory capture check owns copy authority when available', (t) => {
+    const file = makeEntity('shared-file', 'core:file', { name: 'shared.txt' });
+    const harness = createHarness(t, { entities: [file], activeIds: [file.id] });
+    harness.modulesById.get('core.entities').api.get = (id) => id === file.id ? file : null;
+    const capturable = [];
+    let allowCapture = true;
+    harness.modulesById.set('core.inventory', {
+        api: {
+            canCaptureEntity: (entity, opts) => {
+                capturable.push(opts);
+                return allowCapture;
+            },
+            captureEntities: async () => null
+        }
+    });
+    // A viewer who owns the object may modify it but may not duplicate it.
+    let allowDuplicate = false;
+    harness.modulesById.set('core.permissions', {
+        api: { can: (action) => action !== 'entity:duplicate' || allowDuplicate }
+    });
+    const interactions = new WorldInteractions(harness.grid, harness.windowManager);
+    const openCopyItem = () => {
+        interactions._onEntityRightClick({
+            entityId: file.id,
+            screenX: 20,
+            screenY: 30,
+            source: 'world'
+        });
+        return harness.contextMenus.at(-1).items
+            .find((item) => item.label === 'Copy to Inventory');
+    };
+
+    assert.equal(openCopyItem().disabled, false,
+        'the inventory may allow an owned item while visiting without layer spawn authority');
+
+    allowCapture = false;
+    allowDuplicate = true;
+    assert.equal(openCopyItem().disabled, true,
+        'the inventory may reject a foreign item despite generic duplicate authority');
+    assert.deepEqual(capturable.at(-1), { keep: true },
+        'the inventory is asked about copy authority, not move authority');
+});
+
+test('the Inventory copy action falls back to duplicate authority without a capture check', (t) => {
+    const file = makeEntity('legacy-file', 'core:file', { name: 'legacy.txt' });
+    const harness = createHarness(t, { entities: [file], activeIds: [file.id] });
+    harness.modulesById.get('core.entities').api.get = (id) => id === file.id ? file : null;
+    harness.modulesById.set('core.inventory', {
+        api: { captureEntities: async () => null }
+    });
+    let allowDuplicate = false;
+    harness.modulesById.set('core.permissions', {
+        api: { can: (action) => action !== 'entity:duplicate' || allowDuplicate }
+    });
+    const interactions = new WorldInteractions(harness.grid, harness.windowManager);
+    const openCopyItem = () => {
+        interactions._onEntityRightClick({
+            entityId: file.id,
+            screenX: 20,
+            screenY: 30,
+            source: 'world'
+        });
+        return harness.contextMenus.at(-1).items
+            .find((item) => item.label === 'Copy to Inventory');
+    };
+
+    assert.equal(openCopyItem().disabled, true);
+    allowDuplicate = true;
+    assert.equal(openCopyItem().disabled, false);
+});
+
+test('a multi-selection copies every storable object into Inventory at once', async (t) => {
+    const first = makeEntity('first-file', 'core:file', { name: 'a.txt' });
+    const second = makeEntity('second-file', 'core:file', { name: 'b.txt' });
+    const cube = makeEntity('plain-cube', 'core:cube', { name: 'Cube' });
+    const harness = createHarness(t, {
+        entities: [first, second, cube],
+        activeIds: [first.id, second.id, cube.id]
+    });
+    harness.modulesById.get('core.entities').api.get = (id) =>
+        harness.state.entities.find((entity) => entity.id === id) || null;
+    const captures = [];
+    harness.modulesById.set('core.inventory', {
+        api: {
+            canCaptureEntity: () => true,
+            captureEntities: async (ids, path, opts) => {
+                captures.push({ ids, path, opts });
+                return { captured: ids.length, undo: async () => {}, redo: async () => {} };
+            }
+        }
+    });
+    const interactions = new WorldInteractions(harness.grid, harness.windowManager);
+    for (const entity of [first, second, cube]) {
+        interactions.selection.set(entity.id, { entity, helper: null });
+    }
+
+    interactions._onEntityRightClick({
+        entityId: first.id,
+        screenX: 20,
+        screenY: 30,
+        source: 'world'
+    });
+    const copy = harness.contextMenus.at(-1).items
+        .find((item) => item.label === 'Copy 2 to Inventory');
+    assert.ok(copy, 'the count names only the objects the inventory can hold');
+    await copy.action();
+    assert.deepEqual(captures, [{
+        ids: [first.id, second.id],
+        path: [],
+        opts: { keep: true }
+    }]);
 });
 
 test('Properties windows stay pinned per object and reuse only the same object', (t) => {
@@ -1798,6 +1983,24 @@ test('multi-selection context menu opens an undoable shared-toggle inspector', a
         'the same selection reuses its pinned inspector'
     );
     assert.equal(win.activateCount, 1);
+});
+
+test('multi-selection geometry includes point-only objects and marks partial totals', (t) => {
+    const object = makeEntity('large-points', 'core:cube', { name: 'Large Points' });
+    const geometry = new THREE.BufferGeometry();
+    geometry.setAttribute('position', new THREE.BufferAttribute(new Float32Array(12), 3));
+    const points = new THREE.Points(geometry, new THREE.PointsMaterial());
+    object.mesh = {
+        children: [points, ...Array.from({ length: 20000 }, () => ({ children: [] }))]
+    };
+    const harness = createHarness(t, { entities: [object], activeIds: [object.id] });
+    harness.modulesById.get('core.entities').api.get = (id) => id === object.id ? object : null;
+    const interactions = new WorldInteractions(harness.grid, harness.windowManager);
+
+    const options = interactions._buildMultiPropertiesOptions([object.id]);
+    const summary = options.content.children[1];
+    assert.match(summary.textContent, /^≈ 0 triangles · 4 vertices · 0 meshes$/);
+    assert.match(summary.title, /partial count/);
 });
 
 test('multi-selection undo syncs defaults for originally implicit toggles', async (t) => {
@@ -2878,8 +3081,14 @@ test('component range-number and direction controls keep linked authored values'
         sizeSchema,
         [component]
     );
+    assert.equal(sizeField.tagName, 'DIV',
+        'property-row whitespace is not a label that activates the first control');
+    assert.equal(sizeField.getAttribute('role'), 'group');
+    assert.equal(sizeField.getAttribute('aria-label'), 'Size');
     const rangeControl = sizeField.children[1];
     assert.equal(rangeControl.className, 'ce-range-number');
+    assert.equal(rangeControl.children[0].getAttribute('aria-labelledby'), null,
+        'compound controls retain their more specific accessible names');
     rangeControl.children[0].value = '125';
     rangeControl.children[0].dispatch('input');
     assert.equal(rangeControl.children[1].value, '125');
@@ -2914,6 +3123,20 @@ test('component range-number and direction controls keep linked authored values'
     await new Promise((resolve) => setImmediate(resolve));
     assert.deepEqual(changes.at(-1), { key: 'intensity', value: 75 },
         'the number input preserves legacy values beyond the ergonomic slider range');
+
+    const countSchema = { type: 'number', label: 'Count', min: 0, max: 100 };
+    const countField = editor._buildField(
+        { id: 'plain-number', properties: { count: 7 } },
+        { defaultProperties: {}, propertySchema: { count: countSchema } },
+        'count',
+        countSchema,
+        []
+    );
+    const countLabel = countField.children[0].children[0];
+    const countInput = countField.children[1];
+    assert.ok(countLabel.id, 'an inert row gives its visible label a unique id');
+    assert.equal(countInput.getAttribute('aria-labelledby'), countLabel.id,
+        'a leaf control remains named after removing the wrapping label');
 
     assert.ok(Math.abs(directionFromYawPitch(90, 0).x - 1) < 1e-9);
     assert.ok(Math.abs(yawPitchFromDirection(1, 0, 0).yaw - 90) < 1e-9);
@@ -5016,11 +5239,14 @@ test('object rows expose a leading movement padlock that uses the shared commit 
     const firstLock = firstRow.querySelector('.objects-menu-row-lock');
     const secondLock = second.querySelector('.objects-menu-row-lock');
 
-    assert.equal(firstRow.children[0], firstLock,
-        'the padlock is the first row control');
-    assert.equal(firstRow.children[1].className, 'objects-menu-row-expander-spacer',
+    assert.equal(
+        firstRow.children[0].classList.contains('objects-menu-row-visibility'), true,
+        'the eye sits left of the padlock');
+    assert.equal(firstRow.children[1], firstLock,
+        'the padlock follows the eye');
+    assert.equal(firstRow.children[2].className, 'objects-menu-row-expander-spacer',
         'a disclosure slot follows the padlock for stable row alignment');
-    assert.equal(firstRow.children[2].classList.contains('objects-menu-row-icon'), true,
+    assert.equal(firstRow.children[3].classList.contains('objects-menu-row-icon'), true,
         'the type icon follows the disclosure slot');
     assert.equal(firstLock.dataset.locked, 'false');
     assert.equal(firstLock.getAttribute('aria-pressed'), 'false');
@@ -5079,6 +5305,117 @@ test('movement padlocks expose state without bypassing modify permissions', (t) 
 
     lock.dispatch('click');
     assert.equal(object.data.movementLocked, true);
+    assert.equal(commits, 0);
+});
+
+test('object rows hide and show through an eye left of the padlock', async (t) => {
+    const object = makeEntity('hide-from-list', 'core:cube', {
+        name: 'Hide from list',
+        owner: 'local-user'
+    });
+    const meshless = makeEntity('meshless-row', 'core:cube', { name: 'Meshless' });
+    delete meshless.mesh;
+    const harness = createHarness(t, {
+        entities: [object, meshless],
+        activeIds: [object.id, meshless.id]
+    });
+    harness.modulesById.get('core.entities').api.get = (id) =>
+        harness.state.entities.find((entity) => entity.id === id) || null;
+    const commits = [];
+    harness.modulesById.get('core.spaces').api.commitEntityTransform = (id) => {
+        commits.push(id);
+    };
+    const interactions = new WorldInteractions(harness.grid, harness.windowManager);
+    harness.modulesById.get('core.ui').worldInteractions = interactions;
+
+    const first = harness.menu._buildOptions().content;
+    const second = harness.menu._buildOptions().content;
+    harness.document.body.append(first, second);
+    const rowFor = (root, id) => root.querySelectorAll('.objects-menu-row')
+        .find((row) => row.dataset.entityId === id);
+    const objectRow = rowFor(first, object.id);
+    const firstEye = objectRow.querySelector('.objects-menu-row-visibility');
+    const secondEye = rowFor(second, object.id)
+        .querySelector('.objects-menu-row-visibility');
+
+    assert.match(
+        harness.document.getElementById('objects-menu-styles').textContent,
+        /grid-template-columns:\s*20px 20px 16px 22px minmax\(0, 1fr\) auto 22px/,
+        'the new leading eye has its own grid track'
+    );
+    assert.equal(objectRow.children[0], firstEye,
+        'the eye is the first row control');
+    assert.equal(objectRow.children[1].classList.contains('objects-menu-row-lock'), true,
+        'the padlock sits immediately right of the eye');
+    assert.equal(
+        rowFor(first, meshless.id).children[0].className,
+        'objects-menu-row-visibility-spacer',
+        'rows with nothing in the scene keep the slot without a control'
+    );
+    assert.equal(firstEye.dataset.hidden, 'false');
+    assert.equal(firstEye.getAttribute('aria-pressed'), 'false');
+    assert.equal(firstEye.getAttribute('aria-label'), 'Hide Hide from list');
+
+    firstEye.dispatch('click');
+    assert.equal(object.data.visible, false);
+    assert.equal(object.mesh.visible, false, 'the mesh follows the authored flag');
+    assert.deepEqual(commits, [object.id]);
+    assert.equal(firstEye.dataset.hidden, 'true');
+    assert.equal(secondEye.dataset.hidden, 'true',
+        'desktop and placed copies update together');
+    assert.equal(firstEye.getAttribute('aria-label'), 'Show Hide from list');
+    assert.equal(interactions.history.undoStack.length, 1,
+        'hiding from the list is undoable like every other shared toggle');
+
+    await interactions.history.undo();
+    assert.equal(object.data.visible, undefined,
+        'undo restores the implicit default rather than writing it out');
+    assert.equal(object.mesh.visible, true);
+
+    firstEye.focus();
+    harness.grid.modules.emit('entity:changed', {
+        id: object.id,
+        entity: object,
+        reason: 'remote-transform'
+    });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    const refreshedEye = rowFor(first, object.id)
+        .querySelector('.objects-menu-row-visibility');
+    assert.notEqual(refreshedEye, firstEye);
+    assert.equal(refreshedEye.dataset.hidden, 'false');
+    assert.equal(harness.document.activeElement, refreshedEye,
+        'a peer-driven refresh preserves focus on the eye');
+});
+
+test('visibility eyes expose state without bypassing modify permissions', (t) => {
+    const object = makeEntity('read-only-visibility', 'core:cube', {
+        name: 'Read-only visibility',
+        owner: 'remote-user',
+        visible: false
+    });
+    object.data.visible = false;
+    const harness = createHarness(t, {
+        entities: [object],
+        activeIds: [object.id]
+    });
+    let commits = 0;
+    harness.modulesById.get('core.spaces').api.commitEntityTransform = () => { commits++; };
+    harness.modulesById.set('core.permissions', {
+        api: { can: () => false }
+    });
+    const interactions = new WorldInteractions(harness.grid, harness.windowManager);
+    harness.modulesById.get('core.ui').worldInteractions = interactions;
+
+    const root = harness.menu._buildOptions().content;
+    harness.document.body.appendChild(root);
+    const eye = root.querySelector('.objects-menu-row-visibility');
+    assert.equal(eye.dataset.hidden, 'true');
+    assert.equal(eye.disabled, true);
+    assert.match(eye.title, /do not have permission/);
+
+    eye.dispatch('click');
+    assert.equal(object.data.visible, false);
     assert.equal(commits, 0);
 });
 
@@ -7112,8 +7449,11 @@ test('default hierarchy view preserves the prior objects-and-extensions listing'
     });
 });
 
+// Built on Entity.prototype rather than as a bare object: appearance is applied
+// through Entity.applyStoredAppearance, so a fixture without it would report a
+// material that never follows the edit.
 function makePropertyEditObject(id, data = {}) {
-    return {
+    return Object.assign(Object.create(Entity.prototype), {
         id,
         type: 'core:cube',
         data: { name: id, owner: 'local-user', color: 0x00ff00, ...data },
@@ -7124,7 +7464,7 @@ function makePropertyEditObject(id, data = {}) {
             new THREE.BoxGeometry(1, 1, 1),
             new THREE.MeshBasicMaterial({ color: 0x00ff00 })
         )
-    };
+    });
 }
 
 function propertyRow(pane, label) {
@@ -7162,6 +7502,147 @@ test('transform fields preview while they are edited and commit once', (t) => {
     assert.equal(commits.length, 1, 'the whole edit commits once');
     assert.equal(interactions.history.undoStack.length, 1,
         'a run of previews collapses into a single undo entry');
+});
+
+test('appearance edits collapse into one undo entry and restore the effective colour', async (t) => {
+    const object = makePropertyEditObject('appearance-cube');
+    const harness = createHarness(t, { entities: [object], activeIds: [object.id] });
+    harness.modulesById.get('core.entities').api.get = (id) =>
+        id === object.id ? object : null;
+    const commits = [];
+    harness.modulesById.get('core.spaces').api.commitEntityTransform = (id, options) => {
+        commits.push({ id, options });
+        return true;
+    };
+
+    const interactions = new WorldInteractions(harness.grid, harness.windowManager);
+    const pane = interactions._buildPropertiesPane(object);
+    const [, , alpha] = propertyRow(pane, 'Color').children;
+
+    for (const value of ['80', '60', '40']) {
+        alpha.value = value;
+        alpha.dispatch('input');
+    }
+    assert.equal(object.data.opacity, 0.4, 'each step previews on the object');
+    assert.equal(interactions.history.undoStack.length, 0, 'previewing records nothing');
+
+    alpha.dispatch('change');
+    assert.equal(interactions.history.undoStack.length, 1,
+        'a whole alpha drag is one undo entry');
+    assert.equal(interactions.history.undoStack.at(-1).label, 'object color');
+
+    // The object never authored an opacity, so the entry restores the value
+    // that was on screen — read off the material — rather than an absent key
+    // the space patch has no way to express.
+    await interactions.history.undo();
+    assert.equal(object.data.opacity, 1);
+    assert.equal(object.data.color, 0x00ff00);
+    assert.equal(object.mesh.material.opacity, 1, 'the material follows the restore');
+
+    await interactions.history.redo();
+    assert.equal(object.data.opacity, 0.4);
+    assert.equal(object.mesh.material.opacity, 0.4);
+});
+
+test('a pane disposed mid-drag persists the preview it was holding', (t) => {
+    const object = makePropertyEditObject('disposed-cube');
+    const harness = createHarness(t, { entities: [object], activeIds: [object.id] });
+    harness.modulesById.get('core.entities').api.get = (id) =>
+        id === object.id ? object : null;
+    const commits = [];
+    harness.modulesById.get('core.spaces').api.commitEntityTransform = (id) => {
+        commits.push(id);
+        return true;
+    };
+
+    const interactions = new WorldInteractions(harness.grid, harness.windowManager);
+    const pane = interactions._buildPropertiesPane(object);
+    const [, , alpha] = propertyRow(pane, 'Color').children;
+
+    alpha.value = '30';
+    alpha.dispatch('input');
+    // Alpha round-trips through the 8-bit byte the serialized colour stores.
+    const previewed = Math.round(0.3 * 255) / 255;
+    assert.equal(object.data.opacity, previewed, 'the preview is live on the object');
+    assert.equal(commits.length, 0, 'but not yet persisted');
+
+    // A window refreshed, switched, closed, or unloaded mid-drag fires neither
+    // change nor blur. Settling the preview has to persist it, or the value is
+    // edited and undoable but never reaches the layer.
+    pane._disposePropertyEdits();
+    assert.equal(commits.length, 1, 'disposal commits the open preview');
+    assert.equal(object.data.opacity, previewed);
+    assert.equal(interactions.history.undoStack.length, 1,
+        'and still records it as one entry');
+});
+
+test('appearance restores alpha carried in a string colour and releases transparency', async (t) => {
+    // An eight-digit colour carries its own alpha, with no separate
+    // data.opacity. Undoing back past the first edit has to return the object
+    // to that translucency rather than forcing it opaque.
+    const object = makePropertyEditObject('translucent-cube', { color: '#3366ff80' });
+    delete object.data.opacity;
+    const harness = createHarness(t, { entities: [object], activeIds: [object.id] });
+    harness.modulesById.get('core.entities').api.get = (id) =>
+        id === object.id ? object : null;
+    harness.modulesById.get('core.spaces').api.commitEntityTransform = () => true;
+
+    const interactions = new WorldInteractions(harness.grid, harness.windowManager);
+    const pane = interactions._buildPropertiesPane(object);
+    const [, , alpha] = propertyRow(pane, 'Color').children;
+
+    alpha.value = '100';
+    alpha.dispatch('input');
+    alpha.dispatch('change');
+    assert.equal(object.mesh.material.opacity, 1);
+    assert.equal(object.mesh.material.transparent, false,
+        'returning to fully opaque releases transparency rather than stranding it');
+
+    await interactions.history.undo();
+    assert.equal(object.mesh.material.opacity, 0x80 / 255,
+        'undo returns the object to the alpha its colour string carried');
+    assert.equal(object.mesh.material.transparent, true);
+    assert.equal(object.data.opacity, 0x80 / 255,
+        'recorded as the effective value, since a space patch cannot express an absent key');
+});
+
+test('motion and media toggles are undoable, and undo drops a key the object never had', async (t) => {
+    const object = makePropertyEditObject('motion-cube');
+    const harness = createHarness(t, { entities: [object], activeIds: [object.id] });
+    harness.modulesById.get('core.entities').api.get = (id) =>
+        id === object.id ? object : null;
+    const commits = [];
+    harness.modulesById.get('core.spaces').api.commitEntityTransform = (id, options) => {
+        commits.push({ id, options });
+        return true;
+    };
+
+    const interactions = new WorldInteractions(harness.grid, harness.windowManager);
+    const pane = interactions._buildPropertiesPane(object);
+    const bobBox = propertyRow(pane, 'Bobbing').children[1];
+
+    assert.equal(Object.hasOwn(object.data, 'bob'), false);
+    bobBox.checked = true;
+    bobBox.dispatch('change');
+    assert.equal(object.data.bob, true);
+    assert.equal(interactions.history.undoStack.length, 1);
+    assert.equal(interactions.history.undoStack.at(-1).label, 'bobbing');
+
+    await interactions.history.undo();
+    assert.equal(Object.hasOwn(object.data, 'bob'), false,
+        'undo restores the object to never having authored the key');
+    assert.deepEqual(commits.at(-1).options?.propertyOverrides, { bob: false },
+        'and states the default so the persisted value does not outlive the undo');
+
+    await interactions.history.redo();
+    assert.equal(object.data.bob, true);
+
+    // A toggle that lands back on the value it started at is not an edit.
+    const entriesBefore = interactions.history.undoStack.length;
+    bobBox.checked = true;
+    bobBox.dispatch('change');
+    assert.equal(interactions.history.undoStack.length, entriesBefore,
+        'a change that alters nothing adds no history');
 });
 
 // A child whose parent actually resolves, so editing it really does suspend
@@ -7410,7 +7891,7 @@ test('object Properties previews color alpha and commits once per completed gest
         transparent: false,
         opacity: 0.75
     });
-    const entity = {
+    const entity = Object.assign(Object.create(Entity.prototype), {
         id: 'alpha-cube',
         type: 'core:cube',
         data: { color: 0x336699, opacity: 0.25 },
@@ -7418,7 +7899,7 @@ test('object Properties previews color alpha and commits once per completed gest
         rotation: new THREE.Euler(),
         scale: new THREE.Vector3(1, 1, 1),
         mesh: new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), material)
-    };
+    });
     let commits = 0;
     harness.modulesById.set('core.spaces', {
         api: { commitEntityTransform() { commits++; } }
