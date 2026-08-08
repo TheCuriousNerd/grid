@@ -176,6 +176,8 @@ test('camera effect normalization and shader wrapper expose the bounded fragment
     assert.match(shader, /uniform vec2 uResolution/);
     assert.match(shader, /color\.rgb = 1\.0 - color\.rgb/);
     assert.match(shader, /gl_FragColor = mix\(/);
+    assert.match(shader, /gl_FragColor\.a = originalColor\.a/,
+        'camera effects retain the alpha-0 holes used by placed CSS3D surfaces');
     assert.match(shader, /texture2D\(tDiffuse, clamp\(vUv/);
 
     assert.doesNotThrow(() => normalizeCameraEffectConfig({
@@ -401,6 +403,7 @@ test('ordered stacks isolate a broken pass and keep later healthy passes active'
 
     assert.equal(manager.render(1 / 60), true);
     assert.equal(manager.composer, composer);
+    assert.equal(manager.preservesPlacedDomAlpha(), true);
     assert.equal(manager.effectPasses[0].enabled, false);
     assert.notEqual(manager.effectPasses[1].enabled, false);
     assert.deepEqual(manager.getStatus().passFailures.map(({ id }) => id), ['broken']);
@@ -427,6 +430,9 @@ test('scene-aware presets request bounded auxiliary inputs and pass scaling owns
     pass.setSize(800, 450);
     assert.equal(pass.target.width, 400);
     assert.equal(pass.target.height, 225);
+    assert.ok(pass.copyUniforms.tGridFullResolutionAlpha);
+    assert.match(pass.copyMaterial.fragmentShader, /tGridFullResolutionAlpha/,
+        'scaled color is copied with the original full-resolution coverage channel');
     pass.dispose();
 });
 
@@ -494,6 +500,7 @@ test('the shared Gaussian renderer initializes lazily and coalesces concurrent c
     assert.equal(shared.parent, scene);
     assert.equal(shared.name, 'grid-gaussian-splat-renderer');
     assert.equal(shared.userData.gridPostProcessAuxiliaryExcluded, true);
+    assert.equal(shared.userData.gridGaussianSplatRenderer, true);
     assert.equal(await ensureGaussianSplatRenderer(sceneModule, factory), shared);
     assert.equal(factoryCalls, 1);
 });

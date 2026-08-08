@@ -26,6 +26,8 @@ import {
 } from '../src/modules/core/assets/ModelAssetLoader.js';
 import {
     CURRENT_SPZ_VERSION,
+    GAUSSIAN_SPLAT_RENDER_ORDER,
+    createGaussianSplatRenderer,
     inspectGaussianSplatAsset,
     inspectSpzHeader
 } from '../src/modules/core/assets/GaussianSplatSupport.js';
@@ -439,6 +441,21 @@ test('PLY sniffing selects Gaussian data without stealing ordinary mesh PLY', as
         assert.equal(getModelAssetComplexity(parsed).vertices, 3);
     } finally {
         disposeModelAsset(parsed);
+    }
+});
+
+test('the shared Gaussian pass establishes depth before authorable transparent draws', async () => {
+    const renderer = await createGaussianSplatRenderer({});
+    try {
+        assert.equal(renderer.material.transparent, true);
+        assert.equal(renderer.material.depthTest, true);
+        assert.equal(renderer.material.depthWrite, true,
+            'later particles and transparent media need splat depth for per-pixel occlusion');
+        assert.equal(renderer.renderOrder, GAUSSIAN_SPLAT_RENDER_ORDER);
+        assert.ok(renderer.renderOrder < -10_000,
+            'the shared pass renders before the complete authorable render-order range');
+    } finally {
+        renderer.dispose();
     }
 });
 

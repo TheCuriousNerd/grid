@@ -39,6 +39,21 @@ const FULLSCREEN_VERTEX_SHADER = /* glsl */`
     }
 `;
 
+const RESOLUTION_SCALE_COPY_FRAGMENT_SHADER = /* glsl */`
+    uniform sampler2D tDiffuse;
+    uniform sampler2D tGridFullResolutionAlpha;
+    varying vec2 vUv;
+
+    void main() {
+        vec4 color = texture2D(tDiffuse, vUv);
+        // A reduced-resolution color effect may interpolate the alpha-0 holes
+        // punched for CSS3D surfaces. Restore alpha from the full-resolution
+        // input so the DOM silhouette remains pixel-exact.
+        color.a = texture2D(tGridFullResolutionAlpha, vUv).a;
+        gl_FragColor = color;
+    }
+`;
+
 const PRESET_FRAGMENT_BODIES = Object.freeze({
     none: '',
     vignette: /* glsl */`
@@ -163,12 +178,15 @@ export class ResolutionScaledShaderPass extends Pass {
             depthWrite: false
         });
         this.fsQuad = new FullScreenQuad(this.material);
-        this.copyUniforms = THREE.UniformsUtils.clone(CopyShader.uniforms);
+        this.copyUniforms = {
+            ...THREE.UniformsUtils.clone(CopyShader.uniforms),
+            tGridFullResolutionAlpha: { value: null }
+        };
         this.copyMaterial = new THREE.ShaderMaterial({
             name: 'GridResolutionScaleCopy',
             uniforms: this.copyUniforms,
             vertexShader: CopyShader.vertexShader,
-            fragmentShader: CopyShader.fragmentShader,
+            fragmentShader: RESOLUTION_SCALE_COPY_FRAGMENT_SHADER,
             depthTest: false,
             depthWrite: false
         });
@@ -221,6 +239,7 @@ export class ResolutionScaledShaderPass extends Pass {
         renderer.clear?.();
         this.fsQuad.render(renderer);
         this.copyUniforms.tDiffuse.value = this.target.texture;
+        this.copyUniforms.tGridFullResolutionAlpha.value = readBuffer.texture;
         renderer.setRenderTarget(destination);
         if (this.clear) renderer.clear(renderer.autoClearColor, renderer.autoClearDepth, renderer.autoClearStencil);
         this.copyQuad.render(renderer);
@@ -576,6 +595,11 @@ export function buildCameraEffectFragmentShader(config = {}) {
                 color,
                 clamp(uIntensity, 0.0, 1.0)
             );
+            // Placed CSS3D windows and opaque world surfaces show through
+            // alpha-0 punch meshes. Camera effects may transform RGB or
+            // sample neighboring pixels, but they never own that coverage
+            // channel.
+            gl_FragColor.a = originalColor.a;
         }
     `;
 }
@@ -924,15 +948,21 @@ export class PostProcessManager {
     }
 
     // True when the next render() will go through the EffectComposer instead
-    // of drawing straight to the canvas. Consumers that depend on default-
-    // framebuffer guarantees (for example the placed-window punch-through
-    // compositing, which needs destination alpha preserved) use this to fall
-    // back while any post-process stack is active.
+    // of drawing straight to the canvas. Consumers that depend on framebuffer
+    // guarantees pair this with the relevant capability signal (for example
+    // preservesPlacedDomAlpha()).
     isCompositing() {
         return !this.destroyed && !!this.renderer && !!this.scene && !!this.camera
             && !this.renderer.xr?.isPresenting
             && this.enabled && !!(this.config?.active || this.stackConfigs?.length)
             && !!this.composer && this.effectPasses.length > 0;
+    }
+
+    // WindowManager uses this capability signal instead of assuming every
+    // EffectComposer either preserves or destroys destination alpha. All Grid
+    // effect passes restore the incoming full-resolution coverage channel.
+    preservesPlacedDomAlpha() {
+        return !this.destroyed;
     }
 
     render(deltaTime = 0) {

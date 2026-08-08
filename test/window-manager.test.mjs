@@ -4184,6 +4184,53 @@ test('point renderers in front of punched DOM keep input with the world', (t) =>
     });
 });
 
+test('Gaussian sources occlude punched DOM input without raycasting the shared draw pass', (t) => {
+    const { grid, manager } = createHarness(t);
+    const parts = createPunchHarnessScene();
+    parts.scene.remove(parts.occluder);
+    installPunchHarness(grid, manager, parts);
+
+    const source = new THREE.Object3D();
+    source.userData.gridGaussianSplat = { format: 'spz' };
+    source.opacity = 1;
+    source.raycast = (raycaster, hits) => {
+        hits.push({
+            distance: 3,
+            point: raycaster.ray.at(3, new THREE.Vector3()),
+            object: source
+        });
+    };
+    parts.scene.add(source);
+
+    const sharedGeometry = new THREE.PlaneGeometry();
+    const sharedMaterial = new THREE.MeshBasicMaterial();
+    const sharedRenderer = new THREE.Mesh(sharedGeometry, sharedMaterial);
+    sharedRenderer.userData.gridGaussianSplatRenderer = true;
+    parts.scene.add(sharedRenderer);
+
+    const win = manager.create({ title: 'Splat-backed input' });
+    manager._attachTo3D(win, parts.entity);
+    manager.onUpdate(0.3);
+
+    assert.ok(manager.placedWindowOcclusionCandidates.includes(source));
+    assert.equal(manager.placedWindowOcclusionCandidates.includes(sharedRenderer), false,
+        'Spark\'s full-screen draw mesh is not itself world geometry');
+    const center = parts.project(new THREE.Vector3());
+    assert.equal(manager._hitTestPlacedWindowAtScreen(center.x, center.y), null,
+        'a raycastable splat in front of the window keeps input with the world');
+
+    source.opacity = 0;
+    assert.equal(manager._hitTestPlacedWindowAtScreen(center.x, center.y)?.win, win,
+        'a model-wide hidden splat leaves the punched DOM interactive');
+
+    t.after(() => {
+        sharedGeometry.dispose();
+        sharedMaterial.dispose();
+        parts.occluder.geometry.dispose();
+        parts.occluderMaterial.dispose();
+    });
+});
+
 test('the canvas yields native pointer events over visible window pixels only', (t) => {
     const { grid, manager } = createHarness(t);
     const parts = createPunchHarnessScene();
@@ -4335,15 +4382,19 @@ test('disabled, hidden, and detached targets clear active fallback routes immedi
         'retracting a window cannot retain a route to its former world DOM');
 });
 
-test('post-processing and XR stack the window layer above the canvas and back', (t) => {
+test('alpha-safe post-processing keeps window occlusion while legacy compositing and XR overlay', (t) => {
     const { grid, manager } = createHarness(t);
     const parts = createPunchHarnessScene();
     const { entity, project } = parts;
     let compositing = false;
+    let preservesAlpha = true;
     const xr = { isPresenting: false };
     parts.canvas.xr = undefined;
     installPunchHarness(grid, manager, parts, {
-        postProcessManager: { isCompositing: () => compositing }
+        postProcessManager: {
+            isCompositing: () => compositing,
+            preservesPlacedDomAlpha: () => preservesAlpha
+        }
     });
     const baseGet = grid.modules.get;
     grid.modules.get = (id) => {
@@ -4376,9 +4427,20 @@ test('post-processing and XR stack the window layer above the canvas and back', 
 
     compositing = true;
     manager.onUpdate(0.016);
+    assert.equal(manager.windowLayerMode, 'behind',
+        'the core composer advertises and preserves punched coverage');
+    assert.notEqual(manager.cssUnderlayRenderer.domElement.style.zIndex, '4',
+        'alpha-safe compositing never raises the DOM layer above WebGL');
+    assert.equal(win.punchMesh.visible, true);
+    assert.equal(surface.punchMesh.visible, true);
+    assert.equal(manager._hitTestPlacedWindowAtScreen(coveredPoint.x, coveredPoint.y), null,
+        'world geometry still occludes a placed window while effects are active');
+
+    preservesAlpha = false;
+    manager.onUpdate(0.016);
     assert.equal(manager.windowLayerMode, 'overlay');
     assert.equal(manager.cssUnderlayRenderer.domElement.style.zIndex, '4',
-        'while the composer owns the frame the shared window/surface layer rises above the canvas');
+        'an unknown or legacy composer keeps the conservative overlay fallback');
     assert.equal(win.punchMesh.visible, false,
         'no hole is punched while the composer may discard destination alpha');
     assert.equal(surface.punchMesh.visible, false,
