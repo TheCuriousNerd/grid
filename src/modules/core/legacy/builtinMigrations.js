@@ -342,7 +342,7 @@ function browserAnchorKindsEntry() {
 }
 
 function modelUpAxisEntry() {
-    const MODEL_EXTENSIONS = new Set(['glb', 'gltf', 'obj', 'stl', 'ply', 'fbx']);
+    const MODEL_EXTENSIONS = new Set(['glb', 'gltf', 'vrm', 'obj', 'stl', 'ply', 'fbx']);
     return {
         id: 'core.legacy:model-up-axis',
         title: 'Models without an up-axis',

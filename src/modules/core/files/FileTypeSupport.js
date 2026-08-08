@@ -7,7 +7,18 @@ const GENERIC_MIME_TYPES = new Set([
 
 export const MODEL_UP_AXES = Object.freeze(['auto', 'y-up', 'z-up']);
 const MODEL_UP_AXIS_SET = new Set(MODEL_UP_AXES);
-const MODEL_EXTENSIONS = new Set(['glb', 'gltf', 'obj', 'fbx', 'stl', 'ply']);
+const MODEL_EXTENSIONS = new Set(['glb', 'gltf', 'vrm', 'obj', 'fbx', 'stl', 'ply']);
+const MODEL_MIME_TYPES = new Set([
+    'model/gltf-binary',
+    'model/gltf+json',
+    'model/vrm',
+    'application/vrm',
+    'application/x-vrm',
+    'model/obj',
+    'model/fbx',
+    'model/stl',
+    'model/ply'
+]);
 // glTF is Y-up by specification and Three's FBX loader expects the file's
 // authored transforms. These axisless mesh formats are commonly Z-up in the
 // CAD/content pipeline used with Grid, so Auto applies the historical -90°
@@ -88,6 +99,7 @@ const MIME_TYPES_BY_EXTENSION = Object.freeze({
     // 3D
     glb: 'model/gltf-binary',
     gltf: 'model/gltf+json',
+    vrm: 'model/gltf-binary',
     obj: 'model/obj',
     fbx: 'model/fbx',
     stl: 'model/stl',
@@ -145,8 +157,13 @@ export function normalizeAnimationSpeed(value) {
 }
 
 export function is3DModelType(mimeType, filename) {
+    const extension = extensionOf(filename);
+    // VRMA is a glTF-based animation asset rather than a renderable model. A
+    // producer may still label it model/gltf-binary, so its extension must win
+    // over that otherwise-supported MIME type.
+    if (extension === 'vrma') return false;
     const resolved = resolveMimeType(mimeType, filename);
-    return resolved.startsWith('model/') || MODEL_EXTENSIONS.has(extensionOf(filename));
+    return MODEL_EXTENSIONS.has(extension) || MODEL_MIME_TYPES.has(resolved);
 }
 
 /**

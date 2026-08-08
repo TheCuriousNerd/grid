@@ -198,7 +198,8 @@ alive across their own reloads:
 
 - `core.entities` keeps its live entity map and type registry;
 - `core.console` keeps owner-tagged commands from other modules;
-- `core.input` keeps key bindings and action listeners;
+- `core.input` keeps key bindings, action listeners, device observers, and
+  adapter-backed device registrations/handles;
 - `core.network` keeps listeners other modules registered on its emitter
   (and the chat emitter), re-attaching them before it reconnects;
 - `core.ui` keeps the window-kind registry, and its WindowManager
@@ -317,7 +318,7 @@ anything other modules register things *into*) has two extra duties:
   it — a subtle order-of-operations trap), return it, and restore it from
   `ctx.previousState` — but re-register your *own* entries fresh, since
   carried copies would reference your previous instance. See
-  `core.console` (commands), `core.input` (bindings + listeners),
+  `core.console` (commands), `core.input` (bindings, listeners, and input-device registrations),
   `core.network` (emitter listeners), and `core.ui` (window kinds) for
   working examples.
 

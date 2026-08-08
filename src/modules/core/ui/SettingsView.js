@@ -7,7 +7,7 @@
  *              (controls, visual effects, selection colors, placement,
  *              inventory, deletion, startup space)
  *   keybinds — the key layout, one row per action
- *   hardware — sound levels/devices, voice transmission, and camera testing
+ *   hardware — controllers/peripherals, sound devices, voice, and camera testing
  *   widgets  — visibility and placement for managed screen widgets
  *   modules  — settings contributed by installed modules through
  *              core.ui's registerSettingsSection (sections flagged
@@ -1405,6 +1405,32 @@ export function ensureSettingsStyles() {
         .cyb-hardware-group-heading {
             font-size:14px;font-weight:650;color:#fff;letter-spacing:0.01em;
         }
+        .cyb-input-device-list { display:flex;flex-direction:column;gap:10px; }
+        .cyb-input-device-card {
+            display:flex;flex-direction:column;gap:9px;padding:10px;
+            border:1px solid rgba(99,102,241,0.22);border-radius:9px;
+            background:rgba(9,11,18,0.45);
+        }
+        .cyb-input-device-header {
+            display:flex;align-items:flex-start;justify-content:space-between;gap:12px;
+        }
+        .cyb-input-device-identity { min-width:0; }
+        .cyb-input-device-name {
+            overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+            color:rgba(255,255,255,0.9);font-size:12px;font-weight:650;
+        }
+        .cyb-input-device-meta { margin-top:2px; }
+        .cyb-input-device-reset { flex:0 0 auto; }
+        .cyb-input-device-controls {
+            border-top:1px solid rgba(255,255,255,0.08);padding-top:7px;
+        }
+        .cyb-input-device-controls summary {
+            color:rgba(255,255,255,0.72);font-size:11px;font-weight:650;cursor:pointer;
+        }
+        .cyb-input-device-control { padding:6px 0 0; }
+        .cyb-input-device-control .cyb-settings-row-text { min-width:110px; }
+        .cyb-input-device-control .cyb-settings-select { max-width:58%; }
+        .cyb-input-device-scope { padding-top:2px; }
         .cyb-sound-slider { flex:0 0 auto;width:130px;max-width:45%;cursor:pointer;accent-color:#6366f1; }
         .cyb-sound-level {
             flex:0 0 auto;min-width:38px;text-align:right;font-size:11px;
