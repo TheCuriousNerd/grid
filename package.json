@@ -36,7 +36,7 @@
         "test:rendering": "node --test test/tier15-foundations.test.mjs test/audio-mixer-hardening.test.mjs test/world-ui.test.mjs test/shader-asset-component.test.mjs test/render-light-component.test.mjs test/render-light-gizmo.test.mjs test/render-vfx-hardening.test.mjs test/render-probe-decal.test.mjs test/scene-post-processing.test.mjs",
         "test:physics": "node --test test/spatial-query.test.mjs test/physics-world.test.mjs test/physics-module.test.mjs",
         "test:navigation": "node --test test/navigation-mesh.test.mjs test/navigation-ai.test.mjs test/navigation-module.test.mjs",
-        "test:input": "node --test test/input-controller.test.mjs test/touch-controls.test.mjs",
+        "test:input": "node --test test/input-controller.test.mjs test/input-device-manager.test.mjs test/touch-controls.test.mjs",
         "test:webxr": "node --test test/webxr-input-model.test.mjs test/webxr-session.test.mjs test/transform-gesture-manager.test.mjs",
         "test:build-mac": "node --test test/mac-build-paths.test.mjs",
         "test:remote": "GRID_DISABLE_P2P=true node --test test/remote-access.test.mjs",
