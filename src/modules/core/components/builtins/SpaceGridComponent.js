@@ -111,6 +111,17 @@ function textureUniformKey(value) {
 }
 
 /**
+ * Blend and depth are useful floor presentation controls even when an asset
+ * does not carry authored GLSL. The default opaque/depth-writing tuple is a
+ * no-op without source; every other tuple needs the borrowed material layer.
+ */
+export function spaceGridShaderHasPresentationEffect(asset) {
+    if (!asset || typeof asset !== 'object') return false;
+    return ['cutout', 'fade', 'additive', 'multiply'].includes(asset.blend)
+        || asset.depth === false;
+}
+
+/**
  * What actually forces a shader rebuild. Numeric, color and vector overrides are
  * read live in updateFrame, so dragging a slider must not recompile the program
  * or re-register the asset; only the source, its identity, and the bytes behind
@@ -1031,7 +1042,10 @@ export class SpaceGridComponentRuntime {
         this.shaderError = '';
         const properties = this.context.getComponent()?.properties || {};
         const asset = properties.shader || null;
-        if (properties.shaderEnabled === false || !assetHasAuthoredSource(asset)) {
+        const hasAuthoredSource = assetHasAuthoredSource(asset);
+        const hasPresentationEffect = spaceGridShaderHasPresentationEffect(asset);
+        if (properties.shaderEnabled === false
+            || (!hasAuthoredSource && !hasPresentationEffect)) {
             this._reapplyAppearance();
             this._setShaderStatus('ready', '');
             return true;
@@ -1039,7 +1053,7 @@ export class SpaceGridComponentRuntime {
 
         this.allowCustomShaders = await readCustomShaderConsent(this.context);
         if (this.destroyed || generation !== this.shaderGeneration) return false;
-        if (!this.allowCustomShaders) {
+        if (hasAuthoredSource && !this.allowCustomShaders) {
             // The authored GLSL stays serialized and synchronized; only this
             // client declines to compile it, so consent needs no world edit.
             this.shaderBlocked = true;
@@ -1348,7 +1362,7 @@ const FLOOR_SHADER_SCHEMA = Object.freeze({
         fragmentBody: {
             type: 'string', label: 'Fragment body', multiline: true, rows: 10,
             group: 'GLSL',
-            description: `Runs per floor fragment before Three.js writes its output. Reads gridShaderTime, gridShaderDeltaTime, gridLocalPosition, gridUv, and your declared uniforms; modifies outgoingLight and diffuseColor.a. ${GLSL_BODY_RULES}`
+            description: `Runs per floor fragment before Three.js writes its output. Reads gridShaderTime, gridShaderDeltaTime, gridLocalPosition, gridUv, and your declared uniforms; modifies outgoingLight and diffuseColor.a. Requires Custom shaders in Cyberdeck > Settings > General > Visual Effects. ${GLSL_BODY_RULES}`
         },
         vertexBody: {
             type: 'string', label: 'Vertex body', multiline: true, rows: 8,
@@ -1360,6 +1374,7 @@ const FLOOR_SHADER_SCHEMA = Object.freeze({
         }),
         blend: {
             type: 'enum', label: 'Blend mode', group: 'Rendering',
+            description: 'Controls how the floor surface combines with the scene. This also works with a floor texture when both GLSL bodies are empty.',
             options: [
                 { value: 'opaque', label: 'Opaque' },
                 { value: 'cutout', label: 'Cutout' },
