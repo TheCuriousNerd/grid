@@ -773,13 +773,36 @@ the legacy defaults.
 The `space-grid` component controls the active space's ground presentation. It
 can hide or show the grid, customize ordinary and center-line colors, choose
 the footprint size and tile count with linked sliders and number inputs, show a
-solid-color underlay, and tile an optional content-addressed image. A circular
+solid-color underlay, and tile optional content-addressed media. A circular
 footprint clips the lines and uses the square footprint's side length as its
 diameter. Because grid lines and the underlay are independent, authors can make
 a texture-only floor, draw lines over a texture, draw lines over a solid color,
 or hide the ground presentation entirely. When all three are enabled, the
 underlay remains visible through transparent parts of the image and the grid
 stays above both layers.
+
+The floor accepts still images, animated GIF/APNG, and video, all tiled by the
+same repeat control. Video floors carry the shared media transport used by
+Media Screen and Space Skybox: autoplay, loop, mute, volume and speed are
+authored, transport position is aligned for visitors through the space
+authority, and local playback permission stays local. `play`, `pause`, `stop`,
+`toggle`, `seek`, `replay`, `set-rate` and `set-loop` are exposed as component
+actions, and a scrub control appears for video. Animated GIF/APNG frames are
+decoded explicitly through `ImageDecoder` where available and aligned to the
+authority's presentation phase, with a mounted-image fallback at a bounded
+local cadence on runtimes without it. PDFs and HDR/EXR panoramas do not
+classify as floor media — those belong to Media Screen and Space Skybox.
+
+An authored surface shader can also run on the floor. It uses the same bounded,
+content-addressed shader assets as the Shader Material component — declared
+uniforms with typed per-space overrides, `gridShaderTime`/`gridShaderDeltaTime`
+resolved from the shared presentation clock, blend/depth presentation, and an
+`expectedHash` pin — and it is gated by the same default-off **Custom shaders**
+setting. A viewer who has not enabled it never compiles the GLSL: the shader
+falls back to the plain floor, or hides the floor image layer when the asset
+declares the `hidden` fallback. The shader draws on the floor image layer, so
+that layer renders even when no image is assigned; `gridUv` is the floor's own
+UV and `transformed.z` displaces the plane upward.
 
 The grid, texture, and underlay are coplanar scene resources with explicit
 depth offsets, keeping their ordering stable at shallow and distant views
@@ -788,11 +811,15 @@ without relying on tiny height differences.
 New attachments exactly match GRID's legacy 100-by-100 helper: visible lines,
 `#444444` center lines, `#222222` ordinary lines, and no solid underlay. The
 component is space-only and single-instance. `core.scene` owns the unselectable
-helper and floor meshes behind a token-guarded apply/reset API, while the
-component runtime owns any decoded texture, temporary object URL, and asset
-reference. Stale async image loads are discarded, and disable, removal, space
-changes, scene reloads, and file reloads restore the legacy floor without
-letting old cleanup overwrite the active space.
+helper and floor meshes behind a token-guarded apply/reset API, and lends the
+floor surface material to the current owner only; the component installs and
+exactly restores its shader hook and never disposes the material. The component
+runtime owns any decoded texture, video element, frame decoder, temporary
+object URL, and asset reference. Media and shader load on independent
+generations, so a broken image cannot cancel a working shader and a blocked
+shader cannot hide a working floor. Stale async loads are discarded, and
+disable, removal, space changes, scene reloads, and file reloads restore the
+legacy floor without letting old cleanup overwrite the active space.
 
 ### Space Skybox
 
@@ -1770,9 +1797,12 @@ Trusted behavior types use `components.api.registerBehavior(definition,
   video, HDR/EXR, and still-image PMREM reflections/IBL. Six-face cubemaps,
   rotation/intensity controls, animated/video environment lighting, procedural
   atmosphere, and blending remain future work.
-- Grid & Floor repeats one ordinary image evenly on both axes. Independent U/V
-  scale, UV offset, texture rotation, and an infinite camera-following grid can
-  extend its schema later.
+- Grid & Floor repeats one image, animation, or video evenly on both axes.
+  Independent U/V scale, UV offset, texture rotation, and an infinite
+  camera-following grid can extend its schema later. Its shader is a surface
+  stage on the floor image layer only: it does not displace or shade the grid
+  lines or the solid underlay, and an unmuted floor video plays through the
+  global mixer rather than from a position in the space.
 - Script assets remain inert until GRID has a capability-based sandbox.
 - Parent / Attachment is visual transform propagation, not an ownership or
   Prefab-instance graph: the Objects hierarchy manages its components but does

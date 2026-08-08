@@ -58,8 +58,10 @@ import {
     createSharedPlaybackState
 } from '../src/modules/core/components/SharedPlaybackReplication.js';
 import {
+    classifySpaceGridAsset,
     createSpaceGridComponentDefinition,
     normalizeTextureRepeat,
+    spaceGridShaderSourceKey,
     SpaceGridComponentRuntime
 } from '../src/modules/core/components/builtins/SpaceGridComponent.js';
 import {
@@ -78,11 +80,16 @@ import {
 import { AssetManager } from '../src/modules/core/assets/AssetManager.js';
 import { INLINE_MODEL_PREVIEW_MAX_VERTICES } from '../src/modules/core/assets/ModelAssetLoader.js';
 import {
+    createSceneGridFloorMaterials,
     DEFAULT_SCENE_BACKGROUND_COLOR,
     DEFAULT_SCENE_ENVIRONMENT,
     DEFAULT_SCENE_GRID,
     DEFAULT_SCENE_LIGHTING
 } from '../src/modules/core/scene/index.js';
+import {
+    compileShaderAssetPlan,
+    ShaderAssetManager
+} from '../src/modules/core/scene/ShaderAssetManager.js';
 import { SpaceManager } from '../src/modules/core/spaces/SpaceManager.js';
 import { canModifySpaceComponents } from '../src/modules/core/ui/SpaceMap.js';
 
@@ -4427,10 +4434,33 @@ test('Space Grid preserves legacy defaults, owns its floor texture, and updates 
     assert.deepEqual(definition.defaultProperties, {
         ...DEFAULT_SCENE_GRID,
         textureRepeat: 1,
-        texture: null
+        texture: null,
+        autoplay: true,
+        syncPlayback: true,
+        syncVisualTime: true,
+        loop: true,
+        muted: true,
+        volume: 1,
+        playbackRate: 1,
+        shaderEnabled: true,
+        syncShaderTime: true,
+        shaderExpectedHash: '',
+        shaderUniforms: {},
+        shader: {
+            version: 1,
+            name: 'Floor shader',
+            stage: 'surface',
+            vertexBody: '',
+            fragmentBody: '',
+            uniforms: [],
+            blend: 'opaque',
+            depth: true,
+            compatibility: 'three-0.160',
+            fallback: 'original'
+        }
     });
     assert.equal(definition.propertySchema.texture.type, 'asset');
-    assert.equal(definition.propertySchema.texture.assetKind, 'image');
+    assert.equal(definition.propertySchema.texture.assetKind, 'floor-media');
     assert.equal(definition.propertySchema.textureRepeat.type, 'integer');
     assert.equal(definition.propertySchema.textureRepeat.min, 1);
     assert.equal(definition.propertySchema.textureRepeat.max, 100);
@@ -4709,6 +4739,373 @@ test('Space Grid rejects stale async floor loads and preserves the newest genera
     } finally {
         URL.createObjectURL = originalCreate;
         URL.revokeObjectURL = originalRevoke;
+    }
+});
+
+/**
+ * Mirrors the scene's token-guarded grid contract closely enough to prove the
+ * borrowed-material lifecycle: only the current owner may take the floor
+ * surface material, and surface visibility follows the texture-or-shader rule.
+ */
+function createGridFloorSceneHarness({ shaderManager = null } = {}) {
+    const materials = createSceneGridFloorMaterials();
+    const state = {
+        owner: null,
+        applications: [],
+        surfaceVisible: false,
+        material: materials.texture
+    };
+    const api = {
+        applyGridAppearance(owner, value) {
+            state.owner = owner;
+            state.applications.push({ ...value });
+            const texture = value?.texture || null;
+            if (materials.texture.map !== texture) {
+                materials.texture.map = texture;
+                materials.texture.needsUpdate = true;
+            }
+            state.surfaceVisible = !!texture || value?.surface === true;
+            return true;
+        },
+        resetGridAppearance(owner) {
+            if (owner !== state.owner) return false;
+            state.owner = null;
+            state.surfaceVisible = false;
+            materials.texture.map = null;
+            return true;
+        },
+        getGridFloorMaterial(owner) {
+            return owner === state.owner ? materials.texture : null;
+        }
+    };
+    if (shaderManager) {
+        api.registerShaderAsset = (...args) => shaderManager.register(...args);
+        api.getShaderDiagnostics = () => shaderManager.getDiagnostics();
+    }
+    return {
+        state,
+        materials,
+        module: { api },
+        dispose() {
+            materials.texture.dispose();
+            materials.background.dispose();
+        }
+    };
+}
+
+function gridFloorContext(component, harness, {
+    allowCustomShaders = true,
+    statuses = [],
+    releases = []
+} = {}) {
+    return {
+        component,
+        getComponent: () => component,
+        grid: { modules: { get: (id) => {
+            if (id === 'core.scene') return harness.module;
+            if (id === 'core.storage') {
+                return { api: { getUserSettings: async () => ({ allowCustomShaders }) } };
+            }
+            return null;
+        } } },
+        resolveAsset: async (asset) => ({
+            blob: new Blob([String(asset?.hash || 'floor')]),
+            referenceId: `ref-${asset?.hash?.[0] || 'x'}`
+        }),
+        releaseAsset: (referenceId) => releases.push(referenceId),
+        setStatus: (state, message) => statuses.push({ state, message })
+    };
+}
+
+function floorShaderAsset(overrides = {}) {
+    return {
+        version: 1,
+        name: 'Floor pulse',
+        stage: 'surface',
+        vertexBody: '',
+        fragmentBody: 'outgoingLight *= 1.0 + uGlow;',
+        uniforms: [{ name: 'uGlow', type: 'float', default: 0.25, min: 0, max: 2 }],
+        blend: 'opaque',
+        depth: true,
+        compatibility: 'three-0.160',
+        fallback: 'original',
+        ...overrides
+    };
+}
+
+function floorSurfaceShader() {
+    return {
+        vertexShader: 'void main() { vec3 transformed = vec3(0.0); vec2 uv = vec2(0.0); #include <project_vertex> }',
+        fragmentShader: 'void main() { vec3 outgoingLight = vec3(1.0); vec4 diffuseColor = vec4(1.0); #include <opaque_fragment> }',
+        uniforms: {}
+    };
+}
+
+test('Space Grid classifies floor media and rebuilds a shader only for source changes', () => {
+    assert.equal(classifySpaceGridAsset({ name: 'floor.png', mimeType: 'image/png' }), 'image');
+    assert.equal(classifySpaceGridAsset({ name: 'floor.gif', mimeType: 'image/gif' }), 'animated-image');
+    assert.equal(classifySpaceGridAsset({ name: 'loop.mp4', mimeType: 'video/mp4' }), 'video');
+    assert.equal(classifySpaceGridAsset({ name: 'loop.webm', mimeType: '' }), 'video',
+        'a degraded mime falls back to the extension');
+    assert.equal(classifySpaceGridAsset({ name: 'sky.hdr', mimeType: 'image/vnd.radiance' }), null,
+        'HDR panoramas belong to the skybox, not the floor');
+    assert.equal(classifySpaceGridAsset({ name: 'deck.pdf', mimeType: 'application/pdf' }), null);
+    assert.equal(classifySpaceGridAsset(null), null);
+
+    const textureUniform = { hash: 'a'.repeat(64), name: 'noise.png', mimeType: 'image/png' };
+    const base = {
+        shaderEnabled: true,
+        shaderExpectedHash: '',
+        shader: floorShaderAsset({
+            uniforms: [
+                { name: 'uGlow', type: 'float', default: 0.25 },
+                { name: 'uNoise', type: 'texture', default: textureUniform }
+            ]
+        }),
+        shaderUniforms: { uGlow: 0.5 }
+    };
+    assert.equal(
+        spaceGridShaderSourceKey({ ...base, shaderUniforms: { uGlow: 0.9 } }),
+        spaceGridShaderSourceKey(base),
+        'dragging a numeric uniform must not recompile the program'
+    );
+    assert.notEqual(
+        spaceGridShaderSourceKey({
+            ...base,
+            shaderUniforms: { ...base.shaderUniforms, uNoise: { hash: 'b'.repeat(64) } }
+        }),
+        spaceGridShaderSourceKey(base),
+        'a different texture uniform needs new bytes'
+    );
+    assert.notEqual(
+        spaceGridShaderSourceKey({ ...base, shaderEnabled: false }),
+        spaceGridShaderSourceKey(base)
+    );
+});
+
+test('Space Grid runs an authored floor shader on the borrowed surface and restores it exactly', async () => {
+    const manager = new ShaderAssetManager({
+        compiler: async (asset) => compileShaderAssetPlan(asset)
+    });
+    const harness = createGridFloorSceneHarness({ shaderManager: manager });
+    const definition = createSpaceGridComponentDefinition();
+    const component = {
+        id: 'space-grid-shader',
+        type: definition.type,
+        version: definition.version,
+        enabled: true,
+        properties: {
+            ...definition.defaultProperties,
+            shaderUniforms: { uGlow: 0.75 },
+            shader: floorShaderAsset()
+        }
+    };
+    const statuses = [];
+    const material = harness.materials.texture;
+    const originalTransparent = material.transparent;
+    const originalAlphaTest = material.alphaTest;
+    assert.equal(typeof material.onBeforeCompile, 'function',
+        'Three.js materials ship a no-op hook, so restoration must be measured against it');
+    const inherited = material.onBeforeCompile;
+    const runtime = new SpaceGridComponentRuntime(
+        gridFloorContext(component, harness, { statuses })
+    );
+    try {
+        assert.equal(await runtime.start(), true);
+        assert.equal(harness.state.surfaceVisible, true,
+            'an image-less shader still needs the floor surface rendered');
+        assert.notEqual(material.onBeforeCompile, inherited);
+
+        const shader = floorSurfaceShader();
+        material.onBeforeCompile(shader, null);
+        assert.match(shader.fragmentShader, /outgoingLight \*= 1\.0 \+ uGlow/);
+        assert.equal(shader.uniforms.uGlow.value, 0.75, 'the space override wins over the default');
+        runtime.updateFrame(0.25);
+        assert.equal(shader.uniforms.gridShaderTime.value, 0.25);
+        assert.deepEqual(statuses.at(-1), { state: 'ready', message: '' });
+
+        // An opaque plan takes the floor material off its transparent default.
+        assert.equal(material.transparent, false);
+
+        runtime.destroy();
+        assert.equal(material.onBeforeCompile, inherited);
+        assert.equal(material.transparent, originalTransparent);
+        assert.equal(material.alphaTest, originalAlphaTest);
+        assert.equal(harness.state.owner, null);
+        assert.equal(manager.getDiagnostics().assets.length, 0,
+            'the runtime releases its content-addressed shader registration');
+    } finally {
+        manager.destroy();
+        harness.dispose();
+    }
+});
+
+test('Space Grid leaves a blocked floor shader uncompiled and honors its hidden fallback', async () => {
+    const manager = new ShaderAssetManager({
+        compiler: async (asset) => compileShaderAssetPlan(asset)
+    });
+    const harness = createGridFloorSceneHarness({ shaderManager: manager });
+    const definition = createSpaceGridComponentDefinition();
+    const asset = { hash: 'c'.repeat(64), name: 'floor.png', mimeType: 'image/png' };
+    const component = {
+        id: 'space-grid-blocked',
+        type: definition.type,
+        version: definition.version,
+        enabled: true,
+        properties: {
+            ...definition.defaultProperties,
+            texture: asset,
+            shader: floorShaderAsset({ fallback: 'hidden' })
+        }
+    };
+    const statuses = [];
+    const material = harness.materials.texture;
+    const inherited = material.onBeforeCompile;
+    const originalCreate = URL.createObjectURL;
+    const originalRevoke = URL.revokeObjectURL;
+    URL.createObjectURL = () => 'blob:blocked-floor';
+    URL.revokeObjectURL = () => {};
+    try {
+        const runtime = new SpaceGridComponentRuntime(
+            gridFloorContext(component, harness, { allowCustomShaders: false, statuses })
+        );
+        runtime._loadTexture = async () => new THREE.Texture();
+        assert.equal(await runtime.start(), true);
+        assert.equal(material.onBeforeCompile, inherited,
+            'authored GLSL never reaches the GPU without local consent');
+        assert.equal(statuses.at(-1).state, 'warning');
+        assert.match(statuses.at(-1).message, /Enable Custom shaders/);
+        assert.equal(harness.state.surfaceVisible, false);
+        assert.equal(harness.state.applications.at(-1).texture, null,
+            'a hidden fallback covers the whole floor image layer, image included');
+        assert.equal(manager.getDiagnostics().assets.length, 0,
+            'a blocked shader is never registered');
+        runtime.destroy();
+    } finally {
+        URL.createObjectURL = originalCreate;
+        URL.revokeObjectURL = originalRevoke;
+        manager.destroy();
+        harness.dispose();
+    }
+});
+
+test('Space Grid plays a video floor through the shared transport and tiles it', async () => {
+    const harness = createGridFloorSceneHarness();
+    const definition = createSpaceGridComponentDefinition();
+    const asset = { hash: 'd'.repeat(64), name: 'loop.mp4', mimeType: 'video/mp4' };
+    const component = {
+        id: 'space-grid-video',
+        type: definition.type,
+        version: definition.version,
+        enabled: true,
+        properties: {
+            ...definition.defaultProperties,
+            textureRepeat: 3,
+            playbackRate: 2,
+            texture: asset
+        }
+    };
+    const statuses = [];
+    const releases = [];
+    const video = {
+        paused: true,
+        muted: false,
+        defaultMuted: false,
+        volume: 1,
+        currentTime: 0,
+        duration: 12,
+        readyState: 4,
+        loop: false,
+        playbackRate: 1,
+        defaultPlaybackRate: 1,
+        addEventListener() {},
+        removeEventListener() {},
+        removeAttribute() {},
+        load() {},
+        pause() { this.paused = true; },
+        play() { this.paused = false; return Promise.resolve(); }
+    };
+    const texture = new THREE.Texture();
+    const originalCreate = URL.createObjectURL;
+    const originalRevoke = URL.revokeObjectURL;
+    URL.createObjectURL = () => 'blob:floor-video';
+    URL.revokeObjectURL = () => {};
+    try {
+        const runtime = new SpaceGridComponentRuntime(
+            gridFloorContext(component, harness, { statuses, releases })
+        );
+        runtime._loadVideoTexture = async () => ({ texture, video });
+        assert.equal(await runtime.start(), true);
+        assert.equal(runtime.video, video);
+        assert.equal(harness.state.applications.at(-1).texture, texture);
+        assert.equal(harness.state.surfaceVisible, true);
+        assert.deepEqual(texture.repeat.toArray(), [3, 3],
+            'video floors tile with the same repeat control as still images');
+        assert.equal(texture.wrapS, THREE.RepeatWrapping);
+        assert.equal(video.playbackRate, 2, 'the authored speed reaches the element');
+        assert.equal(video.muted, true);
+        assert.equal(video.paused, false, 'autoplay defaults on for floors');
+        assert.deepEqual(statuses.at(-1), { state: 'ready', message: '' });
+        assert.equal(
+            definition.runtimeControls[0].visibleWhen(component.properties),
+            true,
+            'a video floor exposes the scrub control'
+        );
+
+        runtime.destroy();
+        assert.equal(video.paused, true);
+        assert.equal(harness.state.owner, null);
+        assert.deepEqual(releases, ['ref-d']);
+    } finally {
+        URL.createObjectURL = originalCreate;
+        URL.revokeObjectURL = originalRevoke;
+        harness.dispose();
+    }
+});
+
+test('Space Grid decodes an animated floor image and advances its frames', async () => {
+    const harness = createGridFloorSceneHarness();
+    const definition = createSpaceGridComponentDefinition();
+    const asset = { hash: 'e'.repeat(64), name: 'floor.gif', mimeType: 'image/gif' };
+    const component = {
+        id: 'space-grid-gif',
+        type: definition.type,
+        version: definition.version,
+        enabled: true,
+        properties: { ...definition.defaultProperties, texture: asset }
+    };
+    const statuses = [];
+    const texture = new THREE.Texture();
+    const originalCreate = URL.createObjectURL;
+    const originalRevoke = URL.revokeObjectURL;
+    const revoked = [];
+    URL.createObjectURL = () => 'blob:floor-gif';
+    URL.revokeObjectURL = (url) => revoked.push(url);
+    try {
+        const runtime = new SpaceGridComponentRuntime(
+            gridFloorContext(component, harness, { statuses })
+        );
+        runtime._loadTexture = async () => texture;
+        assert.equal(await runtime.start(), true);
+        assert.equal(runtime.animatedImage, true,
+            'a GIF keeps its source URL alive so the decoder can advance it');
+        assert.equal(runtime.sourceUrl, 'blob:floor-gif');
+        assert.deepEqual(revoked, [], 'an animated source is only revoked at teardown');
+        assert.equal(texture.generateMipmaps, false);
+        assert.equal(harness.state.applications.at(-1).texture, texture);
+
+        // Without ImageDecoder the runtime keeps the browser-owned cadence and
+        // only marks the texture dirty at its bounded rate.
+        const version = texture.version;
+        runtime.updateFrame(0.5);
+        assert.ok(texture.version > version, 'an animated floor uploads new frames');
+
+        runtime.destroy();
+        assert.deepEqual(revoked, ['blob:floor-gif']);
+    } finally {
+        URL.createObjectURL = originalCreate;
+        URL.revokeObjectURL = originalRevoke;
+        harness.dispose();
     }
 });
 
