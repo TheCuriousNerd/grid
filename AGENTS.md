@@ -392,7 +392,25 @@ Important entity rules:
   edits someone else's layer. Do not bypass that boundary with raw registry
   mutations.
 - History closures must re-resolve entities by id so delete/respawn sequences remain undoable.
+- Inventory placement is the mirror of capture and is undoable in the same way.
+  `InventoryManager._registerGroupedPlacementUndo` owns both halves of the
+  entry: the spawned entities leave the world and, when the placement was not a
+  `keep` copy-out, the records go back to the folder they came from at their
+  original indices. A drop spanning several folders is still one entry, with a
+  group per path. Redo respawns from id-stable snapshots rather than re-running
+  `_spawnManifest`, so an entry recorded later against one of those objects
+  still resolves after a round trip.
 - Transform and property changes must persist/sync at the same commit boundary as the existing move, rotate, scale, rename, duplicate, and delete paths.
+- Authored data properties written straight onto `entity.data` (the object
+  Properties pane's colour, motion, and media settings) go through
+  `_captureAuthoredProperties` / `_pushAuthoredPropertyUndo` in
+  `WorldInteractions`, which snapshot only the keys an edit touches and restore
+  them the way the pane wrote them: live value, folder-child metadata, runtime
+  hook, one commit. A key the object never authored needs an entry in
+  `AUTHORED_PROPERTY_DEFAULTS`, because a space patch is built from the keys
+  present in `entity.data` and would otherwise outlive the undo. A control that
+  previews continuously opens its snapshot at the first preview and settles on
+  change or blur, so a whole drag stays one history entry.
 
 ### Creator and component runtime
 
@@ -1219,7 +1237,14 @@ Bindings are user-rebindable; register actions through `core.input` rather than 
   reachable as Ctrl/Cmd+Shift plus the same key; Escape hands the keyboard back.
   The forwarded set is fixed in the main process (`electron/browser-panel-policy.js`)
   and deliberately excludes held movement and world editing.
-- Ctrl/Cmd+Z: undo; Ctrl/Cmd+Shift+Z or Ctrl+Y: redo; Ctrl/Cmd+D: duplicate
+- Ctrl/Cmd+Z: undo; Ctrl/Cmd+Shift+Z or Ctrl+Y: redo; Ctrl/Cmd+D: duplicate.
+  Undo and redo reach the world history from anywhere in Grid's own UI, because
+  every panel pushes onto that one history and a panel that swallowed the chord
+  would make its own edits unreachable. The exception is a target that answers
+  the chord itself — a text caret or a browser guest — which is what
+  `keyboardEventOwnsNativeUndo` in `input/InputController.js` decides. The wider
+  `keyboardEventTargetsInteractiveUI` guard still applies to every other world
+  shortcut, so Ctrl/Cmd+D does not fire from a focused list or button.
 - Shift during transforms: snap; 1/2/3 during free transform: move/rotate/scale
 - Inside an item list (Objects, Inventory, Local Files, Prefabs): click selects,
   Ctrl/Cmd+click toggles, Shift+click extends a range, dragging empty list space
