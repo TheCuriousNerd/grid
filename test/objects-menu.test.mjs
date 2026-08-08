@@ -3048,8 +3048,14 @@ test('component range-number and direction controls keep linked authored values'
         sizeSchema,
         [component]
     );
+    assert.equal(sizeField.tagName, 'DIV',
+        'property-row whitespace is not a label that activates the first control');
+    assert.equal(sizeField.getAttribute('role'), 'group');
+    assert.equal(sizeField.getAttribute('aria-label'), 'Size');
     const rangeControl = sizeField.children[1];
     assert.equal(rangeControl.className, 'ce-range-number');
+    assert.equal(rangeControl.children[0].getAttribute('aria-labelledby'), null,
+        'compound controls retain their more specific accessible names');
     rangeControl.children[0].value = '125';
     rangeControl.children[0].dispatch('input');
     assert.equal(rangeControl.children[1].value, '125');
@@ -3084,6 +3090,20 @@ test('component range-number and direction controls keep linked authored values'
     await new Promise((resolve) => setImmediate(resolve));
     assert.deepEqual(changes.at(-1), { key: 'intensity', value: 75 },
         'the number input preserves legacy values beyond the ergonomic slider range');
+
+    const countSchema = { type: 'number', label: 'Count', min: 0, max: 100 };
+    const countField = editor._buildField(
+        { id: 'plain-number', properties: { count: 7 } },
+        { defaultProperties: {}, propertySchema: { count: countSchema } },
+        'count',
+        countSchema,
+        []
+    );
+    const countLabel = countField.children[0].children[0];
+    const countInput = countField.children[1];
+    assert.ok(countLabel.id, 'an inert row gives its visible label a unique id');
+    assert.equal(countInput.getAttribute('aria-labelledby'), countLabel.id,
+        'a leaf control remains named after removing the wrapping label');
 
     assert.ok(Math.abs(directionFromYawPitch(90, 0).x - 1) < 1e-9);
     assert.ok(Math.abs(yawPitchFromDirection(1, 0, 0).yaw - 90) < 1e-9);
