@@ -6957,6 +6957,92 @@ test('a visitor drop reaches the layer owner who is standing in another layer', 
     assert.equal(hostEntity.data.state, 'local');
 });
 
+test('a visitor drop reaches the owner while its destination layer is unloaded', async (t) => {
+    const bytes = new Uint8Array(Buffer.from('accepted into an unloaded owner layer'));
+    const hash = createHash('sha256').update(bytes).digest('hex');
+    const hostKey = 'cold-layer-host-key';
+    const uploaderKey = 'cold-layer-uploader-key';
+    const fileId = 'cold-layer-visitor-file';
+    const sourceSpace = {
+        type: 'personal', ownerPublicKey: hostKey, layerId: 3
+    };
+    const manifest = {
+        id: fileId,
+        name: 'cold-layer.bin',
+        size: bytes.byteLength,
+        hash,
+        owner: uploaderKey,
+        shareCapability: {
+            version: 1,
+            data: {
+                type: 'grid-file-share-v1',
+                hash,
+                owner: uploaderKey,
+                space: sourceSpace
+            },
+            signature: 'signed-cold-layer-drop',
+            signer: uploaderKey
+        }
+    };
+    const hub = new NetworkHub();
+    const uploader = new FileManager(makeGrid({
+        network: hub.add('cold-layer-uploader-peer', uploaderKey),
+        storage: makeStorage(),
+        entity: {
+            id: 'cold-layer-source',
+            type: 'core:file',
+            data: { ...manifest, id: 'cold-layer-source', state: 'local' }
+        },
+        userKey: uploaderKey,
+        context: { type: 'visiting', owner: hostKey, targetLayer: 3 },
+        cryptoApi: { async verify() { return true; } }
+    }));
+    const hostStorage = makeStorage();
+    // The owner has only layer 0 loaded. Layer 3 exists solely as persisted
+    // metadata, so there is deliberately no host FileEntity to trigger or
+    // contextualize the download.
+    const host = new FileManager(makeGrid({
+        network: hub.add('cold-layer-host-peer', hostKey),
+        storage: hostStorage,
+        entities: [],
+        userKey: hostKey,
+        activeEntityIds: [],
+        persistedLayers: {
+            3: {
+                layerInfo: { id: 3, owner: hostKey },
+                entities: [{ id: fileId, type: 'core:file', data: { ...manifest } }]
+            }
+        }
+    }));
+    t.after(() => {
+        uploader.destroy();
+        host.destroy();
+    });
+    uploader.blobsByHash.set(hash, new Blob([bytes]));
+    uploader._setupTransferHandlers();
+    host._setupTransferHandlers();
+    host.policy.autoDownload = 'never';
+
+    assert.equal(await host.maybeAutoDownloadManifest({
+        ...manifest,
+        id: 'forged-custody-event',
+        hash: 'f'.repeat(64)
+    }, sourceSpace, { requiredCustody: true }), false,
+    'an advisory event cannot bypass policy without an authoritative layer manifest');
+    assert.equal(host.files.get('forged-custody-event')?.requiredCustody, false);
+
+    const completed = waitFor(host, 'transfer-complete');
+    assert.equal(await host.maybeAutoDownloadManifest(
+        manifest, sourceSpace, { requiredCustody: true }), true);
+    assert.equal(host._downloadLayerRank([fileId]), 1,
+        'an unloaded destination remains background work');
+    assert.equal((await completed).state, 'available');
+    assert.deepEqual(hostStorage.blobs.get(hash), bytes);
+    assert.equal(host.files.get(fileId)?.requiredCustody, true);
+    assert.deepEqual(host.files.get(fileId)?.sourceSpace, sourceSpace);
+    assert.equal(host.transfersByHash.get(hash)?.storageOrigin, 'owned');
+});
+
 test('a background download yields a slot mid-transfer and still finishes', async (t) => {
     const hostKey = 'yielding-host-key';
     const backgroundKey = 'background-provider-key';
