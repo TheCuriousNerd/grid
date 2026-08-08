@@ -193,11 +193,21 @@ function createHarness({
             getTypes() {
                 return [...knownTypes];
             },
-            async spawn(type, data = {}) {
-                if (!knownTypes.has(type)) return null;
+            isTypeAvailable(type) {
+                return knownTypes.has(type);
+            },
+            async spawn(type, data = {}, options = {}) {
+                const unavailable = !knownTypes.has(type);
+                if (unavailable && options.allowUnavailableType !== true) return null;
+                if (options.requiredId && data.id !== options.requiredId) return null;
                 const id = data.id || `generated-${entities.size + 1}`;
                 if (entities.has(id)) return null;
                 const entity = makeEntity(id, type, data);
+                if (unavailable) {
+                    entity.isUnavailableType = true;
+                    entity.unavailableReason = 'unregistered';
+                    entity._deferComponentRuntime = true;
+                }
                 entities.set(id, entity);
                 return entity;
             },
@@ -341,6 +351,7 @@ function createHarness({
         directMessages,
         networkListeners,
         networkApi,
+        knownTypes,
         addEntity
     };
 }
@@ -3013,7 +3024,7 @@ test('a save from another layer remaps global entity ids and nested references',
     assert.equal(harness.entities.get(restoredId).data.linkedEntityId, restoredId);
 });
 
-test('malformed, colliding, and unknown-type saves are rejected without changing the world', async (t) => {
+test('malformed and colliding saves are rejected without changing the world', async (t) => {
     const cases = [
         {
             name: 'malformed snapshot',
@@ -3022,10 +3033,6 @@ test('malformed, colliding, and unknown-type saves are rejected without changing
         {
             name: 'entity id collides with an untracked avatar',
             save: makeSave('bad-collision', [makeSavedEntity('avatar-1', 'core:cube')])
-        },
-        {
-            name: 'unknown entity type',
-            save: makeSave('bad-type', [makeSavedEntity('mystery-1', 'ext.missing:thing')])
         }
     ];
 
@@ -3042,6 +3049,45 @@ test('malformed, colliding, and unknown-type saves are rejected without changing
             assert.equal(harness.signedBroadcasts.length, 0);
         });
     }
+});
+
+test('an unavailable custom object survives personal restore and save round trips', async () => {
+    const harness = createHarness();
+    harness.addEntity(makeEntity('old-cube', 'core:cube'));
+    const opaqueData = {
+        owner: 'custom-object-owner',
+        mutationAccess: { mode: 'allow', users: [VISITOR_KEY] },
+        providerState: { nested: ['untouched', { value: 7 }] },
+        fallbackPresentation: {
+            version: 1,
+            shape: 'sphere',
+            color: '#336699',
+            label: 'Mystery orb',
+            bounds: { x: 2, y: 3, z: 4 }
+        },
+        position: { x: 4, y: 5, z: 6 },
+        rotation: { x: 0.1, y: 0.2, z: 0.3 },
+        scale: { x: 1.5, y: 2, z: 2.5 }
+    };
+    const save = makeSave('missing-provider', [
+        makeSavedEntity('mystery-1', 'ext.missing:thing', opaqueData)
+    ]);
+    harness.manager.worldSaves.push(save);
+
+    assert.equal(await harness.manager.restoreWorldSave(save.id), true);
+    const placeholder = harness.entities.get('mystery-1');
+    assert.equal(placeholder?.isUnavailableType, true);
+    assert.equal(placeholder.type, 'ext.missing:thing');
+    assert.deepEqual(placeholder.data.providerState, opaqueData.providerState);
+    assert.deepEqual(placeholder.data.mutationAccess, opaqueData.mutationAccess);
+
+    const roundTrip = await harness.manager.createWorldSave('Still safe');
+    const stored = harness.manager.worldSaves.find((entry) => entry.id === roundTrip.id);
+    const retained = stored.snapshot.entities[0];
+    assert.equal(retained.type, 'ext.missing:thing');
+    assert.equal(retained.id, 'mystery-1');
+    assert.deepEqual(retained.data.providerState, opaqueData.providerState);
+    assert.deepEqual(retained.data.mutationAccess, opaqueData.mutationAccess);
 });
 
 test('a restore rolls back when a spawn hook changes an entity id', async () => {
@@ -3251,7 +3297,7 @@ test('signed layer requests authenticate by signer and answer by stable public k
     assert.equal(responses[0].payload.denied, false);
 });
 
-test('remote layer entry sends a signed request addressed by owner public key', async () => {
+test('remote layer entry keeps unavailable objects and reports success after joining', async () => {
     const harness = createHarness({
         currentUserKey: VISITOR_KEY,
         context: { type: 'visiting', owner: OWNER_KEY, targetLayer: 7 },
@@ -3275,7 +3321,12 @@ test('remote layer entry sends a signed request addressed by owner public key', 
                 worldRevision: 6,
                 snapshot: {
                     spaceId: 'remote-space',
-                    entities: [makeSavedEntity('fresh-remote', 'core:sphere')]
+                    entities: [
+                        makeSavedEntity('fresh-remote', 'core:sphere'),
+                        makeSavedEntity('missing-remote', 'ext.missing:artifact', {
+                            providerState: { preserved: true }
+                        })
+                    ]
                 }
             },
             timestamp: Date.now(),
@@ -3292,8 +3343,15 @@ test('remote layer entry sends a signed request addressed by owner public key', 
     assert.equal(requests[0].type, 'space-layer-request');
     assert.deepEqual(
         [...harness.manager.layerEntities.get(VISITING_LAYER)],
-        ['fresh-remote']
+        ['fresh-remote', 'missing-remote']
     );
+    assert.equal(harness.entities.get('missing-remote')?.isUnavailableType, true);
+    assert.deepEqual(harness.entities.get('missing-remote')?.data.providerState, {
+        preserved: true
+    });
+    assert.deepEqual(harness.notifications, [
+        'Layer loaded — 1 unavailable object shown as a safe placeholder'
+    ]);
 });
 
 test('signed deltas received during layer entry apply after the signed snapshot', async () => {
@@ -3467,7 +3525,10 @@ test('a failed personal-layer release rolls remote entry back to the live person
                 worldRevision: 10,
                 snapshot: {
                     spaceId: 'remote-space',
-                    entities: [makeSavedEntity('remote-base', 'core:sphere')]
+                    entities: [
+                        makeSavedEntity('remote-base', 'core:sphere'),
+                        makeSavedEntity('remote-missing', 'ext.missing:thing')
+                    ]
                 }
             },
             timestamp: Date.now(),
@@ -3490,6 +3551,9 @@ test('a failed personal-layer release rolls remote entry back to the live person
     assert.equal(personal.mesh.visible, true);
     assert.equal(harness.manager.layerEntities.has(VISITING_LAYER), false);
     assert.equal(harness.entities.has('remote-base'), false);
+    assert.equal(harness.entities.has('remote-missing'), false);
+    assert.deepEqual(harness.notifications, [],
+        'a rolled-back join must not report placeholder success');
     assert.deepEqual(
         harness.manager._getPersistedLayerSnapshot(PERSONAL_LAYER).entities
             .map((entity) => entity.id),
@@ -4087,6 +4151,43 @@ test('a failed signed delta does not advance the accepted revision', async () =>
     assert.equal(resyncs, 1);
 });
 
+test('a signed spawn for an unavailable type materializes a placeholder without resync', async () => {
+    const harness = createHarness({
+        currentUserKey: VISITOR_KEY,
+        context: { type: 'visiting', owner: OWNER_KEY, targetLayer: 7 },
+        activeLayer: VISITING_LAYER,
+        layerOwner: OWNER_KEY
+    });
+    let resyncs = 0;
+    harness.manager._resyncVisitingLayer = () => { resyncs++; };
+
+    await deliverSignedDelta(harness, {
+        revision: 1,
+        delta: {
+            context: 'layer',
+            ownerPublicKey: OWNER_KEY,
+            layerId: 7,
+            action: 'spawn',
+            entity: makeSavedEntity('live-mystery', 'ext.missing:live', {
+                owner: OWNER_KEY,
+                mutationAccess: { mode: 'allow', users: [VISITOR_KEY] },
+                opaque: { counter: 12 }
+            })
+        }
+    });
+
+    const placeholder = harness.entities.get('live-mystery');
+    assert.equal(placeholder?.isUnavailableType, true);
+    assert.equal(placeholder.type, 'ext.missing:live');
+    assert.deepEqual(placeholder.data.opaque, { counter: 12 });
+    assert.deepEqual(placeholder.data.mutationAccess, {
+        mode: 'allow', users: [VISITOR_KEY]
+    });
+    assert.equal(harness.manager.layerEntities.get(VISITING_LAYER).has(placeholder.id), true);
+    assert.equal(harness.manager._getWorldRevision(OWNER_KEY, 7), 1);
+    assert.equal(resyncs, 0);
+});
+
 test('network quiescence waits for async verified typed listeners', async () => {
     const grid = {
         modules: {
@@ -4131,11 +4232,7 @@ test('network quiescence waits for async verified typed listeners', async () => 
     assert.equal(quiesced, true);
 });
 
-test('visiting a peer keeps the objects it can show and drops the rest', () => {
-    // One entity of a type this client has no module for used to reject the
-    // entire snapshot, which made a peer's layer unreachable because of a
-    // single object — and it lands hardest on whichever layer they have
-    // actually built in.
+test('visiting a peer retains unavailable objects and skips only invalid records', () => {
     const harness = createHarness({ currentUserKey: VISITOR_KEY });
     const raw = {
         version: 1,
@@ -4149,9 +4246,15 @@ test('visiting a peer keeps the objects it can show and drops the rest', () => {
     };
 
     const visiting = harness.manager._normalizeWorldSnapshot(raw, -2, { lenient: true });
-    assert.ok(visiting, 'a peer layer is not refused over objects it cannot show');
-    assert.deepEqual(visiting.entities.map((e) => e.id), ['shown', 'also-shown']);
-    assert.equal(harness.manager._lastSnapshotSkipped, 2);
+    assert.ok(visiting, 'a peer layer is not refused over unavailable objects');
+    assert.deepEqual(visiting.entities.map((e) => e.id), [
+        'shown', 'exotic', 'also-shown'
+    ]);
+    assert.equal(harness.manager._lastSnapshotSkipped, 1);
+    assert.equal(harness.manager._lastSnapshotUnavailable, 1);
+    assert.deepEqual(harness.manager._lastSnapshotUnavailableTypes, [
+        'addon:not-installed-here'
+    ]);
 
     // Reported out of band: this snapshot gets persisted, and a diagnostic
     // counter has no business in a saved world.
@@ -4183,10 +4286,7 @@ test('id problems are skipped during remapping, not fatal to the layer', () => {
     assert.equal(harness.manager._remapRemoteSnapshot(raw), null);
 });
 
-test('loading your own world stays strict, so nothing is silently deleted', () => {
-    // Dropping an entity here and then persisting the result would remove it
-    // from the user's own world permanently — which is exactly what refusing
-    // to load a layer with unavailable modules prevents.
+test('loading your own world retains unavailable records without weakening structural validation', () => {
     const harness = createHarness();
     const raw = {
         version: 1,
@@ -4197,8 +4297,10 @@ test('loading your own world stays strict, so nothing is silently deleted', () =
         ]
     };
 
-    assert.equal(harness.manager._normalizeWorldSnapshot(raw, 0), null,
-        'an own-world load with unavailable modules must still be refused whole');
+    const retained = harness.manager._normalizeWorldSnapshot(raw, 0);
+    assert.deepEqual(retained.entities.map((e) => e.id), ['keep', 'exotic']);
+    assert.equal(harness.manager._lastSnapshotSkipped, 0);
+    assert.equal(harness.manager._lastSnapshotUnavailable, 1);
 
     const clean = harness.manager._normalizeWorldSnapshot({
         ...raw,

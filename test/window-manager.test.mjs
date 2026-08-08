@@ -1991,6 +1991,35 @@ test('deleting a private anchor clears its local reconstruction record', (t) => 
     assert.equal(manager.privatePlacementRecords.has('private-anchor'), false);
 });
 
+test('window anchors distinguish implementation replacement from deletion', (t) => {
+    const { grid, manager } = createHarness(t);
+    const win = manager.create({ title: 'Placed panel', kind: 'test-panel' });
+    win.entityId = 'window-anchor';
+    win.ownsEntity = true;
+    let adoptions = 0;
+    manager._maybeAdopt = () => { adoptions++; };
+
+    grid.modules.emit('entity:implementation-replaced', {
+        id: win.entityId,
+        entity: { id: win.entityId, type: 'core:window', data: {} }
+    });
+    assert.equal(win.entityId, 'window-anchor');
+    assert.equal(adoptions, 1);
+
+    grid.modules.emit('entity:implementation-replaced', {
+        id: win.entityId,
+        entity: {
+            id: win.entityId,
+            type: 'core:window',
+            data: {},
+            isUnavailableType: true
+        }
+    });
+    assert.equal(win.entityId, null,
+        'an unavailable window provider returns the owner surface to the desktop');
+    assert.equal(manager.windows.has(win), true);
+});
+
 test('window content is told when it stops being on screen', (t) => {
     const { manager } = createHarness(t);
     const flips = [];
