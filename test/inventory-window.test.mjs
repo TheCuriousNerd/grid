@@ -1435,6 +1435,97 @@ test('Local Files rows use the same image and video thumbnail path', async (t) =
     assert.ok(rows[1].querySelector('.ginv-preview video'));
 });
 
+test('Local Files icon view keeps grid-track whitespace available for box selection', async (t) => {
+    const harness = createHarness(t, {
+        localFiles: ['a', 'b', 'c', 'd'].map((name, index) =>
+            makeLocalFile(String(index + 1), `${name}.png`))
+    });
+    await openLocalTab(harness);
+    harness.root._localToolbar.view.dispatch('click');
+
+    const list = harness.root._localList;
+    list._rect = { left: 10, top: 100, right: 210, bottom: 300, width: 200, height: 200 };
+    const rows = list.querySelectorAll('.ginv-local-file');
+    gridRects(rows);
+    let hitElementQueries = 0;
+    for (const row of rows) {
+        const querySelectorAll = row.querySelectorAll.bind(row);
+        row.querySelectorAll = (selector) => {
+            if (selector === '.ginv-preview, .ginv-local-name, .ginv-local-meta, .ginv-local-size') {
+                hitElementQueries += 1;
+            }
+            return querySelectorAll(selector);
+        };
+        const rect = row.getBoundingClientRect();
+        row.querySelector('.ginv-preview')._rect = {
+            left: rect.left + 4, top: rect.top + 4,
+            right: rect.right - 4, bottom: rect.top + 22,
+            width: rect.width - 8, height: 18
+        };
+        row.querySelector('.ginv-local-name')._rect = {
+            left: rect.left + 10, top: rect.top + 24,
+            right: rect.right - 10, bottom: rect.top + 30,
+            width: rect.width - 20, height: 6
+        };
+        row.querySelector('.ginv-local-meta')._rect = {
+            left: rect.left + 10, top: rect.top + 32,
+            right: rect.right - 10, bottom: rect.top + 36,
+            width: rect.width - 20, height: 4
+        };
+        row.querySelector('.ginv-local-size')._rect = {
+            left: rect.left + 15, top: rect.top + 37,
+            right: rect.right - 15, bottom: rect.top + 39,
+            width: rect.width - 30, height: 2
+        };
+    }
+
+    const slots = list.querySelectorAll('.ginv-local-file-slot');
+    assert.equal(slots.length, 4);
+    assert.equal(rows[0].parentNode, slots[0],
+        'the icon-grid track is separate from the draggable local-file card');
+    assert.match(harness.document.getElementById('grid-inventory-styles').textContent,
+        /\.ginv-local-list\.ginv-grid > \.ginv-local-file-slot \{[^}]*align-items:flex-start/s,
+        'the slot exposes the grid track around its compact card');
+
+    list.dispatch('pointerdown', { button: 0, clientX: 10, clientY: 100, target: slots[0] });
+    assert.equal(harness.document.activeElement, list, 'the Local Files list takes focus');
+    harness.browserWindow.emit('pointermove', {
+        clientX: 13, clientY: 104, preventDefault() {}
+    });
+    assert.deepEqual([...harness.root._localState.selection], [],
+        'crossing only the card padding does not select the file');
+    harness.browserWindow.emit('pointermove', {
+        clientX: 20, clientY: 175, preventDefault() {}
+    });
+    assert.deepEqual([...harness.root._localState.selection],
+        [rows[0].dataset.hash, rows[2].dataset.hash],
+        'a narrow box selects only the icon cards it reaches');
+    assert.equal(hitElementQueries, 4,
+        'icon-view hit elements are captured once at marquee start');
+    harness.browserWindow.emit('pointerup', { preventDefault() {} });
+});
+
+test('Local Files list view keeps full-row marquee hit testing', async (t) => {
+    const harness = createHarness(t, {
+        localFiles: ['a', 'b', 'c'].map((name, index) =>
+            makeLocalFile(String(index + 1), `${name}.png`))
+    });
+    await openLocalTab(harness);
+
+    const list = harness.root._localList;
+    list._rect = { left: 10, top: 100, right: 310, bottom: 300, width: 300, height: 200 };
+    const rows = list.querySelectorAll('.ginv-local-file');
+    stackRects(rows, { top: 110, height: 44, left: 10, right: 310 });
+
+    list.dispatch('pointerdown', { button: 0, clientX: 295, clientY: 105, target: list });
+    harness.browserWindow.emit('pointermove', {
+        clientX: 295, clientY: 170, preventDefault() {}
+    });
+    assert.deepEqual([...harness.root._localState.selection],
+        [rows[0].dataset.hash, rows[1].dataset.hash]);
+    harness.browserWindow.emit('pointerup', { preventDefault() {} });
+});
+
 test('local file rows select like a list and drag as a group', async (t) => {
     const harness = createHarness(t, {
         localFiles: [
