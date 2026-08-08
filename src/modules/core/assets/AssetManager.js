@@ -5,9 +5,9 @@ import {
     createModelGLTFLoader,
     disposeModelAsset,
     disposeModelAssetInstance,
+    isVRMModelAsset,
     parseModelAsset,
-    prepareModelGLTF,
-    resolveModelAssetFormat
+    prepareModelGLTF
 } from './ModelAssetLoader.js';
 import { describeModelGraph } from './ModelGraph.js';
 
@@ -153,7 +153,7 @@ export class AssetManager {
         // cannot remap that controller onto the cloned bones, so full VRMs use
         // independent parses while ordinary/static model formats keep the
         // shared-template cache below.
-        if (resolveModelAssetFormat(blob, meta) === 'vrm') {
+        if (await isVRMModelAsset(blob, meta)) {
             return this._leaseStandaloneModelAsset(assetKey, blob, meta);
         }
         return this._leaseModelAsset(assetKey, blob, meta, (source) => cloneModelAsset(source));
