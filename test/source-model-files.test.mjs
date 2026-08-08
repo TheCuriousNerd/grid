@@ -23,6 +23,23 @@ test('a Blender project file is recognised, and is not a model Grid can open', (
     assert.equal(is3DModelType('model/gltf-binary', 'lamp.glb'), true);
 });
 
+test('VRM resolves by extension without colliding with VRML or VRM Animation MIME types', () => {
+    const avatar = new Blob(['synthetic fixture lives in model-pipeline.test.mjs'], {
+        type: 'model/gltf-binary'
+    });
+    assert.equal(resolveModelAssetFormat(avatar, { name: 'avatar.vrm' }), 'vrm');
+    assert.equal(resolveModelAssetFormat(new Blob(['x'], { type: 'model/vrm' })), 'vrm');
+    assert.equal(is3DModelType('model/gltf-binary', 'avatar.vrm'), true);
+
+    assert.equal(resolveModelAssetFormat(new Blob(['x'], { type: 'model/vrml' })), null);
+    assert.equal(resolveModelAssetFormat(new Blob(['x'], { type: 'model/vrma' })), null);
+    assert.equal(resolveModelAssetFormat(new Blob(['x']), { name: 'motion.vrma' }), null);
+    assert.equal(resolveModelAssetFormat(
+        new Blob(['x'], { type: 'model/gltf-binary' }),
+        { name: 'motion.vrma' }
+    ), null, 'the VRMA filename wins over its GLB container MIME type');
+});
+
 test('the guidance names the application and the export to run', () => {
     const blender = describeSourceModelType('', 'lamp.blend');
     assert.equal(blender.app, 'Blender');

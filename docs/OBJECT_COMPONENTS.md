@@ -570,7 +570,8 @@ changes can keep parsed models and media alive.
 
 The `model` component attaches to an object and resolves a content-addressed
 model through `core.files` and the shared `core.assets` model loader. GLB/GLTF
-is preferred; OBJ, STL, PLY, and FBX use the formats already supported by GRID.
+is preferred for general models; VRM uses the same single-file glTF pipeline
+for avatar assets. OBJ, STL, PLY, and FBX are also supported by GRID.
 
 A modelling application's own project file — `.blend`, `.ma`/`.mb`, `.max`,
 `.c4d`, `.skp` — is **not** one of those and never will be: these are
@@ -614,6 +615,11 @@ marketplace GLBs work fully offline. Every `GLTFLoader` Grid constructs — the
 Model component, file-object previews, the model viewer, and the `core.assets`
 URL cache — comes from `createModelGLTFLoader()`
 (`src/modules/core/assets/ModelAssetLoader.js`) and shares one decoder set.
+That factory also registers VRM support, including MToon materials and the VRM
+runtime used for humanoid constraints, look-at, and spring-bone updates. Since
+a VRM controller refers to the exact bones it was parsed with, full-model VRM
+leases are independently parsed and disposed instead of cloning a cached
+controller onto a different skeleton.
 KTX2 transcoding needs the live renderer: `core.assets` calls
 `configureModelLoaders({ renderer })` at startup and after scene reloads;
 until then a KTX2 texture fails its individual load with an explicit message
