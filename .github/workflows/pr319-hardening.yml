@@ -19,7 +19,7 @@ jobs:
   apply-and-test:
     if: github.actor != 'github-actions[bot]'
     runs-on: ubuntu-latest
-    timeout-minutes: 75
+    timeout-minutes: 45
     steps:
       - name: Check out the branch
         uses: actions/checkout@v4
@@ -78,27 +78,27 @@ jobs:
 
       - name: Public peer tests
         if: steps.patch.outputs.present == 'true'
-        run: npm run test:public-peers
+        run: timeout --signal=TERM --kill-after=15s 300s npm run test:public-peers
 
       - name: Network regressions
         if: steps.patch.outputs.present == 'true'
-        run: npm run test:network
+        run: timeout --signal=TERM --kill-after=15s 300s npm run test:network
 
       - name: Remote access regressions
         if: steps.patch.outputs.present == 'true'
-        run: npm run test:remote
+        run: timeout --signal=TERM --kill-after=15s 300s npm run test:remote
 
       - name: Profile regressions
         if: steps.patch.outputs.present == 'true'
-        run: npm run test:profiles
+        run: timeout --signal=TERM --kill-after=15s 300s npm run test:profiles
 
       - name: Build
         if: steps.patch.outputs.present == 'true'
-        run: npm run build
+        run: timeout --signal=TERM --kill-after=15s 300s npm run build
 
       - name: Smoke test
         if: steps.patch.outputs.present == 'true'
-        run: npm run smoke:test
+        run: timeout --signal=TERM --kill-after=15s 300s npm run smoke:test
 
       - name: Commit and push the hardened PR
         if: steps.patch.outputs.present == 'true'
