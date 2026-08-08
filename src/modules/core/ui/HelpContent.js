@@ -946,7 +946,8 @@ const BUILT_IN_HELP_PAGES = [
         blurb: 'Import, open, view, transfer, and customize files, media, and models.',
         keywords: ['file', 'folder', 'directory', 'drag', 'drop', 'upload', 'download', 'pdf', 'text',
             'image', 'gif', 'video', 'audio', 'media', 'play', 'loop', 'autoplay', 'bezel', 'model',
-            'glb', 'gltf', 'vrm', 'obj', 'stl', 'ply', 'fbx', 'double click', 'viewer', 'missing',
+            'glb', 'gltf', 'vrm', 'obj', 'stl', 'ply', 'fbx', 'gaussian splat', 'spz', 'splat',
+            'ksplat', 'sog', 'rad', 'double click', 'viewer', 'missing',
             'recover', 'reconnect', 'moved', 'find file'],
         html: `
             <h3>Bringing files in</h3>
@@ -978,8 +979,10 @@ const BUILT_IN_HELP_PAGES = [
             <strong>Spawn images and PDFs flat</strong> under
             <strong>Cyberdeck → Settings → General → Placement</strong>.</p>
             <p>Video autoplay makes one playback attempt when the object appears. Browser policy may block
-            unmuted autoplay; if that happens, press Play. Models support GLB/GLTF, VRM, OBJ, STL, PLY, and FBX,
-            with source up-axis and show-model controls in Properties. The model viewer also has an Auto-spin toggle.</p>
+            unmuted autoplay; if that happens, press Play. Models support GLB/GLTF, VRM, OBJ, STL, FBX,
+            ordinary and Gaussian PLY, and Gaussian-splat SPZ, SPLAT, KSPLAT, SOG, and RAD files.
+            Current SPZ versions retain their authored coordinate system and spherical-harmonics lighting.
+            Use the source up-axis and show-model controls in Properties. The model viewer also has an Auto-spin toggle.</p>
             <h3>Where files live</h3>
             <p>Files are stored by the local Grid storage server on your machine. Nothing leaves your
             computer unless you place it in a shared space.</p>
@@ -991,8 +994,8 @@ const BUILT_IN_HELP_PAGES = [
             <p>Your Cyberdeck has a private <strong>Data</strong> tab for upload/download usage, automatic
             download rules, the remote-cache cap, and clearing old remote data. Other users viewing your
             Cyberdeck never see these local metrics or settings.</p>
-            <p><strong>Data → Previews</strong> controls what Grid renders automatically: the largest 3D model
-            file it will parse in-world (up to 5 GiB) and the vertex budget that model may use, plus the largest
+            <p><strong>Data → Previews</strong> controls what Grid renders automatically: the largest 3D asset
+            file it will parse in-world (up to 5 GiB) and the vertex or splat budget that asset may use, plus the largest
             image file it will decode and the texture resolution still and animated pictures are resampled to.
             Higher limits can use several times more renderer and GPU memory.</p>
             <p>In the desktop app, <strong>Data → Storage Rules</strong> can reference a large local file dropped

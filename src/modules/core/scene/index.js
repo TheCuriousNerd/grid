@@ -4,6 +4,7 @@ import { AVATAR_DISC_CENTER_HEIGHT } from '../../../core/avatarDisc.js';
 import { splitSerializedColor } from '../../../core/color.js';
 import { FlatlandPresentationManager } from '../../../core/FlatlandPresentation.js';
 import { keyboardEventTargetsInteractiveUI } from '../input/InputController.js';
+import { createGaussianSplatRenderer } from '../assets/GaussianSplatSupport.js';
 import { PLACED_WINDOW_PUNCH_LAYER } from '../ui/WindowManager.js';
 import {
     normalizeCameraEffectConfig,
@@ -1380,6 +1381,15 @@ export default {
         this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
         document.body.appendChild(this.renderer.domElement);
 
+        // One SparkRenderer owns sorting and projection for every SplatMesh in
+        // the scene. A single shared instance is required for correct ordering
+        // when multiple Gaussian assets overlap, and it also covers secondary
+        // cameras, captures, and WebXR renders driven by this renderer.
+        this.gaussianSplatRenderer = await createGaussianSplatRenderer(this.renderer);
+        this.gaussianSplatRenderer.name = 'grid-gaussian-splat-renderer';
+        this.gaussianSplatRenderer.userData.gridPostProcessAuxiliaryExcluded = true;
+        this.scene.add(this.gaussianSplatRenderer);
+
         // The composer remains completely lazy: until an active space applies
         // an effect, PostProcessManager.render() uses this renderer's original
         // direct path and allocates no render targets or passes. Read the local
@@ -2009,6 +2019,9 @@ export default {
         this._appliedRenderPixelRatio = null;
         this._appliedShadowQuality = null;
         this._renderQualityPending = false;
+        this.gaussianSplatRenderer?.removeFromParent?.();
+        this.gaussianSplatRenderer?.dispose?.();
+        this.gaussianSplatRenderer = null;
         this.renderer?.dispose();
         // Give the GPU context back — browsers only allow a handful.
         this.renderer?.forceContextLoss?.();
