@@ -3088,6 +3088,64 @@ test('geometry budget gates model previews independently of source size', async 
     assert.equal(entity.placeholderGroup.visible, true);
 });
 
+test('a file preview initializes the shared renderer only after parsing splat content', async () => {
+    let ensureCalls = 0;
+    const files = {
+        api: {
+            async getAuthoritativeFileSize() { return 128; },
+            getPreviewLimits() {
+                return {
+                    modelMaxBytes: 1024,
+                    modelMaxVertices: 100,
+                    imageMaxBytes: 1024,
+                    imageMaxDimension: 64,
+                    animatedImageMaxDimension: 64
+                };
+            },
+            async ensureBlob() { return new Blob(['splat'], { type: 'model/vnd.spz' }); }
+        }
+    };
+    const scene = {
+        api: {
+            async ensureGaussianSplatRenderer() { ensureCalls++; }
+        }
+    };
+    const splat = new THREE.Object3D();
+    splat.userData.gridGaussianSplat = { format: 'spz', splatCount: 1 };
+    splat.getBoundingBox = () => new THREE.Box3(
+        new THREE.Vector3(-1, -1, -1),
+        new THREE.Vector3(1, 1, 1)
+    );
+    const entity = Object.assign(Object.create(FileEntity.prototype), {
+        id: 'lazy-splat',
+        type: 'core:file',
+        data: {
+            name: 'lazy.spz',
+            mimeType: 'model/vnd.spz',
+            size: 128,
+            state: 'local',
+            showModel: true
+        },
+        grid: {
+            modules: {
+                get: (id) => id === 'core.files' ? files : id === 'core.scene' ? scene : null
+            }
+        },
+        mesh: new THREE.Group(),
+        modelGroup: new THREE.Group(),
+        placeholderGroup: new THREE.Group(),
+        async _parseModelBlob() { return splat; }
+    });
+    entity.mesh.add(entity.placeholderGroup, entity.modelGroup);
+
+    assert.equal(ensureCalls, 0);
+    await entity._load3DModelPreview();
+    assert.equal(ensureCalls, 1);
+    assert.equal(entity._modelLoaded, true);
+    assert.equal(splat.parent, entity.modelGroup);
+    entity._dispose3DModelPreview();
+});
+
 test('model preview limit skips, retries, and unloads an existing preview', async () => {
     const sourceSize = 30 * MIB;
     let configuredLimit = 16 * MIB;
@@ -3305,6 +3363,30 @@ test('serialized object alpha restores generically and composes with file availa
 
     legacy.onDestroy();
     generic.onDestroy();
+    file.onDestroy();
+});
+
+test('live file opacity edits update loaded Gaussian splats immediately', () => {
+    const file = new FileEntity('splat-appearance', 'core:file', {
+        state: 'local',
+        opacity: 0.25
+    }, { modules: { get: () => null } });
+    file.mesh = new THREE.Group();
+    file.modelGroup = new THREE.Group();
+    const splat = new THREE.Object3D();
+    splat.userData.gridGaussianSplat = { format: 'spz', splatCount: 1 };
+    file.modelGroup.add(splat);
+    file.mesh.add(file.modelGroup);
+
+    assert.equal(file.applyStoredAppearance({ forceOpacity: true }), true);
+    assert.equal(splat.opacity, 0.25);
+
+    file.data.opacity = 0.8;
+    file.applyStoredAppearance({ forceOpacity: true });
+    assert.equal(splat.opacity, 0.8, 'a live edit does not wait for a state change or reload');
+
+    file._setMeshOpacity(0.5);
+    assert.equal(splat.opacity, 0.4, 'availability fades compose with authored opacity');
     file.onDestroy();
 });
 

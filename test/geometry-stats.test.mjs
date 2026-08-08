@@ -36,7 +36,10 @@ test('counts triangles and vertices of a simple mesh', () => {
 });
 
 test('counts Gaussian splats and includes their renderer-owned bounds', () => {
-    const splats = new THREE.Object3D();
+    const splats = new THREE.Mesh(
+        new THREE.BoxGeometry(1, 1, 1),
+        new THREE.MeshBasicMaterial()
+    );
     splats.userData.gridGaussianSplat = {
         format: 'spz',
         splatCount: 125_000,
@@ -53,9 +56,14 @@ test('counts Gaussian splats and includes their renderer-owned bounds', () => {
     assert.equal(stats.splats, 125_000);
     assert.equal(stats.vertices, 0);
     assert.equal(stats.triangles, 0);
+    assert.equal(stats.meshes, 0);
+    assert.equal(stats.geometries, 0);
+    assert.equal(stats.materials, 0);
     assert.equal(stats.objects, 1);
     assert.deepEqual(stats.size, { x: 4, y: 8, z: 12 });
     assert.equal(hasGeometryStats(stats), true);
+    splats.geometry.dispose();
+    splats.material.dispose();
 });
 
 test('sums a hierarchy and reports shared geometry and materials once', () => {

@@ -100,6 +100,11 @@ export class ModelComponentRuntime {
                 `the in-space limit is ${vertexLimit.toLocaleString()}`
             );
         }
+        if (complexity.splats > 0) {
+            await this.context.grid.modules.get('core.scene')?.api
+                ?.ensureGaussianSplatRenderer?.();
+            if (this.destroyed) return;
+        }
 
         this.modelMaterialStates = captureMaterialStates(model);
 
