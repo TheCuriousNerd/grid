@@ -3958,38 +3958,15 @@ export class WorldInteractions {
         // where they are used, so writing the data is all they need.
     }
 
-    // Appearance is authored as data.color with an optional data.opacity, and
-    // mirrored onto every material in the mesh. It lives here rather than in
-    // the properties pane so history can re-apply it after the pane that made
-    // the edit is gone.
+    // Appearance is authored as data.color with an optional data.opacity.
+    // Entity.applyStoredAppearance owns the material traversal: it resolves
+    // alpha out of an #RRGGBBAA colour when no separate opacity was authored,
+    // and remembers each material's original `transparent` in userData so a
+    // restore back to fully opaque does not strand it in transparent mode.
+    // forceOpacity, because an undo that removed data.opacity still has to
+    // reset the materials rather than leave the edited alpha in place.
     _applyEntityAppearance(entity) {
-        const stored = entity?.data?.color;
-        if (stored === undefined || stored === null) return;
-        const rgb = typeof stored === 'string'
-            ? splitSerializedColor(stored).rgb
-            : `#${((Number(stored) >>> 0) & 0xffffff).toString(16).padStart(6, '0')}`;
-        const hex = parseInt(rgb.slice(1), 16);
-        const rawOpacity = Number(entity.data.opacity);
-        const alpha = Number.isFinite(rawOpacity)
-            ? Math.min(1, Math.max(0, rawOpacity))
-            : 1;
-        entity.mesh?.traverse?.((object) => {
-            if (!object.isMesh) return;
-            const materials = Array.isArray(object.material)
-                ? object.material
-                : [object.material];
-            for (const material of materials) {
-                if (!material) continue;
-                material.color?.set(hex);
-                material.opacity = alpha;
-                if (alpha < 1 && material.transparent !== true) {
-                    material.transparent = true;
-                    material.needsUpdate = true;
-                }
-            }
-        });
-        entity._syncShadowCasting?.();
-        return { rgb, alpha };
+        return entity?.applyStoredAppearance?.({ forceOpacity: true }) === true;
     }
 
     // --- Properties window: transform, color, animation flag ---
@@ -4652,18 +4629,24 @@ export class WorldInteractions {
             apply();
             this._pushAuthoredPropertyUndo(label, before);
         };
+        // `commit` is the control's own persist step. Settlement owns it rather
+        // than the change handler, because the pane's disposal path settles
+        // directly: a window refreshed, switched, closed, or unloaded mid-drag
+        // fires neither change nor blur, and a preview that recorded history
+        // without persisting would look edited but never reach the layer.
         // `resolveAbsent` supplies the effective value for a key the object does
         // not author yet, for settings that fall back to something visible (a
         // material's own colour) rather than to nothing.
-        const livePropertyEdit = (label, keys, { resolveAbsent = null } = {}) => {
+        const livePropertyEdit = (label, keys, { commit: persist = null, resolveAbsent = null } = {}) => {
             let before = null;
             const settle = () => {
                 if (!before) return;
                 const snapshot = before;
                 before = null;
-                // Drop the registration first: pushing can refresh this window,
-                // which disposes the pane re-entrantly.
+                // Drop the registration first: persisting or pushing can refresh
+                // this window, which disposes the pane re-entrantly.
                 pendingFieldEdits.delete(settle);
+                persist?.();
                 this._pushAuthoredPropertyUndo(label, snapshot);
             };
             const open = () => {
@@ -4862,6 +4845,7 @@ export class WorldInteractions {
             // those effective values rather than an absent key, so undoing back
             // past the first colour edit restores what was on screen.
             const appearanceEdit = livePropertyEdit('object color', ['color', 'opacity'], {
+                commit: () => commitAppearance(),
                 resolveAbsent: (key) => (key === 'color'
                     ? (typeof entity.data.color === 'string' ? storedColor.rgb : (meshColor ?? 0))
                     : initialOpacity)
@@ -4908,19 +4892,16 @@ export class WorldInteractions {
                 cancelAnimationFrame(colorPoll);
                 colorPoll = null;
             };
-            // Persist, then close the history entry the preview opened. A whole
-            // swatch session or alpha drag settles once, as one undo step.
-            const settleAppearance = () => {
-                commitAppearance();
-                appearanceEdit.settle();
-            };
+            // Settlement persists and closes the history entry the preview
+            // opened, so a whole swatch session or alpha drag is one undo step.
+            const settleAppearance = appearanceEdit.settle;
             color.addEventListener('focus', () => {
                 lastColorValue = color.value;
                 if (colorPoll === null) pollColor();
             });
             color.addEventListener('blur', () => {
                 stopColorPoll();
-                appearanceEdit.settle();
+                settleAppearance();
             });
 
             color.addEventListener('input', applyPickedColor);
@@ -4932,7 +4913,7 @@ export class WorldInteractions {
             alpha.addEventListener('input', () =>
                 applyAppearance(color.value, Number(alpha.value) / 100));
             alpha.addEventListener('change', settleAppearance);
-            alpha.addEventListener('blur', appearanceEdit.settle);
+            alpha.addEventListener('blur', settleAppearance);
             alphaNumber.addEventListener('input', () => {
                 const value = Number(alphaNumber.value);
                 if (!Number.isFinite(value)) return;
@@ -4947,7 +4928,7 @@ export class WorldInteractions {
                 applyAppearance(color.value, Math.min(100, Math.max(0, value)) / 100);
                 settleAppearance();
             });
-            alphaNumber.addEventListener('blur', appearanceEdit.settle);
+            alphaNumber.addEventListener('blur', settleAppearance);
             alphaNumber.addEventListener('keydown', (event) => {
                 if (event.key === 'Enter') alphaNumber.blur();
                 event.stopPropagation();
@@ -4997,7 +4978,7 @@ export class WorldInteractions {
             };
             syncReadout();
 
-            const volumeEdit = livePropertyEdit('volume', ['volume']);
+            const volumeEdit = livePropertyEdit('volume', ['volume'], { commit });
             const setVolume = (pct) => {
                 volumeEdit.open();
                 entity.data.volume = Math.max(0, pct) / 100;
@@ -5005,10 +4986,7 @@ export class WorldInteractions {
                 syncReadout();
             };
             volume.addEventListener('input', () => setVolume(parseFloat(volume.value)));
-            volume.addEventListener('change', () => {
-                commit();
-                volumeEdit.settle();
-            });
+            volume.addEventListener('change', volumeEdit.settle);
             volume.addEventListener('blur', volumeEdit.settle);
             readout.addEventListener('input', () => {
                 const pct = parseFloat(readout.value);
@@ -5018,7 +4996,6 @@ export class WorldInteractions {
                 const pct = parseFloat(readout.value);
                 if (Number.isFinite(pct)) setVolume(pct);
                 else syncReadout();
-                commit();
                 volumeEdit.settle();
             });
             readout.addEventListener('blur', volumeEdit.settle);
@@ -5061,7 +5038,10 @@ export class WorldInteractions {
                     speed.value = String(Math.min(400, Math.max(25, pct)));
                 }
             };
-            const speedEdit = livePropertyEdit('playback speed', ['playbackRate']);
+            const speedEdit = livePropertyEdit('playback speed', ['playbackRate'], {
+                commit: () => commitChildAwareProperty(
+                    'playbackRate', entity.data.playbackRate, 1)
+            });
             const applySpeed = (pct) => {
                 speedEdit.open();
                 entity.data.playbackRate = Math.min(4, Math.max(0.1, pct / 100));
@@ -5070,10 +5050,7 @@ export class WorldInteractions {
                 if (!applied) entity.applyPlaybackRate?.();
                 syncSpeed();
             };
-            const commitSpeed = () => {
-                commitChildAwareProperty('playbackRate', entity.data.playbackRate, 1);
-                speedEdit.settle();
-            };
+            const commitSpeed = speedEdit.settle;
             syncSpeed();
             speed.addEventListener('input', () => applySpeed(Number(speed.value)));
             speed.addEventListener('change', commitSpeed);
@@ -5136,7 +5113,10 @@ export class WorldInteractions {
                     speed.value = String(Math.min(400, Math.max(25, pct)));
                 }
             };
-            const speedEdit = livePropertyEdit('GIF speed', ['animationSpeed']);
+            const speedEdit = livePropertyEdit('GIF speed', ['animationSpeed'], {
+                commit: () => commitChildAwareProperty(
+                    'animationSpeed', entity.data.animationSpeed, 1)
+            });
             const applySpeed = (pct) => {
                 speedEdit.open();
                 entity.data.animationSpeed = normalizeAnimationSpeed(pct / 100);
@@ -5144,10 +5124,7 @@ export class WorldInteractions {
                     ?.api?.applyAnimationSpeed?.(entity.id);
                 syncSpeed();
             };
-            const commitSpeed = () => {
-                commitChildAwareProperty('animationSpeed', entity.data.animationSpeed, 1);
-                speedEdit.settle();
-            };
+            const commitSpeed = speedEdit.settle;
             syncSpeed();
 
             speed.addEventListener('input', () => applySpeed(parseFloat(speed.value)));
@@ -5440,20 +5417,19 @@ export class WorldInteractions {
                 rotateSpeedNumber.value = String(Math.round(value * 100) / 100);
             }
         };
-        const rotateSpeedEdit = livePropertyEdit('rotate speed', ['rotationSpeed']);
+        const rotateSpeedEdit = livePropertyEdit('rotate speed', ['rotationSpeed'], {
+            commit: () => commitChildAwareProperty(
+                'rotationSpeed',
+                normalizeObjectRotationSpeed(entity.data.rotationSpeed),
+                DEFAULT_OBJECT_ROTATION_SPEED
+            )
+        });
         const applyRotateSpeed = (value) => {
             rotateSpeedEdit.open();
             entity.data.rotationSpeed = normalizeObjectRotationSpeed(value);
             syncRotateSpeed();
         };
-        const commitRotateSpeed = () => {
-            commitChildAwareProperty(
-                'rotationSpeed',
-                normalizeObjectRotationSpeed(entity.data.rotationSpeed),
-                DEFAULT_OBJECT_ROTATION_SPEED
-            );
-            rotateSpeedEdit.settle();
-        };
+        const commitRotateSpeed = rotateSpeedEdit.settle;
         rotateSpeed.addEventListener('input', () => applyRotateSpeed(rotateSpeed.value));
         rotateSpeed.addEventListener('change', commitRotateSpeed);
         rotateSpeed.addEventListener('blur', rotateSpeedEdit.settle);

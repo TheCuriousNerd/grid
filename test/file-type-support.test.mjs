@@ -1602,13 +1602,19 @@ test('directories toggle only on double-click', () => {
 function makePlacementHarness() {
     const entities = new Map();
     const undoEntries = [];
+    // Stands in for an entity:spawn hook that rewrites the id. The registry
+    // enforces options.requiredId against the post-hook data, so the harness
+    // has to as well for a requiredId test to mean anything.
+    const hooks = { rewriteId: null };
     let nextId = 0;
     const modules = new Map([
         ['core.entities', {
             api: {
                 get: (id) => entities.get(id) || null,
                 remove: (id) => { entities.delete(id); },
-                spawn: async (type, data) => {
+                spawn: async (type, data, options = {}) => {
+                    if (hooks.rewriteId) data = { ...data, id: hooks.rewriteId(data) };
+                    if (options.requiredId && data?.id !== options.requiredId) return null;
                     const id = data?.id || `placed-${++nextId}`;
                     const entity = {
                         id,
@@ -1645,7 +1651,7 @@ function makePlacementHarness() {
     const inventory = new InventoryManager({
         modules: { get: (id) => modules.get(id), emit: () => {} }
     });
-    return { inventory, entities, undoEntries };
+    return { inventory, entities, undoEntries, hooks };
 }
 
 test('placing inventory items in the world is one undo entry that restores both sides', async () => {
@@ -1702,4 +1708,62 @@ test('a kept placement records only the world half, and local files never touch 
     await undoEntries[1].undo();
     assert.equal(spawnedFiles.some((entity) => entities.has(entity.id)), false);
     assert.equal(inventory.items.length, 1, 'the catalog is not an inventory folder');
+});
+
+test('placement redo tracks the folder undo actually restored into', async () => {
+    const { inventory, entities, undoEntries } = makePlacementHarness();
+
+    const folder = await inventory.createFolder('Sources', []);
+    await inventory.addItems([
+        { cid: 'nested', name: 'N.txt', hash: 'f'.repeat(64), mimeType: 'text/plain' }
+    ], [folder.cid]);
+
+    const placed = await inventory.placeRecords([{ cid: 'nested', path: [folder.cid] }]);
+    assert.equal(placed.length, 1);
+    assert.equal(undoEntries.length, 1);
+    assert.equal(undoEntries[0].label, 'place an item in world');
+
+    // The source folder is gone by the time the placement is undone, so
+    // restoreItems falls back to the root. Redo has to remove the record from
+    // where it actually landed — removing from the dead path would silently do
+    // nothing and leave the item in both the inventory and the world.
+    await inventory.removeItems([folder.cid], []);
+    await undoEntries[0].undo();
+    assert.deepEqual(inventory.items.map((item) => item.cid), ['nested'],
+        'the record comes back at the inventory root');
+
+    await undoEntries[0].redo();
+    assert.equal(inventory.items.length, 0, 'redo removes it from the root it was restored to');
+    assert.equal(entities.has(placed[0].id), true);
+});
+
+test('a placement redo that cannot reclaim its id fails without stranding records', async () => {
+    const { inventory, entities, undoEntries, hooks } = makePlacementHarness();
+
+    await inventory.addItems([
+        { cid: 'pinned-a', name: 'A.txt', hash: '1'.repeat(64), mimeType: 'text/plain' },
+        { cid: 'pinned-b', name: 'B.txt', hash: '2'.repeat(64), mimeType: 'text/plain' }
+    ], []);
+    const placed = await inventory.placeInWorld(['pinned-a', 'pinned-b'], []);
+    assert.equal(placed.length, 2);
+    assert.equal(inventory.items.length, 0);
+
+    await undoEntries[0].undo();
+    assert.equal(inventory.items.length, 2);
+
+    // A hook now rewrites the id, so the plan's snapshots can never be
+    // reclaimed. Redo must not half-apply: the entry stays undone rather than
+    // leaving a rewritten object behind while its record is gone.
+    hooks.rewriteId = () => 'rewritten-by-a-hook';
+    await assert.rejects(() => undoEntries[0].redo(), /original id/);
+    assert.equal(inventory.items.length, 2,
+        'the records stay in the inventory rather than vanishing with nothing to show for it');
+    assert.equal(entities.size, 0, 'and no partially respawned object is left behind');
+
+    // With the hook gone the same entry redoes cleanly, under the original ids.
+    hooks.rewriteId = null;
+    await undoEntries[0].redo();
+    assert.equal(inventory.items.length, 0);
+    assert.deepEqual(placed.map((entity) => entity.id).filter((id) => entities.has(id)),
+        placed.map((entity) => entity.id));
 });

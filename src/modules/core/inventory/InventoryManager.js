@@ -675,27 +675,49 @@ export class InventoryManager {
         return ui.api.registerUndo({
             label,
             undo: async () => {
-                for (const { snapshots, records, path } of plan) {
-                    for (const snapshot of snapshots) {
+                for (const group of plan) {
+                    for (const snapshot of group.snapshots) {
                         if (live()?.api?.get?.(snapshot.id)) live().api.remove(snapshot.id);
                     }
-                    if (records.length) await this.restoreItems(records, path);
+                    if (!group.records.length) continue;
+                    // restoreItems falls back to the root when the original
+                    // folder has since been deleted. Remember where the records
+                    // actually landed, or redo would try to remove them from a
+                    // folder that no longer exists — silently leaving each item
+                    // both in the inventory and in the world.
+                    group.restoredPath = this.resolveFolder(group.path) ? group.path : [];
+                    await this.restoreItems(group.records, group.restoredPath);
                 }
             },
             redo: async () => {
-                for (const { snapshots, records, path } of plan) {
-                    if (records.length) {
-                        await this.removeItems(records.map(({ meta }) => meta.cid), path);
-                    }
+                for (const group of plan) {
+                    const { snapshots, records } = group;
+                    const path = group.restoredPath || group.path;
+                    // Spawn first: a rejected respawn must not leave the records
+                    // gone as well. An entity:spawn hook can rewrite or veto the
+                    // id, and the plan keeps referring to the original — so
+                    // demand it back, and roll the group forward only as a whole.
+                    const respawned = [];
                     for (const snapshot of snapshots) {
                         if (live()?.api?.get?.(snapshot.id)) continue;
                         const entity = await live()?.api?.spawn?.(
-                            snapshot.type, JSON.parse(JSON.stringify(snapshot.data)));
-                        if (entity && snapshot.children
-                            && typeof entity.setChildren === 'function') {
+                            snapshot.type,
+                            JSON.parse(JSON.stringify(snapshot.data)),
+                            { requiredId: snapshot.id }
+                        );
+                        if (!entity) {
+                            for (const id of respawned) live()?.api?.remove?.(id);
+                            throw new Error(
+                                'The object could not be placed again under its original id.');
+                        }
+                        if (snapshot.children && typeof entity.setChildren === 'function') {
                             entity.setChildren(JSON.parse(JSON.stringify(snapshot.children)));
                         }
-                        if (entity) spaces()?.api?.commitEntityTransform?.(entity.id);
+                        spaces()?.api?.commitEntityTransform?.(entity.id);
+                        respawned.push(entity.id);
+                    }
+                    if (records.length) {
+                        await this.removeItems(records.map(({ meta }) => meta.cid), path);
                     }
                 }
             }
@@ -703,7 +725,7 @@ export class InventoryManager {
     }
 
     _placementLabel(count) {
-        return `place ${count === 1 ? 'item' : `${count} items`} in world`;
+        return `place ${count === 1 ? 'an item' : `${count} items`} in world`;
     }
 
     // Spawn inventory items back into the world around `position`.
