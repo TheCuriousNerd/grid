@@ -1,4 +1,8 @@
 import { InputController } from './InputController.js';
+import {
+    InputDeviceManager,
+    INPUT_DEVICE_MAPPINGS_KEY
+} from './InputDeviceManager.js';
 import { TouchControls, shouldEnableTouchControls } from './TouchControls.js';
 
 // Saved layouts used to be a bare { code: action } map. They now also carry the
@@ -36,6 +40,24 @@ export default {
             this.controller.restoreState(previous);
         }
 
+        // Browser gamepads and module-provided hardware adapters meet here.
+        // Mappings are profile-local; live registrations and their listeners
+        // are carried separately so handles owned by other modules keep
+        // working across a core.input hot reload.
+        this.devices = new InputDeviceManager(this.controller, {
+            savedMappings: grid.modules.get('core.storage')?.api?.get?.(
+                INPUT_DEVICE_MAPPINGS_KEY,
+                null
+            ),
+            emit: (event, detail) => grid.modules.emit?.(event, detail),
+            onMappingsChanged: (saved) => grid.modules.get('core.storage')?.api?.set?.(
+                INPUT_DEVICE_MAPPINGS_KEY,
+                saved
+            )
+        });
+        if (previous?.deviceState) this.devices.restoreState(previous.deviceState);
+        this.devices.pollGamepads();
+
         // 'auto' | 'on' | 'off'. Stored rather than detected-only so a phone
         // can be driven with a paired keyboard, and so a desktop can be tested
         // against the touch layer without a device.
@@ -60,7 +82,10 @@ export default {
         // offering a row whose listeners are gone. The user's own binding for
         // it is left alone, because re-enabling the module should not mean
         // rebinding the key they chose.
-        this._onModuleUnloaded = ({ id }) => this.controller?.purgeActionsByOwner(id);
+        this._onModuleUnloaded = ({ id }) => {
+            this.controller?.purgeActionsByOwner(id);
+            this.devices?.purgeOwner(id);
+        };
         grid.modules.on?.('module:unloaded', this._onModuleUnloaded);
 
         // Bind API methods to maintain correct 'this' context
@@ -94,6 +119,19 @@ export default {
         this.api.getBindings = this.api.getBindings.bind(this);
         this.api.onRightClick = this.api.onRightClick.bind(this);
         this.api.offRightClick = this.api.offRightClick.bind(this);
+        this.api.getDeviceSupport = this.api.getDeviceSupport.bind(this);
+        this.api.getDevices = this.api.getDevices.bind(this);
+        this.api.getDeviceState = this.api.getDeviceState.bind(this);
+        this.api.getDeviceMapping = this.api.getDeviceMapping.bind(this);
+        this.api.setDeviceMapping = this.api.setDeviceMapping.bind(this);
+        this.api.resetDeviceMapping = this.api.resetDeviceMapping.bind(this);
+        this.api.onDeviceEvent = this.api.onDeviceEvent.bind(this);
+        this.api.offDeviceEvent = this.api.offDeviceEvent.bind(this);
+        this.api.registerDevice = this.api.registerDevice.bind(this);
+    },
+
+    onUpdate(deltaTime) {
+        this.devices?.update(deltaTime);
     },
 
     onUnload(grid, { reloading } = {}) {
@@ -103,12 +141,15 @@ export default {
         }
         const state = reloading ? {
             ...this.controller?.captureState(),
-            touchInteractMode: this.touch?.interactMode === true
+            touchInteractMode: this.touch?.interactMode === true,
+            deviceState: this.devices?.captureState()
         } : null;
         // Before the controller goes: dispose() releases any held touch state
         // through it, so a reload mid-drag cannot leave the player moving.
         this.touch?.dispose();
         this.touch = null;
+        this.devices?.dispose();
+        this.devices = null;
         this.controller?.dispose();
         this.controller = null;
         if (state) return state;
@@ -301,6 +342,90 @@ export default {
 
         getBindings() {
             return this.controller.getBindings();
+        },
+
+        // Normalized controllers and peripheral adapters. Gamepads are
+        // discovered automatically; device-specific modules can register the
+        // same buttons/axes shape and keep their permission prompts outside
+        // core.input.
+        getDeviceSupport() {
+            return this.devices?.getSupport() || { gamepad: false, adapters: true };
+        },
+
+        getDevices() {
+            return this.devices?.getDevices() || [];
+        },
+
+        getDeviceState(deviceId) {
+            return this.devices?.getDeviceState(deviceId) || null;
+        },
+
+        getDeviceMapping(deviceId) {
+            return this.devices?.getDeviceMapping(deviceId) || null;
+        },
+
+        setDeviceMapping(deviceId, mapping) {
+            return this.devices?.setDeviceMapping(deviceId, mapping) || null;
+        },
+
+        resetDeviceMapping(deviceId) {
+            return this.devices?.resetDeviceMapping(deviceId) || null;
+        },
+
+        onDeviceEvent(callback, options = {}) {
+            const registered = this.devices?.subscribe(callback, options);
+            if (!registered) return null;
+            const registrationGrid = this.grid;
+            let disposed = false;
+            return () => {
+                if (disposed) return false;
+                const removed = registrationGrid.modules.get('core.input')
+                    ?.devices?.unsubscribe(callback) === true;
+                if (removed) disposed = true;
+                return removed;
+            };
+        },
+
+        offDeviceEvent(callback) {
+            return this.devices?.unsubscribe(callback) === true;
+        },
+
+        /**
+         * Register an adapter-backed device. The returned object is safe to
+         * pass to ctx.use(); its update/getState/dispose methods resolve the
+         * live core.input manager after a hot reload.
+         */
+        registerDevice(descriptor, options = {}) {
+            if (!options.owner) {
+                console.warn(
+                    `[Input] Device '${descriptor?.id || 'unknown'}' was registered without an owner; ` +
+                    'it cannot be purged automatically when its module unloads'
+                );
+            }
+            const registration = this.devices?.registerDevice(descriptor, options);
+            if (!registration) return null;
+            const registrationGrid = this.grid;
+            const token = registration.token;
+            let disposed = false;
+            const liveManager = () =>
+                registrationGrid.modules.get('core.input')?.devices || null;
+            return Object.freeze({
+                id: registration.id,
+                update(state) {
+                    if (disposed) return false;
+                    return liveManager()?.updateRegisteredDevice(token, state) === true;
+                },
+                getState() {
+                    if (disposed) return null;
+                    return liveManager()?.getRegisteredDeviceState(token) || null;
+                },
+                dispose() {
+                    if (disposed) return false;
+                    const removed = liveManager()?.disconnectRegisteredDevice(token) === true;
+                    if (removed) disposed = true;
+                    return removed;
+                }
+            });
         },
 
         onRightClick(callback) {

@@ -1,6 +1,7 @@
 /**
  * Hardware settings for the Cyberdeck's Settings → Hardware sub-tab.
  *
+ * Controllers lists every normalized core.input device and edits its mapping.
  * Sound controls how loud everything is and how voice chat talks. Camera
  * enumerates video devices and provides a deliberately local preview/test;
  * browser sites still choose their own device after Grid's per-site prompt.
@@ -124,6 +125,12 @@ async function fillHardwarePane(grid, pane, { notify }) {
         group.appendChild(section);
         return section;
     };
+
+    const disposeInputDevices = appendInputDevices(grid, {
+        makeGroup,
+        makeSection,
+        say
+    });
 
     // A level: slider plus a live percentage. `input` previews without
     // writing (the same shape the colour pickers use), `change` commits.
@@ -273,6 +280,7 @@ async function fillHardwarePane(grid, pane, { notify }) {
     pane._disposeHardware = () => {
         disposeCamera();
         disposeMicrophone();
+        disposeInputDevices();
     };
 
     // Devices last: enumerating them is the only asynchronous part, and the
@@ -287,6 +295,206 @@ async function fillHardwarePane(grid, pane, { notify }) {
         write,
         announce
     });
+}
+
+const AXIS_TARGET_OPTIONS = [
+    ['move-x', 'Move left / right'],
+    ['move-y', 'Move forward / back'],
+    ['look-x', 'Look left / right'],
+    ['look-y', 'Look up / down']
+];
+
+function appendOption(select, value, label) {
+    const option = document.createElement('option');
+    option.value = value;
+    option.textContent = label;
+    select.appendChild(option);
+    return option;
+}
+
+function axisBindingValue(binding) {
+    return binding?.target ? `${binding.target}:${binding.invert === true ? '1' : '0'}` : '';
+}
+
+function parseAxisBinding(value, previous = null) {
+    if (!value) return { target: null, invert: false, deadzone: previous?.deadzone ?? 0.15 };
+    const separator = value.lastIndexOf(':');
+    const target = separator >= 0 ? value.slice(0, separator) : value;
+    return {
+        target,
+        invert: separator >= 0 && value.slice(separator + 1) === '1',
+        deadzone: previous?.deadzone ?? 0.15
+    };
+}
+
+/** Live controller/peripheral mapping surface for Settings → Hardware. */
+function appendInputDevices(grid, { makeGroup, makeSection, say }) {
+    const group = makeGroup('Controllers & Input Devices');
+    const section = makeSection(group, 'Connected devices');
+    const intro = document.createElement('div');
+    intro.className = 'cyb-settings-description';
+    intro.textContent = 'Gamepads appear after you press a button. Hardware adapter modules can add '
+        + 'accessibility controls, MIDI, HID, serial, and other peripherals here without exposing raw devices.';
+    section.appendChild(intro);
+
+    const list = document.createElement('div');
+    list.className = 'cyb-input-device-list';
+    section.appendChild(list);
+
+    const liveInput = () => grid.modules.get('core.input')?.api || null;
+    const render = () => {
+        list.innerHTML = '';
+        const input = liveInput();
+        if (!input?.getDevices) {
+            const unavailable = document.createElement('div');
+            unavailable.className = 'cyb-settings-description';
+            unavailable.textContent = 'Input device support is unavailable.';
+            list.appendChild(unavailable);
+            return;
+        }
+        const devices = input.getDevices();
+        if (devices.length === 0) {
+            const empty = document.createElement('div');
+            empty.className = 'cyb-settings-description cyb-input-device-empty';
+            const support = input.getDeviceSupport?.();
+            empty.textContent = support?.gamepad === false
+                ? 'This build cannot read browser gamepads. Adapter-backed peripherals will still appear here.'
+                : 'No controller is active. Connect one and press a button, or enable a hardware adapter module.';
+            list.appendChild(empty);
+            return;
+        }
+
+        for (const device of devices) {
+            const profile = input.getDeviceMapping?.(device.id);
+            if (!profile) continue;
+            const card = document.createElement('div');
+            card.className = 'cyb-input-device-card';
+            card.dataset.deviceId = device.id;
+
+            const header = document.createElement('div');
+            header.className = 'cyb-input-device-header';
+            const identity = document.createElement('div');
+            identity.className = 'cyb-input-device-identity';
+            const name = document.createElement('div');
+            name.className = 'cyb-input-device-name';
+            name.textContent = device.name;
+            const meta = document.createElement('div');
+            meta.className = 'cyb-settings-description cyb-input-device-meta';
+            const layout = device.mapping === 'standard' ? 'standard layout' : 'custom/raw layout';
+            meta.textContent = `${device.type} · ${layout} · ${profile.customized ? 'custom mapping' : 'default mapping'}`;
+            identity.append(name, meta);
+            const reset = document.createElement('button');
+            reset.type = 'button';
+            reset.className = 'cyb-btn cyb-btn-small cyb-input-device-reset';
+            reset.textContent = 'Reset mapping';
+            reset.disabled = !profile.customized;
+            reset.addEventListener('click', () => {
+                const live = liveInput();
+                if (!live?.resetDeviceMapping?.(device.id)) return;
+                say(`${device.name} mapping reset`, 2500);
+                render();
+            });
+            header.append(identity, reset);
+            card.appendChild(header);
+
+            if (device.axes.length > 0) {
+                const axes = document.createElement('details');
+                axes.className = 'cyb-input-device-controls';
+                axes.open = true;
+                const summary = document.createElement('summary');
+                summary.textContent = `Axes (${device.axes.length})`;
+                axes.appendChild(summary);
+                device.axes.forEach((control, index) => {
+                    const row = settingRow(control.label, null, 'label');
+                    row.className += ' cyb-input-device-control';
+                    const select = document.createElement('select');
+                    select.className = 'cyb-settings-select cyb-input-device-axis';
+                    select.dataset.deviceId = device.id;
+                    select.dataset.controlIndex = String(index);
+                    select.setAttribute('aria-label', `${device.name}: ${control.label}`);
+                    appendOption(select, '', 'Unmapped');
+                    for (const [target, label] of AXIS_TARGET_OPTIONS) {
+                        appendOption(select, `${target}:0`, label);
+                        appendOption(select, `${target}:1`, `${label} (inverted)`);
+                    }
+                    select.value = axisBindingValue(profile.mapping.axes[index]);
+                    select.addEventListener('change', () => {
+                        const live = liveInput();
+                        const current = live?.getDeviceMapping?.(device.id);
+                        if (!current) return;
+                        current.mapping.axes[index] = parseAxisBinding(
+                            select.value,
+                            current.mapping.axes[index]
+                        );
+                        live.setDeviceMapping?.(device.id, current.mapping);
+                        render();
+                    });
+                    row.appendChild(select);
+                    axes.appendChild(row);
+                });
+                card.appendChild(axes);
+            }
+
+            if (device.buttons.length > 0) {
+                const buttons = document.createElement('details');
+                buttons.className = 'cyb-input-device-controls';
+                const summary = document.createElement('summary');
+                summary.textContent = `Buttons (${device.buttons.length})`;
+                buttons.appendChild(summary);
+                const actions = input.getActions?.() || [];
+                device.buttons.forEach((control, index) => {
+                    const row = settingRow(control.label, null, 'label');
+                    row.className += ' cyb-input-device-control';
+                    const select = document.createElement('select');
+                    select.className = 'cyb-settings-select cyb-input-device-button';
+                    select.dataset.deviceId = device.id;
+                    select.dataset.controlIndex = String(index);
+                    select.setAttribute('aria-label', `${device.name}: ${control.label}`);
+                    appendOption(select, '', 'Unmapped');
+                    const mapped = profile.mapping.buttons[index];
+                    const choices = mapped && !actions.includes(mapped) ? [...actions, mapped] : actions;
+                    for (const action of choices) appendOption(select, action, action);
+                    select.value = mapped || '';
+                    select.addEventListener('change', () => {
+                        const live = liveInput();
+                        const current = live?.getDeviceMapping?.(device.id);
+                        if (!current) return;
+                        current.mapping.buttons[index] = select.value || null;
+                        live.setDeviceMapping?.(device.id, current.mapping);
+                        render();
+                    });
+                    row.appendChild(select);
+                    buttons.appendChild(row);
+                });
+                card.appendChild(buttons);
+            }
+
+            const scope = document.createElement('div');
+            scope.className = 'cyb-settings-description cyb-input-device-scope';
+            scope.textContent = 'This mapping is saved for this device profile and applies to every matching device.';
+            card.appendChild(scope);
+            list.appendChild(card);
+        }
+    };
+
+    const events = [
+        'input-device:connected',
+        'input-device:disconnected',
+        'input-device:mapping-changed'
+    ];
+    for (const event of events) grid.modules.on?.(event, render);
+    const onModuleChanged = () => render();
+    grid.modules.on?.('module:loaded', onModuleChanged);
+    grid.modules.on?.('module:reloaded', onModuleChanged);
+    grid.modules.on?.('module:unloaded', onModuleChanged);
+    render();
+
+    return () => {
+        for (const event of events) grid.modules.off?.(event, render);
+        grid.modules.off?.('module:loaded', onModuleChanged);
+        grid.modules.off?.('module:reloaded', onModuleChanged);
+        grid.modules.off?.('module:unloaded', onModuleChanged);
+    };
 }
 
 /** Label + description + control, matching every other settings row. */
