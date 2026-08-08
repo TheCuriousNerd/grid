@@ -630,8 +630,15 @@ export class P2PManager extends EventEmitter {
                     : this._markSeen(`raw:${raw}`, CONTENT_DEDUP_TTL);
                 if (!fresh) return;
                 delete msg._meshId;
-                // Propagate to local clients
-                this.emit('message', msg, { peerId, machineId: remoteMachineId, fromPeer: true });
+                // Propagate with the authenticated server identity attached
+                // out-of-band. A public peer cannot overwrite this field in JSON.
+                this.emit('message', msg, {
+                    peerId,
+                    machineId: remoteMachineId,
+                    fromPeer: true,
+                    publicTransport: peerRecord.publicTransport === true,
+                    serverPublicKey: peerRecord.serverPublicKey ?? null
+                });
             } catch (e) {
                 console.error('[P2P] Error parsing message:', e);
             }

@@ -381,7 +381,7 @@ test('a wrong invite fingerprint aborts before admission', async (t) => {
             allowPrivate: true,
             expectedFingerprint: 'f'.repeat(64)
         }),
-        /does not match the invite fingerprint/
+        /does not match the invite or saved fingerprint/
     );
     assert.equal(dialer.p2p.adopted.length, 0);
 });
@@ -798,4 +798,43 @@ test('blocks applied after admission drop the live link', async (t) => {
     await new Promise((resolve) => setTimeout(resolve, 100));
     assert.equal(listener.mesh.authenticatedByKey.size, 0);
     assert.ok(listener.p2p.forgotten.length >= 1);
+});
+
+test('an invite fingerprint is checked before its bearer token is sent', async (t) => {
+    const intended = await createMesh(t, { machineId: 'srv-intended', port: 3131 });
+    const malicious = await createMesh(t, { machineId: 'srv-malicious', port: 3132 });
+    const dialer = await createMesh(t, { machineId: 'srv-dialer', port: 3133 });
+    const { port } = await malicious.mesh.configure({ enabled: true, port: 0 });
+    const invite = intended.identity.createInvite();
+    let captured = null;
+    malicious.identity.consumeInvite = (token) => {
+        captured = token;
+        return false;
+    };
+
+    await assert.rejects(
+        dialer.mesh.connect(`127.0.0.1:${port}`, {
+            allowPrivate: true,
+            inviteToken: invite.token,
+            expectedFingerprint: invite.fingerprint
+        }),
+        /identity does not match/
+    );
+    assert.equal(captured, null, 'a wrong server must never receive the invite token');
+    assert.equal(intended.identity.consumeInvite(invite.token), true,
+        'the intended server invite must remain unused');
+});
+
+test('invalid replacement TLS settings leave the working listener online', async (t) => {
+    const listener = await createMesh(t, { machineId: 'srv-a', port: 3121 });
+    const before = await listener.mesh.configure({ enabled: true, port: 0 });
+    await assert.rejects(listener.mesh.configure({
+        enabled: true,
+        port: before.port,
+        certPath: '/definitely/missing/cert.pem',
+        keyPath: '/definitely/missing/key.pem'
+    }), /Could not load public mesh TLS/);
+    const after = listener.mesh.status();
+    assert.equal(after.enabled, true);
+    assert.equal(after.port, before.port);
 });

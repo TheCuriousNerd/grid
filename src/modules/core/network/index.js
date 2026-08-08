@@ -575,6 +575,10 @@ export default {
             return await this.manager.getServerIdentity();
         },
 
+        async recoverServerIdentity(confirm) {
+            return await this.manager.recoverServerIdentity(confirm);
+        },
+
         async claimServer(options = {}) {
             return await this.manager.claimServer(options);
         },
@@ -591,12 +595,17 @@ export default {
             return await this.manager.acceptServerOwnership(options);
         },
 
+
+        async cancelServerOwnershipTransfer() {
+            return await this.manager.cancelServerOwnershipTransfer();
+        },
+
         async rotateServerIdentity() {
             return await this.manager.rotateServerIdentity();
         },
 
-        async resetServerIdentity() {
-            return await this.manager.resetServerIdentity();
+        async resetServerIdentity(confirm) {
+            return await this.manager.resetServerIdentity(confirm);
         },
 
         async createPairingInvite() {

@@ -51,12 +51,14 @@ export const MAX_ROTATION_CHAIN = 8;
 // Inbound admissions are explicit, so this list stays small in practice; the
 // cap is a runaway guard, not a product limit.
 const MAX_ALLOWED_SERVERS = 256;
+const MAX_TRUSTED_SERVERS = 50;
 
 const IDENTITY_DIR_NAME = 'server_identity';
 const IDENTITY_FILE = 'identity.json';
 const OWNERSHIP_FILE = 'ownership.json';
 const INVITES_FILE = 'invites.json';
 const TRUST_FILE = 'trust.json';
+const ROTATION_JOURNAL_FILE = 'rotation-journal.json';
 
 const HEX_130 = /^[0-9a-f]{130}$/;
 const HEX_128 = /^[0-9a-f]{128}$/;
@@ -77,6 +79,47 @@ export function sha256Hex(input) {
 export function serverKeyFingerprint(publicKeyHex) {
     if (!isPublicKeyHex(publicKeyHex)) return null;
     return sha256Hex(Buffer.from(publicKeyHex, 'hex'));
+}
+
+
+function cloneJson(value) {
+    return value == null ? value : JSON.parse(JSON.stringify(value));
+}
+
+function normalizeTrustedServer(entry) {
+    if (!entry || !isPublicKeyHex(entry.serverPublicKey)) return null;
+    const fingerprint = typeof entry.fingerprint === 'string' && HEX_64.test(entry.fingerprint)
+        ? entry.fingerprint
+        : serverKeyFingerprint(entry.serverPublicKey);
+    const ownerPublicKey = entry.ownerPublicKey == null
+        ? null
+        : (isPublicKeyHex(entry.ownerPublicKey) ? entry.ownerPublicKey : null);
+    const generation = Number.isInteger(entry.generation) && entry.generation >= 1
+        ? entry.generation
+        : null;
+    const addresses = Array.isArray(entry.addresses)
+        ? [...new Set(entry.addresses
+            .filter((value) => typeof value === 'string' && value.trim() && value.length <= 260)
+            .map((value) => value.trim()))].slice(0, 8)
+        : [];
+    return {
+        serverPublicKey: entry.serverPublicKey,
+        fingerprint,
+        ownerPublicKey,
+        generation,
+        label: typeof entry.label === 'string' && entry.label.trim()
+            ? entry.label.trim().slice(0, 128)
+            : null,
+        addresses,
+        firstTrustedAt: Number.isFinite(entry.firstTrustedAt) ? entry.firstTrustedAt : Date.now(),
+        lastConnectedAt: Number.isFinite(entry.lastConnectedAt) ? entry.lastConnectedAt : Date.now(),
+        authorizedByPublicKey: isPublicKeyHex(entry.authorizedByPublicKey)
+            ? entry.authorizedByPublicKey
+            : null,
+        authorizedByName: typeof entry.authorizedByName === 'string' && entry.authorizedByName.trim()
+            ? entry.authorizedByName.trim().slice(0, 64)
+            : null
+    };
 }
 
 // Canonical projections. JSON.stringify insertion order is the signing
@@ -278,7 +321,12 @@ export class ServerIdentityService {
         this.ownership = { record: null, revocation: null, pendingTransfer: null, rotations: [], archive: [] };
         this.challenges = new Map(); // challenge hex -> expiresAt
         this.invites = []; // { tokenHash, createdAt, expiresAt }
-        this.trust = { blockedOwners: [], blockedServers: [], allowedServers: [] };
+        this.trust = {
+            blockedOwners: [],
+            blockedServers: [],
+            allowedServers: [],
+            trustedServers: []
+        };
     }
 
     static async load(dataDir, options = {}) {
@@ -290,6 +338,7 @@ export class ServerIdentityService {
     async _init() {
         fs.mkdirSync(this.dir, { recursive: true, mode: 0o700 });
         try { fs.chmodSync(this.dir, 0o700); } catch { /* best effort on exotic filesystems */ }
+        this._recoverRotationJournal();
 
         const stored = readJsonFile(path.join(this.dir, IDENTITY_FILE), { required: true });
         if (stored?.publicKeyHex && stored?.privateKeyJwk && isPublicKeyHex(stored.publicKeyHex)) {
@@ -328,6 +377,9 @@ export class ServerIdentityService {
                 allowedServers: Array.isArray(trust.allowedServers)
                     ? trust.allowedServers.filter(
                         (entry) => isPublicKeyHex(entry?.serverPublicKey)).slice(0, MAX_ALLOWED_SERVERS)
+                    : [],
+                trustedServers: Array.isArray(trust.trustedServers)
+                    ? trust.trustedServers.map(normalizeTrustedServer).filter(Boolean).slice(0, MAX_TRUSTED_SERVERS)
                     : []
             };
         }
@@ -356,6 +408,13 @@ export class ServerIdentityService {
         this._privateKey = await subtle.importKey(
             'jwk', privateKeyJwk,
             { name: 'ECDSA', namedCurve: 'P-256' }, false, ['sign']);
+        const publicKey = await importVerifyKey(publicKeyHex);
+        const challenge = new TextEncoder().encode('grid-server-identity-self-test-v1');
+        const signature = await subtle.sign(
+            { name: 'ECDSA', hash: 'SHA-256' }, this._privateKey, challenge);
+        const verified = await subtle.verify(
+            { name: 'ECDSA', hash: 'SHA-256' }, publicKey, signature, challenge);
+        if (!verified) throw new Error('Server identity private key does not match its public key');
         this.publicKeyHex = publicKeyHex;
     }
 
@@ -365,6 +424,35 @@ export class ServerIdentityService {
         fs.writeFileSync(tmpPath, JSON.stringify(value, null, 2), { mode: 0o600 });
         fs.renameSync(tmpPath, filePath);
         try { fs.chmodSync(filePath, 0o600); } catch { /* best effort */ }
+    }
+
+
+    _persistTrust() {
+        this._writeFile(TRUST_FILE, { version: 1, ...this.trust });
+    }
+
+    _recoverRotationJournal() {
+        const journalPath = path.join(this.dir, ROTATION_JOURNAL_FILE);
+        if (!fs.existsSync(journalPath)) return;
+        const journal = readJsonFile(journalPath, { required: true });
+        if (journal?.version !== 1 || !journal.oldIdentity || !journal.newIdentity
+            || !journal.oldOwnership || !journal.newOwnership) {
+            throw new Error(`Malformed server rotation journal: ${journalPath}`);
+        }
+        const onDiskIdentity = readJsonFile(path.join(this.dir, IDENTITY_FILE));
+        const onDiskOwnership = readJsonFile(path.join(this.dir, OWNERSHIP_FILE));
+        const targetRotation = journal.newOwnership?.rotations?.at?.(-1)?.rotation;
+        const committed = onDiskIdentity?.publicKeyHex === journal.newIdentity.publicKeyHex
+            && targetRotation?.newServerPublicKey === journal.newIdentity.publicKeyHex
+            && onDiskOwnership?.rotations?.some((entry) =>
+                entry?.rotation?.oldServerPublicKey === targetRotation?.oldServerPublicKey
+                && entry?.rotation?.newServerPublicKey === targetRotation?.newServerPublicKey);
+        if (!committed) {
+            console.warn('[Identity] Rolling back an interrupted server identity rotation');
+            this._writeFile(IDENTITY_FILE, journal.oldIdentity);
+            this._writeFile(OWNERSHIP_FILE, journal.oldOwnership);
+        }
+        fs.rmSync(journalPath, { force: true });
     }
 
     _persistOwnership() {
@@ -583,7 +671,17 @@ export class ServerIdentityService {
         return this.ownership.record;
     }
 
-    cancelTransfer() {
+    async cancelTransfer({ requestProof } = {}) {
+        const pending = this.ownership.pendingTransfer;
+        const owner = this.ownership.record?.claim?.ownerPublicKey ?? null;
+        if (!pending || !owner) {
+            throw new ServerIdentityError('There is no pending ownership transfer', 409);
+        }
+        const transfer = canonicalTransfer(pending.transfer);
+        await this._verifyRequestProof(requestProof, 'transfer-cancel', {
+            expectedSigner: owner,
+            body: { transferHash: sha256Hex(JSON.stringify(transfer)) }
+        });
         this.ownership.pendingTransfer = null;
         this._persistOwnership();
     }
@@ -630,6 +728,8 @@ export class ServerIdentityService {
                 'Rotation limit reached; use destructive recovery to start a fresh identity', 409);
         }
 
+        const oldIdentity = readJsonFile(path.join(this.dir, IDENTITY_FILE), { required: true });
+        const oldOwnership = { version: 1, ...cloneJson(this.ownership) };
         const oldKey = this.publicKeyHex;
         const pair = await subtle.generateKey(
             { name: 'ECDSA', namedCurve: 'P-256' }, true, ['sign', 'verify']);
@@ -640,27 +740,47 @@ export class ServerIdentityService {
             newServerPublicKey: newKey,
             at: Date.now()
         });
-        const signature = await this.sign(rotation); // signed by the OLD key
-
-        const privateKeyJwk = await subtle.exportKey('jwk', pair.privateKey);
-        const publicKeyJwk = await subtle.exportKey('jwk', pair.publicKey);
-        this._writeFile(IDENTITY_FILE, {
+        const signature = await this.sign(rotation);
+        const newIdentity = {
             version: 1,
             createdAt: Date.now(),
             publicKeyHex: newKey,
-            publicKeyJwk,
-            privateKeyJwk
-        });
-        await this._importIdentity({ publicKeyHex: newKey, privateKeyJwk });
-
-        this.ownership.rotations.push({ rotation, signature });
-        // The old claim names the old key and can no longer verify against
-        // this server; archive it and wait for the owner's fresh claim.
-        if (this.ownership.record) {
-            this.ownership.archive.push({ reason: 'rotated', at: Date.now(), record: this.ownership.record });
-            this.ownership.record = null;
+            publicKeyJwk: await subtle.exportKey('jwk', pair.publicKey),
+            privateKeyJwk: await subtle.exportKey('jwk', pair.privateKey)
+        };
+        const nextOwnership = cloneJson(this.ownership);
+        nextOwnership.rotations.push({ rotation, signature });
+        if (nextOwnership.record) {
+            nextOwnership.archive.push({
+                reason: 'rotated', at: Date.now(), record: nextOwnership.record
+            });
+            nextOwnership.record = null;
         }
-        this._persistOwnership();
+        const newOwnership = { version: 1, ...nextOwnership };
+        this._writeFile(ROTATION_JOURNAL_FILE, {
+            version: 1,
+            createdAt: Date.now(),
+            oldIdentity,
+            oldOwnership,
+            newIdentity,
+            newOwnership
+        });
+
+        try {
+            this._writeFile(IDENTITY_FILE, newIdentity);
+            this._writeFile(OWNERSHIP_FILE, newOwnership);
+            await this._importIdentity(newIdentity);
+            this.ownership = nextOwnership;
+            fs.rmSync(path.join(this.dir, ROTATION_JOURNAL_FILE), { force: true });
+        } catch (error) {
+            this._writeFile(IDENTITY_FILE, oldIdentity);
+            this._writeFile(OWNERSHIP_FILE, oldOwnership);
+            await this._importIdentity(oldIdentity);
+            this.ownership = cloneJson(oldOwnership);
+            delete this.ownership.version;
+            fs.rmSync(path.join(this.dir, ROTATION_JOURNAL_FILE), { force: true });
+            throw error;
+        }
         return { rotation, signature, newServerPublicKey: newKey };
     }
 
@@ -669,11 +789,16 @@ export class ServerIdentityService {
     // Loses the private key and every claim on purpose. Peers must see a
     // brand-new untrusted server afterwards; nothing chains old to new.
     async reset() {
-        for (const name of [IDENTITY_FILE, OWNERSHIP_FILE, INVITES_FILE]) {
+        for (const name of [
+            IDENTITY_FILE, OWNERSHIP_FILE, INVITES_FILE, TRUST_FILE, ROTATION_JOURNAL_FILE
+        ]) {
             try { fs.rmSync(path.join(this.dir, name), { force: true }); } catch { /* best effort */ }
         }
         this.ownership = { record: null, revocation: null, pendingTransfer: null, rotations: [], archive: [] };
         this.invites = [];
+        this.trust = {
+            blockedOwners: [], blockedServers: [], allowedServers: [], trustedServers: []
+        };
         this.challenges.clear();
         await this._generateIdentity();
         return { serverPublicKey: this.publicKeyHex };
@@ -730,29 +855,122 @@ export class ServerIdentityService {
     // the mesh with full peer powers. A key lands here when this machine
     // deliberately trusts that server outbound, or when the peer redeems a
     // pairing invite the operator issued.
-    allowServer(serverPublicKey, { label = null } = {}) {
+    allowServer(serverPublicKey, { label = null, persist = true } = {}) {
         if (!isPublicKeyHex(serverPublicKey)) {
             throw new ServerIdentityError('Invalid server key');
         }
-        if (this.trust.allowedServers.some((entry) => entry.serverPublicKey === serverPublicKey)) {
+        const existing = this.trust.allowedServers.find(
+            (entry) => entry.serverPublicKey === serverPublicKey);
+        if (existing) return this.trust.allowedServers;
+        const previousTrust = persist ? cloneJson(this.trust) : null;
+        try {
+            this.trust.allowedServers = [
+                { serverPublicKey, label, allowedAt: Date.now() },
+                ...this.trust.allowedServers
+            ].slice(0, MAX_ALLOWED_SERVERS);
+            if (persist) this._persistTrust();
             return this.trust.allowedServers;
+        } catch (error) {
+            if (previousTrust) this.trust = previousTrust;
+            throw error;
         }
-        this.trust.allowedServers = [
-            { serverPublicKey, label, allowedAt: Date.now() },
-            ...this.trust.allowedServers
-        ].slice(0, MAX_ALLOWED_SERVERS);
-        this._writeFile(TRUST_FILE, { version: 1, ...this.trust });
-        return this.trust.allowedServers;
+    }
+
+    trustServer(summary, {
+        address = null,
+        label = null,
+        authorizedByPublicKey = null,
+        authorizedByName = null
+    } = {}) {
+        if (!isPublicKeyHex(summary?.serverPublicKey)) {
+            throw new ServerIdentityError('Invalid trusted server identity');
+        }
+        const key = summary.serverPublicKey;
+        const rotations = Array.isArray(summary.rotations) ? summary.rotations : [];
+        const byOldKey = new Map(rotations
+            .filter((entry) => isPublicKeyHex(entry?.oldServerPublicKey)
+                && isPublicKeyHex(entry?.newServerPublicKey))
+            .map((entry) => [entry.oldServerPublicKey, entry.newServerPublicKey]));
+        const predecessorKeys = new Set();
+        for (const trusted of this.trust.trustedServers) {
+            let cursor = trusted.serverPublicKey;
+            let reachesCurrent = false;
+            for (let step = 0; step <= byOldKey.size; step += 1) {
+                const next = byOldKey.get(cursor);
+                if (!next) break;
+                if (next === key) {
+                    reachesCurrent = true;
+                    break;
+                }
+                cursor = next;
+            }
+            if (reachesCurrent) predecessorKeys.add(trusted.serverPublicKey);
+        }
+        const existing = this.trust.trustedServers.find(
+            (entry) => entry.serverPublicKey === key || predecessorKeys.has(entry.serverPublicKey)) || null;
+        const addresses = existing?.addresses ? [...existing.addresses] : [];
+        if (typeof address === 'string' && address.trim()) {
+            const normalized = address.trim().slice(0, 260);
+            const index = addresses.indexOf(normalized);
+            if (index !== -1) addresses.splice(index, 1);
+            addresses.unshift(normalized);
+        }
+        const record = normalizeTrustedServer({
+            serverPublicKey: key,
+            fingerprint: summary.fingerprint || serverKeyFingerprint(key),
+            ownerPublicKey: summary.ownerPublicKey ?? existing?.ownerPublicKey ?? null,
+            generation: Number.isInteger(summary.generation)
+                ? Math.max(summary.generation, existing?.generation ?? summary.generation)
+                : existing?.generation ?? null,
+            label: label || existing?.label || null,
+            addresses: addresses.slice(0, 8),
+            firstTrustedAt: existing?.firstTrustedAt ?? Date.now(),
+            lastConnectedAt: Date.now(),
+            authorizedByPublicKey: isPublicKeyHex(authorizedByPublicKey)
+                ? authorizedByPublicKey
+                : existing?.authorizedByPublicKey ?? null,
+            authorizedByName: authorizedByName || existing?.authorizedByName || null
+        });
+        const previousTrust = cloneJson(this.trust);
+        try {
+            this.trust.trustedServers = [
+                record,
+                ...this.trust.trustedServers.filter((entry) =>
+                    entry.serverPublicKey !== key && !predecessorKeys.has(entry.serverPublicKey))
+            ].slice(0, MAX_TRUSTED_SERVERS);
+            this.trust.allowedServers = this.trust.allowedServers.filter((entry) =>
+                entry.serverPublicKey === key || !predecessorKeys.has(entry.serverPublicKey));
+            this.allowServer(key, { label: label || null, persist: false });
+            this._persistTrust();
+            return cloneJson(record);
+        } catch (error) {
+            this.trust = previousTrust;
+            throw error;
+        }
+    }
+
+    listTrustedServers() {
+        return cloneJson(this.trust.trustedServers);
     }
 
     disallowServer(serverPublicKey) {
-        const before = this.trust.allowedServers.length;
-        this.trust.allowedServers = this.trust.allowedServers.filter(
-            (entry) => entry.serverPublicKey !== serverPublicKey);
-        if (this.trust.allowedServers.length !== before) {
-            this._writeFile(TRUST_FILE, { version: 1, ...this.trust });
+        const previousTrust = cloneJson(this.trust);
+        const allowedBefore = this.trust.allowedServers.length;
+        const trustedBefore = this.trust.trustedServers.length;
+        try {
+            this.trust.allowedServers = this.trust.allowedServers.filter(
+                (entry) => entry.serverPublicKey !== serverPublicKey);
+            this.trust.trustedServers = this.trust.trustedServers.filter(
+                (entry) => entry.serverPublicKey !== serverPublicKey);
+            if (this.trust.allowedServers.length !== allowedBefore
+                || this.trust.trustedServers.length !== trustedBefore) {
+                this._persistTrust();
+            }
+            return this.trust.allowedServers;
+        } catch (error) {
+            this.trust = previousTrust;
+            throw error;
         }
-        return this.trust.allowedServers;
     }
 
     isServerAllowed(serverPublicKey) {
@@ -761,6 +979,7 @@ export class ServerIdentityService {
     }
 
     setBlockedKeys({ blockedOwners, blockedServers }) {
+        const previousTrust = cloneJson(this.trust);
         if (blockedOwners !== undefined) {
             if (!Array.isArray(blockedOwners) || blockedOwners.length > 1000
                 || !blockedOwners.every(isPublicKeyHex)) {
@@ -775,8 +994,13 @@ export class ServerIdentityService {
             }
             this.trust.blockedServers = [...new Set(blockedServers)];
         }
-        this._writeFile(TRUST_FILE, { version: 1, ...this.trust });
-        return this.trust;
+        try {
+            this._persistTrust();
+            return this.trust;
+        } catch (error) {
+            this.trust = previousTrust;
+            throw error;
+        }
     }
 
     isOwnerBlocked(ownerPublicKey) {
@@ -814,7 +1038,8 @@ export class ServerIdentityService {
             rotations: this.ownership.rotations.length,
             blockedOwners: this.trust.blockedOwners.length,
             blockedServers: this.trust.blockedServers.length,
-            allowedServers: this.trust.allowedServers.length
+            allowedServers: this.trust.allowedServers.length,
+            trustedServers: this.listTrustedServers()
         };
     }
 }

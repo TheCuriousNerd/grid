@@ -29,6 +29,9 @@ async function waitFor(predicate, message, timeoutMs = WAIT_TIMEOUT_MS) {
 // exit — the same order test/network-mesh-routing.test.mjs uses.
 async function closeServer(instance) {
     if (!instance?.server) return;
+    for (const socket of instance.wss.clients) {
+        try { socket.terminate(); } catch { /* already closed */ }
+    }
     await new Promise((resolve) => instance.wss.close(resolve));
     await new Promise((resolve) => instance.server.close(resolve));
 }
@@ -368,8 +371,10 @@ test('destructive recovery replaces the identity and keeps no chain to the old o
     const unconfirmed = await post(serverA.port, '/api/server-identity/reset', {});
     assert.equal(unconfirmed.status, 400);
 
+    const shortFingerprint = before.fingerprint.slice(0, 20)
+        .toUpperCase().match(/.{4}/g).join('-');
     const reset = await post(serverA.port, '/api/server-identity/reset', {
-        confirm: 'reset-server-identity'
+        confirm: `RESET ${shortFingerprint}`
     });
     assert.equal(reset.status, 200);
     const after = (await get(serverA.port, '/api/server-identity')).body;
@@ -447,6 +452,7 @@ test('only legitimate mesh frame types reach local renderer clients', async (t) 
         type: 'identify',
         challenge: challengeFrame.payload.challenge,
         at: Date.now(),
+        serverPublicKey: challengeFrame.payload.serverPublicKey,
         payload
     };
     ws.send(JSON.stringify({
@@ -459,15 +465,49 @@ test('only legitimate mesh frame types reach local renderer clients', async (t) 
         }
     }));
     await waitFor(() => received.some((frame) => frame.type === 'welcome'), 'no welcome');
+
+    // A legitimate broadcast is authored by a renderer, not by the remote
+    // server's machine id. Announce one proven remote renderer first so the
+    // provenance guard has a real route to validate.
+    const p2pB = serverB.getP2P();
+    const remoteProfile = await createProfile();
+    const remotePayload = {
+        name: 'Remote Fan',
+        publicKey: remoteProfile.publicKey,
+        discoverable: true
+    };
+    const remoteProofData = {
+        type: 'identify',
+        challenge: 'b'.repeat(64),
+        at: Date.now(),
+        payload: remotePayload
+    };
+    p2pB.broadcastToMesh({
+        type: 'peer-joined',
+        payload: {
+            ...remotePayload,
+            id: 'fan-b-user',
+            proof: {
+                data: remoteProofData,
+                signature: await remoteProfile.sign(remoteProofData),
+                signer: remoteProfile.publicKey
+            }
+        }
+    });
+    await waitFor(
+        () => received.some((frame) => frame.type === 'peer-joined'
+            && frame.payload?.id === 'fan-b-user'),
+        'the proven remote renderer never joined'
+    );
     const before = received.length;
 
     // Inject from the far server, straight onto the mesh socket.
-    const p2pB = serverB.getP2P();
     for (const type of ['identify-challenge', 'welcome', 'invented-type', 'latency-pong']) {
         p2pB.broadcastToMesh({ type, payload: { challenge: 'a'.repeat(64) } });
     }
-    // And one legitimate frame, so the test cannot pass by the link being dead.
-    p2pB.broadcastToMesh({ type: 'broadcast', from: 'fan-b', data: { hello: true } });
+    // And one legitimate frame from the announced renderer, so the test cannot
+    // pass merely because every frame was dropped.
+    p2pB.broadcastToMesh({ type: 'broadcast', from: 'fan-b-user', data: { hello: true } });
 
     await waitFor(
         () => received.slice(before).some((frame) => frame.type === 'broadcast'),
@@ -502,4 +542,32 @@ test('the LAN direct-connection path still works unchanged', async (t) => {
     });
     assert.equal(publicAddress.status, 400);
     assert.match(publicAddress.body.error, /private LAN or Tailscale/);
+});
+
+test('a corrupt identity can be quarantined and recovered from the local API', async (t) => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'grid-corrupt-recovery-'));
+    await fs.mkdir(path.join(dir, 'server_identity'));
+    await fs.writeFile(path.join(dir, 'server_identity', 'identity.json'), '{broken');
+    const previousNoUdp = process.env.GRID_P2P_NO_UDP;
+    process.env.GRID_P2P_NO_UDP = 'true';
+    const started = await startServer(39_000 + (process.pid % 1_000), dir);
+    t.after(async () => {
+        await closeServer(started);
+        await fs.rm(dir, { recursive: true, force: true });
+        if (previousNoUdp === undefined) delete process.env.GRID_P2P_NO_UDP;
+        else process.env.GRID_P2P_NO_UDP = previousNoUdp;
+    });
+
+    const broken = await get(started.port, '/api/server-identity');
+    assert.equal(broken.status, 200);
+    assert.equal(broken.body.unavailable, true);
+    assert.equal(broken.body.recoveryPhrase, 'RESET CORRUPT SERVER IDENTITY');
+
+    const recovered = await post(started.port, '/api/server-identity/recover', {
+        confirm: broken.body.recoveryPhrase
+    });
+    assert.equal(recovered.status, 200);
+    assert.match(recovered.body.serverPublicKey, /^04[0-9a-f]{128}$/);
+    const entries = await fs.readdir(dir);
+    assert.ok(entries.some((name) => name.startsWith('server_identity.corrupt-')));
 });

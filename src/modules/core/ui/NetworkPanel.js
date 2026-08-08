@@ -420,7 +420,7 @@ export class NetworkPanel {
         trustedLabel.textContent = 'Saved servers';
         const trustedDescription = document.createElement('div');
         trustedDescription.className = 'gn-section-description';
-        trustedDescription.textContent = 'Public servers you have trusted, remembered by identity rather than address.';
+        trustedDescription.textContent = 'Servers trusted by this Grid installation, shared by every local profile and remembered by identity.';
         trustedCopy.append(trustedLabel, trustedDescription);
         const trustedCount = document.createElement('span');
         trustedCount.className = 'gn-section-count';
@@ -499,7 +499,7 @@ export class NetworkPanel {
         const accept = document.createElement('button');
         accept.type = 'button';
         accept.className = 'gn-action-button primary gn-server-accept';
-        accept.textContent = 'Connect and save';
+        accept.textContent = 'Connect and trust on this Grid';
         const decline = document.createElement('button');
         decline.type = 'button';
         decline.className = 'gn-action-button gn-server-decline';
@@ -614,7 +614,12 @@ export class NetworkPanel {
                 server.ownerPublicKey
                     ? `Owner ${owner ? `${owner} (${formatOwnerKey(server.ownerPublicKey)})` : formatOwnerKey(server.ownerPublicKey)}`
                     : 'Unclaimed',
-                server.addresses?.length ? `Seen at ${server.addresses.join(', ')}` : null
+                server.addresses?.length ? `Seen at ${server.addresses.join(', ')}` : null,
+                server.authorizedByName
+                    ? `Trusted by ${server.authorizedByName}`
+                    : (server.authorizedByPublicKey
+                        ? `Trusted by ${formatOwnerKey(server.authorizedByPublicKey)}`
+                        : null)
             ].filter(Boolean).join('\n');
             info.append(name, meta);
 
@@ -675,8 +680,8 @@ export class NetworkPanel {
             const forget = document.createElement('button');
             forget.type = 'button';
             forget.className = 'gn-ping-btn gn-trusted-forget';
-            forget.textContent = 'Forget';
-            forget.title = 'Remove this server\'s saved trust';
+            forget.textContent = 'Revoke trust';
+            forget.title = 'Remove this server\'s machine-wide trust and callback permission';
             forget.onclick = async () => {
                 forget.disabled = true;
                 await this.net.forgetTrustedServer?.(server.serverPublicKey);
