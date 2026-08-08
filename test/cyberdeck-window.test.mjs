@@ -68,6 +68,10 @@ import {
     MAXIMIZE_WINDOWS_EDGE_TO_EDGE_SETTING
 } from '../src/modules/core/ui/WindowPreferences.js';
 import {
+    RENDER_QUALITY_SETTING,
+    SHADOW_QUALITY_SETTING
+} from '../src/modules/core/scene/RenderQualityManager.js';
+import {
     MAX_ACTIONS_PER_OWNER,
     ModuleActionsRegistry
 } from '../src/modules/core/ui/ModuleActionsRegistry.js';
@@ -4461,6 +4465,53 @@ test('Cyberdeck Settings persists custom shader consent and flat image/PDF place
         {
             event: 'settings:changed',
             payload: { key: 'spawnImagesAndPdfsFlat', value: true }
+        }
+    ]);
+});
+
+test('Cyberdeck General persists renderer and shadow quality independently', async (t) => {
+    const harness = settingsHarness(t, {
+        settings: {
+            [RENDER_QUALITY_SETTING]: 'balanced',
+            [SHADOW_QUALITY_SETTING]: 'low'
+        }
+    });
+    const pane = createGeneralPane(harness.grid);
+    await pane._ready;
+
+    const selects = pane.querySelectorAll('select');
+    const renderQuality = selects.find(
+        (select) => select.dataset.settingKey === RENDER_QUALITY_SETTING
+    );
+    const shadowQuality = selects.find(
+        (select) => select.dataset.settingKey === SHADOW_QUALITY_SETTING
+    );
+    assert.equal(renderQuality.value, 'balanced');
+    assert.equal(shadowQuality.value, 'low');
+    assert.deepEqual(renderQuality.querySelectorAll('option').map(({ textContent }) => textContent),
+        ['Auto', 'Quality', 'Balanced', 'Performance']);
+    assert.deepEqual(shadowQuality.querySelectorAll('option').map(({ textContent }) => textContent),
+        ['Auto', 'High', 'Medium', 'Low', 'Off']);
+
+    renderQuality.value = 'performance';
+    renderQuality.dispatch('change');
+    await flush();
+    shadowQuality.value = 'high';
+    shadowQuality.dispatch('change');
+    await flush();
+
+    assert.deepEqual(harness.writes, [
+        { key: RENDER_QUALITY_SETTING, value: 'performance' },
+        { key: SHADOW_QUALITY_SETTING, value: 'high' }
+    ]);
+    assert.deepEqual(harness.events, [
+        {
+            event: 'settings:changed',
+            payload: { key: RENDER_QUALITY_SETTING, value: 'performance' }
+        },
+        {
+            event: 'settings:changed',
+            payload: { key: SHADOW_QUALITY_SETTING, value: 'high' }
         }
     ]);
 });
