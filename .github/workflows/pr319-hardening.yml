@@ -4,6 +4,9 @@ on:
   push:
     branches:
       - claude/issue-299-29c4c2
+  pull_request:
+    types: [synchronize]
+    branches: [main]
 
 permissions:
   contents: write
