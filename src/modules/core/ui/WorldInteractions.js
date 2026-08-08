@@ -2,10 +2,6 @@ import * as THREE from 'three';
 import { serializeColor, splitSerializedColor } from '../../../core/color.js';
 import { FlatlandTransformAdapter } from '../../../core/FlatlandPresentation.js';
 import { TransformControls } from 'three/examples/jsm/controls/TransformControls.js';
-import { FBXLoader } from 'three/examples/jsm/loaders/FBXLoader.js';
-import { OBJLoader } from 'three/examples/jsm/loaders/OBJLoader.js';
-import { PLYLoader } from 'three/examples/jsm/loaders/PLYLoader.js';
-import { STLLoader } from 'three/examples/jsm/loaders/STLLoader.js';
 import { UndoHistory } from './UndoHistory.js';
 import { createFileDataView } from './FileDataView.js';
 import { ComponentEditor } from './ComponentEditor.js';
@@ -32,7 +28,11 @@ import {
     keyboardEventTargetsEditableUI,
     keyboardEventTargetsInteractiveUI
 } from '../input/InputController.js';
-import { createModelGLTFLoader } from '../assets/ModelAssetLoader.js';
+import {
+    disposeModelAsset,
+    parseModelAsset,
+    updateModelAssetRuntime
+} from '../assets/ModelAssetLoader.js';
 import { hydrateMarkdownView, isMarkdownFile, renderMarkdown } from './MarkdownRenderer.js';
 import { openOutboundLink } from './OutboundLinks.js';
 import { appendIconLabel, renderIconValue } from './icons/GridIcon.js';
@@ -150,18 +150,13 @@ export function getGoToPose(entity, camera) {
     };
 }
 
-const MODEL_FILE_EXTENSIONS = ['glb', 'gltf', 'obj', 'stl', 'ply', 'fbx'];
-
 // Keep double-click policy independent of the live FileEntity prototype.
 // Existing entities survive core.files hot reloads, so they may still carry
 // methods from the previous class definition until the space is rebuilt.
 export function is3DModelFileEntity(entity) {
     if (entity?.type !== 'core:file') return false;
     if (entity.is3DModelFile?.()) return true;
-    const mime = (entity.data?.mimeType || '').toLowerCase();
-    const name = (entity.data?.name || '').toLowerCase();
-    return MODEL_FILE_EXTENSIONS.some((ext) =>
-        mime.includes(ext) || name.endsWith(`.${ext}`));
+    return is3DModelType(entity.data?.mimeType, entity.data?.name);
 }
 
 export function getDefaultFileDoubleClickAction(entity) {
@@ -6036,42 +6031,10 @@ export class WorldInteractions {
     }
 
     async _parseLocalModelBlob(data, blob) {
-        const name = (data?.name || '').toLowerCase();
-        const mimeType = resolveMimeType(data?.mimeType, data?.name).toLowerCase();
-        const is = (extension) => name.endsWith(`.${extension}`) || mimeType.includes(extension);
-        const meshFromGeometry = (geometry) => {
-            if (!geometry.attributes.normal) geometry.computeVertexNormals();
-            return new THREE.Mesh(geometry, new THREE.MeshStandardMaterial({
-                color: 0xb8bcc8,
-                roughness: 0.6,
-                metalness: 0.2,
-                vertexColors: !!geometry.attributes.color
-            }));
-        };
-
-        if (is('obj')) {
-            return new OBJLoader().parse(await blob.text());
-        }
-        if (is('stl')) {
-            return meshFromGeometry(new STLLoader().parse(await blob.arrayBuffer()));
-        }
-        if (is('ply')) {
-            return meshFromGeometry(new PLYLoader().parse(await blob.arrayBuffer()));
-        }
-        if (is('fbx')) {
-            return new FBXLoader().parse(await blob.arrayBuffer(), '');
-        }
-
-        const url = URL.createObjectURL(blob);
-        try {
-            // The shared factory carries the Draco/KTX2/meshopt decoders so
-            // compressed GLBs open in the viewer like everywhere else.
-            const gltf = await new Promise((resolve, reject) =>
-                createModelGLTFLoader().load(url, resolve, undefined, reject));
-            return gltf.scene;
-        } finally {
-            URL.revokeObjectURL(url);
-        }
+        return parseModelAsset(blob, {
+            name: data?.name,
+            mimeType: data?.mimeType
+        });
     }
 
     async _mountModelViewer(content, entity, blob) {
@@ -6264,6 +6227,7 @@ export class WorldInteractions {
 
         let frame = 0;
         let cleaned = false;
+        let previousFrameTime = null;
         const cleanup = () => {
             if (cleaned) return;
             cleaned = true;
@@ -6272,11 +6236,19 @@ export class WorldInteractions {
             renderer.dispose();
             if (ownsModel) this._disposeModelViewerObject(model);
         };
-        const animate = () => {
+        const animate = (frameTime) => {
             if (!shell.isConnected) {
                 cleanup();
                 return;
             }
+            const currentFrameTime = Number(frameTime);
+            const deltaTime = previousFrameTime === null || !Number.isFinite(currentFrameTime)
+                ? 0
+                : Math.max(0, (currentFrameTime - previousFrameTime) / 1000);
+            previousFrameTime = Number.isFinite(currentFrameTime)
+                ? currentFrameTime
+                : previousFrameTime;
+            updateModelAssetRuntime(model, deltaTime);
             syncViewerOrientation();
             if (autoSpin && !dragging) pivot.rotation.y += 0.003;
             renderer.render(scene, camera);
@@ -6286,15 +6258,7 @@ export class WorldInteractions {
     }
 
     _disposeModelViewerObject(model) {
-        model?.traverse?.((object) => {
-            object.geometry?.dispose?.();
-            const materials = Array.isArray(object.material) ? object.material : [object.material];
-            for (const material of materials) {
-                if (!material) continue;
-                for (const value of Object.values(material)) value?.isTexture && value.dispose?.();
-                material.dispose?.();
-            }
-        });
+        disposeModelAsset(model);
     }
 
     // Render PDF pages onto canvases with pdf.js (dynamically imported so

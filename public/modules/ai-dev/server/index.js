@@ -123,6 +123,7 @@ const WORKSPACE_MIME_TYPES = new Map([
     ['.wasm', 'application/wasm'],
     ['.gltf', 'model/gltf+json'],
     ['.glb', 'model/gltf-binary'],
+    ['.vrm', 'model/gltf-binary'],
     ['.mp3', 'audio/mpeg'],
     ['.wav', 'audio/wav'],
     ['.ogg', 'audio/ogg'],

@@ -81,6 +81,8 @@ test('clipboard MIME names preserve supported media and document extensions', ()
     assert.equal(clipboardExtensionForMimeType('image/svg+xml'), 'svg');
     assert.equal(clipboardExtensionForMimeType('video/quicktime'), 'mov');
     assert.equal(clipboardExtensionForMimeType('model/gltf-binary'), 'glb');
+    assert.equal(clipboardExtensionForMimeType('model/vrm'), 'vrm');
+    assert.equal(clipboardExtensionForMimeType('application/vrm'), 'vrm');
     assert.equal(clipboardExtensionForMimeType('application/pdf'), 'pdf');
     assert.equal(clipboardExtensionForMimeType('application/octet-stream'), 'bin');
 });
