@@ -25,6 +25,8 @@ import {
     collectLocalHttpsNames,
     ensureLocalHttpsIdentity
 } from './local-https.js';
+import { ServerIdentityService } from './server-identity.js';
+import { PublicMeshManager } from './public-mesh.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DATA_DIR_LOCK_FILE = '.grid-server.lock';
@@ -38,7 +40,14 @@ const IDENTIFY_CHALLENGE_BYTES = 32;
 // checked against a challenge we know. The signed `at` stamp bounds how long a
 // captured proof stays replayable instead. Generous enough to absorb clock
 // skew between two machines that never agreed on a clock.
+// Mesh frames a Grid server legitimately originates, and therefore the only
+// types that may be fanned out to local renderer clients. A peer can put any
+// JSON on the wire; a renderer must not be asked to act on frame types no
+// server ever sends.
+const MESH_FANOUT_TYPES = new Set(['peer-joined', 'peer-left', 'broadcast']);
 const RELAYED_PROOF_MAX_AGE_MS = 5 * 60_000;
+const MAX_REMOTE_ROSTER_PER_LINK = 256;
+const MAX_MESH_PROFILE_BYTES = 16 * 1024;
 
 function isHexBytes(value, byteLength) {
     return typeof value === 'string'
@@ -81,29 +90,84 @@ async function verifyProofSignature(proof) {
 // is recomputed here from the relayed proof. Trust on first use is preserved:
 // nothing has to be known about this key in advance, the holder only has to
 // demonstrate possession.
-async function verifyRelayedProof(proof, publicKey, now = Date.now()) {
+export async function verifyRelayedProof(
+    proof,
+    publicKey,
+    { now = Date.now(), expectedServerKey = null, claimedProfile = null } = {}
+) {
     const signedAt = proof?.data?.at;
     if (!isHexBytes(publicKey, 65)
         || proof?.signer !== publicKey
-        // A proof with no timestamp predates this check and cannot be bounded,
-        // so it does not confer verification. Fail closed.
         || !Number.isFinite(signedAt)
-        || Math.abs(now - signedAt) > RELAYED_PROOF_MAX_AGE_MS) {
+        || Math.abs(now - signedAt) > RELAYED_PROOF_MAX_AGE_MS
+        || (expectedServerKey && proof?.data?.serverPublicKey !== expectedServerKey)) {
+        return false;
+    }
+    if (claimedProfile) {
+        const signedProfile = normalizeMeshProfile(proof?.data?.payload);
+        const announcedProfile = normalizeMeshProfile(claimedProfile);
+        if (!signedProfile || !announcedProfile
+            || stableJson(signedProfile) !== stableJson(announcedProfile)) {
+            return false;
+        }
+    }
+    return await verifyProofSignature(proof);
+}
+
+async function verifyIdentifyProof(proof, challenge, payload, serverPublicKey = null) {
+    const signedData = proof?.data;
+    // New proofs bind to this server identity. Missing binding is accepted for
+    // an older local client, but a mismatched binding never is; public relays
+    // require the binding before granting routing power.
+    if (!isHexBytes(challenge, IDENTIFY_CHALLENGE_BYTES)
+        || signedData?.challenge !== challenge
+        || (signedData?.serverPublicKey && signedData.serverPublicKey !== serverPublicKey)
+        || JSON.stringify(signedData.payload) !== JSON.stringify(payload)) {
         return false;
     }
     return await verifyProofSignature(proof);
 }
 
-async function verifyIdentifyProof(proof, challenge, payload) {
-    const signedData = proof?.data;
-    // This connection answered a nonce we issued, so the challenge pins the
-    // proof to this session and no timestamp is needed.
-    if (!isHexBytes(challenge, IDENTIFY_CHALLENGE_BYTES)
-        || signedData?.challenge !== challenge
-        || JSON.stringify(signedData.payload) !== JSON.stringify(payload)) {
-        return false;
+function stableJson(value) {
+    if (Array.isArray(value)) return `[${value.map(stableJson).join(',')}]`;
+    if (value && typeof value === 'object') {
+        return `{${Object.keys(value).sort().map((key) =>
+            `${JSON.stringify(key)}:${stableJson(value[key])}`).join(',')}}`;
     }
-    return await verifyProofSignature(proof);
+    return JSON.stringify(value);
+}
+
+function normalizeMeshProfile(value) {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+    if (typeof value.name !== 'string' || !value.name.trim() || value.name.length > 64) return null;
+    if (!isHexBytes(value.publicKey, 65)) return null;
+    const profile = {
+        name: value.name.trim(),
+        publicKey: value.publicKey,
+        status: typeof value.status === 'string' ? value.status.slice(0, 64) : 'Online',
+        color: typeof value.color === 'string' && /^#[0-9a-f]{6}([0-9a-f]{2})?$/i.test(value.color)
+            ? value.color
+            : '#888888',
+        bio: typeof value.bio === 'string' ? value.bio.slice(0, 200) : '',
+        discoverable: value.discoverable !== false
+    };
+    if (value.avatarDisc && typeof value.avatarDisc === 'object') {
+        try {
+            const serialized = JSON.stringify(value.avatarDisc);
+            if (serialized.length <= 8192) profile.avatarDisc = JSON.parse(serialized);
+        } catch { /* omit malformed avatar metadata */ }
+    }
+    return profile;
+}
+
+function normalizeMeshRosterPayload(value) {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+    if (typeof value.id !== 'string' || !value.id || value.id.length > 128) return null;
+    const profile = normalizeMeshProfile(value);
+    if (!profile) return null;
+    const payload = { id: value.id, ...profile };
+    if (Buffer.byteLength(JSON.stringify(payload), 'utf-8') > MAX_MESH_PROFILE_BYTES) return null;
+    return payload;
 }
 
 function resolveDataDirectory(customDataDir) {
@@ -583,7 +647,30 @@ async function startServerLocked(
     // the guards below, so flipping the switch needs no restart. A missing or
     // unreadable file fails closed to loopback-only.
     const APP_SETTINGS_FILE = path.join(DATA_DIR, 'app_settings.json');
-    const appSettings = { mobileAccess: false, githubToken: null };
+    const appSettings = {
+        mobileAccess: false,
+        githubToken: null,
+        // The explicit opt-in for the public mesh listener. Disabled by
+        // default; GRID_PUBLIC_P2P* environment variables override it for
+        // one session without persisting.
+        publicMesh: { enabled: false, port: 4312, certPath: null, keyPath: null }
+    };
+    const normalizePublicMeshSettings = (value) => {
+        if (!value || typeof value !== 'object') return null;
+        const port = value.port === undefined ? 4312 : Number(value.port);
+        if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
+        const asPath = (candidate) => (
+            typeof candidate === 'string' && candidate.trim() && candidate.length <= 1024
+                ? candidate.trim()
+                : null
+        );
+        return {
+            enabled: value.enabled === true,
+            port,
+            certPath: asPath(value.certPath),
+            keyPath: asPath(value.keyPath)
+        };
+    };
     // A GitHub token is a single secret-shaped line; anything else (objects,
     // whitespace runs, kilobytes of noise) is a mistake, not a token.
     const normalizeGithubToken = (value) => {
@@ -605,6 +692,8 @@ async function startServerLocked(
             const raw = JSON.parse(fs.readFileSync(APP_SETTINGS_FILE, 'utf-8'));
             appSettings.mobileAccess = raw?.mobileAccess === true;
             appSettings.githubToken = normalizeGithubToken(raw?.githubToken);
+            const publicMeshSettings = normalizePublicMeshSettings(raw?.publicMesh);
+            if (publicMeshSettings) appSettings.publicMesh = publicMeshSettings;
         }
     } catch (error) {
         console.warn(`[Grid] Ignoring unreadable app settings: ${error.message}`);
@@ -636,6 +725,23 @@ async function startServerLocked(
         persistAppSettings({ ...appSettings, githubToken: normalizeGithubToken(token) });
     };
     const githubTokenConfigured = () => !!appSettings.githubToken;
+    const setPublicMeshSettings = (settings) => {
+        persistAppSettings({ ...appSettings, publicMesh: settings });
+    };
+    // Environment variables force the listener on for one session (headless
+    // operators); otherwise the persisted app setting decides.
+    const resolvePublicMeshBootConfig = () => {
+        if (process.env.GRID_PUBLIC_P2P === 'true') {
+            const port = Number(process.env.GRID_PUBLIC_P2P_PORT);
+            return {
+                enabled: true,
+                port: Number.isInteger(port) && port >= 1 && port <= 65535 ? port : 4312,
+                certPath: process.env.GRID_PUBLIC_P2P_CERT || null,
+                keyPath: process.env.GRID_PUBLIC_P2P_KEY || null
+            };
+        }
+        return { ...appSettings.publicMesh };
+    };
     if (mobileAccessEnabled()) {
         console.log('[Grid] Mobile access is enabled: LAN/tailnet clients may connect as renderers.');
     }
@@ -832,6 +938,43 @@ async function startServerLocked(
     // from swallowing the private-network probe.
     let machineId = null;
     let p2pManager = null;
+    let serverIdentity = null;
+    let serverIdentityError = null;
+    let publicMesh = null;
+    const ensurePublicMesh = async () => {
+        if (publicMesh || !serverIdentity || !p2pManager) return publicMesh;
+        publicMesh = new PublicMeshManager({
+            identity: serverIdentity,
+            p2p: p2pManager,
+            machineId,
+            serverPort: p2pManager.serverPort,
+            dataDir: DATA_DIR
+        });
+        const meshBootConfig = resolvePublicMeshBootConfig();
+        if (meshBootConfig.enabled) {
+            try {
+                await publicMesh.configure(meshBootConfig);
+            } catch (error) {
+                console.error(`[PublicMesh] Listener failed to start: ${error.message}`);
+            }
+        }
+        return publicMesh;
+    };
+    const challengeLocalProfiles = () => {
+        if (!serverIdentity) return;
+        for (const client of clients.values()) {
+            client.ws.identifyChallenge = crypto.randomBytes(IDENTIFY_CHALLENGE_BYTES).toString('hex');
+            try {
+                client.ws.send(JSON.stringify({
+                    type: 'identify-challenge',
+                    payload: {
+                        challenge: client.ws.identifyChallenge,
+                        serverPublicKey: serverIdentity.publicKeyHex
+                    }
+                }));
+            } catch { /* renderer disconnected */ }
+        }
+    };
     app.get('/api/network/identity', (req, res) => {
         if (!directPeerIdentityRequestAllowed(req)) {
             return res.status(403).json({ error: 'Grid peer identity is private-network only' });
@@ -933,6 +1076,231 @@ async function startServerLocked(
                 : (error?.message || 'Could not connect to that Grid peer');
             console.warn(`[P2P] Direct connection to ${requested.target} failed: ${message}`);
             return res.status(502).json({ error: message });
+        }
+    });
+
+    // ----- Server identity, ownership claims, and the public mesh ----------
+    //
+    // Reads follow the ordinary renderer guard; every mutation uses the
+    // strict host-machine guard, and the destructive/durable ones are
+    // additionally challenge-bound and signature-verified inside
+    // ServerIdentityService. The renderer signs with the unlocked profile's
+    // vault key; only signed artifacts ever reach these routes.
+    const identityMutation = (failure, handler) => async (req, res) => {
+        if (!isHostMachineWriteRequest(req)) {
+            return res.status(403).json({ error: 'Server ownership can only be changed from this machine' });
+        }
+        if (!serverIdentity) {
+            return res.status(503).json({ error: 'Server identity is unavailable' });
+        }
+        try {
+            return res.json(await handler(req));
+        } catch (error) {
+            const status = Number.isInteger(error?.status) ? error.status : 500;
+            return res.status(status).json({ error: error?.message || failure });
+        }
+    };
+
+    app.get('/api/server-identity', (req, res) => {
+        if (!isAuthorizedRendererHttpRequest(req)) {
+            return res.status(403).json({ error: 'Local Grid access only' });
+        }
+        res.set('Cache-Control', 'no-store');
+        const canManage = isHostMachineWriteRequest(req);
+        const publicMeshSettings = {
+            ...appSettings.publicMesh,
+            certPath: canManage ? appSettings.publicMesh.certPath : null,
+            keyPath: canManage ? appSettings.publicMesh.keyPath : null,
+            certificateConfigured: !!(
+                appSettings.publicMesh.certPath && appSettings.publicMesh.keyPath)
+        };
+        if (!serverIdentity) {
+            return res.json({
+                unavailable: true,
+                error: serverIdentityError
+                    ? `Server identity is unavailable: ${serverIdentityError}`
+                    : 'Server identity is unavailable',
+                recoveryPhrase: canManage ? 'RESET CORRUPT SERVER IDENTITY' : null,
+                publicMesh: null,
+                publicMeshSettings,
+                publicMeshEnvForced: process.env.GRID_PUBLIC_P2P === 'true',
+                publicMeshCanManage: canManage
+            });
+        }
+        return res.json({
+            ...serverIdentity.describe(),
+            publicMesh: publicMesh ? publicMesh.status() : null,
+            publicMeshSettings,
+            publicMeshEnvForced: process.env.GRID_PUBLIC_P2P === 'true',
+            publicMeshCanManage: canManage
+        });
+    });
+    app.post('/api/server-identity/recover', async (req, res) => {
+        if (!isHostMachineWriteRequest(req)) {
+            return res.status(403).json({ error: 'Server identity recovery can only run on this machine' });
+        }
+        if (serverIdentity) {
+            return res.status(409).json({ error: 'The server identity is healthy; use the normal reset action' });
+        }
+        if (req.body?.confirm !== 'RESET CORRUPT SERVER IDENTITY') {
+            return res.status(400).json({ error: 'Type "RESET CORRUPT SERVER IDENTITY" to recover' });
+        }
+        const identityDir = path.join(DATA_DIR, 'server_identity');
+        const quarantine = path.join(DATA_DIR, `server_identity.corrupt-${Date.now()}`);
+        let moved = false;
+        try {
+            if (fs.existsSync(identityDir)) {
+                fs.renameSync(identityDir, quarantine);
+                moved = true;
+            }
+            serverIdentity = await ServerIdentityService.load(DATA_DIR, { machineId });
+            serverIdentityError = null;
+            await ensurePublicMesh();
+            challengeLocalProfiles();
+            console.warn(`[Identity] Quarantined the damaged identity as ${path.basename(quarantine)}`);
+            return res.json({
+                recovered: true,
+                quarantined: moved ? path.basename(quarantine) : null,
+                ...serverIdentity.describe(),
+                publicMesh: publicMesh ? publicMesh.status() : null
+            });
+        } catch (error) {
+            serverIdentity = null;
+            serverIdentityError = error.message;
+            try { fs.rmSync(identityDir, { recursive: true, force: true }); } catch { /* best effort */ }
+            if (moved) {
+                try { fs.renameSync(quarantine, identityDir); } catch { /* preserve quarantine */ }
+            }
+            return res.status(500).json({ error: `Could not recover the server identity: ${error.message}` });
+        }
+    });
+
+    app.post('/api/server-identity/challenge', identityMutation('Could not issue a challenge', async () => ({
+        challenge: serverIdentity.issueChallenge(),
+        serverPublicKey: serverIdentity.publicKeyHex
+    })));
+    app.post('/api/server-identity/claim', identityMutation('Could not claim this server', async (req) => ({
+        record: await serverIdentity.applyClaim(req.body || {})
+    })));
+    app.post('/api/server-identity/refresh', identityMutation('Could not refresh the claim', async (req) => ({
+        record: await serverIdentity.applyClaim(req.body || {}, { action: 'refresh' })
+    })));
+    app.post('/api/server-identity/transfer', identityMutation('Could not start the transfer', async (req) => ({
+        pendingTransfer: await serverIdentity.beginTransfer(req.body || {})
+    })));
+    app.post('/api/server-identity/transfer-accept', identityMutation('Could not accept the transfer', async (req) => ({
+        record: await serverIdentity.acceptTransfer(req.body || {})
+    })));
+    app.post('/api/server-identity/transfer-cancel', identityMutation(
+        'Could not cancel the transfer', async (req) => {
+            await serverIdentity.cancelTransfer(req.body || {});
+            return { pendingTransfer: null };
+        }
+    ));
+    app.post('/api/server-identity/revoke', identityMutation('Could not revoke the claim', async (req) => {
+        const revocation = await serverIdentity.revoke(req.body || {});
+        return { revocation };
+    }));
+    app.post('/api/server-identity/rotate', identityMutation('Could not rotate the server identity', async (req) => {
+        const rotation = await serverIdentity.rotate(req.body || {});
+        challengeLocalProfiles();
+        return rotation;
+    }));
+    app.post('/api/server-identity/reset', identityMutation('Could not reset the server identity', async (req) => {
+        // Destructive recovery: an explicit confirmation phrase stands in
+        // for a signature, because this path exists precisely for the case
+        // where the owner's identity is lost.
+        const shortFingerprint = serverIdentity.fingerprint.slice(0, 20)
+            .toUpperCase().match(/.{4}/g).join('-');
+        const expected = `RESET ${shortFingerprint}`;
+        if (req.body?.confirm !== expected) {
+            const error = new Error(`Type "${expected}" to reset this server identity`);
+            error.status = 400;
+            throw error;
+        }
+        const result = await serverIdentity.reset();
+        publicMesh?.dropAuthenticatedPeers();
+        challengeLocalProfiles();
+        console.warn('[Identity] Server identity was destructively reset');
+        return result;
+    }));
+    app.post('/api/server-identity/invite', identityMutation('Could not create a pairing invite', async () => (
+        serverIdentity.createInvite()
+    )));
+    app.post('/api/server-identity/trust', identityMutation('Could not update the block lists', async (req) => {
+        const trust = serverIdentity.setBlockedKeys(req.body || {});
+        // Forgetting a server has to withdraw its standing permission to call
+        // in, not just the renderer's own pin — otherwise "forget" leaves the
+        // server able to reconnect inbound forever.
+        const disallow = req.body?.disallowServers;
+        if (disallow !== undefined) {
+            if (!Array.isArray(disallow) || disallow.length > 1000) {
+                const error = new Error('disallowServers must be an array of server keys');
+                error.status = 400;
+                throw error;
+            }
+            for (const key of disallow) serverIdentity.disallowServer(key);
+        }
+        publicMesh?.enforceBlocks();
+        return { trust: serverIdentity.trust };
+    }));
+
+    // Authenticated public connections. The handshake and its verification
+    // run here; the renderer applies trust policy (friend keys, pins,
+    // first-connection confirmation) and then completes or declines the
+    // pending admission.
+    app.post('/api/network/public-connect', async (req, res) => {
+        if (!isHostMachineWriteRequest(req)) {
+            return res.status(403).json({ error: 'Public peer connections can only be started from this machine' });
+        }
+        if (!publicMesh || !serverIdentity) {
+            return res.status(503).json({ error: 'Public peer networking is unavailable' });
+        }
+        const inviteToken = typeof req.body?.inviteToken === 'string'
+            && req.body.inviteToken.length >= 16 && req.body.inviteToken.length <= 128
+            ? req.body.inviteToken
+            : null;
+        const expectedFingerprint = typeof req.body?.fingerprint === 'string'
+            && /^[0-9a-f]{64}$/.test(req.body.fingerprint)
+            ? req.body.fingerprint
+            : null;
+        try {
+            const result = await publicMesh.connect(req.body?.address, {
+                inviteToken,
+                expectedFingerprint
+            });
+            return res.json(result);
+        } catch (error) {
+            const status = Number.isInteger(error?.status) ? error.status : 502;
+            return res.status(status).json({
+                error: error?.message || 'Could not connect to that Grid server',
+                code: error?.code ?? null
+            });
+        }
+    });
+    app.post('/api/network/public-connect/complete', async (req, res) => {
+        if (!isHostMachineWriteRequest(req)) {
+            return res.status(403).json({ error: 'Public peer connections can only be completed from this machine' });
+        }
+        if (!publicMesh) {
+            return res.status(503).json({ error: 'Public peer networking is unavailable' });
+        }
+        const token = req.body?.pending;
+        if (typeof token !== 'string' || !/^[0-9a-f]{32}$/.test(token)) {
+            return res.status(400).json({ error: 'Provide the pending connection token' });
+        }
+        try {
+            return res.json(publicMesh.complete(token, req.body?.accept === true, {
+                authorizedByPublicKey: typeof req.body?.authorizedByPublicKey === 'string'
+                    ? req.body.authorizedByPublicKey.toLowerCase()
+                    : null,
+                authorizedByName: typeof req.body?.authorizedByName === 'string'
+                    ? req.body.authorizedByName
+                    : null
+            }));
+        } catch (error) {
+            const status = Number.isInteger(error?.status) ? error.status : 500;
+            return res.status(status).json({ error: error?.message || 'Could not complete the connection' });
         }
     });
 
@@ -1060,7 +1428,17 @@ async function startServerLocked(
             mobileAccess: mobileAccessEnabled(),
             // Presence only — the token itself is never readable over HTTP.
             githubTokenConfigured: githubTokenConfigured(),
-            localHttps
+            localHttps,
+            publicMesh: {
+                ...appSettings.publicMesh,
+                certPath: isHostMachineWriteRequest(req) ? appSettings.publicMesh.certPath : null,
+                keyPath: isHostMachineWriteRequest(req) ? appSettings.publicMesh.keyPath : null,
+                certificateConfigured: !!(
+                    appSettings.publicMesh.certPath && appSettings.publicMesh.keyPath),
+                canManage: isHostMachineWriteRequest(req),
+                envForced: process.env.GRID_PUBLIC_P2P === 'true',
+                listener: publicMesh ? publicMesh.status() : null
+            }
         });
     });
     app.get('/api/local-https-ca.cer', (req, res) => {
@@ -1078,14 +1456,42 @@ async function startServerLocked(
         });
         return res.send(localHttpsState.material.caDer);
     });
-    app.put('/api/app-settings', (req, res) => {
+    app.put('/api/app-settings', async (req, res) => {
         if (!isHostMachineWriteRequest(req)) {
             return res.status(403).json({ error: 'App settings can only be changed on this machine' });
         }
         const hasMobileAccess = req.body?.mobileAccess !== undefined;
         const hasGithubToken = Object.prototype.hasOwnProperty.call(req.body || {}, 'githubToken');
-        if (!hasMobileAccess && !hasGithubToken) {
-            return res.status(400).json({ error: 'Provide mobileAccess and/or githubToken' });
+        const hasPublicMesh = Object.prototype.hasOwnProperty.call(req.body || {}, 'publicMesh');
+        if (!hasMobileAccess && !hasGithubToken && !hasPublicMesh) {
+            return res.status(400).json({ error: 'Provide mobileAccess, githubToken, and/or publicMesh' });
+        }
+        let nextPublicMesh = null;
+        const previousPublicMesh = { ...appSettings.publicMesh };
+        if (hasPublicMesh) {
+            nextPublicMesh = normalizePublicMeshSettings(req.body.publicMesh);
+            if (!nextPublicMesh) {
+                return res.status(400).json({ error: 'publicMesh must carry enabled, a valid port, and optional certPath/keyPath' });
+            }
+        }
+        // Unlike the pure switches above, the listener is applied BEFORE the
+        // setting persists: a certificate path that cannot load should fail
+        // this request, not persist as enabled-but-broken for the next boot.
+        if (nextPublicMesh) {
+            if (publicMesh) {
+                try {
+                    await publicMesh.configure(nextPublicMesh);
+                } catch (error) {
+                    return res.status(error?.status ?? 500).json({
+                        error: `Could not apply the public mesh settings: ${error.message}`
+                    });
+                }
+            } else if (nextPublicMesh.enabled) {
+                const reason = process.env.GRID_DISABLE_P2P === 'true'
+                    ? 'peer networking is disabled (GRID_DISABLE_P2P)'
+                    : 'peer networking is still starting';
+                return res.status(503).json({ error: `Cannot enable the public mesh: ${reason}` });
+            }
         }
         if (hasMobileAccess && typeof req.body.mobileAccess !== 'boolean') {
             return res.status(400).json({ error: 'mobileAccess must be a boolean' });
@@ -1099,7 +1505,13 @@ async function startServerLocked(
         try {
             if (hasMobileAccess) setMobileAccess(req.body.mobileAccess);
             if (hasGithubToken) setGithubToken(req.body.githubToken);
+            if (nextPublicMesh) setPublicMeshSettings(nextPublicMesh);
         } catch (error) {
+            if (nextPublicMesh && publicMesh) {
+                try { await publicMesh.configure(previousPublicMesh); } catch (rollbackError) {
+                    console.error(`[PublicMesh] Could not restore settings after persistence failed: ${rollbackError.message}`);
+                }
+            }
             return res.status(500).json({ error: `Could not persist app settings: ${error.message}` });
         }
         if (hasMobileAccess) {
@@ -1109,9 +1521,17 @@ async function startServerLocked(
             // The value never reaches the log; only the transition does.
             console.log(`[Grid] Self-update GitHub token ${githubTokenConfigured() ? 'stored' : 'cleared'}`);
         }
+        if (nextPublicMesh) {
+            console.log(`[Grid] Public mesh ${nextPublicMesh.enabled ? `enabled on port ${nextPublicMesh.port}` : 'disabled'} from settings`);
+        }
         return res.json({
             mobileAccess: mobileAccessEnabled(),
-            githubTokenConfigured: githubTokenConfigured()
+            githubTokenConfigured: githubTokenConfigured(),
+            publicMesh: {
+                ...appSettings.publicMesh,
+                envForced: process.env.GRID_PUBLIC_P2P === 'true',
+                listener: publicMesh ? publicMesh.status() : null
+            }
         });
     });
 
@@ -4209,9 +4629,42 @@ async function startServerLocked(
     }
     console.log(`Machine ID: ${machineId}`);
 
+    // The machine id above is a routing label. The server's cryptographic
+    // identity — the key the public mesh authenticates and ownership claims
+    // bind to — is separate and lives under server_identity/. Failure to
+    // load it disables ownership and the public mesh, never the LAN server.
+    try {
+        serverIdentity = await ServerIdentityService.load(DATA_DIR, { machineId });
+        console.log(`[Identity] Server identity ${serverIdentity.fingerprint.slice(0, 16)}…`);
+    } catch (error) {
+        // The LAN server keeps running: a damaged identity file is no reason
+        // to take away local Grid. But a silently degraded server is its own
+        // failure — public peers simply cannot connect and nothing says why —
+        // so the reason is kept and reported through /api/server-identity
+        // rather than living only in a startup log line.
+        serverIdentityError = error.message;
+        console.error(`[Identity] Server identity unavailable: ${error.message}`);
+        console.error('[Identity] Ownership and public peer connections are disabled until this is resolved.');
+    }
+
     let shuttingDown = false;
+    // The public mesh owns a listening socket and outbound TLS sockets, so
+    // its teardown is awaited like an add-on's rather than fired and
+    // forgotten: an unclosed listener keeps the process alive after
+    // server.close() reports done.
+    let publicMeshShutdown = null;
+    const stopPublicMesh = () => {
+        if (!publicMesh) return Promise.resolve();
+        if (!publicMeshShutdown) {
+            publicMeshShutdown = Promise.resolve()
+                .then(() => publicMesh.stop())
+                .catch((error) => console.warn('[PublicMesh] Shutdown failed:', error.message));
+        }
+        return publicMeshShutdown;
+    };
     const stopP2P = () => {
         shuttingDown = true;
+        void stopPublicMesh();
         try { p2pManager?.stop?.(); } catch (error) {
             console.warn('[P2P] Shutdown failed:', error.message);
         }
@@ -4230,11 +4683,29 @@ async function startServerLocked(
     // late-joining clients see cross-server peers. Each entry remembers which
     // mesh link it came from so the roster can be cleaned when that link dies.
     const remotePeers = new Map(); // peerId -> { payload, via, seenAt }
-    const describeClient = (client) => ({
-        ...client.user,
-        id: client.id,
-        publicKeyVerified: client.publicKeyVerified === true
-    });
+    const remotePeerCounts = new Map(); // mesh peer id -> roster entries
+    const describeClient = (client) => {
+        const normalized = normalizeMeshRosterPayload({
+            id: client.id,
+            name: client.user?.name || 'Unknown',
+            publicKey: client.user?.publicKey || null,
+            status: client.user?.status,
+            color: client.user?.color,
+            bio: client.user?.bio,
+            avatarDisc: client.user?.avatarDisc,
+            discoverable: client.discoverable
+        }) || {
+            id: client.id,
+            name: 'Unknown',
+            publicKey: null,
+            status: 'Online',
+            color: '#888888',
+            bio: '',
+            discoverable: client.discoverable !== false
+        };
+        normalized.publicKeyVerified = client.publicKeyVerified === true;
+        return normalized;
+    };
 
     // The mesh variant carries the proof itself, because the receiving server
     // cannot take our word for `publicKeyVerified` — it has no way to know we
@@ -4291,9 +4762,25 @@ async function startServerLocked(
         if (addonHost.handleUpgrade(request, socket, head)) return;
         const isP2P = request.headers['x-grid-p2p'] === 'true';
 
-        // Mesh links come from LAN peers and carry a header no browser can
-        // set, so they are gated by that header alone and keep their existing
-        // reach. Everything else is a renderer socket and belongs to this
+        // Mesh links on THIS port carry a header no browser can set, and that
+        // header is their whole admission — there is no cryptography on this
+        // path. That is acceptable only because the peers it serves are
+        // private by construction: LAN discovery, Tailscale (CGNAT/ULA), and
+        // the direct-connection path, which refuses anything but a private
+        // address. So the address is checked here too.
+        //
+        // Without this, an Internet host could join the server mesh with one
+        // header and no proof — and since exposing a Grid server is now a
+        // documented thing to do, that port is reachable. Public peers have
+        // their own listener, which authenticates them cryptographically
+        // before they reach P2PManager; they never arrive here.
+        const peerAddress = request.socket.remoteAddress;
+        if (isP2P && !isLoopbackAddress(peerAddress) && !isPrivateNetworkAddress(peerAddress)) {
+            socket.destroy();
+            return;
+        }
+
+        // Everything else is a renderer socket and belongs to this
         // machine: a page on the public web (or on the LAN) must not be able
         // to upgrade here, get a welcome frame, and then ride `broadcast` and
         // `broadcastToMesh`.
@@ -4436,7 +4923,7 @@ async function startServerLocked(
                     stopP2P();
                     stopReferenceState();
                     flushPartialCheckpoints();
-                    void addonHost.close().finally(() => {
+                    void Promise.all([addonHost.close(), stopPublicMesh()]).finally(() => {
                         // Add-ons may own child processes and private state in
                         // the same data directory. Do not release the lock
                         // until their async shutdown is actually complete.
@@ -4454,6 +4941,7 @@ async function startServerLocked(
                     if (!gracefulClose) {
                         gracefulClose = (async () => {
                             await addonHost.close();
+                            await stopPublicMesh();
                             if (localHttpsState.server?.listening) {
                                 await new Promise((resolveHttps, rejectHttps) => {
                                     localHttpsState.server.close((error) =>
@@ -4498,18 +4986,26 @@ async function startServerLocked(
                             // between roster discovery and delivery.
                             if ((msg.type === 'direct-message' || msg.type === 'ping')
                                 && (msg.targetId || msg.targetPublicKey)) {
+                                const sender = typeof msg.from === 'string'
+                                    ? remotePeers.get(msg.from)
+                                    : null;
+                                // The link that owns the sender's roster route
+                                // is the only link allowed to speak as it.
+                                if (!sender || sender.via !== info?.peerId) return;
+                                if (msg.fromPublicKey
+                                    && msg.fromPublicKey !== sender.payload.publicKey) return;
                                 const target = findLocalTarget(msg.targetId, msg.targetPublicKey);
                                 if (target) {
                                     target.ws.send(JSON.stringify(msg.type === 'ping'
                                         ? {
                                             type: 'ping',
-                                            from: msg.from,
-                                            fromName: msg.fromName,
-                                            fromPublicKey: msg.fromPublicKey
+                                            from: sender.payload.id,
+                                            fromName: sender.payload.name,
+                                            fromPublicKey: sender.payload.publicKey
                                         }
                                         : {
                                             type: 'direct-message',
-                                            from: msg.from,
+                                            from: sender.payload.id,
                                             data: msg.data
                                         }));
                                 }
@@ -4539,11 +5035,29 @@ async function startServerLocked(
                                 // host. Recompute the one field that grants
                                 // routing power, then drop the proof so it is
                                 // neither stored nor forwarded any further.
-                                const { proof, ...payload } = msg.payload;
+                                const { proof, ...rawPayload } = msg.payload;
+                                const payload = normalizeMeshRosterPayload(rawPayload);
+                                if (!payload) return;
                                 payload.publicKeyVerified = await verifyRelayedProof(
                                     proof,
-                                    payload.publicKey
+                                    payload.publicKey,
+                                    {
+                                        expectedServerKey: info?.publicTransport === true
+                                            ? info?.serverPublicKey
+                                            : null,
+                                        claimedProfile: payload
+                                    }
                                 );
+                                // A public server is authenticated, so a user it
+                                // routes must present a fresh profile proof bound
+                                // to that exact server identity. Otherwise a peer
+                                // could replay a captured proof through itself.
+                                if (info?.publicTransport === true && !payload.publicKeyVerified) return;
+                                if (!held) {
+                                    const count = remotePeerCounts.get(info?.peerId) ?? 0;
+                                    if (count >= MAX_REMOTE_ROSTER_PER_LINK) return;
+                                    remotePeerCounts.set(info?.peerId, count + 1);
+                                }
                                 msg.payload = payload;
 
                                 remotePeers.set(payload.id, {
@@ -4552,8 +5066,41 @@ async function startServerLocked(
                                     seenAt: Date.now()
                                 });
                             } else if (msg.type === 'peer-left' && msg.payload?.id) {
+                                const held = remotePeers.get(msg.payload.id);
+                                if (!held || held.via !== info?.peerId) return;
                                 remotePeers.delete(msg.payload.id);
+                                remotePeerCounts.set(
+                                    held.via,
+                                    Math.max(0, (remotePeerCounts.get(held.via) ?? 1) - 1)
+                                );
+                                msg.payload = { id: msg.payload.id };
                             }
+
+                            if (msg.type === 'broadcast') {
+                                const sender = typeof msg.from === 'string'
+                                    ? remotePeers.get(msg.from)
+                                    : null;
+                                if (!sender || sender.via !== info?.peerId) return;
+                                msg.from = sender.payload.id;
+                            }
+
+                            // Only frame types a Grid server legitimately puts
+                            // on the mesh reach local renderers. Without this
+                            // allow-list, ANY type a peer invents is fanned
+                            // out verbatim — and a renderer acts on some of
+                            // them. `identify-challenge` is the sharp example:
+                            // a client receiving one re-signs against the
+                            // attacker's challenge, and the server then drops
+                            // that client's verified status and re-announces
+                            // the downgrade to the whole mesh. One frame
+                            // would strip key verification from every local
+                            // user.
+                            //
+                            // The legitimate set is exactly these three:
+                            // targeted `direct-message`/`ping` return earlier,
+                            // and every server-originated mesh frame is a
+                            // peer-joined, a peer-left, or a broadcast.
+                            if (!MESH_FANOUT_TYPES.has(msg.type)) return;
 
                             // Broadcast to LOCAL clients only
                             connectionBroadcast(msg, null, true);
@@ -4566,11 +5113,16 @@ async function startServerLocked(
                             for (const [id, entry] of remotePeers) {
                                 if (entry.via !== peerId) continue;
                                 remotePeers.delete(id);
+                                remotePeerCounts.set(
+                                    peerId,
+                                    Math.max(0, (remotePeerCounts.get(peerId) ?? 1) - 1)
+                                );
                                 connectionBroadcast({
                                     type: 'peer-left',
                                     payload: { id }
                                 }, null, true);
                             }
+                            remotePeerCounts.delete(peerId);
                         });
 
                         p2pManager.on('peer-connected', () => {
@@ -4591,6 +5143,10 @@ async function startServerLocked(
                             console.error('[P2P] Failed to initialize:', error);
                             stopP2P();
                         });
+
+                        // The public mesh needs both the identity service and
+                        // the peer table; it stays dormant unless configured.
+                        if (serverIdentity) void ensurePublicMesh();
                         if (shuttingDown) stopP2P();
                     }).catch((error) => {
                         console.error('[P2P] Failed to start:', error);
@@ -4608,6 +5164,8 @@ async function startServerLocked(
                     httpsCaFingerprint: localHttpsState.material?.caFingerprint || null,
                     wss,
                     getP2P: () => p2pManager,
+                    getServerIdentity: () => serverIdentity,
+                    getPublicMesh: () => publicMesh,
                     addonHost,
                     createFileReferenceToken,
                     startMissingFileSearch,
@@ -4659,7 +5217,8 @@ async function startServerLocked(
                     const publicKeyVerified = await verifyIdentifyProof(
                         msg.proof,
                         ws.identifyChallenge,
-                        msg.payload
+                        msg.payload,
+                        serverIdentity?.publicKeyHex ?? null
                     );
                     const user = { ...msg.payload };
                     delete user.publicKeyVerified;
@@ -4937,7 +5496,10 @@ async function startServerLocked(
         ws.identifyChallenge = crypto.randomBytes(IDENTIFY_CHALLENGE_BYTES).toString('hex');
         ws.send(JSON.stringify({
             type: 'identify-challenge',
-            payload: { challenge: ws.identifyChallenge }
+            payload: {
+                challenge: ws.identifyChallenge,
+                serverPublicKey: serverIdentity?.publicKeyHex ?? null
+            }
         }));
     });
 

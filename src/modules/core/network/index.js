@@ -1,6 +1,10 @@
 import { NetworkManager } from './NetworkManager.js';
 import { RoomChatManager } from './RoomChatManager.js';
 import { resolveUserTarget } from '../console/CommandUtils.js';
+import {
+    SERVER_IDENTITY_SETTINGS_STYLES,
+    ServerIdentitySettings
+} from '../ui/ServerIdentitySettings.js';
 
 const CONSOLE_COLORS = {
     info: '#67d8ef',
@@ -228,9 +232,30 @@ export function registerNetworkConsoleCommands(module, ctx = null) {
     return true;
 }
 
+// Bind every api method to the module object.
+//
+// Each api method reaches the module's own state (`this.manager`,
+// `this.chat`), but a caller invokes them as `network.api.foo()`, where
+// `this` is the api object — which has neither. So they must be bound, and
+// this does it by iteration rather than from a hand-maintained list.
+//
+// The list is what made this worth extracting: it had to be extended for
+// every new method and silently did not have to be. Seventeen methods were
+// added across two features without being added to it, and each one threw
+// the moment anything called it through `core.network.api`. It went unseen
+// because the Network panel holds the NetworkManager directly and never
+// goes through the api, while the Cyberdeck settings surface does.
+export function bindNetworkApi(module) {
+    for (const [name, value] of Object.entries(module.api)) {
+        if (typeof value === 'function') module.api[name] = value.bind(module);
+    }
+    return module.api;
+}
+
 export default {
     async onLoad(grid, ctx) {
         this.grid = grid;
+        this.ctx = ctx;
         console.log('core.network loading...');
 
         this.manager = new NetworkManager(grid);
@@ -249,49 +274,9 @@ export default {
 
         await this.manager.init();
 
-        // Bind all API methods BEFORE initializing ChatManager
-        // This ensures ChatManager can properly attach event listeners
-        this.api.toggle = this.api.toggle.bind(this);
-        this.api.getPeers = this.api.getPeers.bind(this);
-        this.api.getConnectionStatus = this.api.getConnectionStatus.bind(this);
-        this.api.pingPeer = this.api.pingPeer.bind(this);
-        this.api.getDiscoverable = this.api.getDiscoverable.bind(this);
-        this.api.setDiscoverable = this.api.setDiscoverable.bind(this);
-        this.api.getClientId = this.api.getClientId.bind(this);
-        this.api.on = this.api.on.bind(this);
-        this.api.off = this.api.off.bind(this);
-        this.api.sendMessage = this.api.sendMessage.bind(this);
-        this.api.sendSignedToPeer = this.api.sendSignedToPeer.bind(this);
-        this.api.sendSignedToPublicKey = this.api.sendSignedToPublicKey.bind(this);
-        this.api.broadcast = this.api.broadcast.bind(this);
-        this.api.sendSigned = this.api.sendSigned.bind(this);
-        this.api.broadcastSigned = this.api.broadcastSigned.bind(this);
-        this.api.getVerifiedPeers = this.api.getVerifiedPeers.bind(this);
-        this.api.isPeerVerified = this.api.isPeerVerified.bind(this);
-        this.api.sendFriendEvent = this.api.sendFriendEvent.bind(this);
-        this.api.getPeerByPublicKey = this.api.getPeerByPublicKey.bind(this);
-        this.api.getPeerById = this.api.getPeerById.bind(this);
-        this.api.disconnectPeer = this.api.disconnectPeer.bind(this);
-        this.api.getRecentConnections = this.api.getRecentConnections.bind(this);
-        this.api.buildPeerContextMenu = this.api.buildPeerContextMenu.bind(this);
-        this.api.getChatManager = this.api.getChatManager.bind(this);
-        this.api.getCollabChatManager = this.api.getCollabChatManager.bind(this);
-        this.api.sendToPublicKey = this.api.sendToPublicKey.bind(this);
-        this.api.getMetrics = this.api.getMetrics.bind(this);
-        this.api.getDiagnostics = this.api.getDiagnostics.bind(this);
-        this.api.getConnectionInfo = this.api.getConnectionInfo.bind(this);
-        this.api.getLatencyStats = this.api.getLatencyStats.bind(this);
-        this.api.getTrafficStats = this.api.getTrafficStats.bind(this);
-        this.api.resetTraffic = this.api.resetTraffic.bind(this);
-        this.api.probeNow = this.api.probeNow.bind(this);
-        this.api.clearDiagnosticsLog = this.api.clearDiagnosticsLog.bind(this);
-        this.api.getNetworkTime = this.api.getNetworkTime.bind(this);
-        this.api.getNetworkClockId = this.api.getNetworkClockId.bind(this);
-        this.api.getClockDiagnostics = this.api.getClockDiagnostics.bind(this);
-        this.api.retryConnection = this.api.retryConnection.bind(this);
-        this.api.getConnectionHealth = this.api.getConnectionHealth.bind(this);
-        this.api.getPeerQuality = this.api.getPeerQuality.bind(this);
-        this.api.openDiagnostics = this.api.openDiagnostics.bind(this);
+        // Bind the api surface BEFORE initializing ChatManager, so chat can
+        // attach its listeners through the bound surface.
+        bindNetworkApi(this);
 
         registerNetworkConsoleCommands(this, ctx);
 
@@ -306,6 +291,36 @@ export default {
         }
         await this.chat.init();
         this.api.chat = this.chat.getPublicAPI();
+    },
+
+    // core.ui loads after core.network, so the Cyberdeck contribution waits
+    // for onReady. Server identity is machine-wide rather than per profile,
+    // which is why it renders in System rather than Module Settings.
+    onReady(grid) {
+        const scoped = grid || this.grid;
+        const ui = scoped.modules.get('core.ui');
+        if (!ui?.api?.registerSettingsSection) return;
+
+        if (typeof document !== 'undefined' && !document.getElementById('grid-server-identity-styles')) {
+            const style = document.createElement('style');
+            style.id = 'grid-server-identity-styles';
+            style.textContent = SERVER_IDENTITY_SETTINGS_STYLES;
+            document.head.appendChild(style);
+            this.ctx?.use?.(() => style.remove());
+        }
+
+        this.ctx?.use?.(ui.api.registerSettingsSection({
+            id: 'core.network:server-identity',
+            label: 'This Grid server',
+            description: 'Server identity, profile ownership, and public connections',
+            icon: 'grid:network',
+            order: 360,
+            system: true,
+            render: (container) => {
+                const view = new ServerIdentitySettings(scoped);
+                return view.render(container);
+            }
+        }, { owner: scoped.moduleId }));
     },
 
     // Closes the socket without triggering auto-reconnect and stops
@@ -526,6 +541,83 @@ export default {
 
         async connectDirectPeer(address) {
             return await this.manager.connectDirectPeer(address);
+        },
+
+        // Public (Internet-facing) peer connections. The dial and the mutual
+        // signed handshake happen in the backend; this returns either a
+        // completed connection or a trust decision the UI must resolve.
+        async connectPublicPeer(address, options = {}) {
+            return await this.manager.connectPublicPeer(address, options);
+        },
+
+        async completePublicConnection(pending, accept, options = {}) {
+            return await this.manager.completePublicConnection(pending, accept, options);
+        },
+
+        evaluatePublicServer(summary, options = {}) {
+            return this.manager.evaluatePublicServer(summary, options);
+        },
+
+        getTrustedServers() {
+            return this.manager.getTrustedServers();
+        },
+
+        getTrustedServer(serverPublicKey) {
+            return this.manager.getTrustedServer(serverPublicKey);
+        },
+
+        async forgetTrustedServer(serverPublicKey) {
+            return await this.manager.forgetTrustedServer(serverPublicKey);
+        },
+
+        // Machine-local server identity and ownership.
+        async getServerIdentity() {
+            return await this.manager.getServerIdentity();
+        },
+
+        async recoverServerIdentity(confirm) {
+            return await this.manager.recoverServerIdentity(confirm);
+        },
+
+        async claimServer(options = {}) {
+            return await this.manager.claimServer(options);
+        },
+
+        async revokeServerClaim() {
+            return await this.manager.revokeServerClaim();
+        },
+
+        async transferServerOwnership(toOwnerPublicKey) {
+            return await this.manager.transferServerOwnership(toOwnerPublicKey);
+        },
+
+        async acceptServerOwnership(options = {}) {
+            return await this.manager.acceptServerOwnership(options);
+        },
+
+
+        async cancelServerOwnershipTransfer() {
+            return await this.manager.cancelServerOwnershipTransfer();
+        },
+
+        async rotateServerIdentity() {
+            return await this.manager.rotateServerIdentity();
+        },
+
+        async resetServerIdentity(confirm) {
+            return await this.manager.resetServerIdentity(confirm);
+        },
+
+        async createPairingInvite() {
+            return await this.manager.createPairingInvite();
+        },
+
+        async refreshOwnedServerClaim(options = {}) {
+            return await this.manager.refreshOwnedServerClaim(options);
+        },
+
+        async setPublicMeshSettings(settings) {
+            return await this.manager.setPublicMeshSettings(settings);
         },
 
         getConnectionHealth() {

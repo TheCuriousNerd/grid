@@ -426,3 +426,52 @@ test('mesh roster events are applied in the order they arrive', async (t) => {
             'the departed peer must not linger in the roster');
     });
 });
+
+test('one mesh link cannot remove a roster entry owned by another link', async (t) => {
+    await withServer(t, async (started, track) => {
+        const alice = await makeIdentity('Alice');
+        const remote = await makeIdentity('Remote');
+        const client = await connectClient(alice, started.port);
+        track(client.ws);
+        const ownerLink = await connectMeshLink(started.port, {
+            machineId: 'owner-link', meshPort: '9001'
+        });
+        const attackerLink = await connectMeshLink(started.port, {
+            machineId: 'attacker-link', meshPort: '9002'
+        });
+        track(ownerLink.ws);
+        track(attackerLink.ws);
+        const payload = { name: 'Remote', publicKey: remote.publicKey, discoverable: true };
+        ownerLink.ws.send(JSON.stringify({
+            type: 'peer-joined',
+            payload: {
+                ...payload,
+                id: 'owned-route',
+                proof: await remote.sign({
+                    type: 'identify',
+                    challenge: 'cd'.repeat(32),
+                    at: Date.now(),
+                    payload
+                })
+            }
+        }));
+        await waitFor(() => client.messages.find(
+            (m) => m.type === 'peer-joined' && m.payload.id === 'owned-route'),
+        'the owner link never announced its route');
+
+        attackerLink.ws.send(JSON.stringify({
+            type: 'direct-message',
+            from: 'owned-route',
+            targetId: client.id,
+            data: { type: 'spoof', text: 'must not arrive' }
+        }));
+        attackerLink.ws.send(JSON.stringify({
+            type: 'peer-left', payload: { id: 'owned-route' }
+        }));
+        await new Promise((resolve) => setTimeout(resolve, 250));
+        assert.equal(client.messages.some(
+            (m) => m.type === 'direct-message' && m.data?.text === 'must not arrive'), false);
+        assert.equal(client.messages.some(
+            (m) => m.type === 'peer-left' && m.payload.id === 'owned-route'), false);
+    });
+});

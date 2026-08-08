@@ -3,6 +3,10 @@
 /dist-electron
 .DS_Store
 
+# Generated Python bytecode caches.
+__pycache__/
+*.py[cod]
+
 # Per-install runtime data (identity, layer state, permissions, blobs).
 # Never commit: it carries machine/identity-specific state that breaks
 # other installs (e.g. stale layer owners denying access).

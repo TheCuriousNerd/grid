@@ -27,7 +27,8 @@ current source; planned work is kept separate under [What is next?](#what-is-nex
   shared Plaza, configure layer entry and per-object edit/delete access, select a
   starting location/movement mode, and create named world saves. Any user can
   make a save; only the space owner can restore one when it replaces world objects.
-- **Collaborate over a LAN** — discover Grid servers, see colocated presence,
+- **Collaborate directly** — discover Grid servers on a LAN or manually pair with
+  an explicitly exposed server over authenticated TLS, then see colocated presence,
   chat, call with spatial WebRTC audio, and transfer content-addressed files with
   SHA-256 verification and re-seeding.
 - **Use isolated local profiles** — create a passwordless guest or a full profile,
@@ -48,6 +49,7 @@ current source; planned work is kept separate under [What is next?](#what-is-nex
 | Backend | Express 5 + `ws` |
 | Voice | WebRTC, spatial audio, voice activity detection |
 | LAN discovery | UDP broadcast and server mesh |
+| Direct public peers | TLS-only server mesh with profile-owned server identity |
 | Identity | ECDSA signing; Argon2id/AES-256-GCM profile vaults |
 
 WebXR has an initial immersive interaction slice targeting Apple Vision Pro and
@@ -359,6 +361,7 @@ specifications and intentionally describe more than the current runtime.
 | Document | Status | Purpose |
 |---|---|---|
 | [Local Profiles and Data](./docs/PROFILES.md) | Current runtime | Profile vaults, guests, data boundaries, backups, migration, signed chat |
+| [Public Peer Connections](./docs/PUBLIC_PEERS.md) | Current runtime | Internet-facing peer connections: server identity, profile ownership claims, TLS-only transport, trust states, operator setup |
 | [Objects and Components](./docs/OBJECT_COMPONENTS.md) | Current runtime | Object/space components, editor, behaviors, Prefabs, persistence |
 | [Model Graph](./docs/MODEL_GRAPH.md) | Partly implemented | Component-native 3D model import: node addressing, unpack planning, export |
 | [WebXR](./docs/WEBXR.md) | Initial runtime slice | Vision Pro gaze-and-pinch, Quest hands/controllers, session lifecycle, object grabbing, current limits |
@@ -386,7 +389,8 @@ Current high-value gaps include:
   edge cases.
 - Add object confidentiality and file read/download policies beyond the current
   layer-entry and object-mutation controls.
-- Add robust multi-provider transfer failover/resume and cross-network bridging.
+- Add robust multi-provider transfer failover/resume plus relay/NAT-traversal fallback
+  for servers that cannot accept a direct public connection.
 - Split large renderer chunks and continue performance/budget tooling for VFX.
 - Turn external modules into a permission-enforced distribution system; the
   current runtime loader treats installed code as trusted.

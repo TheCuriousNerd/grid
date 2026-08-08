@@ -121,11 +121,30 @@ class FakeElement {
         return this.querySelectorAll(selector)[0] || null;
     }
 
+    // Simple selectors plus descendant combinators ("a b c"), which is what
+    // the panel's own queries and their assertions use. Each step narrows the
+    // search into the previous step's subtree, so document order is
+    // preserved and a node is never returned twice.
     querySelectorAll(selector) {
+        const steps = String(selector).trim().split(/\s+/).filter(Boolean);
+        let scopes = [this];
+        for (const step of steps) {
+            const found = [];
+            for (const scope of scopes) {
+                for (const match of scope._matchDescendants(step)) {
+                    if (!found.includes(match)) found.push(match);
+                }
+            }
+            scopes = found;
+        }
+        return scopes === this ? [] : scopes;
+    }
+
+    _matchDescendants(simpleSelector) {
         const matches = [];
         for (const child of this.children) {
-            if (child.matches(selector)) matches.push(child);
-            matches.push(...child.querySelectorAll(selector));
+            if (child.matches(simpleSelector)) matches.push(child);
+            matches.push(...child._matchDescendants(simpleSelector));
         }
         return matches;
     }
@@ -210,6 +229,16 @@ function createHarness(t, overrides = {}) {
         async connectDirectPeer(address) {
             calls.push(['connect-direct', address]);
             return { connected: true, target: address.includes(':') ? address : `${address}:312` };
+        },
+        trustedServers: [],
+        getTrustedServers() {
+            return this.trustedServers;
+        },
+        async forgetTrustedServer(serverPublicKey) {
+            calls.push(['forget-server', serverPublicKey]);
+            this.trustedServers = this.trustedServers.filter(
+                (entry) => entry.serverPublicKey !== serverPublicKey);
+            return true;
         },
         setDiscoverable: async (value) => {
             net.discoverable = value;
@@ -332,22 +361,194 @@ test('network tabs support standard arrow, Home, and End keyboard navigation', (
 test('Connections tab reports direct connection errors without leaving controls disabled', async (t) => {
     const { panel } = createHarness(t, {
         async connectDirectPeer() {
-            throw new Error('Use a private LAN or Tailscale IP address');
+            throw new Error('The peer refused the connection');
         }
     });
     const root = panel._buildNetworkOptions().content;
     const input = root.querySelector('.gn-direct-address');
     const form = root.querySelector('.gn-direct-form');
     const button = root.querySelector('.gn-direct-connect');
-    input.value = '8.8.8.8';
+    input.value = '192.168.1.42';
 
     await form.onsubmit({ preventDefault() {} });
 
     assert.equal(root.querySelector('.gn-direct-result').textContent,
-        'Use a private LAN or Tailscale IP address');
+        'The peer refused the connection');
     assert.equal(input.disabled, false);
     assert.equal(button.disabled, false);
     assert.equal(button.textContent, 'Connect');
+});
+
+// The routing split: a private literal keeps the plaintext LAN path, and
+// anything an attacker could point at the Internet goes through the
+// authenticated TLS handshake instead.
+test('Connections tab routes hostnames and public IPs to the authenticated public path', async (t) => {
+    const { calls, panel } = createHarness(t, {
+        async connectPublicPeer(address, options) {
+            calls.push(['connect-public', address, options.inviteToken, options.fingerprint]);
+            return {
+                connected: true,
+                target: address,
+                decision: { title: 'Verified server owned by Ada', state: 'verified-friend', canConnect: true }
+            };
+        }
+    });
+    const root = panel._buildNetworkOptions().content;
+    const input = root.querySelector('.gn-direct-address');
+    const form = root.querySelector('.gn-direct-form');
+
+    for (const address of ['grid.example.com:4312', '8.8.8.8', '[2606:4700::1111]:4312']) {
+        input.value = address;
+        await form.onsubmit({ preventDefault() {} });
+    }
+    for (const address of ['192.168.1.42', '10.0.0.5:312', '[fd7a:115c::1]:312', '127.0.0.1']) {
+        input.value = address;
+        await form.onsubmit({ preventDefault() {} });
+    }
+
+    assert.deepEqual(calls.map((entry) => entry.slice(0, 2)), [
+        ['connect-public', 'grid.example.com:4312'],
+        ['connect-public', '8.8.8.8'],
+        ['connect-public', '[2606:4700::1111]:4312'],
+        ['connect-direct', '192.168.1.42'],
+        ['connect-direct', '10.0.0.5:312'],
+        ['connect-direct', '[fd7a:115c::1]:312'],
+        ['connect-direct', '127.0.0.1']
+    ]);
+    assert.equal(root.querySelector('.gn-direct-result').textContent,
+        'Connected to 127.0.0.1:312.');
+});
+
+test('an unrecognized public server waits for explicit confirmation before joining the mesh', async (t) => {
+    const completions = [];
+    const { calls, panel } = createHarness(t, {
+        async connectPublicPeer(address) {
+            calls.push(['connect-public', address]);
+            return {
+                pending: 'token-1',
+                target: address,
+                connected: false,
+                transport: { tls: 'webpki', pinnedAddress: '203.0.113.20' },
+                decision: {
+                    state: 'unclaimed',
+                    title: 'Unrecognized server',
+                    detail: 'Confirm the fingerprint AAAA-BBBB-CCCC-DDDD-EEEE before connecting.',
+                    fingerprint: 'a'.repeat(64),
+                    owner: null,
+                    canConnect: true,
+                    requiresConfirmation: true
+                }
+            };
+        },
+        async completePublicConnection(pending, accept) {
+            completions.push([pending, accept]);
+            return { connected: accept, target: 'grid.example.com:4312' };
+        }
+    });
+    const root = panel._buildNetworkOptions().content;
+    const input = root.querySelector('.gn-direct-address');
+    const form = root.querySelector('.gn-direct-form');
+    input.value = 'grid.example.com:4312';
+    await form.onsubmit({ preventDefault() {} });
+
+    const confirm = root.querySelector('.gn-server-confirm');
+    assert.equal(confirm.hidden, false);
+    assert.match(confirm.querySelector('.gn-server-confirm-detail').textContent, /Confirm the fingerprint/);
+    assert.deepEqual(
+        confirm.querySelectorAll('.gn-server-facts dt').map((node) => node.textContent),
+        ['Server', 'Owner', 'Transport']
+    );
+    assert.deepEqual(completions, [], 'nothing is completed before the user chooses');
+
+    await confirm.querySelector('.gn-server-accept').onclick();
+    assert.deepEqual(completions, [['token-1', true]]);
+    assert.equal(root.querySelector('.gn-direct-result').textContent,
+        'Connected to grid.example.com:4312.');
+    assert.equal(root.querySelector('.gn-server-confirm').hidden, true);
+});
+
+test('a hard-stop trust state offers no way to connect', async (t) => {
+    const { panel } = createHarness(t, {
+        async connectPublicPeer(address) {
+            return {
+                pending: null,
+                closed: true,
+                connected: false,
+                target: address,
+                decision: {
+                    state: 'ownership-changed',
+                    title: 'Ownership changed',
+                    detail: 'Forget the saved server before connecting again.',
+                    fingerprint: 'c'.repeat(64),
+                    owner: `04${'2'.repeat(128)}`,
+                    canConnect: false,
+                    requiresConfirmation: false
+                }
+            };
+        }
+    });
+    const root = panel._buildNetworkOptions().content;
+    const input = root.querySelector('.gn-direct-address');
+    input.value = 'grid.example.com';
+    await root.querySelector('.gn-direct-form').onsubmit({ preventDefault() {} });
+
+    const confirm = root.querySelector('.gn-server-confirm');
+    assert.equal(confirm.hidden, false);
+    assert.equal(confirm.querySelector('.gn-server-accept'), null);
+    assert.equal(root.querySelector('.gn-direct-result').className, 'gn-direct-result error');
+    assert.match(root.querySelector('.gn-direct-result').textContent, /Ownership changed/);
+});
+
+test('a pasted pairing invite carries its token and fingerprint to the backend', async (t) => {
+    const { calls, panel } = createHarness(t, {
+        async connectPublicPeer(address, options) {
+            calls.push(['connect-public', address, options.inviteToken, options.fingerprint]);
+            return { connected: true, target: address, decision: { title: 'Paired with an invite' } };
+        }
+    });
+    const root = panel._buildNetworkOptions().content;
+    const input = root.querySelector('.gn-direct-address');
+    input.value = `grid://connect?host=203.0.113.20&port=4312&key=${'d'.repeat(64)}&token=abcdefghijklmnop`;
+    await root.querySelector('.gn-direct-form').onsubmit({ preventDefault() {} });
+
+    assert.deepEqual(calls, [
+        ['connect-public', '203.0.113.20:4312', 'abcdefghijklmnop', 'd'.repeat(64)]
+    ]);
+});
+
+test('saved servers list their identity and can be forgotten', async (t) => {
+    const { calls, panel } = createHarness(t, {
+        trustedServers: [{
+            serverPublicKey: `04${'a'.repeat(128)}`,
+            fingerprint: 'e'.repeat(64),
+            ownerPublicKey: `04${'1'.repeat(128)}`,
+            generation: 1,
+            addresses: ['grid.example.com:4312'],
+            label: null
+        }]
+    });
+    const root = panel._buildNetworkOptions().content;
+    const rows = root.querySelectorAll('.gn-trusted-list .gn-peer-item');
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].querySelector('.gn-peer-name').textContent, 'grid.example.com:4312');
+    // The fingerprint leads and is never truncated: owner-plus-fingerprint
+    // overflows this row, and the ellipsis used to land mid-fingerprint —
+    // clipping the one value a user would actually compare.
+    assert.equal(rows[0].querySelector('.gn-peer-machine').textContent, 'EEEE-EEEE-EEEE-EEEE-EEEE');
+    assert.match(rows[0].querySelector('.gn-peer-machine').title, /Owner 0411111111…111111/);
+    assert.match(rows[0].querySelector('.gn-peer-machine').title, /Seen at grid\.example\.com:4312/);
+    assert.equal(root.querySelector('.gn-trusted-section .gn-section-count').textContent, '1');
+
+    await rows[0].querySelector('.gn-trusted-forget').onclick();
+    assert.deepEqual(calls, [['forget-server', `04${'a'.repeat(128)}`]]);
+});
+
+test('the saved servers list shows an empty state when nothing is pinned', (t) => {
+    const { panel } = createHarness(t);
+    const root = panel._buildNetworkOptions().content;
+    assert.equal(root.querySelector('.gn-trusted-list .gn-empty-state').textContent,
+        'No saved servers yet.');
+    assert.equal(root.querySelector('.gn-trusted-section .gn-section-count').textContent, '');
 });
 
 test('nearby and recent rosters update in place without losing the shared scroll position', (t) => {
