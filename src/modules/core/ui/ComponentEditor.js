@@ -26,7 +26,7 @@ import {
 } from '../components/ComponentSchema.js';
 import { validateCreatorGraph } from '../components/CreatorRuntimeABI.js';
 import { getEntityDisplayName } from '../console/CommandUtils.js';
-import { describeSourceModelType } from '../files/FileTypeSupport.js';
+import { describeSourceModelType, is3DModelType } from '../files/FileTypeSupport.js';
 import { captureScrollOffsets, focusWithoutScrolling } from './ScrollPreservation.js';
 import { renderIconValue, setGridIcon } from './icons/GridIcon.js';
 
@@ -85,7 +85,6 @@ function actionEditorValueIsComplete(action) {
     return true;
 }
 
-const MODEL_EXTENSIONS = new Set(['glb', 'gltf', 'obj', 'stl', 'ply', 'fbx']);
 const AUDIO_EXTENSIONS = new Set(['mp3', 'wav', 'ogg', 'oga', 'm4a', 'aac', 'flac', 'opus', 'webm']);
 const SCRIPT_EXTENSIONS = new Set(['js', 'mjs', 'cjs', 'ts']);
 const MEDIA_SCREEN_IMAGE_EXTENSIONS = new Set([
@@ -448,7 +447,7 @@ function assetPreviewKind(file) {
     if (mime.startsWith('image/') || MEDIA_SCREEN_IMAGE_EXTENSIONS.has(extension)) return 'image';
     if (mime.startsWith('video/') || MEDIA_SCREEN_VIDEO_EXTENSIONS.has(extension)) return 'video';
     if (mime.startsWith('audio/') || AUDIO_EXTENSIONS.has(extension)) return 'audio';
-    if (MODEL_EXTENSIONS.has(extension)) return 'model';
+    if (is3DModelType(mime, file?.name)) return 'model';
     if (SCRIPT_EXTENSIONS.has(extension)) return 'script';
     if (mime === 'application/pdf' || extension === 'pdf') return 'document';
     return 'file';
@@ -4887,8 +4886,7 @@ export class ComponentEditor {
         const mime = String(file.mimeType || '').toLocaleLowerCase();
         const extension = fileExtension(file.name);
         if (normalized === 'model') {
-            return MODEL_EXTENSIONS.has(extension) ||
-                [...MODEL_EXTENSIONS].some((candidate) => mime.includes(candidate));
+            return is3DModelType(mime, file.name);
         }
         if (normalized === 'audio') {
             return mime.startsWith('audio/') || AUDIO_EXTENSIONS.has(extension);

@@ -5,8 +5,9 @@ import {
     createModelGLTFLoader,
     disposeModelAsset,
     disposeModelAssetInstance,
-    markGltfMaterialConvention,
-    parseModelAsset
+    parseModelAsset,
+    prepareModelGLTF,
+    resolveModelAssetFormat
 } from './ModelAssetLoader.js';
 import { describeModelGraph } from './ModelGraph.js';
 
@@ -76,8 +77,12 @@ export class AssetManager {
     _loadGLTF(url) {
         return new Promise((resolve, reject) => {
             this.gltfLoader.load(url, (gltf) => {
-                markGltfMaterialConvention(gltf?.scene);
-                resolve(gltf);
+                try {
+                    prepareModelGLTF(gltf);
+                    resolve(gltf);
+                } catch (error) {
+                    reject(error);
+                }
             }, undefined, reject);
         });
     }
@@ -143,7 +148,40 @@ export class AssetManager {
      * resources until the final lease is released.
      */
     async acquireModelAsset(assetKey, blob, meta = {}) {
+        // A VRM controller owns exact humanoid, expression, constraint, and
+        // spring-bone nodes. SkeletonUtils can clone its visible scene but
+        // cannot remap that controller onto the cloned bones, so full VRMs use
+        // independent parses while ordinary/static model formats keep the
+        // shared-template cache below.
+        if (resolveModelAssetFormat(blob, meta) === 'vrm') {
+            return this._leaseStandaloneModelAsset(assetKey, blob, meta);
+        }
         return this._leaseModelAsset(assetKey, blob, meta, (source) => cloneModelAsset(source));
+    }
+
+    async _leaseStandaloneModelAsset(assetKey, blob, meta) {
+        if (this.destroyed) throw new Error('AssetManager has been destroyed');
+        const key = String(assetKey || '').trim();
+        if (!key) throw new TypeError('A stable model asset key is required');
+
+        const model = await parseModelAsset(blob, meta);
+        if (this.destroyed) {
+            disposeModelAsset(model);
+            throw new Error(`Model asset '${key}' was released while loading`);
+        }
+
+        let released = false;
+        const lease = {
+            key,
+            model,
+            release: () => {
+                if (released) return;
+                released = true;
+                disposeModelAsset(lease.model);
+                lease.model = null;
+            }
+        };
+        return lease;
     }
 
     /**

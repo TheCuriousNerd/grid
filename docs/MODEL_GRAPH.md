@@ -10,10 +10,10 @@ The "Phases" section at the end says which is which.
 
 ## The problem
 
-A model authored in Blender arrives in Grid as an opaque block. Importing a `.glb`
+A model authored in Blender arrives in Grid as an opaque block. Importing a `.glb` or `.vrm`
 produces one object carrying one `model` component
 (`src/modules/core/components/builtins/ModelComponent.js`). That component parses the
-file, clones the whole parsed root, and adds the entire Three.js subtree under the
+file, attaches the whole parsed root, and adds the entire Three.js subtree under the
 object's mesh.
 
 Everything the source file expressed as structure is therefore invisible to Grid:
@@ -35,7 +35,7 @@ glTF.
 
 ## Getting a model out of Blender
 
-Grid opens interchange formats — `glb`, `gltf`, `obj`, `stl`, `ply`, `fbx` — not
+Grid opens interchange formats — `glb`, `gltf`, `vrm`, `obj`, `stl`, `ply`, `fbx` — not
 authoring project files. A `.blend` is serialized Blender internal state whose layout
 tracks Blender's own data structures and changes between releases; opening one would mean
 reimplementing a large part of Blender.
@@ -48,9 +48,12 @@ Export **glTF 2.0** (`File → Export → glTF 2.0`), and prefer **`.glb`**: Gri
 content-addressed blob per asset, so a `.gltf` with separate `.bin` and texture files
 arrives without its sidecars.
 
+VRM avatars use the GLB-based, single-file `.vrm` interchange format and follow the
+same content-addressed import path.
+
 Two things worth knowing about that export:
 
-- **+Y up** is Blender's default and is correct — leave it on. It is why glTF needs no
+- **+Y up** is Blender's default and is correct — leave it on. It is why glTF and VRM need no
   orientation correction while OBJ, STL, and PLY do.
 - Blender converts light power to candela and lux, which routinely exceeds Grid's
   `intensity` maximum of 100. Unpack clamps and reports every light it clamped, so an
@@ -66,7 +69,7 @@ edit the model and export it again.
 |---|---|
 | Drop a model file into the world | `core:file` object; `FileEntity` renders a scaled preview of the whole parsed model |
 | Attach a `model` component to any object | Whole parsed subtree added under that object's mesh, fit/centered/oriented by component properties |
-| `core.assets.acquireModelAsset(hash, blob)` | Reference-counted parse cache; each lease is a `SkeletonUtils.clone` of the whole template with per-lease material clones |
+| `core.assets.acquireModelAsset(hash, blob)` | Ordinary formats use a reference-counted parsed template and `SkeletonUtils.clone`; full VRM leases parse independently so each controller remains bound to its own bones |
 
 Grid already has two pieces this work builds on directly:
 

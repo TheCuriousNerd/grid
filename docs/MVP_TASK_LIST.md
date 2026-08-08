@@ -40,7 +40,7 @@ Working foundation:
 - Layer persistence, remote layer snapshot sync, and permission persistence/routing
 - Owner-authoritative layer sync (visitor edits validated by the layer owner) and P2P-persistent plaza (delta recording + tombstone merge on entry)
 - File drag/drop entity spawning, clipboard paste, image previews, and manifest-based chunked file transfer with a content-addressed blob store (with GC)
-- 3D model file rendering (.glb, .gltf, .obj, .stl, .ply, .fbx) with Show-model toggle
+- 3D model file rendering (.glb, .gltf, .vrm, .obj, .stl, .ply, .fbx) with Show-model toggle
 - Managed desktop/placed windows, screen widgets, minimap, object hierarchy,
   inventory, and reusable Prefabs
 - Object and space components for models, media, audio, logic, interaction,
@@ -162,7 +162,7 @@ Done when:
   without permission change
 - [x] Plaza P2P persistence: per-node `plaza_state.json` delta recording (even while away/offline), two-way merge with tombstones on plaza entry
 - [x] Dynamic layers with Space Map management window (including Clear that persists as empty)
-- [x] 3D model import and rendering (.glb, .gltf, .obj, .stl, .ply, .fbx) with Show-model toggle, scene lighting, whole-bounds click detection
+- [x] 3D model import and rendering (.glb, .gltf, .vrm, .obj, .stl, .ply, .fbx) with Show-model toggle, scene lighting, whole-bounds click detection
 - [x] Clipboard paste into world (images and text spawn as file entities); file previews survive restarts, transfers, and layer round trips
 - [x] Movement polish (velocity smoothing, sprint, normalized diagonals) and rebindable keybinds with persistence and a MainMenu editor
 - [x] Background liveness: engine ticks via Web Worker while the tab is hidden; Electron disables background throttling
