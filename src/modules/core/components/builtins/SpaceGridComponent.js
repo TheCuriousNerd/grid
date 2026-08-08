@@ -111,6 +111,19 @@ function textureUniformKey(value) {
 }
 
 /**
+ * Blend and depth are useful floor presentation controls even when an asset
+ * does not carry authored GLSL. The default opaque/depth-writing tuple is a
+ * no-op without source or a floor texture; every other tuple needs the borrowed
+ * material layer.
+ */
+export function spaceGridShaderHasPresentationEffect(asset, { hasTexture = false } = {}) {
+    if (!asset || typeof asset !== 'object') return false;
+    return hasTexture === true
+        || ['cutout', 'fade', 'additive', 'multiply'].includes(asset.blend)
+        || asset.depth === false;
+}
+
+/**
  * What actually forces a shader rebuild. Numeric, color and vector overrides are
  * read live in updateFrame, so dragging a slider must not recompile the program
  * or re-register the asset; only the source, its identity, and the bytes behind
@@ -253,6 +266,7 @@ export class SpaceGridComponentRuntime {
         this.shaderHandle = null;
         this.shaderPlan = null;
         this.shaderHash = '';
+        this.shaderPresentationOnly = false;
         this.shaderMaterial = null;
         this.shaderLayerDispose = null;
         this.shaderUniformSets = new Set();
@@ -939,6 +953,7 @@ export class SpaceGridComponentRuntime {
         this.shaderUniformSets.clear();
         this.shaderPlan = null;
         this.shaderHash = '';
+        this.shaderPresentationOnly = false;
         this.shaderHandle?.release?.();
         this.shaderHandle = null;
         for (const entry of this.shaderTextures.values()) {
@@ -953,6 +968,7 @@ export class SpaceGridComponentRuntime {
         if (!material) return false;
         const runtime = this;
         const compile = function gridFloorShaderCompile(shader) {
+            if (runtime.shaderPresentationOnly) return;
             if (!injectShaderPlan(shader, runtime.shaderPlan)) {
                 runtime.shaderError =
                     'The floor surface material does not expose standard shader hooks';
@@ -976,7 +992,9 @@ export class SpaceGridComponentRuntime {
         this.shaderMaterial = material;
         this.shaderLayerDispose = registerMaterialShaderLayer(material, {
             ownerToken: this.ownerToken,
-            cacheKey: `space-grid:${this.shaderHash}`,
+            cacheKey: this.shaderPresentationOnly
+                ? `space-grid:presentation:${this.shaderPlan.blend}:${this.shaderPlan.depth}`
+                : `space-grid:${this.shaderHash}`,
             compile,
             presentation: shaderLayerPresentation(this.shaderPlan, material)
         });
@@ -1031,7 +1049,12 @@ export class SpaceGridComponentRuntime {
         this.shaderError = '';
         const properties = this.context.getComponent()?.properties || {};
         const asset = properties.shader || null;
-        if (properties.shaderEnabled === false || !assetHasAuthoredSource(asset)) {
+        const hasAuthoredSource = assetHasAuthoredSource(asset);
+        const hasPresentationEffect = spaceGridShaderHasPresentationEffect(asset, {
+            hasTexture: !!this.texture
+        });
+        if (properties.shaderEnabled === false
+            || (!hasAuthoredSource && !hasPresentationEffect)) {
             this._reapplyAppearance();
             this._setShaderStatus('ready', '');
             return true;
@@ -1039,7 +1062,7 @@ export class SpaceGridComponentRuntime {
 
         this.allowCustomShaders = await readCustomShaderConsent(this.context);
         if (this.destroyed || generation !== this.shaderGeneration) return false;
-        if (!this.allowCustomShaders) {
+        if (hasAuthoredSource && !this.allowCustomShaders) {
             // The authored GLSL stays serialized and synchronized; only this
             // client declines to compile it, so consent needs no world edit.
             this.shaderBlocked = true;
@@ -1050,44 +1073,52 @@ export class SpaceGridComponentRuntime {
         }
 
         const scene = this._sceneApi();
-        if (!scene?.registerShaderAsset) {
+        if (hasAuthoredSource && !scene?.registerShaderAsset) {
             this._setShaderStatus('error', 'The scene shader-asset service is unavailable');
             return false;
         }
         try {
             const normalized = normalizeShaderAsset(asset);
-            this.shaderHandle = await scene.registerShaderAsset(normalized, {
-                expectedHash: properties.shaderExpectedHash || undefined
-            });
-            if (this.destroyed || generation !== this.shaderGeneration) {
-                this._removeShaderLayer();
-                return false;
+            if (!hasAuthoredSource) {
+                // Blend/depth-only presentation does not need the shader-asset
+                // compiler, authored-source consent, or any declared uniform
+                // bytes. Keep it as a material layer with a no-op compile hook.
+                this.shaderPlan = compileShaderAssetPlan(normalized);
+                this.shaderPresentationOnly = true;
+            } else {
+                this.shaderHandle = await scene.registerShaderAsset(normalized, {
+                    expectedHash: properties.shaderExpectedHash || undefined
+                });
+                if (this.destroyed || generation !== this.shaderGeneration) {
+                    this._removeShaderLayer();
+                    return false;
+                }
+                this.shaderHash = this.shaderHandle?.hash || '';
+                this.shaderPlan = await this.shaderHandle?.compile?.({
+                    owner: this.context.getComponent()?.id || 'space-grid',
+                    target: 'surface-material'
+                });
+                if (this.destroyed || generation !== this.shaderGeneration) {
+                    this._removeShaderLayer();
+                    return false;
+                }
+                if (!this.shaderPlan) {
+                    const record = scene.getShaderDiagnostics?.()
+                        ?.assets?.find?.((entry) => entry.hash === this.shaderHash);
+                    this.shaderError = record?.error
+                        || 'The floor shader used its declared fallback';
+                    this.shaderHidden = shaderAssetFallback(asset) === 'hidden';
+                    this._removeShaderLayer();
+                    this._reapplyAppearance();
+                    this._setShaderStatus('warning', this.shaderError);
+                    return false;
+                }
+                await this._loadShaderTextures(
+                    this.shaderPlan,
+                    properties.shaderUniforms || {},
+                    generation
+                );
             }
-            this.shaderHash = this.shaderHandle?.hash || '';
-            this.shaderPlan = await this.shaderHandle?.compile?.({
-                owner: this.context.getComponent()?.id || 'space-grid',
-                target: 'surface-material'
-            });
-            if (this.destroyed || generation !== this.shaderGeneration) {
-                this._removeShaderLayer();
-                return false;
-            }
-            if (!this.shaderPlan) {
-                const record = scene.getShaderDiagnostics?.()
-                    ?.assets?.find?.((entry) => entry.hash === this.shaderHash);
-                this.shaderError = record?.error
-                    || 'The floor shader used its declared fallback';
-                this.shaderHidden = shaderAssetFallback(asset) === 'hidden';
-                this._removeShaderLayer();
-                this._reapplyAppearance();
-                this._setShaderStatus('warning', this.shaderError);
-                return false;
-            }
-            await this._loadShaderTextures(
-                this.shaderPlan,
-                properties.shaderUniforms || {},
-                generation
-            );
             if (this.destroyed || generation !== this.shaderGeneration) {
                 this._removeShaderLayer();
                 return false;
@@ -1348,18 +1379,19 @@ const FLOOR_SHADER_SCHEMA = Object.freeze({
         fragmentBody: {
             type: 'string', label: 'Fragment body', multiline: true, rows: 10,
             group: 'GLSL',
-            description: `Runs per floor fragment before Three.js writes its output. Reads gridShaderTime, gridShaderDeltaTime, gridLocalPosition, gridUv, and your declared uniforms; modifies outgoingLight and diffuseColor.a. ${GLSL_BODY_RULES}`
+            description: `Runs per floor fragment before Three.js writes its output. Reads gridShaderTime, gridShaderDeltaTime, gridLocalPosition, gridUv, and your declared uniforms; modifies outgoingLight and diffuseColor.a. Requires Custom shaders in Cyberdeck > Settings > General > Visual Effects. ${GLSL_BODY_RULES}`
         },
         vertexBody: {
             type: 'string', label: 'Vertex body', multiline: true, rows: 8,
             group: 'GLSL',
-            description: `Runs per floor vertex before the projection. The floor plane is authored in local XY, so "transformed.z" displaces it upward. ${GLSL_BODY_RULES}`
+            description: `Runs per floor vertex before the projection. The floor plane is authored in local XY, so "transformed.z" displaces it upward. Requires Custom shaders in Cyberdeck > Settings > General > Visual Effects. ${GLSL_BODY_RULES}`
         },
         uniforms: shaderUniformListSchema({
             description: 'Each entry becomes a GLSL uniform of the same name. Values below are the defaults; Shader uniform values overrides them without re-hashing the asset.'
         }),
         blend: {
             type: 'enum', label: 'Blend mode', group: 'Rendering',
+            description: 'Controls how the floor surface combines with the scene. This also works with a floor texture when both GLSL bodies are empty.',
             options: [
                 { value: 'opaque', label: 'Opaque' },
                 { value: 'cutout', label: 'Cutout' },
