@@ -115,6 +115,32 @@ function buildControlsPage(grid) {
     }
     el.appendChild(keyboard);
 
+    const devices = document.createElement('div');
+    const deviceHeading = document.createElement('h3');
+    deviceHeading.textContent = 'Controllers & Input Devices';
+    devices.appendChild(deviceHeading);
+    const connectedDevices = input?.api?.getDevices?.() || [];
+    if (connectedDevices.length === 0) {
+        const empty = document.createElement('p');
+        empty.textContent = 'No controller is active. Connect a gamepad and press a button, or use a '
+            + 'hardware adapter module for another peripheral.';
+        devices.appendChild(empty);
+    } else {
+        const list = document.createElement('ul');
+        for (const device of connectedDevices) {
+            const item = document.createElement('li');
+            item.textContent = `${device.name} — ${device.type}`;
+            list.appendChild(item);
+        }
+        devices.appendChild(list);
+    }
+    const deviceNote = document.createElement('p');
+    deviceNote.className = 'help-note';
+    deviceNote.textContent = 'Map every controller, accessibility control, or adapter-backed peripheral '
+        + 'in Cyberdeck → Settings → Hardware → Controllers & Input Devices.';
+    devices.appendChild(deviceNote);
+    el.appendChild(devices);
+
     const mouse = document.createElement('div');
     mouse.innerHTML = `
         <h3>Mouse</h3>
@@ -438,10 +464,12 @@ const BUILT_IN_HELP_PAGES = [
         id: 'controls',
         icon: 'grid:gamepad',
         title: 'Controls & Shortcuts',
-        blurb: 'Every key and mouse control, live from your current layout.',
-        keywords: ['keys', 'keyboard', 'mouse', 'shortcuts', 'hotkeys', 'bindings', 'wasd', 'arrow keys'],
+        blurb: 'Keyboard, mouse, touch, controllers, and peripherals from your live layout.',
+        keywords: ['keys', 'keyboard', 'mouse', 'touch', 'controller', 'gamepad', 'joystick', 'peripheral',
+            'shortcuts', 'hotkeys', 'bindings', 'wasd', 'arrow keys'],
         searchText: 'Keyboard and mouse controls. Move forward backward strafe left right walk jump gravity fly up down '
             + 'sprint rotate tilt camera arrow keys page up page down. '
+            + 'Controller gamepad joystick axes buttons multiple devices hardware peripheral HID MIDI serial accessibility. '
             + 'Profile menu space map objects menu inventory cyberdeck settings keybinds rebind widgets '
             + 'module settings friends list network panel console '
             + 'help window. Left click select interact, right drag look around, right click context menu, '
@@ -670,9 +698,10 @@ const BUILT_IN_HELP_PAGES = [
                 <li><strong>Settings</strong> — everything the <kbd>ESC</kbd> menu used to hold, in five
                     sub-tabs. <strong>General</strong> covers mouse and touch controls, visual effects, selection colors,
                     placement, inventory, object deletion, and which space Grid starts in.
-                    <strong>Keybinds</strong> is the key layout. <strong>Hardware</strong> has a
-                    Sound section for output levels, microphone, speakers, voice activation and
-                    push to talk, plus a Camera section for choosing and locally testing a camera.
+                    <strong>Keybinds</strong> is the keyboard layout. <strong>Hardware</strong> maps
+                    every connected controller or adapter-backed peripheral, has a Sound section for
+                    output levels, microphone, speakers, voice activation and push to talk, and has a
+                    Camera section for choosing and locally testing a camera.
                     The round microphone button above the chat bubble does the same voice job on
                     screen, and right-clicking it switches modes or hides it.
                     <strong>Widgets</strong> shows, hides, and docks managed screen widgets.
@@ -1372,7 +1401,7 @@ const BUILT_IN_HELP_PAGES = [
         title: 'Custom Keybindings',
         blurb: 'Rebinding any key, adding alternates, clearing keys, and resetting to defaults.',
         keywords: ['rebind', 'keybind', 'remap', 'shortcut', 'customize', 'change key', 'clear', 'unbind',
-            'remove', 'reset', 'defaults'],
+            'remove', 'reset', 'defaults', 'controller', 'gamepad', 'joystick', 'peripheral'],
         html: `
             <p>Every shortcut in Grid — including the <kbd>H</kbd> key that opens this window — can be
             changed, and any action you do not want a key for can be left unbound.</p>
@@ -1404,6 +1433,8 @@ const BUILT_IN_HELP_PAGES = [
                     tab.</li>
                 <li><strong>Reset to Defaults</strong> above the Keybinds list restores the original layout and
                     brings back every cleared key.</li>
+                <li>Controller buttons can target these same actions. Axes and buttons are mapped separately
+                    in <strong>Settings → Hardware → Controllers & Input Devices</strong>.</li>
             </ul>
             <p class="help-note">This help window is the action called <em>toggleHelp</em> in the Keybinds list.</p>
         `
