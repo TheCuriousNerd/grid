@@ -33,7 +33,7 @@
         "test:replication": "node --test test/component-replication.test.mjs test/component-replication-integration.test.mjs test/component-authority-provider-registry.test.mjs test/component-replication-authority-api.test.mjs test/shared-playback-replication.test.mjs test/shared-media-playback.test.mjs",
         "test:cinematics": "node --test test/camera-director.test.mjs test/animation-timeline.test.mjs test/animation-binding-manager.test.mjs",
         "test:voice": "node --test test/voice-transmission.test.mjs",
-        "test:rendering": "node --test test/tier15-foundations.test.mjs test/audio-mixer-hardening.test.mjs test/world-ui.test.mjs test/shader-asset-component.test.mjs test/render-light-component.test.mjs test/render-light-gizmo.test.mjs test/render-vfx-hardening.test.mjs test/render-probe-decal.test.mjs test/scene-post-processing.test.mjs",
+        "test:rendering": "node --test test/tier15-foundations.test.mjs test/audio-mixer-hardening.test.mjs test/world-ui.test.mjs test/shader-asset-component.test.mjs test/render-light-component.test.mjs test/render-light-gizmo.test.mjs test/render-vfx-hardening.test.mjs test/render-probe-decal.test.mjs test/scene-post-processing.test.mjs test/render-quality.test.mjs",
         "test:physics": "node --test test/spatial-query.test.mjs test/physics-world.test.mjs test/physics-module.test.mjs",
         "test:navigation": "node --test test/navigation-mesh.test.mjs test/navigation-ai.test.mjs test/navigation-module.test.mjs",
         "test:input": "node --test test/input-controller.test.mjs test/input-device-manager.test.mjs test/touch-controls.test.mjs",
