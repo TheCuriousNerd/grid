@@ -100,6 +100,7 @@ const SKYBOX_IMAGE_EXTENSIONS = new Set(['hdr', 'exr']);
 // produce a ticket backed by a browser-trusted event on the exact control.
 const TRUSTED_EDITOR_ACTION_CONTROLS = new WeakMap();
 const TRUSTED_EDITOR_ACTION_TICKETS = new WeakMap();
+let componentEditorAccessibilitySerial = 0;
 
 function editorTargetKey(target) {
     return target?.kind && target?.id !== undefined
@@ -523,6 +524,8 @@ export class ComponentEditor {
         this._focusedComponentId = null;
         this._revision = null;
         this._mutationExpectedRevision = null;
+        this._accessibilityId = ++componentEditorAccessibilitySerial;
+        this._fieldLabelSerial = 0;
     }
 
     static injectStyles() {
@@ -1618,14 +1621,44 @@ export class ComponentEditor {
         });
     }
 
+    _associateFieldLabel(label, control) {
+        if (!label || !control) return;
+        const unnamed = [];
+        const visit = (node) => {
+            if (!node || typeof node !== 'object') return;
+            if (['INPUT', 'SELECT', 'TEXTAREA'].includes(node.tagName)
+                && !node.getAttribute?.('aria-label')
+                && !node.getAttribute?.('aria-labelledby')
+                && !node.closest?.('label')) {
+                unnamed.push(node);
+            }
+            for (const child of node.children || []) visit(child);
+        };
+        visit(control);
+        if (!unnamed.length) return;
+        if (!label.id) {
+            label.id = `ce-field-label-${this._accessibilityId}-${++this._fieldLabelSerial}`;
+        }
+        for (const leaf of unnamed) leaf.setAttribute('aria-labelledby', label.id);
+    }
+
     _buildField(component, definition, key, schema, components) {
-        const field = document.createElement('label');
+        // A property row can contain several controls (for example a colour
+        // picker plus alpha slider/number input). Making the whole row a
+        // <label> causes the browser to activate its first control when the
+        // user clicks the heading, description, padding, or other blank row
+        // space. Range and checkbox controls can therefore change without a
+        // deliberate press on the control itself. Keep the row inert and let
+        // each actual control own its interaction target.
+        const field = document.createElement('div');
         field.className = 'ce-field';
+        field.setAttribute('role', 'group');
         const heading = document.createElement('span');
         heading.className = 'ce-field-heading';
         const label = document.createElement('span');
         label.className = 'ce-field-label';
         label.textContent = schema.label || humanize(key);
+        field.setAttribute('aria-label', label.textContent);
         const hasSavedValue = Object.prototype.hasOwnProperty.call(component.properties || {}, key);
         const hasDefinitionDefault = Object.prototype.hasOwnProperty.call(
             definition.defaultProperties || {}, key);
@@ -1851,6 +1884,7 @@ export class ComponentEditor {
             control.addEventListener('keydown', (event) => event.stopPropagation());
             control.addEventListener('change', () => this._setProperty(component, key, control.value));
         }
+        this._associateFieldLabel(label, control);
         field.appendChild(control);
         if (schema.description) {
             const description = document.createElement('span');
@@ -1889,17 +1923,20 @@ export class ComponentEditor {
         };
         for (const [key, schema] of descriptorEntries(behavior)) {
             if (!fieldIsVisible(schema, properties)) continue;
-            const row = document.createElement('label');
+            const row = document.createElement('div');
             row.className = 'ce-field ce-nested-field';
+            row.setAttribute('role', 'group');
             const label = document.createElement('span');
             label.className = 'ce-field-label';
             label.textContent = schema.label || humanize(key);
+            row.setAttribute('aria-label', label.textContent);
             const nestedValue = properties[key] ?? schema.default;
             const control = this._buildSchemaValueControl(
                 nestedValue,
                 schema,
                 (nextValue) => setNested(key, nextValue)
             );
+            this._associateFieldLabel(label, control);
             row.append(label, control);
             if (schema.description) {
                 const description = document.createElement('span');
@@ -2142,17 +2179,20 @@ export class ComponentEditor {
             container.className = 'ce-structured-editor ce-schema-struct';
             for (const [key, childSchema] of Object.entries(schema.fields || {})) {
                 if (!fieldIsVisible(childSchema, record)) continue;
-                const row = document.createElement('label');
+                const row = document.createElement('div');
                 row.className = 'ce-field ce-nested-field';
+                row.setAttribute('role', 'group');
                 const label = document.createElement('span');
                 label.className = 'ce-field-label';
                 label.textContent = childSchema.label || humanize(key);
+                row.setAttribute('aria-label', label.textContent);
                 const control = this._buildSchemaValueControl(
                     record[key],
                     childSchema,
                     (nextValue) => emit({ ...record, [key]: nextValue }),
                     childContext(record, key)
                 );
+                this._associateFieldLabel(label, control);
                 row.append(label, control);
                 if (childSchema.description) {
                     const description = document.createElement('span');
@@ -2548,21 +2588,27 @@ export class ComponentEditor {
                 ['Scale', 'scale', { type: 'vector3', step: 0.05, min: 0.001, max: 10000 }, { x: 1, y: 1, z: 1 }]
             ];
             for (const [labelText, property, schema, fallback] of fields) {
-                const row = document.createElement('label');
+                const row = document.createElement('div');
                 row.className = 'ce-field ce-nested-field';
+                row.setAttribute('role', 'group');
+                row.setAttribute('aria-label', labelText);
                 const label = document.createElement('span');
                 label.className = 'ce-field-label';
                 label.textContent = labelText;
-                row.append(label, this._buildVectorControl(
+                const control = this._buildVectorControl(
                     waypoint?.[property] || fallback,
                     { ...schema, label: labelText },
                     3,
                     (nextValue) => replace(property, nextValue)
-                ));
+                );
+                this._associateFieldLabel(label, control);
+                row.append(label, control);
                 card.appendChild(row);
             }
-            const durationRow = document.createElement('label');
+            const durationRow = document.createElement('div');
             durationRow.className = 'ce-field ce-nested-field';
+            durationRow.setAttribute('role', 'group');
+            durationRow.setAttribute('aria-label', 'Duration');
             const durationLabel = document.createElement('span');
             durationLabel.className = 'ce-field-label';
             durationLabel.textContent = 'Duration';
@@ -2571,10 +2617,13 @@ export class ComponentEditor {
                 { type: 'number', min: 0.01, max: 86400, step: 0.05 },
                 (nextValue) => replace('duration', nextValue)
             );
+            this._associateFieldLabel(durationLabel, duration);
             durationRow.append(durationLabel, duration);
             card.appendChild(durationRow);
-            const easingRow = document.createElement('label');
+            const easingRow = document.createElement('div');
             easingRow.className = 'ce-field ce-nested-field';
+            easingRow.setAttribute('role', 'group');
+            easingRow.setAttribute('aria-label', 'Easing');
             const easingLabel = document.createElement('span');
             easingLabel.className = 'ce-field-label';
             easingLabel.textContent = 'Easing';
@@ -2591,6 +2640,7 @@ export class ComponentEditor {
                 },
                 (nextValue) => replace('easing', nextValue)
             );
+            this._associateFieldLabel(easingLabel, easing);
             easingRow.append(easingLabel, easing);
             card.appendChild(easingRow);
             container.appendChild(card);
@@ -2628,11 +2678,14 @@ export class ComponentEditor {
             return title;
         };
         const fieldRow = (labelText, control) => {
-            const row = document.createElement('label');
+            const row = document.createElement('div');
             row.className = 'ce-field ce-nested-field';
+            row.setAttribute('role', 'group');
+            row.setAttribute('aria-label', labelText);
             const label = document.createElement('span');
             label.className = 'ce-field-label';
             label.textContent = labelText;
+            this._associateFieldLabel(label, control);
             row.append(label, control);
             return row;
         };
@@ -3799,13 +3852,15 @@ export class ComponentEditor {
         }
 
         for (const declaration of declared) {
-            const row = document.createElement('label');
+            const row = document.createElement('div');
             row.className = 'ce-field ce-nested-field';
+            row.setAttribute('role', 'group');
             const heading = document.createElement('span');
             heading.className = 'ce-field-heading';
             const label = document.createElement('span');
             label.className = 'ce-field-label';
             label.textContent = declaration.name;
+            row.setAttribute('aria-label', label.textContent);
             heading.appendChild(label);
 
             const overridden = Object.prototype.hasOwnProperty.call(overrides, declaration.name);
@@ -3824,12 +3879,14 @@ export class ComponentEditor {
 
             const valueSchema = this._shaderUniformValueSchema(declaration);
             const current = overridden ? overrides[declaration.name] : declaration.default;
-            row.append(heading, this._buildSchemaValueControl(
+            const control = this._buildSchemaValueControl(
                 current,
                 valueSchema,
                 (nextValue) => setUniform(declaration.name, nextValue),
                 { component, readOnly: this.readOnly }
-            ));
+            );
+            this._associateFieldLabel(label, control);
+            row.append(heading, control);
 
             const note = document.createElement('span');
             note.className = 'ce-field-description';
