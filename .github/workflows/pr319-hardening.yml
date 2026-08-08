@@ -4,16 +4,13 @@ on:
   push:
     branches:
       - claude/issue-299-29c4c2
-  pull_request:
-    types: [opened, reopened, synchronize]
-    branches: [main]
 
 permissions:
   contents: write
 
 concurrency:
   group: pr-319-hardening
-  cancel-in-progress: false
+  cancel-in-progress: true
 
 jobs:
   apply-and-test:
