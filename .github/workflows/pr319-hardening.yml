@@ -75,6 +75,27 @@ jobs:
           node --check src/modules/core/ui/NetworkPanel.js
           node --check src/modules/core/ui/ServerIdentitySettings.js
           node --check test/public-peer-hardening.test.mjs
+          git diff -- . ':!scripts/pr319_hardening.py*' ':!.github/workflows/pr319-hardening.yml' > pr319-generated.diff
+
+      - name: Upload generated hardening snapshot
+        if: steps.patch.outputs.present == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: pr319-generated-${{ github.run_id }}
+          path: |
+            pr319-generated.diff
+            server/server.js
+            server/p2p.js
+            server/public-mesh.js
+            server/server-identity.js
+            src/modules/core/network/NetworkManager.js
+            src/modules/core/network/PublicServerTrust.js
+            src/modules/core/ui/NetworkPanel.js
+            src/modules/core/ui/ServerIdentitySettings.js
+            test/public-mesh-routes.test.mjs
+            test/public-mesh.test.mjs
+            test/public-peer-hardening.test.mjs
+          retention-days: 1
 
       - name: Public peer tests
         if: steps.patch.outputs.present == 'true'
@@ -104,7 +125,7 @@ jobs:
         if: steps.patch.outputs.present == 'true'
         shell: bash
         run: |
-          rm -f scripts/pr319_hardening.py scripts/pr319_hardening_fixups.py \
+          rm -f pr319-generated.diff scripts/pr319_hardening.py scripts/pr319_hardening_fixups.py \
             scripts/pr319_hardening.py.bz2.b64.part* \
             .github/workflows/pr319-hardening.yml
           git config user.name "OpenAI"
