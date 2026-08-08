@@ -110,6 +110,7 @@ npm run test:physics    # Spatial queries, fixed physics, controllers, component
 npm run test:navigation # Navigation mesh, agents, perception, behavior trees
 npm run test:input      # Input controller
 npm run test:remote     # Remote-origin and loopback access guards
+npm run test:public-peers # Endpoint parsing/DNS, server identity, public mesh handshake
 npm run test:standalone # In-browser (IndexedDB) storage backends and server detection
 npm run test:camera     # Camera FOV and third-person behavior
 npm run test:voice      # Voice transmission modes, devices, and levels
@@ -221,6 +222,9 @@ server/server.js                    Express storage/static API + WebSocket route
 server/update.js                    Self-update service: git fast-forward + release checks
 server/addons.js                    Generic lazy server-addon discovery and WS routing
 server/p2p.js                       UDP discovery and inter-server mesh
+server/peer-endpoints.js            Endpoint parsing, DNS resolution/validation, address classes
+server/server-identity.js           Server identity key, profile ownership claims, invites
+server/public-mesh.js               Opt-in public TLS listener and authenticated mesh handshake
 vite.config.js                      Build config and PDF runtime asset copying
 public/modules/hello-grid.js        Working external-module example
 public/modules/*/addon.json         Optional self-contained client/server add-on manifests
@@ -1203,6 +1207,90 @@ The reverse proxy must preserve `Host`, support WebSocket upgrades, connect to
 Grid over loopback, and publish a private HTTPS origin. Extra trusted origins
 must be `https://`; plaintext entries are ignored.
 
+#### Public peer connections
+
+The direct-connection path from PR #296 stays private-address-only. Reaching a
+server over the Internet is a **separate** path with a separate listener and a
+separate trust model; see `docs/PUBLIC_PEERS.md`. The invariants:
+
+- **The public listener is not the renderer listener.** `server/public-mesh.js`
+  creates its own http(s) server exposing exactly three routes — the public
+  identity document, a health probe, and the mesh WebSocket upgrade. Never
+  mount the Express app, a storage route, `/api/app-settings`, update,
+  feedback, or a server-identity route on it. A test asserts each of those
+  404s there.
+- **Off by default, and Mobile access does not imply it.** The switch is
+  machine-wide app state (`publicMesh` in `app_settings.json`), written only
+  through the host-machine-guarded route; `GRID_PUBLIC_P2P*` forces it on for
+  one session without persisting. The listener is applied *before* the setting
+  persists, so an unreadable certificate fails the request instead of
+  persisting as enabled-but-broken.
+- **`x-grid-p2p` grants nothing publicly.** A public socket is pending until
+  the mutual signed handshake completes; only then does
+  `P2PManager.adoptAuthenticatedPeer` register it. The header remains the LAN
+  mesh's admission and that is unchanged.
+- **The transcript is the channel binding.** Both nonces, both server identity
+  keys, the negotiated version, and the TLS certificate fingerprint are signed
+  by both sides. A raw-IP endpoint at a proxy-terminated listener has no
+  binding available and is refused rather than trusted on the application
+  proof alone.
+- **TLS only, never a `ws://` fallback**, at any point in the public path,
+  and **TLS must terminate at Grid's own listener**. There is deliberately no
+  proxy-terminated mode: the certificate attestation IS the channel binding,
+  and a transcript without one can be relayed verbatim by a man in the middle
+  who holds a valid certificate for the name (DNS control is enough to get
+  one). Binding the hostname does not fix it — the attacker uses the same
+  hostname. A dialer refuses a listener that presents no fingerprint.
+  Operators front the port with a TLS **pass-through** proxy (nginx `stream` +
+  `ssl_preread`, HAProxy `mode tcp`), never a terminating one.
+- **Inbound admission is not implied by a completed handshake.** The handshake
+  proves who is calling; it says nothing about whether this machine wants to
+  talk to them, and inbound has no user to ask. An inbound peer must redeem a
+  pairing invite or already be a server this machine trusted outbound
+  (`allowedServers` in the identity service's trust file, populated by invite
+  redemption and by accepting an outbound connection). Without that gate,
+  opening the port hands the mesh to anyone who can reach it.
+- **Server identity is separate from `.machine_id`.** The machine id stays a
+  routing label. The identity key lives in `<data-dir>/server_identity/` at
+  mode 0600, is imported non-extractable/sign-only, and a corrupt key file
+  raises at boot rather than minting a new identity peers would not recognize.
+- **Ownership binds a profile to a server key, never to an address.** One
+  owner per server; claims carry a generation and validity window; every
+  mutation is machine-local, challenge-bound (single-use), and signature
+  verified, with the request proof's body hash covering the durable record.
+  Durable records are signed *without* the challenge because remote peers
+  verify them without seeing it.
+- **Verified ownership is reachability, not permission.** It grants no access
+  to layers, files, inventory, or administrative APIs; `core.permissions`,
+  `core.spaces`, and signed space-bound file capabilities remain authoritative.
+  Do not let a future change read the trust state as an authorization input.
+- **Ownership changes hard-stop.** A pinned server that changes owner, drops
+  its owner, or presents a lower generation is refused outright and its held
+  socket is closed — not offered with a confirmation. Rotation is the only
+  identity change a client follows, and only through links the retired key
+  signed.
+- **DNS answers are validated and pinned per attempt.** Every A/AAAA answer
+  must be public for the public path; a mixed public/private set is the
+  rebinding shape and is refused. The dial uses the pinned address while the
+  hostname carries SNI and WebPKI validation; retries re-resolve.
+- **Automatic redials re-check ownership.** A redial admits without asking
+  anyone, so it must re-apply what the user was asked the first time: a link
+  that returns with a different owner, or an older claim generation, is
+  refused rather than silently reconnected.
+- **An authenticated public peer is keyed by its proven identity key**, not by
+  the machine id it claims. A machine id is self-asserted and only charset
+  checked, so keying on it would let a public peer name itself after a LAN
+  peer and inherit that peer's targeted routes.
+- **The main port's mesh upgrade is private-address only.** That path has no
+  cryptography at all — the header is its whole admission — which is
+  acceptable only because LAN, Tailscale, and the direct-connect path are
+  private by construction. Public peers arrive at the dedicated listener and
+  authenticate before reaching `P2PManager`.
+- **Public mesh teardown is awaited** in `server.close()` alongside add-ons.
+  An unclosed listener or outbound TLS socket keeps the process alive after
+  close reports done. Tests that boot a server must close `wss` before
+  `server`, for the same reason the existing mesh tests do.
+
 The proxy's access policy is the remote authorization boundary.
 `GRID_TRUSTED_ORIGINS` is an origin allowlist, not a user login or secret, and a
 Grid profile password encrypts only that profile's local identity vault—not
@@ -1322,6 +1410,7 @@ Choose tests based on the changed surface, and report what was not exercised.
 | Storage/reference/recovery | `npm run test:storage` and `npm run smoke:test`; document/blob/partial APIs plus native-token/search authority and cancellation |
 | Self-contained server add-on | `npm run test:addons`; exact-route/trusted-origin activation, bounded waiters, failure closure, socket separation, and awaited shutdown |
 | Standalone/static-host storage | `npm run test:standalone`; document/blob/partial parity against the server shapes, profile vault round-trip on the local transport, standalone preference/probe decisions, and the server-only surfaces standing down |
+| Public peer connections | `npm run test:public-peers`, plus `npm run test:network` and `npm run test:remote` for the LAN/origin regressions; verify endpoint parsing and DNS rebinding rejection, the claim lifecycle (claim, refresh, transfer, revoke, rotate, destructive recovery), a forged `x-grid-p2p` header and a replayed transcript both failing admission, the public listener 404ing every renderer/storage/admin route, invite single-use and expiry, and an ownership change hard-stopping instead of connecting |
 | Remote access/origin guards | `npm run test:remote`; confirm a LAN client is still refused the bundle, storage API, CA download, and WebSocket upgrade — including one forging an allowlisted `Host` — with Mobile access off; with it on, verify a trusted direct TLS handshake, HTTPS storage, `wss://`, stable CA across restart, and that a remote client still cannot write `/api/app-settings` |
 | Touch/input | `npm run test:input`; on a coarse-pointer viewport drive joystick, look, and edge altitude, and confirm release clears every held action; long-press an object and empty ground for both context menus; double-tap empty space into interact mode, drag an object and box-select, and swap modes mid-drag |
 | Module lifecycle/registry | `npm run test:modules`; reload self plus `core.network`, `core.ui`, `core.scene`, `core.entities`; unload and disable/enable |
