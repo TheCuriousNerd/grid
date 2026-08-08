@@ -4234,7 +4234,7 @@ export class SpaceManager {
         // Publish the accepted owner-side spawn while the uploader is still
         // connected. Consumers must keep this event metadata-only; loading the
         // inactive layer just to inspect it would defeat the cold path.
-        if (action === 'spawn') {
+        if (action === 'spawn' && spawnEntity?.type === 'core:file') {
             this.grid.modules.emit('space:visitor-spawn-accepted', {
                 entity: spawnEntity,
                 layerId,

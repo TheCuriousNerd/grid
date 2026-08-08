@@ -662,6 +662,98 @@ test('transfer-complete autoplay retry resolves the live entity registry after r
     }
 });
 
+test('core.files buffers cold-layer custody events while its manager initializes', async () => {
+    const originalDocument = globalThis.document;
+    globalThis.document = {
+        addEventListener() {},
+        removeEventListener() {}
+    };
+    const ownerKey = 'reload-custody-owner';
+    const uploaderKey = 'reload-custody-uploader';
+    const fileId = 'reload-custody-file';
+    const hash = '9'.repeat(64);
+    const manifest = {
+        id: fileId,
+        type: 'core:file',
+        data: { name: 'during-reload.bin', size: 9, hash, owner: uploaderKey }
+    };
+    const storage = makeStorage();
+    let releaseCatalog;
+    storage.api.getBlobStats = () => new Promise((resolve) => {
+        releaseCatalog = () => resolve({ partials: [] });
+    });
+    const listeners = new Map();
+    const modules = new Map();
+    const grid = {
+        moduleId: 'core.files',
+        hooks: null,
+        modules: {
+            get: (id) => modules.get(id) || null,
+            on(event, handler) {
+                if (!listeners.has(event)) listeners.set(event, new Set());
+                listeners.get(event).add(handler);
+            },
+            emit() {}
+        }
+    };
+    modules.set('core.storage', { api: storage.api });
+    modules.set('core.network', {
+        api: new NetworkHub().add('reload-custody-owner-peer', ownerKey)
+    });
+    modules.set('core.users', { api: { getCurrentUser: () => ({ publicKey: ownerKey }) } });
+    modules.set('core.entities', {
+        api: {
+            registerType() {},
+            get: () => null,
+            getAll: () => []
+        }
+    });
+    modules.set('core.spaces', {
+        manager: {
+            layerInfo: new Map([[3, { id: 3, owner: ownerKey }]]),
+            layerEntities: new Map([[0, new Set()]]),
+            persistedState: {
+                layers: {
+                    3: {
+                        layerInfo: { id: 3, owner: ownerKey },
+                        entities: [manifest]
+                    }
+                }
+            }
+        },
+        api: {
+            getContext: () => ({ type: 'personal', owner: ownerKey, targetLayer: 0 }),
+            getActiveLayer: () => 0,
+            getVisibleLayerIds: () => [0],
+            getEntityLayerId: () => null
+        }
+    });
+
+    const module = Object.create(CoreFiles);
+    module.api = { ...CoreFiles.api };
+    try {
+        const loading = module.onLoad(grid, {});
+        while (!releaseCatalog) await new Promise((resolve) => setImmediate(resolve));
+        for (const handler of listeners.get('space:visitor-spawn-accepted') || []) {
+            handler({ entity: manifest, layerId: 3 });
+        }
+        assert.equal(module.manager.files.has(fileId), false,
+            'the event waits until transfer handlers are installed');
+
+        releaseCatalog();
+        await loading;
+        await new Promise((resolve) => setImmediate(resolve));
+        assert.equal(module.manager.files.get(fileId)?.requiredCustody, true);
+        assert.deepEqual(module.manager.files.get(fileId)?.sourceSpace, {
+            type: 'personal', ownerPublicKey: ownerKey, layerId: 3
+        });
+    } finally {
+        module.onUnload(grid, {});
+        if (originalDocument === undefined) delete globalThis.document;
+        else globalThis.document = originalDocument;
+    }
+});
+
 function rangesFor(values) {
     const sorted = [...values].sort((a, b) => a - b);
     const ranges = [];
@@ -7029,7 +7121,41 @@ test('a visitor drop reaches the owner while its destination layer is unloaded',
         hash: 'f'.repeat(64)
     }, sourceSpace, { requiredCustody: true }), false,
     'an advisory event cannot bypass policy without an authoritative layer manifest');
-    assert.equal(host.files.get('forged-custody-event')?.requiredCustody, false);
+    assert.equal(host.files.has('forged-custody-event'), false);
+
+    const untrusted = await host.requestTransfer('untrusted-public-request', uploaderKey, {
+        automatic: true,
+        requiredCustody: true,
+        manifest: {
+            id: 'untrusted-public-request',
+            name: 'untrusted.bin',
+            size: 1,
+            hash: 'e'.repeat(64),
+            owner: uploaderKey
+        }
+    });
+    assert.deepEqual(untrusted, { ok: false, reason: 'auto-download-disabled' },
+        'the public transfer boundary revalidates custody instead of trusting its option');
+
+    const shared = {
+        requestId: 'shared-cold-transfer',
+        fileId: 'preexisting-remote-file',
+        fileIds: ['preexisting-remote-file'],
+        hash,
+        state: 'downloading',
+        storageOrigin: 'remote',
+        spaceKey: 'visiting:other-owner:2'
+    };
+    host.transfersByHash.set(hash, shared);
+    host._downloadReservations.set(hash, bytes.byteLength);
+    assert.equal(await host.maybeAutoDownloadManifest(
+        manifest, sourceSpace, { requiredCustody: true }), true);
+    assert.equal(shared.requiredCustody, true);
+    assert.equal(shared.storageOrigin, 'owned');
+    assert.equal(shared.spaceKey, 'personal:cold-layer-host-key:3');
+    assert.equal(shared.fileIds.includes(fileId), true);
+    assert.equal(host._downloadReservations.has(hash), false);
+    host.transfersByHash.delete(hash);
 
     const completed = waitFor(host, 'transfer-complete');
     assert.equal(await host.maybeAutoDownloadManifest(

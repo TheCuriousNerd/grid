@@ -217,27 +217,41 @@ export default {
                 this.manager._providerWaits.set(wait.hash, { ...wait });
             }
         }
-        await this.manager.init();
-        this.missingFilesWindow = new MissingFilesWindow(grid);
-        this.missingFilesWindow.init();
-
         // An accepted visitor spawn may land in an owned layer that is only a
         // persisted snapshot. That cold path intentionally creates no entity,
         // so FileEntity's normal auto-download hook cannot run. Assume durable
         // owner custody directly from the sanitized manifest while the uploader
-        // is still connected; FileManager keeps it at background priority.
-        grid.modules.on('space:visitor-spawn-accepted', ({ entity, layerId } = {}) => {
+        // is still connected; FileManager keeps it at background priority. The
+        // listener must exist before manager.init() yields during a hot reload,
+        // so buffer accepted manifests until transfer handlers are ready.
+        const pendingVisitorFileSpawns = [];
+        let visitorFileCustodyReady = false;
+        const assumeVisitorFileCustody = ({ entity, layerId } = {}) => {
             if (entity?.type !== 'core:file' || !entity.id || !entity.data) return;
             const ownerPublicKey = this.grid.modules.get('core.users')?.api
                 ?.getCurrentUser?.()?.publicKey || null;
             if (!ownerPublicKey || !Number.isSafeInteger(layerId) || layerId < 0) return;
+            const accepted = { entity, layerId, ownerPublicKey };
+            if (!visitorFileCustodyReady) {
+                pendingVisitorFileSpawns.push(accepted);
+                return;
+            }
             const manager = this.manager;
             void manager?.maybeAutoDownloadManifest?.(
                 { ...entity.data, id: entity.id },
                 { type: 'personal', ownerPublicKey, layerId },
                 { requiredCustody: true }
             );
-        });
+        };
+        grid.modules.on('space:visitor-spawn-accepted', assumeVisitorFileCustody);
+
+        await this.manager.init();
+        this.missingFilesWindow = new MissingFilesWindow(grid);
+        this.missingFilesWindow.init();
+        visitorFileCustodyReady = true;
+        for (const accepted of pendingVisitorFileSpawns.splice(0)) {
+            assumeVisitorFileCustody(accepted);
+        }
 
         // Autoplay gets exactly one retry when a remote video's bytes become
         // available. Keep this manager-owned so live FileEntity instances can
