@@ -633,10 +633,9 @@ test('adapter handles and device observers resolve the live input registry after
 
     await inputModule.onLoad(grid, {});
     const events = [];
-    const stopObserving = inputModule.api.onDeviceEvent(
-        (event) => events.push(event.type),
-        { owner: 'ext.switches' }
-    );
+    const observer = (event) => events.push(event.type);
+    const stopObserving = inputModule.api.onDeviceEvent(observer, { owner: 'ext.switches-a' });
+    const stopSecondObserver = inputModule.api.onDeviceEvent(observer, { owner: 'ext.switches-b' });
     const handle = inputModule.api.registerDevice({
         id: 'switch-board',
         type: 'hid',
@@ -647,7 +646,8 @@ test('adapter handles and device observers resolve the live input registry after
     inputModule.api.on('toggleHelp', () => { presses++; });
     assert.equal(handle.update({ buttons: [{ pressed: true, value: 1 }] }), true);
     assert.equal(presses, 1);
-    assert.ok(events.includes('input'));
+    assert.equal(events.filter((event) => event === 'input').length, 2,
+        'the shared callback has two independent registrations');
 
     const carried = inputModule.onUnload(grid, { reloading: true });
     await inputModule.onLoad(grid, { previousState: carried });
@@ -659,7 +659,12 @@ test('adapter handles and device observers resolve the live input registry after
     assert.equal(stopObserving(), true, 'the old disposer removes the carried observer');
     const eventCount = events.length;
     handle.update({ buttons: [{ pressed: false, value: 0 }] });
-    assert.equal(events.length, eventCount);
+    assert.equal(events.length, eventCount + 1,
+        'disposing one registration keeps the other shared-callback observer live');
+    assert.equal(stopSecondObserver(), true);
+    const stoppedEventCount = events.length;
+    handle.update({ buttons: [{ pressed: true, value: 1 }] });
+    assert.equal(events.length, stoppedEventCount);
     assert.equal(handle.dispose(), true);
     assert.equal(inputModule.api.getDevices().length, 0);
 });

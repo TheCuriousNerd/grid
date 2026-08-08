@@ -5311,8 +5311,16 @@ test('Hardware lists every controller and edits its axes and action buttons', as
     const buttons = card.querySelectorAll('.cyb-input-device-button');
     assert.deepEqual(buttons.map((select) => select.value), ['up', 'down']);
 
-    axes[0].value = 'look-x:1';
-    axes[0].dispatch('change');
+    harness.grid.modules.emit('module:loaded', { id: 'core.voice' });
+    assert.equal(pane.querySelector('.cyb-input-device-card'), card,
+        'unrelated module lifecycle events do not rebuild the mapping UI');
+    harness.grid.modules.emit('module:reloaded', { id: 'core.input' });
+    assert.notEqual(pane.querySelector('.cyb-input-device-card'), card,
+        'a core.input replacement refreshes the mapping UI');
+
+    const reloadedAxes = pane.querySelectorAll('.cyb-input-device-axis');
+    reloadedAxes[0].value = 'look-x:1';
+    reloadedAxes[0].dispatch('change');
     assert.deepEqual(harness.bindingCalls.at(-1), {
         op: 'set-device-mapping',
         deviceId: 'gamepad:0',

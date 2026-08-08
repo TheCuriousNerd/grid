@@ -158,18 +158,33 @@ test('multiple controllers keep independent claims through disconnects', (t) => 
     manager.update(0.016);
     assert.equal(manager.getDevices().length, 2);
     assert.equal(controller.keys.forward, true);
+    assert.deepEqual(controller.getMoveAxis(), { x: 0, y: 1 },
+        'the default D-pad binding participates in the movement axis');
 
     view.gamepads = [null, second];
     manager.update(0.016);
     assert.equal(manager.getDevices().length, 1);
     assert.equal(controller.keys.forward, true,
         'unplugging controller one cannot release controller two');
+    assert.deepEqual(controller.getMoveAxis(), { x: 0, y: 1 });
     assert.deepEqual(releases, []);
 
     view.gamepads = [];
     manager.update(0.016);
     assert.equal(controller.keys.forward, false);
+    assert.deepEqual(controller.getMoveAxis(), { x: 0, y: 0 });
     assert.deepEqual(releases, ['forward'], 'the action ends when its final device leaves');
+});
+
+test('mapped directional buttons combine with analog movement without exceeding unit length', (t) => {
+    const pad = gamepad({ axes: [0.8, -0.8, 0, 0], pressed: [12, 15] });
+    const { controller, manager } = setup(t, [pad]);
+
+    manager.update(0.016);
+    const move = controller.getMoveAxis();
+    assert.ok(move.x > 0 && move.y > 0);
+    assert.ok(Math.hypot(move.x, move.y) <= 1,
+        'digital and analog movement share one bounded device axis');
 });
 
 test('a held gamepad button is restored without replaying its action on hot reload', (t) => {

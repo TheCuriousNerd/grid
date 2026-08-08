@@ -465,9 +465,21 @@ export class InputDeviceManager {
 
     subscribe(callback, { owner = null } = {}) {
         if (typeof callback !== 'function') return null;
-        const entry = { callback, owner };
+        const token = Symbol('input-device-observer');
+        const entry = { callback, owner, token };
         this.listeners.add(entry);
-        return () => this.listeners.delete(entry);
+        const dispose = () => this.unsubscribeToken(token);
+        dispose.token = token;
+        return dispose;
+    }
+
+    unsubscribeToken(token) {
+        for (const entry of this.listeners) {
+            if (entry.token !== token) continue;
+            this.listeners.delete(entry);
+            return true;
+        }
+        return false;
     }
 
     unsubscribe(callback) {
@@ -567,6 +579,7 @@ export class InputDeviceManager {
         record.activeActions.clear();
         this.controller?.releaseInputSource?.(`${record.descriptor.id}:buttons`);
         this.controller?.releaseInputSource?.(`${record.descriptor.id}:move`);
+        this.controller?.releaseInputSource?.(`${record.descriptor.id}:button-move`);
     }
 
     pollGamepads() {
@@ -703,12 +716,22 @@ export class InputDeviceManager {
             deadzones[group] = Math.max(deadzones[group], binding.deadzone);
         }
         const move = radialDeadzone(values['move-x'], values['move-y'], deadzones.move);
+        const digitalMove = {
+            x: Number(desiredActions.has('right')) - Number(desiredActions.has('left')),
+            y: Number(desiredActions.has('forward')) - Number(desiredActions.has('backward'))
+        };
         const look = radialDeadzone(values['look-x'], values['look-y'], deadzones.look);
         this.controller?.setMoveAxis?.(
             move.x,
             move.y,
             `${record.descriptor.id}:move`,
             { deadzone: 0 }
+        );
+        this.controller?.setMoveAxis?.(
+            digitalMove.x,
+            digitalMove.y,
+            `${record.descriptor.id}:button-move`,
+            { deadzone: 0, mirrorActions: false }
         );
         if (deltaTime > 0 && (look.x !== 0 || look.y !== 0)) {
             this.controller?.addLookDelta?.(
