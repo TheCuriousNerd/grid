@@ -357,6 +357,8 @@ test('parseModelAsset loads VRM 1.0 MToon and keeps its live runtime clone-safe'
         });
         assert.ok(hiddenRuntimeSymbol,
             'the cyclic controller stays on a non-enumerable runtime property');
+        assert.equal(hiddenRuntimeSymbol, Symbol.for('grid.modelAsset.runtime'),
+            'the runtime remains discoverable across core.assets hot reloads');
         assert.doesNotThrow(() => structuredClone(parsed.userData),
             'serializable scene metadata must not capture the cyclic VRM controller');
 
@@ -369,6 +371,17 @@ test('parseModelAsset loads VRM 1.0 MToon and keeps its live runtime clone-safe'
         assert.equal(updateModelAssetRuntime(parsed, 0.05), true);
         assert.ok(Math.abs(material.uvAnimationScrollXOffset - 0.025) < 1e-9,
             'VRM.update advances MToon material animation');
+
+        const reloadedLoader = await import(
+            '../src/modules/core/assets/ModelAssetLoader.js?test=vrm-runtime-reload'
+        );
+        assert.equal(reloadedLoader.hasModelAssetRuntime(parsed), true,
+            'a replacement core.assets module finds the existing runtime');
+        assert.equal(reloadedLoader.updateModelAssetRuntime(parsed, 0.05), true);
+        reloadedLoader.disposeModelAsset(parsed);
+        assert.equal(hasModelAssetRuntime(parsed), false,
+            'a replacement core.assets module disposes the existing runtime');
+        parsed = null;
     } finally {
         disposeModelAssetInstance(clone);
         disposeModelAsset(parsed);
@@ -421,6 +434,33 @@ test('AssetManager gives full VRM leases independent controllers and materials',
     } finally {
         first?.release();
         second?.release();
+        manager.destroy();
+        if (previousProgressEvent === undefined) delete globalThis.ProgressEvent;
+        else globalThis.ProgressEvent = previousProgressEvent;
+    }
+});
+
+test('AssetManager detects VRM metadata inside generically named GLB assets', async () => {
+    const previousProgressEvent = globalThis.ProgressEvent;
+    globalThis.ProgressEvent ||= class ProgressEvent {
+        constructor(type, init = {}) {
+            this.type = type;
+            Object.assign(this, init);
+        }
+    };
+    const manager = new AssetManager({ modules: { get: () => null } });
+    let lease = null;
+    try {
+        lease = await manager.acquireModelAsset('misnamed-vrm', makeMinimalVRMBlob(), {
+            name: 'avatar.glb',
+            mimeType: 'model/gltf-binary'
+        });
+        assert.equal(hasModelAssetRuntime(lease.model), true,
+            'embedded VRM metadata selects a standalone live lease');
+        assert.equal(manager.modelAssets.size, 0,
+            'a content-defined VRM never enters the shared clone cache');
+    } finally {
+        lease?.release();
         manager.destroy();
         if (previousProgressEvent === undefined) delete globalThis.ProgressEvent;
         else globalThis.ProgressEvent = previousProgressEvent;
@@ -976,6 +1016,14 @@ test('model scaleMode native honors the multiplier while fit stays the default',
     assert.ok(Math.abs(nativeHarness.leases[0].model.scale.x - 2) < 1e-9,
         'native mode skips fit normalization and applies the multiplier');
     await nativeRuntime.destroy();
+});
+
+test('model runtime updates after attachment transforms and before pre-render tasks', () => {
+    const harness = makeModelRuntimeHarness();
+    const runtime = new ModelComponentRuntime(harness.context);
+    assert.equal(runtime.updatePriority, 90);
+    assert.ok(runtime.updatePriority > 50, 'VRM runs after parent attachment priority');
+    assert.ok(runtime.updatePriority < 100, 'VRM remains before pre-render tasks');
 });
 
 test('switching scale settings rebuilds the model while shadows use the fast path', async () => {

@@ -34,10 +34,10 @@ export class ModelComponentRuntime {
         this.modelMaterialStates = [];
         this.destroyed = false;
         this.needsUpdate = false;
-        // Humanoid constraints and spring bones consume the pose produced by
-        // the ordinary Model Animation runtime, so update after its mixer and
-        // before rendering.
-        this.updatePriority = 50;
+        // Humanoid constraints and spring bones consume both the pose from the
+        // ordinary Model Animation mixer and the final object transform from
+        // attachments/billboards, so update late but before pre-render tasks.
+        this.updatePriority = 90;
     }
 
     async start() {

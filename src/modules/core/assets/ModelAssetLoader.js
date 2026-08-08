@@ -14,8 +14,14 @@ import { describeSourceModelType } from '../files/FileTypeSupport.js';
 
 const MODEL_FORMATS = new Set(['glb', 'gltf', 'vrm', 'obj', 'stl', 'ply', 'fbx']);
 const MATERIAL_SURFACE_ORIGINAL = Symbol.for('grid.materialSurface.original');
-const MODEL_ASSET_RUNTIME = Symbol('grid.modelAsset.runtime');
+// File entities and component runtimes survive core.assets hot reloads. Keep
+// the private controller key stable so the replacement module can continue to
+// update and eventually dispose VRMs parsed by the previous module instance.
+const MODEL_ASSET_RUNTIME = Symbol.for('grid.modelAsset.runtime');
 const MAX_MODEL_RUNTIME_DELTA_SECONDS = 0.1;
+const GLB_MAGIC = 0x46546C67;
+const GLB_JSON_CHUNK = 0x4E4F534A;
+const VRM_GLTF_EXTENSIONS = new Set(['VRM', 'VRMC_vrm']);
 
 // Decoder assets are checked in under public/decoders/ so compressed
 // marketplace GLBs work offline; Vite serves public/ under BASE_URL, which
@@ -175,6 +181,51 @@ export function resolveModelAssetFormat(blob, meta = {}) {
         if (mimeType.includes(format)) return format;
     }
     return null;
+}
+
+function gltfDocumentHasVRMExtension(document) {
+    if (!document || typeof document !== 'object') return false;
+    if (Array.isArray(document.extensionsUsed)
+        && document.extensionsUsed.some((name) => VRM_GLTF_EXTENSIONS.has(name))) {
+        return true;
+    }
+    const extensions = document.extensions;
+    return !!extensions && typeof extensions === 'object'
+        && [...VRM_GLTF_EXTENSIONS].some((name) => Object.hasOwn(extensions, name));
+}
+
+/**
+ * Detect VRM content before AssetManager decides whether a model can use the
+ * shared clone cache. Producers often retain a .glb name or only provide the
+ * generic model/gltf-binary MIME type, neither of which identifies VRM.
+ */
+export async function isVRMModelAsset(blob, meta = {}) {
+    const format = resolveModelAssetFormat(blob, meta);
+    if (format === 'vrm') return true;
+    if ((format !== 'glb' && format !== 'gltf')
+        || !blob || typeof blob.arrayBuffer !== 'function') return false;
+
+    try {
+        if (format === 'gltf') {
+            return gltfDocumentHasVRMExtension(JSON.parse(await blob.text()));
+        }
+
+        const header = await blob.slice(0, 20).arrayBuffer();
+        if (header.byteLength < 20) return false;
+        const view = new DataView(header);
+        if (view.getUint32(0, true) !== GLB_MAGIC
+            || view.getUint32(4, true) !== 2
+            || view.getUint32(16, true) !== GLB_JSON_CHUNK) return false;
+        const jsonLength = view.getUint32(12, true);
+        if (jsonLength > blob.size - 20) return false;
+        const jsonBytes = await blob.slice(20, 20 + jsonLength).arrayBuffer();
+        const json = new TextDecoder().decode(jsonBytes).trim();
+        return gltfDocumentHasVRMExtension(JSON.parse(json));
+    } catch {
+        // The model parser owns malformed-file diagnostics. Detection only
+        // chooses the safe lease path and must not replace its useful error.
+        return false;
+    }
 }
 
 /**
