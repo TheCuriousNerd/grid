@@ -307,6 +307,12 @@ export class ShaderAssetComponentRuntime {
                 texture = await new Promise((resolve, reject) => {
                     new THREE.TextureLoader().load(url, resolve, undefined, reject);
                 });
+            } catch (error) {
+                // The entry only reaches this.textures once decoding succeeds,
+                // so _disposeTextures cannot see this lease. Release it here or
+                // every failed decode strands one for the runtime's life.
+                this.context.releaseAsset(resolved.referenceId);
+                throw error;
             } finally {
                 URL.revokeObjectURL(url);
             }
