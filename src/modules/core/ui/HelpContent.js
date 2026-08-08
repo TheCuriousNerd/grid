@@ -909,7 +909,7 @@ const BUILT_IN_HELP_PAGES = [
         blurb: 'Import, open, view, transfer, and customize files, media, and models.',
         keywords: ['file', 'folder', 'directory', 'drag', 'drop', 'upload', 'download', 'pdf', 'text',
             'image', 'gif', 'video', 'audio', 'media', 'play', 'loop', 'autoplay', 'bezel', 'model',
-            'glb', 'gltf', 'obj', 'stl', 'ply', 'fbx', 'double click', 'viewer', 'missing',
+            'glb', 'gltf', 'vrm', 'obj', 'stl', 'ply', 'fbx', 'double click', 'viewer', 'missing',
             'recover', 'reconnect', 'moved', 'find file'],
         html: `
             <h3>Bringing files in</h3>
@@ -941,7 +941,7 @@ const BUILT_IN_HELP_PAGES = [
             <strong>Spawn images and PDFs flat</strong> under
             <strong>Cyberdeck → Settings → General → Placement</strong>.</p>
             <p>Video autoplay makes one playback attempt when the object appears. Browser policy may block
-            unmuted autoplay; if that happens, press Play. Models support GLB/GLTF, OBJ, STL, PLY, and FBX,
+            unmuted autoplay; if that happens, press Play. Models support GLB/GLTF, VRM, OBJ, STL, PLY, and FBX,
             with source up-axis and show-model controls in Properties. The model viewer also has an Auto-spin toggle.</p>
             <h3>Where files live</h3>
             <p>Files are stored by the local Grid storage server on your machine. Nothing leaves your

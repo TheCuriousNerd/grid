@@ -9,11 +9,15 @@ import { AssetManager } from '../src/modules/core/assets/AssetManager.js';
 import {
     BASIS_TRANSCODER_PATH,
     DRACO_DECODER_PATH,
+    cloneModelAsset,
     configureModelLoaders,
     createModelGLTFLoader,
     disposeModelAsset,
+    disposeModelAssetInstance,
+    hasModelAssetRuntime,
     markGltfMaterialConvention,
-    parseModelAsset
+    parseModelAsset,
+    updateModelAssetRuntime
 } from '../src/modules/core/assets/ModelAssetLoader.js';
 import { ComponentRegistry } from '../src/modules/core/components/ComponentRegistry.js';
 import { createSharedPlaybackState } from '../src/modules/core/components/SharedPlaybackReplication.js';
@@ -128,6 +132,119 @@ function makeMinimalGLBBlob() {
     return new Blob([buffer], { type: 'model/gltf-binary' });
 }
 
+const REQUIRED_VRM_HUMAN_BONES = [
+    'hips', 'spine', 'head',
+    'leftUpperLeg', 'leftLowerLeg', 'leftFoot',
+    'rightUpperLeg', 'rightLowerLeg', 'rightFoot',
+    'leftUpperArm', 'leftLowerArm', 'leftHand',
+    'rightUpperArm', 'rightLowerArm', 'rightHand'
+];
+
+/**
+ * A complete, tiny VRM 1.0 fixture: one triangle, the required humanoid bones,
+ * and one MToon material with a visible time-dependent UV scroll. Keeping this
+ * synthetic avoids checking a large third-party avatar into the repository.
+ */
+function makeMinimalVRMBlob() {
+    const binary = new ArrayBuffer(44);
+    new Float32Array(binary, 0, 9).set([
+        0, 0, 0,
+        1, 0, 0,
+        0, 1, 0
+    ]);
+    new Uint16Array(binary, 36, 3).set([0, 1, 2]);
+
+    const nodes = REQUIRED_VRM_HUMAN_BONES.map((name, index) => ({
+        name,
+        translation: [0, index * 0.01, 0]
+    }));
+    nodes[2].mesh = 0;
+
+    const json = {
+        asset: { version: '2.0' },
+        extensionsUsed: ['VRMC_vrm', 'VRMC_materials_mtoon'],
+        extensions: {
+            VRMC_vrm: {
+                specVersion: '1.0',
+                meta: {
+                    name: 'Grid Test Avatar',
+                    authors: ['Grid'],
+                    licenseUrl: 'https://vrm.dev/licenses/1.0/'
+                },
+                humanoid: {
+                    humanBones: Object.fromEntries(
+                        REQUIRED_VRM_HUMAN_BONES.map((name, node) => [name, { node }])
+                    )
+                }
+            }
+        },
+        scene: 0,
+        scenes: [{ nodes: REQUIRED_VRM_HUMAN_BONES.map((_name, index) => index) }],
+        nodes,
+        buffers: [{ byteLength: binary.byteLength }],
+        bufferViews: [
+            { buffer: 0, byteOffset: 0, byteLength: 36, target: 34962 },
+            { buffer: 0, byteOffset: 36, byteLength: 6, target: 34963 }
+        ],
+        accessors: [
+            {
+                bufferView: 0,
+                componentType: 5126,
+                count: 3,
+                type: 'VEC3',
+                min: [0, 0, 0],
+                max: [1, 1, 0]
+            },
+            { bufferView: 1, componentType: 5123, count: 3, type: 'SCALAR' }
+        ],
+        meshes: [{ primitives: [{ attributes: { POSITION: 0 }, indices: 1, material: 0 }] }],
+        materials: [{
+            name: 'Avatar MToon',
+            pbrMetallicRoughness: {
+                baseColorFactor: [0.2, 0.4, 0.8, 1],
+                metallicFactor: 0,
+                roughnessFactor: 1
+            },
+            extensions: {
+                VRMC_materials_mtoon: {
+                    specVersion: '1.0',
+                    uvAnimationScrollXSpeedFactor: 0.5
+                }
+            }
+        }]
+    };
+
+    const jsonBytes = new TextEncoder().encode(JSON.stringify(json));
+    const jsonLength = (jsonBytes.length + 3) & ~3;
+    const binaryLength = (binary.byteLength + 3) & ~3;
+    const buffer = new ArrayBuffer(12 + 8 + jsonLength + 8 + binaryLength);
+    const view = new DataView(buffer);
+    view.setUint32(0, 0x46546C67, true); // magic: 'glTF'
+    view.setUint32(4, 2, true);
+    view.setUint32(8, buffer.byteLength, true);
+    view.setUint32(12, jsonLength, true);
+    view.setUint32(16, 0x4E4F534A, true); // chunk type: 'JSON'
+
+    const jsonChunk = new Uint8Array(buffer, 20, jsonLength);
+    jsonChunk.set(jsonBytes);
+    jsonChunk.fill(0x20, jsonBytes.length);
+
+    const binaryHeader = 20 + jsonLength;
+    view.setUint32(binaryHeader, binaryLength, true);
+    view.setUint32(binaryHeader + 4, 0x004E4942, true); // chunk type: 'BIN\0'
+    new Uint8Array(buffer, binaryHeader + 8, binary.byteLength).set(new Uint8Array(binary));
+    return new Blob([buffer], { type: 'model/gltf-binary' });
+}
+
+function firstModelMaterial(model) {
+    let material = null;
+    model?.traverse?.((node) => {
+        if (material || !node?.isMesh) return;
+        material = Array.isArray(node.material) ? node.material[0] : node.material;
+    });
+    return material;
+}
+
 test('compressed-glTF decoder assets are checked in under public/decoders', () => {
     for (const file of [
         'decoders/draco/draco_decoder.js',
@@ -202,8 +319,109 @@ test('parseModelAsset still parses a plain uncompressed GLB with decoders attach
         assert.ok(parsed?.isObject3D);
         assert.equal(parsed.getObjectByName('GLBRoot')?.name, 'GLBRoot');
         assert.deepEqual(parsed.animations, []);
+        assert.equal(hasModelAssetRuntime(parsed), false);
+        assert.equal(updateModelAssetRuntime(parsed, 0.05), false);
     } finally {
         disposeModelAsset(parsed);
+        if (previousProgressEvent === undefined) delete globalThis.ProgressEvent;
+        else globalThis.ProgressEvent = previousProgressEvent;
+    }
+});
+
+test('parseModelAsset loads VRM 1.0 MToon and keeps its live runtime clone-safe', async () => {
+    const previousProgressEvent = globalThis.ProgressEvent;
+    globalThis.ProgressEvent ||= class ProgressEvent {
+        constructor(type, init = {}) {
+            this.type = type;
+            Object.assign(this, init);
+        }
+    };
+    let parsed = null;
+    let clone = null;
+    try {
+        parsed = await parseModelAsset(makeMinimalVRMBlob(), {
+            name: 'avatar.vrm',
+            mimeType: 'model/gltf-binary'
+        });
+        const material = firstModelMaterial(parsed);
+
+        assert.ok(parsed?.isObject3D);
+        assert.equal(parsed.getObjectByName('head')?.name, 'head');
+        assert.equal(material?.isMToonMaterial, true);
+        assert.equal(hasModelAssetRuntime(parsed), true);
+
+        const hiddenRuntimeSymbol = Object.getOwnPropertySymbols(parsed).find((symbol) => {
+            const descriptor = Object.getOwnPropertyDescriptor(parsed, symbol);
+            return descriptor?.enumerable === false
+                && typeof descriptor.value?.update === 'function';
+        });
+        assert.ok(hiddenRuntimeSymbol,
+            'the cyclic controller stays on a non-enumerable runtime property');
+        assert.doesNotThrow(() => structuredClone(parsed.userData),
+            'serializable scene metadata must not capture the cyclic VRM controller');
+
+        clone = cloneModelAsset(parsed);
+        assert.equal(hasModelAssetRuntime(clone), false,
+            'an ordinary scene clone must not retain a controller bound to the source bones');
+        assert.doesNotThrow(() => structuredClone(clone.userData));
+
+        assert.equal(material.uvAnimationScrollXOffset, 0);
+        assert.equal(updateModelAssetRuntime(parsed, 0.05), true);
+        assert.ok(Math.abs(material.uvAnimationScrollXOffset - 0.025) < 1e-9,
+            'VRM.update advances MToon material animation');
+    } finally {
+        disposeModelAssetInstance(clone);
+        disposeModelAsset(parsed);
+        if (previousProgressEvent === undefined) delete globalThis.ProgressEvent;
+        else globalThis.ProgressEvent = previousProgressEvent;
+    }
+});
+
+test('AssetManager gives full VRM leases independent controllers and materials', async () => {
+    const previousProgressEvent = globalThis.ProgressEvent;
+    globalThis.ProgressEvent ||= class ProgressEvent {
+        constructor(type, init = {}) {
+            this.type = type;
+            Object.assign(this, init);
+        }
+    };
+    const manager = new AssetManager({ modules: { get: () => null } });
+    let first = null;
+    let second = null;
+    try {
+        const blob = makeMinimalVRMBlob();
+        first = await manager.acquireModelAsset('same-vrm', blob, {
+            name: 'avatar.vrm',
+            mimeType: 'model/gltf-binary'
+        });
+        second = await manager.acquireModelAsset('same-vrm', blob, {
+            name: 'avatar.vrm',
+            mimeType: 'model/gltf-binary'
+        });
+
+        const firstMaterial = firstModelMaterial(first.model);
+        const secondMaterial = firstModelMaterial(second.model);
+        assert.notEqual(first.model, second.model);
+        assert.notEqual(first.model.getObjectByName('hips'), second.model.getObjectByName('hips'));
+        assert.notEqual(firstMaterial, secondMaterial);
+        assert.equal(hasModelAssetRuntime(first.model), true);
+        assert.equal(hasModelAssetRuntime(second.model), true);
+        assert.equal(manager.modelAssets.size, 0,
+            'full VRMs do not use the static shared-template cache');
+
+        assert.equal(updateModelAssetRuntime(first.model, 0.05), true);
+        assert.ok(Math.abs(firstMaterial.uvAnimationScrollXOffset - 0.025) < 1e-9);
+        assert.equal(secondMaterial.uvAnimationScrollXOffset, 0,
+            'advancing one lease must not mutate another avatar');
+
+        first.release();
+        assert.equal(first.model, null);
+        assert.equal(hasModelAssetRuntime(second.model), true,
+            'releasing one independently parsed avatar leaves the other live');
+    } finally {
+        first?.release();
+        second?.release();
+        manager.destroy();
         if (previousProgressEvent === undefined) delete globalThis.ProgressEvent;
         else globalThis.ProgressEvent = previousProgressEvent;
     }

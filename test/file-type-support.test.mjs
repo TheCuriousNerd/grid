@@ -25,6 +25,7 @@ import {
     getModelOrientationCorrection,
     getPortableModelUpAxis,
     imageNeedsFrameUpdates,
+    is3DModelType,
     isGifType,
     isLoopableAnimationType,
     normalizeAnimationSpeed,
@@ -177,6 +178,25 @@ test('generic MIME declarations fall back to the filename', () => {
     );
     assert.equal(resolveMimeType('image/custom', 'photo.png'), 'image/custom');
     assert.equal(resolveMimeType('text/plain; charset=utf-8', 'notes.txt'), 'text/plain');
+});
+
+test('VRM files use the GLB MIME path and Y-up model policy', () => {
+    assert.equal(getMimeType('Avatar.VRM'), 'model/gltf-binary');
+    assert.equal(
+        resolveMimeType('application/octet-stream', 'avatar.vrm'),
+        'model/gltf-binary'
+    );
+    assert.equal(is3DModelType('application/octet-stream', 'avatar.vrm'), true);
+    assert.equal(is3DModelType('model/vrm', 'avatar'), true);
+    assert.equal(getDefaultModelUpAxis('application/octet-stream', 'avatar.vrm'), 'auto');
+    assert.equal(resolveModelUpAxis('application/octet-stream', 'avatar.vrm', 'auto'), 'y-up');
+    assert.equal(resolveModelUpAxis('model/vrm', 'avatar', 'auto'), 'y-up');
+
+    assert.equal(is3DModelType('model/vrml', 'legacy.wrl'), false);
+    assert.equal(is3DModelType('model/vrma', 'motion.vrma'), false,
+        'the separate VRM Animation format is not a renderable model');
+    assert.equal(is3DModelType('model/gltf-binary', 'motion.vrma'), false,
+        'the filename keeps VRMA out even when a producer uses the GLB MIME type');
 });
 
 test('variable-duration GIF frames resolve deterministically from shared time', () => {
