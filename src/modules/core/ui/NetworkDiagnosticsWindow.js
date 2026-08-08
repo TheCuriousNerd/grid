@@ -24,6 +24,11 @@
  */
 
 import { renderIconValue } from './icons/GridIcon.js';
+import {
+    captureTabStripOffset,
+    enableTabStripWheelScroll,
+    restoreTabStripOffset
+} from './TabStripScroll.js';
 
 const TABS = Object.freeze([
     { id: 'overview', label: 'Overview', icon: 'grid:network' },
@@ -527,6 +532,9 @@ export class NetworkDiagnosticsWindow {
         }
 
         const previousPane = root.querySelector('.gn-d-pane');
+        const previousTabStripOffset = root._diagRenderedTab === state.tab
+            ? captureTabStripOffset(root.querySelector('.gn-d-tabs'))
+            : null;
         const previousScroll = root._diagRenderedTab === state.tab
             && Number.isFinite(previousPane?.scrollTop)
             ? previousPane.scrollTop
@@ -544,7 +552,9 @@ export class NetworkDiagnosticsWindow {
         this._renderSummary(summary, snapshot);
         root.appendChild(summary);
 
-        root.appendChild(this._buildTabStrip(root, snapshot));
+        const tabStrip = this._buildTabStrip(root, snapshot);
+        root.appendChild(tabStrip);
+        restoreTabStripOffset(tabStrip, previousTabStripOffset);
 
         const pane = el('div', 'gn-d-pane');
         root.appendChild(pane);
@@ -598,6 +608,7 @@ export class NetworkDiagnosticsWindow {
         const strip = el('div', 'gn-d-tabs');
         strip.setAttribute('role', 'tablist');
         strip.setAttribute('aria-label', 'Network diagnostics views');
+        enableTabStripWheelScroll(strip);
 
         const counts = {
             peers: snapshot.connection.peerCount,

@@ -1049,6 +1049,65 @@ test('accepted visitor directory spawns are stamped to the authenticated request
     const rebroadcast = harness.signedBroadcasts.at(-1)?.payload?.entity;
     assert.equal(rebroadcast.data.owner, VISITOR_KEY);
     assert.equal(rebroadcast.data.children[0].children[0].owner, VISITOR_KEY);
+    assert.equal(harness.events.some(({ event }) =>
+        event === 'space:visitor-spawn-accepted'), false,
+    'the file-custody event is not published for non-file spawns');
+});
+
+test('accepted visitor file spawns publish custody metadata for an unloaded owned layer', async () => {
+    const harness = createHarness();
+    const coldLayer = PERSONAL_LAYER + 1;
+    harness.manager.layerInfo.set(coldLayer, {
+        id: coldLayer,
+        name: 'Unloaded Workshop',
+        owner: OWNER_KEY,
+        spaceId: 'unloaded-workshop',
+        created: 12346
+    });
+    harness.manager.persistedState = {
+        version: 1,
+        activeLayer: PERSONAL_LAYER,
+        layers: {
+            [coldLayer]: {
+                spaceId: 'unloaded-workshop',
+                layerInfo: clone(harness.manager.layerInfo.get(coldLayer)),
+                components: [],
+                entities: []
+            }
+        }
+    };
+    const file = makeSavedEntity('cold-visitor-file', 'core:file', {
+        name: 'cold.bin',
+        size: 17,
+        hash: 'c'.repeat(64),
+        owner: OWNER_KEY
+    });
+
+    await harness.manager._processLayerEntityRequest({
+        type: 'layer-entity-request',
+        action: 'spawn',
+        fromPeerId: 'visitor-peer',
+        ownerPublicKey: OWNER_KEY,
+        layerId: coldLayer,
+        entity: file
+    });
+
+    assert.equal(harness.entities.has(file.id), false,
+        'the cold path does not load or render the inactive layer');
+    assert.equal(
+        harness.manager.persistedState.layers[coldLayer].entities[0]?.id,
+        file.id);
+    const custody = harness.events.find(({ event }) =>
+        event === 'space:visitor-spawn-accepted')?.payload;
+    assert.deepEqual(custody, {
+        entity: {
+            ...file,
+            data: { ...file.data, owner: VISITOR_KEY }
+        },
+        layerId: coldLayer,
+        loaded: false,
+        requesterPublicKey: VISITOR_KEY
+    });
 });
 
 test('non-serializable visitor spawn payloads are denied before apply or rebroadcast', async () => {

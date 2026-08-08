@@ -79,7 +79,9 @@
         "wait-on": "^9.0.3"
     },
     "dependencies": {
+        "@adobe/spz": "^0.2.2",
         "@pixiv/three-vrm": "^3.5.5",
+        "@sparkjsdev/spark": "^2.1.0",
         "body-parser": "^2.2.1",
         "cors": "^2.8.5",
         "electron-updater": "^6.8.9",
@@ -89,7 +91,7 @@
         "marked": "^15.0.12",
         "node-forge": "^1.4.0",
         "pdfjs-dist": "^6.1.200",
-        "three": "^0.160.0",
+        "three": "^0.180.0",
         "ws": "^8.18.3"
     },
     "build": {

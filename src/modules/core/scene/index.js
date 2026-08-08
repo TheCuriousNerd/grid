@@ -4,6 +4,7 @@ import { AVATAR_DISC_CENTER_HEIGHT } from '../../../core/avatarDisc.js';
 import { splitSerializedColor } from '../../../core/color.js';
 import { FlatlandPresentationManager } from '../../../core/FlatlandPresentation.js';
 import { keyboardEventTargetsInteractiveUI } from '../input/InputController.js';
+import { createGaussianSplatRenderer } from '../assets/GaussianSplatSupport.js';
 import { PLACED_WINDOW_PUNCH_LAYER } from '../ui/WindowManager.js';
 import {
     normalizeCameraEffectConfig,
@@ -1339,6 +1340,50 @@ export function normalizeThirdPersonRotationOffset(
     return { x: normalize('x'), y: normalize('y'), z: normalize('z') };
 }
 
+/**
+ * Construct the one Spark renderer shared by the live world, but only after a
+ * Gaussian asset is actually ready to attach. Concurrent callers share the
+ * same initialization, and a scene reload disposes a renderer that finishes
+ * against the replaced WebGL context instead of attaching stale resources.
+ */
+export async function ensureGaussianSplatRenderer(
+    sceneModule,
+    factory = createGaussianSplatRenderer
+) {
+    if (sceneModule?.gaussianSplatRenderer) return sceneModule.gaussianSplatRenderer;
+    if (sceneModule?._gaussianSplatRendererPromise) {
+        return await sceneModule._gaussianSplatRendererPromise;
+    }
+    const renderer = sceneModule?.renderer;
+    const scene = sceneModule?.scene;
+    if (!renderer || !scene) throw new Error('The live scene renderer is unavailable');
+    const generation = sceneModule._gaussianSplatRendererGeneration || 0;
+
+    const pending = (async () => {
+        const shared = await factory(renderer);
+        if (sceneModule._gaussianSplatRendererGeneration !== generation
+            || sceneModule.renderer !== renderer
+            || sceneModule.scene !== scene) {
+            shared?.dispose?.();
+            return null;
+        }
+        shared.name = 'grid-gaussian-splat-renderer';
+        if (!shared.userData || typeof shared.userData !== 'object') shared.userData = {};
+        shared.userData.gridPostProcessAuxiliaryExcluded = true;
+        scene.add(shared);
+        sceneModule.gaussianSplatRenderer = shared;
+        return shared;
+    })();
+    sceneModule._gaussianSplatRendererPromise = pending;
+    try {
+        return await pending;
+    } finally {
+        if (sceneModule._gaussianSplatRendererPromise === pending) {
+            sceneModule._gaussianSplatRendererPromise = null;
+        }
+    }
+}
+
 export default {
     async onLoad(grid, ctx) {
         this.grid = grid;
@@ -1349,6 +1394,10 @@ export default {
         window.THREE = THREE;
 
         this.scene = new THREE.Scene();
+        this._gaussianSplatRendererGeneration =
+            (this._gaussianSplatRendererGeneration || 0) + 1;
+        this._gaussianSplatRendererPromise = null;
+        this.gaussianSplatRenderer = null;
         this.camera = new THREE.PerspectiveCamera(
             DEFAULT_CAMERA_FOV,
             window.innerWidth / window.innerHeight,
@@ -1910,6 +1959,9 @@ export default {
     },
 
     onUnload(grid, { reloading } = {}) {
+        this._gaussianSplatRendererGeneration =
+            (this._gaussianSplatRendererGeneration || 0) + 1;
+        this._gaussianSplatRendererPromise = null;
         const retainedWalkColliders = reloading && this.walkColliders instanceof Map
             ? new Map(this.walkColliders)
             : null;
@@ -2009,6 +2061,9 @@ export default {
         this._appliedRenderPixelRatio = null;
         this._appliedShadowQuality = null;
         this._renderQualityPending = false;
+        this.gaussianSplatRenderer?.removeFromParent?.();
+        this.gaussianSplatRenderer?.dispose?.();
+        this.gaussianSplatRenderer = null;
         this.renderer?.dispose();
         // Give the GPU context back — browsers only allow a handful.
         this.renderer?.forceContextLoss?.();
@@ -2153,6 +2208,10 @@ export default {
     },
 
     api: {
+        async ensureGaussianSplatRenderer() {
+            return await ensureGaussianSplatRenderer(this);
+        },
+
         getNavigationCamera() {
             return this.navigationCamera || this.camera || null;
         },

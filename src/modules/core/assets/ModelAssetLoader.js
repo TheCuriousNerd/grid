@@ -10,9 +10,22 @@ import { MeshoptDecoder } from 'three/examples/jsm/libs/meshopt_decoder.module.j
 import { clone as cloneSkeleton } from 'three/examples/jsm/utils/SkeletonUtils.js';
 import { VRMLoaderPlugin, VRMUtils } from '@pixiv/three-vrm';
 import { resolveModelNodePath } from './ModelGraph.js';
+import {
+    disposeGaussianSplatModels,
+    expandGaussianSplatBounds,
+    gaussianSplatCount,
+    inspectGaussianSplatAsset,
+    isGaussianSplatModel,
+    isGaussianSplatModelAsset,
+    parseGaussianSplatAsset,
+    setGaussianSplatOpacity
+} from './GaussianSplatSupport.js';
 import { describeSourceModelType } from '../files/FileTypeSupport.js';
 
-const MODEL_FORMATS = new Set(['glb', 'gltf', 'vrm', 'obj', 'stl', 'ply', 'fbx']);
+const MODEL_FORMATS = new Set([
+    'glb', 'gltf', 'vrm', 'obj', 'stl', 'ply', 'fbx',
+    'spz', 'splat', 'ksplat', 'sog', 'rad'
+]);
 const MATERIAL_SURFACE_ORIGINAL = Symbol.for('grid.materialSurface.original');
 // File entities and component runtimes survive core.assets hot reloads. Keep
 // the private controller key stable so the replacement module can continue to
@@ -125,11 +138,44 @@ export function resolveModelVertexLimit(configured) {
 }
 
 export function countModelVertices(model) {
-    let count = 0;
+    return getModelAssetComplexity(model).total;
+}
+
+/**
+ * Shared geometry budget used by mesh models and Gaussian splats. The legacy
+ * countModelVertices() name remains as an API compatibility alias, but callers
+ * can use this richer result to give accurate diagnostics.
+ */
+export function getModelAssetComplexity(model) {
+    let vertices = 0;
+    let splats = 0;
     model?.traverse?.((object) => {
-        count += object.geometry?.attributes?.position?.count || 0;
+        vertices += object.geometry?.attributes?.position?.count || 0;
+        if (isGaussianSplatModel(object)) splats += gaussianSplatCount(object);
     });
-    return count;
+    const total = vertices + splats;
+    return {
+        vertices,
+        splats,
+        total,
+        unit: splats > 0 && vertices === 0
+            ? 'splats'
+            : vertices > 0 && splats === 0
+                ? 'vertices'
+                : 'renderable points'
+    };
+}
+
+/** Bounds for ordinary Three.js geometry plus Spark SplatMesh nodes. */
+export function getModelAssetBounds(model, target = new THREE.Box3()) {
+    target.makeEmpty();
+    model?.updateWorldMatrix?.(true, true);
+    target.setFromObject(model);
+    return expandGaussianSplatBounds(model, target);
+}
+
+export function applyModelAssetOpacity(model, opacity) {
+    return setGaussianSplatOpacity(model, opacity);
 }
 
 const MIME_FORMATS = new Map([
@@ -143,7 +189,20 @@ const MIME_FORMATS = new Map([
     ['model/obj', 'obj'],
     ['model/stl', 'stl'],
     ['model/ply', 'ply'],
-    ['model/fbx', 'fbx']
+    ['model/fbx', 'fbx'],
+    ['model/vnd.spz', 'spz'],
+    ['model/spz', 'spz'],
+    ['application/vnd.spz', 'spz'],
+    ['application/x-spz', 'spz'],
+    ['model/vnd.gaussian-splat', 'splat'],
+    ['model/splat', 'splat'],
+    ['application/x-splat', 'splat'],
+    ['model/vnd.ksplat', 'ksplat'],
+    ['application/x-ksplat', 'ksplat'],
+    ['model/vnd.sog', 'sog'],
+    ['application/x-sog', 'sog'],
+    ['model/vnd.rad', 'rad'],
+    ['application/x-rad', 'rad']
 ]);
 
 function extensionOf(filename = '') {
@@ -260,6 +319,15 @@ export async function parseModelAsset(blob, meta = {}) {
         throw new Error(source?.message || `Unsupported model format: ${name || 'unknown'}`);
     }
 
+    // PLY is both an ordinary mesh/point container and the most common
+    // uncompressed Gaussian-splat container. Inspect its bounded ASCII header
+    // before choosing a parser; explicit splat containers take this path
+    // immediately. The Spark renderer then owns their sorting and projection.
+    const splatInspection = await inspectGaussianSplatAsset(blob, { ...meta, format });
+    if (splatInspection.isGaussianSplat) {
+        return await parseGaussianSplatAsset(blob, meta, splatInspection);
+    }
+
     if (format === 'obj') {
         return new OBJLoader().parse(await blob.text());
     }
@@ -374,6 +442,9 @@ export function markGltfMaterialConvention(root) {
  */
 export function cloneModelAsset(model) {
     if (!model?.isObject3D) throw new TypeError('A parsed Three.js model is required');
+    if (isGaussianSplatModel(model)) {
+        throw new Error('Gaussian splats require independent renderer-backed instances');
+    }
     // SkeletonUtils intentionally shares geometry, materials, and textures.
     // Geometry/textures are safe cache wins, but materials are mutable editor
     // state (for example the existing object color control). Give each lease
@@ -488,6 +559,10 @@ export function unwrapMaterialSurfaceOverrides(model) {
  */
 export function disposeModelAssetInstance(model) {
     if (!model) return;
+    if (disposeGaussianSplatModels(model) > 0) {
+        model.removeFromParent?.();
+        return;
+    }
     disposeModelAssetRuntime(model);
     unwrapMaterialSurfaceOverrides(model);
     const materials = new Set();
@@ -543,6 +618,7 @@ function disposeTextureValue(value, textures, visited) {
  */
 export function disposeModelAsset(model) {
     if (!model) return;
+    disposeGaussianSplatModels(model);
     disposeModelAssetRuntime(model);
     unwrapMaterialSurfaceOverrides(model);
     const geometries = new Set();
@@ -581,3 +657,5 @@ export function disposeModelAsset(model) {
 
     model.removeFromParent?.();
 }
+
+export { isGaussianSplatModel, isGaussianSplatModelAsset };

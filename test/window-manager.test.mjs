@@ -236,9 +236,11 @@ function createHarness(t, { userSettings = null } = {}) {
     const window = {
         innerWidth: 1280,
         innerHeight: 720,
+        Element: FakeElement,
         addEventListener() {},
         removeEventListener() {}
     };
+    document.defaultView = window;
     globalThis.document = document;
     globalThis.window = window;
     globalThis.Element = FakeElement;
