@@ -1049,6 +1049,9 @@ test('accepted visitor directory spawns are stamped to the authenticated request
     const rebroadcast = harness.signedBroadcasts.at(-1)?.payload?.entity;
     assert.equal(rebroadcast.data.owner, VISITOR_KEY);
     assert.equal(rebroadcast.data.children[0].children[0].owner, VISITOR_KEY);
+    assert.equal(harness.events.some(({ event }) =>
+        event === 'space:visitor-spawn-accepted'), false,
+    'the file-custody event is not published for non-file spawns');
 });
 
 test('accepted visitor file spawns publish custody metadata for an unloaded owned layer', async () => {
