@@ -46,6 +46,7 @@ jobs:
             | bunzip2 \
             > scripts/pr319_hardening.py
           python3 scripts/pr319_hardening_fixups.py
+          python3 scripts/pr319_test_fixups.py
           python3 -m py_compile scripts/pr319_hardening.py
 
       - name: Set up Node
@@ -126,7 +127,7 @@ jobs:
         shell: bash
         run: |
           rm -f pr319-generated.diff scripts/pr319_hardening.py scripts/pr319_hardening_fixups.py \
-            scripts/pr319_hardening.py.bz2.b64.part* \
+            scripts/pr319_test_fixups.py scripts/pr319_hardening.py.bz2.b64.part* \
             .github/workflows/pr319-hardening.yml
           git config user.name "OpenAI"
           git config user.email "noreply@openai.com"
