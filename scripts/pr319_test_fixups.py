@@ -68,6 +68,66 @@ replace_once("test/public-mesh-routes.test.mjs",
     // pass merely because every frame was dropped.
     p2pB.broadcastToMesh({ type: 'broadcast', from: 'fan-b-user', data: { hello: true } });
 """)
+
+replace_once("test/space-network-console.test.mjs",
+"""test('server identify challenges bind the advertised profile to a signed nonce', async () => {
+    const challenge = 'ab'.repeat(32);
+""",
+"""test('server identify challenges bind the advertised profile to a signed nonce and server route', async () => {
+    const challenge = 'ab'.repeat(32);
+    const serverPublicKey = `04${'c'.repeat(128)}`;
+""")
+
+replace_once("test/space-network-console.test.mjs",
+"""        payload: { challenge }
+""",
+"""        payload: { challenge, serverPublicKey }
+""")
+
+replace_once("test/space-network-console.test.mjs",
+"""        challenge,
+        at: undefined,
+        payload: {
+""",
+"""        challenge,
+        at: undefined,
+        serverPublicKey,
+        payload: {
+""")
+
+replace_once("scripts/smoke-test.mjs",
+"""const ASSERT_TIMEOUT_MS = 8000;
+""",
+"""const ASSERT_TIMEOUT_MS = 8000;
+const SMOKE_PUBLIC_KEY_A = `04${'a'.repeat(128)}`;
+const SMOKE_PUBLIC_KEY_B = `04${'b'.repeat(128)}`;
+""")
+
+replace_once("scripts/smoke-test.mjs",
+"""        alice = new TestClient('Smoke Alice', 'smoke-public-key-a', url);
+        bob = new TestClient('Smoke Bob', 'smoke-public-key-b', url);
+""",
+"""        alice = new TestClient('Smoke Alice', SMOKE_PUBLIC_KEY_A, url);
+        bob = new TestClient('Smoke Bob', SMOKE_PUBLIC_KEY_B, url);
+""")
+
+replace_once("scripts/smoke-test.mjs",
+"""            msg.payload?.publicKey === 'smoke-public-key-b'
+""",
+"""            msg.payload?.publicKey === SMOKE_PUBLIC_KEY_B
+""")
+
+replace_once("scripts/smoke-test.mjs",
+"""        const bobSawAlice = bobWelcome.payload.peers.some((peer) => peer.publicKey === 'smoke-public-key-a');
+""",
+"""        const bobSawAlice = bobWelcome.payload.peers.some((peer) => peer.publicKey === SMOKE_PUBLIC_KEY_A);
+""")
+
+replace_once("scripts/smoke-test.mjs",
+"""                ownerPublicKey: 'smoke-public-key-a',
+""",
+"""                ownerPublicKey: SMOKE_PUBLIC_KEY_A,
+""")
 '''
 
 p.write_text(s)
