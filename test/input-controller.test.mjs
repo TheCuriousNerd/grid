@@ -6,8 +6,10 @@ import {
     isEditableKeyboardTarget,
     isInteractiveKeyboardTarget,
     isMobileKeyboardProxy,
+    keyboardEventOwnsNativeUndo,
     keyboardEventTargetsEditableUI,
-    keyboardEventTargetsInteractiveUI
+    keyboardEventTargetsInteractiveUI,
+    ownsNativeUndoTarget
 } from '../src/modules/core/input/InputController.js';
 import inputModule, { readSavedLayout } from '../src/modules/core/input/index.js';
 import { PartyHUD } from '../src/modules/core/ui/PartyHUD.js';
@@ -51,6 +53,7 @@ function target(tagName, options = {}) {
     const attributes = options.attributes || {};
     return {
         tagName,
+        type: options.type,
         isContentEditable: options.isContentEditable === true,
         href: options.href,
         getAttribute: (name) => name === 'href'
@@ -678,6 +681,58 @@ test('input interaction guard recognizes native, contenteditable, and nested ARI
     assert.equal(keyboardEventTargetsInteractiveUI({ target: body }, { activeElement: body }), false);
     assert.equal(keyboardEventTargetsEditableUI({ target: body }, { activeElement: input }), true);
     assert.equal(keyboardEventTargetsEditableUI({ target: body }, { activeElement: button }), false);
+});
+
+test('only a text caret or a browser guest owns the undo chord', () => {
+    const body = target('BODY');
+
+    // These answer Ctrl+Z with a text undo of their own.
+    for (const element of [
+        target('TEXTAREA'),
+        target('INPUT'),
+        target('INPUT', { type: 'text' }),
+        target('INPUT', { type: 'number' }),
+        target('INPUT', { type: 'password' }),
+        target('DIV', { isContentEditable: true }),
+        target('WEBVIEW'),
+        target('DIV', { attributes: { 'data-grid-browser-host': 'grid-browser-1' } })
+    ]) {
+        assert.equal(ownsNativeUndoTarget(element), true,
+            `${element.tagName}${element.type ? `[${element.type}]` : ''}`);
+    }
+
+    // These do not, so the chord stays the world history's. Grid's own panels
+    // are built from them, which is what keeps a Component Editor or properties
+    // pane edit undoable without clicking back to the canvas first.
+    for (const element of [
+        body,
+        target('BUTTON'),
+        target('SELECT'),
+        target('INPUT', { type: 'checkbox' }),
+        target('INPUT', { type: 'range' }),
+        target('INPUT', { type: 'color' }),
+        target('A', { href: '/profile' }),
+        // A row inside the Objects tree: interactive, but with no undo of its
+        // own — the tree's edits go on the world history like everything else.
+        {
+            ...target('DIV'),
+            closest: (selector) => (selector.includes('role="tree"') ? { role: 'tree' } : null)
+        }
+    ]) {
+        assert.equal(ownsNativeUndoTarget(element), false,
+            `${element.tagName}${element.type ? `[${element.type}]` : ''}`);
+        // Every one of them still holds off the world's held-movement bindings.
+        assert.equal(
+            isInteractiveKeyboardTarget(element),
+            element !== body,
+            `${element.tagName} interactive`
+        );
+    }
+
+    const textField = target('INPUT', { type: 'text' });
+    assert.equal(keyboardEventOwnsNativeUndo({ target: body }, { activeElement: textField }), true);
+    assert.equal(keyboardEventOwnsNativeUndo({ target: textField }, { activeElement: body }), true);
+    assert.equal(keyboardEventOwnsNativeUndo({ target: body }, { activeElement: body }), false);
 });
 
 test('the mobile keyboard proxy feeds Grid bindings instead of suppressing them', (t) => {

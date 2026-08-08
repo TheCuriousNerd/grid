@@ -36,6 +36,18 @@ const INTERACTIVE_KEYBOARD_SELECTOR = [
 const EDITABLE_KEYBOARD_SELECTOR =
     `input,textarea,select,[contenteditable="true"],${BROWSER_PANEL_SELECTOR}`;
 
+// Ctrl/Cmd+Z belongs to whatever is holding a text caret, because the platform
+// answers it there with its own per-field text undo. Nothing else does: a
+// button, checkbox, slider, colour swatch, select or tree row has no undo of
+// its own, so the chord stays Grid's while one of them is focused. That is what
+// keeps an edit made in a panel — the Component Editor, the properties pane —
+// undoable without clicking back to the world first.
+const NATIVE_UNDO_SELECTOR =
+    `textarea,[contenteditable="true"],${BROWSER_PANEL_SELECTOR}`;
+const NATIVE_UNDO_INPUT_TYPES = new Set([
+    'text', 'search', 'url', 'tel', 'email', 'password', 'number'
+]);
+
 function isBrowserPanelTarget(element) {
     const tagName = String(element.tagName || '').toLowerCase();
     if (tagName === 'webview') return true;
@@ -73,6 +85,25 @@ export function isEditableKeyboardTarget(element) {
     const tagName = String(element.tagName || '').toLowerCase();
     if (['input', 'textarea', 'select'].includes(tagName)) return true;
     return !!element.closest?.(EDITABLE_KEYBOARD_SELECTOR);
+}
+
+export function ownsNativeUndoTarget(element) {
+    if (!element || typeof element !== 'object') return false;
+    if (isMobileKeyboardProxy(element)) return false;
+    if (element.isContentEditable) return true;
+    if (isBrowserPanelTarget(element)) return true;
+    const tagName = String(element.tagName || '').toLowerCase();
+    if (tagName === 'textarea') return true;
+    if (tagName === 'input') {
+        // An input with no type attribute is a text field.
+        return NATIVE_UNDO_INPUT_TYPES.has(String(element.type || 'text').toLowerCase());
+    }
+    return !!element.closest?.(NATIVE_UNDO_SELECTOR);
+}
+
+export function keyboardEventOwnsNativeUndo(event, documentRef = globalThis.document) {
+    return ownsNativeUndoTarget(event?.target)
+        || ownsNativeUndoTarget(documentRef?.activeElement);
 }
 
 export function keyboardEventTargetsInteractiveUI(event, documentRef = globalThis.document) {
