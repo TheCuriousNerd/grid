@@ -48,6 +48,14 @@ import {
     DEFAULT_MAXIMIZE_WINDOWS_EDGE_TO_EDGE,
     MAXIMIZE_WINDOWS_EDGE_TO_EDGE_SETTING
 } from './WindowPreferences.js';
+import {
+    DEFAULT_RENDER_QUALITY,
+    DEFAULT_SHADOW_QUALITY,
+    RENDER_QUALITY_OPTIONS,
+    RENDER_QUALITY_SETTING,
+    SHADOW_QUALITY_OPTIONS,
+    SHADOW_QUALITY_SETTING
+} from '../scene/RenderQualityManager.js';
 
 // Two bindings may never be cleared away, because each one is the door to a
 // surface nothing else opens directly. The Cyberdeck holds this editor, so
@@ -231,6 +239,35 @@ async function fillGeneralPane(grid, pane, { notify, use }) {
         return box;
     };
 
+    const selectRow = (section, key, label, description, options, defaultValue) => {
+        const row = settingRow(label, description, 'label');
+        const select = document.createElement('select');
+        select.className = 'cyb-settings-select';
+        select.dataset.settingKey = key;
+        select.title = label;
+        select.setAttribute('aria-label', label);
+        for (const optionDefinition of options) {
+            const option = document.createElement('option');
+            option.value = optionDefinition.value;
+            option.textContent = optionDefinition.label;
+            select.appendChild(option);
+        }
+        select.value = options.some(({ value }) => value === settings[key])
+            ? settings[key]
+            : defaultValue;
+        select.addEventListener('change', async () => {
+            const value = options.some((option) => option.value === select.value)
+                ? select.value
+                : defaultValue;
+            select.value = value;
+            await write(key, value);
+            grid.modules.emit('settings:changed', { key, value });
+        });
+        row.append(select);
+        section.appendChild(row);
+        return select;
+    };
+
     const colorRow = (section, key, label, description, defaultValue) => {
         const row = settingRow(label, description, 'label');
         const picker = document.createElement('input');
@@ -322,6 +359,22 @@ async function fillGeneralPane(grid, pane, { notify, use }) {
     controls.appendChild(touchRow);
 
     const visualEffects = makeSection('Visual Effects');
+    selectRow(
+        visualEffects,
+        RENDER_QUALITY_SETTING,
+        'Rendering quality',
+        'Auto adjusts scene resolution after sustained frame-rate changes. Quality uses the display’s native scale; Balanced and Performance use progressively fewer pixels.',
+        RENDER_QUALITY_OPTIONS,
+        DEFAULT_RENDER_QUALITY
+    );
+    selectRow(
+        visualEffects,
+        SHADOW_QUALITY_SETTING,
+        'Shadow quality',
+        'Auto follows Rendering quality. This is a local display override and does not change which objects or lights the space author marked for shadows.',
+        SHADOW_QUALITY_OPTIONS,
+        DEFAULT_SHADOW_QUALITY
+    );
     toggleRow(
         visualEffects,
         'allowSpaceCameraEffects',

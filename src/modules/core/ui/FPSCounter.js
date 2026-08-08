@@ -3,6 +3,26 @@ export const FPS_WIDGET_ID = 'core.ui:fps';
 
 const SAMPLE_INTERVAL = 0.5;
 
+export function formatPerformanceCount(value) {
+    const number = Math.max(0, Number(value) || 0);
+    if (number >= 1_000_000_000) {
+        return `${(number / 1_000_000_000)
+            .toFixed(number >= 10_000_000_000 ? 0 : 1)}B`;
+    }
+    if (number >= 1_000_000) {
+        return `${(number / 1_000_000).toFixed(number >= 10_000_000 ? 0 : 1)}M`;
+    }
+    if (number >= 1_000) {
+        return `${(number / 1_000).toFixed(number >= 10_000 ? 0 : 1)}K`;
+    }
+    return String(Math.round(number));
+}
+
+function finiteOrNull(value) {
+    const number = Number(value);
+    return Number.isFinite(number) ? number : null;
+}
+
 /**
  * Lightweight frame-rate widget driven by a context-owned animation-frame
  * loop. It does no sampling work while hidden and resets before each newly
@@ -14,6 +34,8 @@ export class FPSCounter {
         this.widgetManager = widgetManager;
         this.ctx = ctx;
         this.valueEl = null;
+        this.detailsEl = null;
+        this.metricEls = null;
         this._unregisterKind = null;
         this._elapsed = 0;
         this._frames = 0;
@@ -31,8 +53,8 @@ export class FPSCounter {
             () => this._buildWidget(),
             {
                 owner: this.grid.moduleId || 'core.ui',
-                label: 'FPS counter',
-                description: 'Live renderer frame rate, sampled twice per second.',
+                label: 'Performance monitor',
+                description: 'Live frame rate, draw calls, triangles, resolution, and shadow quality.',
                 defaultPlacement: 'top-right',
                 defaultVisible: false,
                 configurable: true
@@ -70,6 +92,8 @@ export class FPSCounter {
         this._unregisterKind?.();
         this._unregisterKind = null;
         this.valueEl = null;
+        this.detailsEl = null;
+        this.metricEls = null;
         document.getElementById('grid-fps-counter-styles')?.remove();
     }
 
@@ -89,7 +113,53 @@ export class FPSCounter {
         this.valueEl.textContent = String(fps);
         this.valueEl.dataset.tone = fps < 30 ? 'low' : fps < 50 ? 'medium' : 'high';
         this.valueEl.setAttribute('aria-label', `${fps} frames per second`);
+        this._updatePerformanceDetails(fps);
         this._resetSample();
+    }
+
+    _updatePerformanceDetails(fps) {
+        if (!this.metricEls) return;
+        // Resolve the live scene module each sample so this widget survives a
+        // core.scene reload without retaining its renderer or API closure.
+        const status = this.grid.modules.get?.('core.scene')?.api?.getPerformanceStatus?.() || null;
+        const render = status?.render || null;
+        const averageFrameMs = finiteOrNull(status?.averageFrameMs) ?? (fps > 0 ? 1000 / fps : null);
+        const renderScale = finiteOrNull(status?.renderScale);
+        const pixelRatio = finiteOrNull(status?.appliedPixelRatio)
+            ?? finiteOrNull(status?.pixelRatio);
+
+        this.metricEls.frame.textContent = averageFrameMs === null
+            ? '—'
+            : `${averageFrameMs.toFixed(1)} ms`;
+        this.metricEls.calls.textContent = render
+            ? formatPerformanceCount(render.calls)
+            : '—';
+        this.metricEls.triangles.textContent = render
+            ? formatPerformanceCount(render.triangles)
+            : '—';
+        this.metricEls.resolution.textContent = renderScale === null
+            ? '—'
+            : `${Math.round(renderScale * 100)}%${pixelRatio === null
+                ? ''
+                : ` · ${pixelRatio.toFixed(2)}×`}`;
+        this.metricEls.resources.textContent = render
+            ? `${formatPerformanceCount(render.geometries)} geo · `
+                + `${formatPerformanceCount(render.textures)} tex`
+            : '—';
+        const renderLabel = status?.renderQualityLabel || 'Unavailable';
+        const shadowLabel = status?.effectiveShadowQualityLabel
+            || (status?.shadowsEnabled === false ? 'Off' : '—');
+        this.metricEls.quality.textContent = `${renderLabel} · shadows ${String(shadowLabel).toLowerCase()}`;
+
+        const summary = [
+            `${fps} frames per second`,
+            this.metricEls.frame.textContent,
+            `${this.metricEls.calls.textContent} draw calls`,
+            `${this.metricEls.triangles.textContent} triangles`,
+            `${this.metricEls.resolution.textContent} resolution`,
+            this.metricEls.quality.textContent
+        ].join(', ');
+        this.detailsEl?.setAttribute('aria-label', summary);
     }
 
     _resetSample() {
@@ -136,23 +206,56 @@ export class FPSCounter {
         unit.textContent = 'FPS';
         unit.setAttribute('aria-hidden', 'true');
 
-        content.append(value, unit);
+        const primary = document.createElement('div');
+        primary.className = 'grid-fps-counter__primary';
+        primary.append(value, unit);
+
+        const details = document.createElement('div');
+        details.className = 'grid-fps-counter__details';
+        const metricEls = {};
+        const metric = (key, label, { wide = false } = {}) => {
+            const row = document.createElement('div');
+            row.className = `grid-fps-counter__metric${wide ? ' grid-fps-counter__metric--wide' : ''}`;
+            const name = document.createElement('span');
+            name.className = 'grid-fps-counter__metric-label';
+            name.textContent = label;
+            const output = document.createElement('output');
+            output.className = 'grid-fps-counter__metric-value';
+            output.textContent = '—';
+            row.append(name, output);
+            details.appendChild(row);
+            metricEls[key] = output;
+        };
+        metric('frame', 'Frame');
+        metric('calls', 'Draw calls');
+        metric('triangles', 'Triangles');
+        metric('resolution', 'Resolution');
+        metric('resources', 'GPU assets');
+        metric('quality', 'Mode', { wide: true });
+
+        content.append(primary, details);
         this.valueEl = value;
+        this.detailsEl = details;
+        this.metricEls = metricEls;
 
         return {
-            title: 'Frame rate',
+            title: 'Performance',
             content,
-            width: 168,
+            width: 240,
             collapsible: false,
             dismissible: true,
             className: 'grid-fps-counter-widget',
-            ariaLabel: 'Frames per second counter',
+            ariaLabel: 'Renderer performance monitor',
             onCreate: () => {
                 this._resetSample();
                 this._ensureFrameLoop();
             },
             onDestroy: () => {
-                if (this.valueEl === value) this.valueEl = null;
+                if (this.valueEl === value) {
+                    this.valueEl = null;
+                    this.detailsEl = null;
+                    this.metricEls = null;
+                }
             }
         };
     }
@@ -167,10 +270,15 @@ export class FPSCounter {
             }
             .grid-fps-counter {
                 display: flex;
+                flex-direction: column;
+                gap: 10px;
+                font-variant-numeric: tabular-nums;
+            }
+            .grid-fps-counter__primary {
+                display: flex;
                 align-items: baseline;
                 justify-content: center;
                 gap: 7px;
-                font-variant-numeric: tabular-nums;
             }
             .grid-fps-counter__value {
                 color: #86efac;
@@ -184,6 +292,35 @@ export class FPSCounter {
                 font-size: 11px;
                 font-weight: 700;
                 letter-spacing: 0.08em;
+            }
+            .grid-fps-counter__details {
+                display: grid;
+                grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+                gap: 7px 12px;
+                padding-top: 9px;
+                border-top: 1px solid rgba(255, 255, 255, 0.1);
+            }
+            .grid-fps-counter__metric {
+                display: flex;
+                min-width: 0;
+                flex-direction: column;
+                gap: 2px;
+            }
+            .grid-fps-counter__metric--wide { grid-column: 1 / -1; }
+            .grid-fps-counter__metric-label {
+                color: rgba(255, 255, 255, 0.46);
+                font-size: 9px;
+                font-weight: 700;
+                letter-spacing: 0.06em;
+                text-transform: uppercase;
+            }
+            .grid-fps-counter__metric-value {
+                overflow: hidden;
+                color: rgba(255, 255, 255, 0.84);
+                font-size: 11px;
+                font-weight: 650;
+                text-overflow: ellipsis;
+                white-space: nowrap;
             }
         `;
         document.head.appendChild(style);
