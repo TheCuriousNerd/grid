@@ -2552,6 +2552,14 @@ export class FileManager {
         const provider = providerPublicKey || entity?.data?.owner || fileData?.owner
             || manifest?.owner || null;
         const automatic = options?.automatic === true;
+        const currentUserKey = this.grid.modules.get('core.users')?.api
+            ?.getCurrentUser?.()?.publicKey || null;
+        const sourceSpace = this._transferSpaceBindingForFile(fileId);
+        const requiredCustody = (options?.requiredCustody === true
+            || fileData?.requiredCustody === true)
+            && sourceSpace?.type === 'personal'
+            && !!currentUserKey
+            && sourceSpace.ownerPublicKey === currentUserKey;
         this.autoDownloadQueue.delete(fileId);
 
         if (!this._isValidHash(hash)) {
@@ -2562,6 +2570,7 @@ export class FileManager {
         const existing = this.transfersByHash.get(hash);
         if (existing && ['starting', 'queued', 'downloading', 'verifying'].includes(existing.state)) {
             if (!existing.fileIds.includes(fileId)) existing.fileIds.push(fileId);
+            if (requiredCustody) existing.requiredCustody = true;
             entity?.updateVisualState?.('transferring');
             return { ok: true, requestId: existing.requestId, shared: true };
         }
@@ -2576,6 +2585,7 @@ export class FileManager {
             hash,
             provider,
             automatic,
+            requiredCustody,
             state: 'starting',
             error: null,
             receivedSet: null,
@@ -2653,7 +2663,7 @@ export class FileManager {
         if (!startIsActive()) return { ok: false, reason: 'cancelled' };
         if (partial?.complete && storage?.api?.finalizePartial) {
             const finalized = await this._finalizePersistedPartial(
-                fileId, hash, partial, provider, automatic);
+                fileId, hash, partial, provider, automatic, requiredCustody);
             return finalized
                 ? { ok: true, finalized: true }
                 : { ok: false, reason: 'verification-failed' };
@@ -2663,6 +2673,7 @@ export class FileManager {
         const remainingBytes = Math.max(0, size - partialBytes);
         const policyResult = await this._allowRemoteDownload(remainingBytes, {
             automatic,
+            requiredCustody,
             fileSize: size,
             keepHash: hash
         });
@@ -2693,10 +2704,7 @@ export class FileManager {
         const isBlocked = (key) => this._isBlockedTransferPeer(
             network?.api?.getPeerByPublicKey?.(key)?.id || null, key);
         const blocked = !!provider && isBlocked(provider);
-        const currentUserKey = this.grid.modules.get('core.users')?.api
-            ?.getCurrentUser?.()?.publicKey || null;
         const locallyOwned = !!provider && provider === currentUserKey;
-        const sourceSpace = this._transferSpaceBindingForFile(fileId);
         // `options.providers` carries the peers a previous attempt has not tried
         // yet, so walking the list never restarts from a peer that just declined.
         const candidates = blocked
@@ -2733,7 +2741,7 @@ export class FileManager {
             // the request so it resumes by itself once that identity connects.
             if (!blocked && !locallyOwned && sourceSpace) {
                 this._recordProviderWait(
-                    hash, starting.fileIds, provider, candidates, automatic);
+                    hash, starting.fileIds, provider, candidates, automatic, requiredCustody);
             }
             if (!automatic) ui?.api?.showNotification?.(
                 blocked
@@ -2777,6 +2785,7 @@ export class FileManager {
             sourceSpace,
             storageOrigin: this._downloadStorageOrigin(sourceSpace),
             automatic,
+            requiredCustody,
             state: 'queued',
             error: null,
             lastProviderError: null,
@@ -2860,7 +2869,8 @@ export class FileManager {
         return { ok: true, requestId };
     }
 
-    async _finalizePersistedPartial(fileId, hash, partial, provider, automatic) {
+    async _finalizePersistedPartial(fileId, hash, partial, provider, automatic,
+        requiredCustody = false) {
         const requestId = crypto.randomUUID();
         const fileIds = new Set([fileId]);
         for (const [id, file] of this.files) {
@@ -2879,6 +2889,7 @@ export class FileManager {
             provider,
             providerPeerId: null,
             automatic,
+            requiredCustody,
             state: 'downloading',
             error: null,
             receivedSet: null,
@@ -3036,12 +3047,69 @@ export class FileManager {
         return true;
     }
 
+    async maybeAutoDownloadManifest(manifest, spaceBinding, {
+        requiredCustody = false
+    } = {}) {
+        const fileId = typeof manifest?.id === 'string' ? manifest.id : null;
+        const binding = this._normalizeTransferSpaceBinding(spaceBinding);
+        if (!fileId || !this._isValidHash(manifest?.hash) || !binding) return false;
+
+        const currentUserKey = this.grid.modules.get('core.users')?.api
+            ?.getCurrentUser?.()?.publicKey || null;
+        const ownsBinding = binding.type === 'personal' && !!currentUserKey
+            && binding.ownerPublicKey === currentUserKey;
+        // Required custody is authority, not a caller preference: only the
+        // owner of a personal layer may bypass remote-cache download policy,
+        // and the exact id/hash must already exist in that owner's authoritative
+        // live or persisted layer state. Module bus events are advisory and can
+        // be emitted by extensions, so the event alone is never that authority.
+        const custody = requiredCustody === true && ownsBinding
+            && this._ownedLayerContainsFileManifest(fileId, manifest.hash, binding.layerId);
+        const existing = this.files.get(fileId) || {};
+        this.files.set(fileId, {
+            ...existing,
+            ...manifest,
+            id: fileId,
+            sourceSpace: binding,
+            requiredCustody: existing.requiredCustody === true || custody
+        });
+        return await this.maybeAutoDownload(fileId);
+    }
+
+    _ownedLayerContainsFileManifest(fileId, hash, layerId) {
+        const spacesModule = this.grid.modules.get('core.spaces');
+        const manager = spacesModule?.manager;
+        const numericLayer = Number(layerId);
+        if (!manager || !Number.isSafeInteger(numericLayer) || numericLayer < 0) return false;
+        const currentUserKey = this.grid.modules.get('core.users')?.api
+            ?.getCurrentUser?.()?.publicKey || null;
+        const info = manager.layerInfo?.get?.(numericLayer);
+        if (info?.owner && info.owner !== currentUserKey) return false;
+
+        if (manager.layerEntities instanceof Map && manager.layerEntities.has(numericLayer)) {
+            if (!manager.layerEntities.get(numericLayer)?.has?.(fileId)) return false;
+            const entity = this.grid.modules.get('core.entities')?.api?.get?.(fileId);
+            return entity?.type === 'core:file' && entity.data?.hash === hash;
+        }
+
+        const snapshot = manager.persistedState?.layers?.[numericLayer]
+            || manager.persistedState?.layers?.[String(numericLayer)] || null;
+        if (snapshot?.layerInfo?.owner && snapshot.layerInfo.owner !== currentUserKey) return false;
+        return snapshot?.entities?.some?.((entity) =>
+            entity?.id === fileId && entity?.type === 'core:file' && entity.data?.hash === hash) === true;
+    }
+
     async maybeAutoDownload(fileId) {
         const entity = this.grid.modules.get('core.entities')?.api?.get?.(fileId);
-        if (!entity || entity.type !== 'core:file' || entity.data?.state === 'local') return false;
+        const fileData = this.files.get(fileId);
+        if ((!entity || entity.type !== 'core:file') && !fileData) return false;
+        const data = entity?.data || fileData;
+        if (data?.state === 'local') return false;
+        const requiredCustody = fileData?.requiredCustody === true;
         const mode = this.policy.autoDownload;
-        const size = finiteNonNegative(entity.data?.size, 0);
-        if (mode === 'never' || (mode === 'small' && size > this.policy.autoDownloadMaxBytes)) return false;
+        const size = finiteNonNegative(data?.size, 0);
+        if (!requiredCustody && (mode === 'never'
+            || (mode === 'small' && size > this.policy.autoDownloadMaxBytes))) return false;
         if (this.autoDownloadQueue.has(fileId)) return true;
         const existingTransfer = this._findTransferForFile(fileId);
         if (existingTransfer && ['starting', 'queued', 'downloading', 'verifying']
@@ -3054,14 +3122,14 @@ export class FileManager {
             if (!existingTransfer.fileIds.includes(fileId)) {
                 existingTransfer.fileIds.push(fileId);
             }
-            entity.updateVisualState?.('transferring');
+            entity?.updateVisualState?.('transferring');
             return true;
         }
-        const hash = entity.data?.hash;
+        const hash = data?.hash;
         if (!this._isValidHash(hash)) return false;
         const localStatus = await this.getLocalStorageStatus(hash);
         if (localStatus?.referenced && localStatus?.available === false) {
-            entity.updateVisualState?.('unavailable');
+            entity?.updateVisualState?.('unavailable');
             return false;
         }
         const total = Math.max(1, Math.ceil(size / TRANSFER_CHUNK_BYTES));
@@ -3069,8 +3137,9 @@ export class FileManager {
             fileId,
             fileIds: [fileId],
             hash,
-            provider: entity.data?.owner || null,
+            provider: data?.owner || null,
             automatic: true,
+            requiredCustody,
             state: 'queued',
             error: null,
             receivedBytes: 0,
@@ -3082,7 +3151,7 @@ export class FileManager {
             startedAt: Date.now(),
             updatedAt: Date.now()
         });
-        entity.updateVisualState?.('transferring');
+        entity?.updateVisualState?.('transferring');
         this._emit('transfer-started', this._snapshotTransfer(this.autoDownloadQueue.get(fileId)));
         void this._drainAutoDownloadQueue();
         return true;
@@ -3105,9 +3174,24 @@ export class FileManager {
         let rank = 0;
         for (const fileId of fileIds || []) {
             const layerId = spaces.getEntityLayerId(fileId);
-            if (!Number.isSafeInteger(layerId)) continue;
-            if (visible.has(layerId)) return 0;
-            rank = 1;
+            if (Number.isSafeInteger(layerId)) {
+                if (visible.has(layerId)) return 0;
+                rank = 1;
+                continue;
+            }
+            // A cold owned-layer delta has no live entity or runtime layer by
+            // design. Its recorded personal-layer binding still lets the queue
+            // classify it as background instead of treating it as a deliberate
+            // foreground download.
+            const binding = this._normalizeTransferSpaceBinding(
+                this.files.get(fileId)?.sourceSpace);
+            const currentUserKey = this.grid.modules.get('core.users')?.api
+                ?.getCurrentUser?.()?.publicKey || null;
+            if (binding?.type === 'personal' && !!currentUserKey
+                && binding.ownerPublicKey === currentUserKey) {
+                if (visible.has(binding.layerId)) return 0;
+                rank = 1;
+            }
         }
         return rank;
     }
@@ -3206,7 +3290,10 @@ export class FileManager {
                 // terminal transfer re-runs this drain, so it resumes there.
                 if (!next) break;
                 this.autoDownloadQueue.delete(next.fileId);
-                await this.requestTransfer(next.fileId, next.queued.provider, { automatic: true });
+                await this.requestTransfer(next.fileId, next.queued.provider, {
+                    automatic: true,
+                    requiredCustody: next.queued.requiredCustody === true
+                });
             }
         } finally {
             this._autoDownloadDraining = false;
@@ -3299,7 +3386,11 @@ export class FileManager {
         return await this.requestTransfer(
             transfer.fileId,
             transfer.recordedProvider || transfer.provider,
-            { automatic: transfer.automatic, providers }
+            {
+                automatic: transfer.automatic,
+                requiredCustody: transfer.requiredCustody === true,
+                providers
+            }
         );
     }
 
@@ -3457,7 +3548,8 @@ export class FileManager {
                     ...(transfer.candidateProviders || []),
                     ...(transfer.remainingProviders || [])
                 ],
-                transfer.automatic);
+                transfer.automatic,
+                transfer.requiredCustody === true);
         }
         this._emit('transfer-failed', this._snapshotTransfer(transfer));
         this._trimTransferHistory();
@@ -3996,7 +4088,12 @@ export class FileManager {
 
             const policyResult = await this._allowRemoteDownload(
                 Math.max(0, size - transfer.receivedBytes),
-                { automatic: transfer.automatic, fileSize: size, keepHash: transfer.hash });
+                {
+                    automatic: transfer.automatic,
+                    requiredCustody: transfer.requiredCustody === true,
+                    fileSize: size,
+                    keepHash: transfer.hash
+                });
             if (this.transfers.get(transfer.requestId) !== transfer ||
                 transfer.state !== 'queued') {
                 if (policyResult.ok) await this._releaseDownloadReservation(transfer.hash);
@@ -4227,7 +4324,8 @@ export class FileManager {
             ['queued', 'downloading'].includes(transfer.state);
     }
 
-    _recordProviderWait(hash, fileIds, recordedProvider, providers, automatic) {
+    _recordProviderWait(hash, fileIds, recordedProvider, providers, automatic,
+        requiredCustody = false) {
         if (!this._isValidHash(hash)) return;
         const existing = this._providerWaits.get(hash);
         const ids = new Set([...(existing?.fileIds || []), ...(fileIds || [])]);
@@ -4254,6 +4352,7 @@ export class FileManager {
             // deliberate Download makes the retry user-initiated so its outcome
             // is reported the way the user expects.
             automatic: automatic === true && (existing ? existing.automatic : true),
+            requiredCustody: requiredCustody === true || existing?.requiredCustody === true,
             // A wait that keeps being turned away stops retrying itself and
             // waits for a fresh roster event, so a peer that always declines
             // cannot become a retry loop.
@@ -4349,7 +4448,8 @@ export class FileManager {
                 if (this._destroyed) return;
                 wait.attempts++;
                 await this.requestTransfer(fileId, wait.recordedProvider || null, {
-                    automatic: wait.automatic
+                    automatic: wait.automatic,
+                    requiredCustody: wait.requiredCustody === true
                 });
             }
         } finally {
@@ -4390,14 +4490,31 @@ export class FileManager {
 
     _transferSpaceBindingForFile(fileId) {
         const context = this._entityLayerContext(fileId);
-        return context
-            ? this._spaceBindingForContext(context)
-            : this._getTransferSpaceBinding();
+        if (context) return this._spaceBindingForContext(context);
+        const recorded = this._normalizeTransferSpaceBinding(
+            this.files.get(fileId)?.sourceSpace);
+        if (recorded) return recorded;
+        return this._getTransferSpaceBinding();
     }
 
     _spaceKeyForFile(fileId) {
         const context = this._entityLayerContext(fileId);
-        return context ? this._spaceKeyForContext(context) : this._getCurrentSpaceKey();
+        if (context) return this._spaceKeyForContext(context);
+        const recorded = this._normalizeTransferSpaceBinding(
+            this.files.get(fileId)?.sourceSpace);
+        if (recorded) return this._spaceKeyForTransferBinding(recorded);
+        return this._getCurrentSpaceKey();
+    }
+
+    _spaceKeyForTransferBinding(value) {
+        const binding = this._normalizeTransferSpaceBinding(value);
+        if (!binding) return this._getCurrentSpaceKey();
+        if (binding.type === 'plaza') return 'plaza';
+        const currentUser = this.grid.modules.get('core.users')?.api?.getCurrentUser?.();
+        const currentKey = currentUser?.publicKey || currentUser?.id || 'local';
+        return binding.ownerPublicKey === currentUser?.publicKey
+            ? `personal:${currentKey}:${binding.layerId}`
+            : `visiting:${binding.ownerPublicKey}:${binding.layerId}`;
     }
 
     // Bytes retained by the owner of a personal layer are durable layer data,
@@ -5072,6 +5189,7 @@ export class FileManager {
 
     async _allowRemoteDownload(size, {
         automatic = false,
+        requiredCustody = false,
         fileSize = size,
         keepHash = null
     } = {}) {
@@ -5088,7 +5206,7 @@ export class FileManager {
                 return { ok: true };
             };
 
-            if (automatic) {
+            if (automatic && !requiredCustody) {
                 if (this.policy.autoDownload === 'never') {
                     return reject({
                         ok: false,
@@ -5104,6 +5222,12 @@ export class FileManager {
                     });
                 }
             }
+
+            // Bytes accepted into a layer this profile owns are durable layer
+            // data, not an evictable remote cache. The owner already authorized
+            // the spawn, so cache preferences and caps must not turn that
+            // accepted edit into a metadata-only missing file.
+            if (requiredCustody) return reserve();
 
             const cap = finiteNonNegative(this.policy.remoteCacheCapBytes, 0);
             if (cap <= 0) {
