@@ -1,7 +1,9 @@
 from pathlib import Path
+import re
 
 p = Path('scripts/pr319_hardening.py')
 s = p.read_text()
+
 helper_old = '''def replace_once(path, old, new):
     text = read(path)
     count = text.count(old)
@@ -29,6 +31,8 @@ if helper_old not in s:
     raise SystemExit('hardening helper target not found')
 s = s.replace(helper_old, helper_new, 1)
 
+# Split a replacement whose source form is difficult to preserve through
+# Python's triple-quoted string escaping. Do this before general normalization.
 old = r'''replace_once(path,
 """            const result = await this._runDialHandshake(ws, {
                 endpoint,
@@ -81,4 +85,11 @@ replace_once(path,
 if old not in s:
     raise SystemExit('hardening fixup target 1 not found')
 s = s.replace(old, new, 1)
+
+# Preserve JavaScript escapes that Python would otherwise consume inside the
+# generated triple-quoted patch strings. This applies to both match and
+# replacement text; fixing only the matcher can emit invalid JavaScript.
+s = re.sub(r"(?<!\\)\\'(?!\\)", r"\\\\'", s)
+s = s.replace("join('\\n');", "join('\\\\n');")
+
 p.write_text(s)
